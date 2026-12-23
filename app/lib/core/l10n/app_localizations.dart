@@ -2532,19 +2532,19 @@ abstract class AppLocalizations {
   /// No description provided for @radioTuneRenderTurboLabel.
   ///
   /// In en, this message translates to:
-  /// **'Turbo 6-NFE'**
+  /// **'Turbo'**
   String get radioTuneRenderTurboLabel;
 
   /// No description provided for @radioTuneRenderStudioLabel.
   ///
   /// In en, this message translates to:
-  /// **'Studio 16-NFE'**
+  /// **'Studio'**
   String get radioTuneRenderStudioLabel;
 
   /// No description provided for @radioTuneRenderModeHint.
   ///
   /// In en, this message translates to:
-  /// **'Max: fastest · Turbo: balanced · Studio: 16-step'**
+  /// **'Max: fastest · Turbo: balanced · Studio: highest quality'**
   String get radioTuneRenderModeHint;
 
   /// No description provided for @radioTuneFastStartLabel.

@@ -348,6 +348,7 @@ fn parse_args(args: &[String]) -> Result<MusicCliArgs, String> {
             top_k: None,
             top_p: None,
             rep_penalty: None,
+            quality_profile: None,
             dit_steps: None,
             dit_cache: None,
             loop_depth: None,

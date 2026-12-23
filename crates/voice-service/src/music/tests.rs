@@ -90,6 +90,21 @@ fn request_json_validation_and_pcm_conversion() {
     }
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_cache":5}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"loop_depth":3}"#).is_err());
+    for tier in ["fast", "balanced", "studio"] {
+        let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"quality_profile":"{tier}"}}"#);
+        let parsed = parse_music_request_json(&json).unwrap();
+        assert_eq!(parsed.quality_profile.as_deref(), Some(tier));
+        let ace_req = params_to_ace_request(&parsed).unwrap();
+        assert_eq!(ace_req.quality_profile.map(|p| p.as_str()), Some(tier));
+    }
+    for bad_tier in ["", " ", "FAST", "extreme", "turbo", "ultra"] {
+        let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"quality_profile":"{bad_tier}"}}"#);
+        assert!(
+            matches!(parse_music_request_json(&json), Err(TtsError::InvalidArgument(_))),
+            "quality_profile={bad_tier:?} must be rejected"
+        );
+    }
+    assert!(MusicRequestParams::self_check().quality_profile.is_none());
     let huge = format!(r#"{{"caption":"{}","duration_secs":10.0}}"#, "a".repeat(MAX_MUSIC_REQUEST_JSON_BYTES));
     assert!(parse_music_request_json(&huge).is_err());
     let long_sid = format!(

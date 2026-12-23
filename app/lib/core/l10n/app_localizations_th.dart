@@ -1331,14 +1331,14 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => 'สูงสุด';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo 6-NFE';
+  String get radioTuneRenderTurboLabel => 'Turbo';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Studio 16-NFE';
+  String get radioTuneRenderStudioLabel => 'Studio';
 
   @override
   String get radioTuneRenderModeHint =>
-      'สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: 16 ขั้นตอน';
+      'สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: คุณภาพสูงสุด';
 
   @override
   String get radioTuneFastStartLabel => 'เริ่มเร็ว (5 วินาที)';

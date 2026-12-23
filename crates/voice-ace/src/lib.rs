@@ -16,11 +16,15 @@ pub use dspark::flash as dspark_flash;
 pub use flash::{
     assets, config, load_f32, perf_hint_from_env, resolve_prefill_chunk, save_f32,
     validate_subgraph_id, wall_ms, AceConfig, Flash, RecurrentExtArgs, RecurrentVerifyInfo,
+    RenderProfile, RenderProfiles,
 };
 pub use pipeline::{
     audio, factory, flow, music, vk_decoder, AceLoadedModel, AceModelFactory, AceMusicPipeline,
     AceMusicRunner, GeneratedSong, GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage,
     StageTimings,
+};
+pub use pipeline::flow::{
+    CacheStepAction, FlowCachePolicy, FlowResidualCache, FlowSolverSpec, QualityProfile, TimeGrid,
 };
 
 pub(crate) use flash::{invalid, ExpectedRecurrent};

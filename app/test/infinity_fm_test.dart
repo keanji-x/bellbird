@@ -69,9 +69,10 @@ void main() {
       expect(decoded['caption'], 'soft saxophone over midnight rain');
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
-      expect(decoded['loop_depth'], 1);
-      expect(decoded['dit_steps'], 5);
-      expect(decoded['dit_cache'], 4);
+      expect(decoded['quality_profile'], 'fast');
+      expect(decoded.containsKey('loop_depth'), isFalse);
+      expect(decoded.containsKey('dit_steps'), isFalse);
+      expect(decoded.containsKey('dit_cache'), isFalse);
       expect(decoded['bpm'], 98);
       expect(decoded['keyscale'], 'F major');
       expect(decoded['timesignature'], '4');
@@ -104,9 +105,10 @@ void main() {
                     .toRequestJson(seed: 2051),
               )
               as Map<String, dynamic>;
-      expect(turboJson['loop_depth'], 2);
-      expect(turboJson['dit_steps'], 6);
-      expect(turboJson['dit_cache'], 3);
+      expect(turboJson['quality_profile'], 'balanced');
+      expect(turboJson.containsKey('loop_depth'), isFalse);
+      expect(turboJson.containsKey('dit_steps'), isFalse);
+      expect(turboJson.containsKey('dit_cache'), isFalse);
 
       final studioTune = tune.copyWith(
         renderMode: MusicRenderMode.studio,
@@ -118,9 +120,10 @@ void main() {
       final studioJson =
           jsonDecode(studioTune.toRequestJson(seed: 2052))
               as Map<String, dynamic>;
-      expect(studioJson['loop_depth'], 2);
-      expect(studioJson['dit_steps'], 15);
-      expect(studioJson['dit_cache'], 0);
+      expect(studioJson['quality_profile'], 'studio');
+      expect(studioJson.containsKey('loop_depth'), isFalse);
+      expect(studioJson.containsKey('dit_steps'), isFalse);
+      expect(studioJson.containsKey('dit_cache'), isFalse);
       expect(
         studioTune.copyWith(
           renderMode: MusicRenderMode.extreme,
@@ -1373,16 +1376,17 @@ void main() {
       expect(ctrl.tune.fastStart, isTrue);
       expect(ctrl.tune.renderMode, MusicRenderMode.studio);
 
-      // Cold play from idle -> 5.12s short_dit fast start with Studio 16-NFE.
+      // Cold play from idle -> 5.12s short_dit fast start with Studio quality profile.
       await ctrl.togglePlayPause();
       expect(ctrl.durationMs, 5120);
       final req1 =
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
       expect(req1['duration_secs'], 5.12);
-      expect(req1['loop_depth'], 2);
-      expect(req1['dit_steps'], 15);
-      expect(req1['dit_cache'], 0);
+      expect(req1['quality_profile'], 'studio');
+      expect(req1.containsKey('loop_depth'), isFalse);
+      expect(req1.containsKey('dit_steps'), isFalse);
+      expect(req1.containsKey('dit_cache'), isFalse);
 
       // Auto-prebuffer always uses full 28.16s default.
       final seg1 = fake.musicStartCalls.last.segmentId;
@@ -1400,9 +1404,10 @@ void main() {
           jsonDecode(fake.musicPrebufferCalls.first.requestJson)
               as Map<String, dynamic>;
       expect(prebufReq['duration_secs'], 28.16);
-      expect(prebufReq['loop_depth'], 2);
-      expect(prebufReq['dit_steps'], 15);
-      expect(prebufReq['dit_cache'], 0);
+      expect(prebufReq['quality_profile'], 'studio');
+      expect(prebufReq.containsKey('loop_depth'), isFalse);
+      expect(prebufReq.containsKey('dit_steps'), isFalse);
+      expect(prebufReq.containsKey('dit_cache'), isFalse);
 
       // Unbuffered skipNext -> 5.12s fast start.
       await ctrl.skipNext();
@@ -1412,7 +1417,7 @@ void main() {
               as Map<String, dynamic>;
       expect(skipReq['duration_secs'], 5.12);
 
-      // applyTune while active with Turbo + fastStart=true -> 5.12s Turbo 6-NFE.
+      // applyTune while active with Turbo + fastStart=true -> 5.12s Turbo quality profile.
       await ctrl.applyTune(
         const MusicTuneConfig(
           presetId: 'city_pop',
@@ -1425,9 +1430,10 @@ void main() {
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
       expect(tuneReq['duration_secs'], 5.12);
-      expect(tuneReq['loop_depth'], 2);
-      expect(tuneReq['dit_steps'], 6);
-      expect(tuneReq['dit_cache'], 3);
+      expect(tuneReq['quality_profile'], 'balanced');
+      expect(tuneReq.containsKey('loop_depth'), isFalse);
+      expect(tuneReq.containsKey('dit_steps'), isFalse);
+      expect(tuneReq.containsKey('dit_cache'), isFalse);
 
       // Post-EOF idle continuation -> full 28.16s (never fast-start).
       final segTune = fake.musicStartCalls.last.segmentId;
@@ -3412,9 +3418,10 @@ void main() {
             jsonDecode(fake.musicStartCalls.last.requestJson)
                 as Map<String, dynamic>;
         expect(appliedReq['lyrics'], '');
-        expect(appliedReq['loop_depth'], 2);
-        expect(appliedReq['dit_steps'], 15);
-        expect(appliedReq['dit_cache'], 0);
+        expect(appliedReq['quality_profile'], 'studio');
+        expect(appliedReq.containsKey('loop_depth'), isFalse);
+        expect(appliedReq.containsKey('dit_steps'), isFalse);
+        expect(appliedReq.containsKey('dit_cache'), isFalse);
         // fastStart defaults to false; tapping the switch above enabled 5.12s fast start.
         expect(appliedReq['duration_secs'], 5.12);
         expect(appliedReq['rolling_session_id'], isNotEmpty);
@@ -3552,9 +3559,10 @@ void main() {
                   ),
                 )
                 as Map<String, dynamic>;
-        expect(json['loop_depth'], 2);
-        expect(json['dit_steps'], 15);
-        expect(json['dit_cache'], 0);
+        expect(json['quality_profile'], 'studio');
+        expect(json.containsKey('loop_depth'), isFalse);
+        expect(json.containsKey('dit_steps'), isFalse);
+        expect(json.containsKey('dit_cache'), isFalse);
         expect(json['duration_secs'], 42.0);
         expect(json['continue_rolling'], isTrue);
         expect(json['rolling_session_id'], 'roll_42');
@@ -3563,7 +3571,7 @@ void main() {
     );
 
     testWidgets(
-      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=5, dit_cache=4) when selected from studio',
+      'RadioTuneSheet applies fast quality_profile when selected from studio',
       (tester) async {
         const initialTune = MusicTuneConfig(
           presetId: 'lofi_piano',
@@ -3614,9 +3622,10 @@ void main() {
         final json =
             jsonDecode(appliedTune!.toRequestJson(seed: 99))
                 as Map<String, dynamic>;
-        expect(json['loop_depth'], 1);
-        expect(json['dit_steps'], 5);
-        expect(json['dit_cache'], 4);
+        expect(json['quality_profile'], 'fast');
+        expect(json.containsKey('loop_depth'), isFalse);
+        expect(json.containsKey('dit_steps'), isFalse);
+        expect(json.containsKey('dit_cache'), isFalse);
         expect(tester.takeException(), isNull);
       },
     );
@@ -4433,7 +4442,8 @@ void main() {
       );
       expect(fake.musicWarmupCalls.length, 3);
       final w3Json = jsonDecode(fake.musicWarmupCalls.last.requestJson) as Map<String, dynamic>;
-      expect(w3Json['dit_steps'], 15);
+      expect(w3Json['quality_profile'], 'studio');
+      expect(w3Json.containsKey('dit_steps'), isFalse);
       expect(w3Json['warmup_only'], isTrue);
 
       // While playing/generating, applyTune starts playback instead of warming.
@@ -4526,7 +4536,8 @@ void main() {
           jsonDecode(fake.musicWarmupCalls.last.requestJson)
               as Map<String, dynamic>;
       expect(warmedJson['warmup_only'], isTrue);
-      expect(warmedJson['dit_steps'], 5);
+      expect(warmedJson['quality_profile'], 'fast');
+      expect(warmedJson.containsKey('dit_steps'), isFalse);
 
       // Starting playback before 300ms cancels pending debounce warmup.
       await ctrl.selectPreset('tea_chamber');

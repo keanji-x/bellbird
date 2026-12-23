@@ -1344,14 +1344,14 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => 'Máx';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo 6-NFE';
+  String get radioTuneRenderTurboLabel => 'Turbo';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Estudio 16-NFE';
+  String get radioTuneRenderStudioLabel => 'Estudio';
 
   @override
   String get radioTuneRenderModeHint =>
-      'Máx: rápido · Turbo: equilibrio · Estudio: 16';
+      'Máx: rápido · Turbo: equilibrio · Estudio: máxima calidad';
 
   @override
   String get radioTuneFastStartLabel => 'Inicio rápido (5 s)';

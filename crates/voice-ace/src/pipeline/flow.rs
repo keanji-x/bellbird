@@ -1,5 +1,6 @@
 //! Threefry Gaussian noise, varlen masked DiT packing, and multi-window AB3 flow renderer.
 
+use serde::{Deserialize, Serialize};
 use voice_contract::{CancelToken, TtsError};
 use crate::{
     assets::AceAssets,
@@ -139,27 +140,284 @@ const TAYLOR_DAMP_D0: f32 = 0.75;
 const TAYLOR_DAMP_D1: f32 = 0.65;
 const MIN_TAYLOR_DT: f64 = 1e-7;
 
-/// Exact number of velocity evaluations (NFEs) per DiT flow window for `(dit_steps, dit_cache)`.
-pub fn nfe_per_window(dit_steps: usize, dit_cache: u32) -> Result<usize, TtsError> {
-    if dit_cache >= DIT_CACHE_POWER_GRID_NO_CACHE {
-        Ok(dit_steps)
-    } else {
-        dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))
+/// Semantic rendering quality tier requested by UI/CLI and mapped by manifest `render_profiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityProfile {
+    Fast,
+    Balanced,
+    Studio,
+}
+
+impl QualityProfile {
+    pub fn parse_str(raw: &str) -> Result<Self, TtsError> {
+        match raw {
+            "fast" => Ok(Self::Fast),
+            "balanced" => Ok(Self::Balanced),
+            "studio" => Ok(Self::Studio),
+            other => Err(invalid(format!(
+                "unknown quality_profile {other:?} (expected fast, balanced, or studio)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Studio => "studio",
+        }
     }
 }
 
-/// Power-grid exponent concentrating evaluations near `t -> 0` where flow curvature peaks.
-pub fn power_grid_gamma(steps: usize) -> f64 {
-    if steps >= 6 { 1.5 } else { 1.4 }
+/// Time discretization grid for the DiT flow ODE solver.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimeGrid {
+    Uniform,
+    Power { gamma: f64 },
 }
 
-/// Build strictly descending time grid `t_0 = 1.0 > ... > t_N = 0.0` of length `steps + 1`.
-pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsError> {
+/// Orthogonal DiT residual caching strategy.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FlowCachePolicy {
+    None,
+    ReuseDit1Odd,
+    ReuseDit1Interior,
+    TaylorSeerDit01 {
+        min_steps: usize,
+        skip_steps: Vec<usize>,
+        damp_d0: f32,
+        damp_d1: f32,
+    },
+}
+
+/// Orthogonal solver specification replacing overloaded `dit_cache: u32` inside the solver core.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowSolverSpec {
+    pub steps: usize,
+    pub grid: TimeGrid,
+    pub use_rk2: bool,
+    pub cache: FlowCachePolicy,
+}
+
+/// Explicit per-evaluation residual cache action replacing ambiguous `(allow, record)` booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStepAction {
+    /// Run fresh `(dit0, dit1)` and record residuals for future reuse.
+    Record,
+    /// Run fresh `(dit0, dit1)` without reading, recording, or clearing history (e.g., RK2 midpoint).
+    Bypass,
+    /// Reuse/extrapolate if valid while retaining history; on fallback, run fresh and record.
+    ReuseKeep,
+    /// Reuse/extrapolate if valid then immediately drop history; on fallback, run fresh and drop.
+    ReuseAndRelease,
+    /// Run fresh `(dit0, dit1)` without recording and immediately drop history.
+    Release,
+}
+
+impl FlowSolverSpec {
+    /// Runtime validation allowing reduced `steps` overrides (e.g., `Fast` profile with `dit_steps=3`).
+    pub fn validate(&self) -> Result<(), TtsError> {
+        if self.steps == 0 || self.steps > MAX_DIT_STEPS {
+            return Err(invalid(format!(
+                "steps {} must be within 1..={MAX_DIT_STEPS}",
+                self.steps
+            )));
+        }
+        if let TimeGrid::Power { gamma } = self.grid {
+            if !gamma.is_finite() || !(0.1..=8.0).contains(&gamma) {
+                return Err(invalid(format!(
+                    "power grid gamma {gamma} must be finite and within 0.1..=8.0"
+                )));
+            }
+        }
+        build_time_grid_for_spec(self)?;
+        if let FlowCachePolicy::TaylorSeerDit01 {
+            min_steps,
+            skip_steps,
+            damp_d0,
+            damp_d1,
+        } = &self.cache
+        {
+            if *min_steps < 3 || *min_steps > MAX_DIT_STEPS {
+                return Err(invalid(format!(
+                    "taylor_seer min_steps {min_steps} must be within 3..={MAX_DIT_STEPS}"
+                )));
+            }
+            if skip_steps.is_empty() || skip_steps.len() > MAX_DIT_STEPS {
+                return Err(invalid(format!(
+                    "taylor_seer skip_steps len {} must be within 1..={MAX_DIT_STEPS}",
+                    skip_steps.len()
+                )));
+            }
+            for (idx, &s) in skip_steps.iter().enumerate() {
+                if !(2..MAX_DIT_STEPS).contains(&s) {
+                    return Err(invalid(format!(
+                        "taylor_seer skip step {s} must be within 2..{}",
+                        MAX_DIT_STEPS
+                    )));
+                }
+                if skip_steps[..idx].contains(&s) {
+                    return Err(invalid(format!(
+                        "taylor_seer skip_steps contains duplicate step {s}"
+                    )));
+                }
+            }
+            if !damp_d0.is_finite() || !(0.0..=2.0).contains(damp_d0) {
+                return Err(invalid(format!(
+                    "taylor_seer damp_d0 {damp_d0} must be finite and within 0.0..=2.0"
+                )));
+            }
+            if !damp_d1.is_finite() || !(0.0..=2.0).contains(damp_d1) {
+                return Err(invalid(format!(
+                    "taylor_seer damp_d1 {damp_d1} must be finite and within 0.0..=2.0"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict validation for manifest-declared profiles: rejects unreachable `skip_steps` and
+    /// `min_steps > steps` so dead cache configurations fail fast at load time.
+    pub fn validate_declared_profile(&self) -> Result<(), TtsError> {
+        self.validate()?;
+        if let FlowCachePolicy::TaylorSeerDit01 {
+            min_steps,
+            skip_steps,
+            ..
+        } = &self.cache
+        {
+            if *min_steps > self.steps {
+                return Err(invalid(format!(
+                    "taylor_seer min_steps {min_steps} exceeds declared steps {}",
+                    self.steps
+                )));
+            }
+            for &s in skip_steps {
+                if s >= self.steps {
+                    return Err(invalid(format!(
+                        "taylor_seer skip step {s} is unreachable for declared steps {}",
+                        self.steps
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn nfe_per_window(&self) -> Result<usize, TtsError> {
+        if self.use_rk2 {
+            self.steps
+                .checked_add(1)
+                .ok_or_else(|| invalid("dit_steps overflow"))
+        } else {
+            Ok(self.steps)
+        }
+    }
+
+    pub fn should_reuse_at(&self, step: usize) -> bool {
+        match &self.cache {
+            FlowCachePolicy::None => false,
+            FlowCachePolicy::ReuseDit1Odd => {
+                step >= 2 && step % 2 == 1 && step + 1 < self.steps
+            }
+            FlowCachePolicy::ReuseDit1Interior => step >= 2 && step + 1 < self.steps,
+            FlowCachePolicy::TaylorSeerDit01 {
+                min_steps,
+                skip_steps,
+                ..
+            } => self.steps >= *min_steps && skip_steps.contains(&step),
+        }
+    }
+
+    pub fn will_reuse_after(&self, step: usize) -> bool {
+        ((step + 1)..self.steps).any(|s| self.should_reuse_at(s))
+    }
+
+    pub fn cache_action_at(&self, step: usize) -> CacheStepAction {
+        let reuse = self.should_reuse_at(step);
+        let keep = self.will_reuse_after(step);
+        match (reuse, keep) {
+            (true, true) => CacheStepAction::ReuseKeep,
+            (true, false) => CacheStepAction::ReuseAndRelease,
+            (false, true) => CacheStepAction::Record,
+            (false, false) => CacheStepAction::Release,
+        }
+    }
+
+    /// Map legacy `(steps, dit_cache)` (`0..=4`) bit-exactly into an orthogonal [`FlowSolverSpec`].
+    pub fn from_legacy(steps: usize, cache_mode: u32) -> Result<Self, TtsError> {
+        let spec = match cache_mode {
+            0 => Self {
+                steps,
+                grid: TimeGrid::Uniform,
+                use_rk2: true,
+                cache: FlowCachePolicy::None,
+            },
+            1 => Self {
+                steps,
+                grid: TimeGrid::Uniform,
+                use_rk2: true,
+                cache: FlowCachePolicy::ReuseDit1Odd,
+            },
+            2 => Self {
+                steps,
+                grid: TimeGrid::Uniform,
+                use_rk2: true,
+                cache: FlowCachePolicy::ReuseDit1Interior,
+            },
+            DIT_CACHE_POWER_GRID_NO_CACHE => Self {
+                steps,
+                grid: TimeGrid::Power {
+                    gamma: power_grid_gamma(steps),
+                },
+                use_rk2: false,
+                cache: FlowCachePolicy::None,
+            },
+            DIT_CACHE_POWER_GRID_TAYLOR_SEER => Self {
+                steps,
+                grid: TimeGrid::Power {
+                    gamma: power_grid_gamma(steps),
+                },
+                use_rk2: false,
+                cache: FlowCachePolicy::TaylorSeerDit01 {
+                    min_steps: 4,
+                    skip_steps: vec![2],
+                    damp_d0: TAYLOR_DAMP_D0,
+                    damp_d1: TAYLOR_DAMP_D1,
+                },
+            },
+            other => {
+                return Err(invalid(format!(
+                    "unsupported dit_cache mode {other} (expected 0..=4)"
+                )));
+            }
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+/// Build strictly descending finite time grid `t_0 = 1.0 > ... > t_N = 0.0` for `spec`.
+pub fn build_time_grid_for_spec(spec: &FlowSolverSpec) -> Result<Vec<f32>, TtsError> {
+    let steps = spec.steps;
     if steps == 0 || steps > MAX_DIT_STEPS {
-        return Err(invalid(format!("steps {steps} must be within 1..={MAX_DIT_STEPS}")));
+        return Err(invalid(format!(
+            "steps {steps} must be within 1..={MAX_DIT_STEPS}"
+        )));
     }
+    let gamma = match spec.grid {
+        TimeGrid::Uniform => None,
+        TimeGrid::Power { gamma } => {
+            if !gamma.is_finite() || !(0.1..=8.0).contains(&gamma) {
+                return Err(invalid(format!(
+                    "power grid gamma {gamma} must be finite and within 0.1..=8.0"
+                )));
+            }
+            Some(gamma)
+        }
+    };
     let mut grid = Vec::with_capacity(steps + 1);
-    let gamma = (cache_mode >= DIT_CACHE_POWER_GRID_NO_CACHE).then(|| power_grid_gamma(steps));
     for k in 0..=steps {
         let t = if k == 0 {
             1.0
@@ -179,9 +437,31 @@ pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsErr
         || !grid.iter().all(|v| v.is_finite())
         || !grid.windows(2).all(|w| w[0] > w[1])
     {
-        return Err(invalid("time grid must be finite and strictly descending from 1.0 to 0.0"));
+        return Err(invalid(
+            "time grid must be finite and strictly descending from 1.0 to 0.0",
+        ));
     }
     Ok(grid)
+}
+
+/// Exact number of velocity evaluations (NFEs) per DiT flow window for `(dit_steps, dit_cache)`.
+pub fn nfe_per_window(dit_steps: usize, dit_cache: u32) -> Result<usize, TtsError> {
+    if dit_cache >= DIT_CACHE_POWER_GRID_NO_CACHE {
+        Ok(dit_steps)
+    } else {
+        dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))
+    }
+}
+
+/// Power-grid exponent concentrating evaluations near `t -> 0` where flow curvature peaks.
+pub fn power_grid_gamma(steps: usize) -> f64 {
+    if steps >= 6 { 1.5 } else { 1.4 }
+}
+
+/// Build strictly descending time grid `t_0 = 1.0 > ... > t_N = 0.0` of length `steps + 1`.
+pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsError> {
+    let spec = FlowSolverSpec::from_legacy(steps, cache_mode)?;
+    build_time_grid_for_spec(&spec)
 }
 
 /// Whether cached residual reuse is permitted at solver `step` for `cache_mode`.
@@ -191,12 +471,7 @@ pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsErr
 /// - `3`: low-`t` power grid without RK2, no caching.
 /// - `4`: low-`t` power grid without RK2, damped 1st-order TaylorSeer skipping `(dit0, dit1)` at `step == 2` when `steps >= 4`.
 pub fn should_reuse_cached_mid(cache_mode: u32, step: usize, steps: usize) -> bool {
-    match cache_mode {
-        1 => step >= 2 && step % 2 == 1 && step + 1 < steps,
-        2 => step >= 2 && step + 1 < steps,
-        DIT_CACHE_POWER_GRID_TAYLOR_SEER => steps >= 4 && step == 2,
-        _ => false,
-    }
+    FlowSolverSpec::from_legacy(steps, cache_mode).is_ok_and(|spec| spec.should_reuse_at(step))
 }
 
 struct ResidualSlot {
@@ -213,6 +488,15 @@ struct TwoSlotResidualHistory {
 impl TwoSlotResidualHistory {
     fn new() -> Self {
         Self { prev: None, curr: None }
+    }
+
+    fn clear(&mut self) {
+        self.prev = None;
+        self.curr = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prev.is_none() && self.curr.is_none()
     }
 
     fn record_diff(&mut self, t: f32, out: &[f32], base: &[f32]) {
@@ -260,6 +544,178 @@ impl TwoSlotResidualHistory {
             })
             .collect();
         all_finite.then_some(out)
+    }
+}
+
+enum FlowResidualState {
+    None,
+    LegacyDit1(Option<Vec<f32>>),
+    TaylorSeer {
+        d0: TwoSlotResidualHistory,
+        d1: TwoSlotResidualHistory,
+        damp_d0: f32,
+        damp_d1: f32,
+    },
+}
+
+/// Unified `(dit0, dit1)` residual cache shared by the streaming pipeline and standalone CLI.
+///
+/// Releases residual history buffers immediately once `record_after == false` so memory is freed
+/// right after the last cache-reuse step instead of lingering for the remainder of the window.
+pub struct FlowResidualCache {
+    state: FlowResidualState,
+}
+
+impl FlowResidualCache {
+    pub fn new(policy: &FlowCachePolicy) -> Self {
+        let state = match policy {
+            FlowCachePolicy::None => FlowResidualState::None,
+            FlowCachePolicy::ReuseDit1Odd | FlowCachePolicy::ReuseDit1Interior => {
+                FlowResidualState::LegacyDit1(None)
+            }
+            FlowCachePolicy::TaylorSeerDit01 {
+                damp_d0, damp_d1, ..
+            } => FlowResidualState::TaylorSeer {
+                d0: TwoSlotResidualHistory::new(),
+                d1: TwoSlotResidualHistory::new(),
+                damp_d0: *damp_d0,
+                damp_d1: *damp_d1,
+            },
+        };
+        Self { state }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match &self.state {
+            FlowResidualState::None => true,
+            FlowResidualState::LegacyDit1(mid) => mid.is_none(),
+            FlowResidualState::TaylorSeer { d0, d1, .. } => d0.is_empty() && d1.is_empty(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        match &mut self.state {
+            FlowResidualState::None => {}
+            FlowResidualState::LegacyDit1(mid) => *mid = None,
+            FlowResidualState::TaylorSeer { d0, d1, .. } => {
+                d0.clear();
+                d1.clear();
+            }
+        }
+    }
+
+    /// Evaluate `(dit0, dit1)` returning `(h1, reused_cache)` according to [`CacheStepAction`].
+    ///
+    /// - `Record`: fresh eval + record residual history.
+    /// - `Bypass`: fresh eval without reading, recording, or clearing history (for RK2 midpoints).
+    /// - `ReuseKeep`: reuse/extrapolate if valid keeping history; on fallback, fresh eval + record.
+    /// - `ReuseAndRelease`: reuse/extrapolate if valid then drop history; on fallback, fresh eval + drop.
+    /// - `Release`: fresh eval without recording and immediately drop history.
+    pub fn eval_dit01(
+        &mut self,
+        dit_in: &[f32],
+        t: f32,
+        action: CacheStepAction,
+        mut run_dit0: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+        mut run_dit1: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+    ) -> Result<(Vec<f32>, bool), TtsError> {
+        let allow_cache = matches!(action, CacheStepAction::ReuseKeep | CacheStepAction::ReuseAndRelease);
+        match &mut self.state {
+            FlowResidualState::None => {
+                let h0 = run_dit0(dit_in)?;
+                if h0.len() != dit_in.len() {
+                    return Err(invalid("dit0 residual shape mismatch"));
+                }
+                let h1 = run_dit1(&h0)?;
+                if h1.len() != h0.len() {
+                    return Err(invalid("dit1 residual shape mismatch"));
+                }
+                Ok((h1, false))
+            }
+            FlowResidualState::LegacyDit1(cached_mid) => {
+                let h0 = run_dit0(dit_in)?;
+                if h0.len() != dit_in.len() {
+                    return Err(invalid("dit0 residual shape mismatch"));
+                }
+                if allow_cache {
+                    if let Some(d) = cached_mid.as_ref().filter(|d| d.len() == h0.len()) {
+                        let mut all_finite = true;
+                        let h1: Vec<f32> = h0
+                            .iter()
+                            .zip(d)
+                            .map(|(&a, &b)| {
+                                let v = a + b;
+                                if !v.is_finite() {
+                                    all_finite = false;
+                                }
+                                v
+                            })
+                            .collect();
+                        if all_finite {
+                            if action == CacheStepAction::ReuseAndRelease {
+                                *cached_mid = None;
+                            }
+                            return Ok((h1, true));
+                        }
+                    }
+                }
+                let h1 = run_dit1(&h0)?;
+                if h1.len() != h0.len() {
+                    return Err(invalid("dit1 residual shape mismatch"));
+                }
+                match action {
+                    CacheStepAction::Record | CacheStepAction::ReuseKeep => {
+                        *cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
+                    }
+                    CacheStepAction::ReuseAndRelease | CacheStepAction::Release => {
+                        *cached_mid = None;
+                    }
+                    CacheStepAction::Bypass => {}
+                }
+                Ok((h1, false))
+            }
+            FlowResidualState::TaylorSeer {
+                d0,
+                d1,
+                damp_d0,
+                damp_d1,
+            } => {
+                if allow_cache {
+                    let extrapolated = d0.extrapolate_ratio(t).and_then(|ratio| {
+                        let h0 = d0.extrapolate_add(dit_in, ratio, *damp_d0)?;
+                        let h1 = d1.extrapolate_add(&h0, ratio, *damp_d1)?;
+                        Some((h0, h1))
+                    });
+                    if let Some((_h0, h1)) = extrapolated {
+                        if action == CacheStepAction::ReuseAndRelease {
+                            d0.clear();
+                            d1.clear();
+                        }
+                        return Ok((h1, true));
+                    }
+                }
+                let h0 = run_dit0(dit_in)?;
+                if h0.len() != dit_in.len() {
+                    return Err(invalid("dit0 residual shape mismatch"));
+                }
+                let h1 = run_dit1(&h0)?;
+                if h1.len() != h0.len() {
+                    return Err(invalid("dit1 residual shape mismatch"));
+                }
+                match action {
+                    CacheStepAction::Record | CacheStepAction::ReuseKeep => {
+                        d0.record_diff(t, &h0, dit_in);
+                        d1.record_diff(t, &h1, &h0);
+                    }
+                    CacheStepAction::ReuseAndRelease | CacheStepAction::Release => {
+                        d0.clear();
+                        d1.clear();
+                    }
+                    CacheStepAction::Bypass => {}
+                }
+                Ok((h1, false))
+            }
+        }
     }
 }
 
@@ -390,58 +846,229 @@ pub fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
     }).collect()
 }
 
+/// Solve one window with AB3 + optional RK2 midpoint driven by an orthogonal [`FlowSolverSpec`].
+/// Passes `(x_cur, t, cache_action)` to `predict`; on step-0 RK2 midpoint passes
+/// [`CacheStepAction::Bypass`] so step-0 residual history is preserved.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_window_ab3_spec(
+    random: &[f32],
+    source: &[f32],
+    reference: &[f32],
+    valid_frames: usize,
+    window_frames: usize,
+    redo: usize,
+    spec: &FlowSolverSpec,
+    mut predict: impl FnMut(&[f32], f32, CacheStepAction) -> Result<Vec<f32>, TtsError>,
+) -> Result<Vec<f32>, TtsError> {
+    spec.validate()?;
+    let steps = spec.steps;
+    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames {
+        return Err(invalid("invalid solve_window_ab3 frame/step bounds"));
+    }
+    let (n, ref_frames) = (checked_buf(window_frames, LATENT_DIM)?, reference.len() / LATENT_DIM);
+    if random.len() != n
+        || source.len() != n
+        || !reference.len().is_multiple_of(LATENT_DIM)
+        || redo > ref_frames
+        || ref_frames > valid_frames
+    {
+        return Err(invalid("invalid solve_window_ab3 arguments"));
+    }
+    let (locked, valid_elems) = ((ref_frames - redo) * LATENT_DIM, valid_frames * LATENT_DIM);
+    let (mut x0, mut eps) = (vec![0.0f32; n], random.to_vec());
+    let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) =
+        (Vec::with_capacity(3), Vec::with_capacity(3));
+    let (mut state, mut buf, mut mid_x0, mut mid_eps) =
+        (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let mut eval = |a: &[f32], b: &[f32], t: f32, action: CacheStepAction, dst: &mut [f32]| {
+        for i in 0..valid_elems {
+            dst[i] = if i < locked {
+                (1.0 - t) * reference[i] + t * random[i]
+            } else {
+                (1.0 - t) * a[i] + t * b[i]
+            };
+        }
+        dst[valid_elems..].copy_from_slice(&source[valid_elems..]);
+        predict(dst, t, action)
+    };
+    let grid = build_time_grid_for_spec(spec)?;
+    for step in 0..steps {
+        let (t, next) = (grid[step], grid[step + 1]);
+        for i in 0..n {
+            state[i] = (1.0 - t) * x0[i] + t * eps[i];
+        }
+        let action = spec.cache_action_at(step);
+        let v = eval(&x0, &eps, t, action, &mut buf)?;
+        if v.len() != n {
+            return Err(invalid("velocity length mismatch"));
+        }
+        history.insert(0, v);
+        nodes.insert(0, t);
+        if history.len() > 3 {
+            history.pop();
+            nodes.pop();
+        }
+        let slope = if step == 0 && spec.use_rk2 {
+            for i in 0..n {
+                mid_x0[i] = state[i] - t * history[0][i];
+                mid_eps[i] = state[i] + (1.0 - t) * history[0][i];
+            }
+            let mv = eval(
+                &mid_x0,
+                &mid_eps,
+                t - (t - next) * 0.5,
+                CacheStepAction::Bypass,
+                &mut buf,
+            )?;
+            if mv.len() != n {
+                return Err(invalid("midpoint velocity length mismatch"));
+            }
+            mv
+        } else {
+            let mut acc = vec![0.0f32; n];
+            for (w, h) in adams_weights(&nodes, t, next).iter().zip(&history) {
+                for (a, &hv) in acc.iter_mut().zip(h) {
+                    *a += w * hv;
+                }
+            }
+            acc
+        };
+        for i in 0..n {
+            x0[i] = state[i] - t * slope[i];
+            eps[i] = state[i] + (1.0 - t) * slope[i];
+        }
+    }
+    x0.truncate(valid_elems);
+    x0[..locked].copy_from_slice(&reference[..locked]);
+    for row in 0..redo {
+        let blend = if redo == 1 {
+            0.0
+        } else {
+            row as f32 / (redo - 1) as f32
+        };
+        for c in 0..LATENT_DIM {
+            let i = locked + row * LATENT_DIM + c;
+            x0[i] = reference[i] + blend * (x0[i] - reference[i]);
+        }
+    }
+    if x0.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("flow solver produced non-finite latents"));
+    }
+    Ok(x0)
+}
+
+/// Standalone single-window AB3 solver shared with `voice-ace` CLI (`main.rs`).
+/// Preserves bit-exact uniform `dt = 1/N` AB3 + step-0 RK2 math for `TimeGrid::Uniform` with
+/// `use_rk2 == true`, and uses [`build_time_grid_for_spec`] + [`adams_weights`] otherwise.
+/// Passes `(x_cur, t, cache_action)` to `predict` (with [`CacheStepAction::Bypass`] on RK2 midpoint).
+pub fn solve_standalone_ab3_spec(
+    mut x: Vec<f32>,
+    spec: &FlowSolverSpec,
+    mut predict: impl FnMut(&[f32], f32, CacheStepAction) -> Result<Vec<f32>, TtsError>,
+) -> Result<Vec<f32>, TtsError> {
+    spec.validate()?;
+    let steps = spec.steps;
+    if spec.grid == TimeGrid::Uniform && spec.use_rk2 {
+        let (mut last, mut older, dt) = (Vec::new(), Vec::new(), 1.0 / (steps as f32));
+        for step in 0..steps {
+            let t = 1.0 - (step as f32) * dt;
+            let action = spec.cache_action_at(step);
+            let v = predict(&x, t, action)?;
+            if v.len() != x.len() {
+                return Err(invalid("velocity length mismatch"));
+            }
+            if step == 0 {
+                let mid: Vec<_> = x.iter().zip(&v).map(|(a, b)| a - b * (dt * 0.5)).collect();
+                let slope = predict(&mid, t - dt * 0.5, CacheStepAction::Bypass)?;
+                if slope.len() != x.len() {
+                    return Err(invalid("midpoint slope length mismatch"));
+                }
+                for (a, s) in x.iter_mut().zip(slope) {
+                    *a -= s * dt;
+                }
+            } else {
+                for j in 0..x.len() {
+                    let s = if step == 1 {
+                        (3.0 * v[j] - last[j]) / 2.0
+                    } else {
+                        (23.0 * v[j] - 16.0 * last[j] + 5.0 * older[j]) / 12.0
+                    };
+                    x[j] -= s * dt;
+                }
+            }
+            older = last;
+            last = v;
+        }
+    } else {
+        let grid = build_time_grid_for_spec(spec)?;
+        let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) =
+            (Vec::with_capacity(3), Vec::with_capacity(3));
+        for step in 0..steps {
+            let (t, next) = (grid[step], grid[step + 1]);
+            let action = spec.cache_action_at(step);
+            let v = predict(&x, t, action)?;
+            if v.len() != x.len() {
+                return Err(invalid("velocity length mismatch"));
+            }
+            history.insert(0, v);
+            nodes.insert(0, t);
+            if history.len() > 3 {
+                history.pop();
+                nodes.pop();
+            }
+            let dt = t - next;
+            if step == 0 && spec.use_rk2 {
+                let mid: Vec<_> = x
+                    .iter()
+                    .zip(&history[0])
+                    .map(|(a, b)| a - b * (dt * 0.5))
+                    .collect();
+                let slope = predict(&mid, t - dt * 0.5, CacheStepAction::Bypass)?;
+                if slope.len() != x.len() {
+                    return Err(invalid("midpoint slope length mismatch"));
+                }
+                for (a, s) in x.iter_mut().zip(slope) {
+                    *a -= s * dt;
+                }
+            } else {
+                let mut slope = vec![0.0f32; x.len()];
+                for (w, h) in adams_weights(&nodes, t, next).iter().zip(&history) {
+                    for (s, &hv) in slope.iter_mut().zip(h) {
+                        *s += w * hv;
+                    }
+                }
+                for (a, s) in x.iter_mut().zip(slope) {
+                    *a -= s * dt;
+                }
+            }
+        }
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("flow solver produced non-finite latents"));
+    }
+    Ok(x)
+}
+
 /// Solve one window with AB3 + RK2 midpoint, reference locking, right-padding, and redo crossfade.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_window_ab3(
     random: &[f32], source: &[f32], reference: &[f32], valid_frames: usize, window_frames: usize,
     redo: usize, steps: usize, cache_mode: u32, mut predict: impl FnMut(&[f32], f32, bool) -> Result<Vec<f32>, TtsError>,
 ) -> Result<Vec<f32>, TtsError> {
-    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames || steps == 0 || steps > MAX_DIT_STEPS {
-        return Err(invalid("invalid solve_window_ab3 frame/step bounds"));
-    }
-    let (n, ref_frames) = (checked_buf(window_frames, LATENT_DIM)?, reference.len() / LATENT_DIM);
-    if random.len() != n || source.len() != n || !reference.len().is_multiple_of(LATENT_DIM) || redo > ref_frames || ref_frames > valid_frames {
-        return Err(invalid("invalid solve_window_ab3 arguments"));
-    }
-    let (locked, valid_elems) = ((ref_frames - redo) * LATENT_DIM, valid_frames * LATENT_DIM);
-    let (mut x0, mut eps) = (vec![0.0f32; n], random.to_vec());
-    let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) = (Vec::with_capacity(3), Vec::with_capacity(3));
-    let (mut state, mut buf, mut mid_x0, mut mid_eps) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-    let mut eval = |a: &[f32], b: &[f32], t: f32, allow: bool, dst: &mut [f32]| {
-        for i in 0..valid_elems { dst[i] = if i < locked { (1.0 - t) * reference[i] + t * random[i] } else { (1.0 - t) * a[i] + t * b[i] }; }
-        dst[valid_elems..].copy_from_slice(&source[valid_elems..]);
-        predict(dst, t, allow)
-    };
-    let grid = build_time_grid(steps, cache_mode)?;
-    let use_rk2 = cache_mode < DIT_CACHE_POWER_GRID_NO_CACHE;
-    for step in 0..steps {
-        let (t, next) = (grid[step], grid[step + 1]);
-        for i in 0..n { state[i] = (1.0 - t) * x0[i] + t * eps[i]; }
-        let allow = should_reuse_cached_mid(cache_mode, step, steps);
-        let v = eval(&x0, &eps, t, allow, &mut buf)?;
-        if v.len() != n { return Err(invalid("velocity length mismatch")); }
-        history.insert(0, v); nodes.insert(0, t);
-        if history.len() > 3 { history.pop(); nodes.pop(); }
-        let slope = if step == 0 && use_rk2 {
-            for i in 0..n { mid_x0[i] = state[i] - t * history[0][i]; mid_eps[i] = state[i] + (1.0 - t) * history[0][i]; }
-            let mv = eval(&mid_x0, &mid_eps, t - (t - next) * 0.5, false, &mut buf)?;
-            if mv.len() != n { return Err(invalid("midpoint velocity length mismatch")); }
-            mv
-        } else {
-            let mut acc = vec![0.0f32; n];
-            for (w, h) in adams_weights(&nodes, t, next).iter().zip(&history) { for (a, &hv) in acc.iter_mut().zip(h) { *a += w * hv; } }
-            acc
-        };
-        for i in 0..n { x0[i] = state[i] - t * slope[i]; eps[i] = state[i] + (1.0 - t) * slope[i]; }
-    }
-    x0.truncate(valid_elems);
-    x0[..locked].copy_from_slice(&reference[..locked]);
-    for row in 0..redo {
-        let blend = if redo == 1 { 0.0 } else { row as f32 / (redo - 1) as f32 };
-        for c in 0..LATENT_DIM { let i = locked + row * LATENT_DIM + c; x0[i] = reference[i] + blend * (x0[i] - reference[i]); }
-    }
-    if x0.iter().any(|v| !v.is_finite()) { return Err(invalid("flow solver produced non-finite latents")); }
-    Ok(x0)
+    let spec = FlowSolverSpec::from_legacy(steps, cache_mode)?;
+    solve_window_ab3_spec(
+        random,
+        source,
+        reference,
+        valid_frames,
+        window_frames,
+        redo,
+        &spec,
+        |x_cur, t, action| {
+            let allow = matches!(action, CacheStepAction::ReuseKeep | CacheStepAction::ReuseAndRelease);
+            predict(x_cur, t, allow)
+        },
+    )
 }
 
 fn fill_window_silence(assets: &AceAssets, frames: usize) -> Result<Vec<f32>, TtsError> {
@@ -567,18 +1194,17 @@ pub(crate) fn render_flow_window(
         random[audio_len * LATENT_DIM..].copy_from_slice(&source[audio_len * LATENT_DIM..]);
     }
     let null_tok = ctx.assets.dit_null_token();
-    let mut cached_mid: Option<Vec<f32>> = None;
-    let mut taylor = TaylorSeerCache::new();
-    solve_window_ab3(
+    let solver = ctx.cfg.effective_solver()?;
+    let mut residual_cache = FlowResidualCache::new(&solver.cache);
+    solve_window_ab3_spec(
         &random,
         &source,
         reference,
         audio_len,
         frames,
         redo,
-        ctx.cfg.dit_steps,
-        ctx.cfg.dit_cache,
-        |x_cur, t, allow_cache| {
+        &solver,
+        |x_cur, t, cache_action| {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             scratch.step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
             fill_time_embed(&mut scratch.step_in[frames * LATENT_DIM..], t)?;
@@ -588,37 +1214,13 @@ pub(crate) fn render_flow_window(
                 scratch.dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
                 null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
             )?;
-            let (_h0, h1) = if ctx.cfg.dit_cache == DIT_CACHE_POWER_GRID_TAYLOR_SEER {
-                taylor.eval_dit01(
-                    scratch.dit_in,
-                    t,
-                    allow_cache,
-                    |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
-                    |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
-                )?
-            } else {
-                let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", scratch.dit_in), ("valid_mask", &valid_mask)], cancel)?;
-                let legacy_mid = ctx.cfg.dit_cache == 1 || ctx.cfg.dit_cache == 2;
-                let h1 = if legacy_mid && allow_cache {
-                    match &cached_mid {
-                        Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
-                        _ => {
-                            let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                            if y.len() != h0.len() { return Err(invalid("dit1 residual shape mismatch")); }
-                            cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                            y
-                        }
-                    }
-                } else {
-                    let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                    if legacy_mid {
-                        if y.len() != h0.len() { return Err(invalid("dit1 residual shape mismatch")); }
-                        cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                    }
-                    y
-                };
-                (h0, h1)
-            };
+            let (h1, _reused) = residual_cache.eval_dit01(
+                scratch.dit_in,
+                t,
+                cache_action,
+                |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+                |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+            )?;
             let h2 = ctx.model.run_multi(ctx.shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
             let v = ctx.model.run_multi(ctx.shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
             if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
@@ -675,7 +1277,7 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     let (pad_left, max_overlap) = (eff_text_budget - (p_len + l_len), window_overlap(frames));
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
-    let nfe_per_window = nfe_per_window(cfg.dit_steps, cfg.dit_cache)?;
+    let nfe_per_window = cfg.effective_solver()?.nfe_per_window()?;
     let total_nfe_steps = total_windows.checked_mul(nfe_per_window).ok_or_else(|| invalid("total_nfe_steps overflow"))?;
     let mut done_nfe_steps = 0usize;
     if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
@@ -955,5 +1557,249 @@ mod tests {
         ).unwrap();
         assert_eq!((nc0, nc1), (1, 1));
         assert_eq!((nh0, nh1), (vec![0.5], vec![0.75]));
+    }
+
+    #[test]
+    fn flow_residual_cache_releases_early_supports_multi_skip_and_handles_non_finite() {
+        // 1. Single skip [2] on 5 steps: buffers cleared immediately at step 2, zero wasted recording on steps 3-4.
+        let spec_single = FlowSolverSpec {
+            steps: 5,
+            grid: TimeGrid::Power { gamma: 1.4 },
+            use_rk2: false,
+            cache: FlowCachePolicy::TaylorSeerDit01 {
+                min_steps: 4,
+                skip_steps: vec![2],
+                damp_d0: 0.75,
+                damp_d1: 0.65,
+            },
+        };
+        assert_eq!(
+            (0..5).map(|s| spec_single.cache_action_at(s)).collect::<Vec<_>>(),
+            vec![
+                CacheStepAction::Record,
+                CacheStepAction::Record,
+                CacheStepAction::ReuseAndRelease,
+                CacheStepAction::Release,
+                CacheStepAction::Release,
+            ]
+        );
+        let grid5 = build_time_grid_for_spec(&spec_single).unwrap();
+        let mut cache = FlowResidualCache::new(&spec_single.cache);
+        let (mut d0_calls, mut d1_calls, mut reused_steps) = (0usize, 0usize, Vec::new());
+        for (step, &t) in grid5.iter().take(5).enumerate() {
+            let action = spec_single.cache_action_at(step);
+            let (h1, reused) = cache
+                .eval_dit01(
+                    &[1.0, 2.0],
+                    t,
+                    action,
+                    |inp| { d0_calls += 1; Ok(inp.iter().map(|&v| v + 0.5 * t).collect()) },
+                    |inp| { d1_calls += 1; Ok(inp.iter().map(|&v| v + 0.25 * t).collect()) },
+                )
+                .unwrap();
+            assert_eq!(h1.len(), 2);
+            if reused {
+                reused_steps.push(step);
+            }
+            if step <= 1 {
+                assert!(!cache.is_empty(), "must retain history before step 2");
+            } else {
+                assert!(cache.is_empty(), "must release buffers at step {step} after last skip");
+            }
+        }
+        assert_eq!(reused_steps, vec![2]);
+        assert_eq!((d0_calls, d1_calls), (4, 4));
+
+        // 2. Multi-skip [2, 4] on 6 steps keeps history until step 4, then releases immediately.
+        let spec_multi = FlowSolverSpec {
+            steps: 6,
+            grid: TimeGrid::Power { gamma: 1.5 },
+            use_rk2: false,
+            cache: FlowCachePolicy::TaylorSeerDit01 {
+                min_steps: 5,
+                skip_steps: vec![2, 4],
+                damp_d0: 0.75,
+                damp_d1: 0.65,
+            },
+        };
+        let grid6 = build_time_grid_for_spec(&spec_multi).unwrap();
+        let mut cache_multi = FlowResidualCache::new(&spec_multi.cache);
+        let (mut m0, mut m1, mut m_reused) = (0usize, 0usize, Vec::new());
+        for (step, &t) in grid6.iter().take(6).enumerate() {
+            let action = spec_multi.cache_action_at(step);
+            let (_h1, reused) = cache_multi
+                .eval_dit01(
+                    &[0.5, -0.5],
+                    t,
+                    action,
+                    |inp| { m0 += 1; Ok(inp.iter().map(|&v| v + 0.1 * t).collect()) },
+                    |inp| { m1 += 1; Ok(inp.iter().map(|&v| v + 0.2 * t).collect()) },
+                )
+                .unwrap();
+            if reused {
+                m_reused.push(step);
+            }
+            if step < 4 {
+                assert!(!cache_multi.is_empty(), "must keep history until step 4 (at step {step})");
+            } else {
+                assert!(cache_multi.is_empty(), "must clear buffers at step {step}");
+            }
+        }
+        assert_eq!(m_reused, vec![2, 4]);
+        assert_eq!((m0, m1), (4, 4));
+
+        // 3. Non-finite extrapolation falls back cleanly and clears when action=ReuseAndRelease.
+        let mut nf_cache = FlowResidualCache::new(&spec_single.cache);
+        nf_cache
+            .eval_dit01(&[0.0], 1.0, CacheStepAction::Record, |_| Ok(vec![f32::MAX]), |h| Ok(vec![h[0]]))
+            .unwrap();
+        nf_cache
+            .eval_dit01(&[0.0], 0.7, CacheStepAction::Record, |_| Ok(vec![-f32::MAX]), |h| Ok(vec![h[0]]))
+            .unwrap();
+        let (mut fc0, mut fc1) = (0usize, 0usize);
+        let (h1, reused) = nf_cache
+            .eval_dit01(
+                &[0.0],
+                0.4,
+                CacheStepAction::ReuseAndRelease,
+                |_| { fc0 += 1; Ok(vec![0.5]) },
+                |h| { fc1 += 1; Ok(vec![h[0] + 0.25]) },
+            )
+            .unwrap();
+        assert!(!reused);
+        assert_eq!((fc0, fc1), (1, 1));
+        assert_eq!(h1, vec![0.75]);
+        assert!(nf_cache.is_empty());
+
+        // 4. LegacyDit1 releases cached residual right after the final odd reuse step.
+        let spec_odd = FlowSolverSpec::from_legacy(5, 1).unwrap();
+        let mut odd_cache = FlowResidualCache::new(&spec_odd.cache);
+        let mut odd_reused = Vec::new();
+        for step in 0..5 {
+            let action = spec_odd.cache_action_at(step);
+            let (_h1, reused) = odd_cache
+                .eval_dit01(&[1.0], 1.0 - step as f32 * 0.2, action, |x| Ok(x.to_vec()), |x| Ok(vec![x[0] + 0.5]))
+                .unwrap();
+            if reused {
+                odd_reused.push(step);
+            }
+            if step >= 3 {
+                assert!(odd_cache.is_empty(), "LegacyDit1 must clear after last reuse step 3");
+            }
+        }
+        assert_eq!(odd_reused, vec![3]);
+    }
+
+    #[test]
+    fn rk2_midpoint_bypasses_and_preserves_taylorseer_history_in_both_solvers() {
+        let spec = FlowSolverSpec {
+            steps: 5,
+            grid: TimeGrid::Uniform,
+            use_rk2: true,
+            cache: FlowCachePolicy::TaylorSeerDit01 {
+                min_steps: 4,
+                skip_steps: vec![2],
+                damp_d0: 0.75,
+                damp_d1: 0.65,
+            },
+        };
+        let expected_actions = vec![
+            CacheStepAction::Record,          // step 0
+            CacheStepAction::Bypass,          // step 0 RK2 midpoint (MUST NOT clear step-0 history)
+            CacheStepAction::Record,          // step 1
+            CacheStepAction::ReuseAndRelease, // step 2 (extrapolates from step 0 & step 1, then drops)
+            CacheStepAction::Release,         // step 3
+            CacheStepAction::Release,         // step 4
+        ];
+
+        // 1. solve_window_ab3_spec
+        let (frames, n) = (4, 4 * LATENT_DIM);
+        let (random, source) = (vec![1.0f32; n], vec![0.0f32; n]);
+        let mut win_cache = FlowResidualCache::new(&spec.cache);
+        let (mut win_actions, mut win_reused, mut win_d0, mut win_d1) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        let mut win_idx = 0usize;
+        let _ = solve_window_ab3_spec(&random, &source, &[], frames, frames, 0, &spec, |inp, t, action| {
+            win_actions.push(action);
+            let (h1, reused) = win_cache.eval_dit01(
+                inp,
+                t,
+                action,
+                |x| { win_d0 += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
+                |x| { win_d1 += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
+            )?;
+            if reused {
+                win_reused.push(win_idx);
+            }
+            if action == CacheStepAction::Bypass {
+                assert!(!win_cache.is_empty(), "RK2 midpoint must preserve step-0 TaylorSeer history");
+            }
+            if win_idx >= 3 {
+                assert!(win_cache.is_empty(), "cache must be empty immediately after step 2");
+            }
+            win_idx += 1;
+            Ok(vec![h1[0] * 0.0 + 0.25; n])
+        })
+        .unwrap();
+        assert_eq!(win_actions, expected_actions);
+        assert_eq!(win_reused, vec![3], "eval index 3 is solver step 2");
+        assert_eq!((win_d0, win_d1), (5, 5), "6 total NFEs minus 1 skipped step 2");
+        assert!(win_cache.is_empty());
+
+        // 2. solve_standalone_ab3_spec
+        let mut cli_cache = FlowResidualCache::new(&spec.cache);
+        let (mut cli_actions, mut cli_reused, mut cli_d0, mut cli_d1) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        let mut cli_idx = 0usize;
+        let _ = solve_standalone_ab3_spec(vec![1.0, 2.0], &spec, |inp, t, action| {
+            cli_actions.push(action);
+            let (h1, reused) = cli_cache.eval_dit01(
+                inp,
+                t,
+                action,
+                |x| { cli_d0 += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
+                |x| { cli_d1 += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
+            )?;
+            if reused {
+                cli_reused.push(cli_idx);
+            }
+            if action == CacheStepAction::Bypass {
+                assert!(!cli_cache.is_empty(), "RK2 midpoint must preserve step-0 TaylorSeer history");
+            }
+            if cli_idx >= 3 {
+                assert!(cli_cache.is_empty(), "cache must be empty immediately after step 2");
+            }
+            cli_idx += 1;
+            Ok(vec![h1[0] * 0.0 + 0.25, h1[1] * 0.0 - 0.5])
+        })
+        .unwrap();
+        assert_eq!(cli_actions, expected_actions);
+        assert_eq!(cli_reused, vec![3]);
+        assert_eq!((cli_d0, cli_d1), (5, 5));
+        assert!(cli_cache.is_empty());
+
+        // 3. Also verify Power grid + rk2=true path inside solve_standalone_ab3_spec.
+        let power_rk2 = FlowSolverSpec {
+            grid: TimeGrid::Power { gamma: 1.4 },
+            ..spec
+        };
+        let mut p_cache = FlowResidualCache::new(&power_rk2.cache);
+        let (mut p_actions, mut p_reused) = (Vec::new(), 0usize);
+        let _ = solve_standalone_ab3_spec(vec![1.0, 2.0], &power_rk2, |inp, t, action| {
+            p_actions.push(action);
+            let (h1, reused) = p_cache.eval_dit01(
+                inp,
+                t,
+                action,
+                |x| Ok(x.iter().map(|&v| v + 0.1 * t).collect()),
+                |x| Ok(x.iter().map(|&v| v + 0.2 * t).collect()),
+            )?;
+            if reused {
+                p_reused += 1;
+            }
+            Ok(vec![h1[0] * 0.0 + 0.25, h1[1] * 0.0 - 0.5])
+        })
+        .unwrap();
+        assert_eq!(p_actions, expected_actions);
+        assert_eq!(p_reused, 1);
+        assert!(p_cache.is_empty());
     }
 }

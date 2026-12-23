@@ -375,7 +375,7 @@ impl AceMusicPipeline {
                         .max(tentative_ref.saturating_mul(2))
                         .min(prepared.target_frames);
                     let est_windows = count_remaining_windows(tentative_ref, prepared.target_frames);
-                    let nfe_per_window = match flow::nfe_per_window(cfg.dit_steps, cfg.dit_cache) {
+                    let nfe_per_window = match cfg.effective_solver().and_then(|s| s.nfe_per_window()) {
                         Ok(v) => v,
                         Err(err) => {
                             drop(lm_backend);

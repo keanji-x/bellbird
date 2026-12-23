@@ -2,7 +2,7 @@
 
 pub mod assets;
 pub mod config;
-pub use config::AceConfig;
+pub use config::{AceConfig, RenderProfile, RenderProfiles};
 
 use std::{any::Any, collections::BTreeMap, ffi::CString, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
 
@@ -826,6 +826,7 @@ mod tests {
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
             flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None,
+            render_profiles: RenderProfiles::default(), solver_override: None,
         };
         assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
         assert!(Flash::open_with_config(&bundle_tmp.0, &["front"], &cfg).is_err());

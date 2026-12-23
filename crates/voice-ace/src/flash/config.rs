@@ -196,8 +196,188 @@ pub fn expected_condition_floats(prompt_len: usize, lyrics_len: usize, frames: u
         .ok_or_else(|| invalid("condition float count overflow"))
 }
 
+/// Manifest-declared rendering tier combining LM loop depth with an orthogonal DiT solver spec.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderProfile {
+    pub loop_depth: usize,
+    pub solver: crate::flow::FlowSolverSpec,
+}
+
+impl RenderProfile {
+    pub fn validate(&self) -> Result<(), TtsError> {
+        if self.loop_depth != 1 && self.loop_depth != 2 {
+            return Err(invalid(format!(
+                "render_profile loop_depth {} must be 1 or 2",
+                self.loop_depth
+            )));
+        }
+        self.solver.validate_declared_profile()
+    }
+}
+
+/// Three semantic render profiles driven by bundle manifest `render_profiles`.
+/// Defaults match shipped `ace-v3` recipes bit-for-bit (PR #223).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderProfiles {
+    pub fast: RenderProfile,
+    pub balanced: RenderProfile,
+    pub studio: RenderProfile,
+}
+
+impl Default for RenderProfiles {
+    fn default() -> Self {
+        use crate::flow::{FlowCachePolicy, FlowSolverSpec, TimeGrid};
+        Self {
+            fast: RenderProfile {
+                loop_depth: 1,
+                solver: FlowSolverSpec {
+                    steps: 5,
+                    grid: TimeGrid::Power { gamma: 1.4 },
+                    use_rk2: false,
+                    cache: FlowCachePolicy::TaylorSeerDit01 {
+                        min_steps: 4,
+                        skip_steps: vec![2],
+                        damp_d0: 0.75,
+                        damp_d1: 0.65,
+                    },
+                },
+            },
+            balanced: RenderProfile {
+                loop_depth: 2,
+                solver: FlowSolverSpec {
+                    steps: 6,
+                    grid: TimeGrid::Power { gamma: 1.5 },
+                    use_rk2: false,
+                    cache: FlowCachePolicy::None,
+                },
+            },
+            studio: RenderProfile {
+                loop_depth: 2,
+                solver: FlowSolverSpec {
+                    steps: 15,
+                    grid: TimeGrid::Uniform,
+                    use_rk2: true,
+                    cache: FlowCachePolicy::None,
+                },
+            },
+        }
+    }
+}
+
+impl RenderProfiles {
+    pub fn get(&self, tier: crate::flow::QualityProfile) -> &RenderProfile {
+        match tier {
+            crate::flow::QualityProfile::Fast => &self.fast,
+            crate::flow::QualityProfile::Balanced => &self.balanced,
+            crate::flow::QualityProfile::Studio => &self.studio,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), TtsError> {
+        self.fast.validate()?;
+        self.balanced.validate()?;
+        self.studio.validate()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum TimeGridDto {
+    Uniform {},
+    Power { gamma: f64 },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum CachePolicyDto {
+    None {},
+    ReuseDit1Odd {},
+    ReuseDit1Interior {},
+    TaylorSeerDit01 {
+        min_steps: usize,
+        skip_steps: Vec<usize>,
+        damp_d0: f32,
+        damp_d1: f32,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenderProfileDto {
+    loop_depth: usize,
+    dit_steps: usize,
+    grid: TimeGridDto,
+    rk2: bool,
+    cache: CachePolicyDto,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenderProfilesDto {
+    #[serde(default)]
+    fast: Option<RenderProfileDto>,
+    #[serde(default)]
+    balanced: Option<RenderProfileDto>,
+    #[serde(default)]
+    studio: Option<RenderProfileDto>,
+}
+
+impl RenderProfileDto {
+    fn into_profile(self) -> Result<RenderProfile, TtsError> {
+        let grid = match self.grid {
+            TimeGridDto::Uniform {} => crate::flow::TimeGrid::Uniform,
+            TimeGridDto::Power { gamma } => crate::flow::TimeGrid::Power { gamma },
+        };
+        let cache = match self.cache {
+            CachePolicyDto::None {} => crate::flow::FlowCachePolicy::None,
+            CachePolicyDto::ReuseDit1Odd {} => crate::flow::FlowCachePolicy::ReuseDit1Odd,
+            CachePolicyDto::ReuseDit1Interior {} => crate::flow::FlowCachePolicy::ReuseDit1Interior,
+            CachePolicyDto::TaylorSeerDit01 {
+                min_steps,
+                skip_steps,
+                damp_d0,
+                damp_d1,
+            } => crate::flow::FlowCachePolicy::TaylorSeerDit01 {
+                min_steps,
+                skip_steps,
+                damp_d0,
+                damp_d1,
+            },
+        };
+        let profile = RenderProfile {
+            loop_depth: self.loop_depth,
+            solver: crate::flow::FlowSolverSpec {
+                steps: self.dit_steps,
+                grid,
+                use_rk2: self.rk2,
+                cache,
+            },
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+}
+
+fn resolve_render_profiles(dto: Option<RenderProfilesDto>) -> Result<RenderProfiles, TtsError> {
+    let mut profiles = RenderProfiles::default();
+    if let Some(d) = dto {
+        if let Some(fast) = d.fast {
+            profiles.fast = fast.into_profile()?;
+        }
+        if let Some(balanced) = d.balanced {
+            profiles.balanced = balanced.into_profile()?;
+        }
+        if let Some(studio) = d.studio {
+            profiles.studio = studio.into_profile()?;
+        }
+    }
+    profiles.validate()?;
+    Ok(profiles)
+}
+
 /// Runtime configuration for an ACE Music Flash bundle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AceConfig {
     pub target: String,
     pub capacity: usize,
@@ -221,6 +401,8 @@ pub struct AceConfig {
     pub model_fp: Option<[u8; 16]>,
     pub dspark: Option<DsparkMeta>,
     pub short_dit: Option<ShortDitMeta>,
+    pub render_profiles: RenderProfiles,
+    pub solver_override: Option<crate::flow::FlowSolverSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -247,6 +429,7 @@ struct ManifestDto {
     #[serde(default)] layout: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>,
     #[serde(default)] short_dit: Option<ShortDitMeta>,
+    #[serde(default)] render_profiles: Option<RenderProfilesDto>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -266,6 +449,7 @@ struct AceBundleMeta {
     #[serde(default)] dit_masked: bool, #[serde(default)] front_split: bool,
     #[serde(default)] include_decoder: Option<bool>, #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
+    #[serde(default)] render_profiles: Option<RenderProfilesDto>,
 }
 
 fn resolve_decoder(explicit: Option<bool>, backend: Option<&str>) -> Result<bool, TtsError> {
@@ -289,6 +473,7 @@ impl AceConfig {
             if d.compile_options.lm_max_seq.is_some_and(|m| m != b.capacity) {
                 return Err(invalid("compile_options.lm_max_seq disagrees with ace_bundle.capacity"));
             }
+            let render_profiles = resolve_render_profiles(b.render_profiles)?;
             Self {
                 target, capacity: b.capacity, frames: b.frames, prefill: b.prefill,
                 prompt_len: b.prompt_max, lyrics_len: b.lyrics_max, dit_seq: b.dit_seq,
@@ -297,6 +482,7 @@ impl AceConfig {
                 varlen: b.varlen, prompt_max: b.prompt_max, lyrics_max: b.lyrics_max,
                 text_budget: b.text_budget, dit_masked: b.dit_masked, front_split: b.front_split,
                 flat_layout: true, model_fp: fp, dspark: b.dspark, short_dit: b.short_dit,
+                render_profiles, solver_override: None,
             }
         } else {
             let dto: ManifestDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
@@ -305,6 +491,7 @@ impl AceConfig {
                 Some("nested") | None => false,
                 Some(o) => return Err(invalid(format!("unsupported bundle layout: {o:?}"))),
             };
+            let render_profiles = resolve_render_profiles(dto.render_profiles)?;
             let (p_max, l_max) = (dto.prompt_max.unwrap_or(if dto.varlen { dto.prompt_len } else { 0 }), dto.lyrics_max.unwrap_or(if dto.varlen { dto.lyrics_len } else { 0 }));
             Self {
                 target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
@@ -316,6 +503,7 @@ impl AceConfig {
                 varlen: dto.varlen, prompt_max: p_max, lyrics_max: l_max, text_budget: dto.text_budget.unwrap_or(0),
                 dit_masked: dto.dit_masked, front_split: dto.front_split, flat_layout, model_fp: None,
                 dspark: dto.dspark, short_dit: dto.short_dit,
+                render_profiles, solver_override: None,
             }
         };
         cfg.validate()?;
@@ -372,11 +560,61 @@ impl AceConfig {
         if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_steps > crate::flow::MAX_DIT_STEPS || self.dit_cache > 4 || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
         }
+        self.render_profiles.validate()?;
+        self.effective_solver()?;
         if let Some(ref ds) = self.dspark {
             ds.validate(self.capacity)?;
         }
         if let Some(ref sd) = self.short_dit {
             sd.validate(self)?;
+        }
+        Ok(())
+    }
+
+    /// Return the validated active [`FlowSolverSpec`]: `solver_override` if set, otherwise mapped
+    /// from legacy `(dit_steps, dit_cache)`.
+    pub fn effective_solver(&self) -> Result<crate::flow::FlowSolverSpec, TtsError> {
+        let spec = match &self.solver_override {
+            Some(s) => s.clone(),
+            None => crate::flow::FlowSolverSpec::from_legacy(self.dit_steps, self.dit_cache)?,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Apply an optional semantic [`QualityProfile`] from `self.render_profiles`, followed by
+    /// optional raw `(loop_depth, dit_steps, dit_cache)` overrides (which always take precedence).
+    pub fn apply_profile_and_overrides(
+        &mut self,
+        quality_profile: Option<crate::flow::QualityProfile>,
+        loop_depth: Option<usize>,
+        dit_steps: Option<usize>,
+        dit_cache: Option<u32>,
+    ) -> Result<(), TtsError> {
+        if let Some(tier) = quality_profile {
+            let prof = self.render_profiles.get(tier).clone();
+            self.loop_depth = prof.loop_depth;
+            self.dit_steps = prof.solver.steps;
+            self.solver_override = Some(prof.solver);
+        }
+        if let Some(d) = loop_depth {
+            self.loop_depth = d;
+        }
+        match (dit_steps, dit_cache) {
+            (opt_s, Some(c)) => {
+                let steps = opt_s.unwrap_or(self.dit_steps);
+                let spec = crate::flow::FlowSolverSpec::from_legacy(steps, c)?;
+                self.dit_steps = steps;
+                self.dit_cache = c;
+                self.solver_override = Some(spec);
+            }
+            (Some(s), None) => {
+                self.dit_steps = s;
+                if let Some(ref mut spec) = self.solver_override {
+                    spec.steps = s;
+                }
+            }
+            (None, None) => {}
         }
         Ok(())
     }
@@ -522,6 +760,7 @@ mod tests {
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
             flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None,
+            render_profiles: RenderProfiles::default(), solver_override: None,
         };
         assert!(bind.verify_against_assets(&assets).is_ok());
         for mutate in [
@@ -603,6 +842,109 @@ mod tests {
             v3.replace("\"text_budget\":126,\"dit_seq\":384", "\"text_budget\":126,\"dit_seq\":385"),
             // Non-varlen bundle with short_dit.text_budget must fail validation.
             r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"text_budget":12,"dit_seq":160}}"#.to_string(),
+        ] {
+            assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
+        }
+    }
+
+    #[test]
+    fn parses_validates_and_defaults_render_profiles_in_both_manifests() {
+        use crate::flow::{FlowCachePolicy, QualityProfile, TimeGrid};
+
+        // 1. Default recipes match PR #223 bit-for-bit when omitted.
+        let fp = "0123456789abcdef0123456789abcdef";
+        let old_accel = format!(
+            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16}}}}"#
+        );
+        let c_old = AceConfig::from_manifest_json(&old_accel).unwrap();
+        let rp = &c_old.render_profiles;
+        assert_eq!(rp.fast.loop_depth, 1);
+        assert_eq!(rp.fast.solver.steps, 5);
+        assert_eq!(rp.fast.solver.grid, TimeGrid::Power { gamma: 1.4 });
+        assert!(!rp.fast.solver.use_rk2);
+        assert_eq!(
+            rp.fast.solver.cache,
+            FlowCachePolicy::TaylorSeerDit01 {
+                min_steps: 4,
+                skip_steps: vec![2],
+                damp_d0: 0.75,
+                damp_d1: 0.65,
+            }
+        );
+        assert_eq!(rp.balanced.loop_depth, 2);
+        assert_eq!(rp.balanced.solver.steps, 6);
+        assert_eq!(rp.balanced.solver.grid, TimeGrid::Power { gamma: 1.5 });
+        assert!(!rp.balanced.solver.use_rk2);
+        assert_eq!(rp.balanced.solver.cache, FlowCachePolicy::None);
+        assert_eq!(rp.studio.loop_depth, 2);
+        assert_eq!(rp.studio.solver.steps, 15);
+        assert_eq!(rp.studio.solver.grid, TimeGrid::Uniform);
+        assert!(rp.studio.solver.use_rk2);
+        assert_eq!(rp.studio.solver.cache, FlowCachePolicy::None);
+
+        // 2. Partial override in accel_bundle_manifest.json keeps omitted tiers at default.
+        let custom_accel = format!(
+            r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"render_profiles":{{"fast":{{"loop_depth":1,"dit_steps":7,"grid":{{"type":"power","gamma":1.6}},"rk2":false,"cache":{{"type":"taylor_seer_dit01","min_steps":5,"skip_steps":[2,4],"damp_d0":0.8,"damp_d1":0.5}}}}}}}}}}"#
+        );
+        let c_accel = AceConfig::from_manifest_json(&custom_accel).unwrap();
+        assert_eq!(c_accel.render_profiles.get(QualityProfile::Fast).solver.steps, 7);
+        assert_eq!(
+            c_accel.render_profiles.get(QualityProfile::Fast).solver.grid,
+            TimeGrid::Power { gamma: 1.6 }
+        );
+        assert_eq!(
+            c_accel.render_profiles.get(QualityProfile::Fast).solver.cache,
+            FlowCachePolicy::TaylorSeerDit01 {
+                min_steps: 5,
+                skip_steps: vec![2, 4],
+                damp_d0: 0.8,
+                damp_d1: 0.5,
+            }
+        );
+        assert_eq!(c_accel.render_profiles.balanced, RenderProfiles::default().balanced);
+        assert_eq!(c_accel.render_profiles.studio, RenderProfiles::default().studio);
+
+        // 3. bundle_manifest.json supports custom render_profiles across all 3 tiers.
+        let custom_nested = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan","render_profiles":{"fast":{"loop_depth":2,"dit_steps":4,"grid":{"type":"power","gamma":1.2},"rk2":false,"cache":{"type":"reuse_dit1_odd"}},"balanced":{"loop_depth":1,"dit_steps":8,"grid":{"type":"uniform"},"rk2":true,"cache":{"type":"reuse_dit1_interior"}},"studio":{"loop_depth":2,"dit_steps":20,"grid":{"type":"uniform"},"rk2":true,"cache":{"type":"none"}}}}"#;
+        let c_nested = AceConfig::from_manifest_json(custom_nested).unwrap();
+        assert_eq!(c_nested.render_profiles.fast.loop_depth, 2);
+        assert_eq!(c_nested.render_profiles.fast.solver.cache, FlowCachePolicy::ReuseDit1Odd);
+        assert_eq!(c_nested.render_profiles.balanced.loop_depth, 1);
+        assert_eq!(c_nested.render_profiles.balanced.solver.cache, FlowCachePolicy::ReuseDit1Interior);
+        assert_eq!(c_nested.render_profiles.studio.solver.steps, 20);
+
+        // 4. deny_unknown_fields and invalid hyperparameters rejected strictly.
+        for bad in [
+            // Unknown tier key
+            custom_accel.replace(r#""fast":"#, r#""ultra":"#),
+            // Unknown field inside RenderProfileDto
+            custom_accel.replace(r#""rk2":false"#, r#""rk2":false,"extra":1"#),
+            // Unknown field inside grid
+            custom_accel.replace(r#""gamma":1.6"#, r#""gamma":1.6,"foo":2"#),
+            // Unknown field inside cache
+            custom_accel.replace(r#""damp_d1":0.5"#, r#""damp_d1":0.5,"bar":3"#),
+            // Invalid loop_depth
+            custom_accel.replace(r#""loop_depth":1"#, r#""loop_depth":3"#),
+            // Invalid gamma
+            custom_accel.replace(r#""gamma":1.6"#, r#""gamma":0.05"#),
+            custom_accel.replace(r#""gamma":1.6"#, r#""gamma":8.5"#),
+            // Invalid damp
+            custom_accel.replace(r#""damp_d0":0.8"#, r#""damp_d0":-0.1"#),
+            custom_accel.replace(r#""damp_d1":0.5"#, r#""damp_d1":2.1"#),
+            // Invalid skip_steps (step < 2, duplicate, empty)
+            custom_accel.replace(r#""skip_steps":[2,4]"#, r#""skip_steps":[1]"#),
+            custom_accel.replace(r#""skip_steps":[2,4]"#, r#""skip_steps":[2,2]"#),
+            custom_accel.replace(r#""skip_steps":[2,4]"#, r#""skip_steps":[]"#),
+            // Invalid min_steps
+            custom_accel.replace(r#""min_steps":5"#, r#""min_steps":2"#),
+            // Extra fields inside internally-tagged empty struct variants MUST be rejected
+            custom_nested.replace(r#"{"type":"uniform"}"#, r#"{"type":"uniform","gamma":1.5}"#),
+            custom_nested.replace(r#"{"type":"none"}"#, r#"{"type":"none","damp_d0":0.5}"#),
+            custom_nested.replace(r#"{"type":"reuse_dit1_odd"}"#, r#"{"type":"reuse_dit1_odd","extra":1}"#),
+            custom_nested.replace(r#"{"type":"reuse_dit1_interior"}"#, r#"{"type":"reuse_dit1_interior","extra":1}"#),
+            // Unreachable skip_steps (>= declared steps) and min_steps > declared steps MUST be rejected
+            custom_accel.replace(r#""dit_steps":7"#, r#""dit_steps":5"#).replace(r#""skip_steps":[2,4]"#, r#""skip_steps":[5]"#),
+            custom_accel.replace(r#""dit_steps":7"#, r#""dit_steps":3"#).replace(r#""min_steps":5"#, r#""min_steps":4"#),
         ] {
             assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
         }
