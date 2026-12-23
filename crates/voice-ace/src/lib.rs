@@ -14,7 +14,7 @@ pub mod pipeline;
 // Backward-compatible flat re-exports for downstream crates (`voice-service`, CLI, tests).
 pub use dspark::flash as dspark_flash;
 pub use flash::{
-    assets, config, load_f32, perf_hint_from_env, resolve_prefill_chunk, save_f32,
+    assets, config, perf_hint_from_env, resolve_prefill_chunk,
     select_decoder_perf_hint, select_decoder_perf_hint_with_env, select_stage_perf_hints,
     select_stage_perf_hints_with_env, select_text_perf_hint, select_text_perf_hint_with_env,
     validate_subgraph_id, wall_ms, AceConfig, Flash, RecurrentExtArgs, RecurrentVerifyInfo,
@@ -27,8 +27,8 @@ pub use flash::config::{
 };
 pub use pipeline::{
     audio, factory, flow, music, vk_decoder, AceLoadedModel, AceModelFactory, AceMusicPipeline,
-    AceMusicRunner, GeneratedSong, GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage,
-    StageTimings,
+    AceMusicRunner, AceStreamHooks, GeneratedSong, GeneratedSongInfo, MusicProgress, MusicRequest,
+    MusicStage, StageTimings,
 };
 pub use pipeline::flow::{
     FlowCachePolicy, FlowResidualCache, FlowSolverSpec, QualityProfile, TimeGrid,

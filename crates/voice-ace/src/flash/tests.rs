@@ -1,5 +1,4 @@
 use super::*;
-use crate::music;
 
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -42,16 +41,12 @@ fn flat_bundle_uses_bundle_dir_and_requires_bound_model_fp() {
 
     let cfg = AceConfig {
         target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
-        dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
-        varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
+        dit_seq: 30, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
+        varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24,
         flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None,
         render_profiles: RenderProfiles::default(), solver_override: None,
     };
     assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
-    assert!(Flash::open_with_config(&bundle_tmp.0, &["front"], &cfg).is_err());
-    let nested_cfg = AceConfig { flat_layout: false, ..cfg.clone() };
-    let req = music::LmRequest { cfg: &nested_cfg, data_dir: &bundle_tmp.0.join("missing"), out_dir: &bundle_tmp.0, seed: 1, replay_ids: None, sample_params: music::SampleParams::default() };
-    assert!(music::generate_stateful(&f_ok, &req, &CancelToken::new()).unwrap_err().to_string().contains("flat/bound"));
     assert!(Flash::open_with_dirs(&runtime_tmp.0, &bundle_tmp.0, &["front"], &cfg, &assets).is_err());
 }
 

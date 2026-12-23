@@ -6,7 +6,7 @@ pub mod istft;
 pub mod resample;
 pub mod sonic;
 
-pub use istft::{InverseStft, StreamingIstft};
+pub use istft::{InverseStft, StereoIstft, StreamingIstft, StreamingStereoIstft};
 pub use resample::StreamingResampler;
 pub use sonic::{
     f32_to_pcm16_le, f32_to_pcm16_le_with_gain_limit, is_low_energy_silence, scale_pause_ms,

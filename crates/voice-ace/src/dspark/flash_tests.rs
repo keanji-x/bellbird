@@ -136,9 +136,9 @@ fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw()
         let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
         let cfg = AceConfig {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: depth, dit_steps: 2, dit_cache: 0,
+            dit_seq: budget + 2 + frames, loop_depth: depth, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            flat_layout: true, model_fp: Some(fp),
             dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
             short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),
@@ -193,9 +193,9 @@ fn verify_block_into_reuses_buffers_across_rounds() {
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),
@@ -281,9 +281,9 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),
@@ -562,9 +562,9 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
         let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
         let cfg = AceConfig {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: depth, dit_steps: 2, dit_cache: 0,
+            dit_seq: budget + 2 + frames, loop_depth: depth, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            flat_layout: true, model_fp: Some(fp),
             dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
             short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),
@@ -738,9 +738,9 @@ fn prefix_prefill_cache_rejects_different_flash_instance() {
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),

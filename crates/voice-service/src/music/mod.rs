@@ -707,69 +707,63 @@ pub fn f32_stereo_to_pcm16_le(samples: &[f32], out: &mut Vec<u8>) {
     }
 }
 
+pub(crate) type DeferredRefFn<'a> = &'a mut dyn FnMut() -> Option<Vec<f32>>;
+pub(crate) type SliceCallback<'a> = &'a mut dyn FnMut(&[f32]);
+
+/// Streaming callbacks passed to [`MusicRunner::run_streaming`].
+#[cfg_attr(not(any(feature = "ace", test)), allow(dead_code))]
+pub(crate) struct MusicStreamHooks<'a> {
+    pub(crate) on_progress: &'a mut dyn FnMut(u8, u32, u32),
+    pub(crate) on_pcm_f32: SliceCallback<'a>,
+    pub(crate) resolve_reference: Option<DeferredRefFn<'a>>,
+    pub(crate) on_npu_released: Option<SliceCallback<'a>>,
+    pub(crate) on_decoder_mode_256: Option<&'a mut dyn FnMut(bool)>,
+}
+
+impl<'a> MusicStreamHooks<'a> {
+    pub(crate) fn new(
+        on_progress: &'a mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &'a mut dyn FnMut(&[f32]),
+    ) -> Self {
+        Self {
+            on_progress,
+            on_pcm_f32,
+            resolve_reference: None,
+            on_npu_released: None,
+            on_decoder_mode_256: None,
+        }
+    }
+
+    pub(crate) fn with_deferred_ref(
+        mut self,
+        resolve_reference: &'a mut dyn FnMut() -> Option<Vec<f32>>,
+    ) -> Self {
+        self.resolve_reference = Some(resolve_reference);
+        self
+    }
+
+    pub(crate) fn with_npu_released(mut self, on_npu_released: &'a mut dyn FnMut(&[f32])) -> Self {
+        self.on_npu_released = Some(on_npu_released);
+        self
+    }
+
+    pub(crate) fn with_decoder_mode_256(
+        mut self,
+        on_decoder_mode_256: &'a mut dyn FnMut(bool),
+    ) -> Self {
+        self.on_decoder_mode_256 = Some(on_decoder_mode_256);
+        self
+    }
+}
+
 /// Internal runner trait decoupled from `voice-ace` so `mock-backend` builds cleanly.
 pub(crate) trait MusicRunner: Send + Sync {
     fn run_streaming(
         &self,
         params: &MusicRequestParams,
-        initial_reference: Option<&[f32]>,
         cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        hooks: &mut MusicStreamHooks<'_>,
     ) -> Result<Option<RollingLatentTail>, TtsError>;
-
-    fn run_streaming_with_hooks(
-        &self,
-        params: &MusicRequestParams,
-        initial_reference: Option<&[f32]>,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-        _on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        self.run_streaming(params, initial_reference, cancel, on_progress, on_pcm_f32)
-    }
-
-    fn run_streaming_with_deferred_ref(
-        &self,
-        params: &MusicRequestParams,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        let initial = resolve_reference();
-        self.run_streaming_with_hooks(
-            params,
-            initial.as_deref(),
-            cancel,
-            on_progress,
-            on_pcm_f32,
-            on_npu_released,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn run_streaming_with_mode(
-        &self,
-        params: &MusicRequestParams,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-        _on_decoder_mode_256: &mut dyn FnMut(bool),
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        self.run_streaming_with_deferred_ref(
-            params,
-            resolve_reference,
-            cancel,
-            on_progress,
-            on_pcm_f32,
-            on_npu_released,
-        )
-    }
 
     fn warmup(
         &self,
@@ -841,84 +835,12 @@ impl MusicRunner for AceRunnerAdapter {
     fn run_streaming(
         &self,
         params: &MusicRequestParams,
-        initial_reference: Option<&[f32]>,
         cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        self.run_streaming_with_hooks(
-            params,
-            initial_reference,
-            cancel,
-            on_progress,
-            on_pcm_f32,
-            &mut |_| {},
-        )
-    }
-
-    fn run_streaming_with_hooks(
-        &self,
-        params: &MusicRequestParams,
-        initial_reference: Option<&[f32]>,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        let mut ref_buf = initial_reference.map(|s| s.to_vec());
-        self.run_streaming_with_deferred_ref(
-            params,
-            &mut || ref_buf.take(),
-            cancel,
-            on_progress,
-            on_pcm_f32,
-            on_npu_released,
-        )
-    }
-
-    fn run_streaming_with_deferred_ref(
-        &self,
-        params: &MusicRequestParams,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<Option<RollingLatentTail>, TtsError> {
-        self.run_streaming_with_mode(
-            params,
-            resolve_reference,
-            cancel,
-            on_progress,
-            on_pcm_f32,
-            on_npu_released,
-            &mut |_| {},
-        )
-    }
-
-    fn run_streaming_with_mode(
-        &self,
-        params: &MusicRequestParams,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-        on_decoder_mode_256: &mut dyn FnMut(bool),
+        hooks: &mut MusicStreamHooks<'_>,
     ) -> Result<Option<RollingLatentTail>, TtsError> {
         let window_frames = self.0.window_frames();
-        let mut validate_ref = || -> Option<Vec<f32>> {
-            let ref_lat = resolve_reference()?;
-            if !ref_lat.len().is_multiple_of(ROLLING_LATENT_DIM) || ref_lat.is_empty() {
-                return None;
-            }
-            let ref_frames = ref_lat.len() / ROLLING_LATENT_DIM;
-            if ref_frames > ROLLING_REF_FRAMES || ref_lat.iter().any(|v| !v.is_finite()) {
-                return None;
-            }
-            Some(ref_lat)
-        };
         let req = params_to_ace_request(params)?;
+        let on_progress = &mut *hooks.on_progress;
         let mut prog_cb = |p: voice_ace::MusicProgress| {
             let code = match p.stage {
                 voice_ace::MusicStage::EncodingText => MUSIC_STAGE_ENCODING_TEXT,
@@ -932,15 +854,29 @@ impl MusicRunner for AceRunnerAdapter {
                 u32::try_from(p.total).unwrap_or(u32::MAX),
             );
         };
-        let info = self.0.generate_streaming_with_mode(
-            &req,
-            cancel,
-            &mut validate_ref,
-            &mut prog_cb,
-            on_pcm_f32,
-            on_npu_released,
-            on_decoder_mode_256,
-        )?;
+        let mut ace_hooks = voice_ace::AceStreamHooks::new(&mut prog_cb, hooks.on_pcm_f32);
+        let mut validate_ref;
+        if let Some(resolve_reference) = hooks.resolve_reference.as_deref_mut() {
+            validate_ref = || -> Option<Vec<f32>> {
+                let ref_lat = resolve_reference()?;
+                if !ref_lat.len().is_multiple_of(ROLLING_LATENT_DIM) || ref_lat.is_empty() {
+                    return None;
+                }
+                let ref_frames = ref_lat.len() / ROLLING_LATENT_DIM;
+                if ref_frames > ROLLING_REF_FRAMES || ref_lat.iter().any(|v| !v.is_finite()) {
+                    return None;
+                }
+                Some(ref_lat)
+            };
+            ace_hooks.resolve_reference = Some(&mut validate_ref);
+        }
+        if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+            ace_hooks.on_npu_released = Some(cb);
+        }
+        if let Some(cb) = hooks.on_decoder_mode_256.as_deref_mut() {
+            ace_hooks.on_decoder_mode_256 = Some(cb);
+        }
+        let info = self.0.generate_streaming(&req, cancel, &mut ace_hooks)?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }

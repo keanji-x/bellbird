@@ -87,9 +87,9 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
@@ -100,7 +100,9 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
     let (mut stages, mut chunks, mut streamed) = (Vec::new(), 0usize, Vec::new());
-    let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut |p| stages.push(p), &mut |c| { chunks += 1; streamed.extend_from_slice(c); }).unwrap();
+    let mut on_prog = |p| stages.push(p);
+    let mut on_pcm = |c: &[f32]| { chunks += 1; streamed.extend_from_slice(c); };
+    let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut on_prog, &mut on_pcm)).unwrap();
     assert_eq!((info.frames, info.sample_rate, info.channels, info.total_samples), (137, ACE_SAMPLE_RATE, ACE_CHANNELS, 137 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS));
     assert!(streamed.len() == info.total_samples && chunks >= 2 && dec_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     let pos = |s| stages.iter().position(|p| p.stage == s).unwrap();
@@ -130,11 +132,13 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
 
     // Regression: cancel inside final (2nd) on_pcm_chunk returns Cancelled and omits final DecodingAudio progress.
     let (fin_tok, mut fin_chunks, mut fin_prog) = (CancelToken::new(), 0usize, Vec::new());
+    let mut on_fin_prog = |p| fin_prog.push(p);
+    let mut on_fin_pcm = |_: &[f32]| {
+        fin_chunks += 1;
+        if fin_chunks == 2 { fin_tok.cancel(); }
+    };
     assert!(matches!(
-        pipe.generate_streaming(&req, &fin_tok, &mut |p| fin_prog.push(p), &mut |_| {
-            fin_chunks += 1;
-            if fin_chunks == 2 { fin_tok.cancel(); }
-        }),
+        pipe.generate_streaming(&req, &fin_tok, &mut AceStreamHooks::new(&mut on_fin_prog, &mut on_fin_pcm)),
         Err(TtsError::Cancelled)
     ));
     assert_eq!(fin_chunks, 2);
@@ -194,9 +198,9 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -219,11 +223,12 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_30), is_background: false,
     };
     let (mut streamed, mut last_dec) = (Vec::new(), None);
+    let mut on_prog = |p: MusicProgress| if p.stage == MusicStage::DecodingAudio { last_dec = Some((p.current, p.total)); };
+    let mut on_pcm = |c: &[f32]| streamed.extend_from_slice(c);
     let info = pipe.generate_streaming(
         &req,
         &CancelToken::new(),
-        &mut |p| if p.stage == MusicStage::DecodingAudio { last_dec = Some((p.current, p.total)); },
-        &mut |c| streamed.extend_from_slice(c),
+        &mut AceStreamHooks::new(&mut on_prog, &mut on_pcm),
     ).unwrap();
     let expected_emitted = (137 - 30) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
     assert_eq!(info.frames, 137);
@@ -241,7 +246,9 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_60), is_background: false,
     };
     let mut short_pcm = Vec::new();
-    let short_info = pipe.generate_streaming(&short_req, &CancelToken::new(), &mut |_| {}, &mut |c| short_pcm.extend_from_slice(c)).unwrap();
+    let mut on_short_pcm = |c: &[f32]| short_pcm.extend_from_slice(c);
+    let mut noop_prog = |_| {};
+    let short_info = pipe.generate_streaming(&short_req, &CancelToken::new(), &mut AceStreamHooks::new(&mut noop_prog, &mut on_short_pcm)).unwrap();
     let expected_short = (50 - 25) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
     assert_eq!(short_info.frames, 50);
     assert_eq!(short_info.total_samples, expected_short);
@@ -256,7 +263,9 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_49), is_background: false,
     };
     let mut tight_pcm = Vec::new();
-    let tight_info = pipe.generate_streaming(&tight_req, &CancelToken::new(), &mut |_| {}, &mut |c| tight_pcm.extend_from_slice(c)).unwrap();
+    let mut on_tight_pcm = |c: &[f32]| tight_pcm.extend_from_slice(c);
+    let mut noop_prog = |_| {};
+    let tight_info = pipe.generate_streaming(&tight_req, &CancelToken::new(), &mut AceStreamHooks::new(&mut noop_prog, &mut on_tight_pcm)).unwrap();
     assert_eq!(tight_info.frames, 50);
     assert_eq!(tight_info.total_samples, expected_short);
     assert_eq!(tight_pcm.len(), expected_short);
@@ -282,9 +291,9 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -331,9 +340,9 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -457,9 +466,9 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 4, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 4, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -550,9 +559,9 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
         let cfg = AceConfig {
             target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps, dit_cache,
+            dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps, dit_cache,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            flat_layout: true, model_fp: Some(fp),
             dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
         };
         write_audits(&tmp.0, &cfg);
@@ -588,9 +597,9 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
     ));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 5, dit_cache: 4,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 5, dit_cache: 4,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
@@ -630,9 +639,9 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None,
         short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq, text_budget: None }), npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -747,9 +756,9 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -811,19 +820,16 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
         published_ref.clone(),
     );
     let t1 = std::thread::spawn(move || {
-        p1.generate_streaming_with_hooks(
-            &r1,
-            &CancelToken::new(),
-            &mut |_| {},
-            &mut |_| {},
-            &mut |lat| {
-                assert_eq!(lat.len(), 50 * LATENT_DIM);
-                *pub1.lock().unwrap() = Some(lat[..20 * LATENT_DIM].to_vec());
-                rel_cnt1.fetch_add(1, Ordering::SeqCst);
-                rel1.store(true, Ordering::Release);
-            },
-        )
-        .unwrap()
+        let mut noop_prog = |_| {};
+        let mut noop_pcm = |_: &[f32]| {};
+        let mut on_rel = |lat: &[f32]| {
+            assert_eq!(lat.len(), 50 * LATENT_DIM);
+            *pub1.lock().unwrap() = Some(lat[..20 * LATENT_DIM].to_vec());
+            rel_cnt1.fetch_add(1, Ordering::SeqCst);
+            rel1.store(true, Ordering::Release);
+        };
+        let mut hooks = AceStreamHooks::new(&mut noop_prog, &mut noop_pcm).with_npu_released(&mut on_rel);
+        p1.generate_streaming(&r1, &CancelToken::new(), &mut hooks).unwrap()
     });
 
     // Wait until Stream 1 has released NPU and entered GPU decode.
@@ -844,24 +850,23 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     );
     let t2 = std::thread::spawn(move || {
         let mut saw_ref = false;
-        let info = p2.generate_streaming_with_deferred_ref(
-            &r2,
-            &CancelToken::new(),
-            &mut || {
-                let r = pub2.lock().unwrap().clone();
-                saw_ref = r.is_some();
-                r
-            },
-            &mut |_| {},
-            &mut |_| {},
-            &mut |_| {
-                if !s1_done_c.load(Ordering::SeqCst) {
-                    ov_c.store(true, Ordering::SeqCst);
-                }
-                s2_gate.open();
-            },
-        )
-        .unwrap();
+        let mut resolve_ref = || {
+            let r = pub2.lock().unwrap().clone();
+            saw_ref = r.is_some();
+            r
+        };
+        let mut noop_prog = |_| {};
+        let mut noop_pcm = |_: &[f32]| {};
+        let mut on_rel = |_: &[f32]| {
+            if !s1_done_c.load(Ordering::SeqCst) {
+                ov_c.store(true, Ordering::SeqCst);
+            }
+            s2_gate.open();
+        };
+        let mut hooks = AceStreamHooks::new(&mut noop_prog, &mut noop_pcm)
+            .with_deferred_ref(&mut resolve_ref)
+            .with_npu_released(&mut on_rel);
+        let info = p2.generate_streaming(&r2, &CancelToken::new(), &mut hooks).unwrap();
         assert!(saw_ref, "deferred_ref must observe stream 1 published anchor");
         info
     });
@@ -875,19 +880,19 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     // Same-thread reentrancy inside BOTH on_npu_released AND GPU-drain on_pcm_chunk fails fast!
     let mut reenter_rel_err = String::new();
     let mut reenter_pcm_err = String::new();
-    let res = pipe.generate_streaming_with_hooks(
-        &req,
-        &CancelToken::new(),
-        &mut |_| {},
-        &mut |_| {
+    let res = {
+        let mut noop_prog = |_| {};
+        let mut on_pcm = |_: &[f32]| {
             if reenter_pcm_err.is_empty() {
                 reenter_pcm_err = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err().to_string();
             }
-        },
-        &mut |_| {
+        };
+        let mut on_rel = |_: &[f32]| {
             reenter_rel_err = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err().to_string();
-        },
-    );
+        };
+        let mut hooks = AceStreamHooks::new(&mut noop_prog, &mut on_pcm).with_npu_released(&mut on_rel);
+        pipe.generate_streaming(&req, &CancelToken::new(), &mut hooks)
+    };
     assert!(res.is_ok());
     assert!(reenter_rel_err.contains("already in progress"), "on_npu_released reenter: {reenter_rel_err}");
     assert!(reenter_pcm_err.contains("already in progress"), "on_pcm_chunk reenter: {reenter_pcm_err}");
@@ -904,7 +909,9 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     let pipe_wait = pipe.clone();
     let req_wait = req;
     let wait_err = std::thread::spawn(move || {
-        pipe_wait.generate_streaming(&req_wait, &cancel_tok, &mut |_| {}, &mut |_| {})
+        let mut noop_prog = |_| {};
+        let mut noop_pcm = |_: &[f32]| {};
+        pipe_wait.generate_streaming(&req_wait, &cancel_tok, &mut AceStreamHooks::new(&mut noop_prog, &mut noop_pcm))
     })
     .join()
     .unwrap()
@@ -925,9 +932,9 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -974,22 +981,20 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
     };
     let mut release_events = Vec::new();
     let last_flow_prog = Cell::new(None);
-    let info = pipe.generate_streaming_with_hooks(
-        &req,
-        &CancelToken::new(),
-        &mut |p| {
-            if p.stage == MusicStage::RenderingFlow {
-                last_flow_prog.set(Some((p.current, p.total)));
-            }
-        },
-        &mut |_| {},
-        &mut |lat| {
-            // on_npu_released runs after all DiT windows finished and FLOW_SHARDS are parked,
-            // while npu_guard is still held so waiters cannot wake before publication completes.
-            let gate_held = pipe.npu_gate.is_held();
-            release_events.push((lat.len(), tail_calls.load(Ordering::SeqCst), last_flow_prog.get(), gate_held));
-        },
-    ).unwrap();
+    let mut on_prog = |p: MusicProgress| {
+        if p.stage == MusicStage::RenderingFlow {
+            last_flow_prog.set(Some((p.current, p.total)));
+        }
+    };
+    let mut noop_pcm = |_: &[f32]| {};
+    let mut on_rel = |lat: &[f32]| {
+        // on_npu_released runs after all DiT windows finished and FLOW_SHARDS are parked,
+        // while npu_guard is still held so waiters cannot wake before publication completes.
+        let gate_held = pipe.npu_gate.is_held();
+        release_events.push((lat.len(), tail_calls.load(Ordering::SeqCst), last_flow_prog.get(), gate_held));
+    };
+    let mut hooks = AceStreamHooks::new(&mut on_prog, &mut noop_pcm).with_npu_released(&mut on_rel);
+    let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut hooks).unwrap();
     assert_eq!(info.frames, 137);
     assert_eq!(release_events.len(), 1);
     let (lat_len, tails, flow_prog, gate_held) = release_events[0];
@@ -1009,9 +1014,9 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -1110,9 +1115,9 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
     ));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta {
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
@@ -1264,11 +1269,12 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
         }),
     );
     let mut stream_pcm = Vec::new();
+    let mut noop_prog = |_| {};
+    let mut on_pcm = |c: &[f32]| stream_pcm.extend_from_slice(c);
     let stream_info = stream_pipe.generate_streaming(
         &req,
         &CancelToken::new(),
-        &mut |_| {},
-        &mut |c| stream_pcm.extend_from_slice(c),
+        &mut AceStreamHooks::new(&mut noop_prog, &mut on_pcm),
     ).unwrap();
     assert_eq!(stream_info.frames, 180);
     assert_eq!(stream_pcm.len(), 180 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
@@ -1300,9 +1306,9 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None,
         short_dit: Some(crate::config::ShortDitMeta { frames, dit_seq: short_seq, text_budget: Some(short_tb) }), npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -1434,9 +1440,9 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let live_a = Arc::new(AtomicUsize::new(0));
@@ -1458,19 +1464,19 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
     // A -> park -> B -> park -> A
-    owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {}).unwrap();
+    owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut |_| {}, &mut |_| {})).unwrap();
     assert!(live_a.load(Ordering::SeqCst) > 0);
     owner_a.park_npu().unwrap();
     assert_eq!(owner_a.residency(), ResidencyState::Parked);
     assert_eq!(live_a.load(Ordering::SeqCst), 0);
 
-    owner_b.pipeline().generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {}).unwrap();
+    owner_b.pipeline().generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut |_| {}, &mut |_| {})).unwrap();
     assert!(live_b.load(Ordering::SeqCst) > 0);
     owner_b.park_npu().unwrap();
     assert_eq!(live_b.load(Ordering::SeqCst), 0);
 
     owner_a.activate_npu().unwrap();
-    owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {}).unwrap();
+    owner_a.pipeline().generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut |_| {}, &mut |_| {})).unwrap();
     assert!(live_a.load(Ordering::SeqCst) > 0);
     owner_a.park_npu().unwrap();
     assert_eq!(live_a.load(Ordering::SeqCst), 0);
@@ -1525,9 +1531,9 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |c: &str| MusicRequest {
@@ -1597,9 +1603,9 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -1670,9 +1676,9 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
     ));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
@@ -1796,11 +1802,13 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         Arc::new(NotifyDec(gate)),
     );
     let drained_cb = drained_before_window_end.clone();
-    let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut |_| {}, &mut |_| {
+    let mut noop_prog = |_| {};
+    let mut on_pcm = |_: &[f32]| {
         if !hit_last_pos.load(Ordering::SeqCst) {
             drained_cb.store(true, Ordering::SeqCst);
         }
-    }).unwrap();
+    };
+    let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut noop_prog, &mut on_pcm)).unwrap();
     assert_eq!(info.frames, 180);
     assert!(
         drained_before_window_end.load(Ordering::SeqCst),
@@ -1871,9 +1879,9 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     ));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
@@ -2017,9 +2025,9 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
     ));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
@@ -2077,9 +2085,9 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -2215,9 +2223,9 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -2387,9 +2395,9 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -2532,9 +2540,9 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |caption: &str| MusicRequest {
@@ -3197,9 +3205,9 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
     ));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta {
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
@@ -3309,7 +3317,6 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         prompt_len: pmax,
         lyrics_len: lmax,
         dit_seq: budget + 2 + frames,
-        include_decoder: false,
         loop_depth: 2,
         dit_steps: 15,
         dit_cache: 0,
@@ -3318,8 +3325,6 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         prompt_max: pmax,
         lyrics_max: lmax,
         text_budget: budget,
-        dit_masked: true,
-        front_split: true,
         flat_layout: true,
         model_fp: Some(fp),
         dspark: None,
@@ -3621,9 +3626,9 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };
@@ -3800,9 +3805,9 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -3843,24 +3848,23 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     // 2. Generation keeps NPU held until AFTER last dec_tail call completes and never flags 256f Vulkan!
     let mut pcm = Vec::new();
     let mut saw_mode_256 = false;
-    let info = pipe
-        .generate_streaming_with_mode(
-            &req,
-            &CancelToken::new(),
-            &mut || None,
-            &mut |_| {},
-            &mut |c| pcm.extend_from_slice(c),
-            &mut |_| {
-                released.store(true, std::sync::atomic::Ordering::SeqCst);
-                events.lock().unwrap().push("on_npu_released".into());
-            },
-            &mut |is_256| {
-                if is_256 {
-                    saw_mode_256 = true;
-                }
-            },
-        )
-        .unwrap();
+    let info = {
+        let mut noop_prog = |_| {};
+        let mut on_pcm = |c: &[f32]| pcm.extend_from_slice(c);
+        let mut on_rel = |_: &[f32]| {
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            events.lock().unwrap().push("on_npu_released".into());
+        };
+        let mut on_mode = |is_256: bool| {
+            if is_256 {
+                saw_mode_256 = true;
+            }
+        };
+        let mut hooks = AceStreamHooks::new(&mut noop_prog, &mut on_pcm)
+            .with_npu_released(&mut on_rel)
+            .with_decoder_mode_256(&mut on_mode);
+        pipe.generate_streaming(&req, &CancelToken::new(), &mut hooks).unwrap()
+    };
     assert!(!saw_mode_256, "NPU vocoder must never signal Vulkan F=256 mode");
     assert_eq!(pcm.len(), info.frames * 1920 * 2);
     let ev = events.lock().unwrap().clone();
@@ -4017,9 +4021,9 @@ fn triple_residency_fallback_avoids_thrash_and_park_resets_flags() {
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -4091,9 +4095,9 @@ fn ace_loaded_model_reports_live_residency_and_footprint() {
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -4154,9 +4158,9 @@ fn park_resident_npu_fails_busy_while_gpu_gate_held() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -4199,9 +4203,9 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
         target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
         npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);

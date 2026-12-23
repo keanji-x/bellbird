@@ -1,7 +1,6 @@
 //! 48 kHz stereo iSTFT, sliding-window latent decoder with raised-cosine crossfade, and WAV writer.
 
-use std::{f64::consts::{PI, TAU}, io::Write, path::Path, sync::Arc};
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use std::{f64::consts::PI, io::Write, path::Path, sync::Arc};
 use voice_contract::{CancelToken, TtsError};
 use crate::{config::LATENT_DIM, invalid};
 
@@ -26,7 +25,6 @@ pub const DECODER_CHUNK_FRAMES_PCM: usize = ACE_STFT_STEPS * ACE_STFT_HOP;
 pub const DECODER_CHUNK_FRAMES_PCM_256: usize = ACE_STFT_STEPS_256 * ACE_STFT_HOP;
 pub const DECODER_CHUNK_INTERLEAVED_FLOATS: usize = DECODER_CHUNK_FRAMES_PCM * ACE_CHANNELS;
 pub const DECODER_CHUNK_INTERLEAVED_FLOATS_256: usize = DECODER_CHUNK_FRAMES_PCM_256 * ACE_CHANNELS;
-const CENTER_CROP_OFFSET: usize = ACE_STFT_N / 2;
 const SAMPLES_PER_LATENT_F32: usize = ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
 
 /// Trait implemented by an ACE latent-to-STFT decoder (`libvk_ace_decoder.so` or mock).
@@ -46,13 +44,7 @@ pub trait LatentDecoder: Send + Sync {
 }
 
 /// Center-cropped 48 kHz stereo iSTFT matching upstream `synthesis.h` (`N=4096, hop=480`, Hann).
-pub struct StereoIstft {
-    stft_steps: usize,
-    half_fft: Arc<dyn Fft<f32>>,
-    twiddles: Vec<Complex<f32>>,
-    window: Vec<f32>,
-    inv_n_norm: Vec<f32>,
-}
+pub struct StereoIstft(voice_dsp::StereoIstft);
 
 impl Default for StereoIstft { fn default() -> Self { Self::new() } }
 
@@ -66,98 +58,20 @@ impl StereoIstft {
     }
 
     fn new_with_steps(stft_steps: usize) -> Self {
-        let half = ACE_STFT_N / 2;
-        let ola_len = (stft_steps - 1) * ACE_STFT_HOP + ACE_STFT_N;
-        let chunk_frames_pcm = stft_steps * ACE_STFT_HOP;
-        let twiddles = (0..half).map(|k| {
-            let (s, c) = (TAU * (k as f64) / (ACE_STFT_N as f64)).sin_cos();
-            Complex::new(-s as f32, c as f32) // i * exp(+i * 2*pi*k / N)
-        }).collect();
-        let window: Vec<f32> = (0..ACE_STFT_N)
-            .map(|i| (0.5 - 0.5 * (TAU * (i as f64) / (ACE_STFT_N as f64)).cos()) as f32).collect();
-        let mut norm = vec![0.0f64; ola_len];
-        for t in 0..stft_steps {
-            for (i, &w) in window.iter().enumerate() { norm[t * ACE_STFT_HOP + i] += (w as f64) * (w as f64); }
-        }
-        let inv_n_norm = (0..chunk_frames_pcm)
-            .map(|s| (1.0 / ((ACE_STFT_N as f64) * norm[s + CENTER_CROP_OFFSET])) as f32).collect();
-        Self { stft_steps, half_fft: FftPlanner::new().plan_fft_inverse(half), twiddles, window, inv_n_norm }
+        Self(voice_dsp::StereoIstft::new(ACE_STFT_N, ACE_STFT_HOP, stft_steps))
     }
 
     pub fn stft_steps(&self) -> usize {
-        self.stft_steps
-    }
-
-    fn half_ifft_frame(
-        half_fft: &dyn Fft<f32>,
-        twiddles: &[Complex<f32>],
-        re_row: &[f32],
-        im_row: &[f32],
-        bins: &mut [Complex<f32>],
-        z: &mut [Complex<f32>],
-        scratch: &mut [Complex<f32>],
-    ) {
-        let half = ACE_STFT_N / 2;
-        for k in 0..ACE_STFT_BINS { bins[k] = Complex::new(re_row[k], im_row[k]); }
-        bins[0].im = 0.0;
-        bins[half] = Complex::new(0.0, 0.0);
-        for k in 0..half {
-            let (xk, xm_conj) = (bins[k], bins[half - k].conj());
-            z[k] = (xk + xm_conj) + twiddles[k] * (xk - xm_conj);
-        }
-        half_fft.process_with_scratch(z, scratch);
+        self.0.stft_steps()
     }
 
     /// Invert `[2, 2, stft_steps, 2048]` complex STFT into interleaved stereo `[L0, R0, ...]`.
     pub fn decode_into(&self, spectrum: &[f32], out_interleaved: &mut [f32]) -> Result<(), TtsError> {
-        let expected_spec = ACE_CHANNELS * 2 * self.stft_steps * ACE_STFT_BINS;
-        let chunk_frames_pcm = self.stft_steps * ACE_STFT_HOP;
-        let expected_out = chunk_frames_pcm * ACE_CHANNELS;
-        if spectrum.len() != expected_spec || out_interleaved.len() != expected_out {
-            return Err(invalid("StereoIstft spectrum/output length mismatch"));
-        }
-        if spectrum.iter().any(|v| !v.is_finite()) { return Err(invalid("non-finite value in STFT spectrum")); }
-        let half = ACE_STFT_N / 2;
-        let plane = self.stft_steps * ACE_STFT_BINS;
-        let ola_len = (self.stft_steps - 1) * ACE_STFT_HOP + ACE_STFT_N;
-        let mut z = vec![Complex::new(0.0f32, 0.0f32); half];
-        let mut scratch = vec![Complex::new(0.0f32, 0.0f32); self.half_fft.get_inplace_scratch_len()];
-        let (mut acc, mut bins) = (vec![0.0f32; ola_len], vec![Complex::new(0.0f32, 0.0f32); half + 1]);
-        for ch in 0..ACE_CHANNELS {
-            acc.fill(0.0);
-            let ch_base = ch * 2 * plane;
-            let (re_plane, im_plane) = (&spectrum[ch_base..ch_base + plane], &spectrum[ch_base + plane..ch_base + 2 * plane]);
-            for t in 0..self.stft_steps {
-                let row = t * ACE_STFT_BINS;
-                Self::half_ifft_frame(
-                    &*self.half_fft,
-                    &self.twiddles,
-                    &re_plane[row..row + ACE_STFT_BINS],
-                    &im_plane[row..row + ACE_STFT_BINS],
-                    &mut bins,
-                    &mut z,
-                    &mut scratch,
-                );
-                let out_base = t * ACE_STFT_HOP;
-                for (m, &val) in z.iter().enumerate() {
-                    let j = 2 * m;
-                    acc[out_base + j] += val.re * self.window[j];
-                    acc[out_base + j + 1] += val.im * self.window[j + 1];
-                }
-            }
-            for s in 0..chunk_frames_pcm {
-                let sample = acc[s + CENTER_CROP_OFFSET] * self.inv_n_norm[s];
-                if !sample.is_finite() { return Err(invalid("iSTFT produced non-finite sample")); }
-                out_interleaved[s * ACE_CHANNELS + ch] = sample;
-            }
-        }
-        Ok(())
+        self.0.decode_into(spectrum, out_interleaved)
     }
 
     pub fn decode(&self, spectrum: &[f32]) -> Result<Vec<f32>, TtsError> {
-        let mut out = vec![0.0f32; self.stft_steps * ACE_STFT_HOP * ACE_CHANNELS];
-        self.decode_into(spectrum, &mut out)?;
-        Ok(out)
+        self.0.decode(spectrum)
     }
 }
 
@@ -165,23 +79,7 @@ impl StereoIstft {
 ///
 /// Produces mathematically identical output (`< 1e-6` max abs) to batch [`StereoIstft`]
 /// across arbitrary STFT tile boundaries while carrying only `N` overlap samples across tiles.
-pub struct StreamingStereoIstft {
-    half_fft: Arc<dyn Fft<f32>>,
-    twiddles: Vec<Complex<f32>>,
-    window: Vec<f32>,
-    window_sq: Vec<f64>,
-    acc_l: Vec<f32>,
-    acc_r: Vec<f32>,
-    norm: Vec<f64>,
-    z: Vec<Complex<f32>>,
-    scratch: Vec<Complex<f32>>,
-    bins: Vec<Complex<f32>>,
-    base_pos: usize,
-    next_emit_pos: usize,
-    total_frames: usize,
-    emitted_frames: usize,
-    finished: bool,
-}
+pub struct StreamingStereoIstft(voice_dsp::StreamingStereoIstft);
 
 impl Default for StreamingStereoIstft {
     fn default() -> Self {
@@ -191,37 +89,11 @@ impl Default for StreamingStereoIstft {
 
 impl StreamingStereoIstft {
     pub fn new() -> Self {
-        let half = ACE_STFT_N / 2;
-        let twiddles = (0..half).map(|k| {
-            let (s, c) = (TAU * (k as f64) / (ACE_STFT_N as f64)).sin_cos();
-            Complex::new(-s as f32, c as f32)
-        }).collect();
-        let window: Vec<f32> = (0..ACE_STFT_N)
-            .map(|i| (0.5 - 0.5 * (TAU * (i as f64) / (ACE_STFT_N as f64)).cos()) as f32).collect();
-        let window_sq: Vec<f64> = window.iter().map(|&w| (w as f64) * (w as f64)).collect();
-        let half_fft = FftPlanner::new().plan_fft_inverse(half);
-        let scratch = vec![Complex::new(0.0f32, 0.0f32); half_fft.get_inplace_scratch_len()];
-        Self {
-            half_fft,
-            twiddles,
-            window,
-            window_sq,
-            acc_l: Vec::new(),
-            acc_r: Vec::new(),
-            norm: Vec::new(),
-            z: vec![Complex::new(0.0f32, 0.0f32); half],
-            scratch,
-            bins: vec![Complex::new(0.0f32, 0.0f32); half + 1],
-            base_pos: 0,
-            next_emit_pos: CENTER_CROP_OFFSET,
-            total_frames: 0,
-            emitted_frames: 0,
-            finished: false,
-        }
+        Self(voice_dsp::StreamingStereoIstft::new(ACE_STFT_N, ACE_STFT_HOP))
     }
 
-    pub fn emitted_frames(&self) -> usize { self.emitted_frames }
-    pub fn emitted_samples(&self) -> usize { self.emitted_frames * ACE_CHANNELS }
+    pub fn emitted_frames(&self) -> usize { self.0.emitted_frames() }
+    pub fn emitted_samples(&self) -> usize { self.0.emitted_samples() }
 
     /// Push a contiguous `[2, 2, t_frames, 2048]` stereo complex STFT chunk (`[ch][re/im][t][f]`)
     /// and emit all newly finalized interleaved stereo 48 kHz PCM samples.
@@ -232,149 +104,7 @@ impl StreamingStereoIstft {
         is_final: bool,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
-        if self.finished {
-            return Ok(());
-        }
-        let plane = t_frames
-            .checked_mul(ACE_STFT_BINS)
-            .ok_or_else(|| invalid("StreamingStereoIstft plane overflow"))?;
-        let expected_len = plane
-            .checked_mul(ACE_CHANNELS * 2)
-            .ok_or_else(|| invalid("StreamingStereoIstft spectrum overflow"))?;
-        if spectrum.len() != expected_len {
-            return Err(invalid(format!(
-                "StreamingStereoIstft spectrum len {} != expected {expected_len} for t_frames={t_frames}",
-                spectrum.len()
-            )));
-        }
-        if t_frames == 0 {
-            if !is_final {
-                return Ok(());
-            }
-            if self.total_frames == 0 {
-                return Err(invalid("cannot finalize StreamingStereoIstft with 0 STFT frames"));
-            }
-        } else if spectrum.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("non-finite value in STFT spectrum"));
-        }
-
-        let new_total = self
-            .total_frames
-            .checked_add(t_frames)
-            .ok_or_else(|| invalid("StreamingStereoIstft frame count overflow"))?;
-        let write_start_global = self
-            .total_frames
-            .checked_mul(ACE_STFT_HOP)
-            .ok_or_else(|| invalid("StreamingStereoIstft sample offset overflow"))?;
-        let write_base = write_start_global
-            .checked_sub(self.base_pos)
-            .ok_or_else(|| invalid("StreamingStereoIstft base_pos overtook write position"))?;
-
-        if t_frames > 0 {
-            let need_len = write_base
-                .checked_add(t_frames.checked_mul(ACE_STFT_HOP).ok_or_else(|| invalid("OLA len overflow"))?)
-                .and_then(|v| v.checked_add(ACE_STFT_N - ACE_STFT_HOP))
-                .ok_or_else(|| invalid("StreamingStereoIstft OLA buffer overflow"))?;
-            if self.acc_l.len() < need_len {
-                self.acc_l.resize(need_len, 0.0);
-                self.acc_r.resize(need_len, 0.0);
-                self.norm.resize(need_len, 0.0);
-            }
-            let (l_re, l_im) = (&spectrum[..plane], &spectrum[plane..2 * plane]);
-            let (r_re, r_im) = (&spectrum[2 * plane..3 * plane], &spectrum[3 * plane..4 * plane]);
-            for t in 0..t_frames {
-                let row = t * ACE_STFT_BINS;
-                let out_base = write_base + t * ACE_STFT_HOP;
-                for (i, &wsq) in self.window_sq.iter().enumerate() {
-                    self.norm[out_base + i] += wsq;
-                }
-                StereoIstft::half_ifft_frame(
-                    &*self.half_fft,
-                    &self.twiddles,
-                    &l_re[row..row + ACE_STFT_BINS],
-                    &l_im[row..row + ACE_STFT_BINS],
-                    &mut self.bins,
-                    &mut self.z,
-                    &mut self.scratch,
-                );
-                for (m, &val) in self.z.iter().enumerate() {
-                    let j = 2 * m;
-                    self.acc_l[out_base + j] += val.re * self.window[j];
-                    self.acc_l[out_base + j + 1] += val.im * self.window[j + 1];
-                }
-                StereoIstft::half_ifft_frame(
-                    &*self.half_fft,
-                    &self.twiddles,
-                    &r_re[row..row + ACE_STFT_BINS],
-                    &r_im[row..row + ACE_STFT_BINS],
-                    &mut self.bins,
-                    &mut self.z,
-                    &mut self.scratch,
-                );
-                for (m, &val) in self.z.iter().enumerate() {
-                    let j = 2 * m;
-                    self.acc_r[out_base + j] += val.re * self.window[j];
-                    self.acc_r[out_base + j + 1] += val.im * self.window[j + 1];
-                }
-            }
-        }
-        self.total_frames = new_total;
-
-        let new_write_global = new_total
-            .checked_mul(ACE_STFT_HOP)
-            .ok_or_else(|| invalid("StreamingStereoIstft write offset overflow"))?;
-        let ready_end = if is_final {
-            new_write_global
-                .checked_add(CENTER_CROP_OFFSET)
-                .ok_or_else(|| invalid("StreamingStereoIstft final offset overflow"))?
-        } else {
-            new_write_global
-        };
-        if ready_end > self.next_emit_pos {
-            let count = ready_end - self.next_emit_pos;
-            let emit_local_start = self
-                .next_emit_pos
-                .checked_sub(self.base_pos)
-                .ok_or_else(|| invalid("StreamingStereoIstft emit offset underflow"))?;
-            let mut out = Vec::with_capacity(count * ACE_CHANNELS);
-            for i in 0..count {
-                let local = emit_local_start + i;
-                let n = self.norm[local];
-                if n <= 0.0 || !n.is_finite() {
-                    return Err(invalid("StreamingStereoIstft invalid normalization weight"));
-                }
-                let inv = (1.0 / ((ACE_STFT_N as f64) * n)) as f32;
-                let l = self.acc_l[local] * inv;
-                let r = self.acc_r[local] * inv;
-                if !l.is_finite() || !r.is_finite() {
-                    return Err(invalid("StreamingStereoIstft produced non-finite sample"));
-                }
-                out.push(l);
-                out.push(r);
-            }
-            self.next_emit_pos = ready_end;
-            self.emitted_frames += count;
-            on_pcm_chunk(&out);
-        }
-
-        if is_final {
-            self.acc_l.clear();
-            self.acc_r.clear();
-            self.norm.clear();
-            self.finished = true;
-            return Ok(());
-        }
-
-        let safe_drop = (new_write_global.saturating_sub(self.base_pos))
-            .min(self.next_emit_pos.saturating_sub(self.base_pos));
-        if safe_drop > 0 {
-            let drop_n = safe_drop.min(self.acc_l.len());
-            self.acc_l.drain(0..drop_n);
-            self.acc_r.drain(0..drop_n);
-            self.norm.drain(0..drop_n);
-            self.base_pos += drop_n;
-        }
-        Ok(())
+        self.0.push_stft_frames(spectrum, t_frames, is_final, on_pcm_chunk)
     }
 }
 
@@ -579,7 +309,10 @@ pub fn write_stereo_wav_i16(path: &Path, pcm_stereo: &[f32]) -> Result<(), TtsEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::TAU;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const CENTER_CROP_OFFSET: usize = ACE_STFT_N / 2;
 
     fn naive_ifft(re: &[f32], im: &[f32]) -> Vec<f64> {
         (0..ACE_STFT_N).map(|idx| {
