@@ -1064,7 +1064,7 @@ class BbpackInstallerTest {
             val packId = "voxcpm2-race-$i"
             val packDir = File(modelsDir, packId).apply { mkdirs() }
             // Populate a multi-file, nested-directory pack to widen the concurrent delete window.
-            for (sub in listOf("accel/qnn", "voices/sub", "prosody")) {
+            for (sub in listOf("accel/qnn", "voices/sub")) {
                 val d = File(packDir, sub).apply { mkdirs() }
                 for (f in 0 until 8) {
                     File(d, "blob_$f.bin").writeBytes(ByteArray(256) { (f + i).toByte() })

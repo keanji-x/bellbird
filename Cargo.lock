@@ -604,20 +604,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "voice-prosody"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "voice-contract",
- "voice-hal",
- "voice-models",
- "voice-nn",
- "voice-runtime",
- "voice-tokenizer",
-]
-
-[[package]]
 name = "voice-runtime"
 version = "0.1.0"
 dependencies = [
@@ -643,7 +629,6 @@ dependencies = [
  "voice-hal",
  "voice-ming",
  "voice-models",
- "voice-prosody",
  "voice-runtime",
  "voice-voxcpm",
 ]

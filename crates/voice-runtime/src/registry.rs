@@ -109,7 +109,7 @@ impl ModelHandle {
 
 /// Thin lifecycle-only trait implemented by every runtime-managed model.
 ///
-/// Inference I/O MUST live on modality-specific traits (e.g. `VoicePipeline`, `ProsodyDirector`),
+/// Inference I/O MUST live on modality-specific traits (e.g. `VoicePipeline`, `MusicPipeline`),
 /// accessed via [`EngineRuntime::get_typed`].
 pub trait LoadedModel: Send + Sync + Any {
     fn model_id(&self) -> &str;
@@ -1318,7 +1318,7 @@ mod tests {
         let co_tok = rt
             .register_protected(Arc::new(FakeModel::new(
                 "co_proxy",
-                "prosody_lm",
+                "co_resident_aux",
                 NpuPolicy::CoResident,
             )))
             .unwrap();

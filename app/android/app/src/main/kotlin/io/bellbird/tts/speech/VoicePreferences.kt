@@ -20,10 +20,6 @@ object VoicePreferences {
     private const val KEY_SPEECH_RATE = "speech_rate"
     private const val KEY_DEFAULT_STYLE_PRESET_ID = "default_style_preset_id"
     private const val KEY_CUSTOM_STYLE_PRESETS_JSON = "custom_style_presets_json"
-    private const val KEY_PROSODY_MODE = "prosody_mode"
-    private const val KEY_PROSODY_INTENSITY = "prosody_intensity"
-    private const val KEY_PROSODY_MODEL_PATH = "prosody_model_path"
-    private const val KEY_BUNDLED_PROSODY_SEEDED_STAMP = "bundled_prosody_seeded_stamp"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
     private const val KEY_LAST_SUPPORTED_LANGUAGES_CSV = "last_supported_languages_csv"
     private const val KEY_PREFERRED_LOCAL_MODEL = "preferred_local_model"
@@ -40,14 +36,6 @@ object VoicePreferences {
     const val APP_LANGUAGE_ZH = "zh"
     const val APP_LANGUAGE_TH = "th"
     const val DEFAULT_VOICE_ID = "voxcpm_default"
-
-    const val PROSODY_MODE_OFF = 0
-    const val PROSODY_MODE_RULES_ONLY = 1
-    const val PROSODY_MODE_AUTO_MODEL = 2
-
-    const val PROSODY_INTENSITY_SUBTLE = 0
-    const val PROSODY_INTENSITY_STANDARD = 1
-    const val PROSODY_INTENSITY_DRAMATIC = 2
     const val DEFAULT_STYLE_PRESET_ID = "natural"
     const val MAX_CONTROL_PROMPT_CHARS = 64
     const val MAX_CUSTOM_PRESETS = 24
@@ -680,85 +668,6 @@ object VoicePreferences {
 
     fun hasOpenedSetup(context: Context): Boolean =
         prefs(context).getBoolean("opened_tts_setup", false)
-
-    data class ProsodySettingsSnapshot(
-        val mode: Int,
-        val intensity: Int,
-        val modelPath: String?,
-    )
-
-    private val prosodyPrefsLock = Any()
-
-    fun getProsodySettings(context: Context): ProsodySettingsSnapshot = synchronized(prosodyPrefsLock) {
-        val p = prefs(context)
-        ProsodySettingsSnapshot(
-            mode = p.getInt(KEY_PROSODY_MODE, PROSODY_MODE_OFF).coerceIn(0, 2),
-            intensity = p.getInt(KEY_PROSODY_INTENSITY, PROSODY_INTENSITY_STANDARD).coerceIn(0, 2),
-            modelPath = p.getString(KEY_PROSODY_MODEL_PATH, null)?.takeIf { it.isNotBlank() },
-        )
-    }
-
-    /**
-     * Atomically persist `(mode, intensity, modelPath)` in a single SharedPreferences edit.
-     */
-    fun setProsodySettings(context: Context, mode: Int, intensity: Int, modelPath: String?) {
-        synchronized(prosodyPrefsLock) {
-            val editor = prefs(context).edit()
-                .putInt(KEY_PROSODY_MODE, mode.coerceIn(0, 2))
-                .putInt(KEY_PROSODY_INTENSITY, intensity.coerceIn(0, 2))
-            if (modelPath.isNullOrBlank()) {
-                editor.remove(KEY_PROSODY_MODEL_PATH)
-            } else {
-                editor.putString(KEY_PROSODY_MODEL_PATH, modelPath)
-            }
-            editor.apply()
-        }
-    }
-
-    fun getProsodyMode(context: Context): Int = getProsodySettings(context).mode
-
-    fun setProsodyMode(context: Context, mode: Int) {
-        synchronized(prosodyPrefsLock) {
-            prefs(context).edit().putInt(KEY_PROSODY_MODE, mode.coerceIn(0, 2)).apply()
-        }
-    }
-
-    fun getProsodyIntensity(context: Context): Int = getProsodySettings(context).intensity
-
-    fun setProsodyIntensity(context: Context, intensity: Int) {
-        synchronized(prosodyPrefsLock) {
-            prefs(context).edit().putInt(KEY_PROSODY_INTENSITY, intensity.coerceIn(0, 2)).apply()
-        }
-    }
-
-    fun getProsodyModelPath(context: Context): String? = getProsodySettings(context).modelPath
-
-    fun setProsodyModelPath(context: Context, path: String?) {
-        synchronized(prosodyPrefsLock) {
-            val editor = prefs(context).edit()
-            if (path.isNullOrBlank()) {
-                editor.remove(KEY_PROSODY_MODEL_PATH)
-            } else {
-                editor.putString(KEY_PROSODY_MODEL_PATH, path)
-            }
-            editor.apply()
-        }
-    }
-
-    fun hasExplicitProsodyConfig(context: Context): Boolean = synchronized(prosodyPrefsLock) {
-        val p = prefs(context)
-        p.contains(KEY_PROSODY_MODE) || p.contains(KEY_PROSODY_MODEL_PATH)
-    }
-
-    fun getBundledProsodySeededStamp(context: Context): String? = synchronized(prosodyPrefsLock) {
-        prefs(context).getString(KEY_BUNDLED_PROSODY_SEEDED_STAMP, null)
-    }
-
-    fun setBundledProsodySeededStamp(context: Context, stamp: String) {
-        synchronized(prosodyPrefsLock) {
-            prefs(context).edit().putString(KEY_BUNDLED_PROSODY_SEEDED_STAMP, stamp).apply()
-        }
-    }
 
     fun getPreferredLocalModel(context: Context): String? =
         prefs(context).getString(KEY_PREFERRED_LOCAL_MODEL, null)

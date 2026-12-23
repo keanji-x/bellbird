@@ -68,7 +68,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--litert-headers-dir", default=None, help="Directory containing litert/c/litert_compiled_model.h.")
     p.add_argument("--with-litert-sdk", default=None, help="Optional LiteRT SDK root (include/ + lib/arm64-v8a/) to co-bundle libvoice_plugin_litert.so inside a QNN Core APK.")
     p.add_argument("--python-onnx", default=None, help="Python executable with `onnx` installed (for --auto-cap-ir).")
-    p.add_argument("--prosody-model", default=None, help="Path to companion prosody .qtts model (for --with-prosody).")
     # Toolchain overrides
     p.add_argument("--android-sdk", default=None, help="Override Android SDK root.")
     p.add_argument("--android-ndk", default=None, help="Override Android NDK root.")
@@ -108,20 +107,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_false",
         help="Keep base_lm.embed_tokens in F16 when --slim-npu is enabled.",
     )
-    p.add_argument(
-        "--bundle-prosody",
-        dest="bundle_prosody",
-        action="store_true",
-        default=None,
-        help="Bundle compressed System 1 prosody director (.qtts.bin) directly inside the APK for out-of-the-box auto-seeding.",
-    )
-    p.add_argument(
-        "--no-bundle-prosody",
-        dest="bundle_prosody",
-        action="store_false",
-        help="Do not bundle prosody director inside the APK.",
-    )
-    p.add_argument("--with-prosody", action="store_true", help="Also push companion prosody .qtts to /sdcard/Download/ when --push is set.")
     p.add_argument("--allow-downgrade", action="store_true", help="Allow --build-number lower than currently installed versionCode.")
     p.add_argument("--keep-gradle-apk", action="store_true", help="Keep duplicate app/build/.../app-release.apk after copying to out-dir.")
     return p.parse_args(argv)

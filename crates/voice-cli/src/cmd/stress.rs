@@ -18,7 +18,7 @@ use crate::sys_metrics::{read_battery_temp_c, read_peak_rss_mb, read_vm_rss_mb};
 use crate::wav::write_wav_pcm16_mono;
 use crate::{
     has_flag, parse_accel_offload_config, parse_string_flag, parse_usize_flag,
-    parse_vocoder_precision_flag, print_profile, reject_prosody_lm_for_tts_cli,
+    parse_vocoder_precision_flag, print_profile,
 };
 
 pub(crate) fn run_stress(args: &[String]) {
@@ -74,7 +74,6 @@ pub(crate) fn run_stress(args: &[String]) {
             eprintln!("Failed to open .qtts {qtts_path}: {e}");
             std::process::exit(2);
         });
-        reject_prosody_lm_for_tts_cli(&container, "stress");
         if container.arch() != ModelArch::VoxCpm15 {
             eprintln!(
                 "--timesteps/--seed offline stress path is only supported for voxcpm models (got {})",

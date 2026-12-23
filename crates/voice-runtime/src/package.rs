@@ -211,7 +211,6 @@ impl From<QttsVoiceMeta> for VoiceInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelArch {
     VoxCpm15,
-    ProsodyLm,
     Unknown(String),
 }
 
@@ -220,7 +219,6 @@ impl ModelArch {
         match s.trim().to_ascii_lowercase().as_str() {
             "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5" | "voxcpm" | "voxcpm2" | "voxcpm2.0"
             | "voxcpm-2" => Self::VoxCpm15,
-            "prosody_lm" | "prosody-lm" => Self::ProsodyLm,
             other => Self::Unknown(other.to_owned()),
         }
     }
@@ -228,7 +226,6 @@ impl ModelArch {
     pub fn as_str(&self) -> &str {
         match self {
             Self::VoxCpm15 => "voxcpm15",
-            Self::ProsodyLm => "prosody_lm",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -270,16 +267,9 @@ impl QttsMetadata {
         self.model_arch.as_str()
     }
 
-    /// Detect the typed model architecture family (`voxcpm15`, `prosody_lm`, or unknown/retired).
+    /// Detect the typed model architecture family (`voxcpm15`, or unknown/retired).
     pub fn arch(&self) -> ModelArch {
         ModelArch::from_arch_str(&self.model_arch)
-    }
-
-    /// Whether this container uses the self-describing tensor-index layout (no pre-baked
-    /// section-3 `prefix_kv`, strictly increasing pruned vocab remap, and streaming numeric
-    /// finiteness checks on tensor payloads).
-    pub fn is_self_describing_index_only(&self) -> bool {
-        self.arch() == ModelArch::ProsodyLm
     }
 }
 
@@ -572,7 +562,7 @@ impl WeightPackage {
         })
     }
 
-    /// Open architecture string from package metadata (e.g. `"voxcpm15"`, `"prosody_lm"`, `"ming"`).
+    /// Open architecture string from package metadata (e.g. `"voxcpm15"`, `"ming_dense"`, `"ace_step"`).
     pub fn arch_str(&self) -> &str {
         self.metadata.arch_str()
     }
@@ -1028,18 +1018,8 @@ impl WeightPackage {
             .map_err(|e| TtsError::InvalidModel(format!("invalid metadata JSON: {e}")))?;
         sha.update(&meta_bytes);
         drop(meta_bytes);
-        let self_describing = metadata.is_self_describing_index_only();
 
-        // Self-describing index-only models do not use pre-baked section 3 prefix_kv; reject
-        // unexpected payloads cleanly.
-        if self_describing && prefix_len > 0 {
-            return Err(TtsError::InvalidModel(format!(
-                "{} v1 does not support section 3 prefix_kv payloads",
-                metadata.arch_str()
-            )));
-        }
-
-        // 2. Vocab section (validate structure, zero trailing bytes, identity remap for prosody_lm)
+        // 2. Vocab section (validate structure and zero trailing bytes)
         let mut tokenizer_json = None;
         if vocab_len > 0 {
             file.seek(SeekFrom::Start(vocab_off))
@@ -1051,7 +1031,6 @@ impl WeightPackage {
             let mut vslice = vbytes.as_slice();
             let vhdr = take(&mut vslice, 16, "vocab header")?;
             let vocab_count = read_u32_le(vhdr, 0);
-            let orig_vocab_size = read_u32_le(vhdr, 4);
             let tok_len = checked_size(read_u32_le(vhdr, 8).into())?;
             if tok_len > MAX_TOKENIZER_JSON_BYTES {
                 return Err(TtsError::InvalidModel("tokenizer JSON exceeds 20 MiB limit".into()));
@@ -1059,34 +1038,7 @@ impl WeightPackage {
             let remap_bytes = checked_size(vocab_count.into())?
                 .checked_mul(4)
                 .ok_or_else(size_error)?;
-            let remap_slice = take(&mut vslice, remap_bytes, "vocab remap")?;
-            if self_describing {
-                if vocab_count == 0 || vocab_count > orig_vocab_size {
-                    return Err(TtsError::InvalidModel(format!(
-                        "{} invalid vocab bounds (vocab_count={vocab_count}, orig={orig_vocab_size})",
-                        metadata.arch_str()
-                    )));
-                }
-                let mut prev: Option<u32> = None;
-                for (i, &chunk) in remap_slice.as_chunks::<4>().0.iter().enumerate() {
-                    let mapped = u32::from_le_bytes(chunk);
-                    if mapped >= orig_vocab_size {
-                        return Err(TtsError::InvalidModel(format!(
-                            "{} vocab remap out of range (index {i} -> {mapped} >= {orig_vocab_size})",
-                            metadata.arch_str()
-                        )));
-                    }
-                    if let Some(p) = prev {
-                        if mapped <= p {
-                            return Err(TtsError::InvalidModel(format!(
-                                "{} vocab remap must be strictly increasing (index {i}: {mapped} <= {p})",
-                                metadata.arch_str()
-                            )));
-                        }
-                    }
-                    prev = Some(mapped);
-                }
-            }
+            let _remap_slice = take(&mut vslice, remap_bytes, "vocab remap")?;
             let tok_bytes = take(&mut vslice, tok_len, "tokenizer JSON")?;
             if !vslice.is_empty() {
                 return Err(TtsError::InvalidModel("trailing bytes in vocab section".into()));
@@ -1097,17 +1049,9 @@ impl WeightPackage {
         }
 
         // 3. Prefix KV index (collect payload ranges in order)
-        enum PayloadCheck {
-            Raw,
-            F32Finite,
-            F16Finite,
-            Bf16Finite,
-            Q8ScalesFinite { scale_bytes: u64 },
-        }
         struct StreamBlob {
             off: u64,
             len: u64,
-            check: PayloadCheck,
         }
         let mut blobs: Vec<StreamBlob> = Vec::with_capacity(tensor_count);
         if prefix_len > 0 {
@@ -1140,8 +1084,8 @@ impl WeightPackage {
                 {
                     return Err(TtsError::InvalidModel("invalid prefix_kv payload range".into()));
                 }
-                blobs.push(StreamBlob { off: k_off, len: k_len, check: PayloadCheck::Raw });
-                blobs.push(StreamBlob { off: v_off, len: v_len, check: PayloadCheck::Raw });
+                blobs.push(StreamBlob { off: k_off, len: k_len });
+                blobs.push(StreamBlob { off: v_off, len: v_len });
             }
             if !slice.is_empty() {
                 return Err(TtsError::InvalidModel("trailing bytes in prefix_kv section".into()));
@@ -1196,34 +1140,15 @@ impl WeightPackage {
                 data_len: checked_size(d_len)?,
             };
             tensor.validate_layout()?;
-            let check = if self_describing {
-                match tensor.dtype {
-                    QuantDType::F32 => PayloadCheck::F32Finite,
-                    QuantDType::F16 => PayloadCheck::F16Finite,
-                    QuantDType::Bf16 => PayloadCheck::Bf16Finite,
-                    QuantDType::Q8_0G32 if tensor.ndim == 2 && tensor.group_size > 0 => {
-                        let blocks = tensor.shape[1] / u64::from(tensor.group_size);
-                        let scale_bytes = tensor
-                            .shape[0]
-                            .checked_mul(blocks)
-                            .and_then(|v| v.checked_mul(2))
-                            .ok_or_else(size_error)?;
-                        PayloadCheck::Q8ScalesFinite { scale_bytes }
-                    }
-                    _ => PayloadCheck::Raw,
-                }
-            } else {
-                PayloadCheck::Raw
-            };
             tensors.push(tensor);
-            blobs.push(StreamBlob { off: d_off, len: d_len, check });
+            blobs.push(StreamBlob { off: d_off, len: d_len });
         }
         if !islice.is_empty() {
             return Err(TtsError::InvalidModel("trailing tensor index data".into()));
         }
         drop(ibytes);
 
-        // 5. Stream-hash all payload blobs in file order AND validate numeric finiteness in-stream
+        // 5. Stream-hash all payload blobs in file order
         blobs.sort_unstable_by_key(|b| b.off);
         for pair in blobs.windows(2) {
             if pair[0].off + pair[0].len > pair[1].off {
@@ -1237,62 +1162,11 @@ impl WeightPackage {
             file.seek(SeekFrom::Start(blob.off))
                 .map_err(|e| TtsError::InvalidModel(format!("seek failed: {e}")))?;
             let mut rem = blob.len;
-            let mut pos_in_blob = 0u64;
             while rem > 0 {
-                // Keep chunk length a multiple of 4 bytes so F32/F16/BF16 checks never straddle chunks
-                let take_max = (buf.len() / 4) * 4;
-                let take_n = (rem as usize).min(take_max);
+                let take_n = (rem as usize).min(buf.len());
                 file.read_exact(&mut buf[..take_n])
                     .map_err(|e| TtsError::InvalidModel(format!("read failed: {e}")))?;
                 sha.update(&buf[..take_n]);
-
-                match blob.check {
-                    PayloadCheck::Raw => {}
-                    PayloadCheck::F32Finite => {
-                        for &c in buf[..take_n].as_chunks::<4>().0 {
-                            if !f32::from_le_bytes(c).is_finite() {
-                                return Err(TtsError::InvalidModel(
-                                    "non-finite F32 weight detected during streaming verify".into(),
-                                ));
-                            }
-                        }
-                    }
-                    PayloadCheck::F16Finite => {
-                        for &c in buf[..take_n].as_chunks::<2>().0 {
-                            let bits = u16::from_le_bytes(c);
-                            if (bits & 0x7C00) == 0x7C00 {
-                                return Err(TtsError::InvalidModel(
-                                    "non-finite F16 weight detected during streaming verify".into(),
-                                ));
-                            }
-                        }
-                    }
-                    PayloadCheck::Bf16Finite => {
-                        for &c in buf[..take_n].as_chunks::<2>().0 {
-                            let bits = u16::from_le_bytes(c);
-                            if (bits & 0x7F80) == 0x7F80 {
-                                return Err(TtsError::InvalidModel(
-                                    "non-finite BF16 weight detected during streaming verify".into(),
-                                ));
-                            }
-                        }
-                    }
-                    PayloadCheck::Q8ScalesFinite { scale_bytes } => {
-                        // In CanonicalQ8G32 layout, scales_bf16 occupy [0..scale_bytes]
-                        if pos_in_blob < scale_bytes {
-                            let check_len = ((scale_bytes - pos_in_blob) as usize).min(take_n);
-                            for &c in buf[..check_len].as_chunks::<2>().0 {
-                                let bits = u16::from_le_bytes(c);
-                                if (bits & 0x7F80) == 0x7F80 {
-                                    return Err(TtsError::InvalidModel(
-                                        "non-finite BF16 scale in Q8_0_G32 tensor during streaming verify".into(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                pos_in_blob += take_n as u64;
                 rem -= take_n as u64;
             }
         }
@@ -1782,7 +1656,6 @@ mod tests {
             serde_json::from_str(omitted_arch_json).expect("parse omitted arch meta");
         assert_eq!(omitted.model_arch, "");
         assert_eq!(omitted.arch(), ModelArch::Unknown(String::new()));
-        assert!(!omitted.is_self_describing_index_only());
         assert!(omitted.model_config.is_null());
 
         let legacy_json = r#"{
@@ -1814,95 +1687,6 @@ mod tests {
         assert_eq!(meta.arch(), ModelArch::VoxCpm15);
         assert_eq!(meta.sample_rate, 44100);
         assert_eq!(meta.model_config["patch_size"], 4);
-    }
-
-    #[test]
-    fn prosody_lm_vocab_remap_accepts_pruned_monotonic_and_rejects_bad_remaps() {
-        use std::io::Write;
-
-        let build_prosody_qtts = |orig_vocab: u32, remap: &[u32]| -> Vec<u8> {
-            let meta = br#"{"model_arch":"prosody_lm","model_id":"tiny_prosody","preset":"q8","sample_rate":24000,"frame_rate_hz":0.0}"#;
-            let tok = br#"{"model":{"vocab":{},"merges":[]}}"#;
-            let mut vocab = Vec::new();
-            vocab.extend_from_slice(&(remap.len() as u32).to_le_bytes());
-            vocab.extend_from_slice(&orig_vocab.to_le_bytes());
-            vocab.extend_from_slice(&(tok.len() as u32).to_le_bytes());
-            vocab.extend_from_slice(&0u32.to_le_bytes());
-            for &id in remap {
-                vocab.extend_from_slice(&id.to_le_bytes());
-            }
-            vocab.extend_from_slice(tok);
-
-            let meta_off = 128u64;
-            let vocab_off = (meta_off + meta.len() as u64).div_ceil(64) * 64;
-            let index_off = (vocab_off + vocab.len() as u64).div_ceil(64) * 64;
-            let data_off = (index_off + 64).div_ceil(64) * 64;
-            let total = (data_off + 64) as usize;
-            let mut buf = vec![0u8; total];
-            buf[..8].copy_from_slice(QTTS_MAGIC);
-            buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes());
-            buf[32..40].copy_from_slice(&meta_off.to_le_bytes());
-            buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
-            buf[48..56].copy_from_slice(&vocab_off.to_le_bytes());
-            buf[56..64].copy_from_slice(&(vocab.len() as u64).to_le_bytes());
-            buf[80..88].copy_from_slice(&index_off.to_le_bytes());
-            buf[88..96].copy_from_slice(&64u64.to_le_bytes());
-            buf[96..100].copy_from_slice(&1u32.to_le_bytes());
-            buf[meta_off as usize..meta_off as usize + meta.len()].copy_from_slice(meta);
-            buf[vocab_off as usize..vocab_off as usize + vocab.len()].copy_from_slice(&vocab);
-            let entry = &mut buf[index_off as usize..index_off as usize + 64];
-            entry[..4].copy_from_slice(&4u32.to_le_bytes());
-            entry[4..8].copy_from_slice(b"head");
-            entry[10..12].copy_from_slice(&0u16.to_le_bytes()); // F32
-            entry[14..16].copy_from_slice(&2u16.to_le_bytes());
-            entry[16..24].copy_from_slice(&2u64.to_le_bytes());
-            entry[24..32].copy_from_slice(&2u64.to_le_bytes());
-            entry[48..56].copy_from_slice(&data_off.to_le_bytes());
-            entry[56..64].copy_from_slice(&16u64.to_le_bytes());
-
-            let mut sha = Sha256::new();
-            sha.update(meta);
-            sha.update(&vocab);
-            sha.update(&buf[index_off as usize..index_off as usize + 64]);
-            sha.update(&buf[data_off as usize..data_off as usize + 16]);
-            let digest = sha.finalize();
-            buf[16..32].copy_from_slice(&digest[..16]);
-            seal_header(&mut buf);
-            buf
-        };
-
-        let verify_bytes = |bytes: &[u8]| {
-            let p = std::env::temp_dir().join(format!(
-                "qtts-prosody-remap-{}-{}.qtts",
-                std::process::id(),
-                bytes.len()
-            ));
-            let mut f = File::create(&p).unwrap();
-            f.write_all(bytes).unwrap();
-            drop(f);
-            let res = QttsContainer::verify_canonical_fingerprint_file_with_index(&p);
-            let _ = std::fs::remove_file(&p);
-            res
-        };
-
-        // 1. Unpruned identity remap passes.
-        verify_bytes(&build_prosody_qtts(4, &[0, 1, 2, 3])).expect("identity remap must pass");
-        // 2. Pruned strictly increasing remap passes.
-        verify_bytes(&build_prosody_qtts(10, &[0, 2, 5, 9])).expect("pruned monotonic remap must pass");
-        // 3. Non-monotonic / duplicate remap rejected with exact reason.
-        let err_dup = verify_bytes(&build_prosody_qtts(10, &[0, 5, 5, 9]))
-            .unwrap_err()
-            .to_string();
-        assert!(err_dup.contains("strictly increasing"), "unexpected err: {err_dup}");
-        let err_dec = verify_bytes(&build_prosody_qtts(10, &[0, 6, 3, 9]))
-            .unwrap_err()
-            .to_string();
-        assert!(err_dec.contains("strictly increasing"), "unexpected err: {err_dec}");
-        // 4. Out-of-range remap rejected with exact reason.
-        let err_oor = verify_bytes(&build_prosody_qtts(10, &[0, 2, 10]))
-            .unwrap_err()
-            .to_string();
-        assert!(err_oor.contains("out of range"), "unexpected err: {err_oor}");
     }
 
     #[test]

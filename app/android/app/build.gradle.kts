@@ -45,9 +45,9 @@ android {
 
     androidResources {
         // Keep top-level .qtts uncompressed for zero-copy AssetManager.openFd() mmap.
-        // Precompiled NPU graphs (.onnx/.bin) and optional bundled prosody assets (.qtts.bin)
-        // are copied to app-private storage via stream I/O with SHA-256 checks, so allowing
-        // APK Deflate compression saves ~266-310 MiB per Full-NPU APK with zero runtime cost.
+        // Precompiled NPU graphs (.onnx/.bin) are copied to app-private storage via stream I/O
+        // with SHA-256 checks, so allowing APK Deflate compression saves ~266-310 MiB per Full-NPU
+        // APK with zero runtime cost.
         noCompress += listOf("qtts")
     }
 

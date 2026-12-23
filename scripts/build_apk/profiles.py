@@ -465,7 +465,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     accel = cfg.get("accel", {})
     signing = cfg.get("signing", {})
     audit = cfg.get("audit", {})
-    companion = cfg.get("companion", {})
 
     profile_id = str(prof.get("id", profile_path.stem))
     local_tc = local_cfg.get("toolchains", {})
@@ -524,16 +523,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
 
     ver_clean = version_tag.lstrip("v")
     version_suffix = str(prof.get("version_suffix", profile_id)).strip()
-    bundle_prosody = (
-        bool(args.bundle_prosody)
-        if args.bundle_prosody is not None
-        else bool(companion.get("bundle_prosody", False))
-    )
-    if mode == "core":
-        # Core App APK intentionally skips heavy prosody / model assets.
-        bundle_prosody = False
-    if bundle_prosody and "director" not in version_suffix.lower():
-        version_suffix = f"{version_suffix}-director" if version_suffix else "director"
 
     release_naming = (
         bool(args.release_naming)
@@ -556,8 +545,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
             or profile_id
         )
     release_slug = sanitize_release_slug(raw_release_slug)
-    if bundle_prosody and "director" not in release_slug.split("-"):
-        release_slug = f"{release_slug}-director"
 
     if mode == "core":
         core_suffix = f"{version_suffix}-core" if version_suffix else "core"
@@ -589,8 +576,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
             artifact_name = f"bellbird-{ver_rel}-{release_slug}-arm64.apk"
         else:
             artifact_stem = str(prof.get("artifact_stem", profile_id)).strip()
-            if bundle_prosody and "director" not in artifact_stem.lower():
-                artifact_stem = f"{artifact_stem}-Director"
             artifact_name = f"Bellbird-{version_tag}-{artifact_stem}-arm64.apk"
         package_name = HOST_PACKAGE_NAME
         default_out_dir = _repo_root() / "dist" / "release" / f"{version_tag}-{profile_id}"
@@ -711,16 +696,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
     )
     prebuilt_plugin_so = _resolve_lexical_path(prebuilt_plugin_raw)
     _assert_no_symlink_in_path(prebuilt_plugin_so, stop_at=_repo_root(), label="plugin_so")
-
-    # Prosody companion path
-    prosody_raw = (
-        args.prosody_model
-        or local_by_prof.get("prosody_qtts")
-        or local_paths.get("prosody_qtts")
-        or companion.get("prosody_qtts", "")
-    )
-    prosody_qtts = _resolve_lexical_path(prosody_raw)
-    _assert_no_symlink_in_path(prosody_qtts, stop_at=_repo_root(), label="prosody_qtts")
 
     # Toolchains: CLI/env > local.toml > sensible defaults
     sdk_raw = (
@@ -848,7 +823,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         require_release_keystore=bool(signing.get("require_release_keystore", True)),
         require_16kb_align=bool(audit.get("require_16kb_align", True)),
         forbid_permissions=forbid_permissions,
-        prosody_qtts=prosody_qtts,
         android_sdk=_resolve_path(sdk_raw),
         android_ndk=_resolve_path(ndk_raw),
         flutter_cmd=_resolve_flutter_cmd(local_tc.get("flutter_bin")),
@@ -863,8 +837,6 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
         allow_debug_sign=bool(args.allow_debug_sign),
         skip_native=bool(args.skip_native),
         push=bool(args.push),
-        with_prosody=bool(args.with_prosody),
-        bundle_prosody=bundle_prosody,
         allow_downgrade=bool(args.allow_downgrade),
         keep_gradle_apk=bool(args.keep_gradle_apk),
         recipe=recipe,
@@ -935,8 +907,5 @@ def plan_to_dict(plan: ResolvedPlan) -> Dict[str, Any]:
         "fetch_ort_headers": plan.fetch_ort_headers,
         "push": plan.push,
         "adb_serial": plan.adb_serial or None,
-        "with_prosody": plan.with_prosody,
-        "bundle_prosody": plan.bundle_prosody,
-        "prosody_qtts": str(plan.prosody_qtts) if plan.prosody_qtts else None,
     }
 

@@ -81,7 +81,6 @@ cargo_build_jobs = 4
 
 [paths]
 qtts = "/data/global.qtts"
-prosody_qtts = "/data/prosody.qtts"
 
 [paths.by_profile.voxcpm2-npu-v79]
 qtts = "/data/v79.qtts"
@@ -114,7 +113,6 @@ adb_serial = "DEV-123"
     assert plan.model_qtts == Path("/data/v79.qtts")
     assert plan.graph_dirs == [Path("/data/lm"), Path("/data/loc")]
     assert plan.runtime_libs_dir == Path("/data/qnn-v79")
-    assert plan.prosody_qtts == Path("/data/prosody.qtts")
     assert plan.adb_serial == "DEV-123"
     assert plan.cargo_build_jobs == 4
 
@@ -202,24 +200,20 @@ def test_cli_list_profiles_json(capsys: pytest.CaptureFixture[str]):
     assert len(payload["profiles"]) >= 5
 
 
-def test_default_profile_is_full_npu_slim_and_supports_bundle_prosody():
+def test_default_profile_is_full_npu_slim():
     args = MOD.parse_args(["--no-local-config"])
     plan = MOD.resolve_plan(args)
     assert plan.profile_id == "voxcpm2-npu-v79"
     assert plan.slim_npu is True
     assert plan.quantize_embed_q8 is True
-    assert plan.bundle_prosody is False
     assert "Director" not in plan.artifact_name
 
     args_override = MOD.parse_args(
-        ["--no-local-config", "--no-slim-npu", "--no-quantize-embed-q8", "--bundle-prosody"]
+        ["--no-local-config", "--no-slim-npu", "--no-quantize-embed-q8"]
     )
     plan2 = MOD.resolve_plan(args_override)
     assert plan2.slim_npu is False
     assert plan2.quantize_embed_q8 is False
-    assert plan2.bundle_prosody is True
-    assert "Director" in plan2.artifact_name
-    assert "director" in plan2.build_name
 
 
 def test_mode_cli_parsing_defaults_and_plan_resolution():
@@ -242,14 +236,12 @@ def test_mode_cli_parsing_defaults_and_plan_resolution():
             "v1.0.0-beta.8",
             "--build-number",
             "12",
-            "--bundle-prosody",
         ]
     )
     plan_core = MOD.resolve_plan(args_core)
     assert plan_core.mode == "core"
     assert plan_core.package_name == "io.bellbird.tts"
     assert plan_core.artifact_name == "Bellbird-Core-voxcpm2-npu-v79-v1.0.0-beta.8.apk"
-    assert plan_core.bundle_prosody is False
     plan_core_dict = MOD.plan_to_dict(plan_core)
     assert plan_core_dict["mode"] == "core"
     assert plan_core_dict["model_qtts"] is None
@@ -1926,23 +1918,6 @@ def test_release_naming_and_qcom_core_zip_audit(tmp_path: Path):
         )
     )
     assert p_pack_slug.artifact_name == "bellbird-model-v1-sd8gen2-v73.bbpack"
-
-    p_pack_dir = MOD.resolve_plan(
-        MOD.parse_args(
-            [
-                "--profile",
-                "voxcpm2-npu-v79",
-                "--mode",
-                "bbpack",
-                "--release-naming",
-                "--bundle-prosody",
-                "--version",
-                "v1",
-                "--no-local-config",
-            ]
-        )
-    )
-    assert p_pack_dir.artifact_name == "bellbird-model-v1-sd8elite-v79-director.bbpack"
 
     # 3. Single-chip Core & All-in-One with --release-naming
     p_core_rel = MOD.resolve_plan(

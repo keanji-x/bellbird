@@ -57,7 +57,7 @@ pub trait Q4ComputeBackend: ComputeBackend {
     fn matmul_q4_g32(&self, m: usize, lhs: &[f32], rhs: RepackedQ4View<'_>, dst: &mut [f32]);
 }
 
-/// Lightweight pool-only CPU compute backend for Q8/FP engines (e.g. `voice-prosody`, `voice-ming`)
+/// Lightweight pool-only CPU compute backend for Q8/FP engines (e.g. `voice-ming`)
 /// that require zero `KleidiCpuBackend` / `StaticArena`.
 #[derive(Clone, Copy)]
 pub struct PoolCpuBackend<'a> {

@@ -6,8 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use voice_contract::{
-    CancelToken, ProsodyControlIntent, ProsodyResolver, SynthesisRequest, ThermalLevel, TtsError,
-    VoiceInfo,
+    CancelToken, ProsodyControlIntent, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
 };
 use voice_models::text_frontend::ChunkBudget;
 use voice_models::voice_store::{is_valid_custom_voice_id, AnchorOrigin, StoredVoiceMeta};
@@ -94,7 +93,6 @@ impl VoicePipeline for VoxCpm15Pipeline {
         self.synthesize_stream_with_intent(
             req,
             ProsodyControlIntent::ManualOverride(None),
-            None,
             cancel,
             thermal,
         )
@@ -104,14 +102,12 @@ impl VoicePipeline for VoxCpm15Pipeline {
         &self,
         req: SynthesisRequest,
         intent: ProsodyControlIntent,
-        prosody: Option<Arc<dyn ProsodyResolver>>,
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
         self.synthesize_stream_inner(
             req,
             intent,
-            prosody,
             VoiceAnchorMode::LockedVoice,
             cancel,
             thermal,
@@ -226,7 +222,6 @@ impl StyleControlPipeline for VoxCpm15Pipeline {
         self.synthesize_stream_with_intent(
             req,
             ProsodyControlIntent::ManualOverride(control_prompt),
-            None,
             cancel,
             thermal,
         )
@@ -253,7 +248,6 @@ impl StyleControlPipeline for VoxCpm15Pipeline {
         self.synthesize_stream_inner(
             req,
             ProsodyControlIntent::ManualOverride(clean_ctrl),
-            None,
             anchor_mode,
             cancel,
             thermal,
@@ -333,7 +327,6 @@ impl PipelineDiagnostics for VoxCpm15Pipeline {
                 speech_rate: 1.0,
             },
             ProsodyControlIntent::ManualOverride(None),
-            None,
             VoiceAnchorMode::PublicCheck,
             CancelToken::new(),
             thermal,

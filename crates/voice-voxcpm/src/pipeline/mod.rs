@@ -19,8 +19,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use voice_contract::{
-    CancelToken, ModelSource, ProsodyControlIntent, ProsodyResolver, SynthesisRequest,
-    ThermalLevel, TtsError, VoiceInfo, AUDIO_SAMPLE_RATE,
+    CancelToken, ModelSource, ProsodyControlIntent, SynthesisRequest, ThermalLevel, TtsError,
+    VoiceInfo, AUDIO_SAMPLE_RATE,
 };
 use voice_hal::{ClusterThreadPool, DeviceProfile, RepackCache};
 
@@ -584,7 +584,6 @@ impl VoxCpm15Pipeline {
         &self,
         req: SynthesisRequest,
         intent: ProsodyControlIntent,
-        prosody: Option<Arc<dyn ProsodyResolver>>,
         anchor_mode: VoiceAnchorMode,
         cancel: CancelToken,
         thermal: ThermalLevel,
@@ -599,33 +598,21 @@ impl VoxCpm15Pipeline {
             return Err(TtsError::InvalidArgument("text must not be empty".into()));
         }
 
-        let (fallback_control, active_prosody) = match intent {
-            ProsodyControlIntent::ManualOverride(c) => (
+        let fallback_control = match intent {
+            ProsodyControlIntent::ManualOverride(c)
+            | ProsodyControlIntent::FollowSettings {
+                fallback_control: c,
+            } => {
                 if self.load_stats.dims.is_v2 {
                     c.as_deref()
                         .and_then(voice_models::style::sanitize_control_prompt)
                 } else {
                     None
-                },
-                None,
-            ),
-            ProsodyControlIntent::FollowSettings { fallback_control } => (
-                if self.load_stats.dims.is_v2 {
-                    fallback_control
-                        .as_deref()
-                        .and_then(voice_models::style::sanitize_control_prompt)
-                } else {
-                    None
-                },
-                if self.load_stats.dims.is_v2 {
-                    prosody
-                } else {
-                    None
-                },
-            ),
+                }
+            }
         };
         static STREAM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let _stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
         let speech_rate = req.clamped_rate();
         let voice_id = req.voice_id;
         let is_custom_voice = is_valid_custom_voice_id(&voice_id);
@@ -633,12 +620,6 @@ impl VoxCpm15Pipeline {
             VoiceAnchorMode::LockedVoice
         } else {
             anchor_mode
-        };
-        // Never allow AutoProsody to inject per-sentence tags on top of a baked Voice Design preview.
-        let active_prosody = if anchor_mode == VoiceAnchorMode::VoiceDesignPreview {
-            None
-        } else {
-            active_prosody
         };
         let builtin_voice_info = if !is_custom_voice {
             self.voices.iter().find(|v| v.voice_id == voice_id).cloned()
@@ -700,8 +681,6 @@ impl VoxCpm15Pipeline {
             checking,
             text,
             fallback_control,
-            active_prosody,
-            stream_id,
             speech_rate,
             voice_id,
             is_custom_voice,

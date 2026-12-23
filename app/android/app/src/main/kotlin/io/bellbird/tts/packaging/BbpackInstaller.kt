@@ -334,7 +334,7 @@ internal object BbpackInstaller {
     private fun isAllowedContentPath(rel: String, modelFile: String, accelBackend: String): Boolean {
         if (rel == modelFile) return true
         if (accelBackend != "none" && rel.startsWith("accel/$accelBackend/")) return true
-        if (rel.startsWith("voices/") || rel.startsWith("prosody/")) return true
+        if (rel.startsWith("voices/")) return true
         return false
     }
 

@@ -18,7 +18,7 @@ use crate::sys_metrics::read_peak_rss_mb;
 use crate::wav::{compute_pcm_quality, write_wav_pcm16_mono};
 use crate::{
     has_flag, parse_accel_offload_config, parse_optional_usize_flag, parse_string_flag,
-    parse_usize_flag, parse_vocoder_precision_flag, print_profile, reject_prosody_lm_for_tts_cli,
+    parse_usize_flag, parse_vocoder_precision_flag, print_profile,
 };
 
 struct UnifiedSynthSummary<'a> {
@@ -207,7 +207,6 @@ pub(crate) fn run_synth(args: &[String]) {
 
     let t_open = Instant::now();
     let container = QttsContainer::open(&source).expect("open .qtts");
-    reject_prosody_lm_for_tts_cli(&container, "synth");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
     if container.arch() != ModelArch::VoxCpm15 {

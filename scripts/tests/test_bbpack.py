@@ -57,9 +57,6 @@ def test_keygen_and_signed_npu_pack_verify_inspect(tmp_path: Path, capsys: pytes
     voices_dir = tmp_path / "voices_src"
     voices_dir.mkdir()
     (voices_dir / "narrator.wav").write_bytes(b"RIFFtest")
-    prosody_dir = tmp_path / "prosody_src"
-    prosody_dir.mkdir()
-    (prosody_dir / "prosody.bin").write_bytes(b"prosody")
 
     out = tmp_path / "voxcpm2-v4-v79.bbpack"
     rc = bbpack.main([
@@ -75,7 +72,6 @@ def test_keygen_and_signed_npu_pack_verify_inspect(tmp_path: Path, capsys: pytes
         "--model", str(qtts),
         "--accel-dir", str(accel_dir),
         "--voices-dir", str(voices_dir),
-        "--prosody-dir", str(prosody_dir),
         "--signing-key", str(priv),
     ])
     assert rc == 0
@@ -89,7 +85,6 @@ def test_keygen_and_signed_npu_pack_verify_inspect(tmp_path: Path, capsys: pytes
         assert infos["pack_manifest.sig"].compress_type == zipfile.ZIP_DEFLATED
         assert infos["accel/qnn/graph.bin"].compress_type == zipfile.ZIP_DEFLATED
         assert infos["voices/narrator.wav"].compress_type == zipfile.ZIP_DEFLATED
-        assert infos["prosody/prosody.bin"].compress_type == zipfile.ZIP_DEFLATED
 
     res = bbpack.verify_bbpack(out, public_key_hex=pub_hex, require_signature=True)
     assert res["ok"] is True

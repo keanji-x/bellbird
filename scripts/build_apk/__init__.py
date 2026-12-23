@@ -165,7 +165,6 @@ class ResolvedPlan:
     require_release_keystore: bool
     require_16kb_align: bool
     forbid_permissions: List[str]
-    prosody_qtts: Optional[Path]
     # Toolchains
     android_sdk: Optional[Path]
     android_ndk: Optional[Path]
@@ -182,8 +181,6 @@ class ResolvedPlan:
     allow_debug_sign: bool
     skip_native: bool
     push: bool
-    with_prosody: bool
-    bundle_prosody: bool
     allow_downgrade: bool
     keep_gradle_apk: bool
     recipe: Optional[str] = None

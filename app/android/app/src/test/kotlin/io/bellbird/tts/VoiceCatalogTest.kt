@@ -735,23 +735,6 @@ class VoiceCatalogTest {
     }
 
     @Test
-    fun prosodySafeReadAndFallbackPayloadNeverThrowOnCorruptPrefs() {
-        val safe = io.bellbird.tts.speech.ProsodyModelManager.readProsodySettingsSafe {
-            throw ClassCastException("corrupt pref type")
-        }
-        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_MODE_OFF, safe.mode)
-        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_INTENSITY_STANDARD, safe.intensity)
-        assertNull(safe.modelPath)
-
-        val fallback = io.bellbird.tts.speech.ProsodyModelManager.buildFallbackStatusPayload(overrideError = "boom")
-        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_MODE_OFF, fallback["mode"])
-        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_INTENSITY_STANDARD, fallback["intensity"])
-        assertEquals("off", fallback["state"])
-        assertEquals("boom", fallback["lastError"])
-        assertEquals(emptyList<Map<String, Any?>>(), fallback["models"])
-    }
-
-    @Test
     fun openLocalModelWithStampCheckTracksNativeOpenedBeforePostOpenWorkAndResetsOnMismatch() {
         var nativeOpened = false
         var stampCalls = 0
@@ -873,27 +856,5 @@ class VoiceCatalogTest {
             listOf("resetNative", "clearCaches", "clearState", "resetDiagnostics", "invalidateLanguagesCache"),
             steps,
         )
-    }
-
-    @Test
-    fun prosodySubmitTaskSafeCatchesRejectedExecutionAndCallbackFailure() {
-        var failedWith: Throwable? = null
-        val rejected = io.bellbird.tts.speech.ProsodyModelManager.submitTaskSafe(
-            submit = { throw java.util.concurrent.RejectedExecutionException("pool closed") },
-            onFailure = { err ->
-                failedWith = err
-                throw RuntimeException("callback boom")
-            },
-        )
-        assertFalse(rejected)
-        assertTrue(failedWith is java.util.concurrent.RejectedExecutionException)
-
-        var ran = false
-        val accepted = io.bellbird.tts.speech.ProsodyModelManager.submitTaskSafe(
-            submit = { ran = true },
-            onFailure = { error("should not fail") },
-        )
-        assertTrue(accepted)
-        assertTrue(ran)
     }
 }

@@ -20,11 +20,9 @@ pub const PUBLIC_SELF_CHECK_TEXT: &str = "清晨的阳光照进窗台，小鸟�
 pub const INTER_SENTENCE_PAUSE_MS: usize = 180;
 
 use std::path::Path;
-use std::sync::Arc;
 
 use voice_contract::{
-    CancelToken, ProsodyControlIntent, ProsodyResolver, SynthesisRequest, ThermalLevel, TtsError,
-    VoiceInfo,
+    CancelToken, ProsodyControlIntent, SynthesisRequest, ThermalLevel, TtsError, VoiceInfo,
 };
 
 pub use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
@@ -62,14 +60,13 @@ pub trait VoicePipeline: Send + Sync {
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError>;
 
-    /// Open a synthesis stream with explicit manual-vs-auto [`ProsodyControlIntent`] and an
-    /// optional model-agnostic [`ProsodyResolver`]. Pipelines without dynamic per-sentence control
-    /// fall back via [`Self::style_control`] when present, or else [`Self::synthesize_stream`].
+    /// Open a synthesis stream with explicit manual-vs-auto [`ProsodyControlIntent`].
+    /// Pipelines without dynamic per-sentence control fall back via [`Self::style_control`]
+    /// when present, or else [`Self::synthesize_stream`].
     fn synthesize_stream_with_intent(
         &self,
         req: SynthesisRequest,
         intent: ProsodyControlIntent,
-        _prosody: Option<Arc<dyn ProsodyResolver>>,
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {

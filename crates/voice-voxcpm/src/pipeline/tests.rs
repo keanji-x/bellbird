@@ -1365,7 +1365,7 @@ fn voxcpm_model_factory_arch_matching_and_parked_recovery_fail_fast() {
     let factory = VoxCpmModelFactory::contract();
     assert!(factory.supports_arch("voxcpm15"));
     assert!(factory.supports_arch("voxcpm2"));
-    assert!(!factory.supports_arch("prosody_lm"));
+    assert!(!factory.supports_arch("unknown_arch"));
     assert!(!factory.supports_arch("mock"));
 
     let parked_slot = std::sync::RwLock::new(None);

@@ -17,7 +17,6 @@ import io.bellbird.tts.roles.VoiceEntry
 import io.bellbird.tts.roles.isSafeBuiltinAnchorId
 import io.bellbird.tts.roles.isSafeCustomVoiceId
 import io.bellbird.tts.speech.LanguageRegistryGen
-import io.bellbird.tts.speech.ProsodyModelManager
 import io.bellbird.tts.speech.SupportedLanguagesCache
 import io.bellbird.tts.speech.VoicePreferences
 import io.bellbird.tts.speech.resolveEffectiveSpeechRate
@@ -334,10 +333,9 @@ class BellbirdTtsService : TextToSpeechService() {
 
     override fun onCreate() {
         super.onCreate()
-        // Warm up native engine + serialized optional prosody config off the Android main thread so binding
+        // Warm up native engine off the Android main thread so binding
         // the TTS service (e.g. from Legado or system settings) never freezes the foreground UI.
         EngineBridge.triggerAsyncInit(applicationContext)
-        ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
     }
 
     override fun onIsLanguageAvailable(lang: String?, country: String?, variant: String?): Int =

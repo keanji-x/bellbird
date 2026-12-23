@@ -55,6 +55,3 @@ optional_arch_runtime_libs = [
 ]
 plugin_mode = "auto"
 ort_aar_version = "1.29.0"
-
-[companion]
-prosody_qtts = ""

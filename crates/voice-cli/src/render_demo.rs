@@ -1,21 +1,17 @@
 //! Directed audiobook demo renderer (`voice-cli render-demo`).
 //!
-//! Exercises the exact production VoxCPM2 2.0B (Full-NPU / KleidiAI) + System 1 Q8
-//! Prosody Director pipeline to synthesize synchronized multi-line listening demos,
-//! outputting 24 kHz WAV audio plus ground-truth per-line timestamps, waveform peaks,
-//! and actual `ProsodyDecision` logs for `site/player.js`.
+//! Exercises the exact production VoxCPM2 2.0B (Full-NPU / KleidiAI) pipeline to synthesize
+//! synchronized multi-line listening demos, outputting 24 kHz / 48 kHz WAV audio plus ground-truth
+//! per-line timestamps and waveform peaks for `site/player.js`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use voice_contract::{
-    CancelToken, ModelSource, ProsodyControlIntent, ProsodyDecision, ProsodyDecisionSource,
-    ProsodyIntensity, ProsodyMode, ProsodyRequest, ProsodyResolver, SynthesisRequest, ThermalLevel,
+    CancelToken, ModelSource, ProsodyControlIntent, SynthesisRequest, ThermalLevel,
     AUDIO_SAMPLE_RATE,
 };
-use voice_engine::prosody as svc_prosody;
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_voxcpm::accel::resolve_voxcpm_accel_bundle;
 use voice_voxcpm::{
@@ -73,23 +69,6 @@ fn parse_tracks_manifest(text: &str) -> Vec<TrackSpec> {
             }
         })
         .collect()
-}
-
-struct RecordingResolver {
-    inner: Arc<dyn ProsodyResolver>,
-    last: Arc<Mutex<Option<ProsodyDecision>>>,
-}
-
-impl ProsodyResolver for RecordingResolver {
-    fn resolve(&self, req: &ProsodyRequest<'_>) -> Option<ProsodyDecision> {
-        let dec = self.inner.resolve(req);
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = dec.clone();
-        dec
-    }
-
-    fn prefetch(&self, req: &ProsodyRequest<'_>) {
-        self.inner.prefetch(req);
-    }
 }
 
 fn flag_str(args: &[String], flag: &str) -> Option<String> {
@@ -154,15 +133,6 @@ fn compute_peaks_126(pcm: &[i16]) -> Vec<u32> {
             (10.0 + norm * 75.0).round().clamp(10.0, 85.0) as u32
         })
         .collect()
-}
-
-fn source_label(src: ProsodyDecisionSource) -> &'static str {
-    match src {
-        ProsodyDecisionSource::AutoModel => "model",
-        ProsodyDecisionSource::Rules => "rule",
-        ProsodyDecisionSource::Fallback => "fallback",
-        ProsodyDecisionSource::ManualOverride => "manual",
-    }
 }
 
 fn trim_edge_silence_f32(pcm: &[f32], pad_samples: usize) -> &[f32] {
@@ -277,8 +247,6 @@ fn run_native_48k(
     qtts_path: &str,
     repack_dir: &str,
     accel_cfg: AccelOffloadConfig,
-    prosody_qtts: Option<String>,
-    intensity: ProsodyIntensity,
     simple_controls: bool,
     tracks: &[TrackSpec],
     out_dir: &Path,
@@ -319,28 +287,9 @@ fn run_native_48k(
         eng.execution_profile()
     );
 
-    let resolver: Option<Arc<dyn ProsodyResolver>> = if let Some(pq) = prosody_qtts {
-        let mgr = svc_prosody::global_prosody();
-        mgr.set_config(ProsodyMode::AutoModel, intensity);
-        let t_p = Instant::now();
-        mgr.load_from_source(
-            ModelSource::FilePath(pq.clone()),
-            Some(pq.clone()),
-            profile.clone(),
-        )
-        .expect("load prosody director");
-        println!(
-            "[render-demo 48k] loaded Prosody Director ({pq}) in {:.1}ms | intensity={intensity:?}",
-            t_p.elapsed().as_secs_f64() * 1000.0
-        );
-        Some(svc_prosody::service_resolver())
-    } else {
-        None
-    };
-
     let ar_pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(1));
 
-    for (t_idx, track) in tracks.iter().enumerate() {
+    for track in tracks {
         let base_seed = track.seed.unwrap_or(42);
         let steps = track.timesteps.unwrap_or(8);
         println!(
@@ -401,42 +350,22 @@ fn run_native_48k(
         let mut track_f32: Vec<f32> = Vec::new();
         let mut times: Vec<f64> = Vec::with_capacity(track.lines.len() + 1);
         let mut decisions: Vec<Value> = Vec::with_capacity(track.lines.len());
-        let stream_id = 1000 + t_idx as u64;
         const BASELINE_RMS_DB: f32 = -21.0;
 
-        // Pre-resolve prosody decisions so transition pauses before emotional shifts feel organic.
-        let mut resolved_lines: Vec<(Option<String>, u32, f32, &'static str)> =
-            Vec::with_capacity(track.lines.len());
-        for (j, line) in track.lines.iter().enumerate() {
-            let manual_ctrl = track.line_controls.get(j).and_then(|c| c.clone());
-            let item = if let Some(ref res) = resolver {
-                let req = ProsodyRequest {
-                    raw_text: line,
-                    spoken_text: line,
-                    stream_id,
-                    sentence_index: j,
-                    thermal: ThermalLevel::None,
-                    cancel: &CancelToken::new(),
-                    timeout_ms: 1500,
+        let resolved_lines: Vec<(Option<String>, u32, f32, &'static str)> = track
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(j, _line)| {
+                let manual_ctrl = track.line_controls.get(j).and_then(|c| c.clone());
+                let ctrl = if simple_controls {
+                    simplify_control_prompt(manual_ctrl)
+                } else {
+                    manual_ctrl
                 };
-                match res.resolve(&req) {
-                    Some(d) => (
-                        if simple_controls {
-                            simplify_control_prompt(d.control_prompt)
-                        } else {
-                            d.control_prompt
-                        },
-                        d.pause_after_ms.clamp(320, 560),
-                        d.gain_db,
-                        source_label(d.source),
-                    ),
-                    None => (manual_ctrl, 360, 0.0, "fallback"),
-                }
-            } else {
-                (manual_ctrl, 360, 0.0, "manual")
-            };
-            resolved_lines.push(item);
-        }
+                (ctrl, 360, 0.0, "manual")
+            })
+            .collect();
 
         for (j, line) in track.lines.iter().enumerate() {
             let start_sec = track_f32.len() as f64 / sr as f64;
@@ -541,8 +470,6 @@ fn run_native_48k(
             meta_path.display()
         );
     }
-
-    svc_prosody::global_prosody().unload();
 }
 
 pub fn run(args: &[String]) {
@@ -554,17 +481,8 @@ pub fn run(args: &[String]) {
         eprintln!("render-demo: {e}");
         std::process::exit(2);
     });
-    let prosody_qtts = flag_str(args, "--prosody-qtts");
     let native_48k = args.iter().any(|a| a == "--native-48k");
     let simple_controls = args.iter().any(|a| a == "--simple-controls");
-    let intensity = match flag_str(args, "--prosody-intensity")
-        .unwrap_or_else(|| "dramatic".to_string())
-        .as_str()
-    {
-        "subtle" => ProsodyIntensity::Subtle,
-        "standard" => ProsodyIntensity::Standard,
-        _ => ProsodyIntensity::Dramatic,
-    };
 
     std::fs::create_dir_all(&out_dir).expect("create out_dir");
     let tracks = parse_tracks_manifest(
@@ -576,8 +494,6 @@ pub fn run(args: &[String]) {
             &qtts_path,
             &repack_dir,
             accel_cfg,
-            prosody_qtts,
-            intensity,
             simple_controls,
             &tracks,
             &out_dir,
@@ -605,29 +521,6 @@ pub fn run(args: &[String]) {
         pipeline.is_htp_active()
     );
 
-    let last_decision = Arc::new(Mutex::new(None::<ProsodyDecision>));
-    let resolver: Option<Arc<dyn ProsodyResolver>> = if let Some(pq) = prosody_qtts {
-        let mgr = svc_prosody::global_prosody();
-        mgr.set_config(ProsodyMode::AutoModel, intensity);
-        let t_p = Instant::now();
-        mgr.load_from_source(
-            ModelSource::FilePath(pq.clone()),
-            Some(pq.clone()),
-            profile.clone(),
-        )
-        .expect("load prosody director");
-        println!(
-            "[render-demo] loaded Prosody Director ({pq}) in {:.1}ms | intensity={intensity:?}",
-            t_p.elapsed().as_secs_f64() * 1000.0
-        );
-        Some(Arc::new(RecordingResolver {
-            inner: svc_prosody::service_resolver(),
-            last: Arc::clone(&last_decision),
-        }))
-    } else {
-        None
-    };
-
     let default_voice_id = pipeline
         .list_voices()
         .first()
@@ -649,7 +542,6 @@ pub fn run(args: &[String]) {
                         speech_rate: 1.0,
                     },
                     ProsodyControlIntent::ManualOverride(Some(desc.to_string())),
-                    None,
                     CancelToken::new(),
                     ThermalLevel::None,
                 )
@@ -682,19 +574,11 @@ pub fn run(args: &[String]) {
         let mut decisions: Vec<Value> = Vec::with_capacity(track.lines.len());
 
         for (j, line) in track.lines.iter().enumerate() {
-            *last_decision.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let start_sec = track_pcm.len() as f64 / AUDIO_SAMPLE_RATE as f64;
             times.push((start_sec * 100.0).round() / 100.0);
 
             let t_l = Instant::now();
             let manual_ctrl = track.line_controls.get(j).and_then(|c| c.clone());
-            let intent = if resolver.is_some() {
-                ProsodyControlIntent::FollowSettings {
-                    fallback_control: None,
-                }
-            } else {
-                ProsodyControlIntent::ManualOverride(manual_ctrl.clone())
-            };
             let stream = pipeline
                 .synthesize_stream_with_intent(
                     SynthesisRequest {
@@ -702,8 +586,7 @@ pub fn run(args: &[String]) {
                         voice_id: voice_id.clone(),
                         speech_rate: rate,
                     },
-                    intent,
-                    resolver.clone(),
+                    ProsodyControlIntent::ManualOverride(manual_ctrl.clone()),
                     CancelToken::new(),
                     ThermalLevel::None,
                 )
@@ -712,19 +595,7 @@ pub fn run(args: &[String]) {
             let trimmed = trim_edge_silence(&raw, 1440); // 60ms natural breath padding
             track_pcm.extend_from_slice(trimmed);
 
-            let dec = last_decision
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let (ctrl, pause_ms, gain_db, src) = match dec {
-                Some(d) => (
-                    d.control_prompt,
-                    d.pause_after_ms.clamp(180, 440),
-                    d.gain_db,
-                    source_label(d.source),
-                ),
-                None => (manual_ctrl, 280, 0.0, "manual"),
-            };
+            let (ctrl, pause_ms, gain_db, src) = (manual_ctrl, 280, 0.0, "manual");
 
             let gap_ms = if j + 1 < track.lines.len() {
                 pause_ms
@@ -784,8 +655,6 @@ pub fn run(args: &[String]) {
             meta_path.display()
         );
     }
-
-    svc_prosody::global_prosody().unload();
 }
 
 #[cfg(test)]
