@@ -1439,7 +1439,7 @@ internal class StereoMusicPlayer(
 
     fun deleteFavorite(id: String): Boolean = favorites.deleteFavorite(id)
 
-    fun clearFavoriteLyricId(lyricId: String): Int = favorites.clearLyricId(lyricId)
+    fun clearFavoriteLyricId(lyricId: String): Boolean = favorites.clearLyricId(lyricId)
 
     /** Reserve a fresh playback generation synchronously before reading a favorite WAV off disk. */
     fun reservePlaybackGeneration(): Long = synchronized(stateLock) {

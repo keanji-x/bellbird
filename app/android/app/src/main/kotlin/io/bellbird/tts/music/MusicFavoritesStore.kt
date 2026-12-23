@@ -165,23 +165,32 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         return deletedWav || deletedJson
     }
 
-    /** Clears matching [lyricId] from every saved sidecar atomically; returns updated count. */
-    fun clearLyricId(lyricId: String): Int {
+    /**
+     * Clears matching [lyricId] from every saved sidecar atomically.
+     * Returns `true` when zero or more matches are cleared cleanly, and `false`
+     * on invalid ID or any I/O failure.
+     */
+    fun clearLyricId(lyricId: String): Boolean {
         val target = lyricId.trim()
-        if (!isSafeId(target)) return 0
-        var cleared = 0
+        if (!isSafeId(target)) return false
+        if (rootDir.exists() && (!rootDir.isDirectory || isSymlink(rootDir))) return false
+        var allOk = true
         for (meta in listFavorites()) {
             if (meta.lyricId != target) continue
-            val jsonFile = safeChild(meta.id, "json")
-            val jsonTmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
-            val updated = meta.copy(lyricId = null)
+            var jsonTmp: File? = null
             runCatching {
-                jsonTmp.writeText(updated.toJson(), Charsets.UTF_8)
-                check(jsonTmp.renameTo(jsonFile)) { "failed to clear lyricId" }
-                cleared++
-            }.onFailure { jsonTmp.delete() }
+                val jsonFile = safeChild(meta.id, "json")
+                val tmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
+                jsonTmp = tmp
+                val updated = meta.copy(lyricId = null)
+                tmp.writeText(updated.toJson(), Charsets.UTF_8)
+                check(tmp.renameTo(jsonFile)) { "failed to clear lyricId" }
+            }.onFailure {
+                jsonTmp?.delete()
+                allOk = false
+            }
         }
-        return cleared
+        return allOk
     }
 
     fun favoriteFile(id: String): File? {

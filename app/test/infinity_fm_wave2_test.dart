@@ -32,6 +32,9 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
 
   Completer<String?>? loadGate;
   bool saveResult = true;
+  bool clearLyricResult = true;
+  int clearLyricCalls = 0;
+  Completer<void>? saveFavoriteGate;
   final List<Completer<bool>> saveGates = [];
   final List<String> savedPayloads = [];
 
@@ -55,6 +58,39 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
     if (!saveResult) return false;
     musicStudioJson = json;
     return true;
+  }
+
+  @override
+  Future<bool> musicClearFavoriteLyricId(String lyricId) async {
+    clearLyricCalls++;
+    if (!clearLyricResult) return false;
+    return super.musicClearFavoriteLyricId(lyricId);
+  }
+
+  @override
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicSaveFavoriteWav({
+    required String title,
+    required String presetId,
+    required int seed,
+    int? bpm,
+    required String caption,
+    int seconds = 30,
+    String? lyricId,
+  }) async {
+    final gate = saveFavoriteGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    return super.musicSaveFavoriteWav(
+      title: title,
+      presetId: presetId,
+      seed: seed,
+      bpm: bpm,
+      caption: caption,
+      seconds: seconds,
+      lyricId: lyricId,
+    );
   }
 }
 
@@ -165,6 +201,14 @@ void main() {
         'version': 1,
         'builtInOverrides': {
           'lofi_piano': 'corrupt_string',
+          'city_pop': {
+            'id': 'morning_folk', // Mismatched inner ID -> skipped!
+            'frequencyMhz': 102.0,
+            'caption': 'mismatched override',
+            'bpm': 110,
+            'paletteIndex': 0,
+            'customName': '错位官方台',
+          },
           'rainy_jazz': {
             'id': 'rainy_jazz',
             'frequencyMhz': 91.8,
@@ -232,6 +276,10 @@ void main() {
       });
       final store = FmStationStore()..loadFromJsonString(raw);
       expect(store.stationById('rainy_jazz').customName, '好爵士');
+      expect(store.hasBuiltInOverride('city_pop'), isFalse);
+      expect(store.stationById('city_pop').customName, isNull);
+      expect(store.stationById('morning_folk').customName, isNull);
+      expect(store.stations.where((s) => s.id == 'morning_folk').length, 1);
       expect(store.customStations.map((s) => s.id).toList(), ['fm_ok_1']);
       expect(store.customStations.first.customName, '海边夜色');
       expect(store.userLyrics.map((d) => d.id).toList(), ['lyric_ok_1']);
@@ -523,6 +571,83 @@ void main() {
       expect(saved.lyricId, isNull);
       ctrl.dispose();
     });
+
+    test('R4 P1: deleteLyricDraft write failure interleaved with in-flight save preserves lyricId on both favorites', () async {
+      final bridge = _ControllableStudioBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: bridge,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      final draft = await ctrl.saveLyricDraft(
+        title: '晚风',
+        rawLyrics: '[verse]\n晚风吹',
+      );
+      expect(draft, isNotNull);
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(
+          customLyrics: draft!.rawLyrics,
+          activeLyricId: draft.id,
+        ),
+      );
+      expect(await ctrl.saveCurrentClip(title: '已有收藏'), isTrue);
+      expect(ctrl.favorites.single.lyricId, draft.id);
+
+      // Start an in-flight save and fail deleteLyricDraft's studio JSON write mid-flight.
+      bridge.saveFavoriteGate = Completer<void>();
+      bridge.saveResult = false;
+      final inFlightSave = ctrl.saveCurrentClip(title: '在途收藏');
+      await pumpEventQueue();
+      final deleteOk = await ctrl.deleteLyricDraft(draft.id);
+      expect(deleteOk, isFalse);
+      // Neither memory nor clearFavoriteLyricId may have been touched.
+      expect(bridge.clearLyricCalls, 0);
+      expect(ctrl.studio.lyricById(draft.id), isNotNull);
+      expect(ctrl.tune.activeLyricId, draft.id);
+
+      bridge.saveFavoriteGate!.complete();
+      expect(await inFlightSave, isTrue);
+      final existing = ctrl.favorites.firstWhere((f) => f.title == '已有收藏');
+      final inFlight = ctrl.favorites.firstWhere((f) => f.title == '在途收藏');
+      expect(existing.lyricId, draft.id);
+      expect(inFlight.lyricId, draft.id);
+      ctrl.dispose();
+    });
+
+    test('R4 P1: deleteLyricDraft returns false and restores studio JSON when musicClearFavoriteLyricId returns false', () async {
+      final bridge = _ControllableStudioBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: bridge,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      final draft = await ctrl.saveLyricDraft(
+        title: '雨窗',
+        rawLyrics: '[verse]\n雨声落',
+      );
+      expect(draft, isNotNull);
+      final prevJson = bridge.musicStudioJson;
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(
+          customLyrics: draft!.rawLyrics,
+          activeLyricId: draft.id,
+        ),
+      );
+      expect(await ctrl.saveCurrentClip(title: '雨窗曲'), isTrue);
+
+      bridge.clearLyricResult = false;
+      final deleteOk = await ctrl.deleteLyricDraft(draft.id);
+      expect(deleteOk, isFalse);
+      expect(bridge.clearLyricCalls, 1);
+      // Studio JSON was restored to prevJson and memory stayed untouched.
+      expect(bridge.musicStudioJson, prevJson);
+      expect(ctrl.studio.lyricById(draft.id), isNotNull);
+      expect(ctrl.tune.activeLyricId, draft.id);
+      expect(ctrl.favorites.single.lyricId, draft.id);
+      ctrl.dispose();
+    });
   });
 
   group('P2 fixes, stationery paste, main stage & real 1.35x modal tests', () {
@@ -633,6 +758,55 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('纯器乐'), findsNothing);
       expect(find.textContaining('FM 107.4'), findsOneWidget);
+    });
+
+    testWidgets('R4 P2: deleted custom station favorite never displays FM 88.4 in Archive', (tester) async {
+      final store = FmStationStore();
+      await tester.pumpWidget(
+        _appWithMedia(
+          locale: const Locale('zh', 'CN'),
+          width: 360,
+          textScale: 1.0,
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: TextButton(
+                key: const Key('open_deleted_st_ar'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  stationStore: store,
+                  favorites: const [
+                    MusicFavorite(
+                      id: 'fav_deleted_custom',
+                      title: '雨夜茶屋',
+                      presetId: 'fm_deleted_999',
+                      seed: 42,
+                      bpm: 78,
+                      caption: 'warm cello',
+                      durationMs: 28000,
+                      sizeBytes: 1024,
+                      createdAtMs: 1,
+                    ),
+                  ],
+                  lyrics: LyricDraft.builtInSamples,
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open_deleted_st_ar')));
+      await tester.pumpAndSettle();
+      expect(find.text('雨夜茶屋'), findsOneWidget);
+      expect(find.textContaining('FM 88.4'), findsNothing);
+      expect(find.textContaining('78 BPM'), findsOneWidget);
+      expect(find.textContaining('00:28'), findsOneWidget);
     });
 
     testWidgets('P2-4: idle canvas hides hardcoded 00:28 total and workspace header opens Band Directory', (tester) async {

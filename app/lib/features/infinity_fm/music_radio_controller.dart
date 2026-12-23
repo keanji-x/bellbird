@@ -684,11 +684,36 @@ class MusicRadioController extends ChangeNotifier {
   Future<bool> deleteLyricDraft(String id) {
     return _enqueueStudioMutation<bool>(() async {
       if (_disposed) return false;
+      final nextJson = _studio.jsonWithoutLyricDraft(id);
+      if (nextJson == null) return false;
       final prevJson = _studio.toJsonString();
-      if (!_studio.deleteLyricDraft(id)) return false;
-      if (!await _persistStudioOrRollback(prevJson)) {
+
+      // Persist both studio JSON and favorite-sidecar cleanup BEFORE mutating
+      // any in-memory state so failures or in-flight saves never lose lineage.
+      bool studioSaved = false;
+      try {
+        studioSaved = await bridge.musicSaveStudioJson(nextJson);
+      } catch (_) {
+        studioSaved = false;
+      }
+      if (!studioSaved) return false;
+
+      bool cleared = false;
+      try {
+        cleared = await bridge.musicClearFavoriteLyricId(id);
+      } catch (_) {
+        cleared = false;
+      }
+      if (!cleared) {
+        try {
+          await bridge.musicSaveStudioJson(prevJson);
+        } catch (_) {
+          // Best-effort restore of previous studio JSON.
+        }
         return false;
       }
+
+      _studio.deleteLyricDraft(id);
       if (_tune.activeLyricId == id) {
         _tune = _tune.copyWith(clearActiveLyricId: true);
       }
@@ -698,10 +723,7 @@ class MusicRadioController extends ChangeNotifier {
       if (_prebufferedSegmentMeta?.lyricId == id) {
         _prebufferedSegmentMeta = _prebufferedSegmentMeta!.clearLyricId();
       }
-      final clearedFavs = await bridge.musicClearFavoriteLyricId(id);
-      if (clearedFavs > 0 && !_disposed) {
-        await loadFavorites();
-      }
+      _favoritesState.clearLyricId(id);
       if (!_disposed) _notify();
       return true;
     });
@@ -840,7 +862,7 @@ class MusicRadioController extends ChangeNotifier {
             ? rawLyricId
             : null;
     final stationMissing =
-        meta != null && _studio.stationById(meta.presetId).id != meta.presetId;
+        meta != null && _studio.findById(meta.presetId) == null;
     final resolvedTitle = (stationMissing && meta.stationName.isNotEmpty)
         ? meta.stationName
         : title;
@@ -861,11 +883,16 @@ class MusicRadioController extends ChangeNotifier {
       if (_disposed) return false;
       if (res.ok) {
         final savedFav = res.favorite;
-        if (targetLyricId != null &&
-            savedFav != null &&
-            _studio.lyricById(targetLyricId) == null) {
-          // Concurrent draft deletion during save -> clear the dangling link.
-          await bridge.musicClearFavoriteLyricId(targetLyricId);
+        final savedLyricId =
+            savedFav != null ? savedFav.lyricId : targetLyricId;
+        if (savedLyricId != null && _studio.lyricById(savedLyricId) == null) {
+          // Concurrent draft deletion committed during save -> clear the dangling link.
+          try {
+            final cleared = await bridge.musicClearFavoriteLyricId(savedLyricId);
+            if (cleared) _favoritesState.clearLyricId(savedLyricId);
+          } catch (_) {
+            // Keep memory aligned with disk if cleanup fails.
+          }
         }
         _favoritesState.linkSegmentFavorite(
           targetSegmentId,

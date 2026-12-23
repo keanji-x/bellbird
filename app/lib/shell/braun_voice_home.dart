@@ -539,6 +539,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       favorites: _musicCtrl.favorites,
       lyrics: _musicCtrl.lyricsNotebook,
       stations: _musicCtrl.stations,
+      stationStore: _musicCtrl.studio,
       playingFavoriteId: _musicCtrl.playingFavoriteId,
       playbackState: _musicCtrl.state,
       initialTab: initialTab,

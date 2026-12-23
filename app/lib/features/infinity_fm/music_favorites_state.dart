@@ -39,6 +39,27 @@ class MusicFavoritesState {
     _segmentFavoriteIds.removeWhere((_, favId) => favId == favoriteId);
   }
 
+  void clearLyricId(String lyricId) {
+    _favorites = List<MusicFavorite>.unmodifiable([
+      for (final f in _favorites)
+        if (f.lyricId == lyricId)
+          MusicFavorite(
+            id: f.id,
+            title: f.title,
+            presetId: f.presetId,
+            seed: f.seed,
+            bpm: f.bpm,
+            caption: f.caption,
+            durationMs: f.durationMs,
+            sizeBytes: f.sizeBytes,
+            createdAtMs: f.createdAtMs,
+            lyricId: null,
+          )
+        else
+          f,
+    ]);
+  }
+
   void beginSave() {
     _savingFavorite = true;
     _saveFailedBanner = false;

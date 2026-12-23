@@ -6,6 +6,7 @@ import '../../core/design/player_symbol.dart';
 import '../../core/design/sheet_container.dart';
 import '../../core/l10n/app_strings.dart';
 import 'braun_tactile_controls.dart';
+import 'fm_station_store.dart';
 import 'lyrics_notebook.dart';
 import 'music_radio_models.dart';
 
@@ -16,6 +17,7 @@ Future<void> showRadioStationLibrarySheet({
   required List<MusicFavorite> favorites,
   required List<LyricDraft> lyrics,
   List<FmStation> stations = FmStation.defaultStations,
+  FmStationStore? stationStore,
   required String? playingFavoriteId,
   MusicPlaybackState playbackState = MusicPlaybackState.idle,
   required ValueChanged<String> onPlayFavorite,
@@ -39,6 +41,7 @@ Future<void> showRadioStationLibrarySheet({
         favorites: favorites,
         lyrics: lyrics,
         stations: stations,
+        stationStore: stationStore,
         playingFavoriteId: playingFavoriteId,
         playbackState: playbackState,
         initialTab: initialTab,
@@ -74,6 +77,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     required this.favorites,
     required this.lyrics,
     required this.stations,
+    this.stationStore,
     required this.playingFavoriteId,
     required this.playbackState,
     required this.initialTab,
@@ -90,6 +94,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final List<MusicFavorite> favorites;
   final List<LyricDraft> lyrics;
   final List<FmStation> stations;
+  final FmStationStore? stationStore;
   final String? playingFavoriteId;
   final MusicPlaybackState playbackState;
   final int initialTab;
@@ -126,8 +131,10 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     _lyricFilterId = widget.initialLyricFilterId;
   }
 
-  FmStation _stationFor(String id) =>
-      widget.stations.where((s) => s.id == id).firstOrNull ?? FmStation.byId(id);
+  FmStation? _stationFor(String id) =>
+      widget.stationStore != null
+          ? widget.stationStore!.findById(id)
+          : widget.stations.where((s) => s.id == id).firstOrNull;
 
   LyricDraft? _lyricFor(String? id) =>
       (id == null || id.isEmpty) ? null : _lyrics.where((l) => l.id == id).firstOrNull;
@@ -301,10 +308,22 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final st = _stationFor(fav.presetId);
     final origin = _lyricFor(fav.lyricId);
     final sanitized = sanitizeFavoriteTitle(fav.title);
-    final title = sanitized.isNotEmpty ? sanitized : st.displayName(s);
-    // Never falsely label unlinked/vocal-station/deleted-draft clips as "Instrumental".
-    final originPart = origin != null ? s.radioLyricOriginTag(origin.title) : st.displayName(s);
-    final meta = '$originPart · FM ${st.formattedFrequency} · ${fav.formattedDuration}';
+    final title = sanitized.isNotEmpty
+        ? sanitized
+        : (st?.displayName(s) ?? origin?.title ?? fav.formattedDuration);
+    // Never falsely label deleted custom stations as FM 88.4 or unlinked clips as Instrumental.
+    final metaParts = <String>[
+      if (origin != null)
+        s.radioLyricOriginTag(origin.title)
+      else if (st != null)
+        st.displayName(s),
+      if (st != null)
+        'FM ${st.formattedFrequency}'
+      else if (fav.bpm != null && fav.bpm! > 0)
+        '${fav.bpm} BPM',
+      fav.formattedDuration,
+    ];
+    final meta = metaParts.join(' · ');
     final active = fav.id == _activeFavId;
     final playing = active && _favState == MusicPlaybackState.playing;
 

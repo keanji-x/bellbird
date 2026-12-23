@@ -137,8 +137,10 @@ class FmStationStore {
   MusicQualityProbeRecord? probeFor(MusicRenderMode mode) =>
       _probeRecords[mode];
 
-  FmStation stationById(String? id) {
-    if (id == null || id.isEmpty) return stations.first;
+  /// Looks up a station by [id], returning `null` if not found (never falls back
+  /// to `stations.first` / `FM 88.4`).
+  FmStation? findById(String? id) {
+    if (id == null || id.isEmpty) return null;
     final builtIn = _builtInOverrides[id];
     if (builtIn != null) return builtIn;
     for (final custom in _customStations) {
@@ -147,8 +149,10 @@ class FmStationStore {
     for (final def in FmStation.defaultStations) {
       if (def.id == id) return def;
     }
-    return stations.first;
+    return null;
   }
+
+  FmStation stationById(String? id) => findById(id) ?? stations.first;
 
   bool hasBuiltInOverride(String id) => _builtInOverrides.containsKey(id);
 
@@ -368,18 +372,30 @@ class FmStationStore {
     _probeRecords[record.mode] = record;
   }
 
-  String toJsonString() {
+  String _encodeJson({String? excludeLyricId}) {
     return jsonEncode(<String, Object?>{
       'version': schemaVersion,
       'builtInOverrides': <String, Object?>{
         for (final e in _builtInOverrides.entries) e.key: e.value.toJson(),
       },
       'customStations': [for (final s in _customStations) s.toJson()],
-      'lyrics': [for (final d in _userLyrics) d.toJson()],
+      'lyrics': [
+        for (final d in _userLyrics)
+          if (d.id != excludeLyricId) d.toJson(),
+      ],
       'probes': <String, Object?>{
         for (final e in _probeRecords.entries) e.key.name: e.value.toJson(),
       },
     });
+  }
+
+  String toJsonString() => _encodeJson();
+
+  /// Returns serialized JSON with user lyric draft [id] removed without
+  /// mutating in-memory state, or `null` if no user draft matches [id].
+  String? jsonWithoutLyricDraft(String id) {
+    if (!_userLyrics.any((d) => d.id == id)) return null;
+    return _encodeJson(excludeLyricId: id);
   }
 
   /// Hydrates store state from a persisted JSON string. Each entry is parsed
@@ -404,13 +420,21 @@ class FmStationStore {
             final def = FmStation.defaultStations
                 .where((d) => d.id == id)
                 .firstOrNull;
-            if (def == null || entry.value is! Map) continue;
+            final valueMap = entry.value;
+            if (def == null || valueMap is! Map) continue;
+            final rawInnerId = valueMap['id'];
+            if (rawInnerId != null &&
+                (rawInnerId is! String || rawInnerId.trim() != id)) {
+              continue;
+            }
             final parsed = FmStation.fromJson(
-              entry.value as Map,
+              valueMap,
               fallback: def,
               isBuiltIn: true,
             );
-            if (parsed != null) _builtInOverrides[id] = parsed;
+            if (parsed != null && parsed.id == id) {
+              _builtInOverrides[id] = parsed;
+            }
           } catch (_) {
             // Skip malformed single override without dropping others.
           }
