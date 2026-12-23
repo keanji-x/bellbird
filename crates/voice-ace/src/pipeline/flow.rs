@@ -129,6 +129,8 @@ pub fn fill_time_embed(dst: &mut [f32], t: f32) -> Result<(), TtsError> {
     Ok(())
 }
 
+/// Maximum permitted DiT diffusion steps per window (matches `voice-service`).
+pub const MAX_DIT_STEPS: usize = 64;
 /// DiT cache mode: legacy uniform AB3+RK2 (`0..=2`), low-`t` power grid without RK2 (`3`),
 /// or low-`t` power grid without RK2 plus damped 1st-order TaylorSeer on `(dit0, dit1)` (`4`).
 pub const DIT_CACHE_POWER_GRID_NO_CACHE: u32 = 3;
@@ -153,11 +155,10 @@ pub fn power_grid_gamma(steps: usize) -> f64 {
 
 /// Build strictly descending time grid `t_0 = 1.0 > ... > t_N = 0.0` of length `steps + 1`.
 pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsError> {
-    if steps == 0 {
-        return Err(invalid("steps must be > 0"));
+    if steps == 0 || steps > MAX_DIT_STEPS {
+        return Err(invalid(format!("steps {steps} must be within 1..={MAX_DIT_STEPS}")));
     }
-    let cap = steps.checked_add(1).ok_or_else(|| invalid("steps overflow"))?;
-    let mut grid = Vec::with_capacity(cap);
+    let mut grid = Vec::with_capacity(steps + 1);
     let gamma = (cache_mode >= DIT_CACHE_POWER_GRID_NO_CACHE).then(|| power_grid_gamma(steps));
     for k in 0..=steps {
         let t = if k == 0 {
@@ -172,6 +173,13 @@ pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsErr
             }
         };
         grid.push(t);
+    }
+    if grid.first().copied() != Some(1.0)
+        || grid.last().copied() != Some(0.0)
+        || !grid.iter().all(|v| v.is_finite())
+        || !grid.windows(2).all(|w| w[0] > w[1])
+    {
+        return Err(invalid("time grid must be finite and strictly descending from 1.0 to 0.0"));
     }
     Ok(grid)
 }
@@ -252,6 +260,40 @@ impl TwoSlotResidualHistory {
             })
             .collect();
         all_finite.then_some(out)
+    }
+}
+
+/// Two-slot damped 1st-order TaylorSeer residual cache for `(dit0, dit1)` (`dit_cache == 4`).
+pub struct TaylorSeerCache {
+    d0: TwoSlotResidualHistory,
+    d1: TwoSlotResidualHistory,
+}
+
+impl Default for TaylorSeerCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaylorSeerCache {
+    pub fn new() -> Self {
+        Self {
+            d0: TwoSlotResidualHistory::new(),
+            d1: TwoSlotResidualHistory::new(),
+        }
+    }
+
+    /// Evaluate `(dit0, dit1)` reusing damped Taylor-1 residuals when `allow_cache` is true
+    /// and history is valid, falling back to fresh evaluations on missing/tiny-dt/non-finite state.
+    pub fn eval_dit01(
+        &mut self,
+        dit_in: &[f32],
+        t: f32,
+        allow_cache: bool,
+        run_dit0: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+        run_dit1: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+    ) -> Result<(Vec<f32>, Vec<f32>), TtsError> {
+        eval_dit01_with_taylor(dit_in, t, allow_cache, &mut self.d0, &mut self.d1, run_dit0, run_dit1)
     }
 }
 
@@ -338,7 +380,7 @@ pub fn pack_varlen_dit_in(
 }
 
 /// 2-point Gauss-Legendre Adams-Bashforth weights matching upstream `render.cpp:adams_weights`.
-fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
+pub fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
     let (mid, off) = ((start as f64 + end as f64) * 0.5, (start as f64 - end as f64) * 0.5 / 3.0_f64.sqrt());
     (0..nodes.len()).map(|i| {
         let sum: f64 = [mid - off, mid + off].into_iter().map(|pt| {
@@ -354,7 +396,7 @@ pub fn solve_window_ab3(
     random: &[f32], source: &[f32], reference: &[f32], valid_frames: usize, window_frames: usize,
     redo: usize, steps: usize, cache_mode: u32, mut predict: impl FnMut(&[f32], f32, bool) -> Result<Vec<f32>, TtsError>,
 ) -> Result<Vec<f32>, TtsError> {
-    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames || steps == 0 {
+    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames || steps == 0 || steps > MAX_DIT_STEPS {
         return Err(invalid("invalid solve_window_ab3 frame/step bounds"));
     }
     let (n, ref_frames) = (checked_buf(window_frames, LATENT_DIM)?, reference.len() / LATENT_DIM);
@@ -526,8 +568,7 @@ pub(crate) fn render_flow_window(
     }
     let null_tok = ctx.assets.dit_null_token();
     let mut cached_mid: Option<Vec<f32>> = None;
-    let mut taylor_d0 = TwoSlotResidualHistory::new();
-    let mut taylor_d1 = TwoSlotResidualHistory::new();
+    let mut taylor = TaylorSeerCache::new();
     solve_window_ab3(
         &random,
         &source,
@@ -548,12 +589,10 @@ pub(crate) fn render_flow_window(
                 null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
             )?;
             let (_h0, h1) = if ctx.cfg.dit_cache == DIT_CACHE_POWER_GRID_TAYLOR_SEER {
-                eval_dit01_with_taylor(
+                taylor.eval_dit01(
                     scratch.dit_in,
                     t,
                     allow_cache,
-                    &mut taylor_d0,
-                    &mut taylor_d1,
                     |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
                     |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
                 )?
@@ -755,7 +794,17 @@ mod tests {
 
     #[test]
     fn power_grid_monotonicity_and_exact_values() {
-        assert!(build_time_grid(0, 3).is_err());
+        for mode in 0..=4 {
+            assert!(build_time_grid(0, mode).is_err(), "mode={mode} steps=0");
+            assert!(build_time_grid(MAX_DIT_STEPS + 1, mode).is_err(), "mode={mode} steps=MAX+1");
+            assert!(build_time_grid(usize::MAX, mode).is_err(), "mode={mode} steps=usize::MAX");
+            let max_grid = build_time_grid(MAX_DIT_STEPS, mode).unwrap();
+            assert_eq!(max_grid.len(), MAX_DIT_STEPS + 1);
+            assert_eq!((max_grid[0], max_grid[MAX_DIT_STEPS]), (1.0, 0.0));
+            assert!(max_grid.windows(2).all(|w| w[0] > w[1]));
+            assert!(solve_window_ab3(&vec![0.0; 4 * LATENT_DIM], &vec![0.0; 4 * LATENT_DIM], &[], 4, 4, 0, MAX_DIT_STEPS + 1, mode, |_, _, _| Ok(vec![])).is_err());
+            assert!(solve_window_ab3(&vec![0.0; 4 * LATENT_DIM], &vec![0.0; 4 * LATENT_DIM], &[], 4, 4, 0, usize::MAX, mode, |_, _, _| Ok(vec![])).is_err());
+        }
         assert_eq!(nfe_per_window(5, 0).unwrap(), 6);
         assert_eq!(nfe_per_window(5, 1).unwrap(), 6);
         assert_eq!(nfe_per_window(5, 2).unwrap(), 6);
