@@ -21,6 +21,7 @@ class HexagonTarget:
     native_w4a16: bool
     example_socs: str
     models: tuple[tuple[str, str], ...] = ()
+    vtcm_mb: int = 0
 
     @property
     def target_tag(self) -> str:
@@ -67,6 +68,9 @@ def load_soc_registry(
             raise error_cls(f"Inconsistent preferred_weight_bits={pref_bits!r} for v{arch}")
         if type(default_model) is not int or default_model <= 0:
             raise error_cls(f"Invalid default_qnn_soc_model={default_model!r} for v{arch}")
+        vtcm_mb = entry.get("vtcm_mb", 0)
+        if type(vtcm_mb) is not int or not (0 <= vtcm_mb <= 64):
+            raise error_cls(f"Invalid vtcm_mb={vtcm_mb!r} for v{arch} (expected int in 0..=64)")
         if type(example_socs) is not str or not example_socs:
             raise error_cls(f"example_socs must be non-empty str for v{arch}")
         if arch in seen:
@@ -118,5 +122,6 @@ def load_hexagon_targets(
                 and soc["qnn_soc_model"] > 0
                 and isinstance(soc.get("id"), str)
             ),
+            vtcm_mb=entry.get("vtcm_mb", 0),
         )
     return targets

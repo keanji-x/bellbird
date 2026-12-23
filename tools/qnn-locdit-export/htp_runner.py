@@ -222,6 +222,16 @@ def check_export_receipt(in_dir: Path, jobs: Sequence[CompileJob], model_fp: str
     return receipt
 
 
+def resolve_vtcm_mb(target: HexagonTarget, vtcm_mb: Optional[int] = None) -> int:
+    """Resolve and validate effective QNN HTP VTCM size in MB (0 omits `vtcm_mb` option)."""
+    resolved = target.vtcm_mb if vtcm_mb is None else vtcm_mb
+    if type(resolved) is not int or not (0 <= resolved <= 64):
+        raise ValueError(
+            f"vtcm_mb must be an integer in 0..=64 (0 omits option), got {resolved!r}"
+        )
+    return resolved
+
+
 def execute_jobs(
     jobs: Sequence[CompileJob],
     target: HexagonTarget,
@@ -233,6 +243,7 @@ def execute_jobs(
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
     *,
+    vtcm_mb: Optional[int] = None,
     write_manifest: bool = True,
     detect_qnn_versions_fn: Optional[Callable[[], Tuple[str, Optional[str]]]] = None,
     cap_ir_version_fn: Optional[Callable[[Path, int], bool]] = None,
@@ -247,6 +258,7 @@ def execute_jobs(
     _check_receipt = check_export_receipt_fn or check_export_receipt
     _derive_b4 = derive_lm_b4_fn or derive_lm_b4
 
+    resolved_vtcm_mb = resolve_vtcm_mb(target, vtcm_mb)
     validate_inputs_and_dirs(in_dir, out_dir, jobs)
     validate_pf16_inputs(jobs)
     export = None
@@ -279,6 +291,8 @@ def execute_jobs(
                 "enable_htp_fp16_precision": "1",
                 "enable_htp_weight_sharing": "1",
             }
+            if resolved_vtcm_mb > 0:
+                qnn_opts["vtcm_mb"] = str(resolved_vtcm_mb)
             resolved_htp_arch = resolve_ort_htp_arch(target.htp_arch, ort_qnn_pkg_ver)
             if resolved_htp_arch is not None and not (job.kind == "full_npu_b4" and not job.is_lm):
                 qnn_opts["htp_arch"] = resolved_htp_arch
@@ -315,6 +329,8 @@ def execute_jobs(
                 "htp_graph_finalization_optimization_mode": opt_mode,
                 "enable_htp_fp16_precision": "1",
             }
+            if resolved_vtcm_mb > 0:
+                qnn_opts["vtcm_mb"] = str(resolved_vtcm_mb)
             so = ort.SessionOptions()
             so.intra_op_num_threads = intra_threads
             so.inter_op_num_threads = 1
@@ -382,6 +398,7 @@ def execute_jobs(
         ort_qnn_pkg_version=ort_qnn_pkg_ver,
         qnn_sdk_version=resolved_sdk_for_manifest,
         ir_version=resolved_ir_for_manifest,
+        vtcm_mb=resolved_vtcm_mb,
     )
     if export is not None:
         manifest["export"] = export

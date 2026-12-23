@@ -53,6 +53,7 @@ class Graph:
         record_io=False,
         chunk_size=64,
         masked=False,
+        shift_conv: bool | None = None,
     ):
         if masked and tower != "dit":
             raise ValueError(f"masked=True is only valid for tower='dit', got tower={tower!r}")
@@ -66,6 +67,9 @@ class Graph:
         self.recorded = {}  # key -> tensor_name
         self.chunk_size = chunk_size
         self.masked = bool(masked)
+        # Default to 6x1024 2D causal shift on DiT (eliminates QNN HTP Conv(group=6144)
+        # VTCM thrashing); keep original Conv on LM stateful shards.
+        self.shift_conv = (tower == "dit") if shift_conv is None else bool(shift_conv)
         self.nodes = []
         self.params = {}
         self.prefix = ""
@@ -221,11 +225,38 @@ class Graph:
         mixed = self.project(x, a + "in_proj_qkv")
         if m is not None:
             mixed = op("Mul", mixed, m)
-        kernel = self.get(a + "conv1d.weight").reshape(6144, 1, 4, 1)
         mixed, pads, length = self.conv_window(mixed)
-        mixed = self.transpose(op("Reshape", mixed, [1, length, 1, 6144]), 0, 3, 1, 2)
-        mixed = op("Conv", mixed, kernel, pads=pads, group=6144)
-        mixed = self.silu(op("Reshape", self.transpose(mixed, 0, 2, 3, 1), [n, 6144]))
+        if self.shift_conv and pads == [3, 0, 0, 0] and length == n:
+            # Exact causal depthwise conv1d(kernel=4) on [n, 6144] without Conv/Transpose.
+            # Channel-tiling (6x1024) + Concat -> single SiLU bounds peak VTCM footprint.
+            w_conv = self.get(a + "conv1d.weight").reshape(6144, 4).astype(np.float32)
+            tile = 1024
+            tiles = []
+            for s in range(0, 6144, tile):
+                xc = self.cut(mixed, 1, s, s + tile)
+                xp = op("Pad", xc, np.array([3, 0, 0, 0], dtype=np.int64))
+                acc = op(
+                    "Mul",
+                    self.cut(xp, 0, 0, n),
+                    w_conv[s : s + tile, 0].reshape(1, tile),
+                )
+                for t in range(1, 4):
+                    acc = op(
+                        "Add",
+                        acc,
+                        op(
+                            "Mul",
+                            self.cut(xp, 0, t, t + n),
+                            w_conv[s : s + tile, t].reshape(1, tile),
+                        ),
+                    )
+                tiles.append(acc)
+            mixed = self.silu(op("Concat", *tiles, axis=1))
+        else:
+            kernel = self.get(a + "conv1d.weight").reshape(6144, 1, 4, 1)
+            mixed = self.transpose(op("Reshape", mixed, [1, length, 1, 6144]), 0, 3, 1, 2)
+            mixed = op("Conv", mixed, kernel, pads=pads, group=6144)
+            mixed = self.silu(op("Reshape", self.transpose(mixed, 0, 2, 3, 1), [n, 6144]))
 
         def split(i):
             part = self.cut(mixed, 1, i * 2048, (i + 1) * 2048)

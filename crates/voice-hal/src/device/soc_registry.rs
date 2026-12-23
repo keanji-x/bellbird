@@ -47,6 +47,8 @@ pub struct HexagonArchSpec {
     pub default_qnn_soc_model: u32,
     pub native_w4a16: bool,
     pub preferred_weight_bits: u8,
+    /// Verified hardware VTCM size in MB (0 lets QNN EP select its default).
+    pub vtcm_mb: u8,
     pub example_socs: &'static str,
 }
 
@@ -960,6 +962,16 @@ mod tests {
         assert_eq!(arch85.default_qnn_soc_model, 113);
         assert!(arch85.native_w4a16);
         assert_eq!(arch85.preferred_weight_bits, 4);
+        assert_eq!(arch85.vtcm_mb, 8);
+        assert_eq!(find_hexagon_arch(79).unwrap().vtcm_mb, 8);
+        assert_eq!(find_hexagon_arch(81).unwrap().vtcm_mb, 8);
+        for arch in [69u16, 73, 75] {
+            assert_eq!(
+                find_hexagon_arch(arch).unwrap().vtcm_mb,
+                0,
+                "v{arch} must leave vtcm_mb=0 so smaller-VTCM SKUs never over-allocate"
+            );
+        }
 
         let sm8950 = resolve_soc_identity(&SocSignals {
             soc_manufacturer: Some("QTI"),

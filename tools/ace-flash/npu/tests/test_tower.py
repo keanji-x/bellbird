@@ -156,3 +156,177 @@ def test_masked_and_text_proj_tower_guards():
         Graph({}, "lm", 8, masked=True)
     with pytest.raises(ValueError, match="append_dit_text_proj"):
         Graph({}, "dit", 8).append_dit_text_proj("x")
+
+
+def _cosine(a: np.ndarray, b: np.ndarray) -> float:
+    af = a.astype(np.float64).ravel()
+    bf = b.astype(np.float64).ravel()
+    denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    assert denom > 0.0
+    return float(np.dot(af, bf) / denom)
+
+
+def _fake_dit_layer_weights(layer_idx: int, seed: int, ffn_dim: int = 64, with_refine: bool = False):
+    rng = np.random.default_rng(seed)
+
+    class _FakeTensor:
+        def __init__(self, arr):
+            self.data = arr
+            self.tensor_type = 0
+
+    def mat(rows, cols, scale=0.05):
+        return _FakeTensor(rng.normal(scale=scale, size=(rows, cols)).astype(np.float32))
+
+    def vec(size, scale=0.1):
+        return _FakeTensor(rng.normal(scale=scale, size=(size,)).astype(np.float32))
+
+    p = f"dit/model.transformer.layers.{layer_idx}."
+    w = {
+        p + "input_layernorm.weight": vec(2048),
+        p + "post_attention_layernorm.weight": vec(2048),
+        p + "mlp.gate_proj.weight": mat(ffn_dim, 2048),
+        p + "mlp.up_proj.weight": mat(ffn_dim, 2048),
+        p + "mlp.down_proj.weight": mat(2048, ffn_dim),
+    }
+    if layer_idx % 4 == 3:
+        a = p + "self_attn."
+        w.update({
+            a + "q_proj.weight": mat(4096, 2048),
+            a + "q_norm.weight": vec(256),
+            a + "k_proj.weight": mat(512, 2048),
+            a + "k_norm.weight": vec(256),
+            a + "v_proj.weight": mat(512, 2048),
+            a + "o_proj.weight": mat(2048, 2048),
+        })
+    else:
+        a = p + "linear_attn."
+        w.update({
+            a + "in_proj_qkv.weight": mat(6144, 2048),
+            a + "conv1d.weight": _FakeTensor(
+                rng.normal(scale=0.3, size=(6144, 1, 4, 1)).astype(np.float32)
+            ),
+            a + "in_proj_b.weight": mat(16, 2048),
+            a + "in_proj_a.weight": mat(16, 2048),
+            a + "dt_bias": vec(16),
+            a + "A_log": vec(16),
+            a + "norm.weight": vec(128),
+            a + "in_proj_z.weight": mat(2048, 2048),
+            a + "out_proj.weight": mat(2048, 2048),
+        })
+    if with_refine:
+        w.update({
+            p + "refiner_key": mat(16, 2048, scale=0.2),
+            p + "refiner_value": mat(16, 2048, scale=0.2),
+            p + "refiner_scale": vec(2048, scale=0.3),
+        })
+    return w
+
+
+def _run_graph(g: Graph, out_name: str, inputs: dict[str, np.ndarray]) -> np.ndarray:
+    model = h.make_model(
+        h.make_graph(
+            g.nodes,
+            "test_shift",
+            [h.make_tensor_value_info(k, 1, list(v.shape)) for k, v in inputs.items()],
+            [h.make_tensor_value_info(out_name, 1, list(inputs["x"].shape))],
+            list(g.params.values()),
+        ),
+        opset_imports=[h.make_opsetid("", 17)],
+        ir_version=10,
+    )
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 2
+    sess = ort.InferenceSession(model.SerializeToString(), opts, providers=["CPUExecutionProvider"])
+    (out,) = sess.run(None, inputs)
+    return out
+
+
+def test_shift_conv_defaults_by_tower():
+    assert Graph({}, "dit", 8).shift_conv is True
+    assert Graph({}, "lm", 8).shift_conv is False
+    assert Graph({}, "prompt", 8).shift_conv is False
+    assert Graph({}, "lyrics", 8).shift_conv is False
+    assert Graph({}, "dit", 8, shift_conv=False).shift_conv is False
+    assert Graph({}, "lm", 8, shift_conv=True).shift_conv is True
+
+
+@pytest.mark.parametrize("layer_idx", [0, 1])
+def test_shift_conv_gdn_equivalence(layer_idx: int):
+    n = 32
+    rng = np.random.default_rng(100 + layer_idx)
+    x = rng.normal(scale=0.5, size=(n, 2048)).astype(np.float32)
+    mask = np.zeros((n, 1), dtype=np.float32)
+    mask[7:29, 0] = 1.0
+    w = _fake_dit_layer_weights(layer_idx, seed=200 + layer_idx)
+    inputs = {"x": x, "valid_mask": mask}
+
+    g_ref = Graph(w, "dit", n, masked=True, shift_conv=False)
+    out_ref = g_ref.layer("x", layer_idx)
+    assert any(nd.op_type == "Conv" for nd in g_ref.nodes)
+
+    g_shift = Graph(w, "dit", n, masked=True, shift_conv=True)
+    out_shift = g_shift.layer("x", layer_idx)
+    assert not any(nd.op_type == "Conv" for nd in g_shift.nodes)
+    assert sum(1 for nd in g_shift.nodes if nd.op_type == "Pad") == 6
+    # Shift block must emit zero Transpose ops between the Pad nodes and final Concat(axis=1).
+    pad_indices = [i for i, nd in enumerate(g_shift.nodes) if nd.op_type == "Pad"]
+    concat_idx = next(
+        i
+        for i, nd in enumerate(g_shift.nodes)
+        if i > pad_indices[-1] and nd.op_type == "Concat"
+    )
+    assert all(nd.op_type != "Transpose" for nd in g_shift.nodes[pad_indices[0] : concat_idx + 1])
+
+    y_ref = _run_graph(g_ref, out_ref, inputs)
+    y_shift = _run_graph(g_shift, out_shift, inputs)
+    max_abs = float(np.max(np.abs(y_shift - y_ref)))
+    cos = _cosine(y_shift, y_ref)
+    assert max_abs < 1e-5, f"layer {layer_idx}: max_abs={max_abs}"
+    assert cos > 0.999999, f"layer {layer_idx}: cos={cos}"
+    np.testing.assert_array_equal(y_shift[:7], 0.0)
+    np.testing.assert_array_equal(y_shift[29:], 0.0)
+
+
+def test_shift_conv_dit2_refine_equivalence():
+    n, frames = 32, 16
+    rng = np.random.default_rng(303)
+    x = rng.normal(scale=0.5, size=(n, 2048)).astype(np.float32)
+    mask = np.zeros((n, 1), dtype=np.float32)
+    mask[4:, 0] = 1.0
+    w = {}
+    w.update(_fake_dit_layer_weights(18, seed=401, with_refine=True))
+    w.update(_fake_dit_layer_weights(19, seed=402, with_refine=True))
+    inputs = {"x": x, "valid_mask": mask}
+
+    g_ref = Graph(w, "dit", n, frames=frames, masked=True, shift_conv=False)
+    y_ref_name = g_ref.layer(g_ref.layer("x", 18), 19)
+
+    g_shift = Graph(w, "dit", n, frames=frames, masked=True, shift_conv=True)
+    y_shift_name = g_shift.layer(g_shift.layer("x", 18), 19)
+
+    assert not any(nd.op_type == "Conv" for nd in g_shift.nodes)
+    # Zero 2D Concat(axis=0) regression in refine() (or anywhere in dit2).
+    for nd in g_shift.nodes:
+        if nd.op_type == "Concat":
+            axis_attr = next((a.i for a in nd.attribute if a.name == "axis"), None)
+            assert axis_attr != 0, f"unexpected Concat(axis=0) node: {nd.name}"
+
+    y_ref = _run_graph(g_ref, y_ref_name, inputs)
+    y_shift = _run_graph(g_shift, y_shift_name, inputs)
+    max_abs = float(np.max(np.abs(y_shift - y_ref)))
+    cos = _cosine(y_shift, y_ref)
+    assert max_abs < 1e-5, f"dit2 (18+19): max_abs={max_abs}"
+    assert cos > 0.999999, f"dit2 (18+19): cos={cos}"
+
+
+def test_shift_conv_respects_custom_conv_window():
+    n = 16
+    w = _fake_dit_layer_weights(0, seed=505)
+
+    class _CustomWindowGraph(Graph):
+        def conv_window(self, projected):
+            return projected, [0, 0, 0, 0], n + 3
+
+    g = _CustomWindowGraph(w, "dit", n, shift_conv=True)
+    g.layer("x", 0)
+    assert any(nd.op_type == "Conv" for nd in g.nodes)
