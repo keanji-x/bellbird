@@ -235,7 +235,11 @@ impl Decode {
                     "incomplete Ming Full-NPU bundle: missing {name}"
                 )));
             }
+            let _sg = voice_runtime::observation::enter_subgraph(
+                voice_runtime::observation::Subgraph::ming_decode(i),
+            );
             graphs.push(backend.open_subgraph(&name, dir, fp, hint)?);
+            voice_runtime::observation::set_graphs_progress((15 + i) as u8, 20);
         }
         Ok(Self { graphs, capacity })
     }

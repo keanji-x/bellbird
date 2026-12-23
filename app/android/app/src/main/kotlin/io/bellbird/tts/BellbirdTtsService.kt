@@ -415,7 +415,8 @@ class BellbirdTtsService : TextToSpeechService() {
         val speechRate: Float
         val cancelToken: Long
         try {
-            if (!EngineBridge.ensureInitialized(applicationContext)) {
+            EngineBridge.installBreadcrumb(applicationContext)
+            if (EngineBridge.isCrashLoopDeferred() || !EngineBridge.ensureInitialized(applicationContext)) {
                 callback.error()
                 return
             }

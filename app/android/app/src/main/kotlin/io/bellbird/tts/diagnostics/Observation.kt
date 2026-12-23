@@ -93,8 +93,12 @@ internal fun decodeObservation(a: DoubleArray?): Observation? {
     }
 }
 
-internal fun verdict(s: StreamFacts): Verdict {
-    val o = s.observation ?: return if (s.outcome == Outcome.OPEN_FAILED) Verdict.ENGINE_NOT_READY else Verdict.SYNTHESIS_FAILED
+internal fun verdict(s: StreamFacts, modelFamily: ModelFamily = ModelFamily.UNKNOWN): Verdict {
+    val o = s.observation ?: return when {
+        s.outcome == Outcome.OPEN_FAILED -> Verdict.ENGINE_NOT_READY
+        s.outcome == Outcome.DONE && modelFamily == ModelFamily.MING -> Verdict.INCOMPLETE
+        else -> Verdict.SYNTHESIS_FAILED
+    }
     if (o.ops.any { it.backend == Backend.FAILED || it.bad > 0 } || o.latentBad > 0)
         return Verdict.SUBGRAPH_ANOMALY
     if (o.anchorFailed == true) return Verdict.ANCHOR_FAILED

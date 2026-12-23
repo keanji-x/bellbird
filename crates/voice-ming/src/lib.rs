@@ -26,9 +26,23 @@ impl AcousticStep {
         fingerprint: [u8; 16],
         hint: PerfHint,
     ) -> Result<Self, TtsError> {
+        let flow = {
+            let _sg = voice_runtime::observation::enter_subgraph(
+                voice_runtime::observation::Subgraph::MingDit,
+            );
+            backend.open_subgraph("ming.dit", dir, fingerprint, hint)?
+        };
+        voice_runtime::observation::set_graphs_progress(1, 20);
+        let feedback = {
+            let _sg = voice_runtime::observation::enter_subgraph(
+                voice_runtime::observation::Subgraph::MingFeedback,
+            );
+            backend.open_subgraph("ming.feedback", dir, fingerprint, hint)?
+        };
+        voice_runtime::observation::set_graphs_progress(2, 20);
         Ok(Self {
-            flow: backend.open_subgraph("ming.dit", dir, fingerprint, hint)?,
-            feedback: backend.open_subgraph("ming.feedback", dir, fingerprint, hint)?,
+            flow,
+            feedback,
             params: AccelRunParams::new(1, hint.to_abi()),
         })
     }

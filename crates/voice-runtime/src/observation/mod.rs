@@ -4,7 +4,10 @@
 mod breadcrumb;
 #[cfg(unix)]
 pub use breadcrumb::install;
-pub use breadcrumb::{enter, Guard, Phase};
+pub use breadcrumb::{
+    encode_flight_recorder, enter, enter_subgraph, set_graphs_progress, Guard, Phase, Subgraph,
+    SubgraphGuard, FLIGHT_WIRE_LEN,
+};
 use std::{
     cell::{Cell, RefCell},
     sync::{Arc, Mutex},

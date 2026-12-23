@@ -2,15 +2,23 @@ package io.bellbird.tts.diagnostics
 
 import io.bellbird.tts.EngineBridge
 import io.bellbird.tts.engine.ModelSourceTier
+import io.bellbird.tts.packaging.SOC_REGISTRY_SEEDS
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal enum class Route { PREVIEW, SYSTEM, AIDL_SINGLE, SELF_CHECK }
 internal enum class Outcome { DONE, CANCELLED, OPEN_FAILED, READ_FAILED, REJECTED, PLAYBACK_FAILED, FAILED }
-internal enum class InitState { UNKNOWN, LOADING, MISSING, INVALID_MODEL, OPEN_FAILED, STAGE_FAILED, READY }
+internal enum class InitState { UNKNOWN, LOADING, MISSING, INVALID_MODEL, OPEN_FAILED, STAGE_FAILED, READY, DEFERRED }
 internal enum class PackState { UNKNOWN, NONE, UNVERIFIED, VERIFIED }
 internal enum class Stage { UNKNOWN, EMPTY, FAILED, INVALID_MANIFEST, STAGED, VERIFIED }
-internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, OTHER }
+internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, SIGNALED, OTHER }
+internal enum class ModelFamily { UNKNOWN, VOXCPM2, MING, MUSIC }
+internal enum class ActiveBackend { UNKNOWN, QNN, LITERT, VULKAN, CPU }
+internal enum class ActiveAccel { UNKNOWN, NPU, GPU, CPU }
+internal enum class SocVendor { UNKNOWN, QUALCOMM, MEDIATEK, GOOGLE, SAMSUNG, HISILICON, UNISOC, XIAOMI, CPU }
+internal enum class SocMatch { NONE, VENDOR_ONLY, EXACT }
+internal enum class MemBucket { UNKNOWN, LT_128M, B_128_512M, B_512M_2G, B_2_8G, GT_8G }
+internal enum class ThermalState { UNKNOWN, NONE, LIGHT, MODERATE, SEVERE, CRITICAL, EMERGENCY, SHUTDOWN }
 internal enum class ExitHint {
     NONE,
     FGS_NOT_IN_TIME,
@@ -133,6 +141,27 @@ internal data class EnvironmentFacts(
     val previousJvmCrash: CrashKind = CrashKind.NONE,
     val previousJvmThread: CrashThread = CrashThread.UNKNOWN,
     val previousJvmSite: CrashSite = CrashSite.UNKNOWN,
+    val socIndex: Int = -1,
+    val socVendor: SocVendor = SocVendor.UNKNOWN,
+    val socMatch: SocMatch = SocMatch.NONE,
+    val memTotalMb: Long? = null,
+    val memAvailMb: Long? = null,
+    val memLow: Boolean? = null,
+    val cacheFreeBucket: MemBucket = MemBucket.UNKNOWN,
+    val apusysVisible: Boolean? = null,
+    val thermal: ThermalState = ThermalState.UNKNOWN,
+    val lowMemKillSupported: Boolean? = null,
+    val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
+    val activeBackend: ActiveBackend = ActiveBackend.UNKNOWN,
+    val activeAccelerator: ActiveAccel = ActiveAccel.UNKNOWN,
+    val activeVendor: SocVendor = SocVendor.UNKNOWN,
+    val fullyDelegated: Boolean? = null,
+    val recovery: RecoveryState = RecoveryState.NONE,
+    val nativeTraceState: NativeTraceState = NativeTraceState.NO_TRACE,
+    val exitHistory: List<ExitHistoryEntry> = emptyList(),
+    val nativeCrash: NativeCrashSummary? = null,
+    val flightPrev: FlightSummary? = null,
+    val flightCurr: FlightSummary? = null,
 )
 
 internal data class StreamFacts(
@@ -249,19 +278,34 @@ internal fun Double?.decimal(places: Int) =
 
 // Render once from the same facts that supply the UI verdict. Report layout
 // and localization can then evolve independently.
-internal data class DiagnosticSnapshot(val report: String, val verdict: Verdict?) {
+internal data class DiagnosticSnapshot(
+    val report: String,
+    val verdict: Verdict?,
+    val initState: InitState = InitState.UNKNOWN,
+    val traceState: NativeTraceState = NativeTraceState.NO_TRACE,
+) {
     fun toMap(exportId: Long? = null) = buildMap {
         put("report", report)
         put("verdict", verdict?.name)
+        put("initState", initState.name)
+        put("traceState", traceState.name)
         if (exportId != null) put("exportId", exportId.toString())
     }
 }
+
+private fun formatHex64(value: Long?): String =
+    if (value == null) "unknown" else String.format(Locale.ROOT, "0x%x", value)
 
 internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
 ): DiagnosticSnapshot {
-    val result = check?.let(::verdict)
+    val result = check?.let { verdict(it, env.modelFamily) }
+    val socLabel = if (env.socIndex in SOC_REGISTRY_SEEDS.indices) {
+        SOC_REGISTRY_SEEDS[env.socIndex].canonicalCode
+    } else {
+        "UNKNOWN"
+    }
     val report = buildString {
         appendLine("## Bellbird diagnostics v2")
         appendLine("```text")
@@ -298,7 +342,62 @@ internal fun diagnosticSnapshot(
         appendLine("anchor_before=${engine.anchorBefore ?: "unknown"}")
         appendLine("anchor_reload=${engine.anchorReload ?: "unknown"}")
         appendLine("default_anchor=${env.defaultAnchor ?: "unknown"}")
+        appendLine("soc=$socLabel soc_vendor=${env.socVendor} soc_match=${env.socMatch}")
+        appendLine("mem_total_mb=${env.memTotalMb ?: "unknown"} mem_avail_mb=${env.memAvailMb ?: "unknown"} mem_low=${env.memLow ?: "unknown"} cache_free=${env.cacheFreeBucket}")
+        appendLine("apusys_visible=${env.apusysVisible ?: "unknown"} thermal=${env.thermal} lmk_report=${env.lowMemKillSupported ?: "unknown"}")
+        appendLine("model_family=${env.modelFamily} active_backend=${env.activeBackend} active_accel=${env.activeAccelerator} active_vendor=${env.activeVendor} fully_delegated=${env.fullyDelegated ?: "unknown"}")
+        appendLine("recovery=${env.recovery} native_trace=${env.nativeTraceState}")
         appendLine("streams=${streams.size}")
+        if (env.exitHistory.isNotEmpty()) {
+            appendLine("[EXIT_HISTORY]")
+            for (h in env.exitHistory.take(8)) {
+                appendLine(
+                    "reason=${h.exit} code=${h.code} status=${h.status} sub=${h.subreason ?: "unknown"} " +
+                        "imp=${h.importance} pss=${h.pssMb ?: "unknown"} rss=${h.rssMb ?: "unknown"} " +
+                        "age=${h.ageBucket} match=${h.match} trace=${h.traceAvailable} hint=${h.hint}",
+                )
+            }
+        }
+        val nc = env.nativeCrash
+        if (nc != null && nc.state != NativeTraceState.NO_TRACE) {
+            appendLine("[NATIVE_CRASH]")
+            appendLine(
+                "state=${nc.state} match=${nc.match} signal=${nc.signal ?: "unknown"} " +
+                    "si_code=${nc.sigCode ?: "unknown"} fault_class=${nc.faultAddrClass} " +
+                    "fault_off=${nc.faultOffset ?: "unknown"} abort_hint=${nc.abortHint}",
+            )
+            for ((idx, frame) in nc.frames.take(12).withIndex()) {
+                appendLine(
+                    "f$idx lib=${frame.lib} rel_pc=${formatHex64(frame.relPc)} " +
+                        "build_id=${formatHex64(frame.buildIdPrefix)}",
+                )
+            }
+        }
+        fun appendFlight(tag: String, f: FlightSummary?) {
+            if (f == null) return
+            appendLine("[$tag]")
+            appendLine(
+                "ver=${f.version} phase=${f.legacyPhase} count=${f.legacyCount} " +
+                    "graphs=${f.graphsOpened}/${f.graphsExpected} " +
+                    "accel_st=${f.accelStatus} vendor_st=${f.vendorStatus} " +
+                    "del=${f.delegatedNodes ?: "unknown"}/${f.totalNodes ?: "unknown"} " +
+                    "probe_att=${formatHex64(f.probeAttemptedBits)} probe_ok=${formatHex64(f.probeSuccessBits)}",
+            )
+            f.active?.let { ev ->
+                appendLine(
+                    "active backend=${ev.backend} subgraph=${ev.subgraph} step=${ev.step} " +
+                        "dispatch=${ev.dispatchPresent} adapter=${ev.selectedAdapter} seq=${ev.seq}",
+                )
+            }
+            f.lastFailure?.let { ev ->
+                appendLine(
+                    "last_fail backend=${ev.backend} subgraph=${ev.subgraph} step=${ev.step} " +
+                        "dispatch=${ev.dispatchPresent} adapter=${ev.selectedAdapter} seq=${ev.seq}",
+                )
+            }
+        }
+        appendFlight("FLIGHT_PREV", env.flightPrev)
+        appendFlight("FLIGHT_CURR", env.flightCurr)
         if (inventory != null) {
             appendLine("[INVENTORY]")
             appendGraphs(inventory.ops, inventory = true)
@@ -325,5 +424,5 @@ internal fun diagnosticSnapshot(
         }
         append("```")
     }
-    return DiagnosticSnapshot(report, result)
+    return DiagnosticSnapshot(report, result, engine.init, env.nativeTraceState)
 }

@@ -202,6 +202,76 @@ def _fetch_ort_headers(version: str, cache_dir: Path) -> Path:
     return hdr_dir
 
 
+def _extract_elf_build_id(readelf: Path, elf_path: Path) -> str:
+    if not readelf.is_file() or not elf_path.is_file():
+        return ""
+    proc = subprocess.run(
+        [str(readelf), "-n", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for line in proc.stdout.splitlines():
+        if "Build ID:" in line:
+            parts = line.split("Build ID:", 1)[1].strip().split()
+            if parts:
+                return parts[0].lower()
+    return ""
+
+
+def _archive_native_symbols(
+    *,
+    out_dir: Path,
+    core_code: int,
+    ndk_home: Path,
+    entries: Sequence[Tuple[str, Path, Path]],
+) -> Optional[Path]:
+    """Copy unstripped `.debug` artifacts and write `symbols/symbols-manifest.json`."""
+    readelf = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin" / "llvm-readelf"
+    symbols_out = out_dir / "symbols" / "arm64-v8a"
+    manifest_entries: List[Dict[str, Any]] = []
+    for lib_name, stripped_so, debug_so in entries:
+        if not stripped_so.is_file():
+            continue
+        stripped_sha = _sha256_file(stripped_so)
+        build_id = _extract_elf_build_id(readelf, stripped_so)
+        debug_rel: Optional[str] = None
+        if debug_so.is_file():
+            symbols_out.mkdir(parents=True, exist_ok=True)
+            dst_debug = symbols_out / f"{lib_name}.debug"
+            shutil.copy2(debug_so, dst_debug)
+            debug_bid = _extract_elf_build_id(readelf, dst_debug)
+            if build_id and debug_bid and build_id != debug_bid:
+                raise RuntimeError(
+                    f"Build ID mismatch archiving {lib_name}: stripped={build_id} debug={debug_bid}"
+                )
+            debug_rel = f"arm64-v8a/{dst_debug.name}"
+        manifest_entries.append(
+            {
+                "core_code": core_code,
+                "abi": "arm64-v8a",
+                "lib": lib_name,
+                "build_id": build_id,
+                "stripped_sha256": stripped_sha,
+                "debug_file": debug_rel,
+            }
+        )
+    if not manifest_entries:
+        return None
+    symbols_out.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path = symbols_out.parent / "symbols-manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {"schema_version": 1, "core_code": core_code, "libraries": manifest_entries},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return manifest_path
+
+
 def _verify_apk_release_gates(
     *,
     apk_path: Path,
@@ -915,6 +985,31 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             apk_sha256 = _sha256_file(plan.out_apk)
             apk_size = plan.out_apk.stat().st_size
             bbpack_signed = False
+            sym_entries: List[Tuple[str, Path, Path]] = []
+            core_sym_dir = jnilibs_dir.parent / "symbols" / "arm64-v8a"
+            for core_lib in ("libvoice_engine.so", "libvoice_jni.so"):
+                sym_entries.append(
+                    (core_lib, jnilibs_dir / core_lib, core_sym_dir / f"{core_lib}.debug")
+                )
+            if plugin_so is not None:
+                sym_entries.append(
+                    (plugin_so.name, plugin_so, plugin_so.parent / "symbols" / f"{plugin_so.name}.debug")
+                )
+            if litert_plugin_so is not None:
+                sym_entries.append(
+                    (
+                        litert_plugin_so.name,
+                        litert_plugin_so,
+                        litert_plugin_so.parent / "symbols" / f"{litert_plugin_so.name}.debug",
+                    )
+                )
+            if plan.android_ndk is not None:
+                _archive_native_symbols(
+                    out_dir=plan.out_dir,
+                    core_code=plan.build_number,
+                    ndk_home=plan.android_ndk,
+                    entries=sym_entries,
+                )
 
         (plan.out_dir / "SHA256SUMS.txt").write_text(
             f"{apk_sha256}  {plan.out_apk.name}\n", encoding="utf-8"

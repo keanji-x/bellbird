@@ -60,6 +60,7 @@ pub struct StaticElfAudit {
     pub exported_v3_symbols: Vec<String>,
     pub missing_v3_symbols: Vec<String>,
     pub has_prepare_cache_v3: bool,
+    pub has_diag_sink_v3: bool,
     pub legacy_symbols_present: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -848,6 +849,10 @@ pub(crate) fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> 
     if has_prepare_cache_v3 {
         exported_v3_symbols.push("voice_accel_prepare_cache_v3".to_string());
     }
+    let has_diag_sink_v3 = valid_v3_funcs.contains("voice_accel_set_diag_sink_v3");
+    if has_diag_sink_v3 {
+        exported_v3_symbols.push("voice_accel_set_diag_sink_v3".to_string());
+    }
     let mut legacy_symbols_present = Vec::new();
     for &leg in LEGACY_FORBIDDEN_SYMBOLS {
         if all_defined_exports.contains(leg) {
@@ -869,6 +874,7 @@ pub(crate) fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> 
         exported_v3_symbols,
         missing_v3_symbols,
         has_prepare_cache_v3,
+        has_diag_sink_v3,
         legacy_symbols_present,
         errors,
     })
@@ -926,7 +932,36 @@ mod tests {
         assert!(audit_good.aligned_16kb);
         assert!(audit_good.host_compatible);
         assert_eq!(audit_good.exported_v3_symbols.len(), 5);
+        assert!(!audit_good.has_diag_sink_v3);
         assert!(!audit_good.dt_needed.is_empty());
+
+        // 1b. Optional `voice_accel_set_diag_sink_v3` extension export -> MUST PASS and report true.
+        let ext_src = dir.join("diag_ext.c");
+        let ext_so = dir.join("libvoice_plugin_diag_ext.so");
+        std::fs::write(
+            &ext_src,
+            "int voice_accel_probe_v3(void){return 0;} int voice_accel_open_v3(void){return 0;} int voice_accel_run_v3(void){return 0;} int voice_accel_close_v3(void){return 0;} const char* voice_accel_last_error_v3(void){return \"\";} int voice_accel_set_diag_sink_v3(void* s){(void)s;return 0;}\n",
+        )
+        .unwrap();
+        let st_ext = Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-Wl,-z,max-page-size=16384",
+                "-Wl,-z,common-page-size=16384",
+            ])
+            .arg(&ext_src)
+            .arg("-o")
+            .arg(&ext_so)
+            .status()
+            .expect("compile diag ext plugin");
+        assert!(st_ext.success());
+        let audit_ext = audit_elf64_static(&ext_so).unwrap();
+        assert!(audit_ext.passed(), "errors: {:?}", audit_ext.errors);
+        assert!(audit_ext.has_diag_sink_v3);
+        assert!(audit_ext
+            .exported_v3_symbols
+            .contains(&"voice_accel_set_diag_sink_v3".to_string()));
 
         // 2. 4 KB unaligned v2 plugin -> MUST FAIL.
         let bad_src = dir.join("bad_v2.c");

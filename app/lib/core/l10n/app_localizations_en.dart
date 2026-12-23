@@ -1472,4 +1472,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return 'Generates 1 second of stereo music in $rtfText seconds. Best suited for offline generation with prebuffer pauses.';
   }
+
+  @override
+  String get crashLoopRecoveryTitle =>
+      'Initialization stopped unexpectedly last time. Auto-loading is paused.';
+
+  @override
+  String get crashLoopCopyReport => 'Open diagnostics';
+
+  @override
+  String get crashLoopRetryInit => 'Retry loading';
 }

@@ -2774,6 +2774,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Generates 1 second of stereo music in {rtfText} seconds. Best suited for offline generation with prebuffer pauses.'**
   String benchmarkMusicResultExplainSlow(String rtfText);
+
+  /// No description provided for @crashLoopRecoveryTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Initialization stopped unexpectedly last time. Auto-loading is paused.'**
+  String get crashLoopRecoveryTitle;
+
+  /// No description provided for @crashLoopCopyReport.
+  ///
+  /// In en, this message translates to:
+  /// **'Open diagnostics'**
+  String get crashLoopCopyReport;
+
+  /// No description provided for @crashLoopRetryInit.
+  ///
+  /// In en, this message translates to:
+  /// **'Retry loading'**
+  String get crashLoopRetryInit;
 }
 
 class _AppLocalizationsDelegate

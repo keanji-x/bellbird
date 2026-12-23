@@ -1483,4 +1483,14 @@ class AppLocalizationsEs extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return 'Genera 1 s de música estéreo en $rtfText s. Orientado a generación sin conexión con pausas de búfer.';
   }
+
+  @override
+  String get crashLoopRecoveryTitle =>
+      'La inicialización anterior se interrumpió. La carga automática está en pausa.';
+
+  @override
+  String get crashLoopCopyReport => 'Abrir diagnóstico';
+
+  @override
+  String get crashLoopRetryInit => 'Reintentar carga';
 }

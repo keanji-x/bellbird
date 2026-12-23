@@ -100,6 +100,7 @@ impl Resident {
         graphs: &Path,
         hint: PerfHint,
     ) -> Result<Self, TtsError> {
+        observation::set_graphs_progress(0, 20);
         let step = {
             let _phase = observation::enter(observation::Phase::OpenMingDit);
             AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?
@@ -121,6 +122,7 @@ impl Resident {
                 decode_perf_hint(hint),
             )?
         };
+        observation::set_graphs_progress(20, 20);
         Ok(Self {
             step,
             prefill,

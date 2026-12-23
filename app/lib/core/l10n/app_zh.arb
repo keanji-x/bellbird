@@ -445,5 +445,8 @@
   "roleCloneExample3": "温柔舒缓，娓娓道来",
   "benchmarkMusicResultExplainSmooth": "生成 1 秒立体声音乐仅需 {rtfText} 秒，配合 30% 双缓冲可在本机无极无缝续写。",
   "benchmarkMusicResultExplainMarginal": "生成 1 秒立体声音乐需 {rtfText} 秒，实时可生成，段间可能出现轻微等待。",
-  "benchmarkMusicResultExplainSlow": "生成 1 秒立体声音乐需 {rtfText} 秒，适合离线生成（段间需等待缓冲）。"
+  "benchmarkMusicResultExplainSlow": "生成 1 秒立体声音乐需 {rtfText} 秒，适合离线生成（段间需等待缓冲）。",
+  "crashLoopRecoveryTitle": "上次初始化异常中断，已暂停自动加载",
+  "crashLoopCopyReport": "查看诊断报告",
+  "crashLoopRetryInit": "重新尝试初始化"
 }

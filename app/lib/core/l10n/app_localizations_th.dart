@@ -1470,4 +1470,14 @@ class AppLocalizationsTh extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return 'สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน $rtfText วินาที เหมาะที่สุดสำหรับการสร้างแบบออฟไลน์ที่มีช่วงพักบัฟเฟอร์';
   }
+
+  @override
+  String get crashLoopRecoveryTitle =>
+      'การเริ่มต้นครั้งก่อนหยุดกะทันหัน ระบบหยุดการโหลดอัตโนมัติชั่วคราว';
+
+  @override
+  String get crashLoopCopyReport => 'เปิดรายงานวินิจฉัย';
+
+  @override
+  String get crashLoopRetryInit => 'ลองเริ่มต้นใหม่';
 }

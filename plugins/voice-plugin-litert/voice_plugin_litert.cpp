@@ -9,6 +9,7 @@
 //     `VOICE_LITERT_ALLOW_CPU=1` for local verification and SNR testing
 //   - `accel_bundle_manifest.json` verification (`O_NOFOLLOW`, SHA-256, `model_fp`, `target_tag`)
 #include "litert_plan.h"
+#include "voice_accel_diag_ext.h"
 #include "voice_accel_plugin.h"
 
 #include "litert/c/litert_any.h"
@@ -26,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +58,94 @@ thread_local char g_last_error[kLastErrorCap] = "";
 thread_local char g_handle_error_copy[kLastErrorCap] = "";
 // LiteRT 2.5.0 requires callers to serialize NPU compiled-model creation across handles.
 std::mutex g_compile_mutex;
+std::atomic<VoiceAccelDiagSinkFn> g_diag_sink{nullptr};
+
+void emit_diag(
+    uint8_t step,
+    uint8_t is_failure,
+    int32_t accel_status,
+    int32_t vendor_status,
+    uint32_t delegated_nodes,
+    uint32_t total_nodes,
+    uint32_t probe_attempted_bits,
+    uint32_t probe_success_bits,
+    uint8_t dispatch_present,
+    uint8_t selected_adapter
+) noexcept {
+    VoiceAccelDiagSinkFn sink = g_diag_sink.load(std::memory_order_acquire);
+    if (sink == nullptr) return;
+    VoiceAccelDiagEvent ev{};
+    ev.version = VOICE_ACCEL_DIAG_EXT_VERSION;
+    ev.backend = VOICE_ACCEL_DIAG_BACKEND_LITERT;
+    ev.step = step;
+    ev.is_failure = is_failure;
+    ev.dispatch_present = dispatch_present;
+    ev.selected_adapter = selected_adapter;
+    ev.reserved = 0u;
+    ev.accel_status = accel_status;
+    ev.vendor_status = vendor_status;
+    ev.delegated_nodes = delegated_nodes;
+    ev.total_nodes = total_nodes;
+    ev.probe_attempted_bits = probe_attempted_bits;
+    ev.probe_success_bits = probe_success_bits;
+    sink(&ev);
+}
+
+void emit_step(uint8_t step) noexcept {
+    emit_diag(step, 0u, 0, 0, VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT, 0u, 0u,
+              VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);
+}
+
+void emit_fail(uint8_t step, int32_t accel_status, int32_t vendor_status,
+               uint32_t delegated = VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+               uint32_t total = VOICE_ACCEL_DIAG_UNKNOWN_COUNT) noexcept {
+    emit_diag(step, 1u, accel_status, vendor_status, delegated, total, 0u, 0u,
+              VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);
+}
+
+uint32_t mtk_adapter_probe_bit(size_t idx) noexcept {
+    switch (idx) {
+        case 0: return VOICE_ACCEL_DIAG_PROBE_MTK_USDK;
+        case 1: return VOICE_ACCEL_DIAG_PROBE_MTK_MGVI;
+        case 2: return VOICE_ACCEL_DIAG_PROBE_MTK_USDK_10;
+        case 3: return VOICE_ACCEL_DIAG_PROBE_MTK_USDK_9;
+        case 4: return VOICE_ACCEL_DIAG_PROBE_MTK_USDK_8;
+        case 5: return VOICE_ACCEL_DIAG_PROBE_MTK_NEURON;
+        default: return 0u;
+    }
+}
+
+uint8_t mtk_adapter_code(size_t idx) noexcept {
+    switch (idx) {
+        case 0: return VOICE_ACCEL_DIAG_ADAPTER_MTK_USDK;
+        case 1: return VOICE_ACCEL_DIAG_ADAPTER_MTK_MGVI;
+        case 2: return VOICE_ACCEL_DIAG_ADAPTER_MTK_USDK_10;
+        case 3: return VOICE_ACCEL_DIAG_ADAPTER_MTK_USDK_9;
+        case 4: return VOICE_ACCEL_DIAG_ADAPTER_MTK_USDK_8;
+        case 5: return VOICE_ACCEL_DIAG_ADAPTER_MTK_NEURON;
+        default: return VOICE_ACCEL_DIAG_ADAPTER_NONE;
+    }
+}
+
+uint32_t google_adapter_probe_bit(size_t idx) noexcept {
+    switch (idx) {
+        case 0: return VOICE_ACCEL_DIAG_PROBE_GOOGLE_EDGETPU;
+        case 1: return VOICE_ACCEL_DIAG_PROBE_GOOGLE_EDGETPU_CLI;
+        case 2: return VOICE_ACCEL_DIAG_PROBE_GOOGLE_DARWINN;
+        case 3: return VOICE_ACCEL_DIAG_PROBE_GOOGLE_TENSOR_TPU;
+        default: return 0u;
+    }
+}
+
+uint8_t google_adapter_code(size_t idx) noexcept {
+    switch (idx) {
+        case 0: return VOICE_ACCEL_DIAG_ADAPTER_GOOGLE_EDGETPU;
+        case 1: return VOICE_ACCEL_DIAG_ADAPTER_GOOGLE_EDGETPU_CLI;
+        case 2: return VOICE_ACCEL_DIAG_ADAPTER_GOOGLE_DARWINN;
+        case 3: return VOICE_ACCEL_DIAG_ADAPTER_GOOGLE_TENSOR_TPU;
+        default: return VOICE_ACCEL_DIAG_ADAPTER_NONE;
+    }
+}
 
 void set_global_error_cstr(const char* msg) noexcept {
     std::snprintf(g_last_error, kLastErrorCap, "%s", msg ? msg : "");
@@ -99,40 +189,87 @@ bool try_dlopen_symbol(const char* so_name) {
     return false;
 }
 
-bool check_mtk_npu_ready(const std::string& runtime_dir, std::string* matched_adapter) {
+bool check_mtk_npu_ready(
+    const std::string& runtime_dir,
+    std::string* matched_adapter,
+    uint32_t* probe_attempted,
+    uint32_t* probe_success,
+    uint8_t* dispatch_present,
+    uint8_t* selected_adapter
+) {
     const std::string dispatch_path =
         voice_qnn::join_path_simple(runtime_dir, "libLiteRtDispatch_MediaTek.so");
+    *probe_attempted |= VOICE_ACCEL_DIAG_PROBE_MTK_DISPATCH;
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
+        if (*dispatch_present == VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN) {
+            *dispatch_present = VOICE_ACCEL_DIAG_DISPATCH_MISSING;
+        }
         return false;
     }
+    *probe_success |= VOICE_ACCEL_DIAG_PROBE_MTK_DISPATCH;
+    *dispatch_present = VOICE_ACCEL_DIAG_DISPATCH_PRESENT;
+    size_t idx = 0;
     for (const char* adapter : voice_litert::kMtkNeuronAdapterCandidates) {
+        const uint32_t bit = mtk_adapter_probe_bit(idx);
+        *probe_attempted |= bit;
         if (try_dlopen_symbol(adapter)) {
+            *probe_success |= bit;
+            *selected_adapter = mtk_adapter_code(idx);
             if (matched_adapter) *matched_adapter = adapter;
             return true;
         }
+        ++idx;
     }
     return false;
 }
 
-bool check_google_tensor_npu_ready(const std::string& runtime_dir, std::string* matched_lib) {
+bool check_google_tensor_npu_ready(
+    const std::string& runtime_dir,
+    std::string* matched_lib,
+    uint32_t* probe_attempted,
+    uint32_t* probe_success,
+    uint8_t* dispatch_present,
+    uint8_t* selected_adapter
+) {
     const std::string dispatch_path =
         voice_qnn::join_path_simple(runtime_dir, "libLiteRtDispatch_GoogleTensor.so");
+    *probe_attempted |= VOICE_ACCEL_DIAG_PROBE_GOOGLE_DISPATCH;
     if (!voice_qnn::file_readable_regular(dispatch_path)) {
+        if (*dispatch_present == VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN) {
+            *dispatch_present = VOICE_ACCEL_DIAG_DISPATCH_MISSING;
+        }
         return false;
     }
+    *probe_success |= VOICE_ACCEL_DIAG_PROBE_GOOGLE_DISPATCH;
+    *dispatch_present = VOICE_ACCEL_DIAG_DISPATCH_PRESENT;
+    size_t idx = 0;
     for (const char* cand : voice_litert::kGoogleTensorLibCandidates) {
+        const uint32_t bit = google_adapter_probe_bit(idx);
+        *probe_attempted |= bit;
         if (try_dlopen_symbol(cand)) {
+            *probe_success |= bit;
+            *selected_adapter = google_adapter_code(idx);
             if (matched_lib) *matched_lib = cand;
             return true;
         }
+        ++idx;
     }
     return false;
 }
 
-bool check_gpu_ready(const std::string& runtime_dir) {
+bool check_gpu_ready(
+    const std::string& runtime_dir,
+    uint32_t* probe_attempted,
+    uint32_t* probe_success
+) {
     const std::string gpu_accel_path =
         voice_qnn::join_path_simple(runtime_dir, "libLiteRtClGlAccelerator.so");
-    return voice_qnn::file_readable_regular(gpu_accel_path);
+    *probe_attempted |= VOICE_ACCEL_DIAG_PROBE_GPU_ACCEL;
+    const bool ok = voice_qnn::file_readable_regular(gpu_accel_path);
+    if (ok) {
+        *probe_success |= VOICE_ACCEL_DIAG_PROBE_GPU_ACCEL;
+    }
+    return ok;
 }
 
 const char* litert_status_string(LiteRtStatus st) {
@@ -252,7 +389,13 @@ struct LiteRtOptionsDeleter {
 };
 using UniqueLiteRtOptions = std::unique_ptr<std::remove_pointer_t<LiteRtOptions>, LiteRtOptionsDeleter>;
 
-std::string collect_delegation_metrics(LiteRtCompiledModel compiled) {
+std::string collect_delegation_metrics(
+    LiteRtCompiledModel compiled,
+    uint32_t* out_delegated = nullptr,
+    uint32_t* out_total = nullptr
+) {
+    if (out_delegated) *out_delegated = VOICE_ACCEL_DIAG_UNKNOWN_COUNT;
+    if (out_total) *out_total = VOICE_ACCEL_DIAG_UNKNOWN_COUNT;
     LiteRtDelegationMetricsConst metrics = nullptr;
     if (LiteRtCompiledModelGetDelegationMetrics(compiled, &metrics) != kLiteRtStatusOk ||
         metrics == nullptr) {
@@ -262,8 +405,13 @@ std::string collect_delegation_metrics(LiteRtCompiledModel compiled) {
     if (LiteRtGetDelegationMetricsTotalNodeCount(metrics, &total_nodes) != kLiteRtStatusOk) {
         return "delegation_metrics=unavailable";
     }
+    if (out_total && total_nodes >= 0) {
+        *out_total = static_cast<uint32_t>(total_nodes);
+    }
     LiteRtParamIndex num_accels = 0;
     std::vector<std::pair<std::string, int>> per_accel;
+    uint64_t delegated_sum = 0;
+    bool any_delegated = false;
     if (LiteRtGetNumDelegationMetricsAccelerators(metrics, &num_accels) == kLiteRtStatusOk) {
         for (LiteRtParamIndex i = 0; i < num_accels; ++i) {
             LiteRtAcceleratorDelegationMetricsConst am = nullptr;
@@ -275,8 +423,17 @@ std::string collect_delegation_metrics(LiteRtCompiledModel compiled) {
             if (LiteRtGetAcceleratorDelegationMetricsName(am, &name) == kLiteRtStatusOk &&
                 LiteRtGetAcceleratorDelegationMetricsDelegatedNodeCount(am, &delegated) == kLiteRtStatusOk) {
                 per_accel.emplace_back(name ? name : "unknown", delegated);
+                if (delegated >= 0) {
+                    delegated_sum += static_cast<uint64_t>(delegated);
+                    any_delegated = true;
+                }
             }
         }
+    }
+    if (out_delegated && any_delegated) {
+        *out_delegated = delegated_sum > static_cast<uint64_t>(total_nodes > 0 ? total_nodes : 0) && total_nodes > 0
+            ? static_cast<uint32_t>(total_nodes)
+            : static_cast<uint32_t>(delegated_sum);
     }
     return voice_litert::format_delegation_summary(total_nodes, per_accel);
 }
@@ -346,31 +503,51 @@ LiteRtEnvOption make_str_option(LiteRtEnvOptionTag tag, const char* value) {
 
 extern "C" {
 
+VOICE_EXPORT int32_t voice_accel_set_diag_sink_v3(VoiceAccelDiagSinkFn sink) {
+    g_diag_sink.store(sink, std::memory_order_release);
+    return VOICE_ACCEL_OK;
+}
+
 VOICE_EXPORT int32_t voice_accel_probe_v3(
     const char*     runtime_dir,
     const char*     requested_target_tag,
     VoiceAccelInfo* out_info
 ) {
+    uint32_t probe_attempted = 0u;
+    uint32_t probe_success = 0u;
+    uint8_t dispatch_present = VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN;
+    uint8_t selected_adapter = VOICE_ACCEL_DIAG_ADAPTER_NONE;
     try {
+        emit_step(VOICE_ACCEL_DIAG_STEP_PROBE);
         if (out_info == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_PROBE, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("probe_v3: out_info is NULL");
             return VOICE_ACCEL_ERR_INVALID;
         }
         std::memset(out_info, 0, sizeof(*out_info));
         if (runtime_dir == nullptr || runtime_dir[0] == '\0') {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_PROBE, VOICE_ACCEL_ERR_INVALID, 0);
             set_global_error("probe_v3: runtime_dir is NULL or empty");
             return VOICE_ACCEL_ERR_INVALID;
         }
 
         const std::string rdir(runtime_dir);
         const std::string lib_litert = voice_qnn::join_path_simple(rdir, "libLiteRt.so");
+        probe_attempted |= VOICE_ACCEL_DIAG_PROBE_LITERT_SO;
         if (!voice_qnn::file_readable_regular(lib_litert)) {
+            emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 1u, VOICE_ACCEL_ERR_IO, 0,
+                      VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                      probe_attempted, probe_success, dispatch_present, selected_adapter);
             set_global_error("probe_v3: libLiteRt.so not readable in runtime_dir");
             return VOICE_ACCEL_ERR_IO;
         }
+        probe_success |= VOICE_ACCEL_DIAG_PROBE_LITERT_SO;
 
         const auto kind = voice_litert::classify_litert_target_tag(requested_target_tag);
         if (kind == voice_litert::TargetKind::Unsupported) {
+            emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 1u, VOICE_ACCEL_ERR_UNSUP, 0,
+                      VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                      probe_attempted, probe_success, dispatch_present, selected_adapter);
             set_global_error(std::string("probe_v3: unsupported target_tag '") +
                              requested_target_tag + "'");
             return VOICE_ACCEL_ERR_UNSUP;
@@ -384,20 +561,27 @@ VOICE_EXPORT int32_t voice_accel_probe_v3(
 
         if (kind == voice_litert::TargetKind::Cpu) {
             if (!cpu_allowed) {
+                emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 1u, VOICE_ACCEL_ERR_UNSUP, 0,
+                          VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                          probe_attempted, probe_success, dispatch_present, selected_adapter);
                 set_global_error("probe_v3: litert:cpu forbidden (non-Android VOICE_LITERT_ALLOW_CPU=1 required)");
                 return VOICE_ACCEL_ERR_UNSUP;
             }
+            selected_adapter = VOICE_ACCEL_DIAG_ADAPTER_CPU_HOST;
             chosen_tag = voice_litert::kTargetCpu;
             chosen_name = "litert-cpu-host";
         } else if (kind == voice_litert::TargetKind::Npu || kind == voice_litert::TargetKind::AutoSelfProbe) {
             std::string adapter;
-            if (check_mtk_npu_ready(rdir, &adapter)) {
+            if (check_mtk_npu_ready(rdir, &adapter, &probe_attempted, &probe_success, &dispatch_present, &selected_adapter)) {
                 chosen_tag = voice_litert::kTargetNpu;
                 chosen_name = "litert-mtk-npu";
-            } else if (check_google_tensor_npu_ready(rdir, &adapter)) {
+            } else if (check_google_tensor_npu_ready(rdir, &adapter, &probe_attempted, &probe_success, &dispatch_present, &selected_adapter)) {
                 chosen_tag = voice_litert::kTargetNpu;
                 chosen_name = "litert-tensor-npu";
             } else if (kind == voice_litert::TargetKind::Npu) {
+                emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 1u, VOICE_ACCEL_ERR_UNSUP, 0,
+                          VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                          probe_attempted, probe_success, dispatch_present, selected_adapter);
                 set_global_error("probe_v3: litert:npu dispatch runtime or vendor driver unavailable");
                 return VOICE_ACCEL_ERR_UNSUP;
             }
@@ -405,24 +589,36 @@ VOICE_EXPORT int32_t voice_accel_probe_v3(
 
         if (chosen_tag.empty() &&
             (kind == voice_litert::TargetKind::Gpu || kind == voice_litert::TargetKind::AutoSelfProbe)) {
-            if (check_gpu_ready(rdir)) {
+            if (check_gpu_ready(rdir, &probe_attempted, &probe_success)) {
+                selected_adapter = VOICE_ACCEL_DIAG_ADAPTER_GPU_OPENCL;
                 chosen_tag = voice_litert::kTargetGpu;
                 chosen_name = "litert-gpu";
             } else if (kind == voice_litert::TargetKind::Gpu) {
+                emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 1u, VOICE_ACCEL_ERR_UNSUP, 0,
+                          VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                          probe_attempted, probe_success, dispatch_present, selected_adapter);
                 set_global_error("probe_v3: libLiteRtClGlAccelerator.so not readable in runtime_dir");
                 return VOICE_ACCEL_ERR_UNSUP;
             }
         }
 
         if (chosen_tag.empty() && kind == voice_litert::TargetKind::AutoSelfProbe && cpu_allowed) {
+            selected_adapter = VOICE_ACCEL_DIAG_ADAPTER_CPU_HOST;
             chosen_tag = voice_litert::kTargetCpu;
             chosen_name = "litert-cpu-host";
         }
 
         if (chosen_tag.empty()) {
+            emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 1u, VOICE_ACCEL_ERR_UNSUP, 0,
+                      VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                      probe_attempted, probe_success, dispatch_present, selected_adapter);
             set_global_error("probe_v3: no supported LiteRT NPU or GPU accelerator available");
             return VOICE_ACCEL_ERR_UNSUP;
         }
+
+        emit_diag(VOICE_ACCEL_DIAG_STEP_PROBE, 0u, VOICE_ACCEL_OK, 0,
+                  VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
+                  probe_attempted, probe_success, dispatch_present, selected_adapter);
 
         out_info->abi_version = VOICE_ACCEL_ABI_VERSION;
         out_info->max_batch = voice_litert::kMaxBatch;
@@ -506,15 +702,19 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         // 1. Verify manifest AND mmap `.tflite` read-only via O_NOFOLLOW (no TOCTOU reopen,
         //    no anonymous heap copy).
+        emit_step(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY);
         std::string err;
         if (!voice_litert::verify_litert_bundle_manifest(
                 cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map)) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_IO, 0);
             set_global_error("open_v3: " + err);
             return VOICE_ACCEL_ERR_IO;
         }
+        emit_step(VOICE_ACCEL_DIAG_STEP_MODEL_MMAP);
 
         // 2. Create LiteRT environment. Compiler cache dir MUST live outside any Android
         //    closed generation dir (`.../accel/<backend>/gen_<16hex>`) or bundle dir.
+        emit_step(VOICE_ACCEL_DIAG_STEP_CREATE_ENV);
         std::string compiler_cache_dir;
         std::vector<LiteRtEnvOption> env_opts;
         env_opts.push_back(make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, rdir.c_str()));
@@ -527,31 +727,38 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         LiteRtStatus st = LiteRtCreateEnvironment(
             static_cast<int>(env_opts.size()), env_opts.data(), &h->env);
         if (st != kLiteRtStatusOk || h->env == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_ENV, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateEnvironment", st));
         }
 
         // 3. Load `.tflite` model directly from the verified read-only file mapping (zero TOCTOU).
+        emit_step(VOICE_ACCEL_DIAG_STEP_CREATE_MODEL);
         st = LiteRtCreateModelFromBuffer(
             h->env, h->model_map.data(), h->model_map.size(), &h->model);
         if (st != kLiteRtStatusOk || h->model == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_MODEL, VOICE_ACCEL_ERR_IO, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_IO, litert_err("LiteRtCreateModelFromBuffer", st));
         }
 
         // 4. Reflect signature 0 inputs & outputs and build stateless float32 plan.
+        emit_step(VOICE_ACCEL_DIAG_STEP_REFLECT_IO);
         LiteRtParamIndex num_sigs = 0;
         st = LiteRtGetNumModelSignatures(h->model, &num_sigs);
         if (st != kLiteRtStatusOk || num_sigs == 0) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_UNSUP, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: model has zero signatures");
         }
         LiteRtSignature sig = nullptr;
         st = LiteRtGetModelSignature(h->model, 0, &sig);
         if (st != kLiteRtStatusOk || sig == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtGetModelSignature", st));
         }
 
         LiteRtParamIndex n_in = 0, n_out = 0;
         if (LiteRtGetNumSignatureInputs(sig, &n_in) != kLiteRtStatusOk ||
             LiteRtGetNumSignatureOutputs(sig, &n_out) != kLiteRtStatusOk) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_RUNTIME, 0);
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, "open_v3: failed to query signature I/O counts");
         }
 
@@ -565,6 +772,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             if (LiteRtGetSignatureInputName(sig, i, &name) != kLiteRtStatusOk ||
                 LiteRtGetSignatureInputTensorByIndex(sig, i, &in_tensors[i]) != kLiteRtStatusOk ||
                 !reflect_tensor_desc(name, in_tensors[i], &in_descs[i], &err)) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_UNSUP, 0);
                 return h->fail(VOICE_ACCEL_ERR_UNSUP,
                                err.empty() ? "open_v3: failed to reflect input tensor" : err);
             }
@@ -574,6 +782,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             if (LiteRtGetSignatureOutputName(sig, i, &name) != kLiteRtStatusOk ||
                 LiteRtGetSignatureOutputTensorByIndex(sig, i, &out_tensors[i]) != kLiteRtStatusOk ||
                 !reflect_tensor_desc(name, out_tensors[i], &out_descs[i], &err)) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_UNSUP, 0);
                 return h->fail(VOICE_ACCEL_ERR_UNSUP,
                                err.empty() ? "open_v3: failed to reflect output tensor" : err);
             }
@@ -581,14 +790,17 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
 
         if (!voice_litert::build_stateless_plan(
                 in_descs, out_descs, voice_litert::kMaxBatch, &h->plan, &err)) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_UNSUP, 0);
             return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: " + err);
         }
 
         // 5. Compile model with explicit hardware accelerator (no silent multi-target downgrade),
         //    serialized process-wide per LiteRT 2.5.0 thread-safety contract.
+        emit_step(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS);
         LiteRtOptions raw_opts = nullptr;
         st = LiteRtCreateOptions(&raw_opts);
         if (st != kLiteRtStatusOk || raw_opts == nullptr) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateOptions", st));
         }
         UniqueLiteRtOptions opts(raw_opts);
@@ -601,57 +813,79 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         }
         st = LiteRtSetOptionsHardwareAccelerators(opts.get(), accel_set);
         if (st != kLiteRtStatusOk) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                            litert_err("LiteRtSetOptionsHardwareAccelerators", st));
         }
 
         {
+            emit_step(VOICE_ACCEL_DIAG_STEP_WAIT_COMPILE_LOCK);
             std::lock_guard<std::mutex> compile_lock(g_compile_mutex);
+            emit_step(VOICE_ACCEL_DIAG_STEP_COMPILE);
             st = LiteRtCreateCompiledModel(h->env, h->model, opts.get(), &h->compiled);
             if (st != kLiteRtStatusOk || h->compiled == nullptr) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_COMPILE, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                                litert_err("LiteRtCreateCompiledModel", st));
             }
 
             // 6. Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
             if (kind == voice_litert::TargetKind::Npu || kind == voice_litert::TargetKind::Gpu) {
+                emit_step(VOICE_ACCEL_DIAG_STEP_CHECK_FULL_ACCELERATION);
                 bool non_cpu_full = false;
                 st = LiteRtCompiledModelIsNonCpuFullyAccelerated(h->compiled, &non_cpu_full);
-                const std::string metrics_str = collect_delegation_metrics(h->compiled);
+                emit_step(VOICE_ACCEL_DIAG_STEP_READ_DELEGATION_METRICS);
+                uint32_t delegated_nodes = VOICE_ACCEL_DIAG_UNKNOWN_COUNT;
+                uint32_t total_nodes = VOICE_ACCEL_DIAG_UNKNOWN_COUNT;
+                const std::string metrics_str = collect_delegation_metrics(
+                    h->compiled, &delegated_nodes, &total_nodes);
                 if (st != kLiteRtStatusOk) {
+                    emit_fail(VOICE_ACCEL_DIAG_STEP_CHECK_FULL_ACCELERATION,
+                              VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st),
+                              delegated_nodes, total_nodes);
                     return h->fail(
                         VOICE_ACCEL_ERR_RUNTIME,
                         litert_err("LiteRtCompiledModelIsNonCpuFullyAccelerated", st) +
                             " (" + metrics_str + ")");
                 }
                 if (!non_cpu_full) {
+                    emit_fail(VOICE_ACCEL_DIAG_STEP_CHECK_FULL_ACCELERATION,
+                              VOICE_ACCEL_ERR_UNSUP, 0,
+                              delegated_nodes, total_nodes);
                     return h->fail(
                         VOICE_ACCEL_ERR_UNSUP,
                         "open_v3: refusing silent CPU fallback for target '" + h->target_tag +
                             "' (" + metrics_str + ")");
                 }
+                emit_diag(VOICE_ACCEL_DIAG_STEP_READ_DELEGATION_METRICS, 0u, VOICE_ACCEL_OK, 0,
+                          delegated_nodes, total_nodes, 0u, 0u,
+                          VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);
             }
         }
         opts.reset();
 
         // 7. Allocate managed I/O tensor buffers matching compiled model requirements.
+        emit_step(VOICE_ACCEL_DIAG_STEP_ALLOC_INPUT);
         h->in_buffers.resize(n_in, nullptr);
         for (LiteRtParamIndex i = 0; i < n_in; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelInputBufferRequirements(h->compiled, 0, i, &reqs);
             if (st != kLiteRtStatusOk || reqs == nullptr ||
                 !create_io_buffer(h->env, in_tensors[i], reqs, &h->in_buffers[i], &err)) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_ALLOC_INPUT, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
                 return h->fail(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelInputBufferRequirements", st) : err);
             }
         }
+        emit_step(VOICE_ACCEL_DIAG_STEP_ALLOC_OUTPUT);
         h->out_buffers.resize(n_out, nullptr);
         for (LiteRtParamIndex i = 0; i < n_out; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelOutputBufferRequirements(h->compiled, 0, i, &reqs);
             if (st != kLiteRtStatusOk || reqs == nullptr ||
                 !create_io_buffer(h->env, out_tensors[i], reqs, &h->out_buffers[i], &err)) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_ALLOC_OUTPUT, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
                 return h->fail(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelOutputBufferRequirements", st) : err);
@@ -666,8 +900,10 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         // Compilation, non-CPU acceleration checks, and I/O requirement reflection are complete.
         // Drop clean file-backed page-cache RSS immediately while keeping the mapping alive for
         // `LiteRtModel`'s lifetime; subsequent metadata reads fault pages back transparently.
+        emit_step(VOICE_ACCEL_DIAG_STEP_MADVISE);
         h->model_map.advise_dontneed();
 
+        emit_step(VOICE_ACCEL_DIAG_STEP_OPEN_DONE);
         set_global_error("");
         *out_handle = h.release();
         return VOICE_ACCEL_OK;
@@ -745,11 +981,13 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
         }
 
         // Synchronous execution of signature 0.
+        emit_step(VOICE_ACCEL_DIAG_STEP_RUN);
         LiteRtStatus st = LiteRtRunCompiledModel(
             h->compiled, 0,
             h->in_buffers.size(), h->in_buffers.data(),
             h->out_buffers.size(), h->out_buffers.data());
         if (st != kLiteRtStatusOk) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtRunCompiledModel", st));
         }
 
@@ -795,6 +1033,9 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
 
 VOICE_EXPORT void voice_accel_close_v3(void* handle) {
     try {
+        if (handle != nullptr) {
+            emit_step(VOICE_ACCEL_DIAG_STEP_DESTROY);
+        }
         delete static_cast<LiteRtHandle*>(handle);
     } catch (...) {
         // Never allow exceptions to cross C-ABI boundary.

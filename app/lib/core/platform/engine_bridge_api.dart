@@ -51,7 +51,8 @@ enum EngineInitStage {
   compilingNpu,
   ready,
   missing,
-  failed;
+  failed,
+  deferred;
 
   static EngineInitStage fromWire(String? raw) => switch (raw?.trim()) {
     'discovering' => EngineInitStage.discovering,
@@ -61,6 +62,7 @@ enum EngineInitStage {
     'ready' => EngineInitStage.ready,
     'missing' => EngineInitStage.missing,
     'failed' => EngineInitStage.failed,
+    'deferred' => EngineInitStage.deferred,
     _ => EngineInitStage.discovering,
   };
 }
@@ -91,6 +93,7 @@ abstract class EngineBridgeApi {
     required String title,
   });
   Future<EngineStatus> getEngineStatus();
+  Future<EngineStatus> retryAfterCrashLoop();
   Stream<EngineInitProgress> get engineInitEvents;
   Future<bool> openExternalUrl(String url);
   Future<ReadingSetup> readingSetup();
@@ -171,6 +174,22 @@ class AndroidEngineBridge implements EngineBridgeApi {
       if (raw == null) {
         return const EngineStatus(ready: false);
       }
+      return EngineStatus.fromMap(raw);
+    } catch (e) {
+      return EngineStatus(
+        ready: false,
+        error: _strings.engineStatusCheckFailed(e),
+      );
+    }
+  }
+
+  @override
+  Future<EngineStatus> retryAfterCrashLoop() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'retryAfterCrashLoop',
+      );
+      if (raw == null) return const EngineStatus(ready: false);
       return EngineStatus.fromMap(raw);
     } catch (e) {
       return EngineStatus(

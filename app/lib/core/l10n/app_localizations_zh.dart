@@ -1409,4 +1409,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return '生成 1 秒立体声音乐需 $rtfText 秒，适合离线生成（段间需等待缓冲）。';
   }
+
+  @override
+  String get crashLoopRecoveryTitle => '上次初始化异常中断，已暂停自动加载';
+
+  @override
+  String get crashLoopCopyReport => '查看诊断报告';
+
+  @override
+  String get crashLoopRetryInit => '重新尝试初始化';
 }

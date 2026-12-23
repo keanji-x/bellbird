@@ -834,6 +834,8 @@ class EngineStatus {
     this.supportsStyleControl = false,
     this.supportsVoiceCloning = false,
     this.modality = 'tts',
+    this.initState = 'UNKNOWN',
+    this.recovery = 'NONE',
   });
 
   final bool ready;
@@ -848,6 +850,11 @@ class EngineStatus {
   final bool supportsStyleControl;
   final bool supportsVoiceCloning;
   final String modality;
+  final String initState;
+  final String recovery;
+
+  bool get isCrashLoopDeferred =>
+      recovery == 'CRASH_LOOP' || initState == 'DEFERRED';
 
   static String _parseModality(Object? raw) {
     if (raw is String) {
@@ -870,6 +877,8 @@ class EngineStatus {
       supportsStyleControl: supportsStyleControl,
       supportsVoiceCloning: supportsVoiceCloning,
       modality: modality,
+      initState: initState,
+      recovery: recovery,
     );
   }
 
@@ -885,6 +894,8 @@ class EngineStatus {
       supportsStyleControl: map['supportsStyleControl'] == true,
       supportsVoiceCloning: map['supportsVoiceCloning'] == true,
       modality: _parseModality(map['modality']),
+      initState: (map['initState'] as String?) ?? 'UNKNOWN',
+      recovery: (map['recovery'] as String?) ?? 'NONE',
     );
   }
 }

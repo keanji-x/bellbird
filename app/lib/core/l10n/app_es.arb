@@ -445,5 +445,8 @@
   "roleCloneExample3": "Cálida, suave y pausada",
   "benchmarkMusicResultExplainSmooth": "Genera 1 s de música estéreo en {rtfText} s. Listo para radio infinita sin cortes con doble búfer al 30%.",
   "benchmarkMusicResultExplainMarginal": "Genera 1 s de música estéreo en {rtfText} s. Generación en tiempo real; pueden haber breves pausas.",
-  "benchmarkMusicResultExplainSlow": "Genera 1 s de música estéreo en {rtfText} s. Orientado a generación sin conexión con pausas de búfer."
+  "benchmarkMusicResultExplainSlow": "Genera 1 s de música estéreo en {rtfText} s. Orientado a generación sin conexión con pausas de búfer.",
+  "crashLoopRecoveryTitle": "La inicialización anterior se interrumpió. La carga automática está en pausa.",
+  "crashLoopCopyReport": "Abrir diagnóstico",
+  "crashLoopRetryInit": "Reintentar carga"
 }

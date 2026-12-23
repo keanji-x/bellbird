@@ -55,9 +55,19 @@ impl Wave {
     ) -> Result<Self, TtsError> {
         let stages = (0..6)
             .map(|i| {
-                backend.open_subgraph(&format!("ming.wave{i}"), dir, pkg.model_fingerprint, hint)
+                let _sg = voice_runtime::observation::enter_subgraph(
+                    voice_runtime::observation::Subgraph::ming_wave(i),
+                );
+                let g = backend.open_subgraph(
+                    &format!("ming.wave{i}"),
+                    dir,
+                    pkg.model_fingerprint,
+                    hint,
+                )?;
+                voice_runtime::observation::set_graphs_progress((3 + i) as u8, 20);
+                Ok(g)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, TtsError>>()?;
         let weight = pkg.tensor_f32_vec_checked("audio.decoder.fc1.weight", 896 * 64)?;
         let bias = pkg.tensor_f32_vec_checked("audio.decoder.fc1.bias", 896)?;
         if !weight.iter().all(|v| v.is_finite()) || !bias.iter().all(|v| v.is_finite()) {

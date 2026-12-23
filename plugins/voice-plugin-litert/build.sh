@@ -76,6 +76,7 @@ if [[ "${TARGET}" == "android" ]]; then
     READELF="${TOOLCHAIN}/llvm-readelf"
     NM="${TOOLCHAIN}/llvm-nm"
     STRIP="${TOOLCHAIN}/llvm-strip"
+    ADDR2LINE="${TOOLCHAIN}/llvm-addr2line"
     EXTRA_LIBS=(-llog -ldl -lm)
     if [[ ! -x "${CXX}" ]]; then
         echo "ERROR: Android NDK clang++ not found at ${CXX}" >&2
@@ -87,16 +88,20 @@ else
     READELF="${READELF:-readelf}"
     NM="${NM:-nm}"
     STRIP="${STRIP:-strip}"
+    ADDR2LINE="${ADDR2LINE:-addr2line}"
     EXTRA_LIBS=(-ldl -lm -lpthread)
 fi
 
 OUT_SO="${OUT_DIR}/libvoice_plugin_litert.so"
-mkdir -p "${OUT_DIR}"
+SYMBOLS_DIR="${SYMBOLS_DIR:-${OUT_DIR}/symbols}"
+DEBUG_SO="${SYMBOLS_DIR}/libvoice_plugin_litert.so.debug"
+mkdir -p "${OUT_DIR}" "${SYMBOLS_DIR}"
 
-echo "[build] Compiling ${OUT_SO} (target=${TARGET}, 16KB page aligned, -Werror)..."
+echo "[build] Compiling ${OUT_SO} (target=${TARGET}, 16KB page aligned, -Werror, build-id=sha1)..."
 "${CXX}" \
     -std=c++17 \
     -O3 \
+    -g1 \
     -fPIC \
     -fvisibility=hidden \
     -fvisibility-inlines-hidden \
@@ -108,15 +113,38 @@ echo "[build] Compiling ${OUT_SO} (target=${TARGET}, 16KB page aligned, -Werror)
     -Wl,-soname,libvoice_plugin_litert.so \
     -Wl,-z,max-page-size=16384 \
     -Wl,-z,common-page-size=16384 \
+    -Wl,--build-id=sha1 \
     -Wl,-rpath,'$ORIGIN' \
     -Wl,--exclude-libs,ALL \
     -L"${LITERT_LIBS}" \
     "${SCRIPT_DIR}/voice_plugin_litert.cpp" \
     -lLiteRt \
     "${EXTRA_LIBS[@]}" \
-    -o "${OUT_SO}"
+    -o "${DEBUG_SO}"
 
+cp -f "${DEBUG_SO}" "${OUT_SO}"
 "${STRIP}" --strip-unneeded "${OUT_SO}"
+
+echo ""
+echo "[verify] GNU Build ID & symbolication:"
+BID_S=$("${READELF}" -n "${OUT_SO}" | awk '/Build ID:/ {print $3; exit}')
+BID_D=$("${READELF}" -n "${DEBUG_SO}" | awk '/Build ID:/ {print $3; exit}')
+if [[ -z "${BID_S}" || "${BID_S}" != "${BID_D}" ]]; then
+    echo "ERROR: Build ID missing or mismatch for ${OUT_SO} (stripped=${BID_S} debug=${BID_D})" >&2
+    exit 1
+fi
+echo "  Build ID: ${BID_S}"
+if command -v "${ADDR2LINE}" >/dev/null 2>&1 || [[ -x "${ADDR2LINE}" ]]; then
+    PROBE_ADDR=$("${NM}" -D --defined-only "${OUT_SO}" | awk '$3 == "voice_accel_probe_v3" {print $1; exit}')
+    if [[ -n "${PROBE_ADDR}" ]]; then
+        RESOLVED=$("${ADDR2LINE}" -e "${DEBUG_SO}" -f -C "0x${PROBE_ADDR}" | head -n 1)
+        if [[ -z "${RESOLVED}" || "${RESOLVED}" == "??" ]]; then
+            echo "ERROR: Failed to symbolize voice_accel_probe_v3 (0x${PROBE_ADDR}) in ${DEBUG_SO}" >&2
+            exit 1
+        fi
+        echo "  Symbolized voice_accel_probe_v3 (0x${PROBE_ADDR}) -> ${RESOLVED}"
+    fi
+fi
 
 echo ""
 echo "[verify] File size:"

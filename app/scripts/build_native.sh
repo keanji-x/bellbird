@@ -11,9 +11,12 @@ CLANGXX="$TOOLCHAIN/aarch64-linux-android${ANDROID_API}-clang++"
 AR="$TOOLCHAIN/llvm-ar"
 RANLIB="$TOOLCHAIN/llvm-ranlib"
 READELF="$TOOLCHAIN/llvm-readelf"
+STRIP="$TOOLCHAIN/llvm-strip"
+ADDR2LINE="$TOOLCHAIN/llvm-addr2line"
 
 JNILIBS_DIR="$REPO_ROOT/app/android/app/src/main/jniLibs/arm64-v8a"
-mkdir -p "$JNILIBS_DIR"
+SYMBOLS_DIR="${SYMBOLS_DIR:-$JNILIBS_DIR/../symbols/arm64-v8a}"
+mkdir -p "$JNILIBS_DIR" "$SYMBOLS_DIR"
 
 sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
@@ -37,7 +40,9 @@ for _flag in \
   "-C" \
   "link-arg=-Wl,-soname,libvoice_engine.so" \
   "-C" \
-  "link-arg=-Wl,-z,max-page-size=16384"; do
+  "link-arg=-Wl,-z,max-page-size=16384" \
+  "-C" \
+  "link-arg=-Wl,--build-id=sha1"; do
   ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
 done
 
@@ -57,14 +62,18 @@ RANLIB_aarch64_linux_android="$RANLIB" \
 ANDROID_NDK_HOME="$NDK" \
 ANDROID_API="$ANDROID_API" \
 CC_SHELL_ESCAPED_FLAGS=1 \
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+CARGO_PROFILE_RELEASE_STRIP=none \
 CARGO_ENCODED_RUSTFLAGS="$ENCODED_RUSTFLAGS" \
 cargo build --release --target aarch64-linux-android -p voice-service --no-default-features --features "$VOICE_BACKEND"
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+cp -f "$TARGET_DIR/aarch64-linux-android/release/libvoice_engine.so" "$SYMBOLS_DIR/libvoice_engine.so.debug"
 cp -f "$TARGET_DIR/aarch64-linux-android/release/libvoice_engine.so" "$JNILIBS_DIR/libvoice_engine.so"
+"$STRIP" --strip-unneeded "$JNILIBS_DIR/libvoice_engine.so"
 
 echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16KB aligned)..."
-"$CLANG" -shared -fPIC -O2 -Wall -Wextra -Werror \
+"$CLANG" -shared -fPIC -O2 -g1 -Wall -Wextra -Werror \
   -ffile-prefix-map="${REPO_ROOT}=/src" \
   -ffile-prefix-map="${HOME}=/home" \
   -I"$REPO_ROOT/crates/voice-contract/include" \
@@ -72,8 +81,11 @@ echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16
   "$REPO_ROOT/app/android/app/src/main/cpp/voice_jni.c" \
   -L"$JNILIBS_DIR" -lvoice_engine -llog \
   -Wl,-z,max-page-size=16384 \
+  -Wl,--build-id=sha1 \
   -Wl,-z,defs -Wl,-soname,libvoice_jni.so \
-  -o "$JNILIBS_DIR/libvoice_jni.so"
+  -o "$SYMBOLS_DIR/libvoice_jni.so.debug"
+cp -f "$SYMBOLS_DIR/libvoice_jni.so.debug" "$JNILIBS_DIR/libvoice_jni.so"
+"$STRIP" --strip-unneeded "$JNILIBS_DIR/libvoice_jni.so"
 
 verify_16kb_alignment() {
   local bin="$1"
@@ -98,12 +110,42 @@ verify_16kb_alignment() {
   fi
 }
 
-echo "==> Verifying 16KB alignment and symbols..."
+verify_build_id_and_symbolize() {
+  local stripped="$1"
+  local debug_so="$2"
+  local known_sym="$3"
+  local bid_s bid_d addr resolved
+  bid_s=$("$READELF" -n "$stripped" | awk '/Build ID:/ {print $3; exit}')
+  bid_d=$("$READELF" -n "$debug_so" | awk '/Build ID:/ {print $3; exit}')
+  if [[ -z "$bid_s" || "$bid_s" != "$bid_d" ]]; then
+    echo "ERROR: Build ID mismatch or missing for $(basename "$stripped") (stripped=$bid_s debug=$bid_d)" >&2
+    exit 1
+  fi
+  echo "  Build ID ($(basename "$stripped")): $bid_s"
+  if [[ -x "$ADDR2LINE" ]]; then
+    addr=$("$TOOLCHAIN/llvm-nm" -D --defined-only "$stripped" | awk -v s="$known_sym" '$3 == s {print $1; exit}')
+    if [[ -n "$addr" ]]; then
+      resolved=$("$ADDR2LINE" -e "$debug_so" -f -C "0x$addr" | head -n 1)
+      if [[ -z "$resolved" || "$resolved" == "??" ]]; then
+        echo "ERROR: llvm-addr2line failed to symbolize $known_sym (0x$addr) in $debug_so" >&2
+        exit 1
+      fi
+      echo "  Symbolized $known_sym (0x$addr) -> $resolved"
+    fi
+  fi
+}
+
+echo "==> Verifying 16KB alignment, Build IDs, and symbols..."
 verify_16kb_alignment "$JNILIBS_DIR/libvoice_engine.so"
 verify_16kb_alignment "$JNILIBS_DIR/libvoice_jni.so"
+verify_build_id_and_symbolize "$JNILIBS_DIR/libvoice_engine.so" "$SYMBOLS_DIR/libvoice_engine.so.debug" "voice_cancel_token_new"
+verify_build_id_and_symbolize "$JNILIBS_DIR/libvoice_jni.so" "$SYMBOLS_DIR/libvoice_jni.so.debug" "Java_io_bellbird_tts_EngineBridge_nativeModelFamily"
 "$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_io_bellbird_tts_EngineBridge_" | awk '{print $NF}' | sort
 for jni_sym in \
   Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumb \
+  Java_io_bellbird_tts_EngineBridge_nativeFlightRecorder \
+  Java_io_bellbird_tts_EngineBridge_nativeModelFamily \
+  Java_io_bellbird_tts_EngineBridge_nativeActiveAccelInfo \
   Java_io_bellbird_tts_EngineBridge_nativeObservation \
   Java_io_bellbird_tts_EngineBridge_nativeOpenSelfCheck \
   Java_io_bellbird_tts_EngineBridge_nativeEnableAudiobookBuffer \

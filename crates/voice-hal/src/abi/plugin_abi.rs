@@ -8,9 +8,57 @@ use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const VOICE_ACCEL_ABI_VERSION: u32 = 3;
+pub const VOICE_ACCEL_DIAG_EXT_VERSION: u16 = 1;
+pub const VOICE_ACCEL_DIAG_UNKNOWN_COUNT: u32 = u32::MAX;
+
+/// Pure numeric diagnostic event matching `VoiceAccelDiagEvent` in `voice_accel_diag_ext.h`.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct RawVoiceAccelDiagEvent {
+    pub version: u16,
+    pub backend: u8,
+    pub step: u8,
+    pub is_failure: u8,
+    pub dispatch_present: u8,
+    pub selected_adapter: u8,
+    pub reserved: u8,
+    pub accel_status: i32,
+    pub vendor_status: i32,
+    pub delegated_nodes: u32,
+    pub total_nodes: u32,
+    pub probe_attempted_bits: u32,
+    pub probe_success_bits: u32,
+}
+
+const _: () = {
+    assert!(size_of::<RawVoiceAccelDiagEvent>() == 32);
+};
+
+/// Pure-numeric, allocation-free, lock-free, non-unwinding diagnostic sink callback.
+pub type VoiceAccelDiagSinkFn = unsafe extern "C" fn(*const RawVoiceAccelDiagEvent);
+
+static DIAG_SINK: AtomicUsize = AtomicUsize::new(0);
+
+/// Register a process-global diagnostic sink callback passed to plugins that export
+/// the optional `voice_accel_set_diag_sink_v3` symbol.
+pub fn register_diag_sink(sink: VoiceAccelDiagSinkFn) {
+    DIAG_SINK.store(sink as *const () as usize, Ordering::Release);
+}
+
+/// Return the currently registered diagnostic sink callback, if any.
+pub fn current_diag_sink() -> Option<VoiceAccelDiagSinkFn> {
+    let raw = DIAG_SINK.load(Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // Safety: only valid `VoiceAccelDiagSinkFn` pointers are stored by `register_diag_sink`.
+        Some(unsafe { std::mem::transmute::<usize, VoiceAccelDiagSinkFn>(raw) })
+    }
+}
 
 pub const VOICE_ACCEL_OK: i32 = 0;
 pub const VOICE_ACCEL_ERR_INVALID: i32 = -1;
@@ -510,6 +558,7 @@ type FnCloseV3 = unsafe extern "C" fn(*mut c_void);
 type FnLastErrorV3 = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type FnPrepareCacheV3 =
     unsafe extern "C" fn(*const c_char, *const c_char, *const c_char, u32) -> i32;
+type FnSetDiagSinkV3 = unsafe extern "C" fn(Option<VoiceAccelDiagSinkFn>) -> i32;
 
 /// Dynamically loaded ABI v3 accelerator plugin library (`libvoice_plugin_<backend>.so`).
 pub struct AccelPluginLibrary {
@@ -522,6 +571,7 @@ pub struct AccelPluginLibrary {
     fn_close: FnCloseV3,
     fn_last_error: FnLastErrorV3,
     fn_prepare_cache: Option<FnPrepareCacheV3>,
+    fn_set_diag_sink: Option<FnSetDiagSinkV3>,
 }
 
 // Safety: Function pointers and `dlopen` handles remain valid for the lifetime of
@@ -637,7 +687,7 @@ impl AccelPluginLibrary {
             verify_dso_matches_candidate_path(candidate_fbase, so_path, "voice_accel_probe_v3")?;
             unsafe { reject_legacy_exports_in_dso(dl_guard.0, so_path, candidate_fbase)? };
 
-            let (fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache) = unsafe {
+            let (fn_open, fn_run, fn_close, fn_last_error, fn_prepare_cache, fn_set_diag_sink) = unsafe {
                 (
                     resolve_symbol_same_dso::<FnOpenV3>(
                         dl_guard.0,
@@ -669,8 +719,19 @@ impl AccelPluginLibrary {
                         candidate_fbase,
                         "voice_accel_prepare_cache_v3",
                     )?,
+                    resolve_optional_symbol_same_dso::<FnSetDiagSinkV3>(
+                        dl_guard.0,
+                        so_path,
+                        candidate_fbase,
+                        "voice_accel_set_diag_sink_v3",
+                    )?,
                 )
             };
+
+            if let (Some(set_sink), Some(sink)) = (fn_set_diag_sink, current_diag_sink()) {
+                // Best-effort optional diagnostic registration before probing.
+                let _ = unsafe { set_sink(Some(sink)) };
+            }
 
             let req_ptr = c_req_tag
                 .as_ref()
@@ -722,8 +783,13 @@ impl AccelPluginLibrary {
                 fn_close,
                 fn_last_error,
                 fn_prepare_cache,
+                fn_set_diag_sink,
             })
         }
+    }
+
+    pub fn has_diag_sink_ext(&self) -> bool {
+        self.fn_set_diag_sink.is_some()
     }
 
     pub fn info(&self) -> &AccelInfo {

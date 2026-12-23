@@ -47,6 +47,7 @@ pub(crate) fn emit_and_exit_code(
             "dt_needed": static_audit.dt_needed,
             "exported_v3_symbols": static_audit.exported_v3_symbols,
             "has_prepare_cache_v3": static_audit.has_prepare_cache_v3,
+            "has_diag_sink_v3": static_audit.has_diag_sink_v3,
             "missing_v3_symbols": static_audit.missing_v3_symbols,
             "legacy_symbols_present": static_audit.legacy_symbols_present,
             "errors": static_audit.errors,

@@ -33,6 +33,11 @@ batch4=true
 anchor_before=false
 anchor_reload=true
 default_anchor=true
+soc=UNKNOWN soc_vendor=UNKNOWN soc_match=NONE
+mem_total_mb=unknown mem_avail_mb=unknown mem_low=unknown cache_free=UNKNOWN
+apusys_visible=unknown thermal=UNKNOWN lmk_report=unknown
+model_family=UNKNOWN active_backend=UNKNOWN active_accel=UNKNOWN active_vendor=UNKNOWN fully_delegated=unknown
+recovery=NONE native_trace=NO_TRACE
 streams=1
 [INVENTORY]
 base_lm.p0 backend=HTP sdk=2.48 open_failed=false
