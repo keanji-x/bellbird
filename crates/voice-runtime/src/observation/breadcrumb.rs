@@ -24,8 +24,8 @@ use voice_hal::plugin_abi::{RawVoiceAccelDiagEvent, VOICE_ACCEL_DIAG_EXT_VERSION
 
 pub const FLIGHT_LEN: usize = 64;
 pub const FLIGHT_MAGIC: u32 = 0x4242_4652;
-pub const FLIGHT_VERSION: u8 = 1;
-pub const FLIGHT_WIRE_LEN: usize = 12;
+pub const FLIGHT_VERSION: u8 = 2;
+pub const FLIGHT_WIRE_LEN: usize = 13;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +115,29 @@ impl Subgraph {
             _ => Self::None,
         }
     }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "base_lm.p0" => Self::VoxP0,
+            "base_lm.p1" => Self::VoxP1,
+            "res_lm" => Self::VoxRes,
+            "locdit.b1" | "locdit.b4" => Self::VoxDit,
+            "locenc.b1" | "locenc.b4" => Self::VoxEnc,
+            "ming.dit" => Self::MingDit,
+            "ming.feedback" => Self::MingFeedback,
+            _ => {
+                if let Some(rest) = id.strip_prefix("ming.wave") {
+                    rest.parse::<usize>().ok().map_or(Self::None, Self::ming_wave)
+                } else if let Some(rest) = id.strip_prefix("ming.prefill") {
+                    rest.parse::<usize>().ok().map_or(Self::None, Self::ming_prefill)
+                } else if let Some(rest) = id.strip_prefix("ming.dec") {
+                    rest.parse::<usize>().ok().map_or(Self::None, Self::ming_decode)
+                } else {
+                    Self::None
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,6 +154,7 @@ pub struct FlightSnapshot {
     pub probe_attempted_bits: u32,
     pub probe_success_bits: u32,
     pub meta_word: u32,
+    pub probe_info: u8,
 }
 
 impl FlightSnapshot {
@@ -158,6 +182,7 @@ impl FlightSnapshot {
         out[9] = self.probe_attempted_bits as i64;
         out[10] = self.probe_success_bits as i64;
         out[11] = self.meta_word as i64;
+        out[12] = self.probe_info as i64;
         FLIGHT_WIRE_LEN
     }
 }
@@ -198,7 +223,13 @@ static PAGE: OnceLock<MmapMut> = OnceLock::new();
 static PREVIOUS: OnceLock<FlightSnapshot> = OnceLock::new();
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_SEQ: AtomicU32 = AtomicU32::new(0);
-static CURRENT_SUBGRAPH: AtomicU32 = AtomicU32::new(0);
+// Sticky probe state (dispatch_present | selected_adapter<<2) kept independent of open/run events.
+static PROBE_INFO: AtomicU32 = AtomicU32::new(0);
+
+// Thread-local subgraph scope prevents concurrent threads from clobbering each other's subgraph tag.
+thread_local! {
+    static THREAD_SUBGRAPH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 fn page_ref(page: &MmapMut) -> &FlightPage {
     debug_assert!(page.len() >= FLIGHT_LEN);
@@ -254,7 +285,9 @@ fn parse_previous_bytes(buf: &[u8]) -> FlightSnapshot {
     let meta_word = u32::from_le_bytes(buf[12..16].try_into().unwrap());
     let ver = (meta_word & 0xFF) as u8;
     let len = ((meta_word >> 8) & 0xFF) as u8;
-    if magic != FLIGHT_MAGIC || ver != FLIGHT_VERSION || len as usize != FLIGHT_LEN {
+    // Support both v1 (64B) and v2 (64B with dedicated probe_info in meta byte 0 high nibble?
+    // Keep v1 magic/len check backward-compatible; v2 writes PROBE_INFO in active_event/wire[12]).
+    if magic != FLIGHT_MAGIC || (ver != 1 && ver != FLIGHT_VERSION) || len as usize != FLIGHT_LEN {
         // Legacy 8B payload or corrupted extension tail: preserve ONLY legacy 8B word.
         return FlightSnapshot {
             version: 0,
@@ -264,11 +297,12 @@ fn parse_previous_bytes(buf: &[u8]) -> FlightSnapshot {
             ..Default::default()
         };
     }
+    let active_event = u64::from_le_bytes(buf[24..32].try_into().unwrap());
     FlightSnapshot {
         version: ver,
         legacy_word,
         boot_id: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
-        active_event: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+        active_event,
         last_failure_event: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
         accel_status: i32::from_le_bytes(buf[40..44].try_into().unwrap()),
         vendor_status: i32::from_le_bytes(buf[44..48].try_into().unwrap()),
@@ -277,6 +311,7 @@ fn parse_previous_bytes(buf: &[u8]) -> FlightSnapshot {
         probe_attempted_bits: u32::from_le_bytes(buf[56..60].try_into().unwrap()),
         probe_success_bits: u32::from_le_bytes(buf[60..64].try_into().unwrap()),
         meta_word,
+        probe_info: ((active_event >> 24) & 0xFF) as u8,
     }
 }
 
@@ -295,6 +330,7 @@ fn read_live_snapshot(fp: &FlightPage) -> FlightSnapshot {
         probe_attempted_bits: fp.probe_attempted_bits.load(Ordering::Relaxed),
         probe_success_bits: fp.probe_success_bits.load(Ordering::Relaxed),
         meta_word,
+        probe_info: (PROBE_INFO.load(Ordering::Relaxed) & 0xFF) as u8,
     }
 }
 
@@ -367,10 +403,23 @@ unsafe extern "C" fn plugin_diag_sink(event: *const RawVoiceAccelDiagEvent) {
         return;
     }
     let fp = page_ref(page);
-    let subgraph = (CURRENT_SUBGRAPH.load(Ordering::Relaxed) & 0xFF) as u8;
+    let subgraph = THREAD_SUBGRAPH.with(|c| c.get());
     let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    let adapter_dispatch = pack_adapter_dispatch(ev.dispatch_present, ev.selected_adapter);
-    let packed = pack_event(ev.backend, subgraph, ev.step, adapter_dispatch, seq);
+    let incoming_info = pack_adapter_dispatch(ev.dispatch_present, ev.selected_adapter);
+    // Preserve sticky probe dispatch/adapter info independently of later open/run/destroy events.
+    if ev.step == 1 {
+        // VOICE_ACCEL_DIAG_STEP_PROBE
+        let prev = PROBE_INFO.load(Ordering::Relaxed) as u8;
+        let merged_dispatch = if ev.dispatch_present != 0 { ev.dispatch_present } else { prev & 0x03 };
+        let merged_adapter = if ev.selected_adapter != 0 { ev.selected_adapter } else { (prev >> 2) & 0x3F };
+        PROBE_INFO.store(pack_adapter_dispatch(merged_dispatch, merged_adapter) as u32, Ordering::Relaxed);
+    }
+    let effective_info = if incoming_info != 0 {
+        incoming_info
+    } else {
+        (PROBE_INFO.load(Ordering::Relaxed) & 0xFF) as u8
+    };
+    let packed = pack_event(ev.backend, subgraph, ev.step, effective_info, seq);
     fp.active_event.store(packed, Ordering::Relaxed);
     if ev.is_failure != 0 {
         fp.last_failure_event.store(packed, Ordering::Relaxed);
@@ -379,6 +428,13 @@ unsafe extern "C" fn plugin_diag_sink(event: *const RawVoiceAccelDiagEvent) {
     } else if ev.accel_status != 0 || ev.vendor_status != 0 {
         fp.accel_status.store(ev.accel_status, Ordering::Relaxed);
         fp.vendor_status.store(ev.vendor_status, Ordering::Relaxed);
+    }
+    // Reset delegation counters at the start of each new subgraph manifest verify so stale counts
+    // never bleed across subgraphs.
+    if ev.step == 2 {
+        // VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY
+        fp.delegated_nodes.store(VOICE_ACCEL_DIAG_UNKNOWN_COUNT, Ordering::Relaxed);
+        fp.total_nodes.store(VOICE_ACCEL_DIAG_UNKNOWN_COUNT, Ordering::Relaxed);
     }
     if ev.total_nodes != VOICE_ACCEL_DIAG_UNKNOWN_COUNT {
         fp.total_nodes.store(ev.total_nodes, Ordering::Relaxed);
@@ -398,6 +454,11 @@ unsafe extern "C" fn plugin_diag_sink(event: *const RawVoiceAccelDiagEvent) {
 
 #[cfg(unix)]
 pub fn install(file: &std::fs::File) -> Option<u64> {
+    install_with_boot_id(file, 0)
+}
+
+#[cfg(unix)]
+pub fn install_with_boot_id(file: &std::fs::File, boot_id: u64) -> Option<u64> {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Atomic once-only check BEFORE reading or resizing the file.
     if PAGE.get().is_some() {
@@ -410,7 +471,9 @@ pub fn install(file: &std::fs::File) -> Option<u64> {
     }
     // SAFETY: private noBackupFilesDir file, one process, serialized by INSTALL_LOCK.
     let page = unsafe { MmapMut::map_mut(file).ok()? };
-    init_flight_header(page_ref(&page), prev.legacy_word, generate_boot_id());
+    let effective_boot_id = if boot_id != 0 { boot_id } else { generate_boot_id() };
+    PROBE_INFO.store(0, Ordering::Relaxed);
+    init_flight_header(page_ref(&page), prev.legacy_word, effective_boot_id);
     if PAGE.set(page).is_err() {
         return None;
     }
@@ -437,17 +500,17 @@ pub fn set_graphs_progress(opened: u8, expected: u8) {
     fp.meta.store(meta, Ordering::Relaxed);
 }
 
-pub struct SubgraphGuard(u32);
+pub struct SubgraphGuard(u8);
 
 pub fn enter_subgraph(subgraph: Subgraph) -> SubgraphGuard {
-    let prev = CURRENT_SUBGRAPH.swap(subgraph as u32, Ordering::Relaxed);
+    let prev = THREAD_SUBGRAPH.with(|c| c.replace(subgraph as u8));
     if let Some(page) = PAGE.get() {
         let fp = page_ref(page);
         let cur_active = fp.active_event.load(Ordering::Relaxed);
         let backend = (cur_active & 0xFF) as u8;
-        let adapter_dispatch = ((cur_active >> 24) & 0xFF) as u8;
+        let sticky_info = (PROBE_INFO.load(Ordering::Relaxed) & 0xFF) as u8;
         let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        let packed = pack_event(backend, subgraph as u8, 0, adapter_dispatch, seq);
+        let packed = pack_event(backend, subgraph as u8, 0, sticky_info, seq);
         fp.active_event.store(packed, Ordering::Relaxed);
     }
     SubgraphGuard(prev)
@@ -455,7 +518,7 @@ pub fn enter_subgraph(subgraph: Subgraph) -> SubgraphGuard {
 
 impl Drop for SubgraphGuard {
     fn drop(&mut self) {
-        CURRENT_SUBGRAPH.store(self.0, Ordering::Relaxed);
+        THREAD_SUBGRAPH.with(|c| c.set(self.0));
     }
 }
 
@@ -650,5 +713,12 @@ mod tests {
         assert_eq!(Subgraph::ming_prefill(5) as u8, 23);
         assert_eq!(Subgraph::ming_decode(0) as u8, 24);
         assert_eq!(Subgraph::ming_decode(5) as u8, 29);
+        assert_eq!(Subgraph::from_id("ming.dit"), Subgraph::MingDit);
+        assert_eq!(Subgraph::from_id("ming.feedback"), Subgraph::MingFeedback);
+        assert_eq!(Subgraph::from_id("ming.wave3"), Subgraph::MingWave3);
+        assert_eq!(Subgraph::from_id("ming.prefill4"), Subgraph::MingPrefill4);
+        assert_eq!(Subgraph::from_id("ming.dec5"), Subgraph::MingDecode5);
+        assert_eq!(Subgraph::from_id("locdit.b1"), Subgraph::VoxDit);
+        assert_eq!(Subgraph::from_id("unknown"), Subgraph::None);
     }
 }

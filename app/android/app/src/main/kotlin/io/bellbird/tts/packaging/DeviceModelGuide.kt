@@ -587,16 +587,21 @@ object DeviceModelGuide {
         }
         val hw = hardware(litertPluginBundled = litertBundled)
         val verCode = appVersionCode(appCtx)
-        val installedPacks = try {
-            BbpackInstaller.listInstalledPacks(
-                modelsDir = File(appCtx.filesDir, "models"),
-                boundaryDir = appCtx.filesDir,
-                trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                currentAppVersionCode = verCode,
-                deviceHexagonArch = hw.hexagonArch,
-            ).size
-        } catch (_: Exception) {
+        // Never block recovery UI on full multi-GB SHA-256 pack verification during crash-loop deferral.
+        val installedPacks = if (EngineBridge.isCrashLoopDeferred()) {
             0
+        } else {
+            try {
+                BbpackInstaller.listInstalledPacks(
+                    modelsDir = File(appCtx.filesDir, "models"),
+                    boundaryDir = appCtx.filesDir,
+                    trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                    currentAppVersionCode = verCode,
+                    deviceHexagonArch = hw.hexagonArch,
+                ).size
+            } catch (_: Exception) {
+                0
+            }
         }
         return hw.copy(
             installedPackCount = installedPacks,

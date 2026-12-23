@@ -75,6 +75,9 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -std=c++17 \
     -O3 \
     -g1 \
+    -ffile-prefix-map="${REPO_ROOT}=/src" \
+    -ffile-prefix-map="${ORT_HEADERS}=/ort" \
+    -ffile-prefix-map="${HOME}=/home" \
     -fPIC \
     -fvisibility=hidden \
     -fvisibility-inlines-hidden \
@@ -117,14 +120,21 @@ fi
 echo "  Build ID: ${BID_S}"
 if [[ -x "${ADDR2LINE}" ]]; then
     PROBE_ADDR=$("${NM}" -D --defined-only "${OUT_SO}" | awk '$3 == "voice_accel_probe_v3" {print $1; exit}')
-    if [[ -n "${PROBE_ADDR}" ]]; then
-        RESOLVED=$("${ADDR2LINE}" -e "${DEBUG_SO}" -f -C "0x${PROBE_ADDR}" | head -n 1)
-        if [[ -z "${RESOLVED}" || "${RESOLVED}" == "??" ]]; then
-            echo "ERROR: Failed to symbolize voice_accel_probe_v3 (0x${PROBE_ADDR}) in ${DEBUG_SO}" >&2
-            exit 1
-        fi
-        echo "  Symbolized voice_accel_probe_v3 (0x${PROBE_ADDR}) -> ${RESOLVED}"
+    if [[ -z "${PROBE_ADDR}" ]]; then
+        echo "ERROR: voice_accel_probe_v3 not found in ${OUT_SO}" >&2
+        exit 1
     fi
+    A2L_OUT=$("${ADDR2LINE}" -e "${DEBUG_SO}" -f -C "0x${PROBE_ADDR}")
+    RESOLVED=$(printf '%s\n' "${A2L_OUT}" | sed -n '1p')
+    LOC=$(printf '%s\n' "${A2L_OUT}" | sed -n '2p')
+    if [[ -z "${RESOLVED}" || "${RESOLVED}" == "??" || -z "${LOC}" || "${LOC}" == "??:0" || "${LOC}" == "?:0" || "${LOC}" == *":0" || "${LOC}" != *":"* ]]; then
+        echo "ERROR: Failed to resolve valid file:line for voice_accel_probe_v3 (0x${PROBE_ADDR}) in ${DEBUG_SO} (sym='${RESOLVED}' loc='${LOC}')" >&2
+        exit 1
+    fi
+    echo "  Symbolized voice_accel_probe_v3 (0x${PROBE_ADDR}) -> ${RESOLVED} @ ${LOC}"
+else
+    echo "ERROR: llvm-addr2line not found at ${ADDR2LINE}" >&2
+    exit 1
 fi
 
 echo ""

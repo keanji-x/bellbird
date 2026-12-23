@@ -96,6 +96,10 @@ void emit_step(uint8_t step) noexcept {
               VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);
 }
 
+void on_before_model_mmap() noexcept {
+    emit_step(VOICE_ACCEL_DIAG_STEP_MODEL_MMAP);
+}
+
 void emit_fail(uint8_t step, int32_t accel_status, int32_t vendor_status,
                uint32_t delegated = VOICE_ACCEL_DIAG_UNKNOWN_COUNT,
                uint32_t total = VOICE_ACCEL_DIAG_UNKNOWN_COUNT) noexcept {
@@ -363,7 +367,18 @@ struct LiteRtHandle {
     std::vector<size_t> in_copy_elems;
     std::vector<size_t> out_copy_elems;
 
+    int32_t last_accel_status = VOICE_ACCEL_OK;
+    int32_t last_vendor_status = 0;
+    bool open_succeeded = false;
+
     ~LiteRtHandle() {
+        if (!open_succeeded || env != nullptr || model != nullptr || compiled != nullptr ||
+            !in_buffers.empty() || !out_buffers.empty()) {
+            emit_diag(VOICE_ACCEL_DIAG_STEP_DESTROY, open_succeeded ? 0u : 1u,
+                      last_accel_status, last_vendor_status,
+                      VOICE_ACCEL_DIAG_UNKNOWN_COUNT, VOICE_ACCEL_DIAG_UNKNOWN_COUNT, 0u, 0u,
+                      VOICE_ACCEL_DIAG_DISPATCH_UNKNOWN, VOICE_ACCEL_DIAG_ADAPTER_NONE);
+        }
         for (auto b : in_buffers) {
             if (b != nullptr) LiteRtDestroyTensorBuffer(b);
         }
@@ -375,7 +390,9 @@ struct LiteRtHandle {
         if (env != nullptr) LiteRtDestroyEnvironment(env);
     }
 
-    int32_t fail(int32_t code, const std::string& msg) {
+    int32_t fail(int32_t code, const std::string& msg, int32_t vendor_status = 0) {
+        last_accel_status = code;
+        last_vendor_status = vendor_status;
         last_error = msg;
         set_global_error(msg);
         return code;
@@ -701,16 +718,15 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->subgraph_id = sg;
 
         // 1. Verify manifest AND mmap `.tflite` read-only via O_NOFOLLOW (no TOCTOU reopen,
-        //    no anonymous heap copy).
+        //    no anonymous heap copy). MODEL_MMAP fires strictly before `map_regular_file_nofollow`.
         emit_step(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY);
         std::string err;
         if (!voice_litert::verify_litert_bundle_manifest(
-                cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map)) {
+                cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map,
+                (1024u * 1024u * 1024u), &on_before_model_mmap)) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_MANIFEST_VERIFY, VOICE_ACCEL_ERR_IO, 0);
-            set_global_error("open_v3: " + err);
-            return VOICE_ACCEL_ERR_IO;
+            return h->fail(VOICE_ACCEL_ERR_IO, "open_v3: " + err);
         }
-        emit_step(VOICE_ACCEL_DIAG_STEP_MODEL_MMAP);
 
         // 2. Create LiteRT environment. Compiler cache dir MUST live outside any Android
         //    closed generation dir (`.../accel/<backend>/gen_<16hex>`) or bundle dir.
@@ -728,7 +744,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             static_cast<int>(env_opts.size()), env_opts.data(), &h->env);
         if (st != kLiteRtStatusOk || h->env == nullptr) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_ENV, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateEnvironment", st));
+            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateEnvironment", st), static_cast<int32_t>(st));
         }
 
         // 3. Load `.tflite` model directly from the verified read-only file mapping (zero TOCTOU).
@@ -737,7 +753,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             h->env, h->model_map.data(), h->model_map.size(), &h->model);
         if (st != kLiteRtStatusOk || h->model == nullptr) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_MODEL, VOICE_ACCEL_ERR_IO, static_cast<int32_t>(st));
-            return h->fail(VOICE_ACCEL_ERR_IO, litert_err("LiteRtCreateModelFromBuffer", st));
+            return h->fail(VOICE_ACCEL_ERR_IO, litert_err("LiteRtCreateModelFromBuffer", st), static_cast<int32_t>(st));
         }
 
         // 4. Reflect signature 0 inputs & outputs and build stateless float32 plan.
@@ -746,13 +762,13 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         st = LiteRtGetNumModelSignatures(h->model, &num_sigs);
         if (st != kLiteRtStatusOk || num_sigs == 0) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_UNSUP, static_cast<int32_t>(st));
-            return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: model has zero signatures");
+            return h->fail(VOICE_ACCEL_ERR_UNSUP, "open_v3: model has zero signatures", static_cast<int32_t>(st));
         }
         LiteRtSignature sig = nullptr;
         st = LiteRtGetModelSignature(h->model, 0, &sig);
         if (st != kLiteRtStatusOk || sig == nullptr) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_REFLECT_IO, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtGetModelSignature", st));
+            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtGetModelSignature", st), static_cast<int32_t>(st));
         }
 
         LiteRtParamIndex n_in = 0, n_out = 0;
@@ -801,7 +817,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         st = LiteRtCreateOptions(&raw_opts);
         if (st != kLiteRtStatusOk || raw_opts == nullptr) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateOptions", st));
+            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateOptions", st), static_cast<int32_t>(st));
         }
         UniqueLiteRtOptions opts(raw_opts);
 
@@ -815,7 +831,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         if (st != kLiteRtStatusOk) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_CREATE_OPTIONS, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
             return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                           litert_err("LiteRtSetOptionsHardwareAccelerators", st));
+                           litert_err("LiteRtSetOptionsHardwareAccelerators", st), static_cast<int32_t>(st));
         }
 
         {
@@ -826,7 +842,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             if (st != kLiteRtStatusOk || h->compiled == nullptr) {
                 emit_fail(VOICE_ACCEL_DIAG_STEP_COMPILE, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
-                               litert_err("LiteRtCreateCompiledModel", st));
+                               litert_err("LiteRtCreateCompiledModel", st), static_cast<int32_t>(st));
             }
 
             // 6. Strict anti-silent-CPU-fallback gate for NPU and GPU targets.
@@ -846,7 +862,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
                     return h->fail(
                         VOICE_ACCEL_ERR_RUNTIME,
                         litert_err("LiteRtCompiledModelIsNonCpuFullyAccelerated", st) +
-                            " (" + metrics_str + ")");
+                            " (" + metrics_str + ")", static_cast<int32_t>(st));
                 }
                 if (!non_cpu_full) {
                     emit_fail(VOICE_ACCEL_DIAG_STEP_CHECK_FULL_ACCELERATION,
@@ -904,6 +920,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->model_map.advise_dontneed();
 
         emit_step(VOICE_ACCEL_DIAG_STEP_OPEN_DONE);
+        h->open_succeeded = true;
         set_global_error("");
         *out_handle = h.release();
         return VOICE_ACCEL_OK;
@@ -935,6 +952,7 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
         if (params->flags != 0u ||
             params->reserved[0] != 0u || params->reserved[1] != 0u ||
             params->reserved[2] != 0u || params->reserved[3] != 0u) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_INVALID, 0);
             return h->fail(VOICE_ACCEL_ERR_INVALID, "run_v3: params.flags and params.reserved must be 0");
         }
 
@@ -943,8 +961,12 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
                 h->plan, params->batch_size, inputs, n_in, outputs, n_out,
                 h->in_slot_map.data(), h->out_slot_map.data(),
                 h->in_copy_elems.data(), h->out_copy_elems.data(), &err)) {
+            emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_INVALID, 0);
             return h->fail(VOICE_ACCEL_ERR_INVALID, "run_v3: " + err);
         }
+
+        // Record RUN strictly before touching input buffers or invoking LiteRT.
+        emit_step(VOICE_ACCEL_DIAG_STEP_RUN);
 
         // Validate input finiteness and copy into LiteRT input tensor buffers.
         for (size_t s = 0; s < h->plan.inputs.size(); ++s) {
@@ -952,6 +974,7 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             const size_t copy_elems = h->in_copy_elems[s];
             const size_t total_elems = h->plan.inputs[s].numel;
             if (!voice_litert::all_finite_f32(src.data, copy_elems)) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_INVALID, 0);
                 return h->fail(VOICE_ACCEL_ERR_INVALID,
                                "run_v3: non-finite (NaN/Inf) value in input '" +
                                    h->plan.inputs[s].name + "'");
@@ -961,14 +984,17 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             const size_t total_bytes = total_elems * sizeof(float);
             const size_t copy_bytes = copy_elems * sizeof(float);
             if (st != kLiteRtStatusOk || packed_bytes < total_bytes) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                                "run_v3: input buffer size insufficient for '" +
-                                   h->plan.inputs[s].name + "'");
+                                   h->plan.inputs[s].name + "'", static_cast<int32_t>(st));
             }
             void* mapped = nullptr;
             st = LiteRtLockTensorBuffer(h->in_buffers[s], &mapped, kLiteRtTensorBufferLockModeWrite);
             if (st != kLiteRtStatusOk || mapped == nullptr) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(in)", st));
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(in)", st),
+                               static_cast<int32_t>(st));
             }
             std::memcpy(mapped, src.data, copy_bytes);
             if (copy_bytes < total_bytes) {
@@ -976,19 +1002,21 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             }
             st = LiteRtUnlockTensorBuffer(h->in_buffers[s]);
             if (st != kLiteRtStatusOk) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(in)", st));
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(in)", st),
+                               static_cast<int32_t>(st));
             }
         }
 
         // Synchronous execution of signature 0.
-        emit_step(VOICE_ACCEL_DIAG_STEP_RUN);
         LiteRtStatus st = LiteRtRunCompiledModel(
             h->compiled, 0,
             h->in_buffers.size(), h->in_buffers.data(),
             h->out_buffers.size(), h->out_buffers.data());
         if (st != kLiteRtStatusOk) {
             emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
-            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtRunCompiledModel", st));
+            return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtRunCompiledModel", st),
+                           static_cast<int32_t>(st));
         }
 
         // Copy outputs back and verify finiteness.
@@ -999,21 +1027,27 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             size_t packed_bytes = 0u;
             st = LiteRtGetTensorBufferPackedSize(h->out_buffers[s], &packed_bytes);
             if (st != kLiteRtStatusOk || packed_bytes < copy_bytes) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                                "run_v3: output buffer size insufficient for '" +
-                                   h->plan.outputs[s].name + "'");
+                                   h->plan.outputs[s].name + "'", static_cast<int32_t>(st));
             }
             void* mapped = nullptr;
             st = LiteRtLockTensorBuffer(h->out_buffers[s], &mapped, kLiteRtTensorBufferLockModeRead);
             if (st != kLiteRtStatusOk || mapped == nullptr) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(out)", st));
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(out)", st),
+                               static_cast<int32_t>(st));
             }
             std::memcpy(dst.data, mapped, copy_bytes);
             st = LiteRtUnlockTensorBuffer(h->out_buffers[s]);
             if (st != kLiteRtStatusOk) {
-                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(out)", st));
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, static_cast<int32_t>(st));
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(out)", st),
+                               static_cast<int32_t>(st));
             }
             if (!voice_litert::all_finite_f32(dst.data, copy_elems)) {
+                emit_fail(VOICE_ACCEL_DIAG_STEP_RUN, VOICE_ACCEL_ERR_RUNTIME, 0);
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                                "run_v3: non-finite (NaN/Inf) value in output '" +
                                    h->plan.outputs[s].name + "'");
@@ -1033,9 +1067,6 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
 
 VOICE_EXPORT void voice_accel_close_v3(void* handle) {
     try {
-        if (handle != nullptr) {
-            emit_step(VOICE_ACCEL_DIAG_STEP_DESTROY);
-        }
         delete static_cast<LiteRtHandle*>(handle);
     } catch (...) {
         // Never allow exceptions to cross C-ABI boundary.

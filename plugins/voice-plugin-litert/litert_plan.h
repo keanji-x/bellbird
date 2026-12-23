@@ -583,7 +583,8 @@ inline bool verify_litert_bundle_manifest(
     const std::string& primary_tflite_filename,
     std::string*       err_out,
     MappedFile*        out_primary_map = nullptr,
-    size_t             max_primary_bytes = (1024u * 1024u * 1024u)
+    size_t             max_primary_bytes = (1024u * 1024u * 1024u),
+    void             (*on_before_mmap)() noexcept = nullptr
 ) {
     if (out_primary_map != nullptr) {
         out_primary_map->reset();
@@ -674,6 +675,9 @@ inline bool verify_litert_bundle_manifest(
         const std::string full_path = voice_qnn::join_path_simple(bundle_dir, fname);
         std::string actual;
         if (fname == primary_tflite_filename && out_primary_map != nullptr) {
+            if (on_before_mmap != nullptr) {
+                on_before_mmap();
+            }
             if (!map_regular_file_nofollow(full_path, max_primary_bytes, &mapped_primary, err_out)) {
                 return false;
             }

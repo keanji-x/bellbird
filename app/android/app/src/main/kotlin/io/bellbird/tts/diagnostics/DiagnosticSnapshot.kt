@@ -56,11 +56,18 @@ private fun readThermalState(context: Context): ThermalState {
     }.getOrDefault(ThermalState.UNKNOWN)
 }
 
-private fun readModelFamily(): ModelFamily = when (EngineBridge.modelFamilySafe()) {
+internal fun readModelFamily(): ModelFamily = when (EngineBridge.modelFamilySafe()) {
     1 -> ModelFamily.VOXCPM2
     2 -> ModelFamily.MING
     3 -> ModelFamily.MUSIC
     else -> ModelFamily.UNKNOWN
+}
+
+private fun vendorFromAdapter(adapter: Int): SocVendor? = when (adapter) {
+    in 1..6 -> SocVendor.MEDIATEK
+    in 10..13 -> SocVendor.GOOGLE
+    21 -> SocVendor.CPU
+    else -> null
 }
 
 // No model initialization, package discovery, log reading, /vendor/lib64 scanning, or DSP activation on export.
@@ -71,8 +78,20 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val streams = Diagnostics.streams.snapshot()
     val ready = engine.init == InitState.READY
 
+    val flightPrev = if (EngineBridge.nativeLoaded) {
+        runCatching { decodeFlightRecorder(EngineBridge.flightRecorderSafe(previous = true)) }.getOrNull()
+    } else {
+        null
+    }
+    val flightCurr = if (EngineBridge.nativeLoaded) {
+        runCatching { decodeFlightRecorder(EngineBridge.flightRecorderSafe(previous = false)) }.getOrNull()
+    } else {
+        null
+    }
+    val prevBootId = flightPrev?.bootId?.takeIf { it != 0L } ?: Diagnostics.previousBootId
+
     val (candidates, lmkSupported) = runCatching {
-        queryHistoricalExitCandidates(context, BuildConfig.VERSION_CODE)
+        queryHistoricalExitCandidates(context, BuildConfig.VERSION_CODE, expectedBootId = prevBootId)
     }.getOrDefault(emptyList<RawExitCandidate>() to null)
     val historyEntries = candidates.take(8).map { it.entry }
     val lastEntry = historyEntries.firstOrNull()
@@ -89,7 +108,7 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val socIndex = if (hw != null && hw.displaySocCode.isNotBlank()) {
         SOC_REGISTRY_SEEDS.indexOfFirst { seed ->
             seed.canonicalCode.equals(hw.displaySocCode, ignoreCase = true) ||
-                seed.socIds.isNotEmpty() && hw.displaySocCode.startsWith(seed.canonicalCode, ignoreCase = true)
+                (seed.socIds.isNotEmpty() && hw.displaySocCode.startsWith(seed.canonicalCode, ignoreCase = true))
         }
     } else {
         -1
@@ -118,26 +137,33 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     val activeAccel = accelRaw?.getOrNull(1)?.let { code ->
         ActiveAccel.entries.getOrNull(code) ?: ActiveAccel.UNKNOWN
     } ?: ActiveAccel.UNKNOWN
-    val activeVendor = when (accelRaw?.getOrNull(2)) {
+    val rawVendor = when (accelRaw?.getOrNull(2)) {
         1 -> SocVendor.QUALCOMM
         2 -> SocVendor.MEDIATEK
         3 -> SocVendor.GOOGLE
         4 -> SocVendor.CPU
         else -> SocVendor.UNKNOWN
     }
-    val fullyDelegated = when (accelRaw?.getOrNull(3)) {
+    val activeVendor = if (rawVendor != SocVendor.UNKNOWN) {
+        rawVendor
+    } else if (activeBackend == ActiveBackend.LITERT) {
+        vendorFromAdapter(flightCurr?.probeSelectedAdapter ?: 0)
+            ?: socVendor.takeIf { it != SocVendor.UNKNOWN }
+            ?: SocVendor.UNKNOWN
+    } else {
+        SocVendor.UNKNOWN
+    }
+    val rawFully = when (accelRaw?.getOrNull(3)) {
         0 -> false
         1 -> true
         else -> null
     }
-
-    val flightPrev = if (EngineBridge.nativeLoaded) {
-        runCatching { decodeFlightRecorder(EngineBridge.flightRecorderSafe(previous = true)) }.getOrNull()
-    } else {
-        null
-    }
-    val flightCurr = if (EngineBridge.nativeLoaded) {
-        runCatching { decodeFlightRecorder(EngineBridge.flightRecorderSafe(previous = false)) }.getOrNull()
+    val fullyDelegated = rawFully ?: if (
+        flightCurr?.delegatedNodes != null &&
+        flightCurr.totalNodes != null &&
+        flightCurr.totalNodes > 0
+    ) {
+        flightCurr.delegatedNodes >= flightCurr.totalNodes
     } else {
         null
     }

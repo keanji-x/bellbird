@@ -462,6 +462,7 @@ object EngineBridge {
         if (!nativeLoaded) null else nativeObservation(handle)
 
     @JvmStatic private external fun nativeInstallBreadcrumb(fd: Int): Long
+    @JvmStatic private external fun nativeInstallBreadcrumbWithBootId(fd: Int, bootId: Long): Long
     @JvmStatic private external fun nativeFlightRecorder(previous: Boolean): LongArray?
     @JvmStatic private external fun nativeModelFamily(): Int
     @JvmStatic private external fun nativeActiveAccelInfo(): IntArray?
@@ -477,10 +478,17 @@ object EngineBridge {
 
     private val breadcrumbLock = Any()
     private var installed = false
+    private var traceListenerRegistered = false
     internal fun installBreadcrumb(context: Context) = synchronized(breadcrumbLock) {
         val appCtx = context.applicationContext
         lastAppContext = appCtx
         JvmCrashBreadcrumb.installHandler(appCtx)
+        if (!traceListenerRegistered) {
+            traceListenerRegistered = true
+            NativeCrashTraceCache.addListener {
+                emitInitProgress(EngineInitProgress.STAGE_TRACE_UPDATED)
+            }
+        }
         if (!installed) {
             Diagnostics.previousJvmCrash = JvmCrashBreadcrumb.loadPrevious(appCtx)
             Diagnostics.previous = if (nativeLoaded) {
@@ -489,13 +497,27 @@ object EngineBridge {
                     android.os.ParcelFileDescriptor.open(
                         file, android.os.ParcelFileDescriptor.MODE_READ_WRITE or
                             android.os.ParcelFileDescriptor.MODE_CREATE,
-                    ).use { previousBreadcrumb(nativeInstallBreadcrumb(it.fd)) }
+                    ).use { pfd ->
+                        val bootId = BellbirdApplication.currentBootId
+                        val word = runCatching { nativeInstallBreadcrumbWithBootId(pfd.fd, bootId) }
+                            .getOrElse { nativeInstallBreadcrumb(pfd.fd) }
+                        previousBreadcrumb(word)
+                    }
                 }.getOrNull()
             } else {
                 null
             }
+            val prevFlight = if (nativeLoaded) {
+                runCatching {
+                    io.bellbird.tts.diagnostics.decodeFlightRecorder(nativeFlightRecorder(true))
+                }.getOrNull()
+            } else {
+                null
+            }
+            val prevBootId = prevFlight?.bootId ?: 0L
+            Diagnostics.previousBootId = prevBootId
             val (candidates, _) = runCatching {
-                queryHistoricalExitCandidates(appCtx, BuildConfig.VERSION_CODE)
+                queryHistoricalExitCandidates(appCtx, BuildConfig.VERSION_CODE, expectedBootId = prevBootId)
             }.getOrDefault(emptyList<io.bellbird.tts.diagnostics.RawExitCandidate>() to null)
             NativeCrashTraceCache.scheduleParseIfNeeded(candidates)
             val prevExit = candidates.firstOrNull()?.entry?.exit ?: Exit.UNKNOWN
@@ -529,7 +551,8 @@ object EngineBridge {
             if (cur.init == InitState.DEFERRED) cur.copy(init = InitState.UNKNOWN) else cur
         }
         runCatching { ensureInitialized(appCtx) }
-        return getEngineStatus(appCtx)
+        // Return cached status (NOT getEngineStatus) so a failed retry never triggers a second open attempt.
+        return getCachedEngineStatus()
     }
 
     @JvmStatic
@@ -1361,9 +1384,14 @@ object EngineBridge {
     /** Triggers background native initialization once without blocking the calling thread. */
     fun triggerAsyncInit(context: Context) {
         val appCtx = context.applicationContext
-        installBreadcrumb(appCtx)
-        if (CrashLoopGuard.isDeferred()) return
-        initGate.triggerAsyncInit { ensureInitialized(appCtx) }
+        initGate.triggerAsyncInit {
+            installBreadcrumb(appCtx)
+            if (CrashLoopGuard.isDeferred()) {
+                false
+            } else {
+                ensureInitialized(appCtx)
+            }
+        }
     }
 
     /** Non-blocking status snapshot safe for Binder/UI threads (never triggers model load). */

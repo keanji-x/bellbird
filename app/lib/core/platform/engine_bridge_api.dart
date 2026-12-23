@@ -52,7 +52,8 @@ enum EngineInitStage {
   ready,
   missing,
   failed,
-  deferred;
+  deferred,
+  traceUpdated;
 
   static EngineInitStage fromWire(String? raw) => switch (raw?.trim()) {
     'discovering' => EngineInitStage.discovering,
@@ -63,6 +64,7 @@ enum EngineInitStage {
     'missing' => EngineInitStage.missing,
     'failed' => EngineInitStage.failed,
     'deferred' => EngineInitStage.deferred,
+    'trace_updated' => EngineInitStage.traceUpdated,
     _ => EngineInitStage.discovering,
   };
 }

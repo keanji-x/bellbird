@@ -51,7 +51,8 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
         if (progress.stage == EngineInitStage.ready ||
             progress.stage == EngineInitStage.missing ||
             progress.stage == EngineInitStage.failed ||
-            progress.stage == EngineInitStage.deferred) {
+            progress.stage == EngineInitStage.deferred ||
+            progress.stage == EngineInitStage.traceUpdated) {
           _silentRefresh();
         }
       },

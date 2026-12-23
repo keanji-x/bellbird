@@ -79,6 +79,7 @@ internal data class FlightSummary(
     val version: Int,
     val legacyPhase: Phase,
     val legacyCount: Long,
+    val bootId: Long,
     val active: FlightEvent?,
     val lastFailure: FlightEvent?,
     val accelStatus: Int,
@@ -89,6 +90,8 @@ internal data class FlightSummary(
     val probeSuccessBits: Long,
     val graphsOpened: Int,
     val graphsExpected: Int,
+    val probeDispatchPresent: DispatchPresence = DispatchPresence.UNKNOWN,
+    val probeSelectedAdapter: Int = 0,
 )
 
 internal fun decodeFlightEvent(word: Long): FlightEvent? {
@@ -109,13 +112,21 @@ internal fun decodeFlightRecorder(wire: LongArray?): FlightSummary? {
     if (wire == null || wire.size < 12) return null
     val version = wire[0].toInt()
     val legacy = previousBreadcrumb(wire[1]) ?: Breadcrumb(Phase.IDLE, 0L)
+    val bootId = wire[2]
     val metaWord = wire[11].toInt()
     val graphsOpened = (metaWord ushr 16) and 0xFF
     val graphsExpected = (metaWord ushr 24) and 0xFF
+    val probeDispatch = if (wire.size >= 13) {
+        DispatchPresence.entries.getOrNull((wire[12] and 0x03L).toInt()) ?: DispatchPresence.UNKNOWN
+    } else {
+        DispatchPresence.UNKNOWN
+    }
+    val probeAdapter = if (wire.size >= 13) ((wire[12] ushr 2) and 0x3FL).toInt() else 0
     return FlightSummary(
         version = version,
         legacyPhase = legacy.phase,
         legacyCount = legacy.count,
+        bootId = bootId,
         active = decodeFlightEvent(wire[3]),
         lastFailure = decodeFlightEvent(wire[4]),
         accelStatus = wire[5].toInt(),
@@ -126,5 +137,7 @@ internal fun decodeFlightRecorder(wire: LongArray?): FlightSummary? {
         probeSuccessBits = wire[10] and 0xFFFFFFFFL,
         graphsOpened = graphsOpened,
         graphsExpected = graphsExpected,
+        probeDispatchPresent = probeDispatch,
+        probeSelectedAdapter = probeAdapter,
     )
 }

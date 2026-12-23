@@ -19,7 +19,7 @@ extern "C" {
 #define BELLBIRD_MAX_ALIGNMENT_INTS     (384 * 3)
 #define BELLBIRD_MAX_ALIGNMENT_OWNERS   BELLBIRD_MAX_BATCH_SENTENCES
 #define BELLBIRD_MAX_OBSERVATION_LEN    1024
-#define BELLBIRD_FLIGHT_WIRE_LEN        12
+#define BELLBIRD_FLIGHT_WIRE_LEN        13
 
 typedef struct VoiceBatchStreamHandle VoiceBatchStreamHandle;
 
@@ -153,6 +153,7 @@ VoiceStreamHandle* bellbird_open_self_check(void);
 size_t bellbird_observation(const VoiceStreamHandle* handle, double* output, size_t capacity);
 #if defined(__unix__) || defined(__APPLE__)
 int64_t bellbird_install_breadcrumb(int32_t fd);
+int64_t bellbird_install_breadcrumb_with_boot_id(int32_t fd, uint64_t boot_id);
 #endif
 size_t bellbird_flight_recorder(int32_t previous, int64_t* output, size_t capacity);
 uint8_t bellbird_model_family(void);

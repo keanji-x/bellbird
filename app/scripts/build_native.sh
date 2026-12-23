@@ -124,14 +124,21 @@ verify_build_id_and_symbolize() {
   echo "  Build ID ($(basename "$stripped")): $bid_s"
   if [[ -x "$ADDR2LINE" ]]; then
     addr=$("$TOOLCHAIN/llvm-nm" -D --defined-only "$stripped" | awk -v s="$known_sym" '$3 == s {print $1; exit}')
-    if [[ -n "$addr" ]]; then
-      resolved=$("$ADDR2LINE" -e "$debug_so" -f -C "0x$addr" | head -n 1)
-      if [[ -z "$resolved" || "$resolved" == "??" ]]; then
-        echo "ERROR: llvm-addr2line failed to symbolize $known_sym (0x$addr) in $debug_so" >&2
-        exit 1
-      fi
-      echo "  Symbolized $known_sym (0x$addr) -> $resolved"
+    if [[ -z "$addr" ]]; then
+      echo "ERROR: Symbol $known_sym not found in $stripped" >&2
+      exit 1
     fi
+    a2l_out=$("$ADDR2LINE" -e "$debug_so" -f -C "0x$addr")
+    resolved=$(printf '%s\n' "$a2l_out" | sed -n '1p')
+    loc=$(printf '%s\n' "$a2l_out" | sed -n '2p')
+    if [[ -z "$resolved" || "$resolved" == "??" || -z "$loc" || "$loc" == "??:0" || "$loc" == "?:0" || "$loc" == *":0" || "$loc" != *":"* ]]; then
+      echo "ERROR: llvm-addr2line failed to resolve valid file:line for $known_sym (0x$addr) in $debug_so (got sym='$resolved' loc='$loc')" >&2
+      exit 1
+    fi
+    echo "  Symbolized $known_sym (0x$addr) -> $resolved @ $loc"
+  else
+    echo "ERROR: llvm-addr2line not found at $ADDR2LINE" >&2
+    exit 1
   fi
 }
 
@@ -143,6 +150,7 @@ verify_build_id_and_symbolize "$JNILIBS_DIR/libvoice_jni.so" "$SYMBOLS_DIR/libvo
 "$READELF" --dyn-syms -W "$JNILIBS_DIR/libvoice_jni.so" | grep "Java_io_bellbird_tts_EngineBridge_" | awk '{print $NF}' | sort
 for jni_sym in \
   Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumb \
+  Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumbWithBootId \
   Java_io_bellbird_tts_EngineBridge_nativeFlightRecorder \
   Java_io_bellbird_tts_EngineBridge_nativeModelFamily \
   Java_io_bellbird_tts_EngineBridge_nativeActiveAccelInfo \

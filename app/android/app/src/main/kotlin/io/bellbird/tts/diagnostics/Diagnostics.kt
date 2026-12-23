@@ -174,6 +174,7 @@ internal data class StreamFacts(
     val observation: Observation? = null,
     val audioMs: Double = 0.0,
     val elapsedMs: Double? = null,
+    val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
 )
 
 internal fun computeRealTimeFactor(elapsedMs: Double?, audioMs: Double): Double? {
@@ -190,7 +191,8 @@ internal class RecentStreams {
     private val entries = ArrayDeque<StreamFacts>()
     private val first = AtomicBoolean(true)
 
-    fun begin(route: Route, sampleRate: Int) = StreamMeasurement(route, first.getAndSet(false), this, sampleRate)
+    fun begin(route: Route, sampleRate: Int, modelFamily: ModelFamily = ModelFamily.UNKNOWN) =
+        StreamMeasurement(route, first.getAndSet(false), this, sampleRate, modelFamily)
 
     @Synchronized fun record(entry: StreamFacts) {
         if (entries.size == 3) entries.removeFirst()
@@ -205,6 +207,7 @@ internal class StreamMeasurement(
     private val first: Boolean,
     private val history: RecentStreams,
     private val sampleRate: Int,
+    private val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
 ) {
     private val meter = PcmMeter(sampleRate)
     private val start = System.nanoTime()
@@ -228,7 +231,7 @@ internal class StreamMeasurement(
         return StreamFacts(
             route, first, if (cancelled) Outcome.CANCELLED else outcome,
             latency, underruns?.takeIf { route == Route.PREVIEW && it >= 0 }, meter.finish(),
-            observation, samples * 1000.0 / sampleRate, elapsed,
+            observation, samples * 1000.0 / sampleRate, elapsed, modelFamily,
         ).also { if (route != Route.SELF_CHECK) history.record(it) }
     }
 }
@@ -240,6 +243,7 @@ internal object Diagnostics {
     @Volatile var engine = EngineFacts()
     val streams = RecentStreams()
     @Volatile var previous: Breadcrumb? = null
+    @Volatile var previousBootId: Long = 0L
     @Volatile var previousJvmCrash: JvmCrashRecord? = null
     @Volatile var selfCheck: StreamFacts? = null
 
@@ -300,7 +304,11 @@ internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
 ): DiagnosticSnapshot {
-    val result = check?.let { verdict(it, env.modelFamily) }
+    // Use the self-check's own recorded modelFamily (falling back to current env only if UNKNOWN).
+    val result = check?.let {
+        val checkFamily = if (it.modelFamily != ModelFamily.UNKNOWN) it.modelFamily else env.modelFamily
+        verdict(it, checkFamily)
+    }
     val socLabel = if (env.socIndex in SOC_REGISTRY_SEEDS.indices) {
         SOC_REGISTRY_SEEDS[env.socIndex].canonicalCode
     } else {
@@ -354,7 +362,7 @@ internal fun diagnosticSnapshot(
                 appendLine(
                     "reason=${h.exit} code=${h.code} status=${h.status} sub=${h.subreason ?: "unknown"} " +
                         "imp=${h.importance} pss=${h.pssMb ?: "unknown"} rss=${h.rssMb ?: "unknown"} " +
-                        "age=${h.ageBucket} match=${h.match} trace=${h.traceAvailable} hint=${h.hint}",
+                        "age=${h.ageBucket} match=${h.match} trace=${h.traceAvailable ?: "unknown"} hint=${h.hint}",
                 )
             }
         }
@@ -367,9 +375,12 @@ internal fun diagnosticSnapshot(
                     "fault_off=${nc.faultOffset ?: "unknown"} abort_hint=${nc.abortHint}",
             )
             for ((idx, frame) in nc.frames.take(12).withIndex()) {
+                // Double privacy guard at render layer: never emit rel_pc or build_id for unnamed libs.
+                val safeRelPc = if (isNamedNativeLib(frame.lib)) frame.relPc else null
+                val safeBuildId = if (isNamedNativeLib(frame.lib)) frame.buildIdPrefix else null
                 appendLine(
-                    "f$idx lib=${frame.lib} rel_pc=${formatHex64(frame.relPc)} " +
-                        "build_id=${formatHex64(frame.buildIdPrefix)}",
+                    "f$idx lib=${frame.lib} rel_pc=${formatHex64(safeRelPc)} " +
+                        "build_id=${formatHex64(safeBuildId)}",
                 )
             }
         }
@@ -381,6 +392,7 @@ internal fun diagnosticSnapshot(
                     "graphs=${f.graphsOpened}/${f.graphsExpected} " +
                     "accel_st=${f.accelStatus} vendor_st=${f.vendorStatus} " +
                     "del=${f.delegatedNodes ?: "unknown"}/${f.totalNodes ?: "unknown"} " +
+                    "probe_disp=${f.probeDispatchPresent} probe_adapter=${f.probeSelectedAdapter} " +
                     "probe_att=${formatHex64(f.probeAttemptedBits)} probe_ok=${formatHex64(f.probeSuccessBits)}",
             )
             f.active?.let { ev ->

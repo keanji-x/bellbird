@@ -86,6 +86,15 @@ internal data class NativeCrashSummary(
     val frames: List<NativeFrameSummary> = emptyList(),
 )
 
+internal fun isNamedNativeLib(lib: NativeLib): Boolean = when (lib) {
+    NativeLib.UNKNOWN,
+    NativeLib.APP_OTHER,
+    NativeLib.SYSTEM_OTHER,
+    NativeLib.VENDOR_OTHER,
+    -> false
+    else -> true
+}
+
 internal fun classifyNativeLib(rawFileName: String?): NativeLib {
     if (rawFileName.isNullOrBlank()) return NativeLib.UNKNOWN
     if (rawFileName.startsWith("[") || rawFileName.contains("memfd:") || rawFileName.contains("jit-cache")) {
@@ -331,6 +340,7 @@ internal object TombstoneParser {
             var sigCode: Int? = null
             var hasFaultAddr = false
             var faultAddr: Long? = null
+            var sawSignalInfo = false
             var abortHint = AbortHint.NONE
             var sawAnyKnownField = false
             // Store thread slices lazily so we match strictly by top-level `tid` regardless of wire order.
@@ -358,6 +368,7 @@ internal object TombstoneParser {
                             if (wireType != WIRE_LENGTH_DELIMITED) throw BudgetException(NativeTraceState.INVALID)
                             val sub = root.subSlice(root.readLength())
                             val parsed = parseSignal(sub)
+                            sawSignalInfo = true
                             signal = parsed.signal
                             sigCode = parsed.code
                             hasFaultAddr = parsed.hasFaultAddr
@@ -412,13 +423,17 @@ internal object TombstoneParser {
                 )
             }
 
+            // proto3 omits default zero values on the wire:
+            // - if `signal_info` is present and `code` (field 3) is omitted, `si_code` is 0 (SI_USER).
+            // - if `has_fault_address == true` and `fault_address` (field 9) is omitted, address is 0 (NULL).
+            val effectiveSigCode = if (sawSignalInfo) (sigCode ?: 0) else null
             val addrClass: FaultAddrClass
             val faultOffset: Int?
-            if (!hasFaultAddr || faultAddr == null) {
+            if (!hasFaultAddr) {
                 addrClass = FaultAddrClass.ABSENT
                 faultOffset = null
             } else {
-                val raw = faultAddr
+                val raw = faultAddr ?: 0L
                 if (raw == 0L) {
                     addrClass = FaultAddrClass.NULL
                     faultOffset = 0
@@ -435,7 +450,7 @@ internal object TombstoneParser {
                 state = if (truncated) NativeTraceState.TRUNCATED else NativeTraceState.AVAILABLE,
                 match = match,
                 signal = signal,
-                sigCode = sigCode,
+                sigCode = effectiveSigCode,
                 faultAddrClass = addrClass,
                 faultOffset = faultOffset,
                 abortHint = abortHint,
@@ -554,9 +569,10 @@ internal object TombstoneParser {
                 else -> frame.skip(wire)
             }
         }
-        // Double privacy guard: anonymous/JIT/unknown mappings NEVER emit relPc or buildId.
-        return if (lib == NativeLib.UNKNOWN) {
-            NativeFrameSummary(NativeLib.UNKNOWN, null, null)
+        // Double privacy guard: only explicitly named libraries may expose relPc or buildId.
+        // UNKNOWN, APP_OTHER, SYSTEM_OTHER, and VENDOR_OTHER are strictly redacted.
+        return if (!isNamedNativeLib(lib)) {
+            NativeFrameSummary(lib, null, null)
         } else {
             NativeFrameSummary(lib, relPc, buildIdPrefix)
         }

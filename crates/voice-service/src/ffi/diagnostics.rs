@@ -62,10 +62,18 @@ pub unsafe extern "C" fn bellbird_observation(
 #[cfg(unix)]
 #[no_mangle]
 pub unsafe extern "C" fn bellbird_install_breadcrumb(fd: i32) -> i64 {
+    bellbird_install_breadcrumb_with_boot_id(fd, 0)
+}
+
+/// # Safety
+/// The caller owns the live, writable, process-private file descriptor throughout this call.
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_install_breadcrumb_with_boot_id(fd: i32, boot_id: u64) -> i64 {
     use std::os::fd::BorrowedFd;
     if fd < 0 { return -1; }
     BorrowedFd::borrow_raw(fd).try_clone_to_owned().ok()
-        .and_then(|owned| voice_runtime::observation::install(&owned.into()))
+        .and_then(|owned| voice_runtime::observation::install_with_boot_id(&owned.into(), boot_id))
         .map_or(-1, |v| v as i64)
 }
 
@@ -135,10 +143,13 @@ pub unsafe extern "C" fn bellbird_active_accel_info(out: *mut i32, capacity: usi
     let b = info.loc_dit_backend.as_str();
     let (backend, accel, vendor) = if b.starts_with("qnn") {
         (1, 1, 1)
-    } else if b == "litert-npu" || b.starts_with("litert-mtk") {
+    } else if b.starts_with("litert-mtk") {
         (2, 1, 2)
     } else if b.starts_with("litert-tensor") {
         (2, 1, 3)
+    } else if b == "litert-npu" {
+        // Vendor must come from actual probe/adapter telemetry, never assumed to be MediaTek.
+        (2, 1, 0)
     } else if b == "litert-gpu" {
         (2, 2, 0)
     } else if b.starts_with("vulkan") {
@@ -150,9 +161,10 @@ pub unsafe extern "C" fn bellbird_active_accel_info(out: *mut i32, capacity: usi
     };
     let fully = if b == "cpu" {
         0
-    } else if b.starts_with("qnn") || b.starts_with("litert-npu") || b.starts_with("litert-gpu") {
+    } else if b.starts_with("qnn") {
         1
     } else {
+        // For LiteRT/Vulkan, leave unknown (-1) here so Kotlin uses actual plugin delegation counts.
         -1
     };
     slice[0] = backend;

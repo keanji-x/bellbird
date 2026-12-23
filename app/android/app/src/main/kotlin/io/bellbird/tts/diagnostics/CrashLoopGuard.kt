@@ -20,8 +20,8 @@ internal data class CrashLoopRecord(
 /**
  * Pure closed-enum crash-loop recovery guard persisted in `noBackupFilesDir/crash_loop.bin` (12B).
  * Never deletes models or permanently blacklists a device: after [FAILURE_THRESHOLD] consecutive
- * interrupted native-open launches on the same `core_code`, auto-warmup is deferred so users can
- * always open Diagnostics, copy the report, or explicitly tap Retry.
+ * crash interruptions in the **same** native-open phase on the **same** `core_code`, auto-warmup
+ * is deferred so users can always open Diagnostics, copy the report, or explicitly tap Retry.
  */
 internal object CrashLoopGuard {
     private const val FILE_NAME = "crash_loop.bin"
@@ -47,6 +47,15 @@ internal object CrashLoopGuard {
         Phase.OPEN_MING_DECODE,
         -> true
         else -> false
+    }
+
+    /**
+     * Only genuine crash exits (or unavailable exit info while stuck in a native-open phase)
+     * count toward crash-loop deferral. User stops, LMK/background kills, ANR, and OTHER are excluded.
+     */
+    internal fun isCrashExit(exit: Exit?): Boolean = when (exit) {
+        Exit.CRASH_NATIVE, Exit.CRASH, Exit.SIGNALED, Exit.UNKNOWN, null -> true
+        Exit.LOW_MEMORY, Exit.ANR, Exit.USER, Exit.OTHER -> false
     }
 
     fun encode(record: CrashLoopRecord): ByteArray = ByteBuffer.allocate(RECORD_LEN)
@@ -87,11 +96,6 @@ internal object CrashLoopGuard {
         }
     }
 
-    /**
-     * Evaluate on startup whether the previous launch aborted inside a native-open phase.
-     * Calling this multiple times in the same process is idempotent when [alreadyEvaluated] is handled
-     * by the caller (`EngineBridge.installBreadcrumb`).
-     */
     fun evaluatePrevious(
         file: File,
         currentCoreCode: Int,
@@ -100,24 +104,30 @@ internal object CrashLoopGuard {
     ): RecoveryState = synchronized(lock) {
         val prev = readRecord(file)
         val sameVersion = prev != null && prev.coreCode == currentCoreCode
-        val interruptedOpen = isNativeOpenPhase(previousPhase) && previousExit != Exit.USER
+        val interruptedCrash = isNativeOpenPhase(previousPhase) && isCrashExit(previousExit)
         val nextRecord = when {
+            // Upgrade or first run: always reset count to 0 so an older version never triggers deferral.
             !sameVersion -> CrashLoopRecord(
                 coreCode = currentCoreCode,
-                consecutiveFailures = if (interruptedOpen) 1 else 0,
-                lastPhase = if (interruptedOpen) previousPhase ?: Phase.IDLE else Phase.IDLE,
+                consecutiveFailures = 0,
+                lastPhase = Phase.IDLE,
                 deferred = false,
             )
-            interruptedOpen -> {
-                val count = prev!!.consecutiveFailures + 1
+            interruptedCrash -> {
+                val targetPhase = previousPhase ?: Phase.IDLE
+                val count = if (prev.lastPhase == targetPhase && prev.consecutiveFailures > 0) {
+                    prev.consecutiveFailures + 1
+                } else {
+                    1
+                }
                 CrashLoopRecord(
                     coreCode = currentCoreCode,
                     consecutiveFailures = count,
-                    lastPhase = previousPhase ?: Phase.IDLE,
+                    lastPhase = targetPhase,
                     deferred = count >= FAILURE_THRESHOLD,
                 )
             }
-            prev!!.deferred -> prev
+            prev.deferred -> prev
             else -> CrashLoopRecord(currentCoreCode, 0, Phase.IDLE, false)
         }
         writeRecord(file, nextRecord)
@@ -142,8 +152,12 @@ internal object CrashLoopGuard {
 
     fun file(context: Context): File = File(context.noBackupFilesDir, FILE_NAME)
 
-    fun evaluatePrevious(context: Context, currentCoreCode: Int, previousPhase: Phase?, previousExit: Exit?): RecoveryState =
-        evaluatePrevious(file(context), currentCoreCode, previousPhase, previousExit)
+    fun evaluatePrevious(
+        context: Context,
+        currentCoreCode: Int,
+        previousPhase: Phase?,
+        previousExit: Exit?,
+    ): RecoveryState = evaluatePrevious(file(context), currentCoreCode, previousPhase, previousExit)
 
     fun clearForRetry(context: Context, currentCoreCode: Int) {
         clearForRetry(file(context), currentCoreCode)

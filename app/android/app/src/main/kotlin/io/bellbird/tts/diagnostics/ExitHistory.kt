@@ -8,6 +8,8 @@ import io.bellbird.tts.BellbirdApplication
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -17,7 +19,7 @@ internal enum class ExitImportance { FG, BG, OTHER }
 
 internal enum class AgeBucket { LT_1M, LT_5M, LT_30M, LT_2H, LT_24H, OLDER, UNKNOWN }
 
-internal enum class ExitMatch { EXACT, CORRELATED, UNATTRIBUTED }
+internal enum class ExitMatch { EXACT, SAME_VERSION, CORRELATED, UNATTRIBUTED }
 
 /** Closed-enum, zero-PII record rendered under `[EXIT_HISTORY]`. Never holds PID, UID, or timestamp. */
 internal data class ExitHistoryEntry(
@@ -30,7 +32,7 @@ internal data class ExitHistoryEntry(
     val rssMb: Long? = null,
     val ageBucket: AgeBucket = AgeBucket.UNKNOWN,
     val match: ExitMatch = ExitMatch.UNATTRIBUTED,
-    val traceAvailable: Boolean = false,
+    val traceAvailable: Boolean? = null,
     val hint: ExitHint = ExitHint.NONE,
 )
 
@@ -52,8 +54,6 @@ internal fun mapExitReason(reason: Int): Exit = when (reason) {
     ApplicationExitInfo.REASON_CRASH_NATIVE -> Exit.CRASH_NATIVE
     ApplicationExitInfo.REASON_ANR -> Exit.ANR
     ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED -> Exit.USER
-    // Android 12+ / 14+ REASON_SIGNALED (public constant value 2 on older APIs? No, 2 is EXIT_SELF;
-    // REASON_SIGNALED is 2 in AOSP! Wait: ApplicationExitInfo.REASON_SIGNALED == 2.)
     ApplicationExitInfo.REASON_SIGNALED -> Exit.SIGNALED
     else -> Exit.OTHER
 }
@@ -78,35 +78,74 @@ internal fun mapAgeBucket(nowMs: Long, timestampMs: Long): AgeBucket {
     }
 }
 
-internal fun matchesProcessSummaryExact(summary: ByteArray?, expectedCoreCode: Int): Boolean {
-    if (summary == null || summary.size != BellbirdApplication.SUMMARY_LENGTH) return false
+internal data class DecodedProcessSummary(
+    val role: Byte,
+    val coreCode: Int,
+    val bootId: Long,
+)
+
+internal fun decodeProcessSummary(summary: ByteArray?): DecodedProcessSummary? {
+    if (summary == null || summary.size != BellbirdApplication.SUMMARY_LENGTH) return null
     if (summary[0] != BellbirdApplication.SUMMARY_MAGIC_0 ||
         summary[1] != BellbirdApplication.SUMMARY_MAGIC_1 ||
         summary[2] != BellbirdApplication.SUMMARY_SCHEMA_VERSION
     ) {
-        return false
+        return null
     }
-    val coreCode = ByteBuffer.wrap(summary, 4, 4).order(ByteOrder.BIG_ENDIAN).int
-    return coreCode == expectedCoreCode
+    val buf = ByteBuffer.wrap(summary).order(ByteOrder.BIG_ENDIAN)
+    buf.position(3)
+    val role = buf.get()
+    val coreCode = buf.int
+    val bootId = buf.long
+    return DecodedProcessSummary(role = role, coreCode = coreCode, bootId = bootId)
+}
+
+internal fun matchesProcessSummaryExact(
+    summary: ByteArray?,
+    expectedCoreCode: Int,
+    expectedBootId: Long = 0L,
+    expectedRole: Byte = BellbirdApplication.PROCESS_ROLE_MAIN_APP,
+): Boolean {
+    val decoded = decodeProcessSummary(summary) ?: return false
+    return decoded.role == expectedRole &&
+        decoded.coreCode == expectedCoreCode &&
+        expectedBootId != 0L &&
+        decoded.bootId == expectedBootId
 }
 
 /**
- * 3-tier attribution matching:
- * 1. EXACT: valid `processStateSummary` matching magic, version, and [expectedCoreCode].
- * 2. CORRELATED: `summary == null` (typical AOSP `NativeTombstoneManager` native record) matching
- *    an EXACT record in memory by UID + PID + processName within 10s window.
- * 3. UNATTRIBUTED: remaining records (explicitly tagged, still eligible for tombstone parsing).
+ * 4-tier attribution matching:
+ * 1. EXACT: valid `processStateSummary` matching magic, version, role, [expectedCoreCode], AND
+ *    previous flight recorder `bootId` (`expectedBootId != 0`).
+ * 2. SAME_VERSION: valid summary matching magic, version, role, and [expectedCoreCode], when bootId
+ *    is unavailable or belongs to an earlier launch of the same version.
+ * 3. CORRELATED: `summary == null` (typical AOSP `NativeTombstoneManager` native record) matching
+ *    an EXACT or SAME_VERSION record in memory by UID + PID + processName within 10s window.
+ * 4. UNATTRIBUTED: remaining records (explicitly tagged, still eligible for tombstone parsing).
  */
 internal fun attributeExitCandidates(
     raw: List<RawExitCandidate>,
     expectedCoreCode: Int,
+    expectedBootId: Long = 0L,
+    expectedRole: Byte = BellbirdApplication.PROCESS_ROLE_MAIN_APP,
     windowMs: Long = 10_000L,
 ): List<RawExitCandidate> {
-    val exactAnchors = raw.filter { matchesProcessSummaryExact(it.summaryBytes, expectedCoreCode) }
+    val anchors = raw.filter {
+        val d = decodeProcessSummary(it.summaryBytes)
+        d != null && d.role == expectedRole && d.coreCode == expectedCoreCode
+    }
     return raw.map { cand ->
+        val decoded = decodeProcessSummary(cand.summaryBytes)
         val match = when {
-            matchesProcessSummaryExact(cand.summaryBytes, expectedCoreCode) -> ExitMatch.EXACT
-            cand.summaryBytes == null && exactAnchors.any { anchor ->
+            decoded != null &&
+                decoded.role == expectedRole &&
+                decoded.coreCode == expectedCoreCode &&
+                expectedBootId != 0L &&
+                decoded.bootId == expectedBootId -> ExitMatch.EXACT
+            decoded != null &&
+                decoded.role == expectedRole &&
+                decoded.coreCode == expectedCoreCode -> ExitMatch.SAME_VERSION
+            cand.summaryBytes == null && anchors.any { anchor ->
                 anchor.uid == cand.uid &&
                     anchor.pid == cand.pid &&
                     anchor.processName == cand.processName &&
@@ -128,56 +167,107 @@ internal fun readSubReasonReflective(target: Any): Int? = runCatching {
 
 internal fun selectNativeTraceCandidates(
     candidates: List<RawExitCandidate>,
-    limit: Int = 2,
 ): List<RawExitCandidate> {
-    val traceBearing = candidates.filter {
-        it.entry.traceAvailable && (it.entry.exit == Exit.CRASH_NATIVE || it.entry.exit == Exit.SIGNALED)
+    val nativeExits = candidates.filter {
+        it.entry.exit == Exit.CRASH_NATIVE || it.entry.exit == Exit.SIGNALED
     }
-    return traceBearing
-        .sortedBy {
-            when (it.entry.match) {
-                ExitMatch.EXACT -> 0
-                ExitMatch.CORRELATED -> 1
-                ExitMatch.UNATTRIBUTED -> 2
-            }
+    return nativeExits.sortedBy {
+        when (it.entry.match) {
+            ExitMatch.EXACT -> 0
+            ExitMatch.SAME_VERSION -> 1
+            ExitMatch.CORRELATED -> 2
+            ExitMatch.UNATTRIBUTED -> 3
         }
-        .take(limit)
+    }
 }
 
-/** Single-concurrency async tombstone parser with process-local cache (never re-parses on refresh). */
+/** Single-concurrency async tombstone parser with process-local cache and completion listeners. */
 internal object NativeCrashTraceCache {
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "BellbirdTombstone").apply { isDaemon = true }
     }
     private val inFlight = AtomicBoolean(false)
     private val cachedSummary = AtomicReference<NativeCrashSummary?>(null)
+    private val tracePresence = ConcurrentHashMap<Long, Boolean>()
+    private val listeners = CopyOnWriteArrayList<() -> Unit>()
     @Volatile
     private var lastCacheKey: Long = 0L
 
+    private fun candidateKey(c: RawExitCandidate): Long = c.timestampMs * 31L + c.pid.toLong()
+
+    fun addListener(listener: () -> Unit): () -> Unit {
+        listeners.add(listener)
+        return { listeners.remove(listener) }
+    }
+
+    private fun notifyListeners() {
+        for (l in listeners) {
+            runCatching { l() }
+        }
+    }
+
+    fun observedTraceAvailability(c: RawExitCandidate): Boolean? = tracePresence[candidateKey(c)]
+
     fun current(): NativeCrashSummary? = cachedSummary.get()
 
-    fun scheduleParseIfNeeded(candidates: List<RawExitCandidate>) {
-        val selected = selectNativeTraceCandidates(candidates, limit = 2)
-        if (selected.isEmpty()) {
+    fun scheduleParseIfNeeded(
+        candidates: List<RawExitCandidate>,
+        totalBudgetMs: Long = TombstoneParser.DEFAULT_TIMEOUT_MS,
+        maxTracesWithStream: Int = 2,
+    ) {
+        val ordered = selectNativeTraceCandidates(candidates)
+        if (ordered.isEmpty()) {
             if (cachedSummary.get() == null) {
                 cachedSummary.set(NativeCrashSummary(NativeTraceState.NO_TRACE))
             }
             return
         }
-        val key = selected.fold(17L) { acc, c -> acc * 31L + c.timestampMs + c.pid.toLong() }
+        val key = ordered.fold(17L) { acc, c -> acc * 31L + candidateKey(c) }
         if (key == lastCacheKey && cachedSummary.get() != null) return
         if (!inFlight.compareAndSet(false, true)) return
         lastCacheKey = key
+        val deadlineNanos = System.nanoTime() + totalBudgetMs * 1_000_000L
         executor.execute {
             try {
                 var best: NativeCrashSummary? = null
-                for (cand in selected) {
+                var openedCount = 0
+                for (cand in ordered) {
+                    if (openedCount >= maxTracesWithStream) break
+                    if (System.nanoTime() >= deadlineNanos) {
+                        if (best == null) {
+                            best = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
+                        }
+                        break
+                    }
+                    val cKey = candidateKey(cand)
+                    if (cand.openTrace == null) {
+                        tracePresence[cKey] = false
+                        continue
+                    }
+                    // Include getTraceInputStream() open inside the single total timeout budget.
+                    val stream = runCatching { cand.openTrace.invoke() }.getOrNull()
+                    if (System.nanoTime() >= deadlineNanos) {
+                        runCatching { stream?.close() }
+                        if (best == null) {
+                            best = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
+                        }
+                        break
+                    }
+                    if (stream == null) {
+                        tracePresence[cKey] = false
+                        continue
+                    }
+                    tracePresence[cKey] = true
+                    openedCount += 1
+                    val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
                     val parsed = runCatching {
-                        val stream = cand.openTrace?.invoke() ?: return@runCatching NativeCrashSummary(
-                            NativeTraceState.NO_TRACE,
-                            match = cand.entry.match,
-                        )
-                        stream.use { TombstoneParser.parse(it, match = cand.entry.match) }
+                        stream.use {
+                            TombstoneParser.parse(
+                                it,
+                                match = cand.entry.match,
+                                timeoutMs = remainingMs,
+                            )
+                        }
                     }.getOrElse {
                         NativeCrashSummary(NativeTraceState.INVALID, match = cand.entry.match)
                     }
@@ -191,6 +281,7 @@ internal object NativeCrashTraceCache {
                     }
                 }
                 cachedSummary.set(best ?: NativeCrashSummary(NativeTraceState.NO_TRACE))
+                notifyListeners()
             } finally {
                 inFlight.set(false)
             }
@@ -199,6 +290,7 @@ internal object NativeCrashTraceCache {
 
     internal fun resetForTest() {
         cachedSummary.set(null)
+        tracePresence.clear()
         lastCacheKey = 0L
         inFlight.set(false)
     }
@@ -207,6 +299,7 @@ internal object NativeCrashTraceCache {
 internal fun queryHistoricalExitCandidates(
     context: Context,
     expectedCoreCode: Int,
+    expectedBootId: Long = 0L,
     nowMs: Long = System.currentTimeMillis(),
 ): Pair<List<RawExitCandidate>, Boolean?> {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -219,11 +312,11 @@ internal fun queryHistoricalExitCandidates(
         manager.getHistoricalProcessExitReasons(context.packageName, 0, 32)
     }.getOrDefault(emptyList())
     val raw = infos.map { info ->
-        val hasTrace = runCatching {
+        val isNative = runCatching {
             info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
                 info.reason == ApplicationExitInfo.REASON_SIGNALED
         }.getOrDefault(false)
-        RawExitCandidate(
+        val cand = RawExitCandidate(
             entry = ExitHistoryEntry(
                 exit = mapExitReason(info.reason),
                 code = info.reason,
@@ -234,7 +327,7 @@ internal fun queryHistoricalExitCandidates(
                 rssMb = runCatching { info.rss.takeIf { it >= 0L }?.div(1024L) }.getOrNull(),
                 ageBucket = mapAgeBucket(nowMs, info.timestamp),
                 match = ExitMatch.UNATTRIBUTED,
-                traceAvailable = hasTrace,
+                traceAvailable = if (isNative) null else false,
                 hint = runCatching { classifyExitHint(info.description) }.getOrDefault(ExitHint.NONE),
             ),
             pid = info.pid,
@@ -242,12 +335,18 @@ internal fun queryHistoricalExitCandidates(
             processName = info.processName.orEmpty(),
             timestampMs = info.timestamp,
             summaryBytes = runCatching { info.processStateSummary }.getOrNull(),
-            openTrace = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && hasTrace) {
+            openTrace = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isNative) {
                 { runCatching { info.traceInputStream }.getOrNull() }
             } else {
                 null
             },
         )
+        val observed = NativeCrashTraceCache.observedTraceAvailability(cand)
+        if (observed != null) {
+            cand.copy(entry = cand.entry.copy(traceAvailable = observed))
+        } else {
+            cand
+        }
     }
-    return attributeExitCandidates(raw, expectedCoreCode) to lowMemSupported
+    return attributeExitCandidates(raw, expectedCoreCode, expectedBootId = expectedBootId) to lowMemSupported
 }

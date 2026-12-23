@@ -403,9 +403,19 @@ pub trait CompiledSubgraph: Send + Sync {
 /// Concrete [`CompiledSubgraph`] backed by a `voice_accel_v3` [`AccelSubgraphHandle`].
 pub struct PluginCompiledSubgraph {
     subgraph_id: String,
-    handle: AccelSubgraphHandle,
+    handle: Option<AccelSubgraphHandle>,
     info: AccelInfo,
     health: Arc<AccelBackendHealth>,
+}
+
+impl Drop for PluginCompiledSubgraph {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let sg = crate::observation::Subgraph::from_id(&self.subgraph_id);
+            let _guard = crate::observation::enter_subgraph(sg);
+            drop(handle);
+        }
+    }
 }
 
 impl PluginCompiledSubgraph {
@@ -417,18 +427,22 @@ impl PluginCompiledSubgraph {
         let info = handle.info().clone();
         Self {
             subgraph_id: subgraph_id.into(),
-            handle,
+            handle: Some(handle),
             info,
             health,
         }
     }
 
     pub fn handle(&self) -> &AccelSubgraphHandle {
-        &self.handle
+        self.handle
+            .as_ref()
+            .expect("PluginCompiledSubgraph handle live")
     }
 
-    pub fn into_handle(self) -> AccelSubgraphHandle {
+    pub fn into_handle(mut self) -> AccelSubgraphHandle {
         self.handle
+            .take()
+            .expect("PluginCompiledSubgraph handle live")
     }
 }
 
@@ -455,7 +469,9 @@ impl CompiledSubgraph for PluginCompiledSubgraph {
         outputs: &mut [TensorOut],
         params: &AccelRunParams,
     ) -> Result<(), String> {
-        self.handle.run(params, inputs, outputs)
+        let sg = crate::observation::Subgraph::from_id(&self.subgraph_id);
+        let _guard = crate::observation::enter_subgraph(sg);
+        self.handle().run(params, inputs, outputs)
     }
 }
 

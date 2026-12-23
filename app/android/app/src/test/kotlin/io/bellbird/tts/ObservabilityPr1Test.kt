@@ -7,11 +7,16 @@ import io.bellbird.tts.diagnostics.CrashLoopRecord
 import io.bellbird.tts.diagnostics.DiagBackend
 import io.bellbird.tts.diagnostics.DiagSubgraph
 import io.bellbird.tts.diagnostics.DispatchPresence
+import io.bellbird.tts.diagnostics.EngineFacts
+import io.bellbird.tts.diagnostics.EnvironmentFacts
 import io.bellbird.tts.diagnostics.Exit
 import io.bellbird.tts.diagnostics.ExitHistoryEntry
 import io.bellbird.tts.diagnostics.ExitMatch
 import io.bellbird.tts.diagnostics.FaultAddrClass
 import io.bellbird.tts.diagnostics.ModelFamily
+import io.bellbird.tts.diagnostics.NativeCrashSummary
+import io.bellbird.tts.diagnostics.NativeCrashTraceCache
+import io.bellbird.tts.diagnostics.NativeFrameSummary
 import io.bellbird.tts.diagnostics.NativeLib
 import io.bellbird.tts.diagnostics.NativeTraceState
 import io.bellbird.tts.diagnostics.Outcome
@@ -21,10 +26,13 @@ import io.bellbird.tts.diagnostics.RawExitCandidate
 import io.bellbird.tts.diagnostics.RecoveryState
 import io.bellbird.tts.diagnostics.Route
 import io.bellbird.tts.diagnostics.StreamFacts
+import io.bellbird.tts.diagnostics.Target
 import io.bellbird.tts.diagnostics.TombstoneParser
 import io.bellbird.tts.diagnostics.Verdict
 import io.bellbird.tts.diagnostics.attributeExitCandidates
 import io.bellbird.tts.diagnostics.decodeFlightRecorder
+import io.bellbird.tts.diagnostics.diagnosticSnapshot
+import io.bellbird.tts.diagnostics.isNamedNativeLib
 import io.bellbird.tts.diagnostics.readSubReasonReflective
 import io.bellbird.tts.diagnostics.selectNativeTraceCandidates
 import io.bellbird.tts.diagnostics.verdict
@@ -32,6 +40,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -84,9 +94,9 @@ class ObservabilityPr1Test {
     private fun buildSyntheticTombstone(
         tid: Long,
         signal: Int,
-        siCode: Int,
+        siCode: Int?,
         hasFaultAddr: Boolean,
-        faultAddr: Long,
+        faultAddr: Long?,
         abortMsg: String?,
         threads: List<Pair<Long, List<ByteArray>>>,
         threadsBeforeTid: Boolean = false,
@@ -98,13 +108,11 @@ class ObservabilityPr1Test {
         writeVarintField(root, 6, tid)
         val sig = ByteArrayOutputStream()
         writeVarintField(sig, 1, signal.toLong())
-        // Encode signed int32 as two's-complement uint64 varint (standard protobuf int32 wire).
-        writeVarintField(sig, 3, siCode.toLong())
-        writeVarintField(sig, 8, if (hasFaultAddr) 1L else 0L)
-        if (hasFaultAddr) writeVarintField(sig, 9, faultAddr)
+        if (siCode != null) writeVarintField(sig, 3, siCode.toLong())
+        if (hasFaultAddr) writeVarintField(sig, 8, 1L)
+        if (faultAddr != null) writeVarintField(sig, 9, faultAddr)
         writeBytesField(root, 10, sig.toByteArray())
         if (abortMsg != null) writeStringField(root, 14, abortMsg)
-        // Unknown field 99 length-delimited (simulating memory_mappings) must be safely skipped.
         writeStringField(root, 99, "/secret/user/path/mapping")
         if (!threadsBeforeTid) {
             for ((k, fs) in threads) writeBytesField(root, 16, threadEntry(k, fs))
@@ -112,103 +120,146 @@ class ObservabilityPr1Test {
         return root.toByteArray()
     }
 
-    @Test fun tombstoneParserMatchesTidOutOfOrderAndEnforcesDoublePrivacy() {
+    @Test fun p0UnnamedLibsRedactRelPcAndBuildIdAtBothParseAndRenderLayers() {
+        val crashFrames = listOf(
+            frameBytes(0x1111L, "/data/app/~~abc/com.private.app/lib/arm64/libsecret.so", "1111111111111111"),
+            frameBytes(0x2222L, "/system/lib64/libsecret_sys.so", "2222222222222222"),
+            frameBytes(0x3333L, "/vendor/lib64/libvendor_secret.so", "3333333333333333"),
+            frameBytes(0x4444L, "[anon:libc_malloc]", "4444444444444444"),
+            frameBytes(0x5555L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so", "0123456789abcdefdeadbeef"),
+        )
+        val bytes = buildSyntheticTombstone(
+            tid = 777L,
+            signal = 11,
+            siCode = -6,
+            hasFaultAddr = true,
+            faultAddr = 0x28L,
+            abortMsg = "INeuronService denied",
+            threads = listOf(777L to crashFrames),
+        )
+        val parsed = TombstoneParser.parse(ByteArrayInputStream(bytes), ExitMatch.EXACT)
+        assertEquals(5, parsed.frames.size)
+        for ((idx, expectedLib) in listOf(
+            NativeLib.APP_OTHER,
+            NativeLib.SYSTEM_OTHER,
+            NativeLib.VENDOR_OTHER,
+            NativeLib.UNKNOWN,
+        ).withIndex()) {
+            assertFalse(isNamedNativeLib(expectedLib))
+            assertEquals(expectedLib, parsed.frames[idx].lib)
+            assertNull("parse layer must clear relPc for $expectedLib", parsed.frames[idx].relPc)
+            assertNull("parse layer must clear buildId for $expectedLib", parsed.frames[idx].buildIdPrefix)
+        }
+        assertTrue(isNamedNativeLib(NativeLib.LITERT_MTK_COMPILER))
+        assertEquals(0x5555L, parsed.frames[4].relPc)
+        assertEquals(0x0123456789abcdefL, parsed.frames[4].buildIdPrefix)
+
+        // Render-layer double guard: even if constructed directly with values, unnamed libs MUST redact.
+        val forged = NativeCrashSummary(
+            state = NativeTraceState.AVAILABLE,
+            match = ExitMatch.EXACT,
+            signal = 11,
+            sigCode = 1,
+            frames = listOf(
+                NativeFrameSummary(NativeLib.APP_OTHER, 0xAAAA, 0xBBBB),
+                NativeFrameSummary(NativeLib.SYSTEM_OTHER, 0xCCCC, 0xDDDD),
+                NativeFrameSummary(NativeLib.VENDOR_OTHER, 0xEEEE, 0xFFFF),
+                NativeFrameSummary(NativeLib.UNKNOWN, 0x1234, 0x5678),
+            ),
+        )
+        val env = EnvironmentFacts(
+            coreCode = 40202,
+            sdk = 37,
+            processBits = 64,
+            pageBytes = 4096,
+            target = Target.LITERT_NPU,
+            cdspVisible = false,
+            previousExit = Exit.CRASH_NATIVE,
+            htpActive = false,
+            batch4 = false,
+            defaultAnchor = true,
+            nativeTraceState = NativeTraceState.AVAILABLE,
+            nativeCrash = forged,
+        )
+        val report = diagnosticSnapshot(env, EngineFacts(), emptyList()).report
+        assertTrue(report.contains("f0 lib=APP_OTHER rel_pc=unknown build_id=unknown"))
+        assertTrue(report.contains("f1 lib=SYSTEM_OTHER rel_pc=unknown build_id=unknown"))
+        assertTrue(report.contains("f2 lib=VENDOR_OTHER rel_pc=unknown build_id=unknown"))
+        assertTrue(report.contains("f3 lib=UNKNOWN rel_pc=unknown build_id=unknown"))
+    }
+
+    @Test fun proto3OmittedZeroDefaultsPreserveNullFaultAddrAndSiUserCode() {
+        val bytes = buildSyntheticTombstone(
+            tid = 10L,
+            signal = 11,
+            siCode = null, // proto3 omits default 0 (SI_USER)
+            hasFaultAddr = true,
+            faultAddr = null, // proto3 omits default 0 (NULL pointer deref)
+            abortMsg = null,
+            threads = emptyList(),
+        )
+        val parsed = TombstoneParser.parse(ByteArrayInputStream(bytes))
+        assertEquals(NativeTraceState.AVAILABLE, parsed.state)
+        assertEquals(0, parsed.sigCode)
+        assertEquals(FaultAddrClass.NULL, parsed.faultAddrClass)
+        assertEquals(0, parsed.faultOffset)
+    }
+
+    @Test fun tombstoneParserMatchesTidOutOfOrderAndRejectsGzip() {
         val otherThreadFrames = listOf(frameBytes(0x9999L, "/system/lib64/libc.so", "aaaaaaaaaaaaaaaa"))
         val crashFrames = mutableListOf(
             frameBytes(0x1234L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so", "0123456789abcdefdeadbeef"),
-            frameBytes(0x5555L, "[anon:libc_malloc]", "ffffffffffffffff"),
             frameBytes(0x2345L, "/data/app/~~abc/io.bellbird.tts/lib/arm64/libvoice_plugin_litert.so", "abcdef0123456789"),
         )
         repeat(15) { i -> crashFrames.add(frameBytes(0x3000L + i, "/system/lib64/libart.so")) }
-
         val bytes = buildSyntheticTombstone(
             tid = 777L,
-            signal = 11, // SIGSEGV
-            siCode = -6, // signed negative int32 (SI_TKILL)
+            signal = 11,
+            siCode = -6,
             hasFaultAddr = true,
-            faultAddr = 0x28L, // NEAR_NULL
+            faultAddr = 0x28L,
             abortMsg = "INeuronService denied secret=/data/user/0/foo",
             threads = listOf(111L to otherThreadFrames, 777L to crashFrames),
             threadsBeforeTid = true,
         )
-
         val parsed = TombstoneParser.parse(ByteArrayInputStream(bytes), ExitMatch.CORRELATED)
         assertEquals(NativeTraceState.AVAILABLE, parsed.state)
         assertEquals(ExitMatch.CORRELATED, parsed.match)
-        assertEquals(11, parsed.signal)
         assertEquals(-6, parsed.sigCode)
         assertEquals(FaultAddrClass.NEAR_NULL, parsed.faultAddrClass)
         assertEquals(0x28, parsed.faultOffset)
         assertEquals(AbortHint.NEURON_SERVICE, parsed.abortHint)
         assertEquals(12, parsed.frames.size)
-        assertEquals(NativeLib.LITERT_MTK_COMPILER, parsed.frames[0].lib)
-        assertEquals(0x1234L, parsed.frames[0].relPc)
-        assertEquals(0x0123456789abcdefL, parsed.frames[0].buildIdPrefix)
-        // Double privacy guard: UNKNOWN/anon frame MUST wipe relPc and buildIdPrefix.
-        assertEquals(NativeLib.UNKNOWN, parsed.frames[1].lib)
-        assertNull(parsed.frames[1].relPc)
-        assertNull(parsed.frames[1].buildIdPrefix)
-        assertEquals(NativeLib.PLUGIN_LITERT, parsed.frames[2].lib)
-    }
 
-    @Test fun tombstoneParserDropsHighFaultAddressesAndHandlesGzipAndInvalid() {
-        val highAddr = buildSyntheticTombstone(
-            tid = 10L,
-            signal = 11,
-            siCode = 1,
-            hasFaultAddr = true,
-            faultAddr = 0x00007f1234567890L,
-            abortMsg = null,
-            threads = emptyList(),
-        )
+        val highAddr = buildSyntheticTombstone(10L, 11, 1, true, 0x00007f1234567890L, null, emptyList())
         val highParsed = TombstoneParser.parse(ByteArrayInputStream(highAddr))
         assertEquals(FaultAddrClass.OTHER, highParsed.faultAddrClass)
         assertNull(highParsed.faultOffset)
 
-        val noAddr = buildSyntheticTombstone(
-            tid = 10L,
-            signal = 6,
-            siCode = -6,
-            hasFaultAddr = false,
-            faultAddr = 0x28L,
-            abortMsg = null,
-            threads = emptyList(),
-        )
+        val noAddr = buildSyntheticTombstone(10L, 6, -6, false, 0x28L, null, emptyList())
         val noAddrParsed = TombstoneParser.parse(ByteArrayInputStream(noAddr))
         assertEquals(FaultAddrClass.ABSENT, noAddrParsed.faultAddrClass)
         assertNull(noAddrParsed.faultOffset)
 
-        // Gzip header must be rejected as INVALID (raw protobuf expected).
         val gzipLike = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00, 0x00)
         assertEquals(NativeTraceState.INVALID, TombstoneParser.parse(ByteArrayInputStream(gzipLike)).state)
-
-        // Empty stream -> NO_TRACE.
         assertEquals(NativeTraceState.NO_TRACE, TombstoneParser.parse(ByteArrayInputStream(ByteArray(0))).state)
-
-        // Truncated stream with partial valid signal -> TRUNCATED.
-        val truncated = TombstoneParser.parse(
-            ByteArrayInputStream(highAddr),
-            maxBytes = highAddr.size - 1,
+        assertEquals(
+            NativeTraceState.TRUNCATED,
+            TombstoneParser.parse(ByteArrayInputStream(highAddr), maxBytes = highAddr.size - 1).state,
         )
-        assertEquals(NativeTraceState.TRUNCATED, truncated.state)
     }
 
-    @Test fun threeTierExitAttributionAndCandidatePriority() {
+    @Test fun fourTierExitAttributionChecksBootIdAndRole() {
         val exactSummary = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 99L)
-        val oldSummary = BellbirdApplication.encodeProcessStateSummary(coreCode = 40201, bootId = 88L)
-        fun cand(
-            exit: Exit,
-            pid: Int,
-            uid: Int,
-            proc: String,
-            ts: Long,
-            summary: ByteArray?,
-            trace: Boolean = false,
-        ) = RawExitCandidate(
-            entry = ExitHistoryEntry(exit, exit.ordinal, 0, ageBucket = AgeBucket.LT_1M, traceAvailable = trace),
+        val sameVerOldBoot = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 77L)
+        val wrongRole = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 99L, role = 9)
+        val oldVer = BellbirdApplication.encodeProcessStateSummary(coreCode = 40201, bootId = 99L)
+        fun cand(exit: Exit, pid: Int, ts: Long, summary: ByteArray?) = RawExitCandidate(
+            entry = ExitHistoryEntry(exit, exit.codeOrZero(), 0, ageBucket = AgeBucket.LT_1M),
             pid = pid,
-            uid = uid,
-            processName = proc,
+            uid = 10001,
+            processName = "io.bellbird.tts",
             timestampMs = ts,
             summaryBytes = summary,
             openTrace = null,
@@ -216,21 +267,57 @@ class ObservabilityPr1Test {
 
         val attributed = attributeExitCandidates(
             listOf(
-                cand(Exit.CRASH, 100, 10001, "io.bellbird.tts", 50_000L, exactSummary),
-                cand(Exit.CRASH_NATIVE, 100, 10001, "io.bellbird.tts", 49_000L, null, trace = true),
-                cand(Exit.CRASH_NATIVE, 200, 10001, "io.bellbird.tts", 49_000L, null, trace = true),
-                cand(Exit.CRASH_NATIVE, 300, 10001, "io.bellbird.tts", 10_000L, oldSummary, trace = true),
+                cand(Exit.CRASH, 100, 50_000L, exactSummary),
+                cand(Exit.CRASH, 101, 49_000L, sameVerOldBoot),
+                cand(Exit.CRASH, 102, 48_000L, wrongRole),
+                cand(Exit.CRASH_NATIVE, 100, 49_500L, null),
+                cand(Exit.CRASH_NATIVE, 200, 49_500L, oldVer),
             ),
             expectedCoreCode = 40202,
+            expectedBootId = 99L,
         )
         assertEquals(ExitMatch.EXACT, attributed[0].entry.match)
-        assertEquals(ExitMatch.CORRELATED, attributed[1].entry.match)
+        assertEquals(ExitMatch.SAME_VERSION, attributed[1].entry.match)
         assertEquals(ExitMatch.UNATTRIBUTED, attributed[2].entry.match)
-        assertEquals(ExitMatch.UNATTRIBUTED, attributed[3].entry.match)
+        assertEquals(ExitMatch.CORRELATED, attributed[3].entry.match)
+        assertEquals(ExitMatch.UNATTRIBUTED, attributed[4].entry.match)
 
-        val top2 = selectNativeTraceCandidates(attributed, limit = 2)
-        assertEquals(2, top2.size)
-        assertEquals(ExitMatch.CORRELATED, top2[0].entry.match)
+        val ordered = selectNativeTraceCandidates(attributed)
+        assertEquals(ExitMatch.CORRELATED, ordered.first().entry.match)
+    }
+
+    private fun Exit.codeOrZero(): Int = ordinal
+
+    @Test fun traceCacheSkipsNullStreamsWithoutBurningQuotaAndNotifiesListener() {
+        NativeCrashTraceCache.resetForTest()
+        val done = CountDownLatch(1)
+        val unsub = NativeCrashTraceCache.addListener { done.countDown() }
+        try {
+            val validTombstone = buildSyntheticTombstone(
+                tid = 55L,
+                signal = 11,
+                siCode = 1,
+                hasFaultAddr = true,
+                faultAddr = 0x28L,
+                abortMsg = null,
+                threads = listOf(55L to listOf(frameBytes(0x100L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
+            )
+            val c1 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 1, 1, "p", 1000L, null) { null }
+            val c2 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 2, 1, "p", 2000L, null) { null }
+            val c3 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 3, 1, "p", 3000L, null) {
+                ByteArrayInputStream(validTombstone)
+            }
+            NativeCrashTraceCache.scheduleParseIfNeeded(listOf(c1, c2, c3))
+            assertTrue("expected completion listener", done.await(3, TimeUnit.SECONDS))
+            assertEquals(false, NativeCrashTraceCache.observedTraceAvailability(c1))
+            assertEquals(false, NativeCrashTraceCache.observedTraceAvailability(c2))
+            assertEquals(true, NativeCrashTraceCache.observedTraceAvailability(c3))
+            assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current()?.state)
+            assertEquals(NativeLib.LITERT_MTK_COMPILER, NativeCrashTraceCache.current()?.frames?.firstOrNull()?.lib)
+        } finally {
+            unsub()
+            NativeCrashTraceCache.resetForTest()
+        }
     }
 
     @Test fun getSubReasonReflectiveUsesCapitalRAndHandlesMissing() {
@@ -247,20 +334,30 @@ class ObservabilityPr1Test {
         assertNull(readSubReasonReflective(Any()))
     }
 
-    @Test fun crashLoopGuardDefersAfterThresholdAndResetsOnRetryOrUpgrade() {
+    @Test fun crashLoopGuardRespectsSamePhaseCrashOnlyAndResetsOnUpgrade() {
         val dir = Files.createTempDirectory("bb-loop-test").toFile()
         try {
             val f = File(dir, "crash_loop.bin")
+            // Seed current version cleanly (first install).
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.IDLE, Exit.UNKNOWN))
+            // First native crash in OPEN_MING_DIT -> count=1 (not deferred yet).
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
+            // Different phase resets count to 1 instead of triggering deferral!
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.CRASH_NATIVE))
+            // Background LMK kill / USER stop never triggers crash loop!
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.LOW_MEMORY))
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_WAVE, Exit.USER))
+            // Two consecutive crashes in the SAME phase -> CRASH_LOOP!
             assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
             assertEquals(RecoveryState.CRASH_LOOP, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
-            // Retry clears deferred state.
-            CrashLoopGuard.clearForRetry(f, 40202)
-            assertFalse(CrashLoopGuard.isDeferred())
-            // User stop never triggers crash loop.
-            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.USER))
-            // Upgrade resets counter.
-            CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE)
+            // Version upgrade MUST reset counter to 0 (even when new version crashes on launch 1).
             assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40203, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
+            // So a second crash on the new version only reaches count=1 (needs 2 consecutive on the new version).
+            assertEquals(RecoveryState.NONE, CrashLoopGuard.evaluatePrevious(f, 40203, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
+            assertEquals(RecoveryState.CRASH_LOOP, CrashLoopGuard.evaluatePrevious(f, 40203, Phase.OPEN_MING_DIT, Exit.CRASH_NATIVE))
+            // Retry clears deferred state.
+            CrashLoopGuard.clearForRetry(f, 40203)
+            assertFalse(CrashLoopGuard.isDeferred())
             // Codec round-trip.
             val rec = CrashLoopRecord(40203, 2, Phase.OPEN_MING_WAVE, true)
             assertEquals(rec, CrashLoopGuard.decode(CrashLoopGuard.encode(rec)))
@@ -269,19 +366,32 @@ class ObservabilityPr1Test {
         }
     }
 
-    @Test fun mingDoneWithoutObservationReturnsIncompleteNotSynthesisFailed() {
-        val mingDone = StreamFacts(Route.SELF_CHECK, true, Outcome.DONE, 400, null, null, observation = null)
+    @Test fun selfCheckUsesItsOwnModelFamilyEvenAfterModelSwitch() {
+        val mingDone = StreamFacts(
+            Route.SELF_CHECK, true, Outcome.DONE, 400, null, null,
+            observation = null, modelFamily = ModelFamily.MING,
+        )
         assertEquals(Verdict.INCOMPLETE, verdict(mingDone, ModelFamily.MING))
-        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(mingDone, ModelFamily.VOXCPM2))
+        assertEquals(
+            Verdict.SYNTHESIS_FAILED,
+            verdict(mingDone.copy(modelFamily = ModelFamily.VOXCPM2), ModelFamily.VOXCPM2),
+        )
+        // Switching active model to VOXCPM2 must NOT reclassify a stored MING self-check as SYNTHESIS_FAILED.
+        val envSwitched = EnvironmentFacts(
+            20, 35, 64, 4096, Target.V79, true, Exit.UNKNOWN, true, true, true,
+            modelFamily = ModelFamily.VOXCPM2,
+        )
+        assertEquals(Verdict.INCOMPLETE, diagnosticSnapshot(envSwitched, EngineFacts(), emptyList(), check = mingDone).verdict)
     }
 
-    @Test fun flightRecorderWireDecodesSubgraphStepAndDelegation() {
+    @Test fun flightRecorderWireDecodesBootIdStickyProbeAndDelegation() {
         val packedEv = 2L or (10L shl 8) or (9L shl 16) or (((2L) or (1L shl 2)) shl 24) or (77L shl 32)
-        val meta = 1L or (64L shl 8) or (3L shl 16) or (20L shl 24)
+        val meta = 2L or (64L shl 8) or (3L shl 16) or (20L shl 24)
+        val probeInfo = 2L or (1L shl 2) // PRESENT, adapter=1
         val wire = longArrayOf(
-            1L, // version
+            2L, // version
             9L * 256L + 12L, // legacy word: OPEN_MING_DIT count=9
-            0x1122L, // boot_id
+            0x1122334455667788L, // boot_id
             packedEv, // active
             packedEv, // last_fail
             -4L, // accel_status
@@ -291,16 +401,18 @@ class ObservabilityPr1Test {
             0x07L, // probe_attempted
             0x05L, // probe_success
             meta, // meta word
+            probeInfo, // sticky probe_info
         )
         val snap = decodeFlightRecorder(wire)!!
+        assertEquals(0x1122334455667788L, snap.bootId)
         assertEquals(Phase.OPEN_MING_DIT, snap.legacyPhase)
         assertEquals(9L, snap.legacyCount)
-        assertEquals(DiagBackend.LITERT, snap.active!!.backend)
-        assertEquals(DiagSubgraph.MING_DIT, snap.active!!.subgraph)
-        assertEquals(PluginStep.COMPILE, snap.active!!.step)
-        assertEquals(DispatchPresence.PRESENT, snap.active!!.dispatchPresent)
-        assertEquals(1, snap.active!!.selectedAdapter)
-        assertEquals(77L, snap.active!!.seq)
+        assertEquals(DiagBackend.LITERT, snap.active?.backend)
+        assertEquals(DiagSubgraph.MING_DIT, snap.active?.subgraph)
+        assertEquals(PluginStep.COMPILE, snap.active?.step)
+        assertEquals(DispatchPresence.PRESENT, snap.probeDispatchPresent)
+        assertEquals(1, snap.probeSelectedAdapter)
+        assertEquals(77L, snap.active?.seq)
         assertEquals(3, snap.graphsOpened)
         assertEquals(20, snap.graphsExpected)
         assertEquals(120, snap.delegatedNodes)

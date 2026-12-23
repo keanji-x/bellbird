@@ -1542,6 +1542,18 @@ Java_io_bellbird_tts_EngineBridge_nativeFlightRecorder(
     return out;
 }
 
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumbWithBootId(
+    JNIEnv* env,
+    jclass clazz,
+    jint fd,
+    jlong boot_id
+) {
+    (void)env;
+    (void)clazz;
+    return (jlong)bellbird_install_breadcrumb_with_boot_id((int32_t)fd, (uint64_t)boot_id);
+}
+
 JNIEXPORT jint JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeModelFamily(
     JNIEnv* env,

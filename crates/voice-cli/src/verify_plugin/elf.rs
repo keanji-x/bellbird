@@ -849,10 +849,20 @@ pub(crate) fn audit_elf64_bytes(bytes: &[u8]) -> Result<StaticElfAudit, String> 
     if has_prepare_cache_v3 {
         exported_v3_symbols.push("voice_accel_prepare_cache_v3".to_string());
     }
-    let has_diag_sink_v3 = valid_v3_funcs.contains("voice_accel_set_diag_sink_v3");
-    if has_diag_sink_v3 {
-        exported_v3_symbols.push("voice_accel_set_diag_sink_v3".to_string());
-    }
+    let has_diag_sink_v3 = if all_defined_exports.contains("voice_accel_set_diag_sink_v3") {
+        if valid_v3_funcs.contains("voice_accel_set_diag_sink_v3") {
+            exported_v3_symbols.push("voice_accel_set_diag_sink_v3".to_string());
+            true
+        } else {
+            errors.push(
+                "optional export `voice_accel_set_diag_sink_v3` is present but not a valid executable STT_FUNC/STV_DEFAULT symbol"
+                    .to_string(),
+            );
+            false
+        }
+    } else {
+        false
+    };
     let mut legacy_symbols_present = Vec::new();
     for &leg in LEGACY_FORBIDDEN_SYMBOLS {
         if all_defined_exports.contains(leg) {
@@ -962,6 +972,37 @@ mod tests {
         assert!(audit_ext
             .exported_v3_symbols
             .contains(&"voice_accel_set_diag_sink_v3".to_string()));
+
+        // 1c. Invalid optional `voice_accel_set_diag_sink_v3` (STT_OBJECT data symbol) -> MUST FAIL.
+        let bad_ext_src = dir.join("bad_diag_ext.c");
+        let bad_ext_so = dir.join("libvoice_plugin_bad_diag_ext.so");
+        std::fs::write(
+            &bad_ext_src,
+            "int voice_accel_probe_v3(void){return 0;} int voice_accel_open_v3(void){return 0;} int voice_accel_run_v3(void){return 0;} int voice_accel_close_v3(void){return 0;} const char* voice_accel_last_error_v3(void){return \"\";} int voice_accel_set_diag_sink_v3 = 7;\n",
+        )
+        .unwrap();
+        let st_bad_ext = Command::new("cc")
+            .args([
+                "-shared",
+                "-fPIC",
+                "-Wl,-z,max-page-size=16384",
+                "-Wl,-z,common-page-size=16384",
+            ])
+            .arg(&bad_ext_src)
+            .arg("-o")
+            .arg(&bad_ext_so)
+            .status()
+            .expect("compile bad diag ext plugin");
+        assert!(st_bad_ext.success());
+        let audit_bad_ext = audit_elf64_static(&bad_ext_so).unwrap();
+        assert!(
+            !audit_bad_ext.passed(),
+            "STT_OBJECT voice_accel_set_diag_sink_v3 must fail static audit"
+        );
+        assert!(audit_bad_ext
+            .errors
+            .iter()
+            .any(|e| e.contains("voice_accel_set_diag_sink_v3")));
 
         // 2. 4 KB unaligned v2 plugin -> MUST FAIL.
         let bad_src = dir.join("bad_v2.c");
