@@ -209,10 +209,10 @@ struct LiteRtHandle {
     std::string target_tag;
     std::string subgraph_id;
 
-    // Backing buffer for `LiteRtCreateModelFromBuffer`. Declared before LiteRT handles and
-    // released after `~LiteRtHandle()` explicitly destroys `in_buffers`, `out_buffers`,
-    // `compiled`, `model`, and `env`.
-    std::vector<uint8_t> model_bytes;
+    // Read-only file mapping backing `LiteRtCreateModelFromBuffer`. Declared before LiteRT
+    // handles so `~LiteRtHandle()` explicitly destroys `in_buffers`, `out_buffers`, `compiled`,
+    // `model`, and `env` first, and member destruction calls `munmap` last (zero UAF).
+    voice_litert::MappedFile model_map;
 
     LiteRtEnvironment env = nullptr;
     LiteRtModel model = nullptr;
@@ -504,10 +504,11 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->target_tag = config->target_tag;
         h->subgraph_id = sg;
 
-        // 1. Verify manifest AND read `.tflite` ONCE into `h->model_bytes` (no TOCTOU reopen).
+        // 1. Verify manifest AND mmap `.tflite` read-only via O_NOFOLLOW (no TOCTOU reopen,
+        //    no anonymous heap copy).
         std::string err;
         if (!voice_litert::verify_litert_bundle_manifest(
-                cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_bytes)) {
+                cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map)) {
             set_global_error("open_v3: " + err);
             return VOICE_ACCEL_ERR_IO;
         }
@@ -529,9 +530,9 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtCreateEnvironment", st));
         }
 
-        // 3. Load `.tflite` model directly from the verified in-memory bytes (zero TOCTOU).
+        // 3. Load `.tflite` model directly from the verified read-only file mapping (zero TOCTOU).
         st = LiteRtCreateModelFromBuffer(
-            h->env, h->model_bytes.data(), h->model_bytes.size(), &h->model);
+            h->env, h->model_map.data(), h->model_map.size(), &h->model);
         if (st != kLiteRtStatusOk || h->model == nullptr) {
             return h->fail(VOICE_ACCEL_ERR_IO, litert_err("LiteRtCreateModelFromBuffer", st));
         }
@@ -661,6 +662,11 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->out_slot_map.resize(n_out, 0u);
         h->in_copy_elems.resize(n_in, 0u);
         h->out_copy_elems.resize(n_out, 0u);
+
+        // Compilation, non-CPU acceleration checks, and I/O requirement reflection are complete.
+        // Drop clean file-backed page-cache RSS immediately while keeping the mapping alive for
+        // `LiteRtModel`'s lifetime; subsequent metadata reads fault pages back transparently.
+        h->model_map.advise_dontneed();
 
         set_global_error("");
         *out_handle = h.release();
