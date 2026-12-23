@@ -13,14 +13,14 @@ pub const MUSIC_FRAME_BYTES: usize = 4; // 2 channels * 2 bytes (PCM16 LE)
 pub const MAX_MUSIC_REQUEST_JSON_BYTES: usize = 64 * 1024;
 pub const MAX_DIT_STEPS: usize = 64;
 pub const MUSIC_CHANNEL_DEPTH: usize = 8;
-pub const ROLLING_REF_FRAMES: usize = 128;
+pub const ROLLING_REF_FRAMES: usize = 64;
 pub const ROLLING_LATENT_DIM: usize = 128;
 pub const MAX_ROLLING_SESSION_ID_BYTES: usize = 128;
 pub const SELF_CHECK_CAPTION: &str =
     "warm ambient lofi piano, soft vinyl crackle, relaxing study beat";
 
 /// Lightweight trailing latent anchor cached across segments for Rolling Latent continuation.
-/// At most `ROLLING_REF_FRAMES * ROLLING_LATENT_DIM` floats (64 KiB).
+/// At most `ROLLING_REF_FRAMES * ROLLING_LATENT_DIM` floats (32 KiB).
 #[derive(Debug, Clone, PartialEq)]
 pub struct RollingLatentAnchor {
     pub session_id: String,

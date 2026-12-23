@@ -52,6 +52,47 @@ int32_t init_kv_pair_executor(
 
     try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
                         &bank->shared_mem_info, &bank->shared_alloc);
+    if (bank->shared_alloc != nullptr) {
+        // Eagerly claim slot 0's QnnHtpShared KV buffers while the draft domain is active
+        // (before later subgraphs open separate CDSP domains that can exhaust mappings).
+        const auto& spec = bank->spec;
+        size_t kv_t1 = 0u, kv_t2 = 0u, kv_elems = 0u;
+        if (!checked_mul_size(spec.layers, spec.kv_heads, &kv_t1) ||
+            !checked_mul_size(kv_t1, spec.max_seq, &kv_t2) ||
+            !checked_mul_size(kv_t2, spec.head_dim, &kv_elems)) {
+            if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): kv_pair slot buffer overflow";
+            return VOICE_ACCEL_ERR_INVALID;
+        }
+        if (kv_elems > 0u) {
+            auto& slot0 = bank->slots[0];
+            bool shared_slot_ok = false;
+            try {
+                voice_qnn::init_recurrent_slot_strong(&slot0.ready, [&]() {
+                    slot0.k_buf.assign_zero(bank->shared_alloc, kv_elems);
+                    slot0.v_buf.assign_zero(bank->shared_alloc, kv_elems);
+                    slot0.valid_len = 0u;
+                }, [&]() { slot0.release(); });
+                shared_slot_ok = (slot0.k_buf.alloc != nullptr) && (slot0.v_buf.alloc != nullptr);
+            } catch (const std::exception& e) {
+                VOICE_QNN_LOGW("%s: QnnHtpShared slot0 prealloc failed (%s); falling back to CPU buffers",
+                               sg.c_str(), e.what());
+            } catch (...) {
+                VOICE_QNN_LOGW("%s: QnnHtpShared slot0 prealloc failed; falling back to CPU buffers",
+                               sg.c_str());
+            }
+            if (!shared_slot_ok) {
+                VOICE_QNN_LOGW("%s: QnnHtpShared slot0 prealloc incomplete; falling back to CPU buffers",
+                               sg.c_str());
+                slot0.release();
+                release_htp_shared(bank->shared_mem_info, bank->shared_alloc);
+                voice_qnn::init_recurrent_slot_strong(&slot0.ready, [&]() {
+                    slot0.k_buf.assign_zero(nullptr, kv_elems);
+                    slot0.v_buf.assign_zero(nullptr, kv_elems);
+                    slot0.valid_len = 0u;
+                }, [&]() { slot0.release(); });
+            }
+        }
+    }
     if (bank->has_append) {
         const bool use_append_shared =
             voice_qnn::kv_pair_append_uses_htp_shared() && append_htp_shared_enabled;

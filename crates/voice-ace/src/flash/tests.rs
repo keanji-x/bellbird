@@ -248,17 +248,25 @@ fn select_stage_perf_hints_policy_and_env_overrides() {
     );
     assert_eq!(
         select_stage_perf_hints_with_env(true, ThermalLevel::None, None, None),
-        (PerfHint::Sustained, PerfHint::Eco)
+        (PerfHint::Burst, PerfHint::Eco)
     );
     assert_eq!(
         select_stage_perf_hints_with_env(false, ThermalLevel::Light, None, None),
-        (PerfHint::Sustained, PerfHint::Eco)
+        (PerfHint::Burst, PerfHint::Eco)
     );
     assert_eq!(
         select_stage_perf_hints_with_env(true, ThermalLevel::Light, None, None),
+        (PerfHint::Burst, PerfHint::Eco)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::Moderate, None, None),
         (PerfHint::Sustained, PerfHint::Eco)
     );
-    for level in [ThermalLevel::Moderate, ThermalLevel::Severe, ThermalLevel::Critical] {
+    assert_eq!(
+        select_stage_perf_hints_with_env(true, ThermalLevel::Moderate, None, None),
+        (PerfHint::Sustained, PerfHint::Eco)
+    );
+    for level in [ThermalLevel::Severe, ThermalLevel::Critical] {
         assert_eq!(
             select_stage_perf_hints_with_env(false, level, None, None),
             (PerfHint::Balanced, PerfHint::Eco)
@@ -582,7 +590,7 @@ fn flash_concurrent_activate_no_lock_and_partial_failure_drops_outside_lock() {
 
 #[test]
 fn select_decoder_perf_hint_and_fallback_specs_contract() {
-    assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, None, None), PerfHint::Burst);
+    assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, None, None), PerfHint::Balanced);
     assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::None, None, None), PerfHint::Balanced);
     assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::Light, None, None), PerfHint::Balanced);
     assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::Critical, None, None), PerfHint::Balanced);

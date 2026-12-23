@@ -602,6 +602,32 @@ struct StatelessPlan {
     std::vector<StatelessSlot> outputs;
 };
 
+// Cap per-plan `QnnHtpShared` I/O footprint so oversized stateless graphs (e.g.
+// NPU vocoder `dec_front` ~69.2 MiB, `dec_tail` ~31.4 MiB) do not exhaust CDSP
+// DMA-BUF mappings across domains and instead use the caller-slice CPU zero-copy path.
+inline constexpr size_t kMaxStatelessHtpSharedBytes = 16u * 1024u * 1024u;
+
+inline bool stateless_plan_uses_htp_shared(
+    const StatelessPlan& plan,
+    size_t               max_bytes = kMaxStatelessHtpSharedBytes
+) noexcept {
+    size_t total_bytes = 0u;
+    auto add_slots = [&](const std::vector<StatelessSlot>& slots) noexcept -> bool {
+        for (const auto& slot : slots) {
+            if (slot.numel > std::numeric_limits<size_t>::max() / sizeof(float)) {
+                return false;
+            }
+            const size_t bytes = slot.numel * sizeof(float);
+            if (bytes > max_bytes || total_bytes > max_bytes - bytes) {
+                return false;
+            }
+            total_bytes += bytes;
+        }
+        return true;
+    };
+    return add_slots(plan.inputs) && add_slots(plan.outputs);
+}
+
 struct KvSpec {
     uint32_t layers = 0u;
     bool     has_rope = false;
