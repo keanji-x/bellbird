@@ -327,4 +327,126 @@ class ModelDownloadServiceControllerTest {
         assertTrue(controller.stop(token))
         assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
     }
+
+    @Test
+    fun notificationBuilderFallsBackCleanlyWhenChannelOrPrimaryThrows() {
+        val errors = mutableListOf<Throwable>()
+        var primaryCalled = false
+        var fallbackCalled = false
+
+        // Channel returning false aborts notification prep without calling primary or fallback.
+        val nullOnChannelFalse = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { false },
+            buildPrimary = {
+                primaryCalled = true
+                "primary"
+            },
+            buildFallback = {
+                fallbackCalled = true
+                "fallback"
+            },
+            onError = { errors.add(it) },
+        )
+        assertNull(nullOnChannelFalse)
+        assertFalse(primaryCalled)
+        assertFalse(fallbackCalled)
+        assertEquals(0, errors.size)
+
+        // Channel throwing aborts notification prep without calling primary or fallback.
+        val nullOnChannelError = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { throw SecurityException("channel blocked") },
+            buildPrimary = {
+                primaryCalled = true
+                "primary"
+            },
+            buildFallback = {
+                fallbackCalled = true
+                "fallback"
+            },
+            onError = { errors.add(it) },
+        )
+        assertNull(nullOnChannelError)
+        assertFalse(primaryCalled)
+        assertFalse(fallbackCalled)
+        assertEquals(1, errors.size)
+
+        // Valid channel + primary failure returns minimal fallback without throwing.
+        val fallbackOnPrimaryError = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { true },
+            buildPrimary = { throw IllegalStateException("pending intent failed") },
+            buildFallback = { "fallback" },
+            onError = { errors.add(it) },
+        )
+        assertEquals("fallback", fallbackOnPrimaryError)
+        assertEquals(2, errors.size)
+
+        // Valid channel + both primary and fallback failing returns null cleanly.
+        val nullOnBothBuildersFailed = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { true },
+            buildPrimary = { throw RuntimeException("primary err") },
+            buildFallback = { throw RuntimeException("fallback err") },
+            onError = { errors.add(it) },
+        )
+        assertNull(nullOnBothBuildersFailed)
+        assertEquals(4, errors.size)
+
+        // Valid channel + healthy primary returns primary.
+        val primaryOk = ModelDownloadService.buildNotificationWithFallback(
+            ensureChannel = { true },
+            buildPrimary = { "primary" },
+            buildFallback = { "fallback" },
+            onError = { errors.add(it) },
+        )
+        assertEquals("primary", primaryOk)
+        assertEquals(4, errors.size)
+    }
+
+    @Test
+    fun launchForegroundWithChannelCheckAbortsBeforeStartServiceAndRollsBackController() {
+        val controller = ModelDownloadService.Controller(clockMs = { 0L })
+        var startCalls = 0
+
+        val rejectedOnFalse = runCatching {
+            controller.start(
+                fileName = "model.bbpack",
+                launchForegroundService = {
+                    ModelDownloadService.launchForegroundWithChannelCheck(
+                        ensureChannel = { false },
+                        startService = { startCalls++ },
+                    )
+                },
+            )
+        }
+        assertTrue(rejectedOnFalse.isFailure)
+        assertEquals(0, startCalls)
+        assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
+
+        val rejectedOnThrow = runCatching {
+            controller.start(
+                fileName = "model.bbpack",
+                launchForegroundService = {
+                    ModelDownloadService.launchForegroundWithChannelCheck(
+                        ensureChannel = { throw SecurityException("channel blocked") },
+                        startService = { startCalls++ },
+                    )
+                },
+            )
+        }
+        assertTrue(rejectedOnThrow.exceptionOrNull() is SecurityException)
+        assertEquals(0, startCalls)
+        assertEquals(ModelDownloadService.LifecycleState.IDLE, controller.lifecycleForTest())
+
+        val token = controller.start(
+            fileName = "model.bbpack",
+            launchForegroundService = {
+                ModelDownloadService.launchForegroundWithChannelCheck(
+                    ensureChannel = { true },
+                    startService = { startCalls++ },
+                )
+            },
+        )
+        assertTrue(token > 0L)
+        assertEquals(1, startCalls)
+        assertEquals(ModelDownloadService.LifecycleState.STARTING, controller.lifecycleForTest())
+    }
 }

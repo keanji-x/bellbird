@@ -255,73 +255,6 @@ pub fn copy_roundtrip_f16_slice(src: &[f32], dst: &mut [f32]) -> bool {
     copy_roundtrip_f16_slice_scalar(src, dst)
 }
 
-#[inline]
-fn markov_add_bias_f16_scalar(w1: &[f32], w2_chunk: &[u16], out_chunk: &mut [f32], dim: usize) {
-    for (dst, w2) in out_chunk.iter_mut().zip(w2_chunk.chunks_exact(dim)) {
-        let acc: f32 = w1.iter().zip(w2).map(|(&a, &b)| a * f16_to_f32(b)).sum();
-        *dst += acc;
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "fp16")]
-unsafe fn markov_add_bias_f16_neon(w1: &[f32], w2_chunk: &[u16], out_chunk: &mut [f32], dim: usize) {
-    use core::arch::aarch64::*;
-    assert!(w1.len() >= dim, "markov w1 shorter than dim");
-    let w1_ptr = w1.as_ptr();
-    for (dst, w2) in out_chunk.iter_mut().zip(w2_chunk.chunks_exact(dim)) {
-        let w2_ptr = w2.as_ptr();
-        let mut j = 0usize;
-        let mut acc = unsafe {
-            let mut a0 = vdupq_n_f32(0.0);
-            let mut a1 = vdupq_n_f32(0.0);
-            let mut a2 = vdupq_n_f32(0.0);
-            let mut a3 = vdupq_n_f32(0.0);
-            while j + 16 <= dim {
-                let hw0 = vld1q_u16(w2_ptr.add(j));
-                let (lo0, hi0) = f16x8_to_f32x4_pair(hw0);
-                a0 = vfmaq_f32(a0, vld1q_f32(w1_ptr.add(j)), lo0);
-                a1 = vfmaq_f32(a1, vld1q_f32(w1_ptr.add(j + 4)), hi0);
-                let hw1 = vld1q_u16(w2_ptr.add(j + 8));
-                let (lo1, hi1) = f16x8_to_f32x4_pair(hw1);
-                a2 = vfmaq_f32(a2, vld1q_f32(w1_ptr.add(j + 8)), lo1);
-                a3 = vfmaq_f32(a3, vld1q_f32(w1_ptr.add(j + 12)), hi1);
-                j += 16;
-            }
-            while j + 8 <= dim {
-                let hw0 = vld1q_u16(w2_ptr.add(j));
-                let (lo0, hi0) = f16x8_to_f32x4_pair(hw0);
-                a0 = vfmaq_f32(a0, vld1q_f32(w1_ptr.add(j)), lo0);
-                a1 = vfmaq_f32(a1, vld1q_f32(w1_ptr.add(j + 4)), hi0);
-                j += 8;
-            }
-            vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)))
-        };
-        while j < dim {
-            acc += w1[j] * f16_to_f32(w2[j]);
-            j += 1;
-        }
-        *dst += acc;
-    }
-}
-
-/// Accumulate `out[r] += dot(w1[..dim], f16(w2_chunk[r*dim..(r+1)*dim]))` for every row `r`.
-///
-/// On `aarch64` with `FEAT_FP16`, uses `fcvtl`/`fcvtl2` + 4-accumulator `vfmaq_f32`
-/// (contiguous NEON lane reduction may differ in low-order FP32 ULPs from scalar left-to-right).
-#[inline]
-pub fn markov_add_bias_f16(w1: &[f32], w2_chunk: &[u16], out_chunk: &mut [f32], dim: usize) {
-    #[cfg(target_arch = "aarch64")]
-    if has_arm_fp16() {
-        // SAFETY: guarded by runtime `has_arm_fp16()` check.
-        unsafe {
-            markov_add_bias_f16_neon(w1, w2_chunk, out_chunk, dim);
-        }
-        return;
-    }
-    markov_add_bias_f16_scalar(w1, w2_chunk, out_chunk, dim);
-}
-
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "fp16")]
 #[inline]
@@ -722,20 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn markov_and_gdn_update_match_scalar() {
-        let dim = 32usize;
-        let w1: Vec<f32> = (0..dim).map(|i| (i as f32 - 16.0) * 0.05).collect();
-        let w2: Vec<u16> = (0..4 * dim)
-            .map(|i| f16_from_f32_finite(((i % 19) as f32 - 9.0) * 0.1))
-            .collect();
-        let mut out_pub = vec![0.5f32; 4];
-        let mut out_ref = vec![0.5f32; 4];
-        markov_add_bias_f16(&w1, &w2, &mut out_pub, dim);
-        markov_add_bias_f16_scalar(&w1, &w2, &mut out_ref, dim);
-        for (a, b) in out_pub.iter().zip(&out_ref) {
-            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
-        }
-
+    fn gdn_update_matches_scalar() {
         let hd = 16usize;
         let m = 2usize;
         let prev: Vec<f32> = (0..hd * hd).map(|i| (i as f32) * 0.001 - 0.1).collect();

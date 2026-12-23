@@ -236,13 +236,14 @@ internal object EngineAccelCoordinator {
             expectedDigests = stampPlan.expectedDigestsByBackend,
             invalidManifestBackends = stampPlan.invalidBackends,
         )
-        Diagnostics.engine = Diagnostics.engine.copy(accelStage = when {
+        val nextStage = when {
             stampPlan.hasInvalidManifest -> Stage.INVALID_MANIFEST
             !ok || backendAssets == null -> Stage.FAILED
             backendAssets.isEmpty() -> Stage.EMPTY
             stampPlan.expectedDigestsByBackend.keys.containsAll(backendAssets.keys) -> Stage.VERIFIED
             else -> Stage.STAGED
-        })
+        }
+        Diagnostics.updateEngine { it.copy(accelStage = nextStage) }
         return try {
             resolveEffectiveCacheDir(appCtx.cacheDir, ok)
         } catch (e: IOException) {
@@ -329,13 +330,14 @@ internal object EngineAccelCoordinator {
             expectedDigests = stampPlan.expectedDigestsByBackend,
             invalidManifestBackends = stampPlan.invalidBackends,
         )
-        Diagnostics.engine = Diagnostics.engine.copy(accelStage = when {
+        val nextStage = when {
             stampPlan.hasInvalidManifest -> Stage.INVALID_MANIFEST
             !ok -> Stage.FAILED
             backendAssets.isEmpty() -> Stage.EMPTY
             stampPlan.expectedDigestsByBackend.keys.containsAll(backendAssets.keys) -> Stage.VERIFIED
             else -> Stage.STAGED
-        })
+        }
+        Diagnostics.updateEngine { it.copy(accelStage = nextStage) }
         return try {
             resolveEffectiveCacheDir(appCtx.cacheDir, ok)
         } catch (e: IOException) {

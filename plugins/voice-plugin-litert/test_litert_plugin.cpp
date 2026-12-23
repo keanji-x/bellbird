@@ -12,6 +12,7 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 static void write_file(const std::string& path, const std::string& body) {
@@ -198,10 +199,20 @@ int main() {
         "\"target_tag\":\"litert:npu\",\"model_fp\":\"" + fp_hex + "\","
         "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + fname + "\":\"" + fsha + "\"}}}}";
     write_manifest(good_json);
-    std::vector<uint8_t> loaded_bytes;
+    voice_litert::MappedFile loaded_map;
     assert(voice_litert::verify_litert_bundle_manifest(
-        tmp, fp, "litert:npu", sg, fname, &merr, &loaded_bytes));
-    assert(std::string(loaded_bytes.begin(), loaded_bytes.end()) == "TFL3_FAKE_MODEL_PAYLOAD");
+        tmp, fp, "litert:npu", sg, fname, &merr, &loaded_map));
+    assert(static_cast<bool>(loaded_map));
+    assert(!loaded_map.empty());
+    assert(loaded_map.size() == std::strlen("TFL3_FAKE_MODEL_PAYLOAD"));
+    assert(std::string(
+               reinterpret_cast<const char*>(loaded_map.data()),
+               loaded_map.size()) == "TFL3_FAKE_MODEL_PAYLOAD");
+    // Drop clean file-backed pages and verify transparent page-fault reload (zero UAF).
+    loaded_map.advise_dontneed();
+    assert(std::string(
+               reinterpret_cast<const char*>(loaded_map.data()),
+               loaded_map.size()) == "TFL3_FAKE_MODEL_PAYLOAD");
 
     // Wrong target_tag / model_fp / runtime_abi / backend_id must fail
     assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:gpu", sg, fname, &merr));
@@ -220,10 +231,13 @@ int main() {
         "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + fname + "\":\"" + fsha + "\"}}}}");
     assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
 
-    // Tampered .tflite bytes must fail SHA-256 check
+    // Tampered .tflite bytes must fail SHA-256 check and leave out_primary_map empty
     write_manifest(good_json);
     write_file(fpath, "TAMPERED_TFLITE_BYTES");
     assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+    assert(!voice_litert::verify_litert_bundle_manifest(
+        tmp, fp, "litert:npu", sg, fname, &merr, &loaded_map));
+    assert(!loaded_map && loaded_map.empty() && loaded_map.data() == nullptr && loaded_map.size() == 0u);
 
     // Symlinked .tflite must fail O_NOFOLLOW check
     const std::string ext_file = voice_qnn::join_path_simple(tmp_root, "voice_litert_ext_" + std::to_string(::getpid()) + ".tflite");
@@ -231,6 +245,81 @@ int main() {
     ::unlink(fpath.c_str());
     assert(::symlink(ext_file.c_str(), fpath.c_str()) == 0);
     assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:npu", sg, fname, &merr));
+
+    // 7. MappedFile direct tests: move-only contract, multi-page MADV_DONTNEED, unlink safety,
+    //    error paths (null out_map, missing, symlink, empty, > max_bytes), idempotent reset().
+    static_assert(!std::is_copy_constructible_v<voice_litert::MappedFile>);
+    static_assert(!std::is_copy_assignable_v<voice_litert::MappedFile>);
+    static_assert(std::is_move_constructible_v<voice_litert::MappedFile>);
+    static_assert(std::is_move_assignable_v<voice_litert::MappedFile>);
+
+    {
+        voice_litert::MappedFile empty_map;
+        assert(!empty_map && empty_map.empty() && empty_map.data() == nullptr && empty_map.size() == 0u);
+        empty_map.advise_dontneed();  // safe no-op
+        empty_map.reset();
+        empty_map.reset();
+
+        std::string map_err;
+        assert(!voice_litert::map_regular_file_nofollow(ext_file, 1024u, nullptr, &map_err));
+        assert(!voice_litert::map_regular_file_nofollow(
+            voice_qnn::join_path_simple(tmp, "does_not_exist.tflite"), 1024u, &empty_map, &map_err));
+        assert(!empty_map);
+        // Symlink rejected
+        assert(!voice_litert::map_regular_file_nofollow(fpath, 1024u, &empty_map, &map_err));
+        assert(!empty_map);
+
+        // Empty file rejected
+        const std::string zero_file = voice_qnn::join_path_simple(tmp, "empty.tflite");
+        write_file(zero_file, "");
+        assert(!voice_litert::map_regular_file_nofollow(zero_file, 1024u, &empty_map, &map_err));
+        assert(!empty_map);
+
+        // Exceeds max_bytes rejected
+        assert(!voice_litert::map_regular_file_nofollow(ext_file, 4u, &empty_map, &map_err));
+        assert(!empty_map);
+
+        // Multi-page file (64 KiB + 17 bytes): map, unlink, advise_dontneed, read back, move, reset
+        const std::string mp_path = voice_qnn::join_path_simple(tmp, "multipage.tflite");
+        std::string mp_payload(65536u + 17u, '\0');
+        for (size_t i = 0; i < mp_payload.size(); ++i) {
+            mp_payload[i] = static_cast<char>((i * 37u + 13u) & 0xFFu);
+        }
+        write_file(mp_path, mp_payload);
+
+        voice_litert::MappedFile m1;
+        assert(voice_litert::map_regular_file_nofollow(mp_path, mp_payload.size(), &m1, &map_err));
+        assert(static_cast<bool>(m1) && m1.size() == mp_payload.size());
+        const uint8_t* orig_ptr = m1.data();
+        const size_t orig_size = m1.size();
+
+        // Unlink after map succeeds; fd is already closed, kernel keeps inode pinned (no SIGBUS).
+        assert(::unlink(mp_path.c_str()) == 0);
+        m1.advise_dontneed();
+        assert(std::memcmp(m1.data(), mp_payload.data(), mp_payload.size()) == 0);
+
+        // Move construct transfers ownership cleanly
+        voice_litert::MappedFile m2(std::move(m1));
+        assert(!m1 && m1.empty() && m1.data() == nullptr && m1.size() == 0u);
+        assert(static_cast<bool>(m2) && m2.data() == orig_ptr && m2.size() == orig_size);
+        m2.advise_dontneed();
+        assert(std::memcmp(m2.data(), mp_payload.data(), mp_payload.size()) == 0);
+
+        // Move assign into an already-live MappedFile releases the old mapping cleanly
+        voice_litert::MappedFile m3;
+        assert(voice_litert::map_regular_file_nofollow(ext_file, 1024u, &m3, &map_err));
+        assert(static_cast<bool>(m3));
+        m3 = std::move(m2);
+        assert(!m2 && m2.empty() && m2.data() == nullptr && m2.size() == 0u);
+        assert(static_cast<bool>(m3) && m3.data() == orig_ptr && m3.size() == orig_size);
+        assert(std::memcmp(m3.data(), mp_payload.data(), mp_payload.size()) == 0);
+
+        // Repeated reset() is idempotent
+        m3.reset();
+        assert(!m3 && m3.empty() && m3.data() == nullptr && m3.size() == 0u);
+        m3.reset();
+        assert(!m3 && m3.empty() && m3.data() == nullptr && m3.size() == 0u);
+    }
 
     ::unlink(ext_file.c_str());
     std::filesystem::remove_all(tmp);

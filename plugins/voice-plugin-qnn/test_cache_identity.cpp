@@ -1074,6 +1074,84 @@ int main() {
                 assert(voice_qnn::recurrent_pos_valid_with_override(8u, 16u, true));
                 assert(voice_qnn::recurrent_pos_valid_with_override(16u, 16u, true));
                 assert(!voice_qnn::recurrent_pos_valid_with_override(17u, 16u, true));
+
+                // Rewind KV tail zeroing & backup/restore across [kv_heads=2, max_seq=16, head_dim=4].
+                {
+                    constexpr size_t kHeads = 2u, kMaxSeq = 16u, kHeadDim = 4u;
+                    constexpr size_t kKvElems = kHeads * kMaxSeq * kHeadDim;
+                    auto fill_pattern = [&](uint16_t* k, uint16_t* v, uint32_t valid_len) {
+                        for (size_t h = 0u; h < kHeads; ++h) {
+                            for (size_t p = 0u; p < kMaxSeq; ++p) {
+                                for (size_t d = 0u; d < kHeadDim; ++d) {
+                                    const size_t idx = (h * kMaxSeq + p) * kHeadDim + d;
+                                    if (p < valid_len) {
+                                        k[idx] = static_cast<uint16_t>(0x1000u + h * 0x100u + p * 8u + d);
+                                        v[idx] = static_cast<uint16_t>(0x2000u + h * 0x100u + p * 8u + d);
+                                    } else {
+                                        // Non-zero sentinel outside valid_len to prove untouched tail bound.
+                                        k[idx] = 0x5A5Au;
+                                        v[idx] = 0xA5A5u;
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    auto assert_zeroed_range = [&](const uint16_t* k, const uint16_t* v, uint32_t pos, uint32_t valid_len) {
+                        for (size_t h = 0u; h < kHeads; ++h) {
+                            for (size_t p = 0u; p < kMaxSeq; ++p) {
+                                for (size_t d = 0u; d < kHeadDim; ++d) {
+                                    const size_t idx = (h * kMaxSeq + p) * kHeadDim + d;
+                                    if (p < pos) {
+                                        assert(k[idx] == static_cast<uint16_t>(0x1000u + h * 0x100u + p * 8u + d));
+                                        assert(v[idx] == static_cast<uint16_t>(0x2000u + h * 0x100u + p * 8u + d));
+                                    } else if (p < valid_len) {
+                                        assert(k[idx] == 0u && v[idx] == 0u);
+                                    } else {
+                                        assert(k[idx] == 0x5A5Au && v[idx] == 0xA5A5u);
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    // CPU-vector path: pos=0, mid pos=5, last pos=11
+                    for (uint32_t pos : {0u, 5u, 11u}) {
+                        std::vector<uint16_t> k_vec(kKvElems), v_vec(kKvElems);
+                        fill_pattern(k_vec.data(), v_vec.data(), 12u);
+                        assert(voice_qnn::zero_recurrent_kv_tail_u16(
+                            k_vec.data(), v_vec.data(), kHeads, kMaxSeq, kHeadDim, pos, 12u));
+                        assert_zeroed_range(k_vec.data(), v_vec.data(), pos, 12u);
+                    }
+
+                    // Simulated raw shared-memory allocation path with save -> zero -> restore round-trip.
+                    uint16_t* k_raw = static_cast<uint16_t*>(std::malloc(kKvElems * sizeof(uint16_t)));
+                    uint16_t* v_raw = static_cast<uint16_t*>(std::malloc(kKvElems * sizeof(uint16_t)));
+                    assert(k_raw != nullptr && v_raw != nullptr);
+                    fill_pattern(k_raw, v_raw, 12u);
+                    std::vector<uint16_t> k_orig(k_raw, k_raw + kKvElems);
+                    std::vector<uint16_t> v_orig(v_raw, v_raw + kKvElems);
+                    std::vector<uint16_t> k_bak, v_bak;
+                    assert(voice_qnn::save_and_zero_recurrent_kv_tail_u16(
+                        k_raw, v_raw, &k_bak, &v_bak, kHeads, kMaxSeq, kHeadDim, 4u, 12u));
+                    assert_zeroed_range(k_raw, v_raw, 4u, 12u);
+                    voice_qnn::restore_recurrent_kv_tail_u16(
+                        k_raw, v_raw, k_bak.data(), v_bak.data(), kHeads, kMaxSeq, kHeadDim, 4u, 12u);
+                    assert(std::memcmp(k_raw, k_orig.data(), kKvElems * sizeof(uint16_t)) == 0);
+                    assert(std::memcmp(v_raw, v_orig.data(), kKvElems * sizeof(uint16_t)) == 0);
+                    std::free(k_raw);
+                    std::free(v_raw);
+
+                    // Invalid arguments rejected safely without mutating buffers.
+                    std::vector<uint16_t> k_bad(kKvElems, 0x3333u), v_bad(kKvElems, 0x4444u);
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(k_bad.data(), v_bad.data(), kHeads, kMaxSeq, kHeadDim, 12u, 12u));
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(k_bad.data(), v_bad.data(), kHeads, kMaxSeq, kHeadDim, 13u, 12u));
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(k_bad.data(), v_bad.data(), kHeads, kMaxSeq, kHeadDim, 4u, 17u));
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(nullptr, v_bad.data(), kHeads, kMaxSeq, kHeadDim, 4u, 12u));
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(k_bad.data(), nullptr, kHeads, kMaxSeq, kHeadDim, 4u, 12u));
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(k_bad.data(), v_bad.data(), 0u, kMaxSeq, kHeadDim, 4u, 12u));
+                    assert(!voice_qnn::zero_recurrent_kv_tail_u16(k_bad.data(), v_bad.data(), kHeads, kMaxSeq, 0u, 4u, 12u));
+                    assert(k_bad[0] == 0x3333u && v_bad[0] == 0x4444u);
+                }
                 auto [in8, out8] = make_rec(8, 328);
                 voice_qnn::RecurrentSpec s_tap{}, s_tr{}, s_both{}, s_err{};
                 std::string oerr;

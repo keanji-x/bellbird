@@ -36,12 +36,39 @@ pub fn resolve_voxcpm_accel_bundle(
     config: &AccelOffloadConfig,
     android_staged_backends: Option<&[(String, std::path::PathBuf)]>,
 ) -> VoxCpmHtpBundle {
+    resolve_voxcpm_accel_bundle_with_publish(
+        profile,
+        cache_dir,
+        model_fp,
+        is_v2,
+        dit_mean_mode,
+        config,
+        android_staged_backends,
+        true,
+    )
+}
+
+/// Internal variant allowing speculative recovery/re-activation paths to resolve a bundle
+/// without wiping global `observation::LATEST` before the new resident commits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
+    profile: &DeviceProfile,
+    cache_dir: &Path,
+    model_fp: [u8; 16],
+    is_v2: bool,
+    dit_mean_mode: bool,
+    config: &AccelOffloadConfig,
+    android_staged_backends: Option<&[(String, std::path::PathBuf)]>,
+    publish_progress: bool,
+) -> VoxCpmHtpBundle {
     use voice_hal::plugin_abi::{discover_plugin_candidates, DEFAULT_PLUGIN_BACKENDS};
     use voice_hal::soc_registry::AccelAuthPolicy;
 
     let _init = enter(Phase::InitPlugin);
     let mut catalog = Catalog::default();
-    catalog.publish();
+    if publish_progress {
+        catalog.publish();
+    }
     if config.policy == AccelPolicy::CpuOnly {
         return VoxCpmHtpBundle::cpu_only();
     }
@@ -170,7 +197,9 @@ pub fn resolve_voxcpm_accel_bundle(
         // required `locdit.b1`, cleanly BEFORE calling `voice_accel_open_v3`.
         let manifest_status =
             read_bundle_manifest_catalog(&backend_cache_dir, &mut catalog, VOXCPM2_OBSERVATION_OPS);
-        catalog.publish();
+        if publish_progress {
+            catalog.publish();
+        }
         let (manifest_subgraphs, manifest_lm_max_seq) = match manifest_status {
             BundleManifestStatus::Invalid => {
                 diagnostics::log(|| {
@@ -201,11 +230,19 @@ pub fn resolve_voxcpm_accel_bundle(
         let _phase = enter(Phase::OpenDit);
         let result =
             backend.open_plugin_subgraph(&locdit_b1_id, &backend_cache_dir, model_fp, init_perf);
-        catalog.opened(
-            Op::Dit,
-            result.is_ok(),
-            backend.library().info().backend_id == "qnn",
-        );
+        if publish_progress {
+            catalog.opened(
+                Op::Dit,
+                result.is_ok(),
+                backend.library().info().backend_id == "qnn",
+            );
+        } else {
+            catalog.opened_local(
+                Op::Dit,
+                result.is_ok(),
+                backend.library().info().backend_id == "qnn",
+            );
+        }
         match result {
             Ok(sg) => {
                 committed = Some(CommittedPlugin {
@@ -252,9 +289,12 @@ pub fn resolve_voxcpm_accel_bundle(
         let result =
             backend.open_plugin_subgraph(subgraph_id, &backend_cache_dir, model_fp, init_perf);
         if let Some(op) = op {
-            catalog
-                .borrow_mut()
-                .opened(op, result.is_ok(), lib.info().backend_id == "qnn");
+            let mut cat = catalog.borrow_mut();
+            if publish_progress {
+                cat.opened(op, result.is_ok(), lib.info().backend_id == "qnn");
+            } else {
+                cat.opened_local(op, result.is_ok(), lib.info().backend_id == "qnn");
+            }
         }
         result
     };

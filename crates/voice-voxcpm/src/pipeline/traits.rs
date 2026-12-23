@@ -21,16 +21,33 @@ use voice_runtime::{
     LoadedModel, MemoryFootprint, ModelFactory, ModelLoadRequest, NpuPolicy, ResidencyState,
 };
 
-use crate::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
+use crate::accel::{resolve_voxcpm_accel_bundle_with_publish, VoxCpmHtpBundle};
 use crate::engine::VoxCpm15Engine;
 
 use super::anchor::VoiceAnchorMode;
 use super::resident::PreparedVox;
 use super::VoxCpm15Pipeline;
 
+/// Canonical BCP-47 primary language codes natively supported by VoxCPM2 (all 30 official languages).
+pub const VOXCPM2_SUPPORTED_LANGUAGES: &[&str] = &[
+    "zh", "en", "th", "es", "ja", "ko", "de", "fr", "vi", "id", "ar", "ru", "pt", "it", "tr", "pl",
+    "nl", "hi", "ms", "tl", "sv", "da", "fi", "no", "el", "he", "sw", "my", "km", "lo",
+];
+
+/// Canonical BCP-47 primary language codes natively supported by VoxCPM 1.5.
+pub const VOXCPM15_SUPPORTED_LANGUAGES: &[&str] = &["zh", "en"];
+
 impl VoicePipeline for VoxCpm15Pipeline {
     fn output_sample_rate(&self) -> u32 {
         self.output_hz
+    }
+
+    fn supported_languages(&self) -> &'static [&'static str] {
+        if self.load_stats.dims.is_v2 {
+            VOXCPM2_SUPPORTED_LANGUAGES
+        } else {
+            VOXCPM15_SUPPORTED_LANGUAGES
+        }
     }
 
     fn pipeline_name(&self) -> &'static str {
@@ -398,7 +415,7 @@ impl LoadedModel for VoxCpm15Pipeline {
             }
         }
         let fresh_bundle = if self.load_stats.dims.is_v2 {
-            resolve_voxcpm_accel_bundle(
+            resolve_voxcpm_accel_bundle_with_publish(
                 &self.profile,
                 &self.cache_dir,
                 self.container.model_fingerprint,
@@ -406,6 +423,7 @@ impl LoadedModel for VoxCpm15Pipeline {
                 self.load_stats.dims.dit_mean_mode,
                 &self.accel_cfg,
                 self.staged_backends.as_deref(),
+                false,
             )
         } else {
             VoxCpmHtpBundle::cpu_only()
@@ -499,5 +517,36 @@ impl ModelFactory for VoxCpmModelFactory {
             vox
         };
         Ok(Arc::new(vox))
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use std::collections::BTreeSet;
+
+    use super::{VOXCPM15_SUPPORTED_LANGUAGES, VOXCPM2_SUPPORTED_LANGUAGES};
+
+    #[test]
+    fn voxcpm_supported_languages_are_all_registered() {
+        assert_eq!(VOXCPM2_SUPPORTED_LANGUAGES.len(), 30);
+        assert!(VOXCPM2_SUPPORTED_LANGUAGES.contains(&"th"));
+        assert!(VOXCPM2_SUPPORTED_LANGUAGES.contains(&"es"));
+        let mut seen = BTreeSet::new();
+        for &code in VOXCPM2_SUPPORTED_LANGUAGES {
+            assert!(seen.insert(code), "duplicate VoxCPM2 language `{code}`");
+            assert!(
+                voice_models::language_registry::is_registered_language(code),
+                "VoxCPM2 declares unregistered language `{code}`"
+            );
+        }
+        assert_eq!(VOXCPM15_SUPPORTED_LANGUAGES, &["zh", "en"]);
+        let mut seen_15 = BTreeSet::new();
+        for &code in VOXCPM15_SUPPORTED_LANGUAGES {
+            assert!(seen_15.insert(code), "duplicate VoxCPM 1.5 language `{code}`");
+            assert!(
+                voice_models::language_registry::is_registered_language(code),
+                "VoxCPM 1.5 declares unregistered language `{code}`"
+            );
+        }
     }
 }

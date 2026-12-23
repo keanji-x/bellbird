@@ -380,3 +380,37 @@ def test_plan_ace_compile_jobs_order_and_validation(tmp_path):
     ]:
         with pytest.raises(ValueError):
             compile_htp.plan_ace_compile_jobs(primary, dst, target, bad)
+
+
+def test_stateful_lm_keeps_shift_conv_disabled(tmp_path):
+    g = StatefulCachedGraph(_fake_lm_shard_weights(), 8, capacity=DEFAULT_CAPACITY)
+    assert g.shift_conv is False
+    g.shard(0, tmp_path / "music0.v8.onnx")
+    model = onnx.load(tmp_path / "music0.v8.onnx", load_external_data=False)
+    assert sum(1 for nd in model.graph.node if nd.op_type == "Conv") == 3
+
+
+def test_compile_htp_cli_forwards_vtcm_mb_and_writes_audit(tmp_path, monkeypatch):
+    import json
+
+    src = tmp_path / "dit0.onnx"
+    dst = tmp_path / "out"
+    src.write_bytes(b"src")
+    recorded = {}
+
+    def fake_execute_jobs(jobs, target, in_dir, out_dir, **kwargs):
+        recorded["vtcm_mb"] = kwargs.get("vtcm_mb")
+        recorded["target"] = target.name
+        ep = h.make_node("EPContext", [], [], embed_mode=1, ep_cache_context=b"embedded", ep_sdk_version=b"v2.48.40")
+        model = h.make_model(h.make_graph([ep], "ctx", [], []), ir_version=10)
+        onnx.save(model, jobs[0].outputs[0])
+        return {}
+
+    monkeypatch.setattr(compile_htp.htp, "execute_jobs", fake_execute_jobs)
+    monkeypatch.setattr(compile_htp, "version", lambda pkg: "2.4.0")
+    monkeypatch.setattr(sys, "argv", ["compile_htp.py", str(src), str(dst), "--target", "v79", "--vtcm-mb", "4"])
+    compile_htp.main()
+
+    assert recorded == {"vtcm_mb": 4, "target": "v79"}
+    audit = json.loads((dst / "audit.json").read_text(encoding="utf-8"))
+    assert audit["vtcm_mb"] == 4

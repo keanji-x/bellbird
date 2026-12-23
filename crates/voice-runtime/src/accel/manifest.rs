@@ -404,9 +404,11 @@ mod tests {
         let bound_obs = crate::observation::Observation::default();
         bound_obs.update(|f| f.catalog = bound_catalog);
         bound_obs.encode(&mut bound_enc);
-        // Op::P0 row starts at offset 30; columns 2..4 are (major, minor) SDK version.
-        assert_eq!(&empty_enc[32..34], &[0.0, 0.0]);
-        assert_eq!(&bound_enc[32..34], &[2.0, 53.0]);
+        // Op::P0 row starts right after the observation header; columns 2..4 are (major, minor) SDK version.
+        let h = empty_enc[1] as usize;
+        assert_eq!(bound_enc[1] as usize, h);
+        assert_eq!(&empty_enc[h + 2..h + 4], &[0.0, 0.0]);
+        assert_eq!(&bound_enc[h + 2..h + 4], &[2.0, 53.0]);
 
         // Stray undeclared file fails closed.
         let stray = gen_dir.join("stray.bin");

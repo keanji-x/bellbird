@@ -1135,3 +1135,118 @@ fn distinguish_velocity_failure_from_euler_overflow() {
         });
     }
 }
+
+#[test]
+fn thai_200char_paragraphs_stay_within_htp_256_prefill_with_headroom() {
+    // Simulate MiniCPM-4 BPE vocab where only 12 Thai single chars exist natively and all other
+    // Thai chars fall back to 3 UTF-8 bytes (<0xE0><0xB8><0xXX>).
+    let mut vocab = vec![
+        ("<unk>", 0),
+        ("<s>", 1),
+        ("</s>", 2),
+        ("<|audio_start|>", 101),
+        ("▁(", 32),
+        ("(", 33),
+        (")", 31),
+        ("▁", 30),
+        ("快", 40),
+    ];
+    let native_thai = [
+        ("า", 200),
+        ("น", 201),
+        ("ร", 202),
+        ("อ", 203),
+        ("่", 204),
+        ("ง", 205),
+        ("ก", 206),
+        ("เ", 207),
+        ("้", 208),
+        ("ั", 209),
+        ("ม", 210),
+        ("฿", 211),
+    ];
+    vocab.extend_from_slice(&native_thai);
+    let byte_tokens: Vec<(String, u32)> = (0u8..=255)
+        .enumerate()
+        .map(|(i, b)| (format!("<0x{b:02X}>"), 300u32 + i as u32))
+        .collect();
+    let mut vocab_map = serde_json::Map::new();
+    for (tok, id) in vocab {
+        vocab_map.insert(tok.to_owned(), serde_json::json!(id));
+    }
+    for (tok, id) in byte_tokens {
+        vocab_map.insert(tok, serde_json::json!(id));
+    }
+    let json = serde_json::json!({
+        "model": {
+            "type": "BPE",
+            "byte_fallback": true,
+            "vocab": vocab_map,
+            "merges": []
+        },
+        "added_tokens": [
+            {"id": 101, "content": "<|audio_start|>", "special": true}
+        ],
+        "normalizer": serde_json::Value::Null,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+            ]
+        },
+        "post_processor": serde_json::Value::Null,
+        "decoder": serde_json::Value::Null
+    })
+    .to_string();
+    let tok = VoxCpmTokenizer::from_json_bytes(json.as_bytes()).expect("valid simulated tokenizer");
+    // Verify REAL UTF-8 byte-fallback is active: leading `▁` (30) + uncached Thai `ส` (E0 B8 AA) -> 3 byte tokens.
+    let s_tokens = tok.encode("ส");
+    assert_eq!(
+        s_tokens,
+        vec![30, 300 + 0xE0, 300 + 0xB8, 300 + 0xAA],
+        "expected leading `▁` + 3 byte-fallback tokens (<0xE0><0xB8><0xAA>) for uncached Thai `ส`, got {s_tokens:?}"
+    );
+    // Verify `▁` + `(` + 21 CJK + `)` = 24 control tokens.
+    let ctrl_prompt = "快".repeat(21);
+    assert_eq!(tok.encode_control_tag(&ctrl_prompt).len(), 24);
+
+    let spaced_thai = "สายลมยามเย็นพัดผ่านถนนสายเงียบสงบ แสงอาทิตย์ลับขอบฟ้าอย่างอ่อนโยน ผู้คนต่างเดินกลับบ้านด้วยความสงบสุข และรอยยิ้มที่อบอุ่นในยามค่ำคืนอันงดงามแห่งฤดูหนาว เสียงคลื่นกระทบฝั่งเบาๆ เหมือนเสียงเพลงกล่อมโลกให้หลับใหลอย่างช้าๆ ตลอดทั้งคืนอันแสนยาวนาน";
+    let spaceless_thai = spaced_thai.replace(' ', "");
+    // Worst-case 100% non-vocab Thai string (every scalar = 3 UTF-8 byte-fallback tokens).
+    let worst_case_thai = "ส".repeat(160);
+    assert!(spaceless_thai.chars().count() >= 200);
+
+    let gen_cfg = VoxCpmGenerateConfig::default();
+    for (label, text) in [
+        ("spaced", spaced_thai),
+        ("spaceless", spaceless_thai.as_str()),
+        ("worst_case_non_vocab", worst_case_thai.as_str()),
+    ] {
+        let b1_chunks = voice_models::text_frontend::split_sentences(text);
+        let b4_chunks = voice_models::text_frontend::split_batch_segments(text);
+        assert!(b1_chunks.len() >= 4, "{label}: expected multiple B=1 chunks");
+        assert!(b4_chunks.len() >= 4, "{label}: expected multiple B=4 chunks");
+        for (path_label, chunks) in [("B=1", &b1_chunks), ("B=4", &b4_chunks)] {
+            for chunk in chunks {
+                let (ctrl, tgt, tgt_len) = resolve_ref_controlled_prompt_tokens(
+                    &tok,
+                    VOXCPM2_REF_PREFIX_MAX_PATCHES,
+                    chunk,
+                    Some(&ctrl_prompt),
+                    4096,
+                    Some(256),
+                );
+                let prefill_len =
+                    VOXCPM2_REF_PREFIX_MAX_PATCHES + 2 + ctrl.len() + tgt.len();
+                assert!(
+                    prefill_len + MIN_HTP_CONTROL_DECODE_HEADROOM <= 256,
+                    "{label}/{path_label}: Thai chunk overflowed HTP 256 headroom: prefill_len={prefill_len} chunk={chunk:?}"
+                );
+                assert!(
+                    compute_prefill_effective_max_len(prefill_len, tgt_len, &gen_cfg, 4096, Some(256)).is_ok(),
+                    "{label}/{path_label}: compute_prefill_effective_max_len rejected chunk: prefill_len={prefill_len}"
+                );
+            }
+        }
+    }
+}

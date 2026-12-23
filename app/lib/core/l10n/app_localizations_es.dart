@@ -1,0 +1,1486 @@
+// ignore: unused_import
+import 'package:intl/intl.dart' as intl;
+
+import 'app_localizations.dart';
+
+// ignore_for_file: type=lint
+
+/// The translations for Spanish Castilian (`es`).
+class AppLocalizationsEs extends AppLocalizations {
+  AppLocalizationsEs([String locale = 'es']) : super(locale);
+
+  @override
+  String get voiceTitleNatural => 'Natural';
+
+  @override
+  String get voiceTitleBrisk => 'Ágil';
+
+  @override
+  String get voiceTitleFastCrisp => 'Rápida y nítida';
+
+  @override
+  String get voiceTitleCalmLow => 'Serena y grave';
+
+  @override
+  String get voiceTitleWarmGentle => 'Cálida y suave';
+
+  @override
+  String copyRoleName(String name) {
+    return '$name copia';
+  }
+
+  @override
+  String newRoleName(int index) {
+    return 'Nuevo rol $index';
+  }
+
+  @override
+  String get customPassageTitle => 'Texto personalizado';
+
+  @override
+  String get npuActiveTooltip => 'Motor acelerado por NPU';
+
+  @override
+  String get cpuActiveTooltip => 'Motor ejecutándose en CPU';
+
+  @override
+  String get systemSettingsTooltip => 'Ajustes de voz y sistema';
+
+  @override
+  String get modelInfoTooltip => 'Info de voz y modelo';
+
+  @override
+  String get modelInfoTitle => 'Info de voz y modelo';
+
+  @override
+  String get modelInfoActiveVoiceLabel => 'Voz activa';
+
+  @override
+  String get modelInfoActiveModelLabel => 'Modelo activo';
+
+  @override
+  String get modelInfoLocalModelFallback => 'Modelo local';
+
+  @override
+  String get modelInfoBackendLabel => 'Motor de cálculo';
+
+  @override
+  String get modelInfoSingleVoiceNote =>
+      'Este modelo incluye 1 voz integrada y no admite clonación. Cambia a otro modelo para usar varios roles y clonación.';
+
+  @override
+  String get modelInfoSingleVoiceCloningUnavailableNote =>
+      'Este modelo incluye 1 voz integrada. La gestión de roles no está disponible en esta sesión; cambia de modelo o inténtalo más tarde.';
+
+  @override
+  String get modelInfoMusicNote =>
+      'Este modelo genera música sin conexión y no puede usarse como motor TTS del sistema.';
+
+  @override
+  String get modelInfoSwitchModelBtn => 'Cambiar modelo';
+
+  @override
+  String get musicCanvasTitle => 'Estudio musical';
+
+  @override
+  String get musicCanvasSubtitle =>
+      'Lienzo adaptable listo para modelos musicales locales.';
+
+  @override
+  String get chooseRoleHint => 'Elegir rol';
+
+  @override
+  String get chooseVoiceHint => 'Elegir voz';
+
+  @override
+  String get missingModelDefaultError => 'No se encontró el modelo (.qtts)';
+
+  @override
+  String missingModelNotice(String msg) {
+    return '$msg · Instala un paquete de modelo o coloca .qtts en models/';
+  }
+
+  @override
+  String get modelSelectTitle => 'Elegir modelo';
+
+  @override
+  String get modelSelectSubtitle =>
+      'Aún no hay modelo instalado. Elige uno para empezar.';
+
+  @override
+  String get modelManageSubtitle => 'Cambia u obtén modelos locales.';
+
+  @override
+  String get modelInstalledSection => 'Instalados';
+
+  @override
+  String get modelAvailableSection => 'Disponibles';
+
+  @override
+  String get modelCapTts => 'Texto a voz';
+
+  @override
+  String get modelCapVoiceClone => 'Clonación de voz';
+
+  @override
+  String get modelCapMusicGen => 'Generación musical';
+
+  @override
+  String get modelComingSoon => 'Próximamente';
+
+  @override
+  String get modelInstalledTag => 'Instalado';
+
+  @override
+  String get modelActiveTag => 'Activo';
+
+  @override
+  String get modelPendingRestartTag => 'Aplica al reiniciar';
+
+  @override
+  String get modelGetAction => 'Obtener';
+
+  @override
+  String get modelSourceTitle => 'Origen';
+
+  @override
+  String get modelSourceCn => 'Espejo CN';
+
+  @override
+  String get modelSourceIntl => 'Global';
+
+  @override
+  String get modelSourceLocal => 'Archivo local';
+
+  @override
+  String get modelSourceCnHint => 'ModelScope China · modelscope.cn';
+
+  @override
+  String get modelSourceIntlHint => 'Hugging Face · huggingface.co';
+
+  @override
+  String get modelSourceLocalHint =>
+      'Elige un archivo .bbpack o .qtts (incl. Descargas), o importa una carpeta';
+
+  @override
+  String get modelCtaCn => 'Descargar desde CN';
+
+  @override
+  String get modelCtaIntl => 'Descargar desde Global';
+
+  @override
+  String get modelCtaLocal => 'Elegir archivo (.bbpack / .qtts)';
+
+  @override
+  String get modelImportFileBtn => 'Importar archivo (.bbpack / .qtts)';
+
+  @override
+  String get modelImportFolderSecondaryBtn => 'O importar carpeta por lotes';
+
+  @override
+  String get modelImportFolderBtn => 'Importar modelo desde carpeta';
+
+  @override
+  String get modelRecheckLink => '¿Ya instalado? Comprobar';
+
+  @override
+  String get modelRecheckingLabel => 'Comprobando…';
+
+  @override
+  String get modelDownloadingLabel => 'Descargando…';
+
+  @override
+  String get modelStageDownload => 'Descargar';
+
+  @override
+  String get modelStageExtractVerify => 'Verificar y extraer';
+
+  @override
+  String get modelStageInit => 'Cargar motor';
+
+  @override
+  String get modelStageDownloadingStatus => 'Descargando paquete (1/3)';
+
+  @override
+  String get modelStageVerifyingStatus => 'Verificando integridad… (2/3)';
+
+  @override
+  String get modelStageExtractingStatus => 'Extrayendo y verificando (2/3)';
+
+  @override
+  String get modelStageInitializingStatus => 'Cargando motor… (3/3)';
+
+  @override
+  String get modelStageCompletedStatus => 'Completado';
+
+  @override
+  String get modelStageInitFailedStatus => 'Error al cargar el motor';
+
+  @override
+  String get modelStageFailedStatus => 'Error en la descarga';
+
+  @override
+  String get modelStageCancelledStatus => 'Descarga cancelada';
+
+  @override
+  String get modelCancelDownloadBtn => 'Cancelar';
+
+  @override
+  String get modelImportStageRead => 'Leer archivo';
+
+  @override
+  String get modelImportStageVerifyExtract => 'Verificar y extraer';
+
+  @override
+  String get modelImportFailedStatus => 'Error al importar';
+
+  @override
+  String get modelImportCancelledStatus => 'Importación cancelada';
+
+  @override
+  String get modelCancelImportBtn => 'Cancelar importación';
+
+  @override
+  String get modelImportingLabel => 'Importando…';
+
+  @override
+  String get modelImportCopyingLabel => 'Leyendo paquete…';
+
+  @override
+  String get modelImportVerifyingLabel => 'Verificando paquete…';
+
+  @override
+  String get modelImportInstallingLabel => 'Instalando modelo…';
+
+  @override
+  String get modelImportInitializingLabel => 'Cargando motor…';
+
+  @override
+  String modelImportSuccessSnack(int count) {
+    return 'Se importaron $count modelo(s)';
+  }
+
+  @override
+  String get modelImportEmptySnack =>
+      'No se encontró un modelo .bbpack o .qtts válido en esa carpeta';
+
+  @override
+  String get modelImportFailedSnack =>
+      'Falló la importación. Verifica el archivo e inténtalo de nuevo.';
+
+  @override
+  String get modelUpdateRequiredNotice =>
+      'Actualiza Bellbird para usar este modelo';
+
+  @override
+  String get modelVersionUnknownNotice =>
+      'No se pudo verificar la versión de la app. Vuelve a comprobar o actualiza Bellbird.';
+
+  @override
+  String get modelVersionRecheckBtn => 'Comprobar versión';
+
+  @override
+  String get modelSourceUnpublishedNotice =>
+      'Aún no publicado para este origen. Cambia de origen o importa un .bbpack local.';
+
+  @override
+  String get modelDeleteTooltip => 'Eliminar modelo';
+
+  @override
+  String get modelDeleteConfirmTitle => '¿Eliminar modelo?';
+
+  @override
+  String modelDeleteConfirmBody(String name) {
+    return 'Elimina \"$name\" del almacenamiento para liberar espacio.';
+  }
+
+  @override
+  String get modelDeleteActiveWarning =>
+      'Este modelo está activo. La eliminación surtirá efecto al cambiar o reiniciar.';
+
+  @override
+  String get modelDeleteConfirmBtn => 'Eliminar';
+
+  @override
+  String get modelDeletedSnack => 'Modelo eliminado';
+
+  @override
+  String get modelDeleteFailedSnack => 'No se pudo eliminar el modelo';
+
+  @override
+  String get modelIncompatibleUpdateRequired => 'Requiere actualizar';
+
+  @override
+  String get modelIncompatibleArch => 'Chip incompatible';
+
+  @override
+  String get modelIncompatibleUntrustedSignature => 'Firma no confiable';
+
+  @override
+  String get modelIncompatibleGeneric => 'Incompatible';
+
+  @override
+  String get modelErrorArchIncompatible =>
+      'Este modelo no coincide con la arquitectura del chip.';
+
+  @override
+  String get modelErrorUntrustedSignature =>
+      'Falló la verificación de firma del paquete.';
+
+  @override
+  String get modelErrorInsufficientStorage =>
+      'No hay suficiente espacio para instalar este modelo.';
+
+  @override
+  String get modelErrorFileTooLarge =>
+      'El archivo excede el tamaño máximo permitido.';
+
+  @override
+  String get modelErrorSha256Mismatch =>
+      'Falló la comprobación de integridad (SHA-256). Reintenta.';
+
+  @override
+  String get modelErrorConflictWithFile =>
+      'Ya existe un archivo de modelo con el mismo nombre.';
+
+  @override
+  String get modelDownloadSuccessSnack => 'Modelo descargado';
+
+  @override
+  String get modelDownloadFailedSnack =>
+      'Error de descarga. Reintenta o cambia de origen.';
+
+  @override
+  String get modelSavedNeedsRestartSnack =>
+      'Archivo guardado; reinicia o revisa compatibilidad';
+
+  @override
+  String get modelSelectedRestartSnack =>
+      'Modelo predeterminado elegido; reinicia para cambiar';
+
+  @override
+  String get modelSelectedActiveSnack => 'Modelo cambiado';
+
+  @override
+  String get modelSelectFailedSnack =>
+      'No se pudo elegir el modelo. Verifica el archivo.';
+
+  @override
+  String get modelGuideBrowserFallbackSnack =>
+      'No se pudo abrir el navegador; enlace copiado';
+
+  @override
+  String get modelGuideStillMissingSnack =>
+      'Aún no se detecta un modelo compatible. Revisa la instalación.';
+
+  @override
+  String get chipUnknownFallbackName => 'este chip';
+
+  @override
+  String get chipUnsupportedTitle => 'Chip aún no compatible';
+
+  @override
+  String chipUnsupportedV69NoW4a16(String chip) {
+    return 'Este chip ($chip) carece de instrucciones NPU W4A16 nativas necesarias para los modelos locales. La descarga está desactivada para evitar gastar 1.6 GB.';
+  }
+
+  @override
+  String chipUnsupportedMediatekNpuClosed(String chip) {
+    return 'La NPU de este chip ($chip) aún no está abierta a apps de terceros, por lo que no se puede activar la aceleración NPU. Planeamos añadir soporte mediante Vulkan GPU más adelante.';
+  }
+
+  @override
+  String chipUnsupportedGeneric(String chip) {
+    return 'Bellbird actualmente solo admite NPUs Qualcomm Snapdragon con aceleración W4A16 nativa, no $chip. La descarga está desactivada para evitar gastar 1.6 GB.';
+  }
+
+  @override
+  String get chipDetectedLabel => 'Chip detectado';
+
+  @override
+  String get chipSupportedRangeLabel => 'Chips compatibles';
+
+  @override
+  String get chipSupportedRangeValue =>
+      'Snapdragon 8 Elite Gen 6 (v85) · 8 Elite Gen 5 (v81) · 8 Elite (v79) · 8 Gen 3 (v75) · 8 Gen 2 (v73)';
+
+  @override
+  String get chipViewSupportedDevicesBtn =>
+      'Ver dispositivos compatibles y progreso';
+
+  @override
+  String get chipRequestDeviceBtn => 'Solicitar soporte para dispositivo';
+
+  @override
+  String get chipDetectOnlyTitle => 'Chip pendiente de verificación';
+
+  @override
+  String get chipUnknownTitle => 'Chip no reconocido';
+
+  @override
+  String chipDetectOnlyBody(String chip) {
+    return 'Se detectó $chip, pendiente de verificación en dispositivo real. Copia el resumen abajo o usa Bellbird-Detect.apk (sin permisos) para generar el informe completo para GitHub.';
+  }
+
+  @override
+  String get chipUnknownBody =>
+      'No se pudo emparejar este chip con la lista compatible. Copia el resumen abajo o usa Bellbird-Detect.apk (sin permisos) para generar el informe completo para GitHub.';
+
+  @override
+  String get chipSanitizedInfoLabel =>
+      'Info de hardware sanitizada (sin IMEI / ID / serie)';
+
+  @override
+  String get chipCopyHardwareBtn => 'Copiar info sanitizada';
+
+  @override
+  String get chipHardwareCopiedSnack => 'Info de hardware sanitizada copiada';
+
+  @override
+  String get chipSubmitReportBtn => 'Enviar reporte en GitHub';
+
+  @override
+  String get chipDownloadDetectBtn => 'Descargar Bellbird-Detect.apk';
+
+  @override
+  String get chipLinkCopiedSnack =>
+      'No se pudo abrir el navegador; enlace copiado';
+
+  @override
+  String get chipManageUnsupportedV69NoW4a16 =>
+      'Este chip carece de NPU W4A16 nativa. Las descargas en línea están desactivadas.';
+
+  @override
+  String get chipManageUnsupportedMediatekNpuClosed =>
+      'La NPU de MediaTek aún no está abierta. Las descargas en línea están desactivadas.';
+
+  @override
+  String get chipManageUnsupportedGeneric =>
+      'Este chip aún no admite aceleración NPU. Las descargas en línea están desactivadas.';
+
+  @override
+  String get chipManageNeedsAdaptationNotice =>
+      'Este chip está pendiente de verificación. Las descargas en línea están desactivadas.';
+
+  @override
+  String get chipManageViewDevicesLink => 'Dispositivos compatibles ›';
+
+  @override
+  String get chipManageCopyHardwareLink => 'Copiar info ›';
+
+  @override
+  String get settingsModelsTitle => 'Modelos';
+
+  @override
+  String get settingsModelsSubtitle =>
+      'Cambia, descarga o importa modelos locales';
+
+  @override
+  String get settingsBenchmarkTitle => 'Rendimiento';
+
+  @override
+  String get settingsBenchmarkSubtitle => 'Mide la velocidad del modelo activo';
+
+  @override
+  String get benchmarkTitle => 'Rendimiento';
+
+  @override
+  String get benchmarkIdleHeading => 'Mide este modelo en tu móvil';
+
+  @override
+  String get benchmarkRtfDefinition =>
+      'RTF (factor en tiempo real): segundos para generar 1 segundo de voz. Cuanto menor, más rápido. Usa la autocomprobación de 5 s solo para este modelo.';
+
+  @override
+  String get benchmarkIdleMeta => 'Tarda unos 5 segundos · Solo en local';
+
+  @override
+  String get benchmarkStartBtn => 'Iniciar prueba';
+
+  @override
+  String get benchmarkRunning => 'Probando…';
+
+  @override
+  String get benchmarkRerunBtn => 'Probar de nuevo';
+
+  @override
+  String get benchmarkCopyBtn => 'Copiar resultado';
+
+  @override
+  String get benchmarkCopiedSnack => 'Resumen copiado';
+
+  @override
+  String get benchmarkTierSmooth => 'Fluido';
+
+  @override
+  String get benchmarkTierMarginal => 'Justo';
+
+  @override
+  String get benchmarkTierSlow => 'Lento';
+
+  @override
+  String get benchmarkTierSmoothDesc => 'Más rápido que la lectura';
+
+  @override
+  String get benchmarkTierMarginalDesc => 'Cerca del tiempo real';
+
+  @override
+  String get benchmarkTierSlowDesc => 'Puede entrecortarse';
+
+  @override
+  String benchmarkResultExplain(String rtfText) {
+    return 'Genera 1 segundo de voz en $rtfText segundos. Menor es más rápido.';
+  }
+
+  @override
+  String get benchmarkTtfaLabel => 'Primer audio (TTFA)';
+
+  @override
+  String get benchmarkBackendLabel => 'Motor de aceleración';
+
+  @override
+  String get benchmarkBackendNpu => 'NPU activa';
+
+  @override
+  String get benchmarkBackendCpu => 'Solo CPU';
+
+  @override
+  String get benchmarkBackendUnknown => 'Desconocido';
+
+  @override
+  String get benchmarkNoModelLabel => 'Modelo actual';
+
+  @override
+  String get benchmarkNotTested => 'Sin probar';
+
+  @override
+  String get benchmarkTriggerAction => 'Probar';
+
+  @override
+  String get benchmarkSwitchToModelBtn => 'Cambiar a este modelo para probar';
+
+  @override
+  String get benchmarkSwitchPickerTitle => 'Elegir modelo a probar';
+
+  @override
+  String get benchmarkInactiveHint =>
+      'Actualmente se ejecuta otro modelo. Cambia primero a este modelo para probarlo.';
+
+  @override
+  String get benchmarkBusyError => 'Ya hay una prueba en curso.';
+
+  @override
+  String get benchmarkNotReadyError =>
+      'No hay ningún modelo listo para probar.';
+
+  @override
+  String get benchmarkCancelledError => 'Prueba cancelada.';
+
+  @override
+  String get benchmarkFailedError => 'La prueba falló. Inténtalo de nuevo.';
+
+  @override
+  String get preparingVoice => 'Preparando voz';
+
+  @override
+  String get engineLoadingBadge => 'Cargando';
+
+  @override
+  String get engineStepVerify => 'Verificar';
+
+  @override
+  String get engineStepLoad => 'Cargar';
+
+  @override
+  String get engineStepReady => 'Listo';
+
+  @override
+  String get engineStatusDiscovering => 'Buscando modelos locales…';
+
+  @override
+  String get engineStatusVerifying => 'Verificando modelo…';
+
+  @override
+  String engineStatusVerifyingModel(String modelName) {
+    return 'Verificando modelo… ($modelName)';
+  }
+
+  @override
+  String get engineStatusLoadingEngine => 'Cargando motor del modelo…';
+
+  @override
+  String engineStatusLoadingEngineModel(String modelName) {
+    return 'Cargando motor del modelo… ($modelName)';
+  }
+
+  @override
+  String get engineStatusCompilingNpu =>
+      'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)…';
+
+  @override
+  String engineStatusCompilingNpuModel(String modelName) {
+    return 'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)… ($modelName)';
+  }
+
+  @override
+  String get engineStatusReady => 'Motor listo';
+
+  @override
+  String get queuedPlaybackHint =>
+      'Se reproducirá en cuanto el motor esté listo…';
+
+  @override
+  String get playbackFailed => 'Error de reproducción';
+
+  @override
+  String get diagnostics => 'Diagnóstico';
+
+  @override
+  String get diagnosticsHint => 'Revisa antes de compartir';
+
+  @override
+  String get localOnly => 'Generado en este dispositivo';
+
+  @override
+  String get diagnosticsPrivacy =>
+      'Solo estadísticas. Sin texto, audio, nombres de voz ni IDs del dispositivo. Sin envíos automáticos.';
+
+  @override
+  String get diagnosticsClipboard =>
+      'Copiar usa el portapapeles. GitHub abre un reporte vacío; tú eliges qué pegar.';
+
+  @override
+  String get runSelfCheck => 'Ejecutar autoprueba de 5 s';
+
+  @override
+  String get selfCheckRunning => 'Ejecutando…';
+
+  @override
+  String get selfCheckSummaryHealthy => 'Autoprueba superada';
+
+  @override
+  String get selfCheckSummarySubgraphAnomaly =>
+      'Anomalía de cálculo del modelo';
+
+  @override
+  String get selfCheckSummaryAnchorIssue => 'Problema con el ancla de voz';
+
+  @override
+  String get selfCheckSummaryStreamBoundaryArtifact =>
+      'Salto de audio entre bloques';
+
+  @override
+  String get selfCheckSummaryPcmAnomaly => 'Anomalía en la salida de audio';
+
+  @override
+  String get selfCheckSummarySlowOrFallback =>
+      'Síntesis lenta o ruta de respaldo';
+
+  @override
+  String get selfCheckSummaryEngineNotReady => 'Motor no disponible';
+
+  @override
+  String get selfCheckHint =>
+      'Texto público fijo y voz integrada. Solo se puede guardar el clip de prueba.';
+
+  @override
+  String get selfCheckFailed => 'Prueba incompleta. Inténtalo más tarde.';
+
+  @override
+  String get exportSelfCheck => 'Guardar WAV de prueba';
+
+  @override
+  String get selfCheckSaved => 'WAV de prueba guardado';
+
+  @override
+  String get selfCheckSaveFailed => 'No se pudo guardar el WAV de prueba';
+
+  @override
+  String get copyReport => 'Copiar informe';
+
+  @override
+  String get openIssue => 'Abrir incidencias en GitHub';
+
+  @override
+  String get reportCopied => 'Informe copiado';
+
+  @override
+  String get reportFailed => 'Informe no disponible';
+
+  @override
+  String get copyFailed => 'No se pudo copiar el informe';
+
+  @override
+  String get issueFailed => 'No se pudo abrir GitHub';
+
+  @override
+  String get voicesUnavailable => 'No se pudieron cargar las voces.';
+
+  @override
+  String get retry => 'Reintentar';
+
+  @override
+  String get systemTtsEnabledShort => 'Activado';
+
+  @override
+  String get systemTtsEnabledSemantics =>
+      'Bellbird es el motor TTS del sistema';
+
+  @override
+  String get setupPromptEnable => 'Usar como TTS del sistema';
+
+  @override
+  String get setupPromptResume => 'Completar ajuste de TTS';
+
+  @override
+  String get setupPromptUnknown => 'Sin verificar · Comprobar';
+
+  @override
+  String get editAuditionTextTooltip => 'Editar texto de prueba';
+
+  @override
+  String get cancelPreviewLabel => 'Cancelar prueba';
+
+  @override
+  String get pausePreviewLabel => 'Pausar prueba';
+
+  @override
+  String get startPreviewLabel => 'Reproducir prueba';
+
+  @override
+  String get prevRoleLabel => 'Rol anterior';
+
+  @override
+  String get prevVoiceLabel => 'Voz anterior';
+
+  @override
+  String get nextRoleLabel => 'Siguiente rol';
+
+  @override
+  String get nextVoiceLabel => 'Siguiente voz';
+
+  @override
+  String get switchRoleTooltip => 'Cambiar rol';
+
+  @override
+  String get switchVoiceTooltip => 'Cambiar voz';
+
+  @override
+  String get switchVoiceFailedSnack => 'No se pudo cambiar la voz. Reintenta.';
+
+  @override
+  String get updateRoleFailedSnack =>
+      'No se pudo actualizar el rol. Reintenta.';
+
+  @override
+  String get voiceSettingsTitle => 'Ajustes de voz';
+
+  @override
+  String get settingsEngineSectionTitle => 'Motor y cómputo';
+
+  @override
+  String get settingsSystemReadingSectionTitle => 'Lectura del sistema';
+
+  @override
+  String get settingsGeneralSectionTitle => 'General y soporte';
+
+  @override
+  String get openAppInfoFallbackSnack =>
+      'No se pudo abrir. Busca Bellbird en Información de la app.';
+
+  @override
+  String get systemTtsEngineTitle => 'Motor TTS del sistema';
+
+  @override
+  String get systemTtsSelectAction => 'Elegir';
+
+  @override
+  String get systemTtsRecheckAction => 'Comprobar';
+
+  @override
+  String get systemTtsSubtitleEnabled => 'Usando Bellbird actualmente';
+
+  @override
+  String get systemTtsSubtitleDisabled =>
+      'Elige Bellbird para escuchar en apps de lectura';
+
+  @override
+  String get systemTtsSubtitleUnknown =>
+      'No se puede verificar el motor TTS activo';
+
+  @override
+  String get viewSetupSteps => 'Ver pasos de configuración';
+
+  @override
+  String get lockScreenSectionTitle => '¿Se detiene al bloquear la pantalla?';
+
+  @override
+  String get batterySettingsTitle => 'Ajustes de batería';
+
+  @override
+  String get batterySettingsSubtitle =>
+      'Quita restricciones de batería en segundo plano';
+
+  @override
+  String get autoStartTitle => 'Inicio en segundo plano';
+
+  @override
+  String get autoStartSubtitle =>
+      'Permite que las apps de lectura activen Bellbird';
+
+  @override
+  String get languageSectionTitle => 'Idioma';
+
+  @override
+  String get languageSystemLabel => 'Sistema';
+
+  @override
+  String get guideTitleFailed => 'No se pudieron abrir los ajustes';
+
+  @override
+  String get guideTitleManual => 'Buscar ajustes de TTS';
+
+  @override
+  String get guideTitleDefault => 'Usar Bellbird como TTS';
+
+  @override
+  String get guideSubtitleFailed =>
+      'Sigue estos pasos manualmente o inténtalo de nuevo.';
+
+  @override
+  String get guideSubtitleManual =>
+      'No se pudo abrir TTS directamente. Búscalo en Ajustes.';
+
+  @override
+  String get guideSubtitleDefault =>
+      'Las apps con TTS del sistema usarán la voz seleccionada.';
+
+  @override
+  String get guideStepSearchTitle => 'Busca «Texto a voz»';
+
+  @override
+  String get guideStepSearchDesc => 'Abre los Ajustes del teléfono y búscalo';
+
+  @override
+  String get guideStepPreferredTitle => 'Toca «Motor preferido»';
+
+  @override
+  String get guideStepPreferredDesc =>
+      'En los ajustes de Texto a voz del teléfono';
+
+  @override
+  String get guideStepSelectTitle => 'Selecciona Bellbird';
+
+  @override
+  String get guideStepSelectDesc => 'Confirma el aviso y vuelve aquí';
+
+  @override
+  String get guideStepReaderTitle => 'Vuelve a tu app de lectura';
+
+  @override
+  String get guideStepReaderDesc =>
+      'Elige el TTS del sistema en lectura en voz alta';
+
+  @override
+  String get guideActionManual => 'Abrir ajustes del sistema';
+
+  @override
+  String get guideActionDefault => 'Abrir ajustes de TTS';
+
+  @override
+  String get excerptSheetTitle => 'Texto de prueba';
+
+  @override
+  String get excerptInputHint => 'Escribe o pega un texto';
+
+  @override
+  String get excerptPreviewAction => 'Escuchar';
+
+  @override
+  String get curatedPassagesTitle => 'Fragmentos seleccionados';
+
+  @override
+  String get selectVoiceTitle => 'Elegir voz';
+
+  @override
+  String get selectRoleTitle => 'Elegir rol';
+
+  @override
+  String get createRoleAction => 'Nuevo';
+
+  @override
+  String get myRolesSection => 'Mis roles';
+
+  @override
+  String get builtinStylesSection => 'Estilos integrados';
+
+  @override
+  String manageRoleTooltip(String title) {
+    return 'Gestionar $title';
+  }
+
+  @override
+  String get voiceRowPauseHint => 'Pausar';
+
+  @override
+  String get voiceRowPlayHint => 'Reproducir';
+
+  @override
+  String get voiceRowSwitchAndPlayHint => 'Elegir y reproducir';
+
+  @override
+  String get roleLockedTimbre => 'Timbre personalizado fijado';
+
+  @override
+  String get roleLinkedReference => 'Voz de referencia vinculada';
+
+  @override
+  String get roleOriginalVoice => 'Voz original';
+
+  @override
+  String get roleActionEdit => 'Editar rol';
+
+  @override
+  String get roleActionDuplicate => 'Duplicar rol';
+
+  @override
+  String get roleActionDelete => 'Eliminar rol';
+
+  @override
+  String deleteRoleConfirmTitle(String title) {
+    return '¿Eliminar «$title»?';
+  }
+
+  @override
+  String get deleteAction => 'Eliminar';
+
+  @override
+  String get cancelAction => 'Cancelar';
+
+  @override
+  String get backTooltip => 'Atrás';
+
+  @override
+  String get editRoleTitle => 'Editar rol';
+
+  @override
+  String get newRoleTitle => 'Nuevo rol';
+
+  @override
+  String get savingSemantics => 'Guardando';
+
+  @override
+  String get saveAction => 'Guardar';
+
+  @override
+  String get roleNameHint => 'Nombre';
+
+  @override
+  String get rolePromptDesignHint => 'Describe voz, tono o ritmo';
+
+  @override
+  String get rolePromptCloneHint => 'Añade tono o ritmo (opcional)';
+
+  @override
+  String get roleGuideDesignFormula => 'Voz · tono · ritmo';
+
+  @override
+  String get roleGuideCloneFormula => 'Voz fijada · toca para ajustar el tono';
+
+  @override
+  String get roleValidationInvalidPrompt =>
+      'Describe el estilo de habla con palabras';
+
+  @override
+  String roleValidationNameTooLong(int max) {
+    return 'El nombre admite hasta $max caracteres';
+  }
+
+  @override
+  String roleValidationPromptTooLong(int max) {
+    return 'El estilo admite hasta $max caracteres';
+  }
+
+  @override
+  String get roleValidationDuplicateName => 'Este nombre ya está en uso';
+
+  @override
+  String roleValidationMaxRoles(int max) {
+    return 'Límite de $max roles alcanzado. Elimina uno primero.';
+  }
+
+  @override
+  String get discardChangesTitle => '¿Descartar cambios?';
+
+  @override
+  String get discardChangesDetail => 'Se perderán los cambios sin guardar.';
+
+  @override
+  String get discardAction => 'Descartar';
+
+  @override
+  String get saveRoleFailedError =>
+      'No se pudo guardar. Tus cambios siguen aquí; reintenta.';
+
+  @override
+  String get editLineTitle => 'Cambiar frase';
+
+  @override
+  String get editLineHint => 'Escribe una frase de prueba';
+
+  @override
+  String get doneAction => 'Listo';
+
+  @override
+  String get referenceAudioTitle => 'Audio de referencia';
+
+  @override
+  String get retrimAction => 'Recortar de nuevo';
+
+  @override
+  String get replaceFileAction => 'Elegir otro archivo';
+
+  @override
+  String get importAnchorAction => 'Importar WAV';
+
+  @override
+  String get importAnchorFailedError =>
+      'Archivo WAV no válido (WAV mono 16 bits ≤10 s).';
+
+  @override
+  String get roleActionExportAnchor => 'Exportar WAV';
+
+  @override
+  String get exportAnchorSuccessSnack => 'Ancla WAV exportada.';
+
+  @override
+  String get exportAnchorFailedSnack => 'No se pudo exportar el WAV.';
+
+  @override
+  String get recordVoiceAction => 'Grabar voz';
+
+  @override
+  String get rerecordVoiceAction => 'Grabar de nuevo';
+
+  @override
+  String get recordingInProgressLabel => 'Grabando';
+
+  @override
+  String get recordingHintLine =>
+      'Lee 3–10 s: «La brisa de la tarde es suave y serena.»';
+
+  @override
+  String get recordingConsentNote => 'Sin conexión · Solo tu voz o con permiso';
+
+  @override
+  String get recordingMinDurationHint => 'Sigue hablando…';
+
+  @override
+  String get recordingFinishAndCloneAction => 'Listo y clonar';
+
+  @override
+  String get recordingCloningLabel => 'Clonando tu voz…';
+
+  @override
+  String get recordingDefaultClipName => 'Grabación local';
+
+  @override
+  String get recordingPermissionDeniedError =>
+      'Se necesita permiso de micrófono para grabar tu voz.';
+
+  @override
+  String get openSettingsAction => 'Abrir ajustes';
+
+  @override
+  String get recordingNoSpeechError =>
+      'La grabación es muy corta o baja. Acércate e inténtalo de nuevo.';
+
+  @override
+  String get recordingFailedError =>
+      'No se pudo grabar. Comprueba el micrófono e inténtalo de nuevo.';
+
+  @override
+  String get importLoadingLabel => 'Cargando…';
+
+  @override
+  String get importAudioVideoLabel => 'Importar video o audio';
+
+  @override
+  String get replaceReferenceLabel => 'Cambiar audio de referencia';
+
+  @override
+  String get savedVoiceLabel => 'Voz guardada';
+
+  @override
+  String clipDurationLabel(String seconds) {
+    return '  $seconds s';
+  }
+
+  @override
+  String get removeReferenceTooltip => 'Quitar audio de referencia';
+
+  @override
+  String get removeReferenceTitle => '¿Quitar audio de referencia?';
+
+  @override
+  String get removeReferenceDetail =>
+      'Conserva el nombre y estilo con la voz integrada.';
+
+  @override
+  String get removeAction => 'Quitar';
+
+  @override
+  String get importNoSpeechError => 'Elige un clip de voz más largo y claro';
+
+  @override
+  String get importReadFailedError =>
+      'No se pudo leer el audio. Elige un audio o video con voz.';
+
+  @override
+  String get rolePreviewFailedHint =>
+      'Error al reproducir: toca la onda para reintentar';
+
+  @override
+  String get cancelGenerationLabel => 'Cancelar generación';
+
+  @override
+  String get pausePlaybackLabel => 'Pausar reproducción';
+
+  @override
+  String get playThisLineLabel => 'Reproducir esta frase';
+
+  @override
+  String get cloningVoiceTitle => 'Clonando voz';
+
+  @override
+  String get trimVoiceTitle => 'Recortar voz';
+
+  @override
+  String get cancelProcessingAction => 'Cancelar';
+
+  @override
+  String get trimHeading => 'Elige un fragmento claro de voz';
+
+  @override
+  String get trimSubheading =>
+      'Elige una sola voz clara. Se usan hasta 4,8 s del clip como referencia.';
+
+  @override
+  String get trimStartLabel => 'Inicio';
+
+  @override
+  String get trimEndLabel => 'Fin';
+
+  @override
+  String get trimEarlierTooltip => '0,1 s antes';
+
+  @override
+  String get trimLaterTooltip => '0,1 s después';
+
+  @override
+  String get trimPrevSegmentTooltip => 'Tramo anterior';
+
+  @override
+  String get trimNextSegmentTooltip => 'Tramo siguiente';
+
+  @override
+  String trimSelectedDuration(String seconds) {
+    return 'Seleccionado: $seconds s';
+  }
+
+  @override
+  String get stopOriginalTooltip => 'Detener original';
+
+  @override
+  String get playOriginalTooltip => 'Reproducir original';
+
+  @override
+  String get voiceConsentLabel => 'Es mi voz o tengo permiso para usarla';
+
+  @override
+  String get useThisClipAction => 'Usar este fragmento';
+
+  @override
+  String get trimPlayError =>
+      'Error de reproducción. Selecciona otro fragmento.';
+
+  @override
+  String get trimSeekError =>
+      'No se pudo cargar este tramo. Prueba otra posición.';
+
+  @override
+  String get trimEnrollError =>
+      'No se pudo extraer la voz. Prueba un clip más claro.';
+
+  @override
+  String engineStatusCheckFailed(String error) {
+    return 'Error al comprobar el motor: $error';
+  }
+
+  @override
+  String get radioPresetLofiPiano => 'Piano nocturno · Lo-Fi';
+
+  @override
+  String get radioPresetRainyJazz => 'Jazz de lluvia · Jazz';
+
+  @override
+  String get radioPresetMorningFolk => 'Guitarra matinal · Folk';
+
+  @override
+  String get radioPresetFocusAmbient => 'Enfoque sereno · Ambient';
+
+  @override
+  String get radioPresetCityPop => 'Sinte al ocaso · City Pop';
+
+  @override
+  String get radioPresetTeaChamber => 'Cuerdas de té · Chamber';
+
+  @override
+  String get radioPresetIndieVocal => 'Murmullo indie · Vocal';
+
+  @override
+  String get radioPresetDefault => 'Infinity FM';
+
+  @override
+  String get radioChooseChannelHint => 'Elegir emisora o favoritos';
+
+  @override
+  String get radioStageArrange => 'Componer';
+
+  @override
+  String get radioStageRender => 'Renderizar';
+
+  @override
+  String get radioStageDecode => 'Decodificar';
+
+  @override
+  String get radioStatusIdle =>
+      'Pulsa reproducir para iniciar la radio infinita';
+
+  @override
+  String get radioStatusPaused => 'En pausa · pulsa para continuar';
+
+  @override
+  String radioStatusPlayingBuffered(int bufferedSecs) {
+    return '∞ Modo infinito · Búfer +${bufferedSecs}s';
+  }
+
+  @override
+  String get radioStatusPlayingPreparing =>
+      '∞ Modo infinito · Preparando siguiente…';
+
+  @override
+  String get radioStatusPlayingFavorite => 'Reproduciendo clip WAV guardado';
+
+  @override
+  String get radioStatusSavedClip => 'Últimos 30 s guardados en WAV local';
+
+  @override
+  String get radioStatusSaveFailed => 'Aún no hay audio para guardar';
+
+  @override
+  String get radioStatusError => 'Generación pausada · pulsa para reintentar';
+
+  @override
+  String get radioTuneTooltip => 'Afinar frecuencia';
+
+  @override
+  String get radioSkipTooltip => 'Siguiente tramo';
+
+  @override
+  String get radioPlayTooltip => 'Reproducir radio';
+
+  @override
+  String get radioPauseTooltip => 'Pausar radio';
+
+  @override
+  String get radioStopGeneratingTooltip => 'Cancelar generación';
+
+  @override
+  String get radioFavoriteTooltip => 'Guardar últimos 30 s en WAV';
+
+  @override
+  String get radioLibraryTooltip => 'Emisoras y favoritos';
+
+  @override
+  String get radioTuneSheetTitle => 'Afinar frecuencia';
+
+  @override
+  String get radioTunePresetsLabel => 'Canales rápidos';
+
+  @override
+  String get radioTunePromptLabel => 'Estilo (opcional)';
+
+  @override
+  String get radioTunePromptHint =>
+      'Déjalo vacío para usar el estilo del canal';
+
+  @override
+  String get radioTuneBpmLabel => 'Tempo (BPM)';
+
+  @override
+  String get radioTuneBpmAuto => 'Auto';
+
+  @override
+  String get radioTuneLyricsLabel => 'Letra (opcional)';
+
+  @override
+  String get radioTuneLyricsHint => 'Déjalo vacío para música instrumental';
+
+  @override
+  String get radioTuneApplyBtn => 'Aplicar y componer';
+
+  @override
+  String get radioTuneRollingLabel => 'Continuación continua';
+
+  @override
+  String get radioTuneRollingHint =>
+      'Enlaza el motivo final al siguiente tramo';
+
+  @override
+  String get radioTuneRenderModeLabel => 'Modo de render';
+
+  @override
+  String get radioTuneRenderExtremeLabel => 'Máx';
+
+  @override
+  String get radioTuneRenderTurboLabel => 'Turbo';
+
+  @override
+  String get radioTuneRenderStudioLabel => 'Estudio';
+
+  @override
+  String get radioTuneRenderModeHint =>
+      'Máx: rápido · Turbo: equilibrio · Estudio: máxima calidad';
+
+  @override
+  String get radioTuneFastStartLabel => 'Inicio rápido (5 s)';
+
+  @override
+  String get radioTuneFastStartHint =>
+      'Inicia en 5 s y sigue con tramos de 30 s';
+
+  @override
+  String radioStatusRollingBuffered(int bufferedSecs) {
+    return '∞ Pista continua · Búfer +${bufferedSecs}s';
+  }
+
+  @override
+  String get radioStatusRollingPreparing => '∞ Pista continua · Continuando…';
+
+  @override
+  String get radioThermalSevereHint =>
+      'Dispositivo tibio · preparando con calma';
+
+  @override
+  String get radioThermalCriticalHint =>
+      'Dispositivo caliente · búfer pausado para enfriar';
+
+  @override
+  String get radioLibrarySheetTitle => 'Emisoras y favoritos';
+
+  @override
+  String get radioTabChannels => 'Emisoras';
+
+  @override
+  String get radioTabFavorites => 'WAV guardados';
+
+  @override
+  String get radioFavoritesEmptyTitle => 'Aún no hay clips guardados';
+
+  @override
+  String get radioFavoritesEmptyHint =>
+      'Pulsa el corazón al escuchar para guardar los últimos 30 s en WAV.';
+
+  @override
+  String get radioDeleteFavoriteTooltip => 'Eliminar clip guardado';
+
+  @override
+  String get radioFavoritePlayFailed => 'No se pudo reproducir el clip';
+
+  @override
+  String get radioActiveTag => 'Activo';
+
+  @override
+  String radioTotalSegments(int count) {
+    return 'Tramo $count';
+  }
+
+  @override
+  String get benchmarkMusicIdleHeading => 'Mide la música en tu móvil';
+
+  @override
+  String get benchmarkMusicRtfDefinition =>
+      'RTF musical: segundos para generar 1 s de audio estéreo a 48 kHz. Con doble búfer al 30%, ≤ 0.70 permite radio infinita sin cortes.';
+
+  @override
+  String get benchmarkMusicIdleMeta =>
+      'Usa una muestra instrumental de 10 s · Sin conexión';
+
+  @override
+  String get benchmarkMusicTierSmoothDesc => 'Radio infinita sin cortes';
+
+  @override
+  String get benchmarkMusicTierMarginalDesc => 'Generación en tiempo real';
+
+  @override
+  String get benchmarkMusicTierSlowDesc => 'Generación sin conexión';
+
+  @override
+  String get deleteRoleConfirmDetailActive =>
+      'Volverá a «Natural». Esta acción no se puede deshacer.';
+
+  @override
+  String get deleteRoleConfirmDetail => 'Esta acción no se puede deshacer.';
+
+  @override
+  String get roleDesignExample1 => 'Mujer joven, alegre y clara';
+
+  @override
+  String get roleDesignExample2 => 'Hombre maduro, grave y sereno';
+
+  @override
+  String get roleDesignExample3 => 'Mujer nítida, ágil y clara';
+
+  @override
+  String get roleDesignExample4 => 'Hombre joven, suave y pausado';
+
+  @override
+  String get roleDesignExample5 => 'Mujer grave, lenta y misteriosa';
+
+  @override
+  String get roleDesignExample6 => 'Narrador mayor, algo ronco';
+
+  @override
+  String get roleDesignExample7 => 'Hombre alegre, tono juguetón';
+
+  @override
+  String get roleDesignExample8 => 'Locutora cálida de radio nocturna';
+
+  @override
+  String get roleDesignExample9 => 'Mujer serena, dicción precisa';
+
+  @override
+  String get roleCloneExample1 => 'Ritmo rápido, firme y nítido';
+
+  @override
+  String get roleCloneExample2 => 'Algo ágil, tono luminoso';
+
+  @override
+  String get roleCloneExample3 => 'Cálida, suave y pausada';
+
+  @override
+  String benchmarkMusicResultExplainSmooth(String rtfText) {
+    return 'Genera 1 s de música estéreo en $rtfText s. Listo para radio infinita sin cortes con doble búfer al 30%.';
+  }
+
+  @override
+  String benchmarkMusicResultExplainMarginal(String rtfText) {
+    return 'Genera 1 s de música estéreo en $rtfText s. Generación en tiempo real; pueden haber breves pausas.';
+  }
+
+  @override
+  String benchmarkMusicResultExplainSlow(String rtfText) {
+    return 'Genera 1 s de música estéreo en $rtfText s. Orientado a generación sin conexión con pausas de búfer.';
+  }
+}

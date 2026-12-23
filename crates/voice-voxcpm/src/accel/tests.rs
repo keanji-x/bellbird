@@ -2731,3 +2731,36 @@ fn batch_lm_failure_blocks_reopen_but_cancellation_releases_the_gate() {
     }
     assert!(gate.try_acquire("qnn", &health, &token).is_err());
 }
+
+#[test]
+fn speculative_bundle_resolve_returns_local_catalog_for_cpu_only() {
+    use voice_runtime::observation::{Backend, Observation, Op};
+
+    let denied_profile = DeviceProfile::probe();
+    let cfg = AccelOffloadConfig {
+        policy: AccelPolicy::CpuOnly,
+        plugin_dir: None,
+        graph_dir: None,
+        initial_perf_hint: PerfHint::Balanced,
+    };
+    let bundle = super::resolve_voxcpm_accel_bundle_with_publish(
+        &denied_profile,
+        Path::new("."),
+        [0u8; 16],
+        true,
+        false,
+        &cfg,
+        None,
+        false,
+    );
+    assert_eq!(bundle.profile, ExecutionProfile::CpuOnly);
+    let obs = Observation::default();
+    obs.update(|f| f.catalog = bundle.catalog);
+    let mut enc = [0.0; 128];
+    let n = obs.encode(&mut enc);
+    assert_eq!(n, 34 + Op::ALL.len() * 10);
+    let h = enc[1] as usize;
+    for (idx, _) in Op::ALL.iter().enumerate() {
+        assert_eq!(enc[h + idx * 10 + 1], Backend::Missing as u8 as f64);
+    }
+}

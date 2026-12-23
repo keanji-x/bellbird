@@ -518,6 +518,8 @@ struct RecurrentState {
     RecurrentBuf zero_kv_buf;
     RecurrentBuf tap_out_buf;
     RecurrentBuf trace_out_buf;
+    std::vector<uint16_t> k_tail_backup;
+    std::vector<uint16_t> v_tail_backup;
 
     ~RecurrentState() {
         for (auto& s : slots) s.release();

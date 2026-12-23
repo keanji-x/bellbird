@@ -44,6 +44,9 @@ internal class EngineInitGate(
     private val launchAsync: (Runnable) -> Unit = { task ->
         Thread(task, "BellbirdAsyncInit").start()
     },
+    private val onInitThrowable: (Throwable) -> Unit = {},
+    private val onInitReady: () -> Unit = {},
+    private val onPostInitRollback: () -> Unit = {},
 ) {
     companion object {
         const val DEFAULT_ASYNC_RETRY_COOLDOWN_MS = 2_000L
@@ -83,9 +86,11 @@ internal class EngineInitGate(
                 initInProgress = true
             }
             var ok = false
+            var initSucceeded = false
             try {
                 ok = initializeLocked()
                 if (ok) {
+                    initSucceeded = true
                     // Publish the voice snapshot BEFORE releasing `@Volatile initialized = true`
                     // so any thread observing `initialized == true` sees the complete catalog.
                     voices.refresh()
@@ -93,8 +98,16 @@ internal class EngineInitGate(
                         lastFailureAtMs = null
                     }
                     initialized = true
+                    runCatching { onInitReady() }
                 }
                 return ok
+            } catch (t: Throwable) {
+                ok = false
+                if (initSucceeded && !initialized) {
+                    runCatching { onPostInitRollback() }
+                }
+                runCatching { onInitThrowable(t) }
+                return false
             } finally {
                 synchronized(stateLock) {
                     if (!ok && !initialized) {
@@ -122,6 +135,7 @@ internal class EngineInitGate(
                 initInProgress = true
             }
             var ok = false
+            var initSucceeded = false
             try {
                 if (initialized) {
                     var cleared = false
@@ -139,13 +153,22 @@ internal class EngineInitGate(
                 }
                 ok = initializeLocked()
                 if (ok) {
+                    initSucceeded = true
                     voices.refresh()
                     synchronized(stateLock) {
                         lastFailureAtMs = null
                     }
                     initialized = true
+                    runCatching { onInitReady() }
                 }
                 return ok
+            } catch (t: Throwable) {
+                ok = false
+                if (initSucceeded && !initialized) {
+                    runCatching { onPostInitRollback() }
+                }
+                runCatching { onInitThrowable(t) }
+                return false
             } finally {
                 synchronized(stateLock) {
                     if (!ok && !initialized) {
@@ -169,12 +192,14 @@ internal class EngineInitGate(
             true
         }
         if (!shouldLaunch) return false
-        var launched = false
-        try {
+        return try {
             launchAsync(Runnable {
                 var ok = false
                 try {
                     ok = runInit()
+                } catch (t: Throwable) {
+                    ok = false
+                    runCatching { onInitThrowable(t) }
                 } finally {
                     synchronized(stateLock) {
                         if (!ok && !initialized) {
@@ -184,14 +209,16 @@ internal class EngineInitGate(
                     }
                 }
             })
-            launched = true
-            return true
-        } finally {
-            if (!launched) {
-                synchronized(stateLock) {
-                    asyncInFlight = false
+            true
+        } catch (t: Throwable) {
+            runCatching { onInitThrowable(t) }
+            synchronized(stateLock) {
+                if (!initialized) {
+                    lastFailureAtMs = clockMs()
                 }
+                asyncInFlight = false
             }
+            false
         }
     }
 }

@@ -11,6 +11,63 @@ internal enum class InitState { UNKNOWN, LOADING, MISSING, INVALID_MODEL, OPEN_F
 internal enum class PackState { UNKNOWN, NONE, UNVERIFIED, VERIFIED }
 internal enum class Stage { UNKNOWN, EMPTY, FAILED, INVALID_MANIFEST, STAGED, VERIFIED }
 internal enum class Exit { UNKNOWN, LOW_MEMORY, CRASH, CRASH_NATIVE, ANR, USER, OTHER }
+internal enum class ExitHint {
+    NONE,
+    FGS_NOT_IN_TIME,
+    FGS_NOT_ALLOWED,
+    FGS_TIMEOUT,
+    MEMORY_LIMITER,
+    OOM,
+    SECURITY,
+    ILLEGAL_STATE,
+    CLASS_CAST,
+    UNSATISFIED_LINK,
+    TRANSACTION_TOO_LARGE,
+    OTHER,
+}
+internal enum class InitStep {
+    NONE,
+    VOICES_DIR,
+    SCAN_PACKS,
+    STAGE_ACCEL,
+    OPEN_NATIVE,
+    SEED_ANCHORS,
+    FINALIZE,
+    DONE,
+}
+private val OOM_WORD_REGEX = Regex("\\boom\\b")
+
+internal fun classifyExitHint(description: String?): ExitHint {
+    if (description.isNullOrBlank()) return ExitHint.NONE
+    val normalized = description.lowercase(Locale.ROOT)
+    return when {
+        normalized.contains("foregroundservicedidnotstartintime") ||
+            normalized.contains("did not call startforeground") ||
+            normalized.contains("did not then call service.startforeground") -> ExitHint.FGS_NOT_IN_TIME
+        normalized.contains("foregroundservicestartnotallowed") ||
+            normalized.contains("not allowed to start foreground") -> ExitHint.FGS_NOT_ALLOWED
+        normalized.contains("foregroundservicetimeout") ||
+            normalized.contains("foregroundservicedidnotstopintime") ||
+            normalized.contains("fgs timeout") ||
+            normalized.contains("fgs_timeout") ||
+            normalized.contains("datasync timeout") ||
+            normalized.contains("time limit exceeded for fgs") ||
+            (normalized.contains("datasync") &&
+                (normalized.contains("timeout") || normalized.contains("timed out") || normalized.contains("time limit"))) -> ExitHint.FGS_TIMEOUT
+        normalized.contains("memorylimiter") ||
+            normalized.contains("memory_limiter") ||
+            normalized.contains("anonswap") -> ExitHint.MEMORY_LIMITER
+        normalized.contains("outofmemory") ||
+            normalized.contains("out of memory") ||
+            OOM_WORD_REGEX.containsMatchIn(normalized) -> ExitHint.OOM
+        normalized.contains("securityexception") -> ExitHint.SECURITY
+        normalized.contains("illegalstateexception") -> ExitHint.ILLEGAL_STATE
+        normalized.contains("classcastexception") -> ExitHint.CLASS_CAST
+        normalized.contains("unsatisfiedlinkerror") -> ExitHint.UNSATISFIED_LINK
+        normalized.contains("transactiontoolargeexception") -> ExitHint.TRANSACTION_TOO_LARGE
+        else -> ExitHint.OTHER
+    }
+}
 internal enum class Target {
     V69, V73, V75, V79, V81, V85, LITERT_NPU, LITERT_GPU, UNKNOWN;
 
@@ -39,6 +96,8 @@ internal data class EngineFacts(
     val anchorBefore: Boolean? = null,
     val packInit: InitState = InitState.UNKNOWN,
     val litertPlugin: Boolean? = null,
+    val initStep: InitStep = InitStep.NONE,
+    val initError: CrashKind = CrashKind.NONE,
 ) {
     fun preparing(tier: ModelSourceTier, version: Long?, isPack: Boolean = false) = copy(
         source = tier,
@@ -66,6 +125,14 @@ internal data class EnvironmentFacts(
     val htpActive: Boolean?,
     val batch4: Boolean?,
     val defaultAnchor: Boolean?,
+    val previousExitCode: Int? = null,
+    val previousSubreason: Int? = null,
+    val previousPssMb: Long? = null,
+    val previousRssMb: Long? = null,
+    val previousExitHint: ExitHint = ExitHint.NONE,
+    val previousJvmCrash: CrashKind = CrashKind.NONE,
+    val previousJvmThread: CrashThread = CrashThread.UNKNOWN,
+    val previousJvmSite: CrashSite = CrashSite.UNKNOWN,
 )
 
 internal data class StreamFacts(
@@ -118,7 +185,7 @@ internal class StreamMeasurement(
     var outcome = Outcome.OPEN_FAILED
 
     fun capture(handle: Long) {
-        observation = runCatching { decodeObservation(EngineBridge.nativeObservation(handle)) }.getOrNull()
+        observation = runCatching { decodeObservation(EngineBridge.observationSafe(handle)) }.getOrNull()
     }
 
     fun add(bytes: ByteArray, length: Int) {
@@ -138,11 +205,43 @@ internal class StreamMeasurement(
 }
 
 internal object Diagnostics {
-    // Only the serialized EngineBridge initialization path writes these immutable facts.
+    private val engineLock = Any()
+
+    // Mutate via updateEngine so concurrent readers/writers never lose updates.
     @Volatile var engine = EngineFacts()
     val streams = RecentStreams()
     @Volatile var previous: Breadcrumb? = null
+    @Volatile var previousJvmCrash: JvmCrashRecord? = null
     @Volatile var selfCheck: StreamFacts? = null
+
+    fun updateEngine(transform: (EngineFacts) -> EngineFacts): EngineFacts =
+        synchronized(engineLock) {
+            val next = transform(engine)
+            engine = next
+            next
+        }
+
+    // Safe to call even if EngineBridge failed static native library loading.
+    fun recordInitThrowable(throwable: Throwable, markOpenFailed: Boolean = true) {
+        val kind = classifyCrashKind(throwable)
+        updateEngine { cur ->
+            val nextInit = if (markOpenFailed && (cur.init == InitState.LOADING || cur.init == InitState.UNKNOWN)) {
+                InitState.OPEN_FAILED
+            } else {
+                cur.init
+            }
+            val nextPackInit = if (markOpenFailed && cur.packInit == InitState.LOADING) {
+                InitState.OPEN_FAILED
+            } else {
+                cur.packInit
+            }
+            cur.copy(
+                init = nextInit,
+                packInit = nextPackInit,
+                initError = kind,
+            )
+        }
+    }
 }
 
 internal fun Double?.decimal(places: Int) =
@@ -173,6 +272,14 @@ internal fun diagnosticSnapshot(
         appendLine("target=${env.target}")
         appendLine("cdsp_visible=${env.cdspVisible ?: "unknown"}")
         appendLine("previous_exit=${env.previousExit}")
+        appendLine("previous_exit_code=${env.previousExitCode ?: "unknown"}")
+        appendLine("previous_subreason=${env.previousSubreason ?: "unknown"}")
+        appendLine("previous_pss_mb=${env.previousPssMb ?: "unknown"}")
+        appendLine("previous_rss_mb=${env.previousRssMb ?: "unknown"}")
+        appendLine("previous_exit_hint=${env.previousExitHint}")
+        appendLine("previous_jvm_crash=${env.previousJvmCrash}")
+        appendLine("previous_jvm_thread=${env.previousJvmThread}")
+        appendLine("previous_jvm_site=${env.previousJvmSite}")
         appendLine("previous_stage=${previous?.phase ?: "unknown"}")
         appendLine("stage_count=${previous?.count ?: "unknown"}")
         appendLine("pack=${engine.pack}")
@@ -184,6 +291,8 @@ internal fun diagnosticSnapshot(
         appendLine("litert_plugin=${engine.litertPlugin ?: "unknown"}")
         appendLine("accel_stage=${engine.accelStage}")
         appendLine("init=${engine.init}")
+        appendLine("init_step=${engine.initStep}")
+        appendLine("init_error=${engine.initError}")
         appendLine("htp_active=${env.htpActive ?: "unknown"}")
         appendLine("batch4=${env.batch4 ?: "unknown"}")
         appendLine("anchor_before=${engine.anchorBefore ?: "unknown"}")

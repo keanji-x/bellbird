@@ -128,7 +128,7 @@ impl PatchEncoder for PluginPatchEncoder {
                     )];
                     self.subgraph
                         .run_raw(&inputs, &mut outputs, &params)
-                        .inspect_err(|_| probe.failed())?;
+                        .inspect_err(|e| probe.failed_with_error(e))?;
                 }
                 Ok(probe.finish(out_lm_embed))
             },

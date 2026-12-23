@@ -2,6 +2,9 @@ import 'dart:convert';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/design/morandi_palettes.dart';
+import 'music_playback_state.dart';
+
+export 'music_playback_state.dart';
 
 /// Curated zero-prompt radio frequency preset for Infinity FM.
 class RadioPreset {
@@ -111,21 +114,16 @@ class RadioPreset {
   }
 }
 
-/// DiT/LM render profile mapping to `MusicRequestParams` (`loop_depth` / `dit_steps` / `dit_cache`).
+/// Semantic quality profile forwarded to `MusicRequestParams` (`quality_profile`).
+/// Model-specific solver & caching hyperparameters live in the bundle manifest.
 enum MusicRenderMode {
-  extreme(loopDepth: 1, ditSteps: 6, ditCache: 1),
-  turbo(loopDepth: 2, ditSteps: 8, ditCache: 1),
-  studio(loopDepth: 2, ditSteps: 15, ditCache: 0);
+  extreme('fast'),
+  turbo('balanced'),
+  studio('studio');
 
-  const MusicRenderMode({
-    required this.loopDepth,
-    required this.ditSteps,
-    required this.ditCache,
-  });
+  const MusicRenderMode(this.qualityProfile);
 
-  final int loopDepth;
-  final int ditSteps;
-  final int ditCache;
+  final String qualityProfile;
 }
 
 /// Default segment length aligned to exact 3x256f DiT windows (256+224+224 = 704f)
@@ -215,9 +213,7 @@ class MusicTuneConfig {
       'caption': effectiveCaption,
       'lyrics': effectiveLyrics,
       'duration_secs': reqDuration,
-      'loop_depth': renderMode.loopDepth,
-      'dit_steps': renderMode.ditSteps,
-      'dit_cache': renderMode.ditCache,
+      'quality_profile': renderMode.qualityProfile,
       'bpm': effectiveBpm,
       'keyscale': effectiveKeyscale,
       'timesignature': preset.timesignature,
@@ -285,23 +281,6 @@ class MusicTuneConfig {
     fastStart,
     renderMode,
   );
-}
-
-enum MusicPlaybackState {
-  idle,
-  generating,
-  playing,
-  paused,
-  error;
-
-  static MusicPlaybackState fromWire(String? raw) =>
-      switch (raw?.trim().toLowerCase()) {
-        'generating' => MusicPlaybackState.generating,
-        'playing' => MusicPlaybackState.playing,
-        'paused' => MusicPlaybackState.paused,
-        'error' => MusicPlaybackState.error,
-        _ => MusicPlaybackState.idle,
-      };
 }
 
 enum MusicGenStage {

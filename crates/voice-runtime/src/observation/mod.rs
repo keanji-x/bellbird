@@ -13,7 +13,7 @@ use std::{
 
 macro_rules! operators {
     ($($op:ident=$id:literal, $phase:ident;)*) => {
-        #[derive(Clone,Copy,Debug,PartialEq)]
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)]
         pub enum Op { $($op,)* }
         impl Op {
             pub const ALL:&'static [Self]=&[$(Self::$op,)*];
@@ -31,6 +31,130 @@ operators! {
     Res=3, OpenRes;
     Dit=4, OpenDit;
     Enc=5, OpenEnc;
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FaultKind {
+    #[default]
+    None = 0,
+    PluginRuntime = 1,
+    PluginIo = 2,
+    PluginUnsup = 3,
+    PluginInvalid = 4,
+    NonFinite = 5,
+    BackendPoisoned = 6,
+    RecoveryExhausted = 7,
+    NpuSsr = 8,
+    OpenFailed = 9,
+    Internal = 10,
+}
+
+/// Strictly numeric, closed-set fault classification for zero-PII diagnostics v2.
+/// Never carries arbitrary text, paths, or user input across FFI.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub kind: FaultKind,
+    pub op: Option<Op>,
+    /// Magnitude of a negative plugin ABI return code (e.g. `rc=-4` -> `4`; `0` = none).
+    pub rc_abs: u16,
+    /// Bounded numeric vendor error code (e.g. QNN `1007`; `0` = none).
+    pub vendor_code: u32,
+}
+
+fn parse_bounded_digits(s: &str, max_digits: usize, max_val: u32) -> Option<u32> {
+    let bytes = s.as_bytes();
+    let mut len = 0usize;
+    while len < bytes.len() && bytes[len].is_ascii_digit() {
+        len += 1;
+        if len > max_digits {
+            return None;
+        }
+    }
+    if len == 0 {
+        return None;
+    }
+    let val: u32 = s[..len].parse().ok()?;
+    (val > 0 && val <= max_val).then_some(val)
+}
+
+fn parse_plugin_rc_abs(msg: &str) -> u16 {
+    let mut rest = msg;
+    while let Some(idx) = rest.find("rc=-") {
+        let after = &rest[idx + 4..];
+        if let Some(val) = parse_bounded_digits(after, 3, 999) {
+            return val as u16;
+        }
+        rest = after;
+    }
+    0
+}
+
+fn parse_vendor_error_code(msg: &str) -> u32 {
+    let lower = msg.to_ascii_lowercase();
+    for needle in ["error code:", "error_code="] {
+        let mut rest = lower.as_str();
+        while let Some(idx) = rest.find(needle) {
+            let after = rest[idx + needle.len()..].trim_start_matches(' ');
+            if let Some(val) = parse_bounded_digits(after, 6, 999_999) {
+                return val;
+            }
+            rest = after;
+        }
+    }
+    0
+}
+
+impl Fault {
+    pub fn from_error_message(op: Option<Op>, msg: &str) -> Self {
+        let rc_abs = parse_plugin_rc_abs(msg);
+        let vendor_code = parse_vendor_error_code(msg);
+        let kind = if msg.contains("SSR detected")
+            || msg.contains("NPU crashed")
+            || vendor_code == 1007
+        {
+            FaultKind::NpuSsr
+        } else if msg.contains("non-finite") || msg.contains("Non-finite") {
+            FaultKind::NonFinite
+        } else if msg.contains("prior backend failure") || msg.contains("poisoned") {
+            FaultKind::BackendPoisoned
+        } else if msg.contains("exceeded bounded NPU recovery") {
+            FaultKind::RecoveryExhausted
+        } else if msg.contains("voice_accel_open_v3") {
+            FaultKind::OpenFailed
+        } else {
+            match rc_abs {
+                1 => FaultKind::PluginInvalid,
+                2 => FaultKind::PluginUnsup,
+                3 => FaultKind::PluginIo,
+                4 => FaultKind::PluginRuntime,
+                _ => FaultKind::Internal,
+            }
+        };
+        Self {
+            kind,
+            op,
+            rc_abs,
+            vendor_code,
+        }
+    }
+
+    pub fn from_tts_error(op: Option<Op>, err: &voice_contract::TtsError) -> Self {
+        match err {
+            voice_contract::TtsError::Cancelled => Self::default(),
+            voice_contract::TtsError::Internal(msg)
+            | voice_contract::TtsError::InvalidModel(msg)
+            | voice_contract::TtsError::InvalidArgument(msg)
+            | voice_contract::TtsError::UnknownVoice(msg) => Self::from_error_message(op, msg),
+            voice_contract::TtsError::NotInitialized
+            | voice_contract::TtsError::AlreadyInitialized => Self {
+                kind: FaultKind::Internal,
+                op,
+                rc_abs: 0,
+                vendor_code: 0,
+            },
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -80,7 +204,7 @@ impl Catalog {
                 .and_then(sdk);
         }
     }
-    pub fn opened(&mut self, op: Op, ok: bool, qnn: bool) {
+    pub fn opened_local(&mut self, op: Op, ok: bool, qnn: bool) {
         self.0[op as usize].backend = if !ok {
             Backend::Failed
         } else if qnn {
@@ -89,6 +213,9 @@ impl Catalog {
             Backend::Plugin
         };
         self.0[op as usize].open_failed |= !ok;
+    }
+    pub fn opened(&mut self, op: Op, ok: bool, qnn: bool) {
+        self.opened_local(op, ok, qnn);
         self.publish();
     }
     pub fn cpu(&mut self, ops: &[Op]) {
@@ -98,6 +225,12 @@ impl Catalog {
     }
     pub fn publish(self) {
         *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = self;
+    }
+    pub fn latest() -> Self {
+        *LATEST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn reset_latest() {
+        *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Self::default();
     }
 }
 
@@ -188,8 +321,15 @@ pub struct Facts {
     pub first_emit_ms: Option<f64>,
     pub setup_ms: Option<f64>,
     pub anchor_failed: bool,
+    pub fault: Fault,
 }
 impl Facts {
+    /// Record the first non-empty structured fault on this stream (first fault wins).
+    pub fn record_fault(&mut self, fault: Fault) {
+        if self.fault.kind == FaultKind::None && fault.kind != FaultKind::None {
+            self.fault = fault;
+        }
+    }
     pub fn pcm(&mut self, bytes: &[u8], start: bool) {
         if bytes.len() < 2 {
             return;
@@ -244,6 +384,10 @@ impl Facts {
             self.first_emit_ms.unwrap_or(-1.),
             self.setup_ms.unwrap_or(-1.),
             self.anchor_failed as u8 as f64,
+            self.fault.kind as u8 as f64,
+            self.fault.op.map_or(0, Op::id) as f64,
+            self.fault.rc_abs as f64,
+            self.fault.vendor_code as f64,
         ];
         let len = header.len() + Op::ALL.len() * STRIDE;
         if out.len() < len {
@@ -339,14 +483,39 @@ impl Probe {
     pub fn finish(self, values: &[f32]) -> bool {
         let ns = self.1.elapsed().as_nanos() as u64;
         let m = Metric::scan(values);
-        record(|s| s.metrics[self.0 as usize].merge(m, ns));
+        record(|s| {
+            s.metrics[self.0 as usize].merge(m, ns);
+            if m.bad > 0 {
+                s.record_fault(Fault {
+                    kind: FaultKind::NonFinite,
+                    op: Some(self.0),
+                    rc_abs: 0,
+                    vendor_code: 0,
+                });
+            }
+        });
         m.bad == 0
     }
     // A cooperative stop says nothing about the selected backend's health.
     pub fn record_error(&self, error: &voice_contract::TtsError) {
         if !matches!(error, voice_contract::TtsError::Cancelled) {
-            self.failed();
+            let fault = Fault::from_tts_error(Some(self.0), error);
+            self.failed_with_fault(fault);
         }
+    }
+
+    pub fn failed_with_error(&self, detail: &str) {
+        self.failed_with_fault(Fault::from_error_message(Some(self.0), detail));
+    }
+
+    fn failed_with_fault(&self, fault: Fault) {
+        let ns = self.1.elapsed().as_nanos() as u64;
+        record(|s| {
+            let m = &mut s.metrics[self.0 as usize];
+            m.merge(Metric::default(), ns);
+            m.failed = true;
+            s.record_fault(fault);
+        });
     }
 
     pub fn failed(&self) {
@@ -405,16 +574,85 @@ mod tests {
         ]));
         let mut out = [0.; 128];
         assert_eq!(a.encode(&mut out[..5]), 0);
-        assert_eq!(a.encode(&mut out), 30 + Op::ALL.len() * 10);
-        assert_eq!(&out[34..36], &[1., 4.]);
-        assert_eq!(out[37], 3.);
-        assert_eq!(out[71], 0.);
+        assert_eq!(a.encode(&mut out), 34 + Op::ALL.len() * 10);
+        let h = out[1] as usize;
+        assert_eq!(h, 34);
+        assert_eq!(&out[h + 4..h + 6], &[1., 4.]);
+        assert_eq!(out[h + 7], 3.);
+        assert_eq!(out[h + 4 * 10 + 1], 0.);
+        assert_eq!(out[30], FaultKind::NonFinite as u8 as f64);
+        assert_eq!(out[31], Op::P0.id() as f64);
         b.encode(&mut out);
-        assert_eq!(out[71], 3.);
-        assert_eq!(out[34], 0.);
+        assert_eq!(out[h + 4 * 10 + 1], 3.);
+        assert_eq!(out[h + 4], 0.);
     }
+
+    #[test]
+    fn fault_classification_extracts_ssr_codes_without_leaking_text() {
+        let ssr = "voice_accel_run_v3 failed (rc=-4): Non-zero status code returned while running \
+                   QNN_17157303550380448379_1 node. Status Message: NPU crashed. SSR detected. \
+                   Caused QNN graph execute error. Error code: 1007";
+        let f = Fault::from_error_message(Some(Op::P0), ssr);
+        assert_eq!(
+            f,
+            Fault {
+                kind: FaultKind::NpuSsr,
+                op: Some(Op::P0),
+                rc_abs: 4,
+                vendor_code: 1007,
+            }
+        );
+
+        // First fault wins; cascading poisoned errors must not overwrite the root SSR.
+        let obs = Observation::default();
+        let _scope = obs.attach();
+        Probe::start(Op::P0).failed_with_error(ssr);
+        Probe::start(Op::P1)
+            .failed_with_error("BaseLM plugin `qnn-htp-v73` disabled after prior backend failure");
+        let mut out = [0.0; 128];
+        let n = obs.encode(&mut out);
+        assert_eq!(n, 34 + Op::ALL.len() * 10);
+        assert_eq!(&out[30..34], &[8.0, 1.0, 4.0, 1007.0]);
+
+        // Hostile oversized numbers are rejected safely (bounded to 0).
+        let hostile = "/private/user/path rc=-99999 Error code: 999999999999";
+        let hf = Fault::from_error_message(None, hostile);
+        assert_eq!(
+            hf,
+            Fault {
+                kind: FaultKind::Internal,
+                op: None,
+                rc_abs: 0,
+                vendor_code: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn opened_local_does_not_clobber_latest_inventory() {
+        let _guard = LATEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut baseline = Catalog::default();
+        baseline.opened_local(Op::P0, true, true);
+        baseline.opened_local(Op::Dit, true, true);
+        baseline.publish();
+
+        let mut speculative = Catalog::default();
+        speculative.opened_local(Op::Dit, false, true);
+        let latest = Catalog::latest();
+        assert_eq!(latest.0[Op::P0 as usize].backend, Backend::Htp);
+        assert_eq!(latest.0[Op::Dit as usize].backend, Backend::Htp);
+        assert!(!latest.0[Op::Dit as usize].open_failed);
+
+        Catalog::reset_latest();
+        let reset = Catalog::latest();
+        assert_eq!(reset.0[Op::P0 as usize].backend, Backend::Missing);
+        assert_eq!(reset.0[Op::Dit as usize].backend, Backend::Missing);
+    }
+    static LATEST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn failed_open_survives_cpu_fallback() {
+        let _guard = LATEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Catalog::default();
         c.opened(Op::Dit, false, true);
         c.cpu(&[Op::Dit]);

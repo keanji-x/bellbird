@@ -5,7 +5,7 @@
 /// exercised directly in pure unit tests.
 library;
 
-import 'music_radio_models.dart';
+import 'music_playback_state.dart';
 
 /// Returns `false` for stale `EventChannel` snapshots belonging to an old
 /// segment/favorite or empty-ID `idle` initialization snapshots when a session

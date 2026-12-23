@@ -8,7 +8,7 @@ use std::time::Instant;
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterThreadPool, DeviceProfile, RepackCache};
 
-use super::super::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
+use super::super::accel::{resolve_voxcpm_accel_bundle_with_publish, VoxCpmHtpBundle};
 use super::super::{VoxCpm15Engine, VoxCpmSharedCache, VoxCpmVoicePrompt};
 use voice_runtime::accel::{AccelBackendHealth, AccelOffloadConfig, PerfHint};
 use voice_runtime::diagnostics;
@@ -158,7 +158,7 @@ pub(super) fn recover_prepared_resident(
                 attempt + 1
             )
         });
-        let fresh_bundle = resolve_voxcpm_accel_bundle(
+        let fresh_bundle = resolve_voxcpm_accel_bundle_with_publish(
             ctx.profile,
             ctx.cache_dir,
             container.model_fingerprint,
@@ -166,6 +166,7 @@ pub(super) fn recover_prepared_resident(
             cur.borrow_dependent().dims.dit_mean_mode,
             ctx.accel_cfg,
             ctx.staged_backends,
+            false,
         );
         let fresh_health = Arc::clone(&fresh_bundle.health);
         PreparedVox::try_new(

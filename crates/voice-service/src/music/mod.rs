@@ -574,6 +574,8 @@ pub struct MusicRequestParams {
     #[serde(default)]
     pub rep_penalty: Option<f32>,
     #[serde(default)]
+    pub quality_profile: Option<String>,
+    #[serde(default)]
     pub dit_steps: Option<usize>,
     #[serde(default)]
     pub dit_cache: Option<u32>,
@@ -616,6 +618,13 @@ impl MusicRequestParams {
                 return Err(TtsError::InvalidArgument("invalid rep_penalty".into()));
             }
         }
+        if let Some(ref profile) = self.quality_profile {
+            if !matches!(profile.as_str(), "fast" | "balanced" | "studio") {
+                return Err(TtsError::InvalidArgument(format!(
+                    "quality_profile {profile:?} must be one of fast, balanced, studio"
+                )));
+            }
+        }
         if let Some(steps) = self.dit_steps {
             if !(1..=MAX_DIT_STEPS).contains(&steps) {
                 return Err(TtsError::InvalidArgument(format!(
@@ -623,8 +632,8 @@ impl MusicRequestParams {
                 )));
             }
         }
-        if self.dit_cache.is_some_and(|c| c > 2) {
-            return Err(TtsError::InvalidArgument("dit_cache must be 0..=2".into()));
+        if self.dit_cache.is_some_and(|c| !matches!(c, 0 | 3 | 4)) {
+            return Err(TtsError::InvalidArgument("dit_cache must be 0, 3, or 4".into()));
         }
         if let Some(d) = self.loop_depth {
             if d != 1 && d != 2 {
@@ -655,6 +664,7 @@ impl MusicRequestParams {
             top_k: None,
             top_p: None,
             rep_penalty: None,
+            quality_profile: None,
             dit_steps: None,
             dit_cache: None,
             loop_depth: None,
@@ -753,7 +763,7 @@ pub(crate) trait MusicRunner: Send + Sync {
 }
 
 #[cfg(any(feature = "ace", test))]
-fn params_to_ace_request(params: &MusicRequestParams) -> voice_ace::MusicRequest {
+fn params_to_ace_request(params: &MusicRequestParams) -> Result<voice_ace::MusicRequest, TtsError> {
     let mut sample_params = voice_ace::music::SampleParams::default();
     if let Some(t) = params.temperature {
         sample_params.temperature = t;
@@ -767,7 +777,13 @@ fn params_to_ace_request(params: &MusicRequestParams) -> voice_ace::MusicRequest
     if let Some(r) = params.rep_penalty {
         sample_params.rep_penalty = r;
     }
-    voice_ace::MusicRequest {
+    let quality_profile = params
+        .quality_profile
+        .as_deref()
+        .map(voice_ace::QualityProfile::parse_str)
+        .transpose()
+        .map_err(|e| TtsError::InvalidArgument(e.to_string()))?;
+    Ok(voice_ace::MusicRequest {
         prompt: voice_ace::frontend::SongPrompt {
             caption: params.caption.clone(),
             lyrics: params.lyrics.clone(),
@@ -779,11 +795,12 @@ fn params_to_ace_request(params: &MusicRequestParams) -> voice_ace::MusicRequest
         },
         seed: params.seed,
         sample_params,
+        quality_profile,
         dit_steps: params.dit_steps,
         dit_cache: params.dit_cache,
         loop_depth: params.loop_depth,
         initial_reference_latents: None,
-    }
+    })
 }
 
 #[cfg(any(feature = "ace", test))]
@@ -850,7 +867,7 @@ impl MusicRunner for AceRunnerAdapter {
             }
             Some(ref_lat)
         };
-        let req = params_to_ace_request(params);
+        let req = params_to_ace_request(params)?;
         let mut prog_cb = |p: voice_ace::MusicProgress| {
             let code = match p.stage {
                 voice_ace::MusicStage::EncodingText => MUSIC_STAGE_ENCODING_TEXT,
@@ -889,7 +906,7 @@ impl MusicRunner for AceRunnerAdapter {
         params: &MusicRequestParams,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
-        let req = params_to_ace_request(params);
+        let req = params_to_ace_request(params)?;
         self.0.warmup(&req, cancel)
     }
 

@@ -12,6 +12,7 @@ Bellbird 当前聚焦于 **VoxCPM2 2.0B（48 kHz）**、**Ming 3.0 TTS 0.5B**、
 | **配置化打包 APK** | [APK 打包指南（中文）](BUILD_APK.zh-CN.md) · [APK Build Guide (EN)](BUILD_APK.md) | `scripts/build-apk.py` + `build/profiles/`，默认 Full-NPU 精简打包，支持 `--bundle-prosody` 内嵌导演 |
 | **真机性能与功耗实测** | [真机基准表](BENCHMARKS.md) · [盲测吞字评测手册](BENCHMARK_DESIGN.md) | 小米 15 / 红米 K60 实测数据与 32 句 SenseVoice 零脑补盲测门禁 |
 | **异构 NPU 加速架构** | [异构加速架构](HETEROGENEOUS_ARCHITECTURE.md) | 粗粒度 Stage Trait、ABI v3 契约、`ExecutionProfile`、故障隔离与功耗策略 |
+| **端侧工程 Know-How 与避坑录** | [工程 Know-How 与芯片避坑录](ENGINEERING_KNOWHOW.md) | 移动 GPU/NPU+GPU 双异构反直觉调优、UMA 内存墙检查单与高通 QNN/ORT 私有避坑表 |
 | **配置架构与构建档位** | [配置架构文档](CONFIG_ARCHITECTURE.md) | `soc_registry.toml` 真源、`build/profiles/` 分层配置与运行时 `ExecutionProfile` |
 | **模型容器与打包规范** | [`.qtts` 容器规范](QTTS_FORMAT.md) · [打包器说明](../tools/qtts-packer/README.md) | 设备无关量化权重布局、64 B 对齐零拷贝 `mmap` 与本机 `.repack` 缓存 |
 | **发布与签名流程** | [发布指南](RELEASING.md) | Core APK + 签名 `.bbpack` 发布、`release_catalog.py` 校验与回滚策略 |

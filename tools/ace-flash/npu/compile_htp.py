@@ -88,6 +88,10 @@ def main():
         help="Hexagon HTP architecture bucket from crates/voice-hal/soc_registry.toml",
     )
     parser.add_argument("--opt-mode", default="3", choices=["1", "2", "3"])
+    parser.add_argument(
+        "--vtcm-mb", type=int, default=None,
+        help="Override QNN HTP vtcm_mb in MB (0 omits option; default: from soc_registry.toml).",
+    )
     parser.add_argument("--pair-pf16", type=Path, default=None, help="Optional prefill sibling ONNX to weight-share")
     parser.add_argument("--pair", action="append", default=[], help="Repeatable sibling ONNX in tag=path form")
     args = parser.parse_args()
@@ -97,11 +101,13 @@ def main():
         parser.error("Pass the source ONNX graph")
     ort_qnn_version = version("onnxruntime-qnn")
     target = resolve_target(args.target, ort_qnn_version)
+    resolved_vtcm_mb = htp.resolve_vtcm_mb(target, args.vtcm_mb)
     dst = args.output.resolve()
     dst.mkdir(parents=True, exist_ok=False)
     print(
         f"Target {target.name} ({target.example_socs}), "
-        f"soc_model={target.soc_model}, htp_arch={target.htp_arch}, opt_mode={args.opt_mode}",
+        f"soc_model={target.soc_model}, htp_arch={target.htp_arch}, "
+        f"vtcm_mb={resolved_vtcm_mb}, opt_mode={args.opt_mode}",
         flush=True,
     )
 
@@ -117,7 +123,8 @@ def main():
     jobs = plan_ace_compile_jobs(graph, dst, target, pairs)
     sha = digest(graph)
     htp.execute_jobs(
-        jobs, target, graph.parent, dst, opt_mode=args.opt_mode, intra_threads=2, ir_version=10, write_manifest=False
+        jobs, target, graph.parent, dst, opt_mode=args.opt_mode, intra_threads=2, ir_version=10,
+        vtcm_mb=args.vtcm_mb, write_manifest=False,
     )
 
     ctx = dst / f"{graph.stem}.ctx.onnx" if pairs else jobs[0].outputs[0]
@@ -126,6 +133,7 @@ def main():
         "target": target.name,
         "soc_model": target.soc_model,
         "htp_arch": target.htp_arch,
+        "vtcm_mb": resolved_vtcm_mb,
         "opt_mode": args.opt_mode,
         "source_sha256": sha,
         "context_sha256": digest(ctx),

@@ -34,6 +34,7 @@ struct CliArgs {
     out_dir: PathBuf,
     arch: Option<u16>,
     tokens: Option<usize>,
+    quality_profile: Option<flow::QualityProfile>,
     depth: Option<usize>,
     dit_steps: Option<usize>,
     dit_cache: Option<u32>,
@@ -44,7 +45,8 @@ struct CliArgs {
 fn parse_args(args: &[String]) -> AppResult<CliArgs> {
     let (mut stage, mut manifest, mut compiled_dir, mut replay_ids) = (None, None, None, None);
     let (mut data_dir, mut out_dir) = (PathBuf::from("."), PathBuf::from("."));
-    let (mut arch, mut tokens, mut depth, mut dit_steps, mut dit_cache) = (None, None, None, None, None);
+    let (mut arch, mut tokens, mut quality_profile, mut depth, mut dit_steps, mut dit_cache) =
+        (None, None, None, None, None, None);
     let mut seed = 43u64;
     let mut i = 0;
     while i < args.len() {
@@ -61,6 +63,9 @@ fn parse_args(args: &[String]) -> AppResult<CliArgs> {
             "--out-dir" => out_dir = PathBuf::from(take(&mut i, "--out-dir")?),
             "--arch" => arch = Some(take(&mut i, "--arch")?.parse()?),
             "--tokens" => tokens = Some(take(&mut i, "--tokens")?.parse()?),
+            "--quality-profile" => {
+                quality_profile = Some(flow::QualityProfile::parse_str(take(&mut i, "--quality-profile")?)?);
+            }
             "--depth" => depth = Some(take(&mut i, "--depth")?.parse()?),
             "--dit-steps" => dit_steps = Some(take(&mut i, "--dit-steps")?.parse()?),
             "--dit-cache" => dit_cache = Some(take(&mut i, "--dit-cache")?.parse()?),
@@ -80,7 +85,21 @@ fn parse_args(args: &[String]) -> AppResult<CliArgs> {
             .join("..")
             .join("bundle_manifest.json")
     });
-    Ok(CliArgs { stage, manifest, compiled_dir, data_dir, out_dir, arch, tokens, depth, dit_steps, dit_cache, seed, replay_ids })
+    Ok(CliArgs {
+        stage,
+        manifest,
+        compiled_dir,
+        data_dir,
+        out_dir,
+        arch,
+        tokens,
+        quality_profile,
+        depth,
+        dit_steps,
+        dit_cache,
+        seed,
+        replay_ids,
+    })
 }
 
 struct Runner {
@@ -173,7 +192,17 @@ impl Runner {
             mul(prefix_rows, DIT_HIDDEN_DIM)?,
             mul(add(1, frames)?, DIT_HIDDEN_DIM)?,
         );
-        let (state, steps, cache_mode, t_open) = (packed[..latent_size].to_vec(), self.cfg.dit_steps, self.cfg.dit_cache, wall_ms());
+        let (state, zeros, solver, t_open) = (
+            packed[..latent_size].to_vec(),
+            vec![0.0f32; latent_size],
+            self.cfg.effective_solver()?,
+            wall_ms(),
+        );
+        let has_dit01 = dit_blocks.len() == 4 && dit_blocks[0] == "dit0" && dit_blocks[1] == "dit1";
+        if matches!(solver.cache, flow::FlowCachePolicy::TaylorSeerDit01 { .. }) && !has_dit01 {
+            return Err("TaylorSeer caching requires dit0/dit1/dit2/tail shard layout".into());
+        }
+        let cache_policy = if has_dit01 { &solver.cache } else { &flow::FlowCachePolicy::None {} };
         self.group(&graphs, |model| {
             let t_loaded = wall_ms();
             let base = if split_front {
@@ -183,46 +212,62 @@ impl Runner {
                 Some(b)
             } else { None };
             let (mut step_in, mut dit_in) = (vec![0.0; text_off], vec![0.0; dit_floats]);
-            let (mut cached_mid, mut nfe, mut cached_nfe): (Option<Vec<f32>>, usize, usize) = (None, 0, 0);
-            let mut predict = |x_cur: &[f32], t: f32, allow_cache: bool| -> AppResult<Vec<f32>> {
+            let mut residual_cache = flow::FlowResidualCache::new(cache_policy);
+            let (mut nfe, mut cached_nfe): (usize, usize) = (0, 0);
+            let mut predict = |x_cur: &[f32], t: f32, step: Option<usize>| -> Result<Vec<f32>, voice_contract::TtsError> {
+                let to_err = |e: Box<dyn std::error::Error>| voice_contract::TtsError::Internal(e.to_string());
                 nfe += 1;
-                let h0 = if let Some(ref base_buf) = base {
+                let front_out: Vec<f32>;
+                let block0_in: &[f32] = if let Some(ref base_buf) = base {
                     step_in[..latent_size].copy_from_slice(x_cur);
                     flow::fill_time_embed(&mut step_in[latent_size..text_off], t)?;
                     let delta = model.run("front_step", &step_in, &self.cancel)?;
-                    if delta.len() != delta_len { return Err("front_step size mismatch".into()); }
+                    if delta.len() != delta_len {
+                        return Err(voice_contract::TtsError::InvalidModel("front_step size mismatch".into()));
+                    }
                     dit_in.copy_from_slice(base_buf);
-                    dit_in[t_off..add(t_off, DIT_HIDDEN_DIM)?].copy_from_slice(&delta[..DIT_HIDDEN_DIM]);
+                    let t_end = add(t_off, DIT_HIDDEN_DIM).map_err(to_err)?;
+                    dit_in[t_off..t_end].copy_from_slice(&delta[..DIT_HIDDEN_DIM]);
                     for (d, s) in dit_in[audio_off..dit_floats].iter_mut().zip(&delta[DIT_HIDDEN_DIM..delta_len]) { *d += *s; }
-                    model.run(dit_blocks[0], &dit_in, &self.cancel)?
+                    &dit_in
                 } else {
                     packed[..latent_size].copy_from_slice(x_cur);
                     flow::fill_time_embed(&mut packed[latent_size..text_off], t)?;
-                    let first = model.run("front", &packed, &self.cancel)?;
-                    model.run(dit_blocks[0], &first, &self.cancel)?
+                    front_out = model.run("front", &packed, &self.cancel)?;
+                    &front_out
                 };
-                let mut x = match (cache_mode > 0 && dit_blocks.len() == 4 && dit_blocks[1] == "dit1", allow_cache, &cached_mid) {
-                    (true, true, Some(d)) if d.len() == h0.len() => {
+                let mut x = if has_dit01 {
+                    let (h1, reused) = residual_cache.eval_dit01(
+                        &solver,
+                        block0_in,
+                        t,
+                        step,
+                        |inp| model.run("dit0", inp, &self.cancel),
+                        |inp| model.run("dit1", inp, &self.cancel),
+                    )?;
+                    if reused {
                         cached_nfe += 1;
-                        h0.into_iter().zip(d).map(|(a, b)| a + b).collect()
                     }
-                    (true, _, _) => {
-                        let h1 = model.run("dit1", &h0, &self.cancel)?;
-                        if h1.len() != h0.len() { return Err("dit1 residual shape mismatch".into()); }
-                        cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                        h1
-                    }
-                    (false, _, _) => model.run(dit_blocks[1], &h0, &self.cancel)?,
+                    h1
+                } else {
+                    let h0 = model.run(dit_blocks[0], block0_in, &self.cancel)?;
+                    model.run(dit_blocks[1], &h0, &self.cancel)?
                 };
                 for id in &dit_blocks[2..] { x = model.run(id, &x, &self.cancel)?; }
-                if x.len() != latent_size { return Err("bad velocity size".into()); }
+                if x.len() != latent_size {
+                    return Err(voice_contract::TtsError::InvalidModel("bad velocity size".into()));
+                }
                 Ok(x)
             };
-            let result = ab3_steps_cached(state, steps, cache_mode, &mut predict)?;
+            let result = flow::solve_window_ab3(&state, &zeros, &[], frames, frames, 0, &solver, &mut predict)?;
             let infer_ms = wall_ms() - t_loaded;
             println!(
-                "flow frames={frames} dit_seq={dit_seq} steps={steps} cache={cache_mode} nfe={nfe} cached_mid={cached_nfe} load_ms={:.1} infer_ms={infer_ms:.1} flow_rtf={:.3}",
-                t_loaded - t_open, (infer_ms / 1000.0) / (frames as f64 / 25.0),
+                "flow frames={frames} dit_seq={dit_seq} steps={} cache={} rk2={} nfe={nfe} cached_mid={cached_nfe} load_ms={:.1} infer_ms={infer_ms:.1} flow_rtf={:.3}",
+                solver.steps,
+                cache_policy_label(&solver.cache),
+                solver.use_rk2,
+                t_loaded - t_open,
+                (infer_ms / 1000.0) / (frames as f64 / 25.0),
             );
             Ok(save_f32(&self.out_dir.join("latent.out"), &result)?)
         })
@@ -265,36 +310,11 @@ impl Runner {
     }
 }
 
-/// Fixed uniform-step (`dt = 1.0 / steps`) single-window AB2/AB3 solver dedicated to the
-/// offline benchmark runner (`Runner::flow`). Production multi-window rendering uses
-/// [`voice_ace::flow::solve_window_ab3`] with f64 Gauss-Legendre Adams-Bashforth weights.
-fn ab3_steps_cached(
-    mut x: Vec<f32>,
-    steps: usize,
-    cache_mode: u32,
-    predict: &mut impl FnMut(&[f32], f32, bool) -> AppResult<Vec<f32>>,
-) -> AppResult<Vec<f32>> {
-    let (mut last, mut older, dt) = (Vec::new(), Vec::new(), 1.0 / (steps as f32));
-    for step in 0..steps {
-        let t = 1.0 - (step as f32) * dt;
-        let allow_cache = flow::should_reuse_cached_mid(cache_mode, step, steps);
-        let v = predict(&x, t, allow_cache)?;
-        if v.len() != x.len() { return Err("velocity length mismatch".into()); }
-        if step == 0 {
-            let mid: Vec<_> = x.iter().zip(&v).map(|(a, b)| a - b * (dt * 0.5)).collect();
-            let slope = predict(&mid, t - dt * 0.5, false)?;
-            if slope.len() != x.len() { return Err("midpoint slope length mismatch".into()); }
-            for (a, s) in x.iter_mut().zip(slope) { *a -= s * dt; }
-        } else {
-            for j in 0..x.len() {
-                let s = if step == 1 { (3.0 * v[j] - last[j]) / 2.0 } else { (23.0 * v[j] - 16.0 * last[j] + 5.0 * older[j]) / 12.0 };
-                x[j] -= s * dt;
-            }
-        }
-        older = last;
-        last = v;
+fn cache_policy_label(policy: &flow::FlowCachePolicy) -> &'static str {
+    match policy {
+        flow::FlowCachePolicy::None {} => "none",
+        flow::FlowCachePolicy::TaylorSeerDit01 { .. } => "taylor_seer_dit01",
     }
-    Ok(x)
 }
 
 fn plan_song_modes<'a>(stage: &'a str, cfg: &AceConfig, replay_ids: Option<&Path>) -> AppResult<Vec<&'a str>> {
@@ -316,9 +336,7 @@ fn main() -> AppResult<()> {
     let mut cfg = AceConfig::from_manifest_path(&args.manifest)?;
     if let Some(a) = args.arch { cfg.target = format!("v{a}"); }
     if let Some(t) = args.tokens { cfg.tokens = t; }
-    if let Some(d) = args.depth { cfg.loop_depth = d; }
-    if let Some(s) = args.dit_steps { cfg.dit_steps = s; }
-    if let Some(c) = args.dit_cache { cfg.dit_cache = c; }
+    cfg.apply_profile_and_overrides(args.quality_profile, args.depth, args.dit_steps, args.dit_cache)?;
     cfg.validate()?;
     let modes = plan_song_modes(&args.stage, &cfg, args.replay_ids.as_deref())?;
     let target_arch = cfg.target_arch()?;
@@ -373,24 +391,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ab3_integrates_fails_fast_and_marks_cache_steps() {
-        let mut passes = 0;
-        let y = ab3_steps_cached(vec![1.0, -1.0], 15, 0, &mut |_, _, _| { passes += 1; Ok(vec![0.75, -0.5]) }).unwrap();
-        assert_eq!(passes, 16);
-        assert!((y[0] - 0.25).abs() < 1e-5 && (y[1] + 0.5).abs() < 1e-5);
-
-        // Non-constant linear velocity v(t) = 2*(1 - t): exact integral over [0, 1] is 1.0.
-        let y_lin = ab3_steps_cached(vec![1.0], 8, 0, &mut |_, t, _| Ok(vec![2.0 * (1.0 - t)])).unwrap();
-        assert!((y_lin[0] - 0.0).abs() < 1e-5, "got {}", y_lin[0]);
-        assert!(ab3_steps_cached(vec![1.0, 2.0], 4, 0, &mut |_, _, _| Ok(vec![0.0])).is_err());
-
-        let mut fail_passes = 0;
-        assert!(ab3_steps_cached(vec![1.0], 15, 0, &mut |_, _, _| { fail_passes += 1; Err("interrupted".into()) }).is_err());
-        assert_eq!(fail_passes, 1);
-
-        let mut flags = Vec::new();
-        ab3_steps_cached(vec![0.0], 6, 1, &mut |_, _, allow| { flags.push(allow); Ok(vec![0.0]) }).unwrap();
-        assert_eq!(flags, vec![false, false, false, false, true, false, false]);
+    fn parse_args_supports_quality_profile_flag() {
+        let a = parse_args(&[
+            "flow".into(),
+            "--quality-profile".into(),
+            "fast".into(),
+            "--dit-steps".into(),
+            "7".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.quality_profile, Some(flow::QualityProfile::Fast));
+        assert_eq!(a.dit_steps, Some(7));
+        assert!(parse_args(&["flow".into(), "--quality-profile".into(), "ultra".into()]).is_err());
     }
 
     #[test]

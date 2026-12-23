@@ -308,12 +308,59 @@ int32_t run_recurrent_stateful(
         auto* gdn_in_buf = (g_in != nullptr) ? &bank.gdn_stage_buf : &slot.gdn_buf[cur];
         auto* k_in_buf = &slot.k_buf;
         auto* v_in_buf = &slot.v_buf;
-        if (is_reset && g_in != nullptr && slot.valid_len > 0u) {
+        const uint32_t prev_valid_len = slot.valid_len;
+        if (is_reset && g_in != nullptr && prev_valid_len > 0u) {
             if (bank.zero_kv_buf.empty()) {
                 bank.zero_kv_buf.assign_zero(bank.shared_alloc, kv_elems);
             }
             k_in_buf = &bank.zero_kv_buf;
             v_in_buf = &bank.zero_kv_buf;
+        }
+        struct RecurrentKvTailGuard {
+            uint16_t* k_buf = nullptr;
+            uint16_t* v_buf = nullptr;
+            const uint16_t* k_backup = nullptr;
+            const uint16_t* v_backup = nullptr;
+            size_t kv_heads = 0u;
+            size_t max_seq = 0u;
+            size_t head_dim = 0u;
+            uint32_t pos = 0u;
+            uint32_t valid_len = 0u;
+            bool active = false;
+            RecurrentKvTailGuard() = default;
+            RecurrentKvTailGuard(const RecurrentKvTailGuard&) = delete;
+            RecurrentKvTailGuard& operator=(const RecurrentKvTailGuard&) = delete;
+            void activate(
+                uint16_t* kb, uint16_t* vb,
+                const uint16_t* kbk, const uint16_t* vbk,
+                size_t heads, size_t cap, size_t hd, uint32_t p, uint32_t vlen
+            ) noexcept {
+                k_buf = kb; v_buf = vb; k_backup = kbk; v_backup = vbk;
+                kv_heads = heads; max_seq = cap; head_dim = hd; pos = p; valid_len = vlen;
+                active = true;
+            }
+            void commit() noexcept { active = false; }
+            ~RecurrentKvTailGuard() noexcept {
+                if (active) {
+                    voice_qnn::restore_recurrent_kv_tail_u16(
+                        k_buf, v_buf, k_backup, v_backup,
+                        kv_heads, max_seq, head_dim, pos, valid_len);
+                }
+            }
+        } kv_tail_guard;
+        if (!is_reset && g_in != nullptr && pos < prev_valid_len) {
+            if (!voice_qnn::save_and_zero_recurrent_kv_tail_u16(
+                    slot.k_buf.data(), slot.v_buf.data(),
+                    &bank.k_tail_backup, &bank.v_tail_backup,
+                    spec.kv_heads, spec.max_seq, spec.head_dim, pos, prev_valid_len)) {
+                return set_handle_error(
+                    h, VOICE_ACCEL_ERR_INVALID,
+                    "voice_accel_run_v3(" + h->subgraph_id + "): invalid recurrent KV rewind range");
+            }
+            kv_tail_guard.activate(
+                slot.k_buf.data(), slot.v_buf.data(),
+                bank.k_tail_backup.data(), bank.v_tail_backup.data(),
+                spec.kv_heads, spec.max_seq, spec.head_dim, pos, prev_valid_len);
         }
 
         const std::array<int64_t, 2> sh_h{static_cast<int64_t>(n), static_cast<int64_t>(spec.hidden_dim)};
@@ -396,6 +443,7 @@ int32_t run_recurrent_stateful(
         if (trace_out_req) convert_f16_to_f32(bank.trace_out_buf.data(), trace_out_req->data, tr_elems);
         if (gdn_out_req) convert_f16_to_f32(slot.gdn_buf[nxt].data(), gdn_out_req->data, gdn_elems);
 
+        kv_tail_guard.commit();
         if (is_reset && g_in != nullptr) {
             slot.k_buf.zero();
             slot.v_buf.zero();

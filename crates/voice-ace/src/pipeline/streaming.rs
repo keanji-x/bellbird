@@ -1,0 +1,756 @@
+//! Intra-song and monolithic streaming orchestration with shared GPU drain/abort lifecycle.
+
+use std::{
+    cell::{Cell, RefCell},
+    sync::{mpsc, Arc},
+    thread::{Scope, ScopedJoinHandle},
+    time::Duration,
+};
+use voice_contract::{CancelToken, TtsError};
+use voice_runtime::LoadedModel;
+use crate::{
+    assets::AceAssets,
+    audio::{LatentDecoder, ACE_CHANNELS, ACE_SAMPLE_RATE, ACE_SAMPLES_PER_LATENT},
+    config::{DIT_HIDDEN_DIM, LATENT_DIM, TIME_ROWS},
+    dspark::DSPARK_BLOCK_SIZE,
+    dspark_flash,
+    frontend::prepare_song,
+    invalid, wall_ms,
+};
+use super::{
+    flow,
+    gpu_gate::{run_gpu_decode_worker, GpuDecodeGate, LatentStreamMsg},
+    music,
+    residency::{NpuGroupSlot, NpuStageGuard, PipelineReentrantGuard},
+    text_cache::{choose_flow_group, resolve_effective_reference},
+    AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings,
+    ROLLING_REDO_FRAMES,
+};
+
+struct GpuDrainBridge<'scope, 'a> {
+    // Implicit unwind drop order: close `pcm_rx` first to unblock any stalled `pcm_tx.send`,
+    // then close `lat_tx` so `lat_rx.recv` exits cleanly, before `gpu_handle` drops.
+    pcm_rx: Option<mpsc::Receiver<Result<Vec<f32>, TtsError>>>,
+    lat_tx: Option<mpsc::SyncSender<LatentStreamMsg>>,
+    gpu_handle: Option<ScopedJoinHandle<'scope, f64>>,
+    emitted: Cell<usize>,
+    cancel: &'a CancelToken,
+}
+
+impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
+    fn spawn(
+        scope: &'scope Scope<'scope, '_>,
+        decoder: Arc<dyn LatentDecoder>,
+        gpu_gate: Arc<GpuDecodeGate>,
+        gpu_ticket: u64,
+        assets: Arc<AceAssets>,
+        cancel: &'a CancelToken,
+    ) -> Self {
+        let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
+        let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+        let worker_cancel = cancel.clone();
+        let local_cancel = CancelToken::new();
+        let gpu_handle = scope.spawn(move || -> f64 {
+            run_gpu_decode_worker(
+                lat_rx,
+                pcm_tx,
+                decoder,
+                gpu_gate,
+                gpu_ticket,
+                worker_cancel,
+                local_cancel,
+                |f, dst| assets.silence_latent_row(f, dst),
+            )
+        });
+        Self {
+            lat_tx: Some(lat_tx),
+            pcm_rx: Some(pcm_rx),
+            gpu_handle: Some(gpu_handle),
+            emitted: Cell::new(0usize),
+            cancel,
+        }
+    }
+
+    fn emit_item(
+        &self,
+        item: Result<Vec<f32>, TtsError>,
+        total_samples: usize,
+        on_prog: &mut dyn FnMut(MusicProgress),
+        on_pcm: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        let chunk = item?;
+        if self.cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        on_pcm(&chunk);
+        let next_emitted = self.emitted.get() + chunk.len();
+        self.emitted.set(next_emitted);
+        if self.cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        on_prog(MusicProgress { stage: MusicStage::DecodingAudio, current: next_emitted, total: total_samples });
+        Ok(())
+    }
+
+    fn drain_ready(
+        &self,
+        total_samples: usize,
+        on_prog: &mut dyn FnMut(MusicProgress),
+        on_pcm: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        if let Some(rx) = self.pcm_rx.as_ref() {
+            while let Ok(item) = rx.try_recv() {
+                self.emit_item(item, total_samples, on_prog, on_pcm)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_latent_msg(
+        &self,
+        mut pending: Option<LatentStreamMsg>,
+        total_samples: usize,
+        on_prog: &mut dyn FnMut(MusicProgress),
+        on_pcm: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        let rx = self.pcm_rx.as_ref().ok_or_else(|| TtsError::Internal("PCM channel closed".into()))?;
+        let tx = self.lat_tx.as_ref().ok_or_else(|| TtsError::Internal("latent channel closed".into()))?;
+        while let Some(msg) = pending.take() {
+            if self.cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+            self.drain_ready(total_samples, on_prog, on_pcm)?;
+            match tx.try_send(msg) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    pending = Some(returned);
+                    match rx.recv_timeout(Duration::from_millis(2)) {
+                        Ok(item) => self.emit_item(item, total_samples, on_prog, on_pcm)?,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(if self.cancel.is_cancelled() {
+                                TtsError::Cancelled
+                            } else {
+                                TtsError::Internal("GPU decoder thread disconnected".into())
+                            });
+                        }
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.drain_ready(total_samples, on_prog, on_pcm)?;
+                    return Err(if self.cancel.is_cancelled() {
+                        TtsError::Cancelled
+                    } else {
+                        TtsError::Internal("GPU decoder thread disconnected".into())
+                    });
+                }
+            }
+        }
+        self.drain_ready(total_samples, on_prog, on_pcm)?;
+        Ok(())
+    }
+
+    fn close_latents(&mut self) {
+        drop(self.lat_tx.take());
+    }
+
+    /// Abort the background GPU worker preserving exact teardown order:
+    /// close `lat_tx` -> release `npu_guard` -> drop `pcm_rx` -> join worker thread.
+    fn abort_worker(mut self, npu_guard: &mut Option<NpuStageGuard<'_>>) {
+        drop(self.lat_tx.take());
+        drop(npu_guard.take());
+        drop(self.pcm_rx.take());
+        if let Some(handle) = self.gpu_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Close `lat_tx`, invoke `on_npu_released` while `npu_guard` is still held, release
+    /// `npu_guard`, drain remaining PCM chunks, join the GPU worker, and validate sample count.
+    fn finish_gpu_drain(
+        mut self,
+        npu_guard: &mut Option<NpuStageGuard<'_>>,
+        latents: &[f32],
+        target_samples: usize,
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+    ) -> Result<(usize, f64), TtsError> {
+        // `self.resident` is already unlocked; notify listener before releasing `npu_guard`
+        // so any waiter awakened by drop(npu_guard) observes published anchors and reuses
+        // resident NPU sessions in 0 ms.
+        drop(self.lat_tx.take());
+        if !self.cancel.is_cancelled() {
+            on_npu_released(latents);
+        }
+        drop(npu_guard.take());
+
+        let mut drain_err: Option<TtsError> = None;
+        if let Some(rx) = self.pcm_rx.as_ref() {
+            while let Ok(item) = rx.recv() {
+                if let Err(err) = self.emit_item(item, target_samples, on_progress, on_pcm_chunk) {
+                    drain_err = Some(err);
+                    break;
+                }
+            }
+        }
+        drop(self.pcm_rx.take());
+        let worker_decode_ms = self
+            .gpu_handle
+            .take()
+            .ok_or_else(|| TtsError::Internal("GPU decoder thread handle missing".into()))?
+            .join()
+            .map_err(|_| TtsError::Internal("GPU decoder thread panicked".into()))?;
+        if let Some(err) = drain_err {
+            return Err(err);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        let emitted_samples = self.emitted.get();
+        if emitted_samples != target_samples {
+            return Err(invalid(format!(
+                "decoded sample count mismatch: emitted {emitted_samples} != expected {target_samples}"
+            )));
+        }
+        Ok((emitted_samples, worker_decode_ms))
+    }
+}
+
+impl AceMusicPipeline {
+    #[allow(clippy::too_many_arguments)]
+    fn start_dspark_session_cached<'a>(
+        &'a self,
+        lm_flash: &'a Arc<crate::Flash>,
+        cfg: &'a crate::config::AceConfig,
+        markov: &crate::dspark::MarkovHead,
+        lm_prefix_ids: &[u32],
+        target_frames: usize,
+        seed: u64,
+        sample_params: crate::music::SampleParams,
+        cancel: &CancelToken,
+    ) -> Result<(dspark_flash::FlashDsparkBackend<'a>, crate::dspark::DsparkSession), TtsError> {
+        let prefill_key = dspark_flash::PrefixPrefillKey::from_run(cfg, &self.assets, lm_prefix_ids);
+        let mut cache_slot = self.take_lm_prefix_cache(lm_flash, &prefill_key);
+        let start_res = dspark_flash::start_dspark_flash_session_with_cache(
+            lm_flash,
+            &self.assets,
+            cfg,
+            markov,
+            lm_prefix_ids,
+            target_frames,
+            seed,
+            sample_params,
+            &mut cache_slot,
+            cancel,
+        );
+        match start_res {
+            Ok((backend, session, _cache_hit)) => {
+                self.restore_lm_prefix_cache(lm_flash, cache_slot);
+                Ok((backend, session))
+            }
+            Err(err) => {
+                if matches!(err, TtsError::Cancelled) && lm_flash.is_healthy() {
+                    self.restore_lm_prefix_cache(lm_flash, cache_slot);
+                } else {
+                    drop(cache_slot);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn generate_streaming_inner(
+        &self, req: &MusicRequest, cancel: &CancelToken,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        let _reentrant = PipelineReentrantGuard::enter(self)?;
+        let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
+        let gpu_ticket = self.gpu_gate.allocate_ticket();
+        let resolved_reference = resolve_reference();
+        let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
+        req.sample_params.validate()?;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
+        let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
+        let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
+        // Stage 1: EncodingText with 4-entry LRU cache (lyrics0/1 then prompt0/1 on miss).
+        let ((prompt_proj, lyrics_proj), text_ms) =
+            self.ensure_text_cond(&cfg, &prepared, cancel, on_progress)?;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+
+        // Stage 2 + 3: Fail fast if dspark is declared without Markov blob.
+        let use_dspark = cfg.dspark.is_some()
+            && prepared.lm_prefix_ids.len().checked_add(DSPARK_BLOCK_SIZE).is_some_and(|n| n <= cfg.capacity);
+        let markov_opt = if cfg.dspark.is_some() {
+            Some(
+                self.assets
+                    .dspark_markov()
+                    .ok_or_else(|| invalid("bundle declares dspark but .qtts is missing ace.dspark.markov_blob"))?,
+            )
+        } else {
+            None
+        };
+        let samples_per_latent_f32 = ACE_SAMPLES_PER_LATENT
+            .checked_mul(ACE_CHANNELS)
+            .ok_or_else(|| invalid("samples_per_latent overflow"))?;
+
+        // Fast path: Intra-song multi-window streaming LM <-> DiT when dual residency holds.
+        let can_stream_intra_song = use_dspark
+            && prepared.target_frames > cfg.frames
+            && cfg.varlen
+            && self.resident.lock().map(|g| g.dual_residency_enabled).unwrap_or(false);
+
+        if can_stream_intra_song {
+            let markov = markov_opt.expect("markov checked when dspark is enabled");
+            let (_use_short_dit, flow_shards, flow_frames, dit_seq, eff_text_budget) =
+                choose_flow_group(&cfg, p_len, l_len, None, resolved_reference.as_deref());
+            let flow_shard_refs = flow_shards.as_refs();
+            if let Some((lm_flash, flow_flash)) = self.ensure_dual_resident_unlocked(
+                &cfg, &dspark_flash::DSPARK_SHARD_IDS, &flow_shard_refs, cancel,
+            )? {
+                let pad_left = eff_text_budget - (p_len + l_len);
+                let max_overlap = flow::window_overlap(flow_frames);
+                let redo_cap = max_overlap.min(ROLLING_REDO_FRAMES);
+                let t_lm_start = wall_ms();
+                struct IntraStreamOut {
+                    music_tokens: Vec<usize>,
+                    latents: Vec<f32>,
+                    emitted_samples: usize,
+                    lm_ms: f64,
+                    flow_ms: f64,
+                    decode_ms: f64,
+                }
+                let stream_res = std::thread::scope(|scope| -> Result<IntraStreamOut, TtsError> {
+                    let bridge = GpuDrainBridge::spawn(
+                        scope, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel,
+                    );
+                    let target_samples_cell = Cell::new(prepared.target_frames.saturating_mul(samples_per_latent_f32));
+
+                    if let Err(err) = flow_flash.verify_bound_assets(&cfg, &self.assets) {
+                        if !matches!(err, TtsError::Cancelled) || !flow_flash.is_healthy() {
+                            self.evict_slot_and_unhealthy_other(NpuGroupSlot::Flow, &flow_flash);
+                        }
+                        bridge.abort_worker(&mut npu_guard);
+                        return Err(err);
+                    }
+
+                    let start_res = self.start_dspark_session_cached(
+                        &lm_flash, &cfg, markov, &prepared.lm_prefix_ids,
+                        prepared.target_frames, req.seed, req.sample_params, cancel,
+                    );
+                    let (mut lm_backend, mut lm_session) = match start_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            if !matches!(err, TtsError::Cancelled) || !lm_flash.is_healthy() {
+                                self.evict_slot_and_unhealthy_other(NpuGroupSlot::Lm, &lm_flash);
+                            }
+                            bridge.abort_worker(&mut npu_guard);
+                            return Err(err);
+                        }
+                    };
+                    let mut lm_ms_acc = (wall_ms() - t_lm_start).max(0.0);
+                    let mut flow_ms_acc = 0.0f64;
+
+                    let count_remaining_windows = |from_rendered: usize, target: usize| -> usize {
+                        let mut r = from_rendered;
+                        let mut w = 0usize;
+                        while r < target {
+                            r = (r - r.min(max_overlap) + flow_frames).min(target);
+                            w += 1;
+                        }
+                        w
+                    };
+                    // Tentative rolling ref length (bounded against target_frames) solely to pick Window 1's LM target.
+                    let tentative_ref = resolve_effective_reference(
+                        resolved_reference.as_deref(),
+                        prepared.target_frames,
+                        flow_frames,
+                        redo_cap,
+                    )
+                    .map(|(_, f)| f)
+                    .unwrap_or(0);
+                    let tentative_ov = tentative_ref.min(max_overlap);
+                    let first_want_end = (tentative_ref - tentative_ov + flow_frames).min(prepared.target_frames);
+                    // For oversized public refs (e.g. ref=255), ensure LM reaches 2 * tentative_ref (or EOS)
+                    // before resolving skip_frames so intra-song streaming matches monolithic parity.
+                    let first_lm_target = first_want_end
+                        .max(tentative_ref.saturating_mul(2))
+                        .min(prepared.target_frames);
+                    let est_windows = count_remaining_windows(tentative_ref, prepared.target_frames);
+                    let nfe_per_window = match cfg.effective_solver().and_then(|s| s.nfe_per_window()) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            drop(lm_backend);
+                            bridge.abort_worker(&mut npu_guard);
+                            return Err(err);
+                        }
+                    };
+                    let total_nfe_steps = match est_windows.checked_mul(nfe_per_window) {
+                        Some(v) => v,
+                        None => {
+                            drop(lm_backend);
+                            bridge.abort_worker(&mut npu_guard);
+                            return Err(invalid("total_nfe_steps overflow"));
+                        }
+                    };
+                    let mut done_nfe_steps = 0usize;
+                    let mut ctx = flow::FlowWindowCtx {
+                        model: &flow_flash,
+                        assets: &self.assets,
+                        cfg: &cfg,
+                        shards: &flow_shards,
+                        prompt_proj: &prompt_proj,
+                        lyrics_proj: &lyrics_proj,
+                        frames: flow_frames,
+                        dit_seq,
+                        pad_left,
+                        seed: req.seed,
+                        total_nfe_steps,
+                    };
+                    let step_in_len = (flow_frames + TIME_ROWS).checked_mul(LATENT_DIM).ok_or_else(|| invalid("step_in overflow"))?;
+                    let dit_in_len = dit_seq.checked_mul(DIT_HIDDEN_DIM).ok_or_else(|| invalid("dit_in overflow"))?;
+                    let mut step_in = vec![0.0f32; step_in_len];
+                    let mut dit_in = vec![0.0f32; dit_in_len];
+                    let mut retained: Vec<f32> = Vec::with_capacity(prepared.target_frames.saturating_mul(LATENT_DIM));
+                    let mut rendered = 0usize;
+                    let mut skip_frames = 0usize;
+                    let mut initial_skip_samples = 0usize;
+                    let mut initial_skip_sent = false;
+                    let mut first_window = true;
+                    let mut lm_done = lm_session.is_finished();
+                    let mut loop_err: Option<TtsError> = None;
+
+                    loop {
+                        if cancel.is_cancelled() {
+                            loop_err = Some(TtsError::Cancelled);
+                            break;
+                        }
+                        let want_end = if first_window {
+                            first_lm_target
+                        } else {
+                            let ov = rendered.min(max_overlap);
+                            (rendered - ov + flow_frames).min(prepared.target_frames)
+                        };
+                        if !lm_done {
+                            let t_w = wall_ms();
+                            let prog_cell = RefCell::new(&mut *on_progress);
+                            let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                            let mut lm_prog = |cur, tot| {
+                                (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                            };
+                            let mut lm_step = || -> Result<(), TtsError> {
+                                bridge.drain_ready(target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())
+                            };
+                            match lm_session.step_until(&mut lm_backend, markov, want_end, req.sample_params, Some(&mut lm_prog), Some(&mut lm_step), cancel) {
+                                Ok(done) => lm_done = done,
+                                Err(err) => { loop_err = Some(err); break; }
+                            }
+                            lm_ms_acc += (wall_ms() - t_w).max(0.0);
+                            let drain_res = bridge.drain_ready(
+                                target_samples_cell.get(),
+                                *prog_cell.borrow_mut(),
+                                *pcm_cell.borrow_mut(),
+                            );
+                            if let Err(err) = drain_res {
+                                loop_err = Some(err);
+                                break;
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            loop_err = Some(TtsError::Cancelled);
+                            break;
+                        }
+                        let lm_tokens = lm_session.tokens();
+                        if first_window {
+                            if lm_tokens.len() < 2 {
+                                loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
+                                break;
+                            }
+                            // P2 #1: Bound actual rolling ref against lm_tokens.len() (NOT target_frames)
+                            // so keep_frames <= final_tokens / 2 even on oversized ref + early EOS.
+                            if let Some((ref_slice, ref_frames)) = resolve_effective_reference(
+                                resolved_reference.as_deref(),
+                                lm_tokens.len(),
+                                flow_frames,
+                                redo_cap,
+                            ) {
+                                retained.extend_from_slice(ref_slice);
+                                rendered = ref_frames;
+                                skip_frames = ref_frames;
+                            }
+                            initial_skip_samples = skip_frames.saturating_mul(samples_per_latent_f32);
+                            let est_total = if lm_done { lm_tokens.len() } else { prepared.target_frames };
+                            target_samples_cell.set(est_total.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            if lm_done {
+                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_tokens.len()) * nfe_per_window;
+                            } else if rendered != tentative_ref {
+                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, prepared.target_frames) * nfe_per_window;
+                            }
+                            on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: ctx.total_nfe_steps });
+                        } else if lm_done {
+                            target_samples_cell.set(lm_tokens.len().saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            // P2 #2: EOS at exact window boundary (0 new tokens) -> skip redundant DiT render.
+                            if lm_tokens.len() <= rendered {
+                                ctx.total_nfe_steps = done_nfe_steps.max(1);
+                                on_progress(MusicProgress {
+                                    stage: MusicStage::RenderingFlow,
+                                    current: done_nfe_steps,
+                                    total: ctx.total_nfe_steps,
+                                });
+                                let skip_opt = if !initial_skip_sent {
+                                    Some(initial_skip_samples)
+                                } else {
+                                    None
+                                };
+                                if let Err(err) = bridge.send_latent_msg(
+                                    Some((retained[..lm_tokens.len() * LATENT_DIM].to_vec(), true, skip_opt)),
+                                    target_samples_cell.get(),
+                                    &mut *on_progress, &mut *on_pcm_chunk,
+                                ) {
+                                    loop_err = Some(err);
+                                }
+                                break;
+                            }
+                            ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_tokens.len()) * nfe_per_window;
+                        }
+
+                        // Exact same window geometry as flow.rs for BOTH Window 1 and subsequent windows.
+                        let overlap = rendered.min(max_overlap);
+                        let start = rendered - overlap;
+                        let end = (start + flow_frames).min(lm_tokens.len());
+                        let redo = overlap.min(16);
+                        let t_f = wall_ms();
+                        let prog_cell = RefCell::new(&mut *on_progress);
+                        let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                        let mut flow_prog = |cur, tot| {
+                            (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
+                        };
+                        let mut flow_step = || -> Result<(), TtsError> {
+                            bridge.drain_ready(target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())
+                        };
+                        let mut scratch = flow::FlowScratch {
+                            step_in: &mut step_in,
+                            dit_in: &mut dit_in,
+                            done_nfe_steps: &mut done_nfe_steps,
+                        };
+                        let mut callbacks = flow::FlowCallbacks {
+                            on_progress: Some(&mut flow_prog),
+                            on_step: Some(&mut flow_step),
+                        };
+                        let win_lat = match flow::render_flow_window(
+                            &ctx,
+                            &lm_tokens[start..end],
+                            &retained[start * LATENT_DIM..],
+                            redo,
+                            &mut scratch,
+                            &mut callbacks,
+                            cancel,
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => { loop_err = Some(err); break; }
+                        };
+                        flow_ms_acc += (wall_ms() - t_f).max(0.0);
+                        retained.truncate(start * LATENT_DIM);
+                        retained.extend_from_slice(&win_lat);
+                        rendered = end;
+                        first_window = false;
+                        let is_final = lm_done && end == lm_tokens.len();
+                        let finalized_frames = if is_final { lm_tokens.len() } else { end.saturating_sub(16) };
+                        if is_final || finalized_frames > 0 {
+                            let skip_opt = if !initial_skip_sent {
+                                initial_skip_sent = true;
+                                Some(initial_skip_samples)
+                            } else {
+                                None
+                            };
+                            if let Err(err) = bridge.send_latent_msg(
+                                Some((retained[..finalized_frames * LATENT_DIM].to_vec(), is_final, skip_opt)),
+                                target_samples_cell.get(),
+                                *prog_cell.borrow_mut(), *pcm_cell.borrow_mut(),
+                            ) {
+                                loop_err = Some(err);
+                                break;
+                            }
+                        }
+                        if is_final {
+                            break;
+                        }
+                    }
+
+                    drop(lm_backend);
+                    // Evict any slot that hit a non-Cancelled error or became unhealthy.
+                    // Clean cancellation preserves healthy resident LM/Flow sessions for reuse.
+                    let non_cancel_err = loop_err.as_ref().is_some_and(|e| !matches!(e, TtsError::Cancelled));
+                    if non_cancel_err || !lm_flash.is_healthy() {
+                        self.evict_slot_if_same(NpuGroupSlot::Lm, &lm_flash);
+                    }
+                    if non_cancel_err || !flow_flash.is_healthy() {
+                        self.evict_slot_if_same(NpuGroupSlot::Flow, &flow_flash);
+                    }
+                    if let Some(err) = loop_err {
+                        bridge.abort_worker(&mut npu_guard);
+                        return Err(err);
+                    }
+                    let music_tokens = lm_session.into_result().tokens;
+                    retained.truncate(music_tokens.len() * LATENT_DIM);
+                    let final_target_samples = music_tokens
+                        .len()
+                        .checked_sub(skip_frames)
+                        .and_then(|n| n.checked_mul(samples_per_latent_f32))
+                        .ok_or_else(|| invalid("target_samples overflow"))?;
+
+                    let (emitted_samples, worker_decode_ms) = bridge.finish_gpu_drain(
+                        &mut npu_guard,
+                        &retained,
+                        final_target_samples,
+                        on_npu_released,
+                        on_progress,
+                        on_pcm_chunk,
+                    )?;
+                    Ok(IntraStreamOut {
+                        music_tokens,
+                        latents: retained,
+                        emitted_samples,
+                        lm_ms: lm_ms_acc,
+                        flow_ms: flow_ms_acc,
+                        decode_ms: worker_decode_ms,
+                    })
+                })?;
+
+                let timings = StageTimings {
+                    text_ms,
+                    lm_ms: stream_res.lm_ms,
+                    flow_ms: stream_res.flow_ms,
+                    decode_ms: stream_res.decode_ms,
+                    total_ms: wall_ms() - t_total,
+                };
+                return Ok(GeneratedSongInfo {
+                    sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: stream_res.music_tokens.len(),
+                    total_samples: stream_res.emitted_samples, music_tokens: stream_res.music_tokens,
+                    latents: stream_res.latents, timings, resolved_language: prepared.resolved_language,
+                });
+            }
+            // Dual residency fell back to single-group: run monolithic LM-then-DiT.
+        }
+
+        // Monolithic path: Stage 2 (ComposingLm) then Stage 3 (RenderingFlow || DecodingAudio).
+        let t_lm = wall_ms();
+        let music_tokens = if use_dspark {
+            let markov = markov_opt.expect("markov checked when dspark is enabled");
+            self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, cancel, |m| {
+                let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                let (mut backend, mut session) = self.start_dspark_session_cached(
+                    m, &cfg, markov, &prepared.lm_prefix_ids,
+                    prepared.target_frames, req.seed, req.sample_params, cancel,
+                )?;
+                let _ = session.step_until(&mut backend, markov, prepared.target_frames, req.sample_params, Some(&mut lm_prog), None, cancel)?;
+                Ok(session.into_result())
+            })?.tokens
+        } else {
+            self.clear_lm_prefix_cache();
+            self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), cancel, |m| {
+                let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+            })?
+        };
+        let lm_ms = wall_ms() - t_lm;
+        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
+
+        // Stage 3: RenderingFlow (NPU) || DecodingAudio (GPU Vulkan 48 kHz Stereo iSTFT).
+        let (use_short_dit, flow_shards, flow_frames, _dit_seq, _eff_text_budget) =
+            choose_flow_group(&cfg, p_len, l_len, Some(music_tokens.len()), resolved_reference.as_deref());
+        let flow_shard_refs = flow_shards.as_refs();
+        let redo_frames = flow::window_overlap(flow_frames).min(ROLLING_REDO_FRAMES);
+        let (effective_ref, skip_frames) = match resolve_effective_reference(
+            resolved_reference.as_deref(),
+            music_tokens.len(),
+            flow_frames,
+            redo_frames,
+        ) {
+            Some((slice, frames)) => (Some(slice), frames),
+            None => (None, 0),
+        };
+        let initial_skip_samples = skip_frames
+            .checked_mul(samples_per_latent_f32)
+            .ok_or_else(|| invalid("skip_samples overflow"))?;
+        let target_samples = music_tokens.len()
+            .checked_sub(skip_frames)
+            .and_then(|n| n.checked_mul(samples_per_latent_f32))
+            .ok_or_else(|| invalid("target_samples overflow"))?;
+
+        let (latents, emitted_samples, flow_ms, decode_ms) = std::thread::scope(|scope| -> Result<(Vec<f32>, usize, f64, f64), TtsError> {
+            let mut bridge = GpuDrainBridge::spawn(
+                scope, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel,
+            );
+            let initial_skip_sent = Cell::new(false);
+
+            let t_flow_only = wall_ms();
+            let flow_res = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, cancel, |m| {
+                let prog_cell = RefCell::new(&mut *on_progress);
+                let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                let mut flow_prog = |cur, tot| {
+                    (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
+                };
+                let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
+                    let skip_opt = if !initial_skip_sent.get() {
+                        initial_skip_sent.set(true);
+                        Some(initial_skip_samples)
+                    } else {
+                        None
+                    };
+                    bridge.send_latent_msg(
+                        Some((finalized.to_vec(), is_final, skip_opt)),
+                        target_samples,
+                        *prog_cell.borrow_mut(), *pcm_cell.borrow_mut(),
+                    )
+                };
+                let mut flow_step = || -> Result<(), TtsError> {
+                    bridge.drain_ready(target_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())
+                };
+                let target = flow::FlowRenderTarget {
+                    model: m,
+                    assets: &self.assets,
+                    cfg: &cfg,
+                    prompt_proj: &prompt_proj,
+                    lyrics_proj: &lyrics_proj,
+                    use_short_dit,
+                    shards: &flow_shards,
+                };
+                let mut callbacks = flow::FlowCallbacks {
+                    on_progress: Some(&mut flow_prog),
+                    on_step: Some(&mut flow_step),
+                };
+                flow::render_multi_window_latents_streaming_with_shards(
+                    &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, cancel,
+                )
+            });
+
+            // `with_resident_slot` has already dropped the resident mutex; drop `lat_tx` now.
+            let flow_ms = (wall_ms() - t_flow_only).max(0.0);
+            bridge.close_latents();
+
+            let latents = match flow_res {
+                Ok(l) => l,
+                Err(err) => {
+                    bridge.abort_worker(&mut npu_guard);
+                    return Err(err);
+                }
+            };
+
+            let (emitted_samples, worker_decode_ms) = bridge.finish_gpu_drain(
+                &mut npu_guard,
+                &latents,
+                target_samples,
+                on_npu_released,
+                on_progress,
+                on_pcm_chunk,
+            )?;
+            Ok((latents, emitted_samples, flow_ms, worker_decode_ms))
+        })?;
+
+        let timings = StageTimings { text_ms, lm_ms, flow_ms, decode_ms, total_ms: wall_ms() - t_total };
+        Ok(GeneratedSongInfo {
+            sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: music_tokens.len(),
+            total_samples: emitted_samples, music_tokens, latents, timings, resolved_language: prepared.resolved_language,
+        })
+    }
+}

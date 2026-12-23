@@ -15,16 +15,12 @@ import io.bellbird.tts.music.StereoCrossfadeMixer
 import io.bellbird.tts.music.StereoWavWriter
 import io.bellbird.tts.music.StreamingLoopOutcome
 import io.bellbird.tts.music.StreamingMusicSegment
-import io.bellbird.tts.music.abortPlaybackFailureState
-import io.bellbird.tts.music.canAcceptPrebuffer
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
-import io.bellbird.tts.music.commitMusicErrorIfCurrent
 import io.bellbird.tts.music.evaluatePrebufferAdmission
 import io.bellbird.tts.music.parseEstimatedDurationMs
 import io.bellbird.tts.music.runForegroundProducer
 import io.bellbird.tts.music.runStreamingSegmentLoop
 import io.bellbird.tts.music.shouldDispatchSnapshot
-import io.bellbird.tts.music.shouldResumeOnCrossfade
 import io.bellbird.tts.music.startCrossfadeTrackIfAllowed
 import io.bellbird.tts.music.submitIfNotDestroyed
 import io.bellbird.tts.music.writeAudioSafely
@@ -343,100 +339,11 @@ class StereoCrossfadeAudioTest {
     }
 
     @Test
-    fun musicErrorCommitGuardsStaleTimeoutAndPrebufferWhileRecordingCurrentTimeout() {
+    fun cancelledPermitWaitSkipsTimeoutAndAllocation() {
         val gate = PlaybackAdmission(60)
-        val stateLock = Any()
-        val destroyed = java.util.concurrent.atomic.AtomicBoolean(false)
-        val genGuard = MusicGenerationGuard()
-        var lastError: String? = null
-
         assertTrue(gate.enter { false })
         try {
-            // 1. Stale request A times out, but main thread advances to request B and clears
-            //    lastError BEFORE onTimeout commits -> request A must NOT clobber request B.
-            val genA = genGuard.nextPlayback()
-            val timeoutReached = java.util.concurrent.CountDownLatch(1)
-            val allowCommit = java.util.concurrent.CountDownLatch(1)
-            var committedStale = true
-            val staleThread = Thread {
-                val res = gate.withPermit(
-                    enabled = true,
-                    cancelled = { false },
-                    onTimeout = {
-                        timeoutReached.countDown()
-                        assertTrue(allowCommit.await(2L, java.util.concurrent.TimeUnit.SECONDS))
-                        committedStale = commitMusicErrorIfCurrent(
-                            lock = stateLock,
-                            destroyed = destroyed::get,
-                            genGuard = genGuard,
-                            expectedPlaybackGen = genA,
-                            emitProgress = true,
-                            isStale = { false },
-                            setError = { lastError = it },
-                            error = "NPU_BUSY",
-                        )
-                    },
-                ) { "unexpected" }
-                assertNull(res)
-            }
-            staleThread.start()
-            assertTrue(timeoutReached.await(2L, java.util.concurrent.TimeUnit.SECONDS))
-            val genB = synchronized(stateLock) {
-                lastError = null
-                genGuard.nextPlayback()
-            }
-            allowCommit.countDown()
-            staleThread.join(2_000L)
-            assertFalse(staleThread.isAlive)
-            assertFalse(committedStale)
-            assertNull(lastError)
-
-            // 2. Foreground timeout on current generation B commits "NPU_BUSY".
-            var committedCurrent = false
-            val currentRes = gate.withPermit(
-                enabled = true,
-                cancelled = { false },
-                onTimeout = {
-                    committedCurrent = commitMusicErrorIfCurrent(
-                        lock = stateLock,
-                        destroyed = destroyed::get,
-                        genGuard = genGuard,
-                        expectedPlaybackGen = genB,
-                        emitProgress = true,
-                        isStale = { !genGuard.isPlaybackCurrent(genB) },
-                        setError = { lastError = it },
-                        error = "NPU_BUSY",
-                    )
-                },
-            ) { "unexpected" }
-            assertNull(currentRes)
-            assertTrue(committedCurrent)
-            assertEquals("NPU_BUSY", lastError)
-
-            // 3. Background prebuffer timeout (emitProgress = false) never pollutes foreground lastError.
-            synchronized(stateLock) { lastError = null }
-            var committedPrebuffer = true
-            val prebufRes = gate.withPermit(
-                enabled = true,
-                cancelled = { false },
-                onTimeout = {
-                    committedPrebuffer = commitMusicErrorIfCurrent(
-                        lock = stateLock,
-                        destroyed = destroyed::get,
-                        genGuard = genGuard,
-                        expectedPlaybackGen = null,
-                        emitProgress = false,
-                        isStale = { false },
-                        setError = { lastError = it },
-                        error = "NPU_BUSY",
-                    )
-                },
-            ) { "unexpected" }
-            assertNull(prebufRes)
-            assertFalse(committedPrebuffer)
-            assertNull(lastError)
-
-            // 4. Cancelled request waiting on permit skips onTimeout and native allocation completely.
+            // Cancelled request waiting on permit skips onTimeout and native allocation completely.
             val cancelledDuringWait = java.util.concurrent.atomic.AtomicBoolean(false)
             val waiterStarted = java.util.concurrent.CountDownLatch(1)
             val timeoutFired = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -737,51 +644,6 @@ class StereoCrossfadeAudioTest {
     }
 
     @Test
-    fun p1RegressionPauseDuringCrossfadeAndPlaybackFailureCancellation() {
-        // P1-5: Crossfade handoff must never overwrite paused state back to playing.
-        val pauseSignal = PauseCrossfadeSignal()
-        assertTrue(shouldResumeOnCrossfade(pauseSignal, "playing"))
-        assertFalse(shouldResumeOnCrossfade(pauseSignal, "paused"))
-        pauseSignal.pause()
-        assertFalse(shouldResumeOnCrossfade(pauseSignal, "playing"))
-        pauseSignal.resume()
-        assertTrue(shouldResumeOnCrossfade(pauseSignal, "playing"))
-
-        // P1-6: Fatal playback failure cancels foreground producer token, streaming segment,
-        // AND invalidates/cancels active prebuffer.
-        val events = mutableListOf<String>()
-        val activeToken = NativeCancelTokenSlot({ events.add("activeCancel:$it") }, {})
-        val prebufToken = NativeCancelTokenSlot({ events.add("prebufCancel:$it") }, {})
-        activeToken.publish(11L)
-        prebufToken.publish(22L)
-        val guard = MusicGenerationGuard()
-        val pg = guard.nextPlayback()
-        val (pbPlay, pbGen) = guard.nextPrebuffer()
-        assertTrue(guard.isPrebufferCurrent(pbPlay, pbGen))
-        val seg = StreamingMusicSegment("f1", "lofi", 1L, 5_000L)
-        pauseSignal.pause()
-
-        val errorGen = abortPlaybackFailureState(
-            activeToken = activeToken,
-            prebufferToken = prebufToken,
-            streamingSeg = seg,
-            genGuard = guard,
-            pauseSignal = pauseSignal,
-        )
-        assertEquals(listOf("activeCancel:11", "prebufCancel:22"), events)
-        assertTrue(seg.isCancelled())
-        assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen))
-        assertFalse(guard.isPlaybackCurrent(pg))
-        assertTrue(guard.isPlaybackCurrent(errorGen))
-        assertFalse(pauseSignal.paused)
-        assertFalse(canAcceptPrebuffer(destroyed = false, state = "error"))
-        assertFalse(canAcceptPrebuffer(destroyed = true, state = "playing"))
-        assertTrue(canAcceptPrebuffer(destroyed = false, state = "idle"))
-        assertTrue(canAcceptPrebuffer(destroyed = false, state = "paused"))
-        assertTrue(canAcceptPrebuffer(destroyed = false, state = "playing"))
-    }
-
-    @Test
     fun r2RegressionPausedPlayLoopWakesOnPostChunkErrorAndStaleCrossfadeIsNoOp() {
         // R2 P1-2: Chunk #1 plays -> user pauses -> producer throws error ->
         // paused playLoop wakes immediately and exits with terminal error (no hang).
@@ -826,7 +688,11 @@ class StereoCrossfadeAudioTest {
             onEof = { throw AssertionError("unexpected eof") },
             onError = {
                 terminalState = "error"
-                abortPlaybackFailureState(activeToken, prebufToken, seg, guard, pauseSignal)
+                guard.invalidateAll()
+                pauseSignal.reset()
+                activeToken.cancel()
+                seg.cancel()
+                prebufToken.cancel()
             },
         )
         assertTrue("paused playLoop must wake promptly on producer error", loopExited.await(1L, java.util.concurrent.TimeUnit.SECONDS))
@@ -988,8 +854,6 @@ class StereoCrossfadeAudioTest {
 
     @Test
     fun r4RegressionExplicitStopRejectsLatePrebufferWhileNaturalEofAllowsIt() {
-        assertFalse(canAcceptPrebuffer(destroyed = false, state = "idle", explicitlyStopped = true))
-        assertTrue(canAcceptPrebuffer(destroyed = false, state = "idle", explicitlyStopped = false))
         assertEquals(
             PrebufferAdmissionResult.REJECT_STOPPED,
             evaluatePrebufferAdmission(

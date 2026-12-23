@@ -1,7 +1,8 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
-layout(local_size_x = 8, local_size_y = 16) in;
+// Tuned for Adreno 830: 16x4 WG (1 subgroup, 100% active on N>=128) and load 1 k/step to minimize live registers.
+layout(local_size_x = 16, local_size_y = 4) in;
 layout(set = 0, binding = 0) readonly buffer XBuf    { f16vec4 x[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf    { f16vec4 w[]; };
 layout(set = 0, binding = 2) readonly buffer BiasBuf { vec4 bias[]; };
@@ -50,26 +51,34 @@ void main() {
                 f16vec4 x1 = x[p1 + k4];
                 f16vec4 x2 = x[p2 + k4];
                 f16vec4 x3 = x[p3 + k4];
-                f16vec4 u00 = w[bo + 0], u01 = w[bo + 1]; bo += pc.OC4;
-                f16vec4 u10 = w[bo + 0], u11 = w[bo + 1]; bo += pc.OC4;
-                f16vec4 u20 = w[bo + 0], u21 = w[bo + 1]; bo += pc.OC4;
-                f16vec4 u30 = w[bo + 0], u31 = w[bo + 1]; bo += pc.OC4;
-                c00 = fma(vec4(float(x0.x)), vec4(u00), c00); c01 = fma(vec4(float(x0.x)), vec4(u01), c01);
-                c00 = fma(vec4(float(x0.y)), vec4(u10), c00); c01 = fma(vec4(float(x0.y)), vec4(u11), c01);
-                c00 = fma(vec4(float(x0.z)), vec4(u20), c00); c01 = fma(vec4(float(x0.z)), vec4(u21), c01);
-                c00 = fma(vec4(float(x0.w)), vec4(u30), c00); c01 = fma(vec4(float(x0.w)), vec4(u31), c01);
-                c10 = fma(vec4(float(x1.x)), vec4(u00), c10); c11 = fma(vec4(float(x1.x)), vec4(u01), c11);
-                c10 = fma(vec4(float(x1.y)), vec4(u10), c10); c11 = fma(vec4(float(x1.y)), vec4(u11), c11);
-                c10 = fma(vec4(float(x1.z)), vec4(u20), c10); c11 = fma(vec4(float(x1.z)), vec4(u21), c11);
-                c10 = fma(vec4(float(x1.w)), vec4(u30), c10); c11 = fma(vec4(float(x1.w)), vec4(u31), c11);
-                c20 = fma(vec4(float(x2.x)), vec4(u00), c20); c21 = fma(vec4(float(x2.x)), vec4(u01), c21);
-                c20 = fma(vec4(float(x2.y)), vec4(u10), c20); c21 = fma(vec4(float(x2.y)), vec4(u11), c21);
-                c20 = fma(vec4(float(x2.z)), vec4(u20), c20); c21 = fma(vec4(float(x2.z)), vec4(u21), c21);
-                c20 = fma(vec4(float(x2.w)), vec4(u30), c20); c21 = fma(vec4(float(x2.w)), vec4(u31), c21);
-                c30 = fma(vec4(float(x3.x)), vec4(u00), c30); c31 = fma(vec4(float(x3.x)), vec4(u01), c31);
-                c30 = fma(vec4(float(x3.y)), vec4(u10), c30); c31 = fma(vec4(float(x3.y)), vec4(u11), c31);
-                c30 = fma(vec4(float(x3.z)), vec4(u20), c30); c31 = fma(vec4(float(x3.z)), vec4(u21), c31);
-                c30 = fma(vec4(float(x3.w)), vec4(u30), c30); c31 = fma(vec4(float(x3.w)), vec4(u31), c31);
+                {
+                    vec4 u0 = vec4(w[bo + 0]), u1 = vec4(w[bo + 1]); bo += pc.OC4;
+                    c00 = fma(vec4(float(x0.x)), u0, c00); c01 = fma(vec4(float(x0.x)), u1, c01);
+                    c10 = fma(vec4(float(x1.x)), u0, c10); c11 = fma(vec4(float(x1.x)), u1, c11);
+                    c20 = fma(vec4(float(x2.x)), u0, c20); c21 = fma(vec4(float(x2.x)), u1, c21);
+                    c30 = fma(vec4(float(x3.x)), u0, c30); c31 = fma(vec4(float(x3.x)), u1, c31);
+                }
+                {
+                    vec4 u0 = vec4(w[bo + 0]), u1 = vec4(w[bo + 1]); bo += pc.OC4;
+                    c00 = fma(vec4(float(x0.y)), u0, c00); c01 = fma(vec4(float(x0.y)), u1, c01);
+                    c10 = fma(vec4(float(x1.y)), u0, c10); c11 = fma(vec4(float(x1.y)), u1, c11);
+                    c20 = fma(vec4(float(x2.y)), u0, c20); c21 = fma(vec4(float(x2.y)), u1, c21);
+                    c30 = fma(vec4(float(x3.y)), u0, c30); c31 = fma(vec4(float(x3.y)), u1, c31);
+                }
+                {
+                    vec4 u0 = vec4(w[bo + 0]), u1 = vec4(w[bo + 1]); bo += pc.OC4;
+                    c00 = fma(vec4(float(x0.z)), u0, c00); c01 = fma(vec4(float(x0.z)), u1, c01);
+                    c10 = fma(vec4(float(x1.z)), u0, c10); c11 = fma(vec4(float(x1.z)), u1, c11);
+                    c20 = fma(vec4(float(x2.z)), u0, c20); c21 = fma(vec4(float(x2.z)), u1, c21);
+                    c30 = fma(vec4(float(x3.z)), u0, c30); c31 = fma(vec4(float(x3.z)), u1, c31);
+                }
+                {
+                    vec4 u0 = vec4(w[bo + 0]), u1 = vec4(w[bo + 1]); bo += pc.OC4;
+                    c00 = fma(vec4(float(x0.w)), u0, c00); c01 = fma(vec4(float(x0.w)), u1, c01);
+                    c10 = fma(vec4(float(x1.w)), u0, c10); c11 = fma(vec4(float(x1.w)), u1, c11);
+                    c20 = fma(vec4(float(x2.w)), u0, c20); c21 = fma(vec4(float(x2.w)), u1, c21);
+                    c30 = fma(vec4(float(x3.w)), u0, c30); c31 = fma(vec4(float(x3.w)), u1, c31);
+                }
             }
             w_tap += w_tap_step;
         }

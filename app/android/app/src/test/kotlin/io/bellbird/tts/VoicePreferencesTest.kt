@@ -291,18 +291,81 @@ class VoicePreferencesTest {
     }
 
     @Test
-    fun appLanguage_normalizesValidAndUnknownValues() {
+    fun appLanguage_normalizesValidRegionTagsAndUnknownValues() {
         assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage(null))
         assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage(""))
         assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("system"))
         assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("ja"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("fr-FR"))
         assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage("en"))
         assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage(" EN "))
+        assertEquals(VoicePreferences.APP_LANGUAGE_EN, VoicePreferences.normalizeAppLanguage("en-US"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ES, VoicePreferences.normalizeAppLanguage("es"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ES, VoicePreferences.normalizeAppLanguage(" ES "))
-        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, VoicePreferences.normalizeAppLanguage("es-MX"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ES, VoicePreferences.normalizeAppLanguage("es-MX"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ES, VoicePreferences.normalizeAppLanguage("es-419"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("zh"))
         assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("ZH"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("zh-Hans-CN"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_ZH, VoicePreferences.normalizeAppLanguage("zh_CN"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_TH, VoicePreferences.normalizeAppLanguage("th"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_TH, VoicePreferences.normalizeAppLanguage(" TH "))
+        assertEquals(VoicePreferences.APP_LANGUAGE_TH, VoicePreferences.normalizeAppLanguage("th-TH"))
+        assertEquals(VoicePreferences.APP_LANGUAGE_TH, VoicePreferences.normalizeAppLanguage("th_TH"))
+    }
+
+    @Test
+    fun resolveAppLanguageState_handlesLocaleManagerSyncMigrationAndResetToSystem() {
+        // 1. System per-app tag always wins (with or without prior migration or stale pref).
+        val sysWins = VoicePreferences.resolveAppLanguageState(
+            systemPerAppTag = "th-TH",
+            storedPref = "zh",
+            migratedToLocaleManager = false,
+        )
+        assertEquals(VoicePreferences.APP_LANGUAGE_TH, sysWins.language)
+        assertFalse(sysWins.shouldMigrateToLocaleManager)
+        assertEquals(
+            VoicePreferences.APP_LANGUAGE_ES,
+            VoicePreferences.resolveAppLanguage("es-419", "en", migratedToLocaleManager = true),
+        )
+
+        // 2. Non-blank unsupported system tag resolves to system and must NOT migrate stale pref.
+        val unsupportedSys = VoicePreferences.resolveAppLanguageState(
+            systemPerAppTag = "ja-JP",
+            storedPref = "zh",
+            migratedToLocaleManager = false,
+        )
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, unsupportedSys.language)
+        assertFalse(unsupportedSys.shouldMigrateToLocaleManager)
+
+        // 3. Upgrade path: empty system tag + unmigrated + explicit storedPref -> migrate once.
+        for (lang in listOf("en", "es", "zh", "th")) {
+            val migrated = VoicePreferences.resolveAppLanguageState(
+                systemPerAppTag = "",
+                storedPref = lang,
+                migratedToLocaleManager = false,
+            )
+            assertEquals(lang, migrated.language)
+            assertTrue("Expected one-time migration for $lang", migrated.shouldMigrateToLocaleManager)
+        }
+
+        // 4. Reset to System in Android Settings: empty system tag + already migrated -> system wins.
+        val resetToSystem = VoicePreferences.resolveAppLanguageState(
+            systemPerAppTag = "",
+            storedPref = "th",
+            migratedToLocaleManager = true,
+        )
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, resetToSystem.language)
+        assertFalse(resetToSystem.shouldMigrateToLocaleManager)
+
+        // 5. Fresh install with no explicit preference -> stays system, no migration needed.
+        val fresh = VoicePreferences.resolveAppLanguageState(
+            systemPerAppTag = null,
+            storedPref = null,
+            migratedToLocaleManager = false,
+        )
+        assertEquals(VoicePreferences.APP_LANGUAGE_SYSTEM, fresh.language)
+        assertFalse(fresh.shouldMigrateToLocaleManager)
     }
 
     @Test

@@ -4,6 +4,7 @@ package io.bellbird.tts.diagnostics
 internal enum class Phase {
     IDLE, INIT_PLUGIN, OPEN_P0, OPEN_P1, OPEN_RES, OPEN_DIT, OPEN_ENC, ANCHOR_INIT,
     RUN_PREFILL, RUN_LM, RUN_DIT, RUN_VAE,
+    OPEN_MING_DIT, OPEN_MING_WAVE, OPEN_MING_PREFILL, OPEN_MING_DECODE,
 }
 internal data class Breadcrumb(val phase: Phase, val count: Long)
 internal fun previousBreadcrumb(word: Long): Breadcrumb? {
@@ -14,6 +15,10 @@ internal fun previousBreadcrumb(word: Long): Breadcrumb? {
 
 internal enum class Backend { MISSING, HTP, CPU, FAILED, PLUGIN, UNKNOWN }
 internal enum class Anchor { NONE, BUNDLED, COLD_GEN, CLONED, DESIGNED, UNKNOWN, IMPORTED }
+internal enum class FaultKind {
+    NONE, PLUGIN_RUNTIME, PLUGIN_IO, PLUGIN_UNSUP, PLUGIN_INVALID,
+    NON_FINITE, BACKEND_POISONED, RECOVERY_EXHAUSTED, NPU_SSR, OPEN_FAILED, INTERNAL, UNKNOWN,
+}
 internal enum class Verdict {
     HEALTHY, SUBGRAPH_ANOMALY, STREAM_BOUNDARY_ARTIFACT, ANCHOR_CONTAMINATED,
     SLOW_OR_FALLBACK, ENGINE_NOT_READY, INCOMPLETE, PCM_ANOMALY, SYNTHESIS_FAILED, ANCHOR_FAILED,
@@ -44,6 +49,8 @@ internal data class Observation(
     val anchorHealthy: Boolean?, val style: Boolean, val speed: Int, val scaler: Boolean,
     val boundary: Long, val totalMs: Double?, val auditMs: Double,
     val firstPatchMs: Double?, val firstEmitMs: Double?, val setupMs: Double?, val anchorFailed: Boolean?,
+    val faultKind: FaultKind = FaultKind.NONE, val faultOpId: Int = 0,
+    val faultRcAbs: Int = 0, val faultCode: Int = 0,
 )
 
 // Private v2 numeric wire format. Accept appended scalars and longer operator rows.
@@ -86,6 +93,10 @@ internal fun decodeObservation(a: DoubleArray?): Observation? {
             if (a[19] == -1.0) null else flag(19), flag(20), code(21), flag(22),
             count(23), time(24), number(25), time(26), time(27), time(28),
             if (header > 29) flag(29) else null,
+            if (header > 30) FaultKind.entries.getOrNull(code(30)) ?: FaultKind.UNKNOWN else FaultKind.NONE,
+            if (header > 31) code(31) else 0,
+            if (header > 32) code(32, 999) else 0,
+            if (header > 33) count(33, 999_999L).toInt() else 0,
         )
     } catch (_: IllegalArgumentException) {
         null
@@ -142,6 +153,16 @@ internal fun StringBuilder.appendObservation(s: StreamFacts) {
     appendLine("latent_peak=${o?.peak.decimal(4)} latent_tail_peak=${o?.tailPeak.decimal(4)}")
     appendLine("anchor_kind=${o?.anchor ?: "unknown"} anchor_patches=${o?.anchorPatches ?: "unknown"}")
     appendLine("anchor_rms_dbfs=${o?.anchorDb.decimal(1)} anchor_jumps=${o?.anchorJumps ?: "unknown"} anchor_healthy=${o?.anchorHealthy ?: "unknown"} anchor_audit_ms=${o?.auditMs.decimal(2)} anchor_failed=${o?.anchorFailed ?: "unknown"}")
+    if (o != null && o.faultKind != FaultKind.NONE) {
+        val opLabel = if (o.faultOpId > 0) {
+            Operator(o.faultOpId, Backend.UNKNOWN, 0, 0, 0, null, null, 0, null, false).label
+        } else {
+            "none"
+        }
+        val rcStr = if (o.faultRcAbs > 0) "-${o.faultRcAbs}" else "none"
+        val codeStr = if (o.faultCode > 0) o.faultCode.toString() else "none"
+        appendLine("fault=${o.faultKind} fault_op=$opLabel fault_rc=$rcStr fault_code=$codeStr")
+    }
     appendLine("style_applied=${o?.style ?: "unknown"} speed_x100=${o?.speed ?: "unknown"} wsola_active=${o?.scaler ?: "unknown"}")
     val total = s.health?.hardJumpCount
     val seams = o?.boundary?.takeIf { total != null && it <= total }

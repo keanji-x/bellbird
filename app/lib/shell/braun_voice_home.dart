@@ -165,6 +165,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   @override
   void didChangeLocales(List<Locale>? locales) {
     if (!mounted) return;
+    unawaited(_ctrl.refreshAppLanguage());
     if (_effectiveLanguageController.preference == AppLanguage.system) {
       setState(() {
         _ctrl.syncDefaultPassageForLocale(
@@ -179,6 +180,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      unawaited(_ctrl.refreshAppLanguage());
       unawaited(_ctrl.refreshSystemTtsStatus());
       unawaited(_modelStore.syncActiveTransfer());
     } else if (state == AppLifecycleState.paused && _ctrl.phase.active) {

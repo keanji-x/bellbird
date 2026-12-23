@@ -7,6 +7,8 @@ import io.bellbird.tts.channels.DiagnosticsChannelHandler
 import io.bellbird.tts.channels.ModelsChannelHandler
 import io.bellbird.tts.channels.MusicChannelHandler
 import io.bellbird.tts.channels.VoicesChannelHandler
+import io.bellbird.tts.diagnostics.Diagnostics
+import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
 import io.bellbird.tts.engine.EngineInitProgress
 import io.bellbird.tts.engine.MonotonicInitEventGate
 import io.bellbird.tts.music.StereoMusicPlayer
@@ -93,13 +95,20 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        JvmCrashBreadcrumb.installHandler(applicationContext)
         // Warm up native .qtts mmap + serialized optional prosody config off the Android UI thread.
         workerExecutor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {},
         ) {
-            EngineBridge.ensureInitialized(applicationContext)
-            ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
+            try {
+                EngineBridge.installBreadcrumb(applicationContext)
+                EngineBridge.ensureInitialized(applicationContext)
+                ProsodyModelManager.syncFromPreferencesAsync(applicationContext)
+            } catch (t: Throwable) {
+                Diagnostics.recordInitThrowable(t)
+                android.util.Log.e("MainActivity", "Cold-start init error: ${t.javaClass.simpleName}")
+            }
         }
 
         previewPlayer = PreviewPlayer(applicationContext) { payload ->
@@ -138,9 +147,11 @@ class MainActivity : FlutterActivity() {
             stopPreview = {
                 if (!activityDestroyed.get()) {
                     previewPlayer.stop(emitIdle = true)
-                    musicPlayer.stop(emitIdle = true)
+                    musicPlayer.stopAndAwaitStreamsIdle(emitIdle = true)
                 }
             },
+            beginReloadDrain = { musicPlayer.beginReloadDrain() },
+            endReloadDrain = { musicPlayer.endReloadDrain() },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, modelsHandler, musicHandler)
 

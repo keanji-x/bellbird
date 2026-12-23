@@ -20,6 +20,10 @@ pub enum Phase {
     RunLm,
     RunDit,
     RunVae,
+    OpenMingDit,
+    OpenMingWave,
+    OpenMingPrefill,
+    OpenMingDecode,
 }
 
 static PAGE: OnceLock<MmapMut> = OnceLock::new();
@@ -125,5 +129,15 @@ mod tests {
         assert_eq!(reset(&w), 4 * 256);
         a.update(&w, 1, 0);
         assert_eq!(reset(&w), 5 * 256);
+    }
+    #[test]
+    fn phase_discriminants_match_kotlin_contract() {
+        assert_eq!(Phase::Idle as u8, 0);
+        assert_eq!(Phase::OpenEnc as u8, 6);
+        assert_eq!(Phase::RunVae as u8, 11);
+        assert_eq!(Phase::OpenMingDit as u8, 12);
+        assert_eq!(Phase::OpenMingWave as u8, 13);
+        assert_eq!(Phase::OpenMingPrefill as u8, 14);
+        assert_eq!(Phase::OpenMingDecode as u8, 15);
     }
 }

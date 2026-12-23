@@ -83,6 +83,7 @@ from htp_runner import (
     plan_compile_jobs,
     plan_full_npu_b4,
     plan_migration_jobs,
+    resolve_vtcm_mb,
     validate_inputs_and_dirs,
     validate_pf16_inputs,
 )
@@ -99,6 +100,7 @@ def execute_jobs(
     model_fp: str = "",
     expected_qnn_sdk_version: Optional[str] = None,
     *,
+    vtcm_mb: Optional[int] = None,
     write_manifest: bool = True,
 ) -> Dict[str, Any]:
     """Run offline HTP compile jobs, honoring monkeypatched hooks on this facade module."""
@@ -112,6 +114,7 @@ def execute_jobs(
         ir_version=ir_version,
         model_fp=model_fp,
         expected_qnn_sdk_version=expected_qnn_sdk_version,
+        vtcm_mb=vtcm_mb,
         write_manifest=write_manifest,
         detect_qnn_versions_fn=_detect_qnn_versions,
         cap_ir_version_fn=cap_ir_version,
@@ -169,6 +172,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="QNN htp_graph_finalization_optimization_mode (default: 3).",
     )
     p.add_argument(
+        "--vtcm-mb",
+        type=int,
+        default=None,
+        help="Override QNN HTP vtcm_mb in MB (0 omits option; default: from soc_registry.toml).",
+    )
+    p.add_argument(
         "--threads",
         type=int,
         default=2,
@@ -212,6 +221,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.arch is None or args.out_dir is None:
         raise ValueError("--arch and --out-dir are required unless --cap-ir-only is passed")
     target = resolve_target(args.arch, args.profile)
+    resolved_vtcm_mb = resolve_vtcm_mb(target, args.vtcm_mb)
     if args.full_npu_b4:
         if not target.native_w4a16 or args.subgraphs != list(layout.PRIMARY):
             raise ValueError("--full-npu-b4 requires native W4A16 and the default five subgraphs")
@@ -227,7 +237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"Target: {target.name} (htp_arch={target.htp_arch}, soc_model={target.soc_model}, "
-        f"native_w4a16={target.native_w4a16}, {target.example_socs})"
+        f"vtcm_mb={resolved_vtcm_mb}, native_w4a16={target.native_w4a16}, {target.example_socs})"
     )
     for job in jobs:
         ins = ", ".join(p.name for p in job.inputs)
@@ -268,6 +278,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ir_version=args.ir_version,
         model_fp=model_fp,
         expected_qnn_sdk_version=args.qnn_sdk_version,
+        vtcm_mb=args.vtcm_mb,
     )
     return 0
 
@@ -319,6 +330,7 @@ __all__ = [
     "read_onnx_metadata_props",
     "resolve_ort_htp_arch",
     "resolve_target",
+    "resolve_vtcm_mb",
     "sha256_file",
     "stamp_onnx_metadata",
     "validate_inputs_and_dirs",

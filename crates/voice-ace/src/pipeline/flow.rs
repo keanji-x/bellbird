@@ -1,5 +1,6 @@
 //! Threefry Gaussian noise, varlen masked DiT packing, and multi-window AB3 flow renderer.
 
+use serde::{Deserialize, Serialize};
 use voice_contract::{CancelToken, TtsError};
 use crate::{
     assets::AceAssets,
@@ -129,10 +130,452 @@ pub fn fill_time_embed(dst: &mut [f32], t: f32) -> Result<(), TtsError> {
     Ok(())
 }
 
-/// Whether `dit1` residual caching may be reused at solver `step` for `cache_mode`.
-pub fn should_reuse_cached_mid(cache_mode: u32, step: usize, steps: usize) -> bool {
-    (cache_mode == 1 && step >= 2 && step % 2 == 1 && step + 1 < steps)
-        || (cache_mode >= 2 && step >= 2 && step + 1 < steps)
+/// Maximum permitted DiT diffusion steps per window (matches `voice-service`).
+pub const MAX_DIT_STEPS: usize = 64;
+/// DiT cache mode: uniform AB3+RK2 (`0`), low-`t` power grid without RK2 (`3`),
+/// or low-`t` power grid without RK2 plus damped 1st-order TaylorSeer on `(dit0, dit1)` (`4`).
+pub const DIT_CACHE_POWER_GRID_NO_CACHE: u32 = 3;
+pub const DIT_CACHE_POWER_GRID_TAYLOR_SEER: u32 = 4;
+const TAYLOR_DAMP_D0: f32 = 0.75;
+const TAYLOR_DAMP_D1: f32 = 0.65;
+const MIN_TAYLOR_DT: f64 = 1e-7;
+
+/// Semantic rendering quality tier requested by UI/CLI and mapped by manifest `render_profiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityProfile {
+    Fast,
+    Balanced,
+    Studio,
+}
+
+impl QualityProfile {
+    pub fn parse_str(raw: &str) -> Result<Self, TtsError> {
+        match raw {
+            "fast" => Ok(Self::Fast),
+            "balanced" => Ok(Self::Balanced),
+            "studio" => Ok(Self::Studio),
+            other => Err(invalid(format!(
+                "unknown quality_profile {other:?} (expected fast, balanced, or studio)"
+            ))),
+        }
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Studio => "studio",
+        }
+    }
+}
+
+/// Time discretization grid for the DiT flow ODE solver.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TimeGrid {
+    Uniform {},
+    Power { gamma: f64 },
+    Explicit { timesteps: Vec<f32> },
+}
+
+/// Orthogonal DiT residual caching strategy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlowCachePolicy {
+    None {},
+    TaylorSeerDit01 {
+        min_steps: usize,
+        skip_steps: Vec<usize>,
+        damp_d0: f32,
+        damp_d1: f32,
+    },
+}
+
+/// Orthogonal solver specification replacing overloaded `dit_cache: u32` inside the solver core.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlowSolverSpec {
+    pub steps: usize,
+    pub grid: TimeGrid,
+    pub use_rk2: bool,
+    pub cache: FlowCachePolicy,
+}
+
+impl FlowSolverSpec {
+    /// Runtime validation allowing reduced `steps` overrides (e.g., `Fast` profile with `dit_steps=3`).
+    pub fn validate(&self) -> Result<(), TtsError> {
+        self.build_time_grid()?;
+        if let FlowCachePolicy::TaylorSeerDit01 {
+            min_steps,
+            skip_steps,
+            damp_d0,
+            damp_d1,
+        } = &self.cache
+        {
+            if *min_steps < 3 || *min_steps > MAX_DIT_STEPS {
+                return Err(invalid(format!(
+                    "taylor_seer min_steps {min_steps} must be within 3..={MAX_DIT_STEPS}"
+                )));
+            }
+            if skip_steps.is_empty() || skip_steps.len() > MAX_DIT_STEPS {
+                return Err(invalid(format!(
+                    "taylor_seer skip_steps len {} must be within 1..={MAX_DIT_STEPS}",
+                    skip_steps.len()
+                )));
+            }
+            for (idx, &s) in skip_steps.iter().enumerate() {
+                if !(2..MAX_DIT_STEPS).contains(&s) {
+                    return Err(invalid(format!(
+                        "taylor_seer skip step {s} must be within 2..{}",
+                        MAX_DIT_STEPS
+                    )));
+                }
+                if skip_steps[..idx].contains(&s) {
+                    return Err(invalid(format!(
+                        "taylor_seer skip_steps contains duplicate step {s}"
+                    )));
+                }
+            }
+            if !damp_d0.is_finite() || !(0.0..=2.0).contains(damp_d0) {
+                return Err(invalid(format!(
+                    "taylor_seer damp_d0 {damp_d0} must be finite and within 0.0..=2.0"
+                )));
+            }
+            if !damp_d1.is_finite() || !(0.0..=2.0).contains(damp_d1) {
+                return Err(invalid(format!(
+                    "taylor_seer damp_d1 {damp_d1} must be finite and within 0.0..=2.0"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict validation for manifest-declared profiles: rejects unreachable `skip_steps` and
+    /// `min_steps > steps` so dead cache configurations fail fast at load time.
+    pub fn validate_declared_profile(&self) -> Result<(), TtsError> {
+        self.validate()?;
+        if let FlowCachePolicy::TaylorSeerDit01 {
+            min_steps,
+            skip_steps,
+            ..
+        } = &self.cache
+        {
+            if *min_steps > self.steps {
+                return Err(invalid(format!(
+                    "taylor_seer min_steps {min_steps} exceeds declared steps {}",
+                    self.steps
+                )));
+            }
+            for &s in skip_steps {
+                if s >= self.steps {
+                    return Err(invalid(format!(
+                        "taylor_seer skip step {s} is unreachable for declared steps {}",
+                        self.steps
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Build strictly descending finite time grid `t_0 = 1.0 > ... > t_N = 0.0` for this spec.
+    pub fn build_time_grid(&self) -> Result<Vec<f32>, TtsError> {
+        let steps = self.steps;
+        if steps == 0 || steps > MAX_DIT_STEPS {
+            return Err(invalid(format!(
+                "steps {steps} must be within 1..={MAX_DIT_STEPS}"
+            )));
+        }
+        let grid: Vec<f32> = match &self.grid {
+            TimeGrid::Explicit { timesteps } => {
+                if timesteps.len() != steps + 1 {
+                    return Err(invalid(format!(
+                        "explicit time grid length {} must equal steps + 1 ({})",
+                        timesteps.len(),
+                        steps + 1
+                    )));
+                }
+                timesteps.clone()
+            }
+            TimeGrid::Uniform {} | TimeGrid::Power { .. } => {
+                let gamma = if let TimeGrid::Power { gamma } = &self.grid {
+                    if !gamma.is_finite() || !(0.1..=8.0).contains(gamma) {
+                        return Err(invalid(format!(
+                            "power grid gamma {gamma} must be finite and within 0.1..=8.0"
+                        )));
+                    }
+                    Some(*gamma)
+                } else {
+                    None
+                };
+                (0..=steps)
+                    .map(|k| {
+                        if k == 0 {
+                            1.0
+                        } else if k == steps {
+                            0.0
+                        } else {
+                            let u = 1.0 - k as f64 / steps as f64;
+                            gamma.map_or(u, |g| u.powf(g)) as f32
+                        }
+                    })
+                    .collect()
+            }
+        };
+        if grid.first().copied() != Some(1.0)
+            || grid.last().copied() != Some(0.0)
+            || !grid.iter().all(|v| v.is_finite())
+            || !grid.windows(2).all(|w| w[0] > w[1])
+        {
+            return Err(invalid(
+                "time grid must be finite and strictly descending from 1.0 to 0.0",
+            ));
+        }
+        Ok(grid)
+    }
+
+    pub fn nfe_per_window(&self) -> Result<usize, TtsError> {
+        if self.use_rk2 {
+            self.steps
+                .checked_add(1)
+                .ok_or_else(|| invalid("dit_steps overflow"))
+        } else {
+            Ok(self.steps)
+        }
+    }
+
+    pub fn should_reuse_at(&self, step: usize) -> bool {
+        match &self.cache {
+            FlowCachePolicy::None {} => false,
+            FlowCachePolicy::TaylorSeerDit01 {
+                min_steps,
+                skip_steps,
+                ..
+            } => self.steps >= *min_steps && skip_steps.contains(&step),
+        }
+    }
+
+    pub fn will_reuse_after(&self, step: usize) -> bool {
+        ((step + 1)..self.steps).any(|s| self.should_reuse_at(s))
+    }
+
+    /// Map legacy `(steps, dit_cache)` (`0`, `3`, or `4`) into an orthogonal [`FlowSolverSpec`].
+    pub fn from_legacy(steps: usize, cache_mode: u32) -> Result<Self, TtsError> {
+        let spec = match cache_mode {
+            0 => Self {
+                steps,
+                grid: TimeGrid::Uniform {},
+                use_rk2: true,
+                cache: FlowCachePolicy::None {},
+            },
+            DIT_CACHE_POWER_GRID_NO_CACHE => Self {
+                steps,
+                grid: TimeGrid::Power {
+                    gamma: power_grid_gamma(steps),
+                },
+                use_rk2: false,
+                cache: FlowCachePolicy::None {},
+            },
+            DIT_CACHE_POWER_GRID_TAYLOR_SEER => Self {
+                steps,
+                grid: TimeGrid::Power {
+                    gamma: power_grid_gamma(steps),
+                },
+                use_rk2: false,
+                cache: FlowCachePolicy::TaylorSeerDit01 {
+                    min_steps: 4,
+                    skip_steps: vec![2],
+                    damp_d0: TAYLOR_DAMP_D0,
+                    damp_d1: TAYLOR_DAMP_D1,
+                },
+            },
+            other => {
+                return Err(TtsError::InvalidArgument(format!(
+                    "unsupported dit_cache mode {other} (expected 0, 3, or 4)"
+                )));
+            }
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+/// Power-grid exponent concentrating evaluations near `t -> 0` where flow curvature peaks.
+pub fn power_grid_gamma(steps: usize) -> f64 {
+    if steps >= 6 { 1.5 } else { 1.4 }
+}
+
+struct ResidualSlot {
+    t: f32,
+    data: Vec<f32>,
+}
+
+/// Two-slot residual history `(prev, curr)` for damped 1st-order TaylorSeer extrapolation.
+struct TwoSlotResidualHistory {
+    prev: Option<ResidualSlot>,
+    curr: Option<ResidualSlot>,
+}
+
+impl TwoSlotResidualHistory {
+    fn new() -> Self {
+        Self { prev: None, curr: None }
+    }
+
+    fn clear(&mut self) {
+        self.prev = None;
+        self.curr = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prev.is_none() && self.curr.is_none()
+    }
+
+    fn record_diff(&mut self, t: f32, out: &[f32], base: &[f32]) {
+        let mut data = match self.prev.take() {
+            Some(mut slot) if slot.data.len() == out.len() => {
+                slot.data.clear();
+                slot.data
+            }
+            _ => Vec::with_capacity(out.len()),
+        };
+        data.extend(out.iter().zip(base).map(|(a, b)| a - b));
+        self.prev = self.curr.take();
+        self.curr = Some(ResidualSlot { t, data });
+    }
+
+    fn extrapolate_ratio(&self, t: f32) -> Option<f32> {
+        let (prev, curr) = (self.prev.as_ref()?, self.curr.as_ref()?);
+        let denom = curr.t as f64 - prev.t as f64;
+        if !denom.is_finite() || denom.abs() < MIN_TAYLOR_DT {
+            return None;
+        }
+        let ratio = ((t as f64 - curr.t as f64) / denom) as f32;
+        ratio.is_finite().then_some(ratio)
+    }
+
+    fn extrapolate_add(&self, base: &[f32], ratio: f32, alpha: f32) -> Option<Vec<f32>> {
+        let (prev, curr) = (self.prev.as_ref()?, self.curr.as_ref()?);
+        if prev.data.len() != base.len() || curr.data.len() != base.len() {
+            return None;
+        }
+        let scale = alpha * ratio;
+        if !scale.is_finite() {
+            return None;
+        }
+        let mut all_finite = true;
+        let out: Vec<f32> = base
+            .iter()
+            .zip(curr.data.iter().zip(&prev.data))
+            .map(|(&b, (&c, &p))| {
+                let v = b + c + scale * (c - p);
+                if !v.is_finite() {
+                    all_finite = false;
+                }
+                v
+            })
+            .collect();
+        all_finite.then_some(out)
+    }
+}
+
+struct TaylorSeerState {
+    d0: TwoSlotResidualHistory,
+    d1: TwoSlotResidualHistory,
+    damp_d0: f32,
+    damp_d1: f32,
+}
+
+/// Unified `(dit0, dit1)` residual cache shared by the streaming pipeline and standalone CLI.
+///
+/// Releases residual history buffers immediately once no future step in `spec` will reuse them,
+/// and leaves history untouched on off-grid RK2 midpoint evaluations (`step == None`).
+pub struct FlowResidualCache {
+    state: Option<TaylorSeerState>,
+}
+
+impl FlowResidualCache {
+    pub fn new(policy: &FlowCachePolicy) -> Self {
+        let state = match policy {
+            FlowCachePolicy::None {} => None,
+            FlowCachePolicy::TaylorSeerDit01 {
+                damp_d0, damp_d1, ..
+            } => Some(TaylorSeerState {
+                d0: TwoSlotResidualHistory::new(),
+                d1: TwoSlotResidualHistory::new(),
+                damp_d0: *damp_d0,
+                damp_d1: *damp_d1,
+            }),
+        };
+        Self { state }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.as_ref().is_none_or(|s| s.d0.is_empty() && s.d1.is_empty())
+    }
+
+    pub fn clear(&mut self) {
+        if let Some(s) = &mut self.state {
+            s.d0.clear();
+            s.d1.clear();
+        }
+    }
+
+    /// Evaluate `(dit0, dit1)` returning `(h1, reused_cache)`.
+    ///
+    /// - `step == None` (off-grid RK2 midpoint): run fresh `dit0`/`dit1` without reading,
+    ///   recording, or clearing history.
+    /// - `step == Some(k)`: reuse when `spec.should_reuse_at(k)` and history is valid; retain
+    ///   history iff `spec.will_reuse_after(k)`, clearing immediately otherwise.
+    pub fn eval_dit01(
+        &mut self,
+        spec: &FlowSolverSpec,
+        dit_in: &[f32],
+        t: f32,
+        step: Option<usize>,
+        mut run_dit0: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+        mut run_dit1: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+    ) -> Result<(Vec<f32>, bool), TtsError> {
+        let (allow_cache, keep_after, clear_after) = match step {
+            None => (false, false, false),
+            Some(k) => {
+                let keep = spec.will_reuse_after(k);
+                (spec.should_reuse_at(k), keep, !keep)
+            }
+        };
+        if allow_cache {
+            if let Some(s) = &mut self.state {
+                let extrapolated = s.d0.extrapolate_ratio(t).and_then(|ratio| {
+                    let h0 = s.d0.extrapolate_add(dit_in, ratio, s.damp_d0)?;
+                    s.d1.extrapolate_add(&h0, ratio, s.damp_d1)
+                });
+                if let Some(h1) = extrapolated {
+                    if clear_after {
+                        s.d0.clear();
+                        s.d1.clear();
+                    }
+                    return Ok((h1, true));
+                }
+            }
+        }
+        let h0 = run_dit0(dit_in)?;
+        if h0.len() != dit_in.len() {
+            return Err(invalid("dit0 residual shape mismatch"));
+        }
+        let h1 = run_dit1(&h0)?;
+        if h1.len() != h0.len() {
+            return Err(invalid("dit1 residual shape mismatch"));
+        }
+        if let Some(s) = &mut self.state {
+            if keep_after {
+                s.d0.record_diff(t, &h0, dit_in);
+                s.d1.record_diff(t, &h1, &h0);
+            } else if clear_after {
+                s.d0.clear();
+                s.d1.clear();
+            }
+        }
+        Ok((h1, false))
+    }
 }
 
 /// Pack varlen audio-only conditioning tensor `[window_frames * 37, 128]` matching `condition.py`.
@@ -185,7 +628,7 @@ pub fn pack_varlen_dit_in(
 }
 
 /// 2-point Gauss-Legendre Adams-Bashforth weights matching upstream `render.cpp:adams_weights`.
-fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
+pub fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
     let (mid, off) = ((start as f64 + end as f64) * 0.5, (start as f64 - end as f64) * 0.5 / 3.0_f64.sqrt());
     (0..nodes.len()).map(|i| {
         let sum: f64 = [mid - off, mid + off].into_iter().map(|pt| {
@@ -195,55 +638,115 @@ fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
     }).collect()
 }
 
-/// Solve one window with AB3 + RK2 midpoint, reference locking, right-padding, and redo crossfade.
+/// Solve one window with AB3 + optional RK2 midpoint driven by an orthogonal [`FlowSolverSpec`].
+/// Shared by both the streaming pipeline and standalone CLI.
+///
+/// Passes `(x_cur, t, step)` to `predict`: `Some(step)` for grid step `0..spec.steps`, and `None`
+/// for the off-grid step-0 RK2 midpoint so residual cache history is preserved untouched.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_window_ab3(
-    random: &[f32], source: &[f32], reference: &[f32], valid_frames: usize, window_frames: usize,
-    redo: usize, steps: usize, cache_mode: u32, mut predict: impl FnMut(&[f32], f32, bool) -> Result<Vec<f32>, TtsError>,
+    random: &[f32],
+    source: &[f32],
+    reference: &[f32],
+    valid_frames: usize,
+    window_frames: usize,
+    redo: usize,
+    spec: &FlowSolverSpec,
+    mut predict: impl FnMut(&[f32], f32, Option<usize>) -> Result<Vec<f32>, TtsError>,
 ) -> Result<Vec<f32>, TtsError> {
-    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames || steps == 0 {
+    spec.validate()?;
+    let steps = spec.steps;
+    if window_frames == 0 || valid_frames == 0 || valid_frames > window_frames {
         return Err(invalid("invalid solve_window_ab3 frame/step bounds"));
     }
     let (n, ref_frames) = (checked_buf(window_frames, LATENT_DIM)?, reference.len() / LATENT_DIM);
-    if random.len() != n || source.len() != n || !reference.len().is_multiple_of(LATENT_DIM) || redo > ref_frames || ref_frames > valid_frames {
+    if random.len() != n
+        || source.len() != n
+        || !reference.len().is_multiple_of(LATENT_DIM)
+        || redo > ref_frames
+        || ref_frames > valid_frames
+    {
         return Err(invalid("invalid solve_window_ab3 arguments"));
     }
     let (locked, valid_elems) = ((ref_frames - redo) * LATENT_DIM, valid_frames * LATENT_DIM);
     let (mut x0, mut eps) = (vec![0.0f32; n], random.to_vec());
-    let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) = (Vec::with_capacity(3), Vec::with_capacity(3));
-    let (mut state, mut buf, mut mid_x0, mut mid_eps) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-    let mut eval = |a: &[f32], b: &[f32], t: f32, allow: bool, dst: &mut [f32]| {
-        for i in 0..valid_elems { dst[i] = if i < locked { (1.0 - t) * reference[i] + t * random[i] } else { (1.0 - t) * a[i] + t * b[i] }; }
+    let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) =
+        (Vec::with_capacity(3), Vec::with_capacity(3));
+    let (mut state, mut buf, mut mid_x0, mut mid_eps) =
+        (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+    let mut eval = |a: &[f32], b: &[f32], t: f32, step: Option<usize>, dst: &mut [f32]| {
+        for i in 0..valid_elems {
+            dst[i] = if i < locked {
+                (1.0 - t) * reference[i] + t * random[i]
+            } else {
+                (1.0 - t) * a[i] + t * b[i]
+            };
+        }
         dst[valid_elems..].copy_from_slice(&source[valid_elems..]);
-        predict(dst, t, allow)
+        predict(dst, t, step)
     };
+    let grid = spec.build_time_grid()?;
     for step in 0..steps {
-        let (t, next) = ((1.0 - step as f64 / steps as f64) as f32, (1.0 - (step + 1) as f64 / steps as f64) as f32);
-        for i in 0..n { state[i] = (1.0 - t) * x0[i] + t * eps[i]; }
-        let allow = should_reuse_cached_mid(cache_mode, step, steps);
-        let v = eval(&x0, &eps, t, allow, &mut buf)?;
-        if v.len() != n { return Err(invalid("velocity length mismatch")); }
-        history.insert(0, v); nodes.insert(0, t);
-        if history.len() > 3 { history.pop(); nodes.pop(); }
-        let slope = if step == 0 {
-            for i in 0..n { mid_x0[i] = state[i] - t * history[0][i]; mid_eps[i] = state[i] + (1.0 - t) * history[0][i]; }
-            let mv = eval(&mid_x0, &mid_eps, t - (t - next) * 0.5, false, &mut buf)?;
-            if mv.len() != n { return Err(invalid("midpoint velocity length mismatch")); }
+        let (t, next) = (grid[step], grid[step + 1]);
+        for i in 0..n {
+            state[i] = (1.0 - t) * x0[i] + t * eps[i];
+        }
+        let v = eval(&x0, &eps, t, Some(step), &mut buf)?;
+        if v.len() != n {
+            return Err(invalid("velocity length mismatch"));
+        }
+        history.insert(0, v);
+        nodes.insert(0, t);
+        if history.len() > 3 {
+            history.pop();
+            nodes.pop();
+        }
+        let slope = if step == 0 && spec.use_rk2 {
+            for i in 0..n {
+                mid_x0[i] = state[i] - t * history[0][i];
+                mid_eps[i] = state[i] + (1.0 - t) * history[0][i];
+            }
+            let mv = eval(
+                &mid_x0,
+                &mid_eps,
+                t - (t - next) * 0.5,
+                None,
+                &mut buf,
+            )?;
+            if mv.len() != n {
+                return Err(invalid("midpoint velocity length mismatch"));
+            }
             mv
         } else {
             let mut acc = vec![0.0f32; n];
-            for (w, h) in adams_weights(&nodes, t, next).iter().zip(&history) { for (a, &hv) in acc.iter_mut().zip(h) { *a += w * hv; } }
+            for (w, h) in adams_weights(&nodes, t, next).iter().zip(&history) {
+                for (a, &hv) in acc.iter_mut().zip(h) {
+                    *a += w * hv;
+                }
+            }
             acc
         };
-        for i in 0..n { x0[i] = state[i] - t * slope[i]; eps[i] = state[i] + (1.0 - t) * slope[i]; }
+        for i in 0..n {
+            x0[i] = state[i] - t * slope[i];
+            eps[i] = state[i] + (1.0 - t) * slope[i];
+        }
     }
     x0.truncate(valid_elems);
     x0[..locked].copy_from_slice(&reference[..locked]);
     for row in 0..redo {
-        let blend = if redo == 1 { 0.0 } else { row as f32 / (redo - 1) as f32 };
-        for c in 0..LATENT_DIM { let i = locked + row * LATENT_DIM + c; x0[i] = reference[i] + blend * (x0[i] - reference[i]); }
+        let blend = if redo == 1 {
+            0.0
+        } else {
+            row as f32 / (redo - 1) as f32
+        };
+        for c in 0..LATENT_DIM {
+            let i = locked + row * LATENT_DIM + c;
+            x0[i] = reference[i] + blend * (x0[i] - reference[i]);
+        }
     }
-    if x0.iter().any(|v| !v.is_finite()) { return Err(invalid("flow solver produced non-finite latents")); }
+    if x0.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("flow solver produced non-finite latents"));
+    }
     Ok(x0)
 }
 
@@ -283,27 +786,44 @@ pub fn render_multi_window_latents_streaming(
     on_window_finalized: WindowFinalizedCallback<'_>,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
-    render_multi_window_latents_streaming_with_step(
-        model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
-        initial_reference, on_progress, None, on_window_finalized, cancel,
+    let shards = FlowShards::long();
+    let target = FlowRenderTarget {
+        model,
+        assets,
+        cfg,
+        prompt_proj,
+        lyrics_proj,
+        use_short_dit: false,
+        shards: &shards,
+    };
+    let mut callbacks = FlowCallbacks { on_progress, on_step: None };
+    render_multi_window_latents_streaming_with_shards(
+        &target, music_tokens, seed, initial_reference, &mut callbacks, on_window_finalized, cancel,
     )
 }
 
-/// Internal streaming variant adding a per-DiT-step callback so concurrent GPU PCM chunks
-/// are drained responsively during subsequent window steps (R2 P2-3).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_multi_window_latents_streaming_with_step(
-    model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
-    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
-    on_progress: Option<&mut dyn FnMut(usize, usize)>,
-    on_step: Option<&mut dyn FnMut() -> Result<(), TtsError>>,
-    on_window_finalized: WindowFinalizedCallback<'_>,
-    cancel: &CancelToken,
-) -> Result<Vec<f32>, TtsError> {
-    render_multi_window_latents_streaming_with_shards(
-        model, assets, cfg, prompt_proj, lyrics_proj, music_tokens, seed,
-        initial_reference, on_progress, on_step, on_window_finalized, false, &FlowShards::long(), cancel,
-    )
+/// Reusable per-window input buffers and NFE step counter for [`render_flow_window`].
+pub(crate) struct FlowScratch<'a> {
+    pub(crate) step_in: &'a mut [f32],
+    pub(crate) dit_in: &'a mut [f32],
+    pub(crate) done_nfe_steps: &'a mut usize,
+}
+
+/// Optional progress and per-step callbacks invoked during flow rendering.
+pub(crate) struct FlowCallbacks<'p, 's> {
+    pub(crate) on_progress: Option<&'p mut dyn FnMut(usize, usize)>,
+    pub(crate) on_step: Option<&'s mut dyn FnMut() -> Result<(), TtsError>>,
+}
+
+/// Model, assets, config, and projected conditioning shared across all DiT flow windows.
+pub(crate) struct FlowRenderTarget<'a> {
+    pub(crate) model: &'a Flash,
+    pub(crate) assets: &'a AceAssets,
+    pub(crate) cfg: &'a AceConfig,
+    pub(crate) prompt_proj: &'a [f32],
+    pub(crate) lyrics_proj: &'a [f32],
+    pub(crate) use_short_dit: bool,
+    pub(crate) shards: &'a FlowShards,
 }
 
 /// Shared immutable context for rendering one DiT flow window via [`render_flow_window`].
@@ -322,17 +842,13 @@ pub(crate) struct FlowWindowCtx<'a> {
 }
 
 /// Render a single varlen masked DiT flow window using AB3 + RK2 midpoint.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_flow_window<'p, 's>(
+pub(crate) fn render_flow_window(
     ctx: &FlowWindowCtx<'_>,
     window_tokens: &[usize],
     reference: &[f32],
     redo: usize,
-    step_in: &mut [f32],
-    dit_in: &mut [f32],
-    done_nfe_steps: &mut usize,
-    mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
-    mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+    scratch: &mut FlowScratch<'_>,
+    callbacks: &mut FlowCallbacks<'_, '_>,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
     if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -357,7 +873,8 @@ pub(crate) fn render_flow_window<'p, 's>(
         random[audio_len * LATENT_DIM..].copy_from_slice(&source[audio_len * LATENT_DIM..]);
     }
     let null_tok = ctx.assets.dit_null_token();
-    let mut cached_mid: Option<Vec<f32>> = None;
+    let solver = ctx.cfg.effective_solver()?;
+    let mut residual_cache = FlowResidualCache::new(&solver.cache);
     solve_window_ab3(
         &random,
         &source,
@@ -365,59 +882,51 @@ pub(crate) fn render_flow_window<'p, 's>(
         audio_len,
         frames,
         redo,
-        ctx.cfg.dit_steps,
-        ctx.cfg.dit_cache,
-        |x_cur, t, allow_cache| {
+        &solver,
+        |x_cur, t, step| {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-            step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
-            fill_time_embed(&mut step_in[frames * LATENT_DIM..], t)?;
-            let delta = ctx.model.run(ctx.shards.front_step(), step_in, cancel)?;
+            scratch.step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
+            fill_time_embed(&mut scratch.step_in[frames * LATENT_DIM..], t)?;
+            let delta = ctx.model.run(ctx.shards.front_step(), scratch.step_in, cancel)?;
             if delta.len() != (1 + frames) * h { return Err(invalid("front_step output size mismatch")); }
             pack_varlen_dit_in(
-                dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
+                scratch.dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
                 null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
             )?;
-            let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", dit_in), ("valid_mask", &valid_mask)], cancel)?;
-            let h1 = if ctx.cfg.dit_cache > 0 && allow_cache {
-                match &cached_mid {
-                    Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
-                    _ => {
-                        let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                        cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                        y
-                    }
-                }
-            } else {
-                let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                if ctx.cfg.dit_cache > 0 { cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect()); }
-                y
-            };
+            let (h1, _reused) = residual_cache.eval_dit01(
+                &solver,
+                scratch.dit_in,
+                t,
+                step,
+                |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+                |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+            )?;
             let h2 = ctx.model.run_multi(ctx.shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
             let v = ctx.model.run_multi(ctx.shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
             if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
-            *done_nfe_steps += 1;
-            if let Some(cb) = on_progress.as_deref_mut() { cb(*done_nfe_steps, ctx.total_nfe_steps); }
-            if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+            *scratch.done_nfe_steps += 1;
+            if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(*scratch.done_nfe_steps, ctx.total_nfe_steps); }
+            if let Some(cb) = callbacks.on_step.as_deref_mut() { cb()?; }
             Ok(v)
         },
     )
 }
 
 /// Internal streaming variant allowing an explicit `short_dit` shard group without weakening `verify_bound_assets`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_multi_window_latents_streaming_with_shards(
-    model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
-    music_tokens: &[usize], seed: u64, initial_reference: Option<&[f32]>,
-    mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
-    mut on_step: Option<&mut dyn FnMut() -> Result<(), TtsError>>,
+    target: &FlowRenderTarget<'_>,
+    music_tokens: &[usize],
+    seed: u64,
+    initial_reference: Option<&[f32]>,
+    callbacks: &mut FlowCallbacks<'_, '_>,
     on_window_finalized: WindowFinalizedCallback<'_>,
-    use_short_dit: bool,
-    shards: &FlowShards,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
+    let (model, assets, cfg) = (target.model, target.assets, target.cfg);
+    let (prompt_proj, lyrics_proj) = (target.prompt_proj, target.lyrics_proj);
     model.verify_bound_assets(cfg, assets)?;
     if !cfg.varlen { return Err(invalid("render_multi_window_latents requires varlen AceConfig")); }
-    let (frames, dit_seq, eff_text_budget) = if use_short_dit {
+    let (frames, dit_seq, eff_text_budget) = if target.use_short_dit {
         let sd = cfg.short_dit.as_ref().ok_or_else(|| invalid("short_dit requested but missing in AceConfig"))?;
         sd.validate(cfg)?;
         (sd.frames, sd.dit_seq, sd.effective_text_budget(cfg))
@@ -448,12 +957,12 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     let (pad_left, max_overlap) = (eff_text_budget - (p_len + l_len), window_overlap(frames));
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
-    let nfe_per_window = cfg.dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))?;
+    let nfe_per_window = cfg.effective_solver()?.nfe_per_window()?;
     let total_nfe_steps = total_windows.checked_mul(nfe_per_window).ok_or_else(|| invalid("total_nfe_steps overflow"))?;
     let mut done_nfe_steps = 0usize;
-    if let Some(cb) = on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
+    if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
     let ctx = FlowWindowCtx {
-        model, assets, cfg, shards, prompt_proj, lyrics_proj,
+        model, assets, cfg, shards: target.shards, prompt_proj, lyrics_proj,
         frames, dit_seq, pad_left, seed, total_nfe_steps,
     };
     let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
@@ -462,16 +971,18 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         let overlap = rendered.min(max_overlap);
         let (start, end) = (rendered - overlap, (rendered - overlap + frames).min(total_frames));
         let redo = overlap.min(16);
+        let mut scratch = FlowScratch {
+            step_in: &mut step_in,
+            dit_in: &mut dit_in,
+            done_nfe_steps: &mut done_nfe_steps,
+        };
         let win_latents = render_flow_window(
             &ctx,
             &music_tokens[start..end],
             &retained[start * LATENT_DIM..],
             redo,
-            &mut step_in,
-            &mut dit_in,
-            &mut done_nfe_steps,
-            on_progress.as_deref_mut(),
-            on_step.as_deref_mut(),
+            &mut scratch,
+            callbacks,
             cancel,
         )?;
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
@@ -487,79 +998,5 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn threefry_noise_is_deterministic_and_gaussian() {
-        let (a, b, c) = (threefry_noise(16, 42).unwrap(), threefry_noise(16, 42).unwrap(), threefry_noise(16, 43).unwrap());
-        assert!(a == b && a != c && a.iter().all(|v| v.is_finite()));
-        let mean = a.iter().map(|&v| v as f64).sum::<f64>() / a.len() as f64;
-        let var = a.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / a.len() as f64;
-        assert!(mean.abs() < 0.1 && (var - 1.0).abs() < 0.15, "mean={mean} var={var}");
-        assert!((threefry_noise(768, 42).unwrap()[64822] - (-5.035_406_f32)).abs() < 1e-5);
-        for bad in [0, usize::MAX, 1usize << 57] { assert!(threefry_noise(bad, 42).is_err()); }
-    }
-
-    #[test]
-    fn window_silence_indexing_and_rk2_misaligned_guards() {
-        let tmp = crate::TempTestDir::new("flow");
-        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("s.qtts"), 8, 4, 16, 16, 24, [0x11; 16]);
-        let sil = fill_window_silence(&assets, 4).unwrap();
-        for f in 0..4 { assert_eq!(sil[f * LATENT_DIM], f as f32); }
-        let h = DIT_HIDDEN_DIM;
-        let mut dst = vec![0.0f32; 10 * h];
-        assert!(pack_varlen_dit_in(&mut dst, 10, 1, &vec![1.0; 2 * h + 1], &vec![2.0; h], &vec![3.0; h], &vec![4.0; h], &vec![5.0; 4 * h], &vec![0.5; 4 * h], 3, 4).is_err());
-        let mut calls = 0;
-        assert!(solve_window_ab3(&vec![0.0; 4 * LATENT_DIM], &vec![0.0; 4 * LATENT_DIM], &[], 4, 4, 0, 2, 0, |_, _, _| {
-            calls += 1;
-            Ok(vec![0.0; if calls == 2 { LATENT_DIM } else { 4 * LATENT_DIM }])
-        }).is_err());
-        assert!(build_valid_mask(0, 0, 0).is_err() && build_valid_mask(MAX_TENSOR_LEN + 1, 0, 0).is_err() && build_valid_mask(10, usize::MAX, 1).is_err());
-        assert!(pack_varlen_dit_in(&mut dst, 10, usize::MAX, &[], &[], &vec![0.0; h], &vec![0.0; h], &vec![0.0; 4 * h], &vec![0.0; 4 * h], 3, 4).is_err());
-        for (vf, wf) in [(0, 0), (1, 1usize << 57), (1, usize::MAX)] { assert!(solve_window_ab3(&[], &[], &[], vf, wf, 0, 1, 0, |_, _, _| Ok(vec![])).is_err()); }
-    }
-
-    #[test]
-    fn valid_mask_and_varlen_packing_layout() {
-        assert_eq!(build_valid_mask(10, 2, 3).unwrap(), vec![0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
-        assert!(build_valid_mask(5, 3, 3).is_err() && build_valid_mask(5, 0, 6).is_err());
-        let (h, frames, dit_seq, pad_left, valid) = (DIT_HIDDEN_DIM, 4, 10, 1, 3);
-        let mut dst = vec![9.0f32; dit_seq * h];
-        pack_varlen_dit_in(&mut dst, dit_seq, pad_left, &vec![1.0; 2 * h], &vec![2.0; h], &vec![3.0; h], &vec![4.0; h], &vec![5.0; frames * h], &vec![0.5; frames * h], valid, frames).unwrap();
-        assert_eq!((dst[0], dst[h], dst[3 * h], dst[4 * h], dst[5 * h], dst[6 * h], dst[9 * h]), (0.0, 1.0, 2.0, 3.0, 4.0, 5.5, 0.0));
-    }
-
-    #[test]
-    fn solve_window_ab3_locks_reference_blends_redo_and_pads_tail() {
-        let (frames, valid, redo) = (8, 6, 2);
-        let (random, source) = (vec![1.0f32; frames * LATENT_DIM], vec![-7.0f32; frames * LATENT_DIM]);
-        let mut reference = vec![10.0f32; 4 * LATENT_DIM];
-        reference[2 * LATENT_DIM..].fill(20.0);
-        let mut seen_pad = true;
-        let out = solve_window_ab3(&random, &source, &reference, valid, frames, redo, 4, 1, |x, _, _| {
-            seen_pad &= x[valid * LATENT_DIM..].iter().all(|&v| v == -7.0);
-            Ok(vec![0.5f32; frames * LATENT_DIM])
-        }).unwrap();
-        assert!(seen_pad && out.len() == valid * LATENT_DIM);
-        assert!(out[..2 * LATENT_DIM].iter().all(|&v| v == 10.0));
-        assert!(out[2 * LATENT_DIM..3 * LATENT_DIM].iter().all(|&v| v == 20.0));
-        assert!(out[3 * LATENT_DIM..].iter().all(|&v| (v - 0.5).abs() < 1e-4));
-    }
-
-    #[test]
-    fn fill_time_embed_validates_length_and_populates_cos_sin() {
-        assert!(fill_time_embed(&mut [], 0.5).is_err());
-        assert!(fill_time_embed(&mut vec![0.0; TIME_ROWS * LATENT_DIM - 1], 0.5).is_err());
-        assert!(fill_time_embed(&mut vec![0.0; TIME_ROWS * LATENT_DIM + 1], 0.5).is_err());
-
-        let mut buf = vec![0.0f32; TIME_ROWS * LATENT_DIM];
-        fill_time_embed(&mut buf, 0.0).unwrap();
-        assert!(buf[..LATENT_DIM].iter().all(|&v| v == 1.0));
-        assert!(buf[LATENT_DIM..].iter().all(|&v| v == 0.0));
-
-        fill_time_embed(&mut buf, 0.75).unwrap();
-        assert!((buf[0] - 0.75_f32.cos()).abs() < 1e-6);
-        assert!((buf[LATENT_DIM] - 0.75_f32.sin()).abs() < 1e-6);
-    }
-}
+#[path = "flow_tests.rs"]
+mod tests;

@@ -246,6 +246,7 @@ impl ModelFactory for AceModelFactory {
             assets.vk_decoder_blob()?,
             VK_ACE_MODE_FP32,
         )?);
+        let _ = assets.reclaim_vk_decoder_blob_pages();
         let backend_arc: Arc<dyn AccelBackend> = Arc::new(backend);
         let pipeline = Arc::new(AceMusicPipeline::with_backend_and_decoder(
             assets,

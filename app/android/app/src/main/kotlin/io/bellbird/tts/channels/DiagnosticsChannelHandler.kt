@@ -76,6 +76,25 @@ internal fun isBenchmarkTargetStillInstalled(
     }
 }
 
+internal fun safeGetEngineStatus(context: Context): Map<String, Any?> = try {
+    EngineBridge.getEngineStatus(context)
+} catch (t: Throwable) {
+    Diagnostics.recordInitThrowable(t)
+    hashMapOf(
+        "ready" to false,
+        "modality" to "unknown",
+        "engineGeneration" to 0L,
+        "modelName" to "",
+        "modelSourceKey" to "",
+        "localFileStamp" to "",
+        "error" to t.javaClass.simpleName,
+        "htpActive" to false,
+        "supportsBatch4" to false,
+        "supportsStyleControl" to false,
+        "supportsVoiceCloning" to false,
+    )
+}
+
 internal class DiagnosticsChannelHandler(
     private val activity: Activity,
     private val appContext: Context,
@@ -168,7 +187,7 @@ internal class DiagnosticsChannelHandler(
                     isDestroyed = activityDestroyed::get,
                     onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
                 ) {
-                    val status = EngineBridge.getEngineStatus(appContext)
+                    val status = safeGetEngineStatus(appContext)
                     activity.runOnUiThread { result.success(status) }
                 }
             }

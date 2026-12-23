@@ -25,7 +25,10 @@ const GDN_SHARD_ELEMS: usize = DSPARK_GDN_ROWS_PER_SHARD * DSPARK_GDN_HEAD_DIM;
 const TRACE_SHARD_ELEMS: usize = DSPARK_TRACE_ROWS_PER_SHARD * DSPARK_GDN_HEAD_DIM;
 const LM_SHARDS: [&str; 6] = ["music0", "music1", "music2", "music3", "music4", "music5"];
 
-type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool);
+pub use super::prefix_cache::{PrefixPrefillCache, PrefixPrefillKey};
+use super::prefix_cache::cache_entry_shape_valid;
+
+type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool, Option<Vec<f32>>);
 
 fn last_music3_step(visits: &[(usize, u8)]) -> Result<usize, TtsError> {
     visits
@@ -63,18 +66,14 @@ fn copy_tap_rows(taps: &mut [f32], src: &[f32], slot: usize, n: usize) {
 }
 
 /// Exact FP32 RMSNorm (`weight + 1.0`, `eps = 1e-6`, matching `music::rms_norm_dot_pair`).
+///
+/// Validates dimensions and delegates to L0 `voice_hal::ops::rmsnorm_batch_plus_one_f64acc`.
 pub fn rms_norm_rows(src: &[f32], weight: &[f32], dst: &mut [f32]) -> Result<(), TtsError> {
     let w = weight.len();
     if w == 0 || !src.len().is_multiple_of(w) || dst.len() != src.len() {
         return Err(invalid("rms_norm_rows dimension mismatch"));
     }
-    for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
-        let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
-        let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
-        for i in 0..w {
-            y[i] = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
-        }
-    }
+    voice_hal::ops::rmsnorm_batch_plus_one_f64acc(src, weight, 1e-6_f64, dst);
     Ok(())
 }
 
@@ -187,6 +186,10 @@ impl<'a> FlashDsparkBackend<'a> {
         })
     }
 
+    pub fn model_instance_id(&self) -> u64 {
+        self.model.instance_id()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_visits(
         &mut self,
@@ -243,7 +246,13 @@ impl<'a> FlashDsparkBackend<'a> {
         Ok(())
     }
 
-    fn prefill_prefix(&mut self, prefix_emb: &[f32], prefix_len: usize, cancel: &CancelToken) -> Result<PrefillState, TtsError> {
+    fn prefill_prefix(
+        &mut self,
+        prefix_emb: &[f32],
+        prefix_len: usize,
+        collect_taps: bool,
+        cancel: &CancelToken,
+    ) -> Result<PrefillState, TtsError> {
         let b = DSPARK_BLOCK_SIZE;
         let padded = prefix_len.div_ceil(b) * b;
         if padded > self.cfg.capacity {
@@ -254,6 +263,14 @@ impl<'a> FlashDsparkBackend<'a> {
         let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
         let mut gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
         let mut taps = vec![0.0f32; b * DSPARK_TAP_TOTAL_DIM];
+        let mut prefix_taps = if collect_taps {
+            let total_taps = prefix_len
+                .checked_mul(DSPARK_TAP_TOTAL_DIM)
+                .ok_or_else(|| invalid("prefix_taps size overflow"))?;
+            Some(vec![0.0f32; total_taps])
+        } else {
+            None
+        };
         let mut last_hidden = vec![0.0f32; LM_WIDTH];
         let mut initial_has_override = false;
         let no_ov = vec![None; n_visits];
@@ -269,7 +286,12 @@ impl<'a> FlashDsparkBackend<'a> {
             let tr_opt = if is_partial { Some(gdn_traces.as_mut_slice()) } else { None };
             self.run_visits(pos, b, &no_ov, Some(&mut taps), Some(&mut gdn_outs), tr_opt, cancel)?;
             last_hidden.copy_from_slice(&self.hidden_buf[(keep - 1) * LM_WIDTH..keep * LM_WIDTH]);
-            self.model.append_kv_pair_rows("dspark_draft", 0, pos, &taps[..keep * DSPARK_TAP_TOTAL_DIM], keep, cancel)?;
+            let keep_taps = &taps[..keep * DSPARK_TAP_TOTAL_DIM];
+            self.model.append_kv_pair_rows("dspark_draft", 0, pos, keep_taps, keep, cancel)?;
+            if let Some(buf) = prefix_taps.as_mut() {
+                let off = pos * DSPARK_TAP_TOTAL_DIM;
+                buf[off..off + keep_taps.len()].copy_from_slice(keep_taps);
+            }
             if is_partial {
                 let mut scratch = vec![vec![0.0f32; GDN_SHARD_ELEMS]; n_visits];
                 rollback_gdn_states_parallel(
@@ -280,7 +302,7 @@ impl<'a> FlashDsparkBackend<'a> {
                 copy_roundtrip_f16_parallel(&gdn_outs, &mut prev_gdn, None)?;
             }
         }
-        Ok((last_hidden, prev_gdn, initial_has_override))
+        Ok((last_hidden, prev_gdn, initial_has_override, prefix_taps))
     }
 }
 
@@ -371,21 +393,20 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken) -> Result<(), TtsError> {
         self.model.append_kv_pair_rows("dspark_draft", 0, pos, taps, m, cancel)
     }
+
+    fn outputs_prevalidated_finite(&self) -> bool {
+        // Every shard output in `run_visits` flows through `CompiledSubgraph::run_guarded`,
+        // which validates full-buffer IEEE-754 finiteness via ARM64 NEON `all_f32_finite`.
+        true
+    }
 }
 
-/// Prefill prefix and return `(backend, session)` ready for incremental `step_until` calls.
-#[allow(clippy::too_many_arguments)]
-pub fn start_dspark_flash_session<'a>(
-    model: &'a Flash,
-    assets: &'a AceAssets,
-    cfg: &'a AceConfig,
-    markov: &MarkovHead,
+fn validate_dspark_start(
+    cfg: &AceConfig,
     lm_prefix_ids: &[u32],
     max_tokens: usize,
-    seed: u64,
     params: SampleParams,
-    cancel: &CancelToken,
-) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
+) -> Result<usize, TtsError> {
     params.validate()?;
     let prefix_len = lm_prefix_ids.len();
     if prefix_len == 0 || max_tokens == 0 {
@@ -394,12 +415,26 @@ pub fn start_dspark_flash_session<'a>(
     if prefix_len.checked_add(max_tokens).is_none_or(|t| t > cfg.capacity) {
         return Err(invalid(format!("prefix_len ({prefix_len}) + max_tokens ({max_tokens}) > capacity ({})", cfg.capacity)));
     }
-    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
-    let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
-    let (last_hidden, prev_gdn, initial_has_override) = backend.prefill_prefix(&prefix_emb, prefix_len, cancel)?;
+    Ok(prefix_len)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_dspark_session_start<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    markov: &MarkovHead,
+    backend: FlashDsparkBackend<'a>,
+    prefix_len: usize,
+    last_hidden: &[f32],
+    prev_gdn: Vec<Vec<f32>>,
+    initial_has_override: bool,
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
     let mut normed = vec![0.0f32; LM_WIDTH];
-    rms_norm_rows(&last_hidden, assets.lm_norm_weight(), &mut normed)?;
+    rms_norm_rows(last_hidden, assets.lm_norm_weight(), &mut normed)?;
     let mut first_logits = model.run("head_raw", &normed, cancel)?;
     if first_logits.len() != LM_VOCAB {
         return Err(invalid(format!("initial head_raw len {} != {LM_VOCAB}", first_logits.len())));
@@ -418,6 +453,94 @@ pub fn start_dspark_flash_session<'a>(
         &backend, markov, prefix_len, first_token, prev_gdn, initial_has_override, max_tokens, rng_seed,
     )?;
     Ok((backend, session))
+}
+
+/// Prefill prefix and return `(backend, session)` ready for incremental `step_until` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn start_dspark_flash_session<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession), TtsError> {
+    let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
+    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
+    let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
+    let (last_hidden, prev_gdn, initial_has_override, _) =
+        backend.prefill_prefix(&prefix_emb, prefix_len, false, cancel)?;
+    finalize_dspark_session_start(
+        model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
+        initial_has_override, max_tokens, seed, params, cancel,
+    )
+}
+
+/// Prefill prefix using an optional resident [`PrefixPrefillCache`] slot, returning
+/// `(backend, session, cache_hit)`.
+///
+/// Cross-`Flash` reuse is strictly rejected by matching `cache.flash_instance_id` against
+/// `model.instance_id()`. Callers must still ensure the resident `Flash`'s `music0..5` KV slots
+/// `[0..prefix_len)` remain intact (i.e. `valid_len >= prefix_len` and not overwritten).
+///
+/// On a hit, `music0..5` prefill is skipped completely, `dspark_draft`'s append-only KV bank
+/// is replayed from `pos = 0` using `prefix_taps`, and `initial_has_override` is always forced
+/// `true` so the first verify (or tail single-step) call resets GDN state at `pos = prefix_len`
+/// (even when `prefix_len` is a multiple of 8). On a miss, `cache_slot` is cleared before
+/// prefill runs and repopulated only after prefill completes successfully.
+#[allow(clippy::too_many_arguments)]
+pub fn start_dspark_flash_session_with_cache<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cache_slot: &mut Option<PrefixPrefillCache>,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession, bool), TtsError> {
+    let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
+    let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
+    let flash_id = backend.model_instance_id();
+    let key = PrefixPrefillKey::from_run(cfg, assets, lm_prefix_ids);
+    let n_visits = backend.visits.len();
+
+    let hit = cache_slot.as_ref().is_some_and(|c| {
+        c.matches_for_flash(flash_id, &key) && cache_entry_shape_valid(c, prefix_len, n_visits)
+    });
+
+    let (last_hidden, prev_gdn, initial_has_override, cache_hit) = if hit {
+        let cached = cache_slot.as_ref().expect("checked above");
+        backend
+            .model
+            .append_kv_pair_rows("dspark_draft", 0, 0, &cached.prefix_taps, prefix_len, cancel)?;
+        (cached.last_hidden.clone(), cached.prev_gdn.clone(), true, true)
+    } else {
+        *cache_slot = None;
+        let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
+        let (lh, pg, init_ov, taps_opt) =
+            backend.prefill_prefix(&prefix_emb, prefix_len, true, cancel)?;
+        let prefix_taps = taps_opt.expect("prefix_taps collected when collect_taps=true");
+        *cache_slot = Some(PrefixPrefillCache {
+            flash_instance_id: flash_id,
+            key,
+            last_hidden: lh.clone(),
+            prev_gdn: pg.clone(),
+            prefix_taps,
+        });
+        (lh, pg, init_ov, false)
+    };
+
+    let (backend, session) = finalize_dspark_session_start(
+        model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
+        initial_has_override, max_tokens, seed, params, cancel,
+    )?;
+    Ok((backend, session, cache_hit))
 }
 
 /// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
@@ -442,224 +565,5 @@ pub fn generate_dspark_flash(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::{DsparkMeta, DIT_HIDDEN_DIM};
-    use crate::ExpectedRecurrent;
-    use std::sync::{Arc, Mutex};
-    use voice_hal::plugin_abi::{AccelInfo, AccelRunParams, TensorIn, TensorOut};
-    use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, LoadedModel, PerfHint};
-
-    const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-
-    #[derive(Default)]
-    struct TraceState {
-        calls: Vec<(String, u32, usize, bool, bool)>, // (id, seq_pos, h_len, has_gdn_in, has_tap_out)
-        appended: Vec<(usize, Vec<f32>)>,
-        draft_first_vals: Vec<Vec<f32>>,
-        write_lens: Vec<usize>,
-        head_lens: Vec<usize>,
-        head_first_vals: Vec<(usize, f32)>,
-        first_gdn_override: Option<(usize, [f32; 4])>, // (pos, [conv0, conv1, conv2, state0])
-    }
-
-    struct MockSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, state: Arc<Mutex<TraceState>> }
-    impl CompiledSubgraph for MockSg {
-        fn subgraph_id(&self) -> &str { &self.id }
-        fn backend_name(&self) -> &str { "mock" }
-        fn info(&self) -> &AccelInfo { &self.info }
-        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
-        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
-            use crate::dspark::{DSPARK_BLOCK_SIZE as B, DSPARK_CONV_KERN_TAPS as CT, DSPARK_CONV_WIDTH as CW, DSPARK_GDN_HEADS as GH};
-            const CE: usize = CT * CW;
-            const PE: usize = B * CW;
-            const KU: usize = GH * B * DSPARK_GDN_HEAD_DIM;
-            const DE: usize = GH * B;
-            let mut st = self.state.lock().unwrap();
-            let gdn_in = ins.iter().find(|i| i.name.to_str() == Ok("gdn_in"));
-            let has_tap = outs.iter().any(|o| o.name.to_str() == Ok("tap_out"));
-            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
-            st.calls.push((self.id.clone(), params.seq_pos, ins[0].data.len(), gdn_in.is_some(), has_tap));
-            if self.id == "music0" && st.first_gdn_override.is_none() {
-                if let Some(g) = gdn_in {
-                    st.first_gdn_override = Some((pos, [g.data[0], g.data[CW], g.data[2 * CW], g.data[CE]]));
-                }
-            }
-            if self.id == "write" {
-                st.write_lens.push(ins[0].data.len() / LM_WIDTH);
-            } else if self.id == "head_raw" {
-                let rows = ins[0].data.len() / LM_WIDTH;
-                st.head_lens.push(rows);
-                st.head_first_vals.push((rows, ins[0].data[0]));
-            } else if self.id == "dspark_draft" && outs.is_empty() {
-                st.appended.push((pos, ins[0].data.to_vec()));
-                return Ok(());
-            } else if self.id == "dspark_draft" {
-                st.draft_first_vals.push(ins[0].data.as_chunks::<LM_WIDTH>().0.iter().map(|r| r[0]).collect());
-            }
-            for o in outs {
-                o.data.fill(0.0);
-                match o.name.to_str().unwrap_or("") {
-                    "tap_out" => {
-                        let tag = match self.id.as_str() { "music0" => 10.0, "music1" => 20.0, "music4" => 40.0, "music5" => 50.0, _ => 99.0 };
-                        o.data.fill(tag);
-                    }
-                    "hidden_out" if self.id == "music3" => {
-                        o.data.fill(30.0 + (params.seq_pos >> 24) as f32);
-                    }
-                    "hidden_out" if self.id == "music5" => {
-                        o.data.fill(4.0); // Target LM outputs 4.0 -> CPU rms_norm turns this into 1.0
-                    }
-                    "hidden_out" if self.id == "dspark_draft" => {
-                        o.data.fill(7.0); // Drafter already normed -> head_raw must see raw 7.0
-                    }
-                    "gdn_out" if self.id == "music0" && pos == 0 => {
-                        for r in 0..CT { o.data[r * CW] = 100.0 + r as f32; }
-                        o.data[CE] = 2.0;
-                    }
-                    "gdn_trace" if self.id == "music0" => {
-                        for t in 0..B { o.data[t * CW] = 1.0 + t as f32; }
-                        let (ko, uo, doff, wo) = (PE, PE + KU, PE + 2 * KU, PE + 2 * KU + DE);
-                        o.data[ko] = 1.0;
-                        o.data[uo] = 0.25;
-                        for p in 0..B { o.data[doff + p] = 0.5; o.data[wo + p * B] = 1.0; }
-                    }
-                    "y" if self.id == "head_raw" => {
-                        let rows = o.data.len() / LM_VOCAB;
-                        for r in 0..rows { o.data[r * LM_VOCAB + 2] = 10.0; }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-    }
-
-    struct MockBe { health: Arc<AccelBackendHealth>, state: Arc<Mutex<TraceState>> }
-    impl AccelBackend for MockBe {
-        fn backend_id(&self) -> &str { "qnn" }
-        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
-        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
-        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
-            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
-            Ok(Arc::new(MockSg { id: id.to_string(), health: self.health.clone(), info, state: self.state.clone() }))
-        }
-    }
-
-    use std::path::Path;
-
-    fn write_dspark_audits(dir: &Path, cfg: &AceConfig, write_has_v8: bool) {
-        let (cap, cw, dcw) = (cfg.capacity, cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
-        let (gr, tr) = (DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD);
-        for (i, id) in LM_SHARDS.iter().enumerate() {
-            let tap = if matches!(i, 0 | 1 | 4 | 5) { format!(r#","tap_out":[8,{LM_WIDTH}]"#) } else { String::new() };
-            let audit = format!(
-                r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256]{tap},"gdn_trace":[{tr},128]}}}}"#
-            );
-            std::fs::write(dir.join(format!("{id}.audit.json")), audit).unwrap();
-            std::fs::write(dir.join(format!("{id}.v8.ctx.onnx")), b"stub").unwrap();
-        }
-        let w_v8 = if write_has_v8 { format!(r#","v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_WIDTH}]}}"#) } else { String::new() };
-        std::fs::write(dir.join("write.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}{w_v8}}}"#)).unwrap();
-        if write_has_v8 { std::fs::write(dir.join("write.v8.ctx.onnx"), b"stub").unwrap(); }
-        std::fs::write(dir.join("head_raw.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}},"v8_inputs":{{"x":[8,{LM_WIDTH}]}},"v8_outputs":{{"y":[8,{LM_VOCAB}]}}}}"#)).unwrap();
-        std::fs::write(dir.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
-        std::fs::write(dir.join("dspark_draft.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{LM_WIDTH}]}},"append_inputs":{{"taps_in":[1,{DSPARK_TAP_TOTAL_DIM}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#)).unwrap();
-        std::fs::write(dir.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
-    }
-
-    #[test]
-    fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw() {
-        for (depth, prefix_len, write_has_v8, expected_tap2, exp_override) in [
-            (1usize, 11usize, false, 30.0f32, Some([1.0, 2.0, 3.0, 1.25])),   // depth=1, keep=3, prev_state=2.0 -> 2*0.5+0.25
-            (2usize, 10usize, true, 31.0f32, Some([102.0, 1.0, 2.0, 1.25])),  // depth=2, keep=2 -> conv[0] pulls prev_conv[2]=102
-            (1usize, 8usize, true, 30.0f32, None),                             // exact multiple of 8 -> no initial override
-            (1usize, 3usize, true, 30.0f32, Some([1.0, 2.0, 3.0, 0.25])),     // prefix < 8 -> rollback from zero state
-        ] {
-            let tmp = crate::TempTestDir::new(&format!("dsf_d{depth}_p{prefix_len}"));
-            let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x33; 16]);
-            let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
-            let cfg = AceConfig {
-                target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-                dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: depth, dit_steps: 2, dit_cache: 0,
-                tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-                dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
-                dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-                short_dit: None,
-            };
-            write_dspark_audits(&tmp.0, &cfg, write_has_v8);
-            let state = Arc::new(Mutex::new(TraceState::default()));
-            let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
-            let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state: state.clone() }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
-            flash.activate_npu().unwrap();
-            let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
-            mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
-            mk_bytes.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
-            mk_bytes.extend_from_slice(&1u32.to_le_bytes());
-            mk_bytes.resize(16 + 4 * LM_VOCAB, 0);
-            let markov = MarkovHead::from_bytes(&mk_bytes).unwrap();
-            let prefix_ids = vec![256u32; prefix_len];
-            let res = generate_dspark_flash(
-                &flash, &assets, &cfg, &markov, &prefix_ids, 9, 7,
-                SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
-                None, &CancelToken::new(),
-            ).unwrap();
-            assert_eq!(res.tokens, vec![2; 9]);
-            let st = state.lock().unwrap();
-            assert_eq!((st.appended[0].0, st.appended[prefix_len - 1].0), (0, prefix_len - 1));
-            for (pos, row) in &st.appended[..prefix_len] {
-                for (slot, exp_v) in [(0, 10.0), (1, 20.0), (2, expected_tap2), (3, 40.0), (4, 50.0)] {
-                    assert_eq!(row[slot * LM_WIDTH], exp_v, "d={depth} p={prefix_len} pos={pos} slot={slot}");
-                }
-            }
-            let first_verify = st.calls.iter().find(|c| c.0 == "music0" && (c.1 & 0x00FF_FFFF) == prefix_len as u32).unwrap();
-            assert_eq!(first_verify.3, exp_override.is_some(), "d={depth} p={prefix_len}");
-            if let Some(exp_vals) = exp_override {
-                assert_eq!(st.first_gdn_override, Some((prefix_len, exp_vals)), "d={depth} p={prefix_len}");
-            } else {
-                assert!(st.first_gdn_override.is_none());
-            }
-            assert_eq!(st.draft_first_vals[0], vec![4.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            if write_has_v8 { assert!(st.write_lens.iter().all(|&l| l == 8)); } else { assert!(st.write_lens.iter().all(|&l| l == 1)); }
-            // head_raw sequence: [0] initial target n=1 (normed 4.0 -> 1.0), [1] draft n=8 (raw 7.0), [2] verify n=8 (normed 4.0 -> 1.0).
-            assert_eq!(st.head_lens, vec![1, 8, 8]);
-            assert!((st.head_first_vals[0].1 - 1.0).abs() < 1e-4);
-            assert!((st.head_first_vals[1].1 - 7.0).abs() < 1e-5);
-            assert!((st.head_first_vals[2].1 - 1.0).abs() < 1e-4);
-        }
-    }
-
-    #[test]
-    fn verify_block_into_reuses_buffers_across_rounds() {
-        let tmp = crate::TempTestDir::new("dsf_reuse");
-        let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x44; 16]);
-        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
-        let cfg = AceConfig {
-            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
-            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
-            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
-            dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
-            short_dit: None,
-        };
-        write_dspark_audits(&tmp.0, &cfg, true);
-        let state = Arc::new(Mutex::new(TraceState::default()));
-        let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
-        let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
-        flash.activate_npu().unwrap();
-        let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
-        let ov = vec![None; backend.num_visits()];
-        let toks = [0usize; DSPARK_BLOCK_SIZE];
-        let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
-        backend.verify_block_into(0, &toks, &ov, &mut out, &CancelToken::new()).unwrap();
-        let taps_ptr = out.taps.as_ptr();
-        let gdn_ptr = out.gdn_outs[0].as_ptr();
-        let trace_ptr = out.gdn_traces[0].as_ptr();
-        let eos_ptr = out.eos_logits.as_ptr();
-        backend.verify_block_into(8, &toks, &ov, &mut out, &CancelToken::new()).unwrap();
-        assert_eq!(out.taps.as_ptr(), taps_ptr);
-        assert_eq!(out.gdn_outs[0].as_ptr(), gdn_ptr);
-        assert_eq!(out.gdn_traces[0].as_ptr(), trace_ptr);
-        assert_eq!(out.eos_logits.as_ptr(), eos_ptr);
-    }
-}
+#[path = "flash_tests.rs"]
+mod tests;

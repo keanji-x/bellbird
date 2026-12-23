@@ -14,6 +14,10 @@ constexpr uint64_t kAcedecAlign = 256ull;
 constexpr uint32_t kExpectedAcedecTensorCount = 68u;
 constexpr uint32_t kMaxAcedecNameLen = 256u;
 constexpr uint32_t kMinWorkGroupInvocations = 256u;
+constexpr uint32_t kMinWorkGroupSizeX = 64u;
+constexpr uint32_t kMinWorkGroupSizeY = 16u;
+constexpr uint32_t kMinWorkGroupSizeZ = 8u;
+constexpr uint32_t kMinSharedMemoryBytes = 4928u; // out_conv7x7.comp: 14*22*2*8 bytes LDS
 constexpr uint32_t kMinWorkGroupCountX = 4096u;
 constexpr uint32_t kMinWorkGroupCountY = 35278u; // snake_nhwc on block.7 tile: (274*1030+7)/8
 constexpr uint32_t kMinWorkGroupCountZ = 256u;   // pixel_shuffle on block.7 tile: 2048/16 = 128
@@ -39,6 +43,11 @@ struct VkDeviceCapSnapshot {
     uint32_t max_compute_work_group_count[3] = {0, 0, 0};
     uint32_t max_descriptor_set_storage_buffers = 0;
     uint32_t max_per_stage_descriptor_storage_buffers = 0;
+    uint32_t max_compute_shared_memory_size = 16384u;
+    uint32_t max_compute_work_group_size[3] = {128u, 128u, 64u};
+    uint32_t vendor_id = 0u;
+    uint32_t device_id = 0u;
+    uint32_t subgroup_size = 0u;
 };
 
 inline bool check_vk_decoder_caps(
@@ -86,6 +95,19 @@ inline bool check_vk_decoder_caps(
     if (c.max_per_stage_descriptor_storage_buffers < kMinPerStageDescriptorStorageBuffers) {
         std::snprintf(buf, sizeof(buf), "maxPerStageDescriptorStorageBuffers (%u) < %u",
                       c.max_per_stage_descriptor_storage_buffers, kMinPerStageDescriptorStorageBuffers);
+        return fail(buf);
+    }
+    if (c.max_compute_shared_memory_size < kMinSharedMemoryBytes) {
+        std::snprintf(buf, sizeof(buf), "maxComputeSharedMemorySize (%u) < %u bytes",
+                      c.max_compute_shared_memory_size, kMinSharedMemoryBytes);
+        return fail(buf);
+    }
+    if (c.max_compute_work_group_size[0] < kMinWorkGroupSizeX ||
+        c.max_compute_work_group_size[1] < kMinWorkGroupSizeY ||
+        c.max_compute_work_group_size[2] < kMinWorkGroupSizeZ) {
+        std::snprintf(buf, sizeof(buf), "maxComputeWorkGroupSize (%u,%u,%u) < (%u,%u,%u)",
+                      c.max_compute_work_group_size[0], c.max_compute_work_group_size[1], c.max_compute_work_group_size[2],
+                      kMinWorkGroupSizeX, kMinWorkGroupSizeY, kMinWorkGroupSizeZ);
         return fail(buf);
     }
     if (reason) reason->clear();

@@ -78,6 +78,104 @@ inline constexpr bool recurrent_pos_valid_with_override(
     return has_gdn_override ? (pos <= valid_len) : recurrent_pos_contiguous(pos, valid_len);
 }
 
+// Zero stale FP16 KV tail `[pos .. valid_len)` across every head in layout `[kv_heads, max_seq, head_dim]`.
+// Works identically on QnnHtpShared-backed and CPU-fallback buffers so rewound recurrent calls
+// observe exact zeroed KV beyond `pos` without relying on finite attention-mask suppression.
+inline bool zero_recurrent_kv_tail_u16(
+    uint16_t* k_buf,
+    uint16_t* v_buf,
+    size_t    kv_heads,
+    size_t    max_seq,
+    size_t    head_dim,
+    uint32_t  pos,
+    uint32_t  valid_len
+) noexcept {
+    if (k_buf == nullptr || v_buf == nullptr || kv_heads == 0u || head_dim == 0u) return false;
+    if (pos >= valid_len || static_cast<size_t>(valid_len) > max_seq) return false;
+    const size_t tail_rows = static_cast<size_t>(valid_len - pos);
+    if (tail_rows > std::numeric_limits<size_t>::max() / head_dim) return false;
+    const size_t tail_elems = tail_rows * head_dim;
+    if (tail_elems > std::numeric_limits<size_t>::max() / sizeof(uint16_t)) return false;
+    if (max_seq > std::numeric_limits<size_t>::max() / head_dim) return false;
+    const size_t head_stride = max_seq * head_dim;
+    if (kv_heads > std::numeric_limits<size_t>::max() / head_stride) return false;
+    const size_t pos_off = static_cast<size_t>(pos) * head_dim;
+    const size_t tail_bytes = tail_elems * sizeof(uint16_t);
+    for (size_t head = 0u; head < kv_heads; ++head) {
+        const size_t dst_off = head * head_stride + pos_off;
+        std::memset(k_buf + dst_off, 0, tail_bytes);
+        std::memset(v_buf + dst_off, 0, tail_bytes);
+    }
+    return true;
+}
+
+// Restore a previously saved FP16 KV tail `[pos .. valid_len)` across every head.
+inline void restore_recurrent_kv_tail_u16(
+    uint16_t*       k_buf,
+    uint16_t*       v_buf,
+    const uint16_t* k_backup,
+    const uint16_t* v_backup,
+    size_t          kv_heads,
+    size_t          max_seq,
+    size_t          head_dim,
+    uint32_t        pos,
+    uint32_t        valid_len
+) noexcept {
+    if (!k_buf || !v_buf || !k_backup || !v_backup ||
+        kv_heads == 0u || head_dim == 0u ||
+        pos >= valid_len || static_cast<size_t>(valid_len) > max_seq) {
+        return;
+    }
+    const size_t tail_elems = static_cast<size_t>(valid_len - pos) * head_dim;
+    const size_t head_stride = max_seq * head_dim;
+    const size_t pos_off = static_cast<size_t>(pos) * head_dim;
+    const size_t tail_bytes = tail_elems * sizeof(uint16_t);
+    for (size_t head = 0u; head < kv_heads; ++head) {
+        const size_t dst_off = head * head_stride + pos_off;
+        const size_t src_off = head * tail_elems;
+        std::memcpy(k_buf + dst_off, k_backup + src_off, tail_bytes);
+        std::memcpy(v_buf + dst_off, v_backup + src_off, tail_bytes);
+    }
+}
+
+// Backup `[pos .. valid_len)` across every head into host scratch vectors BEFORE zeroing the tail
+// in-place, so failed/throwing recurrent rewind runs preserve prior KV contents untouched.
+inline bool save_and_zero_recurrent_kv_tail_u16(
+    uint16_t*              k_buf,
+    uint16_t*              v_buf,
+    std::vector<uint16_t>* k_backup,
+    std::vector<uint16_t>* v_backup,
+    size_t                 kv_heads,
+    size_t                 max_seq,
+    size_t                 head_dim,
+    uint32_t               pos,
+    uint32_t               valid_len
+) {
+    if (!k_buf || !v_buf || !k_backup || !v_backup || kv_heads == 0u || head_dim == 0u) return false;
+    if (pos >= valid_len || static_cast<size_t>(valid_len) > max_seq) return false;
+    const size_t tail_rows = static_cast<size_t>(valid_len - pos);
+    if (tail_rows > std::numeric_limits<size_t>::max() / head_dim) return false;
+    const size_t tail_elems = tail_rows * head_dim;
+    if (kv_heads > std::numeric_limits<size_t>::max() / tail_elems) return false;
+    const size_t total_tail = kv_heads * tail_elems;
+    if (tail_elems > std::numeric_limits<size_t>::max() / sizeof(uint16_t)) return false;
+    if (max_seq > std::numeric_limits<size_t>::max() / head_dim) return false;
+    const size_t head_stride = max_seq * head_dim;
+    if (kv_heads > std::numeric_limits<size_t>::max() / head_stride) return false;
+
+    k_backup->resize(total_tail);
+    v_backup->resize(total_tail);
+    const size_t pos_off = static_cast<size_t>(pos) * head_dim;
+    const size_t tail_bytes = tail_elems * sizeof(uint16_t);
+    for (size_t head = 0u; head < kv_heads; ++head) {
+        const size_t src_off = head * head_stride + pos_off;
+        const size_t dst_off = head * tail_elems;
+        std::memcpy(k_backup->data() + dst_off, k_buf + src_off, tail_bytes);
+        std::memcpy(v_backup->data() + dst_off, v_buf + src_off, tail_bytes);
+    }
+    return zero_recurrent_kv_tail_u16(k_buf, v_buf, kv_heads, max_seq, head_dim, pos, valid_len);
+}
+
 // Strong exception safety helper for recurrent slot buffer initialization.
 // On any exception, calls `release_all()` and leaves `*ready = false` before rethrowing.
 template <typename AllocAllFn, typename ReleaseAllFn>

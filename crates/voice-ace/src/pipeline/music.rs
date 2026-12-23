@@ -67,28 +67,10 @@ pub fn control_rows_direct(start: usize, n: usize, capacity: usize, ctrl_w: usiz
 }
 
 /// Exact FP32 orthogonal loop injection on CPU (avoids extra FastRPC roundtrips per token).
+///
+/// Delegates to L0 `voice_hal::ops::ortho_inject_rows`.
 pub fn ortho_inject_cpu(state: &mut [f32], update: &[f32], decay: &[f32], rows: usize) {
-    for r in 0..rows {
-        let s = &mut state[r * LM_WIDTH..(r + 1) * LM_WIDTH];
-        let u = &update[r * LM_WIDTH..(r + 1) * LM_WIDTH];
-        let mut max_abs = 0.01f32;
-        for i in 0..LM_WIDTH {
-            s[i] *= decay[i];
-            max_abs = max_abs.max(u[i].abs());
-        }
-        let inv = 1.0 / max_abs;
-        let (mut num, mut den) = (0.0f64, 0.0f64);
-        for i in 0..LM_WIDTH {
-            let sc = (u[i] * inv) as f64;
-            num += (s[i] as f64) * sc;
-            den += sc * sc;
-        }
-        let eps = (0.001 * inv) as f64;
-        let factor = (num / (den + eps * eps)) as f32;
-        for i in 0..LM_WIDTH {
-            s[i] = (s[i] - u[i] * inv * factor) + u[i];
-        }
-    }
+    voice_hal::ops::ortho_inject_rows(state, update, decay, LM_WIDTH, rows);
 }
 
 /// Sampling parameters for the Music LM head.
@@ -576,6 +558,36 @@ mod tests {
         (state[0], state[1], update[0]) = (3.0, 4.0, 2.0);
         ortho_inject_cpu(&mut state, &update, &decay, 1);
         assert!((state[0] - 2.0).abs() < 1e-3 && (state[1] - 4.0).abs() < 1e-3);
+        // Multi-row exactness check against independent scalar FP64 reference.
+        let mut seed = 0x9988_7766u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 4.0
+        };
+        let rows = 3usize;
+        let mut got_s: Vec<f32> = (0..rows * LM_WIDTH).map(|_| rnd()).collect();
+        let mut ref_s = got_s.clone();
+        let upd: Vec<f32> = (0..rows * LM_WIDTH).map(|_| rnd()).collect();
+        let dec: Vec<f32> = (0..LM_WIDTH).map(|i| 0.5 + 0.5 * ((i % 17) as f32 / 17.0)).collect();
+        ortho_inject_cpu(&mut got_s, &upd, &dec, rows);
+        for r in 0..rows {
+            let s = &mut ref_s[r * LM_WIDTH..(r + 1) * LM_WIDTH];
+            let u = &upd[r * LM_WIDTH..(r + 1) * LM_WIDTH];
+            let mut max_abs = 0.01f32;
+            for i in 0..LM_WIDTH { s[i] *= dec[i]; max_abs = max_abs.max(u[i].abs()); }
+            let inv = 1.0f32 / max_abs;
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for i in 0..LM_WIDTH {
+                let sc = (u[i] * inv) as f64;
+                num += (s[i] as f64) * sc;
+                den += sc * sc;
+            }
+            let eps = (0.001f32 * inv) as f64;
+            let factor = (num / (den + eps * eps)) as f32;
+            for i in 0..LM_WIDTH { s[i] = (s[i] - u[i] * inv * factor) + u[i]; }
+        }
+        let max_diff = got_s.iter().zip(&ref_s).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff <= 1e-6, "ortho_inject_cpu max_diff={max_diff}");
         assert!(check_write_len(LM_WIDTH, 1).is_ok() && check_write_len(LM_WIDTH - 1, 1).is_err() && check_write_len(0, usize::MAX).is_err());
     }
 
@@ -704,6 +716,7 @@ mod tests {
             dit_seq: 10, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0, tokens: 2,
             varlen: false, prompt_max: 0, lyrics_max: 0, text_budget: 0, dit_masked: false, front_split: false,
             flat_layout: false, model_fp: None, dspark: None, short_dit: None,
+            render_profiles: crate::RenderProfiles::default(), solver_override: None,
         };
         let cw = cfg.ctrl_width().unwrap();
         for id in shard_ids() {

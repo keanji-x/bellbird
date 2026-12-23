@@ -608,4 +608,292 @@ class VoiceCatalogTest {
             selectWaveDispatchPlan(b4Snap.copy(modality = EngineBridge.MODALITY_MUSIC), expectedGeneration = 4L) { 0..3 },
         )
     }
+
+    @Test
+    fun initGateCatchesThrowablesInEnsureReloadAndAsyncInitAndAppliesCooldown() {
+        var nowMs = 1_000L
+        var shouldThrowRefresh = false
+        val captured = mutableListOf<Throwable>()
+        val catalog = VoiceCatalog {
+            if (shouldThrowRefresh) error("refresh boom")
+            listOf(builtin)
+        }
+        val gate = EngineInitGate(
+            voices = catalog,
+            retryCooldownMs = 2_000L,
+            clockMs = { nowMs },
+            launchAsync = { task -> task.run() },
+            onInitThrowable = { captured.add(it) },
+        )
+
+        // ensureInitialized catches Throwable from initializeLocked and starts cooldown.
+        assertFalse(gate.ensureInitialized { throw IllegalStateException("init boom") })
+        assertFalse(gate.initialized)
+        assertEquals(1, captured.size)
+        assertTrue(captured.last() is IllegalStateException)
+        assertFalse(gate.triggerAsyncInit { true }) // suppressed by cooldown
+
+        // triggerAsyncInit catches Throwable from runInit after cooldown elapses.
+        nowMs += 2_500L
+        assertTrue(gate.triggerAsyncInit { throw UnsatisfiedLinkError("missing so") })
+        assertFalse(gate.initialized)
+        assertEquals(2, captured.size)
+        assertTrue(captured.last() is UnsatisfiedLinkError)
+        assertFalse(gate.triggerAsyncInit { true }) // suppressed by cooldown again
+
+        // Throwable from voices.refresh() leaves initialized=false and triggers callback + cooldown.
+        shouldThrowRefresh = true
+        assertFalse(gate.ensureInitialized { true })
+        assertFalse(gate.initialized)
+        assertEquals(3, captured.size)
+        assertFalse(gate.triggerAsyncInit { true })
+
+        // reload catches Throwable without leaking it.
+        shouldThrowRefresh = false
+        assertFalse(
+            gate.reload(
+                resetLocked = { true },
+                initializeLocked = { throw RuntimeException("reload boom") },
+            ),
+        )
+        assertFalse(gate.initialized)
+        assertEquals(4, captured.size)
+
+        // Once recovered, initialization succeeds cleanly.
+        assertTrue(gate.ensureInitialized { true })
+        assertTrue(gate.initialized)
+        assertEquals(listOf(builtin), gate.listCachedVoices())
+    }
+
+    @Test
+    fun initGateHandlesLaunchAsyncFailureAndPostInitRollbackAndReadyOrder() {
+        var nowMs = 5_000L
+        var failLaunch = true
+        var failRefresh = false
+        var rollbackCount = 0
+        var readyCount = 0
+        var initializedAtReady = false
+        val captured = mutableListOf<Throwable>()
+
+        val catalog = VoiceCatalog {
+            if (failRefresh) throw IllegalStateException("refresh failed")
+            listOf(builtin)
+        }
+        lateinit var gate: EngineInitGate
+        gate = EngineInitGate(
+            voices = catalog,
+            retryCooldownMs = 2_000L,
+            clockMs = { nowMs },
+            launchAsync = { task ->
+                if (failLaunch) throw OutOfMemoryError("pthread_create failed")
+                task.run()
+            },
+            onInitThrowable = { captured.add(it) },
+            onInitReady = {
+                initializedAtReady = gate.initialized
+                readyCount += 1
+            },
+            onPostInitRollback = {
+                rollbackCount += 1
+            },
+        )
+
+        // Thread creation failure does not escape, records cooldown, and resets asyncInFlight.
+        assertFalse(gate.triggerAsyncInit { true })
+        assertFalse(gate.initialized)
+        assertEquals(1, captured.size)
+        assertTrue(captured.last() is OutOfMemoryError)
+
+        // Cooldown suppresses immediate retry even after thread creation recovers.
+        failLaunch = false
+        nowMs += 500L
+        assertFalse(gate.triggerAsyncInit { true })
+
+        // Post-open refresh failure in ensureInitialized rolls back without marking READY.
+        nowMs += 2_000L
+        failRefresh = true
+        assertFalse(gate.ensureInitialized { true })
+        assertFalse(gate.initialized)
+        assertEquals(1, rollbackCount)
+        assertEquals(0, readyCount)
+
+        // Post-open refresh failure in reload also rolls back without marking READY.
+        assertFalse(gate.reload(resetLocked = { true }, initializeLocked = { true }))
+        assertFalse(gate.initialized)
+        assertEquals(2, rollbackCount)
+        assertEquals(0, readyCount)
+
+        // Once refresh succeeds, cooldown still suppresses immediate async retry; after cooldown
+        // elapses, onInitReady fires strictly AFTER initialized becomes true.
+        failRefresh = false
+        assertFalse(gate.triggerAsyncInit { gate.ensureInitialized { true } })
+        nowMs += 2_500L
+        assertTrue(gate.triggerAsyncInit { gate.ensureInitialized { true } })
+        assertTrue(gate.initialized)
+        assertEquals(1, readyCount)
+        assertTrue(initializedAtReady)
+    }
+
+    @Test
+    fun prosodySafeReadAndFallbackPayloadNeverThrowOnCorruptPrefs() {
+        val safe = io.bellbird.tts.speech.ProsodyModelManager.readProsodySettingsSafe {
+            throw ClassCastException("corrupt pref type")
+        }
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_MODE_OFF, safe.mode)
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_INTENSITY_STANDARD, safe.intensity)
+        assertNull(safe.modelPath)
+
+        val fallback = io.bellbird.tts.speech.ProsodyModelManager.buildFallbackStatusPayload(overrideError = "boom")
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_MODE_OFF, fallback["mode"])
+        assertEquals(io.bellbird.tts.speech.VoicePreferences.PROSODY_INTENSITY_STANDARD, fallback["intensity"])
+        assertEquals("off", fallback["state"])
+        assertEquals("boom", fallback["lastError"])
+        assertEquals(emptyList<Map<String, Any?>>(), fallback["models"])
+    }
+
+    @Test
+    fun openLocalModelWithStampCheckTracksNativeOpenedBeforePostOpenWorkAndResetsOnMismatch() {
+        var nativeOpened = false
+        var stampCalls = 0
+        var resetCalls = 0
+        var invalidCalls = 0
+
+        // Exception during post-open stamp verification sees nativeOpened == true.
+        val boom = runCatching {
+            EngineBridge.openLocalModelWithStampCheck(
+                computeStamp = {
+                    stampCalls += 1
+                    if (stampCalls == 1) "s1" else error("stat failed")
+                },
+                openNative = { EngineBridge.STATUS_OK },
+                resetNative = { resetCalls += 1 },
+                setNativeOpened = { nativeOpened = it },
+                onInvalidModel = { invalidCalls += 1 },
+                onStampMismatch = { "mismatch" },
+                onOpenSuccess = { null },
+                onOpenFailure = { "fail:$it" },
+            )
+        }
+        assertTrue(boom.isFailure)
+        assertTrue(nativeOpened)
+        assertEquals(0, resetCalls)
+
+        // Stamp mismatch resets native engine and clears nativeOpened back to false.
+        nativeOpened = false
+        stampCalls = 0
+        val mismatchErr = EngineBridge.openLocalModelWithStampCheck(
+            computeStamp = {
+                stampCalls += 1
+                if (stampCalls == 1) "s1" else "s2"
+            },
+            openNative = { EngineBridge.STATUS_OK },
+            resetNative = {
+                assertTrue(nativeOpened)
+                resetCalls += 1
+            },
+            setNativeOpened = { nativeOpened = it },
+            onInvalidModel = { invalidCalls += 1 },
+            onStampMismatch = { "mismatch" },
+            onOpenSuccess = { null },
+            onOpenFailure = { "fail:$it" },
+        )
+        assertEquals("mismatch", mismatchErr)
+        assertEquals(1, resetCalls)
+        assertFalse(nativeOpened)
+
+        // Invalid model status never marks nativeOpened and invokes onInvalidModel.
+        val invalidErr = EngineBridge.openLocalModelWithStampCheck(
+            computeStamp = { "s1" },
+            openNative = { EngineBridge.STATUS_ERR_INVALID_MODEL },
+            resetNative = { resetCalls += 1 },
+            setNativeOpened = { nativeOpened = it },
+            onInvalidModel = { invalidCalls += 1 },
+            onStampMismatch = { "mismatch" },
+            onOpenSuccess = { null },
+            onOpenFailure = { "fail:$it" },
+        )
+        assertEquals("fail:${EngineBridge.STATUS_ERR_INVALID_MODEL}", invalidErr)
+        assertFalse(nativeOpened)
+        assertEquals(1, invalidCalls)
+
+        // Exception during onOpenSuccess preserves nativeOpened == true so caller rolls back.
+        stampCalls = 0
+        val postOpenBoom = runCatching {
+            EngineBridge.openLocalModelWithStampCheck(
+                computeStamp = { "s1" },
+                openNative = { EngineBridge.STATUS_OK },
+                resetNative = { resetCalls += 1 },
+                setNativeOpened = { nativeOpened = it },
+                onInvalidModel = { invalidCalls += 1 },
+                onStampMismatch = { "mismatch" },
+                onOpenSuccess = { error("log failed") },
+                onOpenFailure = { "fail:$it" },
+            )
+        }
+        assertTrue(postOpenBoom.isFailure)
+        assertTrue(nativeOpened)
+    }
+
+    @Test
+    fun completeReloadResetClearsStateAndDiagnosticsBeforeNonFatalCacheInvalidation() {
+        val steps = mutableListOf<String>()
+
+        // Failed native reset leaves caches, state, and diagnostics untouched.
+        val busyOk = EngineBridge.completeReloadReset(
+            resetNative = {
+                steps.add("resetNative")
+                EngineBridge.STATUS_ERR_INTERNAL
+            },
+            clearCaches = { steps.add("clearCaches") },
+            clearState = { steps.add("clearState") },
+            resetDiagnostics = { steps.add("resetDiagnostics") },
+            invalidateLanguagesCache = { steps.add("invalidateLanguagesCache") },
+        )
+        assertFalse(busyOk)
+        assertEquals(listOf("resetNative"), steps)
+
+        // Successful native reset clears state & diagnostics before calling cache invalidation,
+        // and swallows any exception thrown by invalidateLanguagesCache.
+        steps.clear()
+        val ok = EngineBridge.completeReloadReset(
+            resetNative = {
+                steps.add("resetNative")
+                EngineBridge.STATUS_OK
+            },
+            clearCaches = { steps.add("clearCaches") },
+            clearState = { steps.add("clearState") },
+            resetDiagnostics = { steps.add("resetDiagnostics") },
+            invalidateLanguagesCache = {
+                steps.add("invalidateLanguagesCache")
+                throw IllegalStateException("prefs corrupt")
+            },
+        )
+        assertTrue(ok)
+        assertEquals(
+            listOf("resetNative", "clearCaches", "clearState", "resetDiagnostics", "invalidateLanguagesCache"),
+            steps,
+        )
+    }
+
+    @Test
+    fun prosodySubmitTaskSafeCatchesRejectedExecutionAndCallbackFailure() {
+        var failedWith: Throwable? = null
+        val rejected = io.bellbird.tts.speech.ProsodyModelManager.submitTaskSafe(
+            submit = { throw java.util.concurrent.RejectedExecutionException("pool closed") },
+            onFailure = { err ->
+                failedWith = err
+                throw RuntimeException("callback boom")
+            },
+        )
+        assertFalse(rejected)
+        assertTrue(failedWith is java.util.concurrent.RejectedExecutionException)
+
+        var ran = false
+        val accepted = io.bellbird.tts.speech.ProsodyModelManager.submitTaskSafe(
+            submit = { ran = true },
+            onFailure = { error("should not fail") },
+        )
+        assertTrue(accepted)
+        assertTrue(ran)
+    }
 }

@@ -211,24 +211,36 @@ impl Resident {
         graphs: &Path,
         hint: PerfHint,
     ) -> Result<Self, TtsError> {
-        let step = AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?;
-        let wave = Arc::new(Wave::open(pkg, backend, graphs, hint)?);
+        let step = {
+            let _phase = observation::enter(observation::Phase::OpenMingDit);
+            AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?
+        };
+        let wave = {
+            let _phase = observation::enter(observation::Phase::OpenMingWave);
+            Arc::new(Wave::open(pkg, backend, graphs, hint)?)
+        };
         let lm_health = Arc::new(AccelBackendHealth::new());
-        let prefill = prefill::Prefill::open_with_health(
-            backend,
-            graphs,
-            pkg.model_fingerprint,
-            hint,
-            lm_health.clone(),
-        )?;
-        let decode = decode::Decode::open_with_health(
-            backend,
-            graphs,
-            pkg.model_fingerprint,
-            decode_perf_hint(hint),
-            decode::CAPACITY,
-            lm_health,
-        )?;
+        let prefill = {
+            let _phase = observation::enter(observation::Phase::OpenMingPrefill);
+            prefill::Prefill::open_with_health(
+                backend,
+                graphs,
+                pkg.model_fingerprint,
+                hint,
+                lm_health.clone(),
+            )?
+        };
+        let decode = {
+            let _phase = observation::enter(observation::Phase::OpenMingDecode);
+            decode::Decode::open_with_health(
+                backend,
+                graphs,
+                pkg.model_fingerprint,
+                decode_perf_hint(hint),
+                decode::CAPACITY,
+                lm_health,
+            )?
+        };
         Ok(Self {
             step,
             prefill,
@@ -330,12 +342,15 @@ impl ModelFactory for MingFactory {
                 "Ming dense expects at least one named IP voice and 44100 Hz".into(),
             ));
         }
-        let (backend, graphs) = PluginAccelBackend::required_any(
-            &req.device.npu,
-            &req.config.accel,
-            req.cache_dir,
-            voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
-        )?;
+        let (backend, graphs) = {
+            let _phase = observation::enter(observation::Phase::InitPlugin);
+            PluginAccelBackend::required_any(
+                &req.device.npu,
+                &req.config.accel,
+                req.cache_dir,
+                voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
+            )?
+        };
         let pool = ClusterThreadPool::for_role(
             req.device,
             ClusterRole::PerfSteady,
@@ -436,12 +451,18 @@ impl LoadedModel for MingPipeline {
     }
 }
 
+/// Canonical BCP-47 primary language codes natively supported by Ming 3.0 (7 languages; no Thai).
+pub const MING_SUPPORTED_LANGUAGES: &[&str] = &["zh", "en", "de", "es", "fr", "ko", "ja"];
+
 impl VoicePipeline for MingPipeline {
     fn pipeline_name(&self) -> &'static str {
         "ming_dense"
     }
     fn output_sample_rate(&self) -> u32 {
         self.rate
+    }
+    fn supported_languages(&self) -> &'static [&'static str] {
+        MING_SUPPORTED_LANGUAGES
     }
     fn list_voices(&self) -> Vec<VoiceInfo> {
         self.weights.borrow_owner().voices()
@@ -2038,5 +2059,21 @@ mod tests {
         assert_eq!(lease.state_mut().cache.len(), prompt_len + 4);
         assert!(!shared_health.is_poisoned(), "shared dit/wave health must stay unpoisoned");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ming_supported_languages_are_all_registered_and_exclude_thai() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(MING_SUPPORTED_LANGUAGES.len(), 7);
+        assert!(!MING_SUPPORTED_LANGUAGES.contains(&"th"));
+        let mut seen = BTreeSet::new();
+        for &code in MING_SUPPORTED_LANGUAGES {
+            assert!(seen.insert(code), "duplicate Ming language `{code}`");
+            assert!(
+                voice_models::language_registry::is_registered_language(code),
+                "Ming declares unregistered language `{code}`"
+            );
+        }
     }
 }

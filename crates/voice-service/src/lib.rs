@@ -469,6 +469,9 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
             }
         }
     };
+    if taken.is_some() {
+        voice_runtime::observation::Catalog::reset_latest();
+    }
     drop(taken);
     Ok(())
 }
@@ -796,6 +799,19 @@ pub fn list_voices() -> Vec<VoiceInfo> {
         Ok(eng) => eng.pipeline.list_voices(),
         Err(_) => Vec::new(),
     }
+}
+
+/// Canonical BCP-47 primary language codes declared by the active model (falls back to `["zh", "en"]`).
+pub fn list_supported_languages() -> &'static [&'static str] {
+    match current_engine() {
+        Ok(eng) => eng.pipeline.supported_languages(),
+        Err(_) => &["zh", "en"],
+    }
+}
+
+/// JSON array encoding of [`list_supported_languages`] (falls back to `["zh","en"]`).
+pub fn list_supported_languages_json() -> String {
+    serde_json::to_string(list_supported_languages()).unwrap_or_else(|_| "[\"zh\",\"en\"]".into())
 }
 
 /// Curated built-in speaking style / pace presets (Single Source of Truth).
