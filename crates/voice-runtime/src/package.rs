@@ -387,6 +387,7 @@ impl QttsTensorEntry {
 /// inspection, typed `voice-nn` loaders, and online ISA repack.
 pub struct WeightPackage {
     mmap: Mmap,
+    file_backed: bool,
     pub version: u32,
     pub flags: u32,
     pub model_fingerprint: [u8; 16],
@@ -431,10 +432,10 @@ impl WeightPackage {
             }
         };
 
-        Self::from_mmap(mmap)
+        Self::from_mmap(mmap, true)
     }
 
-    fn from_mmap(mmap: Mmap) -> Result<Self, TtsError> {
+    fn from_mmap(mmap: Mmap, file_backed: bool) -> Result<Self, TtsError> {
         let hdr: &[u8; QTTS_HEADER_LEN] = mmap
             .get(..QTTS_HEADER_LEN)
             .and_then(|s| s.try_into().ok())
@@ -559,6 +560,7 @@ impl WeightPackage {
 
         Ok(Self {
             mmap,
+            file_backed,
             version,
             flags,
             model_fingerprint,
@@ -604,6 +606,66 @@ impl WeightPackage {
             .mmap
             .get(entry.data_offset..entry.data_offset.checked_add(entry.data_len)?)?;
         Some((entry, bytes))
+    }
+
+    /// Advise the OS kernel to reclaim clean file-backed page-cache pages covering a tensor
+    /// (for example after uploading a blob into GPU/NPU memory).
+    ///
+    /// Strictly aligns inward to full OS pages (`[ceil(offset, page), floor(end, page))`) so
+    /// neighboring tensors sharing boundary pages are never evicted. Only applies to read-only
+    /// file-backed `memmap2::Mmap` mappings owned by this `WeightPackage` (never anonymous memory).
+    /// Returns the number of bytes advised (or `0` if unavailable, smaller than one aligned page,
+    /// or ignored by the OS).
+    pub fn advise_dontneed_tensor(&self, name: &str) -> usize {
+        if !self.file_backed {
+            return 0;
+        }
+        let Some(&idx) = self.tensor_by_name.get(name) else {
+            return 0;
+        };
+        let Some(entry) = self.tensors.get(idx) else {
+            return 0;
+        };
+        let Some(end) = entry.data_offset.checked_add(entry.data_len) else {
+            return 0;
+        };
+        if end > self.mmap.len() {
+            return 0;
+        }
+        #[cfg(unix)]
+        {
+            let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            let Ok(page_size) = usize::try_from(page_raw) else {
+                return 0;
+            };
+            let Some((aligned_start, aligned_len)) =
+                inward_page_aligned_range(entry.data_offset, entry.data_len, page_size)
+            else {
+                return 0;
+            };
+            // Safety: `self.file_backed` guarantees this `Mmap` is an immutable read-only
+            // file-backed mapping (never anonymous memory), so `MADV_DONTNEED` only drops clean
+            // page-cache pages and subsequent accesses repopulate identical file bytes from disk.
+            // `aligned_start..aligned_start + aligned_len` is strictly inward-aligned within
+            // `entry`'s verified range inside `self.mmap`.
+            if unsafe {
+                self.mmap.unchecked_advise_range(
+                    memmap2::UncheckedAdvice::DontNeed,
+                    aligned_start,
+                    aligned_len,
+                )
+            }
+            .is_ok()
+            {
+                aligned_len
+            } else {
+                0
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            0
+        }
     }
 
     /// Borrow signed weights and validate the per-output FP32 scale vector once.
@@ -1410,6 +1472,26 @@ fn map_asset(file: &File, offset: u64, requested_len: Option<u64>) -> Result<Mma
         .map_err(|e| TtsError::InvalidModel(format!("mmap failed at offset {offset}: {e}")))
 }
 
+/// Compute the maximal `[aligned_start, aligned_start + aligned_len)` byte subrange fully
+/// contained within `[offset, offset + len)` aligned to `page_size` (power of two).
+pub(crate) fn inward_page_aligned_range(
+    offset: usize,
+    len: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    if page_size == 0 || !page_size.is_power_of_two() || len == 0 {
+        return None;
+    }
+    let end = offset.checked_add(len)?;
+    let mask = page_size - 1;
+    let aligned_start = offset.checked_add(mask)? & !mask;
+    let aligned_end = end & !mask;
+    if aligned_end <= aligned_start {
+        return None;
+    }
+    Some((aligned_start, aligned_end - aligned_start))
+}
+
 fn size_error() -> TtsError {
     TtsError::InvalidModel("QTTS size or offset overflow".into())
 }
@@ -1540,7 +1622,7 @@ mod tests {
     fn parse(bytes: &[u8]) -> Result<QttsContainer, TtsError> {
         let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
         map.copy_from_slice(bytes);
-        QttsContainer::from_mmap(map.make_read_only().unwrap())
+        QttsContainer::from_mmap(map.make_read_only().unwrap(), false)
     }
 
     fn reject(bytes: &[u8]) {
@@ -1853,5 +1935,86 @@ mod tests {
         assert!(matches!(lin_q8, LinearWeight::Q8(_)));
         assert!(model.load_float_weight("missing").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inward_page_aligned_range_handles_4k_16k_boundaries_and_overflow() {
+        // 4 KiB pages
+        assert_eq!(inward_page_aligned_range(0, 4096, 4096), Some((0, 4096)));
+        assert_eq!(inward_page_aligned_range(1, 4095, 4096), None);
+        assert_eq!(inward_page_aligned_range(1, 8192, 4096), Some((4096, 4096)));
+        assert_eq!(inward_page_aligned_range(4096, 10000, 4096), Some((4096, 8192)));
+        assert_eq!(inward_page_aligned_range(2000, 4000, 4096), None);
+        // 16 KiB Android pages
+        assert_eq!(inward_page_aligned_range(0, 16384, 16384), Some((0, 16384)));
+        assert_eq!(inward_page_aligned_range(128, 32768, 16384), Some((16384, 16384)));
+        assert_eq!(inward_page_aligned_range(128, 49152, 16384), Some((16384, 32768)));
+        assert_eq!(inward_page_aligned_range(100, 20000, 16384), None);
+        // Degenerate / overflow cases
+        assert_eq!(inward_page_aligned_range(0, 0, 4096), None);
+        assert_eq!(inward_page_aligned_range(0, 4096, 0), None);
+        assert_eq!(inward_page_aligned_range(0, 4096, 3000), None);
+        assert_eq!(inward_page_aligned_range(usize::MAX - 10, 20, 4096), None);
+        assert_eq!(inward_page_aligned_range(usize::MAX - 10, 5, 4096), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advise_dontneed_tensor_reclaims_file_backed_pages_and_preserves_data() {
+        use std::io::Write;
+
+        let tensor_bytes_len = 256 * 1024usize; // 256 KiB (> 16 KiB Android page and 4 KiB Linux page)
+        let num_f32 = tensor_bytes_len / 4;
+        let meta = br#"{"model_id":"reclaim","preset":"test","sample_rate":24000,"frame_rate_hz":12.5}"#;
+        let index_off = 256u64;
+        let data_off = 384u64; // intentionally not 4 KiB / 16 KiB aligned to exercise inward rounding
+        let mut buf = vec![0u8; data_off as usize + tensor_bytes_len];
+        buf[..8].copy_from_slice(QTTS_MAGIC);
+        buf[8..12].copy_from_slice(&QTTS_VERSION.to_le_bytes());
+        buf[16..32].fill(7);
+        buf[32..40].copy_from_slice(&128u64.to_le_bytes());
+        buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        buf[80..88].copy_from_slice(&index_off.to_le_bytes());
+        buf[88..96].copy_from_slice(&64u64.to_le_bytes());
+        buf[96..100].copy_from_slice(&1u32.to_le_bytes());
+        buf[128..128 + meta.len()].copy_from_slice(meta);
+
+        let entry = &mut buf[index_off as usize..index_off as usize + 64];
+        entry[..4].copy_from_slice(&4u32.to_le_bytes());
+        entry[4..8].copy_from_slice(b"blob");
+        entry[10..12].copy_from_slice(&0u16.to_le_bytes()); // F32
+        entry[14..16].copy_from_slice(&1u16.to_le_bytes()); // 1D
+        entry[16..24].copy_from_slice(&(num_f32 as u64).to_le_bytes());
+        entry[48..56].copy_from_slice(&data_off.to_le_bytes());
+        entry[56..64].copy_from_slice(&(tensor_bytes_len as u64).to_le_bytes());
+        for (i, byte) in buf[data_off as usize..].iter_mut().enumerate() {
+            *byte = (i.wrapping_mul(37).wrapping_add(13) & 0xFF) as u8;
+        }
+        seal_header(&mut buf);
+
+        let path = std::env::temp_dir().join(format!(
+            "qtts-dontneed-{}.qtts",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&buf).unwrap();
+        }
+        let pkg = WeightPackage::open(&ModelSource::FilePath(path.to_string_lossy().into()))
+            .expect("open file-backed qtts");
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(pkg.advise_dontneed_tensor("unknown"), 0);
+        let expected_slice = &buf[data_off as usize..];
+        assert_eq!(pkg.tensor_bytes("blob").unwrap().1, expected_slice);
+        let advised = pkg.advise_dontneed_tensor("blob");
+        assert!(advised > 0, "expected non-zero advised bytes for 256 KiB tensor");
+        assert!(advised <= tensor_bytes_len);
+        // After MADV_DONTNEED on read-only file mapping, bytes must remain 100% intact.
+        assert_eq!(pkg.tensor_bytes("blob").unwrap().1, expected_slice);
+
+        // Anonymous-backed test fixtures must never invoke MADV_DONTNEED.
+        let anon_pkg = parse(&fixture()).unwrap();
+        assert_eq!(anon_pkg.advise_dontneed_tensor("proj"), 0);
     }
 }

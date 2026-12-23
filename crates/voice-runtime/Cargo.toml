@@ -11,3 +11,6 @@ serde_json = "1"
 voice-contract = { path = "../voice-contract" }
 voice-hal = { path = "../voice-hal" }
 voice-nn = { path = "../voice-nn" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

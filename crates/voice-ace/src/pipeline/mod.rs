@@ -89,6 +89,7 @@ impl AceMusicPipeline {
     pub fn open(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, vk_mode: i32) -> Result<Self, TtsError> {
         cfg.verify_against_assets(&assets)?;
         let decoder = Arc::new(VkAceDecoder::open_auto(Some(&runtime_dir), assets.vk_decoder_blob()?, vk_mode)?);
+        let _ = assets.reclaim_vk_decoder_blob_pages();
         Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
     }
 

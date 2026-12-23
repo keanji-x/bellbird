@@ -530,3 +530,162 @@ int main() {
     )
     subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{VK_DIR}", str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_vk_memory_arena_planner_and_ace_footprint(tmp_path):
+    src = tmp_path / "test_vk_memory_arena.cpp"
+    exe = tmp_path / "test_vk_memory_arena"
+    src.write_text(
+        """#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+#include "vk_caps.h"
+#include "vk_kernel_plan.h"
+#include "vk_memory_arena.h"
+
+int main() {
+    std::string err;
+    uint64_t aligned = 0;
+
+    // 1. vk_align_up_u64 (power-of-two, non-power-of-two, overflow, zero align)
+    assert(vk_align_up_u64(0, 256, &aligned) && aligned == 0);
+    assert(vk_align_up_u64(1, 256, &aligned) && aligned == 256);
+    assert(vk_align_up_u64(256, 256, &aligned) && aligned == 256);
+    assert(vk_align_up_u64(10, 6, &aligned) && aligned == 12);
+    assert(vk_align_up_u64(12, 6, &aligned) && aligned == 12);
+    assert(!vk_align_up_u64(10, 0, &aligned));
+    assert(!vk_align_up_u64(10, 256, nullptr));
+    assert(!vk_align_up_u64(std::numeric_limits<uint64_t>::max(), 2, &aligned));
+    assert(!vk_align_up_u64(std::numeric_limits<uint64_t>::max() - 10, 256, &aligned));
+
+    // 2. Empty & invalid request checks
+    VkArenaPlan plan;
+    assert(plan_static_arena({}, 256, &plan, &err) && plan.total_bytes == 0 && plan.slots.empty());
+    assert(!plan_static_arena({{"z", 0, 256, 0, 1}}, 256, &plan, &err));
+    assert(!plan_static_arena({{"a0", 64, 0, 0, 1}}, 256, &plan, &err));
+    assert(!plan_static_arena({{"bad", 64, 256, 2, 1}}, 256, &plan, &err));
+    assert(!plan_static_arena({{"ok", 64, 256, 0, 1}}, 0, &plan, &err));
+    assert(!plan_static_arena({{"ok", 64, 256, 0, 1}}, 256, nullptr, &err));
+
+    // 3. Disjoint lifetimes reuse exact same offset; overlapping lifetimes never collide
+    {
+        const std::vector<VkArenaAllocReq> reqs = {
+            {"a", 1024, 256, 0, 1},
+            {"b", 1024, 256, 2, 3},
+            {"c", 1024, 256, 1, 2}, // overlaps both a and b
+        };
+        assert(plan_static_arena(reqs, 256, &plan, &err) && err.empty());
+        assert(plan.total_bytes == 2048u);
+        assert(plan.slots[0].offset == 0u);
+        assert(plan.slots[1].offset == 0u);
+        assert(plan.slots[2].offset == 1024u);
+    }
+
+    // 4. Multiple overlapping intervals with gaps (best-fit lowest aligned slot)
+    {
+        const std::vector<VkArenaAllocReq> reqs = {
+            {"big1", 4096, 256, 0, 1},
+            {"big2", 4096, 256, 6, 10},
+            {"mid",  2048, 256, 0, 10},
+            {"tiny1", 512, 256, 2, 4}, // fits inside [0, 4096) gap between big1 and big2
+            {"tiny2", 512, 256, 2, 4}, // fits inside [512, 4096) gap between big1 and big2
+        };
+        assert(plan_static_arena(reqs, 256, &plan, &err) && err.empty());
+        assert(verify_arena_plan(reqs, plan, 256, &err));
+        assert(plan.total_bytes == 6144u);
+        assert(plan.slots[3].offset == 0u && plan.slots[4].offset == 512u);
+    }
+
+    // 5. 4 KiB and 64 KiB alignment constraints
+    for (uint64_t align : {4096ull, 65536ull}) {
+        const std::vector<VkArenaAllocReq> reqs = {
+            {"x", 1000, 1, 0, 5},
+            {"y", 2000, align, 0, 5},
+            {"z", 3000, 256, 0, 5},
+        };
+        assert(plan_static_arena(reqs, align, &plan, &err) && err.empty());
+        for (const auto& s : plan.slots) assert((s.offset % align) == 0u);
+        assert(verify_arena_plan(reqs, plan, align, &err));
+        assert(plan.total_bytes == 2u * align + 1000u);
+    }
+
+    // 6. Negative verify_arena_plan cases: overlap, unaligned, out-of-bounds, overflow
+    {
+        const std::vector<VkArenaAllocReq> reqs = {
+            {"a", 1024, 256, 0, 2},
+            {"b", 1024, 256, 2, 4}, // closed interval endpoint touches at t=2 -> overlaps
+        };
+        VkArenaPlan overlap_plan{1536u, {{0u, 1024u}, {512u, 1024u}}};
+        assert(!verify_arena_plan(reqs, overlap_plan, 256, &err) && err.find("overlapping") != std::string::npos);
+
+        VkArenaPlan unaligned_plan{2048u, {{0u, 1024u}, {1025u, 1024u}}};
+        assert(!verify_arena_plan(reqs, unaligned_plan, 256, &err) && err.find("aligned") != std::string::npos);
+
+        VkArenaPlan oob_plan{1024u, {{0u, 1024u}, {1024u, 1024u}}};
+        assert(!verify_arena_plan(reqs, oob_plan, 256, &err) && err.find("exceeds") != std::string::npos);
+
+        VkArenaPlan ovf_plan{std::numeric_limits<uint64_t>::max(), {{0u, 1024u}, {std::numeric_limits<uint64_t>::max() - 255u, 1024u}}};
+        assert(!verify_arena_plan(reqs, ovf_plan, 256, &err));
+
+        VkArenaPlan bad_size_plan{2048u, {{0u, 512u}, {1024u, 1024u}}};
+        assert(!verify_arena_plan(reqs, bad_size_plan, 256, &err) && err.find("size") != std::string::npos);
+
+        // Overflow inside plan_static_arena
+        const std::vector<VkArenaAllocReq> huge = {
+            {"h1", (std::numeric_limits<uint64_t>::max() / 2u) + 256u, 256, 0, 1},
+            {"h2", (std::numeric_limits<uint64_t>::max() / 2u) + 256u, 256, 0, 1},
+        };
+        assert(!plan_static_arena(huge, 256, &plan, &err) && err.find("overflow") != std::string::npos);
+    }
+
+    // 7. Real ACE decoder graph footprint (Winograd & Direct vs old 616 MiB)
+    constexpr uint64_t kFrames = VK_ACE_DECODER_FRAMES;
+    constexpr uint64_t kFullT = kFrames * 4ull;
+    constexpr uint64_t kB2Bytes = kFullT * 32ull * 512ull * 2ull;
+    constexpr uint64_t kDirectPeakBytes = 140ull << 20;
+    constexpr uint64_t kScBytes = 70ull << 20;
+    constexpr uint64_t kMaxWinoC1OutBytes = 72ull << 20;
+    constexpr uint64_t kOldFootprint = 616ull << 20;
+
+    auto make_ace_reqs = [&](uint64_t ping_pong_bytes) -> std::vector<VkArenaAllocReq> {
+        return {
+            {"b_left",  kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
+            {"b_right", kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
+            {"b_b2",    kB2Bytes,                        kAcedecAlign, 0, 10},
+            {"b_bn_a",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
+            {"b_bn_sc", kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
+            {"b_bn_b",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  1},
+            {"b_sc",    kScBytes,                        kAcedecAlign, 2, 10},
+            {"b_ping",  ping_pong_bytes,                 kAcedecAlign, 1, 10},
+            {"b_pong",  ping_pong_bytes,                 kAcedecAlign, 2, 10},
+        };
+    };
+
+    // Winograd footprint <= 380 MiB (saves > 230 MiB vs 616 MiB)
+    const uint64_t wino_pp = std::max<uint64_t>(kDirectPeakBytes, vk_align256_u64(kDefaultWinoScratchBytes) + kMaxWinoC1OutBytes);
+    VkArenaPlan wino_plan;
+    assert(plan_static_arena(make_ace_reqs(wino_pp), kAcedecAlign, &wino_plan, &err) && err.empty());
+    assert(wino_plan.total_bytes <= (380ull << 20));
+    assert(kOldFootprint - wino_plan.total_bytes > (230ull << 20));
+
+    // Direct footprint <= 372 MiB (saves > 240 MiB vs 616 MiB)
+    VkArenaPlan direct_plan;
+    assert(plan_static_arena(make_ace_reqs(kDirectPeakBytes), kAcedecAlign, &direct_plan, &err) && err.empty());
+    assert(direct_plan.total_bytes <= (372ull << 20));
+    assert(kOldFootprint - direct_plan.total_bytes > (240ull << 20));
+
+    std::cout << "ACE arena Winograd=" << (wino_plan.total_bytes >> 20) << "MiB "
+              << "Direct=" << (direct_plan.total_bytes >> 20) << "MiB "
+              << "Old=" << (kOldFootprint >> 20) << "MiB\\n";
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{VK_DIR}", str(src), "-o", str(exe)], check=True)
+    res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+    assert "ACE arena Winograd=378MiB Direct=370MiB Old=616MiB" in res.stdout, res.stdout
