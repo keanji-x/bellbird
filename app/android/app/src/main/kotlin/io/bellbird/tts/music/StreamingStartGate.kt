@@ -347,24 +347,22 @@ internal class StreamingStartGate(
         if (isLmActiveProgress(stageCode, stageCurrent)) {
             onNpuActive(nowMs)
         }
-        if (is256Mode && !sawPostUnlockProgress && nowMs > 0L && estimatedDurationMs > 0L) {
+        if (is256Mode && !sawPostUnlockProgress && npuReleasedAtMs <= 0L && nowMs > 0L && estimatedDurationMs > 0L) {
             val sched = ensureSchedule() ?: return
             val firstWinIdx = sched.blockUnlockWin.firstOrNull() ?: return
-            if (firstWinIdx < sched.windowEnds.lastIndex) {
-                val triggerFrames = sched.windowEnds[firstWinIdx]
-                val isPostUnlock = (stageCode == 1L && stageCurrent > triggerFrames) ||
+            val triggerFrames = sched.windowEnds[firstWinIdx]
+            val isPostUnlock = (stageCode == 1L && stageCurrent > triggerFrames) ||
+                (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
+                    stageCurrent * sched.windowCount >= stageTotal * (firstWinIdx + 1)) ||
+                stageCode >= 3L
+            if (isPostUnlock) {
+                sawPostUnlockProgress = true
+            } else {
+                val isConfirmedPreUnlock = (stageCode == 1L && stageCurrent <= triggerFrames) ||
                     (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
-                        stageCurrent * sched.windowCount >= stageTotal * (firstWinIdx + 1)) ||
-                    stageCode >= 3L
-                if (isPostUnlock) {
-                    sawPostUnlockProgress = true
-                } else {
-                    val isConfirmedPreUnlock = (stageCode == 1L && stageCurrent <= triggerFrames) ||
-                        (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
-                            stageCurrent * sched.windowCount < stageTotal * (firstWinIdx + 1))
-                    if (isConfirmedPreUnlock && nowMs > lastPreUnlockObservedMs) {
-                        lastPreUnlockObservedMs = nowMs
-                    }
+                        stageCurrent * sched.windowCount < stageTotal * (firstWinIdx + 1))
+                if (isConfirmedPreUnlock && nowMs > lastPreUnlockObservedMs) {
+                    lastPreUnlockObservedMs = nowMs
                 }
             }
         }
@@ -684,23 +682,19 @@ internal class StreamingStartGate(
 
     /**
      * For 256f/stride-224 streams, block 0 (9,280 ms) unlocks after window `firstWinIdx`
-     * (e.g. window 1 on 704f). Once NPU releases, compute chunk 0's GPU decode duration strictly
-     * from the observed chunk-0 start timestamp (never via linear `winFrac` extrapolation across
-     * potentially uneven windows). If no start timestamp was observed, wait conservatively for
-     * block 1's exact measured decode rate.
+     * (e.g. window 1 on 704f, or the final window on 257–480f clips). Once NPU releases,
+     * compute chunk 0's GPU decode duration strictly from an observed pre-unlock lower bound
+     * or chunk-0 start timestamp (never from `npuReleasedAtMs`, which may be observed late).
+     * If no valid start timestamp was observed, wait conservatively for block 1 (or EOF).
      */
     private fun evaluate256FirstBlockAfterNpuRelease(appendedTotalMs: Long): Boolean {
         if (opened || !is256Mode || initialRawBlockMsLatched) return false
-        val releasedAt = npuReleasedAtMs
-        if (estimatedDurationMs <= 0L || releasedAt <= 0L) {
+        if (estimatedDurationMs <= 0L || npuReleasedAtMs <= 0L) {
             return false
         }
-        val sched = ensureSchedule() ?: return false
-        val firstWinIdx = sched.blockUnlockWin.firstOrNull() ?: return false
         val observedStartMs = when {
             chunk0StartMs > 0L -> chunk0StartMs
             lastPreUnlockObservedMs > 0L -> lastPreUnlockObservedMs
-            firstWinIdx == sched.windowEnds.lastIndex -> releasedAt
             else -> return false
         }
         if (firstBlockEndMs < observedStartMs) {
