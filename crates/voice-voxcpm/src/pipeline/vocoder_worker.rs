@@ -1,10 +1,10 @@
 //! Scoped AudioVAE vocoder and post-processing consumer worker for streaming VoxCPM synthesis.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use voice_contract::{CancelToken, ThermalLevel, TtsError};
+use voice_contract::{CancelToken, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE};
 use voice_hal::{ClusterThreadPool, DeviceProfile};
 use voice_models::audio_boundary::{AudioBoundaryAssembler, BoundaryObserver};
 use voice_models::text_frontend::BreakKind;
@@ -46,6 +46,59 @@ pub(super) struct VocoderWorkerCtx<'a, 'b> {
     pub(super) audit: Option<(u64, Vec<Vec<f32>>)>,
     pub(super) anchor_cache: &'a VoxCpmSharedCache,
     pub(super) anchor_key: &'a str,
+    pub(super) emitted_any_pcm: Arc<AtomicBool>,
+    pub(super) total_pcm_samples: Arc<AtomicUsize>,
+}
+
+const DEAD_SILENCE_PEAK_THRESHOLD: f32 = 1e-6;
+const DEAD_SILENCE_CONSECUTIVE_PATCHES: usize = 12;
+const DEAD_SILENCE_EOF_MIN_PATCHES: usize = 4;
+
+/// Validate a decoded native-rate PCM chunk for finiteness and return its peak absolute amplitude.
+pub(super) fn check_pcm_chunk_health(samples: &[f32]) -> Result<f32, &'static str> {
+    let mut peak = 0.0f32;
+    for &s in samples {
+        if !s.is_finite() {
+            return Err("AudioVAE produced non-finite PCM");
+        }
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    Ok(peak)
+}
+
+/// Tracks sustained pure digital silence on accelerated synthesis runs so silent HTP failures
+/// trigger automatic graceful fallback to CPU rather than emitting dead air.
+#[derive(Default)]
+pub(super) struct SilenceWatchdog {
+    total_patches: usize,
+    consecutive_dead_patches: usize,
+    had_voiced_pcm: bool,
+}
+
+impl SilenceWatchdog {
+    pub(super) fn observe(&mut self, patches: usize, peak_abs: f32) -> Result<(), &'static str> {
+        self.total_patches = self.total_patches.saturating_add(patches);
+        if peak_abs >= DEAD_SILENCE_PEAK_THRESHOLD {
+            self.had_voiced_pcm = true;
+            self.consecutive_dead_patches = 0;
+            return Ok(());
+        }
+        self.consecutive_dead_patches = self.consecutive_dead_patches.saturating_add(patches);
+        if !self.had_voiced_pcm && self.consecutive_dead_patches >= DEAD_SILENCE_CONSECUTIVE_PATCHES {
+            return Err("HTP produced sustained silent audio");
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&self) -> Result<(), &'static str> {
+        if !self.had_voiced_pcm && self.total_patches >= DEAD_SILENCE_EOF_MIN_PATCHES {
+            return Err("HTP produced sustained silent audio");
+        }
+        Ok(())
+    }
 }
 
 struct StageObserver {
@@ -70,6 +123,8 @@ struct PcmEmitter<'a> {
     started: Instant,
     send: StageTimer,
     first_send: bool,
+    emitted_any_pcm: &'a AtomicBool,
+    total_pcm_samples: &'a AtomicUsize,
 }
 
 impl PcmEmitter<'_> {
@@ -77,6 +132,7 @@ impl PcmEmitter<'_> {
         if bytes.is_empty() {
             return Ok(());
         }
+        let samples = bytes.len() / AUDIO_BYTES_PER_SAMPLE;
         if self.first_send {
             self.first_send = false;
             self.trace
@@ -85,6 +141,8 @@ impl PcmEmitter<'_> {
         if self.send.measure(|| {
             send_item_cancellable(self.tx, StreamItem::PcmBytes(bytes), self.cancel)
         }) {
+            self.emitted_any_pcm.store(true, Ordering::Release);
+            self.total_pcm_samples.fetch_add(samples, Ordering::AcqRel);
             Ok(())
         } else {
             Err(TtsError::Cancelled)
@@ -112,11 +170,14 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
         started: ctx.started,
         send: StageTimer::new(Stage::PcmSend, "cpu"),
         first_send: true,
+        emitted_any_pcm: &ctx.emitted_any_pcm,
+        total_pcm_samples: &ctx.total_pcm_samples,
     };
     let mut boundary = AudioBoundaryAssembler::new(ctx.native_sr, ctx.output_hz, ctx.speech_rate);
     let mut active_gain_db = 0.0f32;
     let mut emitted_first = false;
     let mut batch_buf: Vec<f32> = Vec::new();
+    let mut silence_watchdog = SilenceWatchdog::default();
     let level = || ThermalLevel::from(ctx.status.load(Ordering::Acquire));
 
     while let Ok(msg) = ctx.patch_rx.recv() {
@@ -145,16 +206,22 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
                     &mut break_pause,
                     &mut next_gain_db,
                 );
-                if !ctx.htp_offloaded {
+                let cur_level = level();
+                let _voc_thermal_cap = if !ctx.htp_offloaded {
                     thermal::refresh_vocoder_pool(
                         &mut voc_pool,
                         ctx.profile,
-                        level(),
+                        cur_level,
                         ctx.ar_done.load(Ordering::Acquire),
                         true,
                         None,
                     );
-                }
+                    None
+                } else if voc_pool.num_threads() > 1 && cur_level >= ThermalLevel::Severe {
+                    Some(voc_pool.scoped_worker_cap(1))
+                } else {
+                    None
+                };
                 let phase = enter(Phase::RunVae);
                 let begin = Instant::now();
                 let decoded = decoder.decode(
@@ -167,6 +234,13 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
                 ctx.trace.update(|s| s.vae += ms);
                 drop(phase);
                 let pcm_native = decoded?;
+                let chunk_peak =
+                    check_pcm_chunk_health(&pcm_native).map_err(|m| TtsError::Internal(m.into()))?;
+                if ctx.htp_offloaded {
+                    silence_watchdog
+                        .observe(batched_patches, chunk_peak)
+                        .map_err(|m| TtsError::Internal(m.into()))?;
+                }
                 boundary.push_native(
                     &pcm_native,
                     active_gain_db,
@@ -192,6 +266,11 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
         }
     }
 
+    if ctx.htp_offloaded {
+        silence_watchdog
+            .finish()
+            .map_err(|m| TtsError::Internal(m.into()))?;
+    }
     boundary.finish_chunk(
         BreakKind::End,
         ctx.speech_rate,

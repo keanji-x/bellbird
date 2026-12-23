@@ -2334,6 +2334,172 @@ int main() {
                 [&]() { ++probe_calls; return true; }));
             assert(direct_calls == 1 && probe_calls == 1);
         }
+        // 14e. Per-subgraph `QnnHtpShared` policy + `allow_htp_shared=false` fail-closed group open.
+        {
+            bool parsed = false;
+            assert(!voice_qnn::parse_env_bool_flag(nullptr, &parsed));
+            assert(!voice_qnn::parse_env_bool_flag("", &parsed));
+            assert(!voice_qnn::parse_env_bool_flag("maybe", &parsed));
+            assert(!voice_qnn::parse_env_bool_flag("1", nullptr));
+            for (const char* t : {"1", "true", "TRUE", "on", "Yes"}) {
+                parsed = false;
+                assert(voice_qnn::parse_env_bool_flag(t, &parsed) && parsed);
+            }
+            for (const char* f : {"0", "false", "FALSE", "off", "No"}) {
+                parsed = true;
+                assert(voice_qnn::parse_env_bool_flag(f, &parsed) && !parsed);
+            }
+
+            // Default: Ming stateless subgraphs disabled; VoxCPM2 enabled.
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.dit", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.dec0", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.prefill0", nullptr, nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.wave0", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.base_lm.p0", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.locdit.b1", nullptr, nullptr));
+            assert(voice_qnn::subgraph_uses_htp_shared("voxcpm2.locenc.b1", nullptr, nullptr));
+
+            // Global kill-switch disables everything and overrides stateless override.
+            assert(!voice_qnn::subgraph_uses_htp_shared("voxcpm2.base_lm.p0", "1", nullptr));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.dit", "1", "1"));
+
+            // Explicit stateless override applies to ming.* when global kill-switch is off.
+            assert(voice_qnn::subgraph_uses_htp_shared("ming.dit", nullptr, "1"));
+            assert(voice_qnn::subgraph_uses_htp_shared("ming.dec3", "0", "true"));
+            assert(!voice_qnn::subgraph_uses_htp_shared("ming.wave5", "0", "0"));
+
+            // `try_open_shared_session_group_fail_closed(..., allow_htp_shared=false)` never tries shared=true.
+            struct FakeSess { int id = 0; };
+            bool dangling = false;
+            std::vector<bool> seen_shared;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> grp;
+            const bool ok = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/false, /*has_b4=*/false, &dangling,
+                [&](voice_qnn::SharedSessionRole, bool, bool, bool use_htp_shared) {
+                    seen_shared.push_back(use_htp_shared);
+                    return std::make_unique<FakeSess>();
+                },
+                [](const char*) {},
+                &grp,
+                /*allow_htp_shared=*/false);
+            assert(ok && !dangling && !grp.htp_shared_enabled && grp.m1 != nullptr);
+            assert(seen_shared.size() == 1u && !seen_shared[0]);
+
+            // `parse_rpc_control_latency_us` parsing, whitespace trimming & fail-safe bounds.
+            assert(voice_qnn::parse_env_bool_flag("  yes \t", &parsed) && parsed);
+            assert(voice_qnn::parse_env_bool_flag(" off\n", &parsed) && !parsed);
+            assert(voice_qnn::parse_rpc_control_latency_us(nullptr) == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("   ") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("0") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("off") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us(" FALSE ") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us(" 50 ") == 50u);
+            assert(voice_qnn::parse_rpc_control_latency_us("10000") == 10000u);
+            assert(voice_qnn::parse_rpc_control_latency_us("10001") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("-1") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("abc") == 100u);
+
+            // 14f. `open_session_with_rpc_latency_fallback`:
+            // - Shared EP context (`share_ctx=true`) NEVER retries `Ort::Session` on failure (fail-closed).
+            // - `use_htp_shared=true` NEVER misattributes `QnnHtpShared` failure to `rpc_control_latency`.
+            // - `AppendExecutionProvider` rejection falls back cleanly and latches `rpc_lat_unsupported`.
+            // - Standalone CPU-IO (`!share_ctx && !use_htp_shared`) retries once and latches globally.
+            {
+                bool rpc_unsup = false;
+                uint32_t active_lat = 100u;
+                int sess_calls = 0;
+                bool threw = false;
+                try {
+                    (void)voice_qnn::open_session_with_rpc_latency_fallback(
+                        100u, /*share_ctx=*/true, /*use_htp_shared=*/false,
+                        &rpc_unsup, &active_lat,
+                        [](uint32_t lat) { return lat; },
+                        [&](uint32_t) -> std::unique_ptr<FakeSess> {
+                            ++sess_calls;
+                            throw std::runtime_error("shared session failure");
+                        },
+                        [](const char*) {});
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                assert(threw && sess_calls == 1 && !rpc_unsup && active_lat == 100u);
+
+                // `use_htp_shared=true` propagates straight to `QnnHtpShared` fallback without retrying rpc_lat.
+                sess_calls = 0;
+                threw = false;
+                try {
+                    (void)voice_qnn::open_session_with_rpc_latency_fallback(
+                        100u, /*share_ctx=*/false, /*use_htp_shared=*/true,
+                        &rpc_unsup, &active_lat,
+                        [](uint32_t lat) { return lat; },
+                        [&](uint32_t) -> std::unique_ptr<FakeSess> {
+                            ++sess_calls;
+                            throw std::runtime_error("htp_shared unsupported");
+                        },
+                        [](const char*) {});
+                } catch (const std::runtime_error&) {
+                    threw = true;
+                }
+                assert(threw && sess_calls == 1 && !rpc_unsup);
+
+                // Standalone CPU-IO retries with rpc_lat=0 and latches `rpc_unsup=true` for subsequent opens.
+                std::vector<uint32_t> seen_lats;
+                auto s1 = voice_qnn::open_session_with_rpc_latency_fallback(
+                    100u, /*share_ctx=*/false, /*use_htp_shared=*/false,
+                    &rpc_unsup, &active_lat,
+                    [](uint32_t lat) { return lat; },
+                    [&](uint32_t lat) -> std::unique_ptr<FakeSess> {
+                        seen_lats.push_back(lat);
+                        if (lat > 0u) throw std::runtime_error("rpc_control_latency rejected");
+                        return std::make_unique<FakeSess>();
+                    },
+                    [](const char*) {});
+                assert(s1 != nullptr && rpc_unsup && active_lat == 0u);
+                assert(seen_lats.size() == 2u && seen_lats[0] == 100u && seen_lats[1] == 0u);
+
+                // Next subgraph skips 100us immediately due to latched `rpc_unsup`.
+                auto s2 = voice_qnn::open_session_with_rpc_latency_fallback(
+                    100u, /*share_ctx=*/false, /*use_htp_shared=*/false,
+                    &rpc_unsup, &active_lat,
+                    [](uint32_t lat) { return lat; },
+                    [&](uint32_t lat) -> std::unique_ptr<FakeSess> {
+                        seen_lats.push_back(lat);
+                        return std::make_unique<FakeSess>();
+                    },
+                    [](const char*) {});
+                assert(s2 != nullptr && active_lat == 0u && seen_lats.size() == 3u && seen_lats[2] == 0u);
+
+                // Options-build rejection (`AppendExecutionProvider`) falls back even with `share_ctx=true`,
+                // verified with a move-only options type matching `Ort::SessionOptions`.
+                struct MoveOnlyOpts {
+                    uint32_t lat = 0u;
+                    explicit MoveOnlyOpts(uint32_t l) : lat(l) {}
+                    MoveOnlyOpts(const MoveOnlyOpts&) = delete;
+                    MoveOnlyOpts& operator=(const MoveOnlyOpts&) = delete;
+                    MoveOnlyOpts(MoveOnlyOpts&&) noexcept = default;
+                    MoveOnlyOpts& operator=(MoveOnlyOpts&&) noexcept = default;
+                };
+                bool opts_unsup = false;
+                uint32_t opts_active = 100u;
+                std::vector<uint32_t> opts_lats;
+                auto s3 = voice_qnn::open_session_with_rpc_latency_fallback(
+                    100u, /*share_ctx=*/true, /*use_htp_shared=*/true,
+                    &opts_unsup, &opts_active,
+                    [&](uint32_t lat) -> MoveOnlyOpts {
+                        opts_lats.push_back(lat);
+                        if (lat > 0u) throw std::runtime_error("unknown provider option");
+                        return MoveOnlyOpts(lat);
+                    },
+                    [&](const MoveOnlyOpts& opts) -> std::unique_ptr<FakeSess> {
+                        assert(opts.lat == 0u);
+                        return std::make_unique<FakeSess>();
+                    },
+                    [](const char*) {});
+                assert(s3 != nullptr && opts_unsup && opts_active == 0u);
+                assert(opts_lats.size() == 2u && opts_lats[0] == 100u && opts_lats[1] == 0u);
+            }
+        }
     }
 
     // Cleanup temp files

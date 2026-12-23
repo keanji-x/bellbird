@@ -80,142 +80,317 @@ struct SentenceProsodyCtx<'a> {
 
 type PromptAndAudit = (Option<(u64, VoxCpmVoicePrompt)>, Option<(u64, Vec<Vec<f32>>)>);
 
+pub(super) fn parse_bool_env(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+pub(super) fn htp_vocoder_threads_override() -> Option<usize> {
+    std::env::var("VOICE_VOX_HTP_VOC_THREADS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 2))
+}
+
+/// Select dedicated non-overlapping Perf-cluster cores for AudioVAE under HTP offload.
+///
+/// - When cool (`< Severe`) and at least 2 idle Perf cores remain outside `ar_core_ids`,
+///   assigns up to 2 idle Perf cores (measured -33% to -37% AudioVAE time on SM8950/V85).
+/// - Scales down to 1 core on `ThermalLevel::Severe`/`Critical` or smaller Perf clusters,
+///   and never steals Prime cores.
+pub(super) fn select_htp_vocoder_cores(
+    perf_mask: &[usize],
+    ar_core_ids: &[usize],
+    lvl: ThermalLevel,
+    max_override: Option<usize>,
+) -> Vec<usize> {
+    let target = if lvl >= ThermalLevel::Severe {
+        1
+    } else {
+        max_override.unwrap_or(2).clamp(1, 2)
+    };
+    let idle: Vec<usize> = perf_mask
+        .iter()
+        .copied()
+        .filter(|core| !ar_core_ids.contains(core))
+        .take(target)
+        .collect();
+    if !idle.is_empty() {
+        idle
+    } else {
+        perf_mask.iter().copied().take(1).collect()
+    }
+}
+
+/// Elevate `Balanced` to `Sustained` when cool (`< Moderate`, `!headroom_hot`) and playback
+/// speed exceeds `1.15x` to eliminate underruns without incurring unnecessary heat at `1.0x`.
+/// Under warm thermal (`>= Moderate`) or hot ADPF headroom (`>= 0.95`), always step down to
+/// `PerfHint::Eco` so hot devices never get upgraded to `Sustained`.
+pub(super) fn select_stream_perf_hint(
+    htp_offloaded: bool,
+    base_hint: PerfHint,
+    speech_rate: f32,
+    lvl: ThermalLevel,
+    headroom_hot: bool,
+    rate_adapt_enabled: bool,
+) -> PerfHint {
+    if !htp_offloaded {
+        return PerfHint::from_thermal(lvl);
+    }
+    if lvl >= ThermalLevel::Moderate || headroom_hot {
+        return PerfHint::Eco;
+    }
+    if rate_adapt_enabled && speech_rate > 1.15 && base_hint == PerfHint::Balanced {
+        PerfHint::Sustained
+    } else {
+        base_hint
+    }
+}
+
+/// One-shot cold-state `Sustained` prefill pulse to cut TTFA while decode stays at `Balanced`.
+pub(super) fn select_prefill_perf_hint(
+    htp_offloaded: bool,
+    decode_hint: PerfHint,
+    lvl: ThermalLevel,
+    headroom_hot: bool,
+    pulse_enabled: bool,
+) -> Option<PerfHint> {
+    if htp_offloaded
+        && pulse_enabled
+        && lvl == ThermalLevel::None
+        && !headroom_hot
+        && decode_hint == PerfHint::Balanced
+    {
+        Some(PerfHint::Sustained)
+    } else {
+        None
+    }
+}
+
 impl StreamJob {
     pub(super) fn run(mut self) {
         let _permit = &self.permit;
         if self.cancel.is_cancelled() {
             return;
         }
-        let bind_start = Instant::now();
-        let (resident, reused) = match recover_prepared_resident(&ResidentRecoveryCtx {
-            prepared: &self.prepared,
-            npu_only: self.npu_only,
-            cache_dir: &self.cache_dir,
-            accel_cfg: &self.accel_cfg,
-            staged_backends: self.staged_backends.as_deref(),
-            npu_reinit_attempts: &self.npu_reinit_attempts,
-            profile: &self.profile,
-            shared: &self.shared,
-            vocoder_precision: self.vocoder_precision,
-        }) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.trace.update(|s| {
-                    s.catalog = observation::Catalog::latest();
-                    s.speed = (self.speech_rate * 100.0).round() as u32;
-                    s.scaler = (self.speech_rate - 1.0).abs() >= 1e-3;
-                    s.record_fault(observation::Fault::from_tts_error(None, &e));
-                });
-                let _ = send_item_cancellable(&self.tx, StreamItem::Error(e), &self.cancel);
-                return;
-            }
-        };
-        let bind_us = bind_start.elapsed().as_micros();
-        let container = &resident.borrow_owner().0;
-        let eng = resident.borrow_dependent();
-        let exec_profile = eng.execution_profile();
-        let htp_offloaded = exec_profile.uses_accel();
-        let lm_offloaded = exec_profile.offloads_lm();
-
-        let (mut ar_pool, voc_pool) = self.build_pools(exec_profile);
-
-        let chunk_budget = ChunkBudget::for_lm_max_seq(eng.external_lm_max_seq());
-        let sentences = StageTimer::new(Stage::Frontend, "cpu")
-            .measure(|| split_with_ranges_budget(&self.text, chunk_budget));
-        diagnostics::log(|| {
-            format!(
-                "stage=vox sentences={} budget={chunk_budget:?} reused={reused} bind_us={bind_us}",
-                sentences.len()
-            )
-        });
-        if sentences.is_empty() {
-            let _ = send_item_cancellable(&self.tx, StreamItem::Done, &self.cancel);
-            return;
-        }
-
-        let anchor = enter(Phase::AnchorInit);
-        let anchor_start = Instant::now();
-        let setup_ms = self.started.elapsed().as_secs_f64() * 1000.;
+        let initial_prompt_backup = self.initial_prompt.clone();
+        let mut fallback_triggered = false;
+        let mut fallback_reason: Option<String> = None;
+        let mut last_backend_label = String::from("cpu");
+        let mut last_profile_label = String::from("CpuOnly");
+        let mut last_ar_threads = 0usize;
+        let mut last_voc_threads = 0usize;
+        let mut last_perf_hint = self.htp_perf_hint;
+        let mut last_prefill_pulse = false;
+        let total_pcm_samples = Arc::new(AtomicUsize::new(0));
         let _check = self.checking.then(observation::public_check);
         let _scope = self.trace.attach();
-        self.trace.update(|s| {
-            s.catalog = eng.catalog;
-            s.speed = (self.speech_rate * 100.0).round() as u32;
-            s.scaler = (self.speech_rate - 1.0).abs() >= 1e-3;
-        });
 
-        let (active_prompt, audit) = match self.resolve_active_prompt(
-            container,
-            eng,
-            &ar_pool,
-            htp_offloaded,
-            (anchor, anchor_start, setup_ms),
-        ) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.trace.update(|s| {
-                    s.record_fault(observation::Fault::from_tts_error(None, &e));
+        let final_res: Result<(), TtsError> = 'attempt: {
+            for _attempt in 0..2 {
+                last_prefill_pulse = false;
+                let bind_start = Instant::now();
+                let (resident, reused) = match recover_prepared_resident(&ResidentRecoveryCtx {
+                    prepared: &self.prepared,
+                    npu_only: self.npu_only,
+                    cache_dir: &self.cache_dir,
+                    accel_cfg: &self.accel_cfg,
+                    staged_backends: self.staged_backends.as_deref(),
+                    npu_reinit_attempts: &self.npu_reinit_attempts,
+                    profile: &self.profile,
+                    shared: &self.shared,
+                    vocoder_precision: self.vocoder_precision,
+                }) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        self.trace.update(|s| {
+                            s.catalog = observation::Catalog::latest();
+                            s.speed = (self.speech_rate * 100.0).round() as u32;
+                            s.scaler = (self.speech_rate - 1.0).abs() >= 1e-3;
+                        });
+                        break 'attempt Err(e);
+                    }
+                };
+                let bind_us = bind_start.elapsed().as_micros();
+                let container = &resident.borrow_owner().0;
+                let eng = resident.borrow_dependent();
+                let exec_profile = eng.execution_profile();
+                let htp_offloaded = exec_profile.uses_accel();
+                let lm_offloaded = exec_profile.offloads_lm();
+                last_backend_label = eng.loc_dit_backend_name().to_string();
+                last_profile_label = format!("{exec_profile:?}");
+
+                let (mut ar_pool, voc_pool) = self.build_pools(exec_profile);
+                last_ar_threads = ar_pool.num_threads();
+                last_voc_threads = voc_pool.num_threads();
+
+                let chunk_budget = ChunkBudget::for_lm_max_seq(eng.external_lm_max_seq());
+                let sentences = StageTimer::new(Stage::Frontend, "cpu")
+                    .measure(|| split_with_ranges_budget(&self.text, chunk_budget));
+                diagnostics::log(|| {
+                    format!(
+                        "stage=vox sentences={} budget={chunk_budget:?} reused={reused} bind_us={bind_us}",
+                        sentences.len()
+                    )
                 });
-                let _ = send_item_cancellable(&self.tx, StreamItem::Error(e), &self.cancel);
-                return;
+                if sentences.is_empty() {
+                    break 'attempt Ok(());
+                }
+
+                let anchor = enter(Phase::AnchorInit);
+                let anchor_start = Instant::now();
+                let setup_ms = self.started.elapsed().as_secs_f64() * 1000.;
+                self.trace.update(|s| {
+                    s.catalog = eng.catalog;
+                    s.speed = (self.speech_rate * 100.0).round() as u32;
+                    s.scaler = (self.speech_rate - 1.0).abs() >= 1e-3;
+                });
+
+                let emitted_any_pcm = Arc::new(AtomicBool::new(false));
+                let npu_only = self.npu_only;
+                let cancel_check = self.cancel.clone();
+                let mut try_fallback = |err: &TtsError| -> bool {
+                    if let TtsError::Internal(reason) = err {
+                        if htp_offloaded && !cancel_check.is_cancelled() {
+                            // Always poison the failing HTP backend latch so subsequent requests
+                            // recover cleanly even if PCM was already emitted on this stream.
+                            resident.borrow_owner().2.poison();
+                            if !npu_only
+                                && !fallback_triggered
+                                && !emitted_any_pcm.load(Ordering::Acquire)
+                            {
+                                fallback_triggered = true;
+                                fallback_reason = Some(reason.clone());
+                                diagnostics::log(|| {
+                                    format!(
+                                        "stage=vox_fallback backend={last_backend_label} reason={reason} action=retry_cpu_only"
+                                    )
+                                });
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+
+                let (active_prompt, audit) = match self.resolve_active_prompt(
+                    container,
+                    eng,
+                    &ar_pool,
+                    htp_offloaded,
+                    (anchor, anchor_start, setup_ms),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if try_fallback(&e) {
+                            drop(resident);
+                            self.initial_prompt = initial_prompt_backup.clone();
+                            self.reset_trace_for_retry();
+                            continue;
+                        }
+                        break 'attempt Err(e);
+                    }
+                };
+
+                let (patch_tx, patch_rx) = mpsc::sync_channel::<VocMsg>(VOCODER_JOB_QUEUE_CAPACITY);
+                let failed = Arc::new(AtomicBool::new(false));
+                let failed_voc = Arc::clone(&failed);
+                let ar_done_flag = AtomicBool::new(false);
+
+                let res = std::thread::scope(|s| {
+                    let voc_ctx = VocoderWorkerCtx {
+                        audio_vae: &eng.audio_vae,
+                        factory: self.decoder_factory.as_ref(),
+                        voc_pool,
+                        patch_rx,
+                        tx: self.tx.clone(),
+                        cancel: self.cancel.clone(),
+                        failed: failed_voc,
+                        ar_done: &ar_done_flag,
+                        profile: &self.profile,
+                        status: &self.status,
+                        htp_offloaded,
+                        p_frames: eng.dims.patch_size,
+                        native_sr: eng.dims.sample_rate,
+                        output_hz: self.output_hz,
+                        speech_rate: self.speech_rate,
+                        started: self.started,
+                        trace: &self.trace,
+                        audit,
+                        anchor_cache: &self.shared,
+                        anchor_key: &self.prompt_key,
+                        emitted_any_pcm: Arc::clone(&emitted_any_pcm),
+                        total_pcm_samples: Arc::clone(&total_pcm_samples),
+                    };
+                    let voc_handle = s.spawn(move || run_vocoder_worker(voc_ctx));
+
+                    let ar_res = self.run_ar_loop(
+                        eng,
+                        &sentences,
+                        active_prompt,
+                        &mut ar_pool,
+                        &patch_tx,
+                        (htp_offloaded, lm_offloaded),
+                        (&mut last_perf_hint, &mut last_prefill_pulse),
+                    );
+                    last_ar_threads = ar_pool.num_threads();
+                    if ar_res.is_err() {
+                        failed.store(true, Ordering::Release);
+                    }
+                    drop(ar_pool);
+                    ar_done_flag.store(true, Ordering::Release);
+                    drop(patch_tx);
+
+                    let voc_res = voc_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(TtsError::Internal("AudioVAE thread panicked".into())));
+                    match (ar_res, voc_res) {
+                        (Err(TtsError::Cancelled), Err(err)) => Err(err),
+                        (ar, voc) => ar.and(voc),
+                    }
+                });
+
+                match res {
+                    Ok(()) => break 'attempt Ok(()),
+                    Err(e) => {
+                        if try_fallback(&e) {
+                            drop(resident);
+                            self.initial_prompt = initial_prompt_backup.clone();
+                            self.reset_trace_for_retry();
+                            continue;
+                        }
+                        break 'attempt Err(e);
+                    }
+                }
             }
+            Err(TtsError::Internal("VoxCPM stream exceeded fallback retry budget".into()))
         };
 
-        let (patch_tx, patch_rx) = mpsc::sync_channel::<VocMsg>(VOCODER_JOB_QUEUE_CAPACITY);
-        let failed = Arc::new(AtomicBool::new(false));
-        let failed_voc = Arc::clone(&failed);
-        let ar_done_flag = AtomicBool::new(false);
-
-        let res = std::thread::scope(|s| {
-            let voc_ctx = VocoderWorkerCtx {
-                audio_vae: &eng.audio_vae,
-                factory: self.decoder_factory.as_ref(),
-                voc_pool,
-                patch_rx,
-                tx: self.tx.clone(),
-                cancel: self.cancel.clone(),
-                failed: failed_voc,
-                ar_done: &ar_done_flag,
-                profile: &self.profile,
-                status: &self.status,
-                htp_offloaded,
-                p_frames: eng.dims.patch_size,
-                native_sr: eng.dims.sample_rate,
-                output_hz: self.output_hz,
-                speech_rate: self.speech_rate,
-                started: self.started,
-                trace: &self.trace,
-                audit,
-                anchor_cache: &self.shared,
-                anchor_key: &self.prompt_key,
-            };
-            let voc_handle = s.spawn(move || run_vocoder_worker(voc_ctx));
-
-            let ar_res = self.run_ar_loop(
-                eng,
-                &sentences,
-                active_prompt,
-                &mut ar_pool,
-                &patch_tx,
-                (htp_offloaded, lm_offloaded),
-            );
-            if ar_res.is_err() {
-                failed.store(true, Ordering::Release);
-            }
-            drop(ar_pool);
-            ar_done_flag.store(true, Ordering::Release);
-            drop(patch_tx);
-
-            let voc_res = voc_handle
-                .join()
-                .unwrap_or_else(|_| Err(TtsError::Internal("AudioVAE thread panicked".into())));
-            match (ar_res, voc_res) {
-                (Err(TtsError::Cancelled), Err(err)) => Err(err),
-                (ar, voc) => ar.and(voc),
-            }
+        let wall_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        let samples = total_pcm_samples.load(Ordering::Acquire);
+        let audio_ms = if self.output_hz > 0 {
+            (samples as f64) * 1000.0 / (self.output_hz as f64)
+        } else {
+            0.0
+        };
+        let rtf = if audio_ms > 0.0 {
+            wall_ms / audio_ms
+        } else {
+            0.0
+        };
+        let ttfa_ms = self.trace.update(|s| s.first_emit_ms.unwrap_or(-1.0));
+        let fb_reason = fallback_reason.as_deref().unwrap_or("none");
+        diagnostics::log(|| {
+            format!(
+                "stage=vox_stream backend={last_backend_label} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} fallback_triggered={fallback_triggered} fallback_reason={fb_reason}"
+            )
         });
 
-        match res {
+        match final_res {
             Ok(()) => {
                 let _ = send_item_cancellable(&self.tx, StreamItem::Done, &self.cancel);
             }
@@ -226,6 +401,26 @@ impl StreamJob {
                 let _ = send_item_cancellable(&self.tx, StreamItem::Error(e), &self.cancel);
             }
         }
+    }
+
+    fn reset_trace_for_retry(&self) {
+        self.trace.update(|s| {
+            s.prefill = 0.0;
+            s.lm = 0.0;
+            s.dit = 0.0;
+            s.vae = 0.0;
+            s.patches = 0;
+            s.eos = false;
+            s.limit = false;
+            s.latent_peak = 0.0;
+            s.tail_peak = 0.0;
+            s.latent_bad = 0;
+            s.anchor_failed = false;
+            s.fault = Default::default();
+            s.first_patch_ms = None;
+            s.first_emit_ms = None;
+            s.metrics = Default::default();
+        });
     }
 
     #[inline]
@@ -252,11 +447,16 @@ impl StreamJob {
 
     #[inline]
     fn perf_hint_for(&self, htp_offloaded: bool, lvl: ThermalLevel) -> PerfHint {
-        if htp_offloaded && lvl < ThermalLevel::Moderate {
-            self.htp_perf_hint
-        } else {
-            PerfHint::from_thermal(lvl)
-        }
+        let headroom_hot = voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+        let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
+        select_stream_perf_hint(
+            htp_offloaded,
+            self.htp_perf_hint,
+            self.speech_rate,
+            lvl,
+            headroom_hot,
+            rate_adapt,
+        )
     }
 
     fn build_pools(&self, exec_profile: ExecutionProfile) -> (ClusterThreadPool, ClusterThreadPool) {
@@ -272,14 +472,15 @@ impl StreamJob {
         let _ = ar_pool.pin_caller_slot();
 
         let voc_pool = if htp_offloaded {
-            // Keep AudioVAE on the sustained Perf cluster as well (single dedicated Perf
-            // core when available -> 0 worker threads, 0 spin barriers, 0 Prime core heat).
+            // Assign up to 2 idle non-overlapping Perf-cluster cores for AudioVAE when cool,
+            // scaling to 1 core on Severe/Critical heat or small Perf clusters (0 Prime heat).
             let perf_mask = self.profile.cooperative_mask(true);
-            let voc_cores = if perf_mask.len() > ar_pool.core_ids().len() {
-                vec![perf_mask[ar_pool.core_ids().len()]]
-            } else {
-                perf_mask.into_iter().take(1).collect()
-            };
+            let voc_cores = select_htp_vocoder_cores(
+                &perf_mask,
+                ar_pool.core_ids(),
+                lvl,
+                htp_vocoder_threads_override(),
+            );
             ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores)
         } else {
             let (_, voc_threads) =
@@ -455,6 +656,7 @@ impl StreamJob {
             .ok_or_else(|| TtsError::InvalidArgument("invalid design key".into()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_ar_loop(
         &self,
         eng: &VoxCpm15Engine<'_>,
@@ -463,8 +665,12 @@ impl StreamJob {
         ar_pool: &mut ClusterThreadPool,
         patch_tx: &mpsc::SyncSender<VocMsg>,
         offload: (bool, bool),
+        telemetry: (&mut PerfHint, &mut bool),
     ) -> Result<(), TtsError> {
         let (htp_offloaded, lm_offloaded) = offload;
+        let (last_perf_hint, last_prefill_pulse) = telemetry;
+        let pulse_enabled = !parse_bool_env("VOICE_VOX_DISABLE_PREFILL_PULSE");
+        let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
         let mut prev_pause_ms = INTER_SENTENCE_PAUSE_MS as u32;
         let mut prev_pause_scale_rate = self.speech_rate;
 
@@ -484,11 +690,30 @@ impl StreamJob {
             }
             let sentence = &sentence_obj.spoken;
             let raw_slice = self.text.get(sentence_obj.source.clone()).unwrap_or(sentence);
-            self.refresh_ar_pool(ar_pool, htp_offloaded, lm_offloaded, self.thermal_level());
+            let lvl = self.thermal_level();
+            self.refresh_ar_pool(ar_pool, htp_offloaded, lm_offloaded, lvl);
             if active_prompt.is_none() && !self.is_custom_voice {
                 active_prompt = self.shared.get_prompt_snapshot(&self.prompt_key);
             }
-            let perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
+            let headroom_hot =
+                voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+            let perf_hint = select_stream_perf_hint(
+                htp_offloaded,
+                self.htp_perf_hint,
+                self.speech_rate,
+                lvl,
+                headroom_hot,
+                rate_adapt,
+            );
+            let prefill_perf_hint = select_prefill_perf_hint(
+                htp_offloaded,
+                perf_hint,
+                lvl,
+                headroom_hot,
+                pulse_enabled,
+            );
+            *last_perf_hint = perf_hint;
+            *last_prefill_pulse |= prefill_perf_hint.is_some();
 
             // Lazily pre-encode `LocEnc` embeddings once for disk-loaded `.bbvoice`
             // anchors/characters so all subsequent sentences skip `LocEnc` and hit KV cache.
@@ -542,6 +767,7 @@ impl StreamJob {
                 seed: 42u64.wrapping_add(s_idx as u64),
                 prompt: active_prompt.as_ref().map(|(_, p)| p.clone()),
                 perf_hint,
+                prefill_perf_hint,
                 style_control: sent_control,
                 ..Default::default()
             };

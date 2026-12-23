@@ -142,7 +142,8 @@ Ort::SessionOptions make_qnn_session_opts(
     const char*        init_perf,
     bool               share_ctx,
     bool               stop_share,
-    bool               use_htp_shared
+    bool               use_htp_shared,
+    uint32_t           rpc_control_latency_us = 0u
 ) {
     Ort::SessionOptions opts;
     opts.SetIntraOpNumThreads(1);
@@ -162,6 +163,9 @@ Ort::SessionOptions make_qnn_session_opts(
     qnn_opts["enable_htp_fp16_precision"] = "1";
     if (use_htp_shared) {
         qnn_opts["enable_htp_shared_memory_allocator"] = "1";
+    }
+    if (rpc_control_latency_us > 0u) {
+        qnn_opts["rpc_control_latency"] = std::to_string(rpc_control_latency_us);
     }
     qnn_opts["qnn_context_priority"] = "high";
     opts.AppendExecutionProvider("QNN", qnn_opts);
@@ -580,6 +584,46 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
 
         bool htp_shared_enabled = false;
         bool append_htp_shared_enabled = false;
+        const bool allow_htp_shared = voice_qnn::subgraph_uses_htp_shared(
+            sg,
+            std::getenv("VOICE_QNN_DISABLE_SHMEM"),
+            std::getenv("VOICE_QNN_STATELESS_SHMEM"));
+        static std::atomic<bool> g_rpc_latency_unsupported{false};
+        const uint32_t configured_rpc_lat =
+            voice_qnn::parse_rpc_control_latency_us(std::getenv("VOICE_QNN_RPC_LATENCY"), 100u);
+        uint32_t active_rpc_lat =
+            g_rpc_latency_unsupported.load(std::memory_order_acquire) ? 0u : configured_rpc_lat;
+        auto open_ort_session = [&](const char* path,
+                                    bool share_ctx,
+                                    bool stop_share,
+                                    bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
+            bool rpc_unsupported = g_rpc_latency_unsupported.load(std::memory_order_acquire);
+            struct PublishLatch {
+                const bool* flag;
+                ~PublishLatch() noexcept {
+                    if (*flag) {
+                        g_rpc_latency_unsupported.store(true, std::memory_order_release);
+                    }
+                }
+            } publish_latch{&rpc_unsupported};
+            return voice_qnn::open_session_with_rpc_latency_fallback(
+                configured_rpc_lat,
+                share_ctx,
+                use_htp_shared,
+                &rpc_unsupported,
+                &active_rpc_lat,
+                [&](uint32_t rpc_lat) {
+                    return make_qnn_session_opts(
+                        rdir, init_perf, share_ctx, stop_share, use_htp_shared, rpc_lat);
+                },
+                [&](const Ort::SessionOptions& opts) {
+                    return std::make_unique<Ort::Session>(get_ort_env(), path, opts);
+                },
+                [&](const char* msg) {
+                    VOICE_QNN_LOGW("%s: %s (rpc_lat=%u)",
+                                   sg.c_str(), msg, static_cast<unsigned>(configured_rpc_lat));
+                });
+        };
         std::unique_ptr<Ort::Session> pending_b4_session;
         {
             static std::mutex g_ort_share_mu;
@@ -613,13 +657,13 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     } else if (role == voice_qnn::SharedSessionRole::Batch4) {
                         path = third_path.c_str();
                     }
-                    auto opts = make_qnn_session_opts(rdir, init_perf, share_ctx, stop_share, use_htp_shared);
-                    return std::make_unique<Ort::Session>(get_ort_env(), path, opts);
+                    return open_ort_session(path, share_ctx, stop_share, use_htp_shared);
                 },
                 [&](const char* msg) {
                     VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
                 },
-                &group);
+                &group,
+                allow_htp_shared);
             if (!group_ok) {
                 set_global_error(
                     "voice_accel_open_v3(" + sg +
@@ -641,9 +685,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 try {
                     h->aux_session = voice_qnn::open_standalone_session(
                         [&](bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
-                            auto opts = make_qnn_session_opts(
-                                rdir, init_perf, /*share_ctx=*/false, /*stop_share=*/false, use_htp_shared);
-                            return std::make_unique<Ort::Session>(get_ort_env(), paths.aux_path.c_str(), opts);
+                            return open_ort_session(
+                                paths.aux_path.c_str(), /*share_ctx=*/false, /*stop_share=*/false, use_htp_shared);
                         },
                         &append_htp_shared_enabled,
                         [&](const char* msg) {
@@ -718,21 +761,22 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         } else if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv && (*kv)->b4) {
             aux_tag = "b4";
         }
+        const char* disabled_or_fallback = allow_htp_shared ? "fallback" : "off";
         std::string htp_shared_tag = "na";
         if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv) {
-            const char* p_tag = (*kv)->uses_shared ? "ok" : "fallback";
+            const char* p_tag = (*kv)->uses_shared ? "ok" : disabled_or_fallback;
             if ((*kv)->b4 != nullptr) {
-                const char* b_tag = (*kv)->b4->uses_shared ? "ok" : "fallback";
+                const char* b_tag = (*kv)->b4->uses_shared ? "ok" : disabled_or_fallback;
                 htp_shared_tag = std::string(p_tag) + "/" + b_tag;
             } else {
                 htp_shared_tag = p_tag;
             }
         } else if (auto* st = std::get_if<std::unique_ptr<StatelessState>>(&h->state); st && *st) {
-            htp_shared_tag = (*st)->uses_shared ? "ok" : "fallback";
+            htp_shared_tag = (*st)->uses_shared ? "ok" : disabled_or_fallback;
         } else if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
-            htp_shared_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : "fallback";
+            htp_shared_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
         } else if (auto* kp = std::get_if<std::unique_ptr<KvPairState>>(&h->state); kp && *kp) {
-            const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : "fallback";
+            const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
             if ((*kp)->has_append) {
                 const char* a_tag = !voice_qnn::kv_pair_append_uses_htp_shared()
                                         ? "off"
@@ -742,13 +786,14 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 htp_shared_tag = p_tag;
             }
         }
-        VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf=%s, aux=%s, htp_shared=%s)",
+        VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf=%s, aux=%s, htp_shared=%s, rpc_lat=%u)",
                        sg.c_str(),
                        static_cast<unsigned>(probed_arch),
                        static_cast<unsigned>(h->static_batch),
                        (h->lm_pf16_session != nullptr) ? "on" : "off",
                        aux_tag,
-                       htp_shared_tag.c_str());
+                       htp_shared_tag.c_str(),
+                       static_cast<unsigned>(active_rpc_lat));
 
         *out_handle = h.release();
         set_global_error_cstr("");

@@ -348,6 +348,16 @@ int32_t run_stateless(
                 st.scratch_zc_out.size());
             timer.record_run(run_t0, SteadyClock::now());
             active_last_perf = params->perf_hint;
+            for (size_t s = 0; s < n_slots_out; ++s) {
+                const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
+                const size_t copy_n = st.scratch_out_copy[s];
+                if (!all_finite(caller.data, copy_n)) {
+                    return set_handle_error(
+                        h, VOICE_ACCEL_ERR_RUNTIME,
+                        "voice_accel_run_v3(" + h->subgraph_id +
+                            "): non-finite stateless output tensor element");
+                }
+            }
         } else {
             for (size_t s = 0; s < n_slots_in; ++s) {
                 const VoiceTensorIn& caller = inputs[st.scratch_in_map[s]];
@@ -375,6 +385,15 @@ int32_t run_stateless(
             timer.record_run(run_t0, SteadyClock::now());
             active_last_perf = params->perf_hint;
 
+            for (size_t s = 0; s < n_slots_out; ++s) {
+                const size_t copy_n = st.scratch_out_copy[s];
+                if (!all_finite((*active_out_bufs)[s].data(), copy_n)) {
+                    return set_handle_error(
+                        h, VOICE_ACCEL_ERR_RUNTIME,
+                        "voice_accel_run_v3(" + h->subgraph_id +
+                            "): non-finite stateless output tensor element");
+                }
+            }
             for (size_t s = 0; s < n_slots_out; ++s) {
                 const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
                 const size_t copy_n = st.scratch_out_copy[s];

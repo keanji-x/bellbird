@@ -2,7 +2,33 @@
 use std::{path::Path, sync::Arc};
 use voice_contract::{CancelToken, TtsError};
 use voice_hal::plugin_abi::{AccelRunParams, TensorIn, TensorOut};
-use voice_runtime::accel::{AccelBackend, CompiledSubgraph, PerfHint};
+use voice_runtime::accel::{AccelBackend, AccelBackendHealth, CompiledSubgraph, PerfHint};
+
+pub(crate) fn run_lm_shard_isolated(
+    graph: &dyn CompiledSubgraph,
+    lm_health: &AccelBackendHealth,
+    stage: &str,
+    inputs: &[TensorIn],
+    outputs: &mut [TensorOut],
+    params: &AccelRunParams,
+    cancel: &CancelToken,
+) -> Result<(), TtsError> {
+    if graph.health().is_poisoned() {
+        return Err(TtsError::Internal(format!(
+            "{stage} plugin `{}` disabled after prior backend failure",
+            graph.backend_name()
+        )));
+    }
+    lm_health.execute_guarded(stage, graph.backend_name(), cancel, || {
+        for out in outputs.iter_mut() {
+            out.data.fill(f32::NAN);
+        }
+        graph.run_raw(inputs, outputs, params)?;
+        Ok(outputs
+            .iter()
+            .all(|out| voice_hal::f16_kernels::all_f32_finite(out.data)))
+    })
+}
 
 pub mod backbone;
 mod decode;

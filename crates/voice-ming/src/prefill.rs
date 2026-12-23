@@ -2,7 +2,7 @@
 use super::*;
 use std::{collections::HashMap, sync::Mutex};
 use voice_nn::KvCache;
-use voice_runtime::accel::read_bundle_manifest_subgraphs;
+use voice_runtime::accel::{read_bundle_manifest_subgraphs, AccelBackendHealth};
 
 // The initial system tokens include a residual above FP16 range. Keep this
 // region in the CPU backbone and pass only its K/V to the accelerator.
@@ -15,6 +15,7 @@ const WIDTH: usize = 896;
 
 pub(super) struct Prefill {
     graphs: Vec<Arc<dyn CompiledSubgraph>>,
+    lm_health: Arc<AccelBackendHealth>,
     prefixes: Mutex<HashMap<String, Arc<Vec<f32>>>>,
 }
 
@@ -58,11 +59,28 @@ fn import_group(
 
 impl Prefill {
     /// Open all 6 required `ming.prefill0..5` subgraphs. Fails closed on missing manifest or shard.
+    #[cfg(test)]
     pub fn open(
         backend: &dyn AccelBackend,
         dir: &Path,
         fp: [u8; 16],
         hint: PerfHint,
+    ) -> Result<Self, TtsError> {
+        Self::open_with_health(
+            backend,
+            dir,
+            fp,
+            hint,
+            Arc::new(AccelBackendHealth::new()),
+        )
+    }
+
+    pub(super) fn open_with_health(
+        backend: &dyn AccelBackend,
+        dir: &Path,
+        fp: [u8; 16],
+        hint: PerfHint,
+        lm_health: Arc<AccelBackendHealth>,
     ) -> Result<Self, TtsError> {
         let names = read_bundle_manifest_subgraphs(dir, &[])
             .ok_or_else(|| TtsError::InvalidModel("missing Ming graph catalog".into()))?;
@@ -78,6 +96,7 @@ impl Prefill {
         }
         Ok(Self {
             graphs,
+            lm_health,
             prefixes: Mutex::new(HashMap::new()),
         })
     }
@@ -160,7 +179,9 @@ impl Prefill {
         cache.ensure_capacity(P + n);
         for (group, graph) in self.graphs.iter().enumerate() {
             let past = &prefix[group * 16 * P * 64..(group + 1) * 16 * P * 64];
-            graph.run_guarded(
+            crate::run_lm_shard_isolated(
+                graph.as_ref(),
+                &self.lm_health,
                 "ming.prefill",
                 &[
                     TensorIn::new(c"input", scratch.x.as_flattened(), 2, shape),
@@ -178,7 +199,12 @@ impl Prefill {
             std::mem::swap(&mut scratch.x, &mut scratch.y);
         }
         cache.set_len(P + n);
-        Ok(scratch.x[n - 1])
+        let out = scratch.x[n - 1];
+        if !out.iter().all(|v| v.is_finite()) {
+            self.lm_health.poison();
+            return Err(TtsError::Internal("non-finite Ming prefill output".into()));
+        }
+        Ok(out)
     }
 }
 
