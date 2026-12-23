@@ -20,7 +20,7 @@ pub use text_cache::resolve_effective_reference;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
 };
@@ -93,6 +93,24 @@ enum AceDecoderBackend {
     Npu(Box<NpuDecoderMeta>),
 }
 
+pub(super) struct ActiveNpuDecoderBytesGuard<'a> {
+    target: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> ActiveNpuDecoderBytesGuard<'a> {
+    pub(super) fn acquire(target: &'a AtomicU64, bytes: u64) -> Self {
+        target.fetch_add(bytes, Ordering::AcqRel);
+        Self { target, bytes }
+    }
+}
+
+impl Drop for ActiveNpuDecoderBytesGuard<'_> {
+    fn drop(&mut self) {
+        self.target.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 /// Staged ACE Music pipeline that activates and parks each subgraph group sequentially.
 pub struct AceMusicPipeline {
     assets: Arc<AceAssets>,
@@ -107,6 +125,7 @@ pub struct AceMusicPipeline {
     resident: Mutex<ResidentNpuGroups>,
     npu_gate: NpuStageGate,
     gpu_gate: Arc<GpuDecodeGate>,
+    active_npu_decoder_bytes: AtomicU64,
     thermal: Arc<AtomicU8>,
 }
 
@@ -156,24 +175,25 @@ impl AceMusicPipeline {
             resident: Mutex::new(ResidentNpuGroups::new()),
             npu_gate: NpuStageGate::new(),
             gpu_gate: Arc::new(GpuDecodeGate::new()),
+            active_npu_decoder_bytes: AtomicU64::new(0),
             thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)),
         })
     }
 
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     pub fn with_npu_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, meta: NpuDecoderMeta) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     pub fn with_backend_and_npu_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, meta: NpuDecoderMeta) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     #[cfg(test)]
@@ -184,7 +204,7 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
     }
 
     pub fn uses_npu_decoder(&self) -> bool {
@@ -205,7 +225,14 @@ impl AceMusicPipeline {
     pub fn config(&self) -> &AceConfig { &self.cfg }
     pub fn decoder_supports_256(&self) -> bool {
         match &self.decoder_backend {
-            AceDecoderBackend::Vulkan { supports_256, .. } => supports_256.load(Ordering::Acquire),
+            AceDecoderBackend::Vulkan { supports_256, active, .. } => {
+                if let Some(dec) = active.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    let live = dec.supports_256();
+                    supports_256.store(live, Ordering::Release);
+                    return live;
+                }
+                supports_256.load(Ordering::Acquire)
+            }
             AceDecoderBackend::External(dec) => dec.supports_256(),
             AceDecoderBackend::Npu(_) => false,
         }
@@ -280,10 +307,8 @@ impl AceMusicPipeline {
                     0
                 }
             }
-            AceDecoderBackend::Npu(meta) if dec_active => {
-                npu_decoder::estimate_npu_decoder_rss_bytes(meta).unwrap_or(0)
-            }
-            AceDecoderBackend::Npu(_) | AceDecoderBackend::External(_) => 0,
+            AceDecoderBackend::Npu(_) => self.active_npu_decoder_bytes.load(Ordering::Acquire),
+            AceDecoderBackend::External(_) => 0,
         };
         MemoryFootprint {
             mmap_bytes: self.assets.mmap_bytes(),
@@ -313,12 +338,29 @@ impl AceMusicPipeline {
     /// CDSP VA and ~650 MiB unified Vulkan memory are freed immediately, while resetting residency
     /// capability flags so future sessions can re-attempt full dual/triple residency.
     ///
-    /// Atomically try-acquires `npu_gate` so direct calls during `warmup()`, `generate_*()`,
-    /// or reentrant callbacks fail immediately without racing. Keeps `_gate` alive until all
-    /// detached slots finish `park_npu()`/`Drop`, while keeping `resident`, `active`, and
-    /// `npu_gate.state` mutexes strictly unlocked during teardown.
+    /// Atomically try-acquires BOTH `npu_gate` and `gpu_gate` (and checks `Arc::strong_count == 1`
+    /// on any cached `VkAceDecoder`) so direct calls during `warmup()`, `generate_*()`, active
+    /// GPU drain, or reentrant callbacks fail immediately without racing or detaching in-use
+    /// Vulkan handles. Keeps both guards alive until detached slots finish `park_npu()`/`Drop`,
+    /// while keeping `resident`, `active`, `npu_gate.state`, and `gpu_gate.state` strictly unlocked
+    /// during teardown.
     pub fn park_resident_npu(&self) -> Result<(), TtsError> {
-        let _gate = self.npu_gate.try_acquire_for_park()?;
+        let _npu_gate = self.npu_gate.try_acquire_for_park()?;
+        let _gpu_gate = self.gpu_gate.try_acquire_for_park()?;
+        let vk_dec = match &self.decoder_backend {
+            AceDecoderBackend::Vulkan { active, .. } => {
+                let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(dec) = guard.as_ref() {
+                    if Arc::strong_count(dec) > 1 {
+                        return Err(TtsError::Internal(
+                            "AceMusicPipeline Vulkan decoder busy".into(),
+                        ));
+                    }
+                }
+                guard.take()
+            }
+            AceDecoderBackend::External(_) | AceDecoderBackend::Npu(_) => None,
+        };
         let (lm, flow, dec, lm_cache) = {
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             guard.dual_residency_enabled = true;
@@ -329,12 +371,6 @@ impl AceMusicPipeline {
                 guard.dec.take().map(|(_, f)| f),
                 guard.lm_prefix_cache.take(),
             )
-        };
-        let vk_dec = match &self.decoder_backend {
-            AceDecoderBackend::Vulkan { active, .. } => {
-                active.lock().unwrap_or_else(|e| e.into_inner()).take()
-            }
-            AceDecoderBackend::External(_) | AceDecoderBackend::Npu(_) => None,
         };
         drop(lm_cache);
         ResidentNpuGroups::park_and_drop_detached(lm);

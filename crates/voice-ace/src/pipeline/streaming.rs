@@ -27,8 +27,8 @@ use super::{
     npu_decoder::NpuAceDecoder,
     residency::{NpuGroupSlot, NpuStageGuard, PipelineReentrantGuard},
     text_cache::{choose_flow_group, resolve_effective_reference},
-    AceDecoderBackend, AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest,
-    MusicStage, StageTimings, ROLLING_REDO_FRAMES,
+    AceDecoderBackend, AceMusicPipeline, ActiveNpuDecoderBytesGuard, GeneratedSongInfo,
+    MusicProgress, MusicRequest, MusicStage, StageTimings, ROLLING_REDO_FRAMES,
 };
 use crate::select_decoder_perf_hint;
 
@@ -396,6 +396,7 @@ impl AceMusicPipeline {
                         Npu {
                             flash: Arc<crate::Flash>,
                             decoder: Box<RefCell<NpuAceDecoder>>,
+                            _bytes_guard: ActiveNpuDecoderBytesGuard<'a>,
                             emitted: Cell<usize>,
                             decode_ms: Cell<f64>,
                             skip_applied: Cell<bool>,
@@ -439,6 +440,7 @@ impl AceMusicPipeline {
                                     emitted,
                                     decode_ms,
                                     skip_applied,
+                                    ..
                                 } => {
                                     flash.set_perf_hint(dec_perf);
                                     let mut dec = decoder.borrow_mut();
@@ -540,9 +542,14 @@ impl AceMusicPipeline {
                         (Some(dec_flash), Some(npu_meta), _) => {
                             on_decoder_mode_256(false);
                             let npu_dec = NpuAceDecoder::new(npu_meta.clone(), 0)?;
+                            let bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
+                                &self.active_npu_decoder_bytes,
+                                npu_dec.estimated_rss_bytes(),
+                            );
                             StreamOut::Npu {
                                 flash: dec_flash,
                                 decoder: Box::new(RefCell::new(npu_dec)),
+                                _bytes_guard: bytes_guard,
                                 emitted: Cell::new(0),
                                 decode_ms: Cell::new(0.0),
                                 skip_applied: Cell::new(false),
@@ -966,6 +973,10 @@ impl AceMusicPipeline {
             let dec_perf = select_decoder_perf_hint(req.is_background, self.current_thermal());
             let dec_ids = npu_meta.subgraph_ids();
             let mut npu_dec = NpuAceDecoder::new(npu_meta.clone(), initial_skip_samples)?;
+            let _npu_dec_bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
+                &self.active_npu_decoder_bytes,
+                npu_dec.estimated_rss_bytes(),
+            );
             let mut emitted_samples = 0usize;
             let t_dec = wall_ms();
             self.with_resident_slot_arc(&cfg, NpuGroupSlot::Dec, &dec_ids, dec_perf, cancel, |dec_flash| {

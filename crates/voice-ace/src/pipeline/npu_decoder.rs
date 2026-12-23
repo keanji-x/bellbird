@@ -17,18 +17,25 @@ pub(crate) trait NpuVocoderRunner {
         cancel: &CancelToken,
     ) -> Result<Vec<f32>, TtsError>;
 
-    /// Execute a multi-input subgraph into a caller-owned reusable output buffer.
+    /// Execute a multi-input subgraph into a caller-owned pre-sized output slice.
+    /// Returns the number of floats written.
     fn run_multi_into(
         &self,
         id: &str,
         inputs: &[(&str, &[f32])],
-        out: &mut Vec<f32>,
+        out: &mut [f32],
         cancel: &CancelToken,
-    ) -> Result<(), TtsError> {
+    ) -> Result<usize, TtsError> {
         let produced = self.run_multi(id, inputs, cancel)?;
-        out.clear();
-        out.extend_from_slice(&produced);
-        Ok(())
+        if out.len() < produced.len() {
+            return Err(invalid(format!(
+                "NPU vocoder {id} output buffer len {} < produced {}",
+                out.len(),
+                produced.len()
+            )));
+        }
+        out[..produced.len()].copy_from_slice(&produced);
+        Ok(produced.len())
     }
 }
 
@@ -46,9 +53,9 @@ impl NpuVocoderRunner for Flash {
         &self,
         id: &str,
         inputs: &[(&str, &[f32])],
-        out: &mut Vec<f32>,
+        out: &mut [f32],
         cancel: &CancelToken,
-    ) -> Result<(), TtsError> {
+    ) -> Result<usize, TtsError> {
         Flash::run_multi_into(self, id, inputs, out, cancel)
     }
 }
@@ -62,17 +69,13 @@ struct RingTCW {
     head_slot: usize,
     cap_t: usize,
     len_t: usize,
-    cap_hint_t: usize,
+    max_cap_t: Option<usize>,
     data: Vec<f32>,
 }
 
 impl RingTCW {
     #[cfg(test)]
     fn new(channels: usize, width: usize) -> Self {
-        Self::new_with_hint(channels, width, 0)
-    }
-
-    fn new_with_hint(channels: usize, width: usize, cap_hint_t: usize) -> Self {
         Self {
             channels,
             width,
@@ -80,7 +83,22 @@ impl RingTCW {
             head_slot: 0,
             cap_t: 0,
             len_t: 0,
-            cap_hint_t,
+            max_cap_t: None,
+            data: Vec::new(),
+        }
+    }
+
+    /// Construct a lazily allocated circular buffer bounded strictly to `max_cap_t` frames.
+    /// Fails closed instead of doubling if a caller ever attempts to exceed `max_cap_t`.
+    fn new_bounded(channels: usize, width: usize, max_cap_t: usize) -> Self {
+        Self {
+            channels,
+            width,
+            base_t: 0,
+            head_slot: 0,
+            cap_t: 0,
+            len_t: 0,
+            max_cap_t: Some(max_cap_t),
             data: Vec::new(),
         }
     }
@@ -95,12 +113,15 @@ impl RingTCW {
         self.cap_t
     }
 
-    fn grow_to(&mut self, new_cap_t: usize) {
+    fn grow_to(&mut self, new_cap_t: usize) -> Result<(), TtsError> {
         let stride = self.frame_stride();
         if new_cap_t <= self.cap_t || stride == 0 {
-            return;
+            return Ok(());
         }
-        let mut next = vec![0.0f32; new_cap_t * stride];
+        let alloc_elems = new_cap_t
+            .checked_mul(stride)
+            .ok_or_else(|| invalid("RingTCW buffer element count overflow"))?;
+        let mut next = vec![0.0f32; alloc_elems];
         if self.len_t > 0 {
             let first = self.len_t.min(self.cap_t - self.head_slot);
             next[..first * stride].copy_from_slice(
@@ -115,22 +136,39 @@ impl RingTCW {
         self.data = next;
         self.head_slot = 0;
         self.cap_t = new_cap_t;
+        Ok(())
     }
 
     /// Append `[local_lo .. local_hi)` time frames extracted from an NCHW `[C, total_t, W]` tensor.
-    fn append_from_nchw(&mut self, src: &[f32], total_t: usize, local_lo: usize, local_hi: usize) {
+    fn append_from_nchw(
+        &mut self,
+        src: &[f32],
+        total_t: usize,
+        local_lo: usize,
+        local_hi: usize,
+    ) -> Result<(), TtsError> {
         if local_hi <= local_lo {
-            return;
+            return Ok(());
         }
         let add_t = local_hi - local_lo;
-        let need_t = self.len_t + add_t;
+        let need_t = self
+            .len_t
+            .checked_add(add_t)
+            .ok_or_else(|| invalid("RingTCW frame count overflow"))?;
         if need_t > self.cap_t {
-            let new_cap = if self.cap_t == 0 {
-                need_t.max(self.cap_hint_t)
+            let new_cap = if let Some(max_cap) = self.max_cap_t {
+                if need_t > max_cap {
+                    return Err(invalid(format!(
+                        "RingTCW required frames {need_t} exceed bounded cap {max_cap}"
+                    )));
+                }
+                max_cap
+            } else if self.cap_t == 0 {
+                need_t
             } else {
                 need_t.max(self.cap_t.saturating_mul(2))
             };
-            self.grow_to(new_cap);
+            self.grow_to(new_cap)?;
         }
         let stride = self.frame_stride();
         let c_dim = self.channels;
@@ -146,6 +184,7 @@ impl RingTCW {
             }
         }
         self.len_t = need_t;
+        Ok(())
     }
 
     /// Extract `[start_t .. start_t + tile_t)` into NCHW `[1, C, tile_t, W]`, zero-padding only
@@ -281,12 +320,10 @@ pub(crate) struct NpuAceDecoder {
     finished: bool,
 }
 
-/// Hard aggregate input-scratch byte budget for [`NpuAceDecoder`] (~29.3 MiB on ace-v5).
-pub(crate) const MAX_NPU_DECODER_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
-/// Hard aggregate estimated peak RSS budget for [`NpuAceDecoder`] including persistent
-/// `out_buf` (64 MiB), `spec_chunk` (2 MiB), and stereo circular halo rings (~151 MiB):
-/// ~246.5 MiB total on ace-v5.
-pub(crate) const MAX_NPU_DECODER_TOTAL_BYTES: usize = 320 * 1024 * 1024;
+/// Hard aggregate worst-case byte budget for [`NpuAceDecoder`] covering input scratch
+/// (~29.3 MiB), shared `out_buf` (64 MiB), `spec_chunk` (2 MiB), and bounded stereo circular
+/// halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319f = ~159.5 MiB) -> ~266.8 MiB total on ace-v5.
+pub(crate) const MAX_NPU_DECODER_SCRATCH_BYTES: usize = 320 * 1024 * 1024;
 
 /// Compute the conservative steady-state byte footprint of an [`NpuAceDecoder`] instance for
 /// `meta` (input scratch + shared output buffer + `spec_chunk` + stereo circular halo rings).
@@ -324,20 +361,19 @@ pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u6
 }
 
 fn ring_caps_for_meta(meta: &NpuDecoderMeta) -> Option<(usize, usize)> {
-    let pre_add_0 = meta.pre.frames.saturating_sub(meta.pre.halo_frames);
-    let pre_add_n = meta.pre.stride_frames;
-    let pre_ring_cap = pre_add_0
-        .max(meta.front.frames.saturating_sub(1).checked_add(pre_add_n)?)
-        .max(meta.pre.frames);
-    let b4_add_0 = meta
+    // Worst-case unconsumed tail frames + full final tile (which retains both halos).
+    // On ace-v5: pre_cap = 63 + 128 = 191, b4_cap = 63 + 64 * 4 = 319 (covers 52 + 236 = 288
+    // on 118-frame songs with zero reallocation/doubling).
+    let pre_ring_cap = meta
         .front
         .frames
-        .saturating_sub(meta.front.halo_frames)
-        .checked_mul(meta.stft_scale)?;
-    let b4_add_n = meta.front.stride_frames.checked_mul(meta.stft_scale)?;
-    let b4_ring_cap = b4_add_0
-        .max(meta.tail.stft_frames.saturating_sub(1).checked_add(b4_add_n)?)
-        .max(meta.tail.stft_frames);
+        .saturating_sub(1)
+        .checked_add(meta.pre.frames)?;
+    let b4_ring_cap = meta
+        .tail
+        .stft_frames
+        .saturating_sub(1)
+        .checked_add(meta.front.frames.checked_mul(meta.stft_scale)?)?;
     Some((pre_ring_cap, b4_ring_cap))
 }
 
@@ -389,14 +425,6 @@ impl NpuAceDecoder {
                 .ok_or_else(|| invalid("NPU vocoder scratch buffer element count overflow"))?;
             strip_elems_list.push(se);
         }
-        let total_bytes = total_elems
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| invalid("NPU vocoder scratch buffer byte size overflow"))?;
-        if total_bytes > MAX_NPU_DECODER_SCRATCH_BYTES {
-            return Err(invalid(format!(
-                "NPU vocoder scratch buffers ({total_bytes} bytes) exceed cap ({MAX_NPU_DECODER_SCRATCH_BYTES} bytes)"
-            )));
-        }
         let pre_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, pre_c, meta.pre.frames, pre_w], "pre_out")?;
         let front_out_elems = Self::checked_scratch_elems(&[b4_c, b4_t, b4_w], "front_out")?;
         let tail_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, meta.tail.stft_frames, meta.freq_bins], "tail_out")?;
@@ -407,11 +435,13 @@ impl NpuAceDecoder {
         )?;
         let (pre_ring_cap, b4_ring_cap) = ring_caps_for_meta(&meta)
             .ok_or_else(|| invalid("NPU vocoder halo ring capacity overflow"))?;
+        let _ = Self::checked_scratch_elems(&[ACE_CHANNELS, pre_ring_cap, pre_c, pre_w], "pre_ring")?;
+        let _ = Self::checked_scratch_elems(&[ACE_CHANNELS, b4_ring_cap, b4_c, b4_w], "b4_ring")?;
         let estimated_peak_bytes = estimate_npu_decoder_rss_bytes(&meta)
             .ok_or_else(|| invalid("NPU vocoder estimated RSS overflow"))?;
-        if estimated_peak_bytes > MAX_NPU_DECODER_TOTAL_BYTES as u64 {
+        if estimated_peak_bytes > MAX_NPU_DECODER_SCRATCH_BYTES as u64 {
             return Err(invalid(format!(
-                "NPU vocoder total estimated RSS ({estimated_peak_bytes} bytes) exceeds cap ({MAX_NPU_DECODER_TOTAL_BYTES} bytes)"
+                "NPU vocoder worst-case RSS ({estimated_peak_bytes} bytes) exceeds cap ({MAX_NPU_DECODER_SCRATCH_BYTES} bytes)"
             )));
         }
 
@@ -421,7 +451,7 @@ impl NpuAceDecoder {
             .into_iter()
             .map(|n| vec![0.0f32; n])
             .collect();
-        let out_buf = Vec::with_capacity(max_out_elems);
+        let out_buf = vec![0.0f32; max_out_elems];
         let spec_chunk = Vec::with_capacity(max_spec_elems);
         Ok(Self {
             meta,
@@ -432,12 +462,12 @@ impl NpuAceDecoder {
             out_buf,
             spec_chunk,
             pre_ring: [
-                RingTCW::new_with_hint(pre_c, pre_w, pre_ring_cap),
-                RingTCW::new_with_hint(pre_c, pre_w, pre_ring_cap),
+                RingTCW::new_bounded(pre_c, pre_w, pre_ring_cap),
+                RingTCW::new_bounded(pre_c, pre_w, pre_ring_cap),
             ],
             b4_ring: [
-                RingTCW::new_with_hint(b4_c, b4_w, b4_ring_cap),
-                RingTCW::new_with_hint(b4_c, b4_w, b4_ring_cap),
+                RingTCW::new_bounded(b4_c, b4_w, b4_ring_cap),
+                RingTCW::new_bounded(b4_c, b4_w, b4_ring_cap),
             ],
             last_seen_frames: 0,
             pre_next_start: 0,
@@ -454,7 +484,6 @@ impl NpuAceDecoder {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn estimated_rss_bytes(&self) -> u64 {
         estimate_npu_decoder_rss_bytes(&self.meta).unwrap_or(0)
     }
@@ -534,14 +563,20 @@ impl NpuAceDecoder {
                     .zip(&self.strip_bufs)
                     .map(|(s, buf)| (s.input.as_str(), buf.as_slice()))
                     .collect();
-                runner.run_multi_into(&self.meta.tail.subgraph, &inputs, &mut self.out_buf, cancel)?;
-                Self::verify_output(&self.meta.tail.subgraph, &self.out_buf, expected_tail_out)?;
+                let written = runner.run_multi_into(
+                    &self.meta.tail.subgraph,
+                    &inputs,
+                    &mut self.out_buf[..expected_tail_out],
+                    cancel,
+                )?;
+                let side_spec = &self.out_buf[..written];
+                Self::verify_output(&self.meta.tail.subgraph, side_spec, expected_tail_out)?;
 
                 for part in 0..2 {
                     let src_off = part * src_plane + local_t_lo * freq_bins;
                     let dst_off = (side * 2 + part) * chunk_plane;
                     self.spec_chunk[dst_off..dst_off + chunk_plane]
-                        .copy_from_slice(&self.out_buf[src_off..src_off + chunk_plane]);
+                        .copy_from_slice(&side_spec[src_off..src_off + chunk_plane]);
                 }
             }
 
@@ -624,19 +659,20 @@ impl NpuAceDecoder {
                     front_f,
                     &mut self.front_in,
                 )?;
-                runner.run_multi_into(
+                let written = runner.run_multi_into(
                     &self.meta.front.subgraph,
                     &[(self.meta.front.input.as_str(), &self.front_in)],
-                    &mut self.out_buf,
+                    &mut self.out_buf[..expected_front_out],
                     cancel,
                 )?;
-                Self::verify_output(&self.meta.front.subgraph, &self.out_buf, expected_front_out)?;
+                let b4_out = &self.out_buf[..written];
+                Self::verify_output(&self.meta.front.subgraph, b4_out, expected_front_out)?;
                 self.b4_ring[side].append_from_nchw(
-                    &self.out_buf,
+                    b4_out,
                     b4_t,
                     local_lat_lo * scale,
                     local_lat_hi * scale,
-                );
+                )?;
             }
             self.front_valid_end = (self.front_next_start + local_lat_hi) * scale;
             if is_front_last {
@@ -708,13 +744,14 @@ impl NpuAceDecoder {
             let src_off = self.pre_next_start * LATENT_DIM;
             self.pre_in[..valid_in * LATENT_DIM]
                 .copy_from_slice(&all_finalized_latents[src_off..src_off + valid_in * LATENT_DIM]);
-            runner.run_multi_into(
+            let written = runner.run_multi_into(
                 &self.meta.pre.subgraph,
                 &[(self.meta.pre.input.as_str(), &self.pre_in)],
-                &mut self.out_buf,
+                &mut self.out_buf[..expected_pre_out],
                 cancel,
             )?;
-            Self::verify_output(&self.meta.pre.subgraph, &self.out_buf, expected_pre_out)?;
+            let pre_out = &self.out_buf[..written];
+            Self::verify_output(&self.meta.pre.subgraph, pre_out, expected_pre_out)?;
 
             let is_pre_last = is_final && self.pre_next_start + pre_f >= avail;
             let local_lo = if self.pre_next_start == 0 { 0 } else { pre_halo };
@@ -729,11 +766,11 @@ impl NpuAceDecoder {
             for (side, ring) in self.pre_ring.iter_mut().enumerate().take(ACE_CHANNELS) {
                 let s_off = side * side_elems;
                 ring.append_from_nchw(
-                    &self.out_buf[s_off..s_off + side_elems],
+                    &pre_out[s_off..s_off + side_elems],
                     pre_f,
                     local_lo,
                     local_hi,
-                );
+                )?;
             }
             self.pre_valid_end = self.pre_next_start + local_hi;
             if is_pre_last {
@@ -1220,7 +1257,7 @@ mod tests {
         };
         let mut ring = RingTCW::new(c_dim, w);
         let src_0 = mk_nchw(0, 6);
-        ring.append_from_nchw(&src_0, 6, 0, 6);
+        ring.append_from_nchw(&src_0, 6, 0, 6).unwrap();
         assert_eq!(ring.cap_frames(), 6);
         assert_eq!(ring.head_slot, 0);
 
@@ -1230,7 +1267,7 @@ mod tests {
 
         // Append 4 frames -> wraps around physical slots [0..4) without reallocating.
         let src_1 = mk_nchw(6, 4);
-        ring.append_from_nchw(&src_1, 4, 0, 4);
+        ring.append_from_nchw(&src_1, 4, 0, 4).unwrap();
         assert_eq!((ring.cap_frames(), ring.len_t, ring.head_slot), (6, 6, 4));
 
         // Full slice across wrap boundary into NaN-poisoned destination proves zero stale entries.
@@ -1271,7 +1308,7 @@ mod tests {
 
         // Grow while wrapped re-linearizes existing frames into [0..len_t) with head_slot == 0.
         let src_2 = mk_nchw(10, 3);
-        ring.append_from_nchw(&src_2, 3, 0, 3);
+        ring.append_from_nchw(&src_2, 3, 0, 3).unwrap();
         assert!(ring.cap_frames() >= 9);
         assert_eq!((ring.head_slot, ring.base_t, ring.len_t), (0, 4, 9));
         let mut grown_dst = vec![f32::NAN; c_dim * 9 * w];
@@ -1286,16 +1323,138 @@ mod tests {
         ring.slice_to_nchw(13, 2, &mut empty_dst).unwrap();
         assert!(empty_dst.iter().all(|&v| v == 0.0));
 
+        // Bounded ring fails closed instead of doubling past max_cap_t.
+        let mut bounded = RingTCW::new_bounded(c_dim, w, 2);
+        let src_3 = mk_nchw(0, 3);
+        assert!(bounded.append_from_nchw(&src_3, 3, 0, 3).is_err());
+
         // Incremental finiteness check rejects NaN in newly appended frames and accepts clean prefix.
         let meta = synth_meta();
         let runner = SynthConvRunner::new(meta.clone());
         let mut dec = NpuAceDecoder::new_with_structural_validation(meta, 0).unwrap();
         assert!(dec.estimated_rss_bytes() > 0);
-        assert!(dec.estimated_rss_bytes() <= MAX_NPU_DECODER_TOTAL_BYTES as u64);
+        assert!(dec.estimated_rss_bytes() <= MAX_NPU_DECODER_SCRATCH_BYTES as u64);
         let mut lat = vec![0.1f32; 8 * LATENT_DIM];
         dec.push_finalized_latents(&runner, &lat, false, &CancelToken::new(), &mut |_| {}).unwrap();
         lat.extend(std::iter::repeat_n(0.2f32, 4 * LATENT_DIM));
         lat[10 * LATENT_DIM + 3] = f32::NAN;
         assert!(dec.push_finalized_latents(&runner, &lat, false, &CancelToken::new(), &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn npu_vocoder_118f_ace_v5_geometry_never_doubles_b4_ring() {
+        // Exact ace-v5 tile/halo/stride geometry (pre=128/2/124, front=64/5/54, tail=64/9/46,
+        // stft_scale=4) with compact channel/width dimensions so the test runs in milliseconds.
+        // At 118 latent frames, front tile 0 emits 236 STFT frames (4 tails leave 52), then final
+        // front tile 1 emits 236 STFT frames (total peak 288 <= bounded cap 319, zero doubling).
+        let meta = NpuDecoderMeta {
+            schema_version: 1,
+            sample_rate: 48_000,
+            stft_scale: 4,
+            freq_bins: 2048,
+            pre: NpuDecoderPreMeta {
+                subgraph: "dec_pre".into(),
+                input: "latent".into(),
+                output: "pre_out".into(),
+                input_shape: [128, LATENT_DIM],
+                output_shape: [2, 2, 128, 2],
+                frames: 128,
+                halo_frames: 2,
+                stride_frames: 124,
+            },
+            front: NpuDecoderFrontMeta {
+                subgraph: "dec_front".into(),
+                input: "side_in".into(),
+                output: "b4_out".into(),
+                input_shape: [1, 2, 64, 2],
+                output_shape: [1, 2, 256, 4],
+                frames: 64,
+                halo_frames: 5,
+                stride_frames: 54,
+            },
+            tail: NpuDecoderTailMeta {
+                subgraph: "dec_tail".into(),
+                output: "spectrum".into(),
+                output_shape: [1, 2, 64, 2048],
+                stft_frames: 64,
+                halo_stft: 9,
+                stride_stft: 46,
+                num_strips: 2,
+                b4_freq_bins: 4,
+                strips: vec![
+                    NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 2, out_lo: 0, out_hi: 1024 },
+                    NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 2, b4_hi: 4, out_lo: 1024, out_hi: 2048 },
+                ],
+            },
+        };
+        struct ZeroRunner {
+            pre_len: usize,
+            front_len: usize,
+            tail_len: usize,
+        }
+        impl NpuVocoderRunner for ZeroRunner {
+            fn run_multi(&self, _: &str, _: &[(&str, &[f32])], _: &CancelToken) -> Result<Vec<f32>, TtsError> {
+                panic!("NpuAceDecoder must use run_multi_into slice fast path");
+            }
+            fn run_multi_into(
+                &self,
+                id: &str,
+                _: &[(&str, &[f32])],
+                out: &mut [f32],
+                _: &CancelToken,
+            ) -> Result<usize, TtsError> {
+                let n = match id {
+                    "dec_pre" => self.pre_len,
+                    "dec_front" => self.front_len,
+                    "dec_tail" => self.tail_len,
+                    _ => return Err(invalid(format!("unexpected subgraph {id}"))),
+                };
+                assert_eq!(out.len(), n, "out slice must match exact output size for {id}");
+                out.fill(0.0);
+                Ok(n)
+            }
+        }
+        let runner = ZeroRunner {
+            pre_len: 2 * 2 * 128 * 2,
+            front_len: 2 * 256 * 4,
+            tail_len: 2 * 64 * 2048,
+        };
+        let mut dec = NpuAceDecoder::new_with_structural_validation(meta, 0).unwrap();
+        let out_ptr = dec.out_buf.as_ptr();
+        let out_cap = dec.out_buf.capacity();
+        let latents = vec![0.05f32; 118 * LATENT_DIM];
+        let mut pcm_len = 0usize;
+        dec.push_finalized_latents(&runner, &latents, true, &CancelToken::new(), &mut |c| pcm_len += c.len())
+            .unwrap();
+        assert_eq!(pcm_len, 118 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+        assert_eq!(dec.out_buf.as_ptr(), out_ptr, "out_buf must never reallocate");
+        assert_eq!(dec.out_buf.capacity(), out_cap, "out_buf capacity must stay fixed");
+        // Verify clear() released b4_ring after final tail, and verify exact bounded cap math.
+        assert_eq!(dec.b4_ring[0].cap_frames(), 0);
+        // Check mid-stream ring cap on 118f with non-final push? Re-run check on ring_caps_for_meta:
+        let (pre_cap, b4_cap) = ring_caps_for_meta(&dec.meta).unwrap();
+        assert_eq!((pre_cap, b4_cap), (191, 319));
+        // Real ace-v5 worst-case RSS fits cleanly inside MAX_NPU_DECODER_SCRATCH_BYTES (320 MiB).
+        let ace_v5_meta = NpuDecoderMeta {
+            pre: NpuDecoderPreMeta { output_shape: [2, 1024, 128, 8], ..dec.meta.pre.clone() },
+            front: NpuDecoderFrontMeta { input_shape: [1, 1024, 64, 8], output_shape: [1, 512, 256, 128], ..dec.meta.front.clone() },
+            tail: NpuDecoderTailMeta {
+                b4_freq_bins: 128,
+                num_strips: 16,
+                strips: (0..16)
+                    .map(|i| {
+                        let out_lo = i * 128;
+                        let b4_lo = if i == 0 { 0 } else { i * 8 - 3 };
+                        let b4_hi = if i == 15 { 128 } else { (i + 1) * 8 + 3 };
+                        NpuDecoderStripMeta { input: format!("x_{i}"), b4_lo, b4_hi, out_lo, out_hi: out_lo + 128 }
+                    })
+                    .collect(),
+                ..dec.meta.tail.clone()
+            },
+            ..dec.meta
+        };
+        let ace_v5_rss = estimate_npu_decoder_rss_bytes(&ace_v5_meta).unwrap();
+        assert!(ace_v5_rss <= MAX_NPU_DECODER_SCRATCH_BYTES as u64, "ace-v5 rss={ace_v5_rss}");
+        assert!(ace_v5_rss > 260 * 1024 * 1024 && ace_v5_rss < 275 * 1024 * 1024, "ace-v5 rss={ace_v5_rss}");
     }
 }
