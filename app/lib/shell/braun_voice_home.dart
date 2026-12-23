@@ -18,6 +18,7 @@ import '../core/platform/tts_platform_channel.dart';
 import '../core/design/morandi_palettes.dart';
 import '../features/tts_reading/excerpt_editor_sheet.dart';
 import '../features/infinity_fm/infinity_fm_workspace.dart';
+import '../features/infinity_fm/lyric_stationery_sheet.dart';
 import '../features/models/model_info_sheet.dart';
 import '../features/infinity_fm/radio_library_sheet.dart';
 import '../features/infinity_fm/radio_tune_sheet.dart';
@@ -148,10 +149,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       return;
     }
     final s = AppStrings.of(context);
-    final preset = _musicCtrl.preset;
+    final station = _musicCtrl.station;
     _ctrl.recordUiAppearance(
-      paletteKey: preset.palette.key,
-      title: preset.localizedName(s),
+      paletteKey: station.palette.key,
+      title: 'FM ${station.formattedFrequency} · ${station.displayName(s)}',
       modality: ModelModality.music,
       modelLabel: safeModelDisplayLabel(_ctrl.engineStatus, s),
     );
@@ -437,6 +438,40 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       palette: _musicCtrl.palette,
       currentTune: _musicCtrl.tune,
       languageController: _effectiveLanguageController,
+      hooks: RadioComposerHooks(
+        stations: _musicCtrl.stations,
+        hasBuiltInOverride: _musicCtrl.studio.hasBuiltInOverride,
+        lyricsNotebook: _musicCtrl.lyricsNotebook,
+        probeRecords: _musicCtrl.probeRecords,
+        onCreateStation: (data, paletteIndex, keyscale) =>
+            _musicCtrl.createCustomStation(
+              frequencyMhz: data.frequencyMhz,
+              name: data.name,
+              caption: data.caption,
+              bpm: data.bpm,
+              paletteIndex: paletteIndex,
+              keyscale: keyscale,
+              select: false,
+            ),
+        onSaveStationEdit: (id, data) => _musicCtrl.saveStationEdit(
+          id: id,
+          frequencyMhz: data.frequencyMhz,
+          customName: data.name,
+          caption: data.caption,
+          bpm: data.bpm,
+          paletteIndex: data.paletteIndex,
+        ),
+        onRestoreBuiltInStation: _musicCtrl.restoreBuiltInStation,
+        onDeleteCustomStation: _musicCtrl.deleteCustomStation,
+        onSaveLyricDraft: ({id, required title, required rawLyrics}) =>
+            _musicCtrl.saveLyricDraft(
+              id: id,
+              title: title,
+              rawLyrics: rawLyrics,
+            ),
+        onProbeRenderMode: (mode, draftTune) =>
+            _musicCtrl.probeRenderMode(mode, baseTune: draftTune),
+      ),
     );
     if (!mounted || nextTune == null) return;
     await _musicCtrl.applyTune(nextTune);
@@ -449,13 +484,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await showRadioStationLibrarySheet(
       context: context,
       palette: _musicCtrl.palette,
-      activePresetId: _musicCtrl.preset.id,
       favorites: _musicCtrl.favorites,
+      lyrics: _musicCtrl.lyricsNotebook,
+      stations: _musicCtrl.stations,
       playingFavoriteId: _musicCtrl.playingFavoriteId,
       playbackState: _musicCtrl.state,
       initialTab: initialTab,
       languageController: _effectiveLanguageController,
-      onSelectPreset: (presetId) => unawaited(_musicCtrl.selectPreset(presetId)),
       onPlayFavorite: (id) async {
         final ok = await _musicCtrl.playOrToggleFavorite(id);
         if (!ok && mounted && _musicCtrl.errorMessage != null) {
@@ -463,12 +498,51 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
       },
       onDeleteFavorite: _musicCtrl.deleteFavorite,
+      onSelectLyric: (draft) {
+        final nextTune = _musicCtrl.tune.copyWith(
+          customLyrics: draft.rawLyrics,
+          activeLyricId: draft.id,
+        );
+        unawaited(_musicCtrl.applyTune(nextTune));
+      },
+      onSwitchToInstrumental: () {
+        final nextTune = _musicCtrl.tune.copyWith(
+          customLyrics: '',
+          clearActiveLyricId: true,
+        );
+        unawaited(_musicCtrl.applyTune(nextTune));
+      },
+      onCreateLyric: () => unawaited(_createLyricFromLibrary()),
+      onDeleteLyric: _musicCtrl.deleteLyricDraft,
+    );
+  }
+
+  Future<void> _createLyricFromLibrary() async {
+    if (!mounted) return;
+    final res = await showLyricStationerySheet(
+      context: context,
+      palette: _musicCtrl.palette,
+      initialTitle: '',
+      initialRawLyrics: '',
+      languageController: _effectiveLanguageController,
+    );
+    if (!mounted || res == null || res.rawLyrics.isEmpty) return;
+    final draft = await _musicCtrl.saveLyricDraft(
+      title: res.title,
+      rawLyrics: res.rawLyrics,
+    );
+    if (!mounted || !res.saveAndSing) return;
+    await _musicCtrl.applyTune(
+      _musicCtrl.tune.copyWith(
+        customLyrics: draft.rawLyrics,
+        activeLyricId: draft.id,
+      ),
     );
   }
 
   Future<void> _saveCurrentRadioClip() async {
     final s = AppStrings.of(context);
-    await _musicCtrl.saveCurrentClip(title: _musicCtrl.preset.localizedName(s));
+    await _musicCtrl.saveCurrentClip(title: _musicCtrl.station.displayName(s));
   }
 
   void _openExcerptSheet() {

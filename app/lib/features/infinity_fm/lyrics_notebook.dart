@@ -1,0 +1,235 @@
+/// Pure-Dart lyric stationery model, lossless section-tag parser/compiler,
+/// and built-in bilingual sample lyric drafts for Infinity FM.
+library;
+
+/// Structural section kind represented visually as a left margin line
+/// (`verse`/`chorus`/`bridge`/`outro`) or dotted divider (`instrumental`).
+enum LyricSectionKind {
+  verse('verse'),
+  chorus('chorus'),
+  bridge('bridge'),
+  outro('outro'),
+  instrumental('instrumental');
+
+  const LyricSectionKind(this.wireTag);
+
+  final String wireTag;
+
+  bool get isVocal => this != LyricSectionKind.instrumental;
+
+  static LyricSectionKind? fromTag(String raw) {
+    final normalized = raw.trim().toLowerCase();
+    for (final kind in LyricSectionKind.values) {
+      if (kind.wireTag == normalized) return kind;
+    }
+    return null;
+  }
+}
+
+/// One structural paragraph on the lyric stationery paper.
+class LyricBlock {
+  const LyricBlock({required this.kind, this.text = ''});
+
+  final LyricSectionKind kind;
+  final String text;
+
+  LyricBlock copyWith({LyricSectionKind? kind, String? text}) => LyricBlock(
+    kind: kind ?? this.kind,
+    text: text ?? this.text,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LyricBlock && other.kind == kind && other.text == text;
+
+  @override
+  int get hashCode => Object.hash(kind, text);
+}
+
+final RegExp _sectionTagLineRe = RegExp(
+  r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
+  caseSensitive: false,
+);
+
+/// Parses raw engine lyrics (with optional `[verse]`/`[chorus]`/`[bridge]`/
+/// `[outro]`/`[instrumental]` tag lines) into clean visual [LyricBlock]s with
+/// zero code brackets in block text.
+List<LyricBlock> parseLyricsToBlocks(String raw) {
+  final normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+  if (normalized.isEmpty) return const [];
+
+  final lines = normalized.split('\n');
+  final blocks = <LyricBlock>[];
+  LyricSectionKind currentKind = LyricSectionKind.verse;
+  final buffer = <String>[];
+  bool explicitSectionOpen = false;
+
+  void flush() {
+    final body = buffer.join('\n').trim();
+    buffer.clear();
+    if (body.isNotEmpty) {
+      blocks.add(LyricBlock(kind: currentKind, text: body));
+    }
+    explicitSectionOpen = false;
+  }
+
+  for (final line in lines) {
+    final tagMatch = _sectionTagLineRe.firstMatch(line);
+    if (tagMatch != null) {
+      flush();
+      final kind = LyricSectionKind.fromTag(tagMatch.group(1)!)!;
+      if (kind == LyricSectionKind.instrumental) {
+        blocks.add(const LyricBlock(kind: LyricSectionKind.instrumental));
+        currentKind = LyricSectionKind.verse;
+      } else {
+        currentKind = kind;
+        explicitSectionOpen = true;
+      }
+      continue;
+    }
+
+    if (line.trim().isEmpty) {
+      if (buffer.isNotEmpty) {
+        flush();
+        currentKind = LyricSectionKind.verse;
+      } else if (!explicitSectionOpen) {
+        currentKind = LyricSectionKind.verse;
+      }
+      continue;
+    }
+
+    buffer.add(line);
+  }
+  flush();
+  return blocks;
+}
+
+/// Compiles visual [LyricBlock]s into clean model-ready tagged lyrics.
+/// Empty vocal blocks are omitted so the output never carries dangling tags.
+String compileBlocksToLyrics(List<LyricBlock> blocks) {
+  final sections = <String>[];
+  for (final block in blocks) {
+    if (block.kind == LyricSectionKind.instrumental) {
+      sections.add('[instrumental]');
+      continue;
+    }
+    final body = block.text
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .trim();
+    if (body.isEmpty) continue;
+    sections.add('[${block.kind.wireTag}]\n$body');
+  }
+  return sections.join('\n\n');
+}
+
+/// Strips structural tag lines for compact single-line previews on canvas/lists.
+String stripLyricStructureTags(String raw) {
+  return parseLyricsToBlocks(raw)
+      .where((b) => b.kind.isVocal && b.text.trim().isNotEmpty)
+      .map((b) => b.text.trim())
+      .join(' ')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+}
+
+/// A saved or built-in lyric draft inside the Infinity FM notebook.
+/// Can be linked to any number of saved favorite audio clips via `lyricId`.
+class LyricDraft {
+  const LyricDraft({
+    required this.id,
+    required this.title,
+    required this.rawLyrics,
+    this.isBuiltIn = false,
+    this.updatedAtMs = 0,
+  });
+
+  final String id;
+  final String title;
+  final String rawLyrics;
+  final bool isBuiltIn;
+  final int updatedAtMs;
+
+  String get previewLine => stripLyricStructureTags(rawLyrics);
+
+  LyricDraft copyWith({
+    String? id,
+    String? title,
+    String? rawLyrics,
+    bool? isBuiltIn,
+    int? updatedAtMs,
+  }) => LyricDraft(
+    id: id ?? this.id,
+    title: title ?? this.title,
+    rawLyrics: rawLyrics ?? this.rawLyrics,
+    isBuiltIn: isBuiltIn ?? this.isBuiltIn,
+    updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'title': title,
+    'rawLyrics': rawLyrics,
+    'updatedAtMs': updatedAtMs,
+  };
+
+  static LyricDraft? fromJson(Map<dynamic, dynamic> map) {
+    final id = (map['id'] as String?)?.trim() ?? '';
+    final title = (map['title'] as String?)?.trim() ?? '';
+    final raw = (map['rawLyrics'] as String?)?.trim() ?? '';
+    if (id.isEmpty || title.isEmpty || raw.isEmpty) return null;
+    final rawUpdated = map['updatedAtMs'];
+    final updatedAtMs = rawUpdated is num && rawUpdated.isFinite
+        ? rawUpdated.toInt()
+        : 0;
+    return LyricDraft(
+      id: id,
+      title: title,
+      rawLyrics: raw,
+      isBuiltIn: false,
+      updatedAtMs: updatedAtMs,
+    );
+  }
+
+  /// Tasteful zero-friction starter drafts shipped with the app.
+  static const List<LyricDraft> builtInSamples = [
+    LyricDraft(
+      id: 'lyric_builtin_last_train',
+      title: '末班车',
+      isBuiltIn: true,
+      rawLyrics:
+          '[verse]\n末班车开过微凉的长街\n车窗里亮起淡淡的月色\n\n'
+          '[chorus]\n晚风穿过旧街角亮起的窗\n把整座城市的喧嚣轻轻放凉\n耳机里留住这一刻温柔的微光',
+    ),
+    LyricDraft(
+      id: 'lyric_builtin_sea_letter',
+      title: '海边来信',
+      isBuiltIn: true,
+      rawLyrics:
+          '[verse]\n潮水退去后的白色长堤\n风把未寄出的信折叠在手心\n\n'
+          '[chorus]\n听远方灯塔慢慢数着星光\n所有走散的话都顺着海浪回响',
+    ),
+    LyricDraft(
+      id: 'lyric_builtin_twilight_hum',
+      title: 'Twilight Hum',
+      isBuiltIn: true,
+      rawLyrics:
+          '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door\n\n'
+          '[chorus]\nStay a little longer in this amber haze\nLet the vinyl turn through the quiet days',
+    ),
+  ];
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LyricDraft &&
+          other.id == id &&
+          other.title == title &&
+          other.rawLyrics == rawLyrics &&
+          other.isBuiltIn == isBuiltIn &&
+          other.updatedAtMs == updatedAtMs;
+
+  @override
+  int get hashCode => Object.hash(id, title, rawLyrics, isBuiltIn, updatedAtMs);
+}

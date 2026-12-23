@@ -1298,61 +1298,213 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioLibraryTooltip => 'Stations & favorites';
 
   @override
-  String get radioTuneSheetTitle => 'Tune Frequency';
-
-  @override
-  String get radioTunePresetsLabel => 'Quick channels';
-
-  @override
-  String get radioTunePromptLabel => 'Style prompt (optional)';
-
-  @override
   String get radioTunePromptHint => 'Leave blank to use channel curation';
 
   @override
   String get radioTuneBpmLabel => 'Tempo (BPM)';
 
   @override
-  String get radioTuneBpmAuto => 'Auto';
+  String get radioTuneRenderModeLabel => 'Render quality';
 
   @override
-  String get radioTuneLyricsLabel => 'Lyrics (optional)';
+  String get radioComposerTitle => 'Composer';
 
   @override
-  String get radioTuneLyricsHint => 'Leave blank for pure instrumental';
+  String get radioComposerGenerate => 'Generate';
 
   @override
-  String get radioTuneApplyBtn => 'Apply & Arrange';
+  String get radioFmFrequencyLabel => 'Frequency';
 
   @override
-  String get radioTuneRollingLabel => 'Endless single track';
+  String get radioBpmAutoTag => 'Auto';
 
   @override
-  String get radioTuneRollingHint =>
-      'Carry trailing musical motif into the next segment';
+  String get radioPlayModeLabel => 'Playback mode';
 
   @override
-  String get radioTuneRenderModeLabel => 'Render mode';
+  String get radioPlayModeRadio => 'Radio flow';
 
   @override
-  String get radioTuneRenderExtremeLabel => 'Max';
+  String get radioPlayModeRolling => '∞ Endless track';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo 9-NFE';
+  String get radioAutoTailHint => 'Auto-framed by engine';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Studio 16-NFE';
+  String get radioQualityI => 'I Fast';
 
   @override
-  String get radioTuneRenderModeHint =>
-      'Max: fastest · Turbo: balanced · Studio: 16-step';
+  String get radioQualityII => 'II Balanced';
 
   @override
-  String get radioTuneFastStartLabel => 'Fast start (5s)';
+  String get radioQualityIII => 'III Studio';
 
   @override
-  String get radioTuneFastStartHint =>
-      'Play first 5s quickly, then 30s segments';
+  String get radioProbeAction => 'Probe';
+
+  @override
+  String get radioWriteLyricsEntry => 'Write lyrics';
+
+  @override
+  String get radioCurrentInstrumental => 'Instrumental · Freeform phrasing';
+
+  @override
+  String radioCurrentLyricEntry(String title) {
+    return 'Lyrics: “$title”';
+  }
+
+  @override
+  String get radioBandDirectoryTitle => 'FM Band';
+
+  @override
+  String get radioStationCreateTitle => 'New Station';
+
+  @override
+  String get radioStationEditTitle => 'Edit Station';
+
+  @override
+  String get radioStationCommitAction => 'Save';
+
+  @override
+  String get radioStationSaveAction => 'Save';
+
+  @override
+  String get radioStationPickFreeFreq => 'Open frequency';
+
+  @override
+  String get radioStationPickFreeFreqHint =>
+      'Slide to pick a free slot · Occupied dots skipped';
+
+  @override
+  String get radioStationNameLabel => 'Station name';
+
+  @override
+  String get radioStationPaletteLabel => 'Palette';
+
+  @override
+  String get radioStationDescAndBpmLabel => 'Sound prompt & tempo';
+
+  @override
+  String get radioStationRestoreDefault => 'Restore default';
+
+  @override
+  String get radioStationDelete => 'Delete station';
+
+  @override
+  String get radioStationBuiltinTag => 'Official';
+
+  @override
+  String get radioStationCustomTag => 'Custom';
+
+  @override
+  String get radioStationCreateFooterHint =>
+      'Custom stations appear as ◉ on the FM dial. Long-press to edit or delete.';
+
+  @override
+  String get radioPaletteDustyRose => 'Dusty Rose';
+
+  @override
+  String get radioPaletteSlateMist => 'Slate Mist';
+
+  @override
+  String get radioPaletteSageAsh => 'Sage Ash';
+
+  @override
+  String get radioPaletteOatKhaki => 'Oat Khaki';
+
+  @override
+  String get radioPaletteLilacSmoke => 'Lilac Smoke';
+
+  @override
+  String get radioStationerySaveAndSing => 'Save & Sing';
+
+  @override
+  String get radioStationerySaveOnly => 'Save draft';
+
+  @override
+  String get radioStationeryTitleHint => 'Title this lyric';
+
+  @override
+  String get radioStationeryPlaceholder =>
+      'Leave blank lines naturally · Tap margin line to tag structure';
+
+  @override
+  String get radioStationeryHint => 'Phrased naturally from start to finish';
+
+  @override
+  String get radioSectionVerse => 'Verse';
+
+  @override
+  String get radioSectionChorus => 'Chorus';
+
+  @override
+  String get radioSectionBridge => 'Bridge';
+
+  @override
+  String get radioSectionOutro => 'Outro';
+
+  @override
+  String get radioSectionInterlude => 'Interlude';
+
+  @override
+  String get radioAddInterlude => 'Interlude';
+
+  @override
+  String get radioRemoveBlock => 'Remove section';
+
+  @override
+  String get radioLibraryArchiveTitle => 'Archive';
+
+  @override
+  String get radioTabSongs => 'Songs';
+
+  @override
+  String get radioTabLyrics => 'Lyrics';
+
+  @override
+  String get radioSongsEmptyTitle => 'No saved songs yet';
+
+  @override
+  String get radioSongsEmptyHint =>
+      'Tap the heart while listening to save local 48 kHz WAV audio.';
+
+  @override
+  String get radioLyricsEmptyTitle => 'No lyric drafts yet';
+
+  @override
+  String get radioLyricsEmptyHint =>
+      'Open Write lyrics in Composer or tap + above.';
+
+  @override
+  String radioLyricSongCount(int count) {
+    return '$count songs';
+  }
+
+  @override
+  String get radioLyricNoSongsYet => 'Unrecorded';
+
+  @override
+  String get radioLyricBuiltinHint => 'Starter draft · Tap to sing';
+
+  @override
+  String radioLyricOriginTag(String title) {
+    return '“$title”';
+  }
+
+  @override
+  String get radioInstrumentalTag => 'Instrumental';
+
+  @override
+  String get radioBackToInstrumental => 'Back to instrumental (keep drafts)';
+
+  @override
+  String get radioSwitchAction => 'Switch';
+
+  @override
+  String get radioShowAllSongs => 'Show all';
+
+  @override
+  String get radioPlayingTag => 'Playing';
 
   @override
   String radioStatusRollingBuffered(int bufferedSecs) {
@@ -1372,29 +1524,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Device hot · prebuffer paused to cool down';
 
   @override
-  String get radioLibrarySheetTitle => 'Stations & Favorites';
-
-  @override
-  String get radioTabChannels => 'Radio Channels';
-
-  @override
-  String get radioTabFavorites => 'Saved WAVs';
-
-  @override
-  String get radioFavoritesEmptyTitle => 'No saved clips yet';
-
-  @override
-  String get radioFavoritesEmptyHint =>
-      'Tap the heart while listening to save the last 30s as local WAV.';
-
-  @override
   String get radioDeleteFavoriteTooltip => 'Delete saved clip';
 
   @override
   String get radioFavoritePlayFailed => 'Could not play saved clip';
-
-  @override
-  String get radioActiveTag => 'Active';
 
   @override
   String radioTotalSegments(int count) {

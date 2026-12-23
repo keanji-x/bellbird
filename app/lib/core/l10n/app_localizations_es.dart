@@ -1309,15 +1309,6 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioLibraryTooltip => 'Emisoras y favoritos';
 
   @override
-  String get radioTuneSheetTitle => 'Afinar frecuencia';
-
-  @override
-  String get radioTunePresetsLabel => 'Canales rápidos';
-
-  @override
-  String get radioTunePromptLabel => 'Estilo (opcional)';
-
-  @override
   String get radioTunePromptHint =>
       'Déjalo vacío para usar el estilo del canal';
 
@@ -1325,46 +1316,208 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioTuneBpmLabel => 'Tempo (BPM)';
 
   @override
-  String get radioTuneBpmAuto => 'Auto';
+  String get radioTuneRenderModeLabel => 'Calidad de render';
 
   @override
-  String get radioTuneLyricsLabel => 'Letra (opcional)';
+  String get radioComposerTitle => 'Estudio';
 
   @override
-  String get radioTuneLyricsHint => 'Déjalo vacío para música instrumental';
+  String get radioComposerGenerate => 'Generar';
 
   @override
-  String get radioTuneApplyBtn => 'Aplicar y componer';
+  String get radioFmFrequencyLabel => 'Frecuencia';
 
   @override
-  String get radioTuneRollingLabel => 'Continuación continua';
+  String get radioBpmAutoTag => 'Auto';
 
   @override
-  String get radioTuneRollingHint =>
-      'Enlaza el motivo final al siguiente tramo';
+  String get radioPlayModeLabel => 'Modo';
 
   @override
-  String get radioTuneRenderModeLabel => 'Modo de render';
+  String get radioPlayModeRadio => 'Radio continua';
 
   @override
-  String get radioTuneRenderExtremeLabel => 'Máx';
+  String get radioPlayModeRolling => '∞ Pista infinita';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo 9-NFE';
+  String get radioAutoTailHint => 'Duración automática';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Estudio 16-NFE';
+  String get radioQualityI => 'I Rápido';
 
   @override
-  String get radioTuneRenderModeHint =>
-      'Máx: rápido · Turbo: equilibrio · Estudio: 16';
+  String get radioQualityII => 'II Equilibrado';
 
   @override
-  String get radioTuneFastStartLabel => 'Inicio rápido (5 s)';
+  String get radioQualityIII => 'III Estudio';
 
   @override
-  String get radioTuneFastStartHint =>
-      'Inicia en 5 s y sigue con tramos de 30 s';
+  String get radioProbeAction => 'Probar';
+
+  @override
+  String get radioWriteLyricsEntry => 'Escribir letra';
+
+  @override
+  String get radioCurrentInstrumental => 'Instrumental · Fraseo libre';
+
+  @override
+  String radioCurrentLyricEntry(String title) {
+    return 'Letra: «$title»';
+  }
+
+  @override
+  String get radioBandDirectoryTitle => 'Banda FM';
+
+  @override
+  String get radioStationCreateTitle => 'Nueva emisora';
+
+  @override
+  String get radioStationEditTitle => 'Editar emisora';
+
+  @override
+  String get radioStationCommitAction => 'Guardar';
+
+  @override
+  String get radioStationSaveAction => 'Guardar';
+
+  @override
+  String get radioStationPickFreeFreq => 'Frecuencia libre';
+
+  @override
+  String get radioStationPickFreeFreqHint =>
+      'Desliza para elegir una frecuencia libre';
+
+  @override
+  String get radioStationNameLabel => 'Nombre';
+
+  @override
+  String get radioStationPaletteLabel => 'Paleta';
+
+  @override
+  String get radioStationDescAndBpmLabel => 'Descripción y tempo';
+
+  @override
+  String get radioStationRestoreDefault => 'Restaurar';
+
+  @override
+  String get radioStationDelete => 'Eliminar emisora';
+
+  @override
+  String get radioStationBuiltinTag => 'Oficial';
+
+  @override
+  String get radioStationCustomTag => 'Propia';
+
+  @override
+  String get radioStationCreateFooterHint =>
+      'Las emisoras propias aparecen como ◉ en el dial FM.';
+
+  @override
+  String get radioPaletteDustyRose => 'Rosa viejo';
+
+  @override
+  String get radioPaletteSlateMist => 'Bruma azul';
+
+  @override
+  String get radioPaletteSageAsh => 'Salvia';
+
+  @override
+  String get radioPaletteOatKhaki => 'Arena';
+
+  @override
+  String get radioPaletteLilacSmoke => 'Lila humo';
+
+  @override
+  String get radioStationerySaveAndSing => 'Guardar y cantar';
+
+  @override
+  String get radioStationerySaveOnly => 'Solo guardar';
+
+  @override
+  String get radioStationeryTitleHint => 'Título de la letra';
+
+  @override
+  String get radioStationeryPlaceholder =>
+      'Escribe estrofas libres · Toca la línea lateral';
+
+  @override
+  String get radioStationeryHint => 'Se cantará por frases naturales';
+
+  @override
+  String get radioSectionVerse => 'Estrofa';
+
+  @override
+  String get radioSectionChorus => 'Estribillo';
+
+  @override
+  String get radioSectionBridge => 'Puente';
+
+  @override
+  String get radioSectionOutro => 'Final';
+
+  @override
+  String get radioSectionInterlude => 'Interludio';
+
+  @override
+  String get radioAddInterlude => 'Interludio';
+
+  @override
+  String get radioRemoveBlock => 'Quitar';
+
+  @override
+  String get radioLibraryArchiveTitle => 'Archivo';
+
+  @override
+  String get radioTabSongs => 'Canciones';
+
+  @override
+  String get radioTabLyrics => 'Letras';
+
+  @override
+  String get radioSongsEmptyTitle => 'Sin canciones guardadas';
+
+  @override
+  String get radioSongsEmptyHint =>
+      'Pulsa el corazón al escuchar para guardar en WAV.';
+
+  @override
+  String get radioLyricsEmptyTitle => 'Sin borradores de letra';
+
+  @override
+  String get radioLyricsEmptyHint =>
+      'Escribe una letra desde Estudio o pulsa +.';
+
+  @override
+  String radioLyricSongCount(int count) {
+    return '$count pistas';
+  }
+
+  @override
+  String get radioLyricNoSongsYet => 'Sin pista';
+
+  @override
+  String get radioLyricBuiltinHint => 'Ejemplo · Toca para cantar';
+
+  @override
+  String radioLyricOriginTag(String title) {
+    return '«$title»';
+  }
+
+  @override
+  String get radioInstrumentalTag => 'Instrumental';
+
+  @override
+  String get radioBackToInstrumental =>
+      'Volver a instrumental (conservar letras)';
+
+  @override
+  String get radioSwitchAction => 'Cambiar';
+
+  @override
+  String get radioShowAllSongs => 'Ver todo';
+
+  @override
+  String get radioPlayingTag => 'Sonando';
 
   @override
   String radioStatusRollingBuffered(int bufferedSecs) {
@@ -1383,29 +1536,10 @@ class AppLocalizationsEs extends AppLocalizations {
       'Dispositivo caliente · búfer pausado para enfriar';
 
   @override
-  String get radioLibrarySheetTitle => 'Emisoras y favoritos';
-
-  @override
-  String get radioTabChannels => 'Emisoras';
-
-  @override
-  String get radioTabFavorites => 'WAV guardados';
-
-  @override
-  String get radioFavoritesEmptyTitle => 'Aún no hay clips guardados';
-
-  @override
-  String get radioFavoritesEmptyHint =>
-      'Pulsa el corazón al escuchar para guardar los últimos 30 s en WAV.';
-
-  @override
   String get radioDeleteFavoriteTooltip => 'Eliminar clip guardado';
 
   @override
   String get radioFavoritePlayFailed => 'No se pudo reproducir el clip';
-
-  @override
-  String get radioActiveTag => 'Activo';
 
   @override
   String radioTotalSegments(int count) {

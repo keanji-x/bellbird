@@ -1423,11 +1423,12 @@ internal class StereoMusicPlayer(
         bpm: Int?,
         caption: String,
         seconds: Int = 30,
+        lyricId: String? = null,
     ): MusicFavoriteMeta? {
         val pcm = rolling.snapshotLastSeconds(seconds)
         if (pcm.isEmpty()) return null
         return runCatching {
-            favorites.saveFavorite(pcm, title, presetId, seed, bpm, caption)
+            favorites.saveFavorite(pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
         }.getOrNull()
     }
 

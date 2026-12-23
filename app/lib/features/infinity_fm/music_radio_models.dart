@@ -1,25 +1,30 @@
 import 'dart:convert';
 
-import '../../core/l10n/app_strings.dart';
 import '../../core/design/morandi_palettes.dart';
+import '../../core/l10n/app_strings.dart';
 import 'music_playback_state.dart';
 
 export 'music_playback_state.dart';
 
-/// Curated zero-prompt radio frequency preset for Infinity FM.
-class RadioPreset {
-  const RadioPreset({
+/// Unified FM radio station model for both the 7 built-in frequencies and
+/// user-authored custom stations (`◉`). Zero parallel preset/station classes.
+class FmStation {
+  const FmStation({
     required this.id,
+    required this.frequencyMhz,
     required this.caption,
     required this.bpm,
     required this.keyscale,
     this.timesignature = '4',
     this.defaultLyrics = '',
     required this.paletteIndex,
-    this.language = 'en',
+    this.language = 'auto',
+    this.isBuiltIn = true,
+    this.customName,
   });
 
   final String id;
+  final double frequencyMhz;
   final String caption;
   final int bpm;
   final String keyscale;
@@ -27,19 +32,26 @@ class RadioPreset {
   final String defaultLyrics;
   final int paletteIndex;
   final String language;
+  final bool isBuiltIn;
+  final String? customName;
+
+  String get formattedFrequency => frequencyMhz.toStringAsFixed(1);
 
   MorandiPalette get palette =>
       MorandiPalette.orderedFallbacks[paletteIndex.abs() %
           MorandiPalette.orderedFallbacks.length];
 
-  String localizedName(AppStrings s) => s.radioPresetName(id);
+  String displayName(AppStrings s) {
+    final override = customName?.trim();
+    if (override != null && override.isNotEmpty) return override;
+    return s.radioPresetName(id);
+  }
 
-  /// 7 curated frequencies covering calm focus, nocturnal jazz, folk, chamber,
-  /// retro synth, and gentle vocal moods. Every caption is a rich English prompt
-  /// ready for zero-prompt one-tap playback.
-  static const List<RadioPreset> defaultPresets = [
-    RadioPreset(
+  /// 7 curated official frequencies spanning 88.4–107.4 MHz.
+  static const List<FmStation> defaultStations = [
+    FmStation(
       id: 'lofi_piano',
+      frequencyMhz: 88.4,
       caption:
           'warm mellow lofi felt piano, soft vinyl crackle, dusty brushed drums, cozy late night study ambience, gentle tape saturation, instrumental',
       bpm: 84,
@@ -47,8 +59,9 @@ class RadioPreset {
       timesignature: '4',
       paletteIndex: 1, // slateMist
     ),
-    RadioPreset(
+    FmStation(
       id: 'rainy_jazz',
+      frequencyMhz: 91.8,
       caption:
           'intimate rainy night jazz trio, smoky Rhodes electric piano, warm upright bass, delicate ride cymbal brush groove, relaxed nocturnal lounge mood, instrumental',
       bpm: 92,
@@ -56,8 +69,9 @@ class RadioPreset {
       timesignature: '4',
       paletteIndex: 4, // lilacSmoke
     ),
-    RadioPreset(
+    FmStation(
       id: 'morning_folk',
+      frequencyMhz: 95.2,
       caption:
           'sunlit acoustic fingerstyle folk guitar, soft shaker percussion, warm mellow cello pad, peaceful morning coffee breeze, organic studio recording, instrumental',
       bpm: 102,
@@ -65,8 +79,9 @@ class RadioPreset {
       timesignature: '4',
       paletteIndex: 3, // oatKhaki
     ),
-    RadioPreset(
+    FmStation(
       id: 'focus_ambient',
+      frequencyMhz: 98.6,
       caption:
           'minimalist warm analog ambient drone, soft evolving glass synthesizer chords, subtle distant rain texture, deep calm concentration atmosphere, slow breathing rhythm, instrumental',
       bpm: 72,
@@ -74,8 +89,9 @@ class RadioPreset {
       timesignature: '4',
       paletteIndex: 2, // sageAsh
     ),
-    RadioPreset(
+    FmStation(
       id: 'city_pop',
+      frequencyMhz: 102.0,
       caption:
           'nostalgic sunset city pop groove, silky FM synth chords, funky slap bassline, crisp vintage drum machine, shimmering electric guitar rhythm, breezy Tokyo evening vibe, instrumental',
       bpm: 112,
@@ -83,8 +99,9 @@ class RadioPreset {
       timesignature: '4',
       paletteIndex: 0, // dustyRose
     ),
-    RadioPreset(
+    FmStation(
       id: 'tea_chamber',
+      frequencyMhz: 104.8,
       caption:
           'serene minimalist chamber ensemble, delicate pizzicato strings, lyrical solo cello and warm viola harmony, quiet wooden tea room acoustics, refined contemplative waltz feel, instrumental',
       bpm: 78,
@@ -92,8 +109,9 @@ class RadioPreset {
       timesignature: '3',
       paletteIndex: 2, // sageAsh
     ),
-    RadioPreset(
+    FmStation(
       id: 'indie_vocal',
+      frequencyMhz: 107.4,
       caption:
           'soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere',
       bpm: 96,
@@ -105,13 +123,133 @@ class RadioPreset {
     ),
   ];
 
-  static RadioPreset byId(String? id) {
-    if (id == null || id.isEmpty) return defaultPresets.first;
-    for (final preset in defaultPresets) {
-      if (preset.id == id) return preset;
+  static FmStation byId(String? id) {
+    if (id == null || id.isEmpty) return defaultStations.first;
+    for (final station in defaultStations) {
+      if (station.id == id) return station;
     }
-    return defaultPresets.first;
+    return defaultStations.first;
   }
+
+  FmStation copyWith({
+    String? id,
+    double? frequencyMhz,
+    String? caption,
+    int? bpm,
+    String? keyscale,
+    String? timesignature,
+    String? defaultLyrics,
+    int? paletteIndex,
+    String? language,
+    bool? isBuiltIn,
+    String? customName,
+    bool clearCustomName = false,
+  }) => FmStation(
+    id: id ?? this.id,
+    frequencyMhz: frequencyMhz ?? this.frequencyMhz,
+    caption: caption ?? this.caption,
+    bpm: bpm ?? this.bpm,
+    keyscale: keyscale ?? this.keyscale,
+    timesignature: timesignature ?? this.timesignature,
+    defaultLyrics: defaultLyrics ?? this.defaultLyrics,
+    paletteIndex: paletteIndex ?? this.paletteIndex,
+    language: language ?? this.language,
+    isBuiltIn: isBuiltIn ?? this.isBuiltIn,
+    customName: clearCustomName ? null : (customName ?? this.customName),
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'frequencyMhz': frequencyMhz,
+    'caption': caption,
+    'bpm': bpm,
+    'keyscale': keyscale,
+    'timesignature': timesignature,
+    'defaultLyrics': defaultLyrics,
+    'paletteIndex': paletteIndex,
+    if (customName != null && customName!.trim().isNotEmpty)
+      'customName': customName!.trim(),
+  };
+
+  static FmStation? fromJson(
+    Map<dynamic, dynamic> map, {
+    FmStation? fallback,
+    required bool isBuiltIn,
+  }) {
+    final id = (map['id'] as String?)?.trim() ?? fallback?.id ?? '';
+    if (id.isEmpty) return null;
+    final rawFreq = map['frequencyMhz'];
+    final freq = rawFreq is num && rawFreq.isFinite
+        ? rawFreq.toDouble().clamp(88.0, 108.0)
+        : fallback?.frequencyMhz;
+    if (freq == null) return null;
+    final rawBpm = map['bpm'];
+    final bpm = rawBpm is num && rawBpm.isFinite
+        ? rawBpm.toInt().clamp(40, 240)
+        : (fallback?.bpm ?? 90);
+    final rawPal = map['paletteIndex'];
+    final paletteIndex = rawPal is num && rawPal.isFinite
+        ? rawPal.toInt().abs() % MorandiPalette.orderedFallbacks.length
+        : (fallback?.paletteIndex ?? 1);
+    final customName = (map['customName'] as String?)?.trim();
+    if (!isBuiltIn && (customName == null || customName.isEmpty)) return null;
+    return FmStation(
+      id: id,
+      frequencyMhz: isBuiltIn && fallback != null
+          ? fallback.frequencyMhz
+          : double.parse(freq.toStringAsFixed(1)),
+      caption: (map['caption'] as String?)?.trim() ?? fallback?.caption ?? '',
+      bpm: bpm,
+      keyscale:
+          ((map['keyscale'] as String?)?.trim().isNotEmpty == true)
+              ? (map['keyscale'] as String).trim()
+              : (fallback?.keyscale ?? 'C minor'),
+      timesignature:
+          ((map['timesignature'] as String?)?.trim().isNotEmpty == true)
+              ? (map['timesignature'] as String).trim()
+              : (fallback?.timesignature ?? '4'),
+      defaultLyrics:
+          (map['defaultLyrics'] as String?)?.trim() ??
+          fallback?.defaultLyrics ??
+          '',
+      paletteIndex: paletteIndex,
+      language: 'auto',
+      isBuiltIn: isBuiltIn,
+      customName:
+          (customName != null && customName.isNotEmpty) ? customName : null,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is FmStation &&
+          other.id == id &&
+          other.frequencyMhz == frequencyMhz &&
+          other.caption == caption &&
+          other.bpm == bpm &&
+          other.keyscale == keyscale &&
+          other.timesignature == timesignature &&
+          other.defaultLyrics == defaultLyrics &&
+          other.paletteIndex == paletteIndex &&
+          other.language == language &&
+          other.isBuiltIn == isBuiltIn &&
+          other.customName == customName;
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    frequencyMhz,
+    caption,
+    bpm,
+    keyscale,
+    timesignature,
+    defaultLyrics,
+    paletteIndex,
+    language,
+    isBuiltIn,
+    customName,
+  );
 }
 
 /// Semantic quality profile forwarded to `MusicRequestParams` (`quality_profile`).
@@ -126,32 +264,43 @@ enum MusicRenderMode {
   final String qualityProfile;
 }
 
-/// Default segment length aligned to exact 3x256f DiT windows (256+224+224 = 704f)
-/// and exact 7x128f/96s Vulkan blocks (128+6*96 = 704f), eliminating wasted tail work.
+/// Default segment length aligned to exact 3×256f DiT windows (256+224+224 = 704f)
+/// and exact Vulkan vocoder blocks, eliminating wasted tail work.
 const double kDefaultMusicSegmentDurationSecs = 28.16;
+
+/// On-device quality probe length matching exactly 1×256f DiT window +
+/// 1×256f Vulkan block (10.24s) to avoid the 2× RTF distortion of 128f (5.12s).
+const double kProbeSegmentDurationSecs = 10.24;
 
 /// Active radio tuning parameters serialized to `MusicRequestParams` JSON.
 class MusicTuneConfig {
-  static const double fastStartDurationSecs = 5.12;
-
   const MusicTuneConfig({
     this.presetId = 'lofi_piano',
+    this.stationSnapshot,
     this.customCaption = '',
     this.customLyrics,
+    this.activeLyricId,
     this.bpm,
     this.keyscale,
     this.durationSecs = kDefaultMusicSegmentDurationSecs,
     this.rollingContinuation = false,
-    this.fastStart = false,
     this.renderMode = MusicRenderMode.extreme,
   });
 
   final String presetId;
+
+  /// Optional resolved station snapshot (e.g. edited built-in or custom FM
+  /// station from [FmStationStore]). When null, falls back to [FmStation.byId].
+  final FmStation? stationSnapshot;
   final String customCaption;
 
-  /// `null` keeps the active preset's default lyrics; explicit empty string
-  /// (`""`) overrides even vocal presets to pure instrumental.
+  /// `null` keeps the active station's default lyrics; explicit empty string
+  /// (`""`) overrides even vocal stations to pure instrumental.
   final String? customLyrics;
+
+  /// Optional ID of the [LyricDraft] currently loaded into this tune so saved
+  /// audio favorites preserve the `1 lyric → N songs` lineage.
+  final String? activeLyricId;
   final int? bpm;
   final String? keyscale;
   final double durationSecs;
@@ -160,31 +309,27 @@ class MusicTuneConfig {
   /// channel session (`continue_rolling` + `rolling_session_id`).
   final bool rollingContinuation;
 
-  /// When enabled, interactive fresh starts request a short 5.12s (128f) opening
-  /// segment while prebuffered and subsequent segments keep full duration.
-  final bool fastStart;
-
-  /// LM loop depth + DiT diffusion steps/cache profile (`extreme`/`turbo`/`studio`).
+  /// Semantic render profile (`extreme`/`turbo`/`studio`).
   final MusicRenderMode renderMode;
 
-  RadioPreset get preset => RadioPreset.byId(presetId);
+  FmStation get station => stationSnapshot ?? FmStation.byId(presetId);
 
   String get effectiveCaption {
     final trimmed = customCaption.trim();
-    return trimmed.isNotEmpty ? trimmed : preset.caption;
+    return trimmed.isNotEmpty ? trimmed : station.caption;
   }
 
   String get effectiveLyrics {
     final override = customLyrics;
-    if (override == null) return preset.defaultLyrics;
+    if (override == null) return station.defaultLyrics;
     return override.trim();
   }
 
-  int get effectiveBpm => (bpm ?? preset.bpm).clamp(40, 240);
+  int get effectiveBpm => (bpm ?? station.bpm).clamp(40, 240);
 
   String get effectiveKeyscale {
     final trimmed = keyscale?.trim() ?? '';
-    return trimmed.isNotEmpty ? trimmed : preset.keyscale;
+    return trimmed.isNotEmpty ? trimmed : station.keyscale;
   }
 
   double get effectiveDurationSecs => durationSecs.clamp(2.0, 120.0);
@@ -195,6 +340,7 @@ class MusicTuneConfig {
   bool get hasCustomBpm => bpm != null;
 
   /// Serializes parameters matching Rust `MusicRequestParams` in `voice-service/src/music.rs`.
+  /// Always sends `'language': 'auto'` so Chinese/English lyrics auto-detect properly.
   String toRequestJson({
     required int seed,
     String? rollingSessionId,
@@ -216,8 +362,8 @@ class MusicTuneConfig {
       'quality_profile': renderMode.qualityProfile,
       'bpm': effectiveBpm,
       'keyscale': effectiveKeyscale,
-      'timesignature': preset.timesignature,
-      'language': preset.language,
+      'timesignature': station.timesignature,
+      'language': 'auto',
       'seed': seed < 0 ? 0 : seed,
       'continue_rolling': shouldContinue,
       if (sid.isNotEmpty) 'rolling_session_id': sid,
@@ -228,29 +374,42 @@ class MusicTuneConfig {
 
   MusicTuneConfig copyWith({
     String? presetId,
+    FmStation? stationSnapshot,
+    bool clearStationSnapshot = false,
     String? customCaption,
     String? customLyrics,
     bool clearCustomLyrics = false,
+    String? activeLyricId,
+    bool clearActiveLyricId = false,
     int? bpm,
     bool clearBpm = false,
     String? keyscale,
     bool clearKeyscale = false,
     double? durationSecs,
     bool? rollingContinuation,
-    bool? fastStart,
     MusicRenderMode? renderMode,
   }) {
+    final nextPresetId = presetId ?? this.presetId;
+    final nextSnapshot = clearStationSnapshot
+        ? null
+        : (stationSnapshot ??
+              (presetId != null && presetId != this.presetId
+                  ? null
+                  : this.stationSnapshot));
     return MusicTuneConfig(
-      presetId: presetId ?? this.presetId,
+      presetId: nextPresetId,
+      stationSnapshot: nextSnapshot,
       customCaption: customCaption ?? this.customCaption,
       customLyrics: clearCustomLyrics
           ? null
           : (customLyrics ?? this.customLyrics),
+      activeLyricId: clearActiveLyricId
+          ? null
+          : (activeLyricId ?? this.activeLyricId),
       bpm: clearBpm ? null : (bpm ?? this.bpm),
       keyscale: clearKeyscale ? null : (keyscale ?? this.keyscale),
       durationSecs: durationSecs ?? this.durationSecs,
       rollingContinuation: rollingContinuation ?? this.rollingContinuation,
-      fastStart: fastStart ?? this.fastStart,
       renderMode: renderMode ?? this.renderMode,
     );
   }
@@ -260,25 +419,27 @@ class MusicTuneConfig {
       identical(this, other) ||
       other is MusicTuneConfig &&
           other.presetId == presetId &&
+          other.stationSnapshot == stationSnapshot &&
           other.customCaption == customCaption &&
           other.customLyrics == customLyrics &&
+          other.activeLyricId == activeLyricId &&
           other.bpm == bpm &&
           other.keyscale == keyscale &&
           other.durationSecs == durationSecs &&
           other.rollingContinuation == rollingContinuation &&
-          other.fastStart == fastStart &&
           other.renderMode == renderMode;
 
   @override
   int get hashCode => Object.hash(
     presetId,
+    stationSnapshot,
     customCaption,
     customLyrics,
+    activeLyricId,
     bpm,
     keyscale,
     durationSecs,
     rollingContinuation,
-    fastStart,
     renderMode,
   );
 }
@@ -388,20 +549,22 @@ class MusicPlaybackEvent {
       return 0.0;
     }
 
-    String parseThermal(Object? raw) => switch ((raw as String?)?.trim().toLowerCase()) {
-      'moderate' => 'moderate',
-      'severe' => 'severe',
-      'critical' => 'critical',
-      _ => 'normal',
-    };
+    String parseThermal(Object? raw) =>
+        switch ((raw as String?)?.trim().toLowerCase()) {
+          'moderate' => 'moderate',
+          'severe' => 'severe',
+          'critical' => 'critical',
+          _ => 'normal',
+        };
 
-    String? parseRemoteAction(Object? raw) => switch ((raw as String?)?.trim().toLowerCase()) {
-      'skip_next' => 'skip_next',
-      'play' => 'play',
-      'pause' => 'pause',
-      'stop' => 'stop',
-      _ => null,
-    };
+    String? parseRemoteAction(Object? raw) =>
+        switch ((raw as String?)?.trim().toLowerCase()) {
+          'skip_next' => 'skip_next',
+          'play' => 'play',
+          'pause' => 'pause',
+          'stop' => 'stop',
+          _ => null,
+        };
 
     final rawError = map['error'];
     final error = rawError is String && rawError.trim().isNotEmpty
@@ -452,6 +615,7 @@ class MusicFavorite {
     required this.durationMs,
     required this.sizeBytes,
     required this.createdAtMs,
+    this.lyricId,
   });
 
   final String id;
@@ -463,6 +627,9 @@ class MusicFavorite {
   final int durationMs;
   final int sizeBytes;
   final int createdAtMs;
+
+  /// Optional originating [LyricDraft.id] linking `1 lyric → N songs`.
+  final String? lyricId;
 
   String get formattedDuration {
     final totalSecs = (durationMs / 1000).round().clamp(0, 35999);
@@ -493,6 +660,7 @@ class MusicFavorite {
       return null;
     }
 
+    final rawLyricId = (map['lyricId'] as String?)?.trim();
     return MusicFavorite(
       id: (map['id'] as String?)?.trim() ?? '',
       title: (map['title'] as String?)?.trim() ?? '',
@@ -503,6 +671,7 @@ class MusicFavorite {
       durationMs: parseInt(map['durationMs']),
       sizeBytes: parseInt(map['sizeBytes']),
       createdAtMs: parseInt(map['createdAtMs']),
+      lyricId: (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
     );
   }
 }

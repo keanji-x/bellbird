@@ -1298,60 +1298,211 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioLibraryTooltip => 'สถานีและรายการโปรด';
 
   @override
-  String get radioTuneSheetTitle => 'ปรับคลื่นความถี่';
-
-  @override
-  String get radioTunePresetsLabel => 'สถานีด่วน';
-
-  @override
-  String get radioTunePromptLabel => 'คำอธิบายสไตล์ (ไม่บังคับ)';
-
-  @override
   String get radioTunePromptHint => 'เว้นว่างเพื่อใช้สไตล์ที่สถานีจัดไว้';
 
   @override
   String get radioTuneBpmLabel => 'จังหวะ (BPM)';
 
   @override
-  String get radioTuneBpmAuto => 'อัตโนมัติ';
+  String get radioTuneRenderModeLabel => 'คุณภาพเรนเดอร์';
 
   @override
-  String get radioTuneLyricsLabel => 'เนื้อเพลง (ไม่บังคับ)';
+  String get radioComposerTitle => 'สตูดิโอ';
 
   @override
-  String get radioTuneLyricsHint => 'เว้นว่างสำหรับเพลงบรรเลง';
+  String get radioComposerGenerate => 'สร้าง';
 
   @override
-  String get radioTuneApplyBtn => 'ใช้และเรียบเรียง';
+  String get radioFmFrequencyLabel => 'ความถี่ FM';
 
   @override
-  String get radioTuneRollingLabel => 'เพลงเดี่ยวต่อเนื่องไร้รอยต่อ';
+  String get radioBpmAutoTag => 'อัตโนมัติ';
 
   @override
-  String get radioTuneRollingHint => 'เชื่อมทำนองท้ายช่วงต่อไปยังช่วงถัดไป';
+  String get radioPlayModeLabel => 'รูปแบบการเล่น';
 
   @override
-  String get radioTuneRenderModeLabel => 'โหมดเรนเดอร์';
+  String get radioPlayModeRadio => 'วิทยุต่อเนื่อง';
 
   @override
-  String get radioTuneRenderExtremeLabel => 'สูงสุด';
+  String get radioPlayModeRolling => '∞ ต่อเพลงไม่สิ้นสุด';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo 9-NFE';
+  String get radioAutoTailHint => 'จัดการความยาวอัตโนมัติ';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Studio 16-NFE';
+  String get radioQualityI => 'I เร็ว';
 
   @override
-  String get radioTuneRenderModeHint =>
-      'สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: 16 ขั้นตอน';
+  String get radioQualityII => 'II สมดุล';
 
   @override
-  String get radioTuneFastStartLabel => 'เริ่มเร็ว (5 วินาที)';
+  String get radioQualityIII => 'III สตูดิโอ';
 
   @override
-  String get radioTuneFastStartHint =>
-      'เล่น 5 วินาทีแรกอย่างรวดเร็ว แล้วต่อด้วยช่วงละ 30 วินาที';
+  String get radioProbeAction => 'ทดสอบ';
+
+  @override
+  String get radioWriteLyricsEntry => 'เขียนเนื้อเพลง';
+
+  @override
+  String get radioCurrentInstrumental => 'เพลงบรรเลง · อิสระตามวลีเพลง';
+
+  @override
+  String radioCurrentLyricEntry(String title) {
+    return 'เนื้อเพลง: “$title”';
+  }
+
+  @override
+  String get radioBandDirectoryTitle => 'รายการคลื่น FM';
+
+  @override
+  String get radioStationCreateTitle => 'สร้างสถานีใหม่';
+
+  @override
+  String get radioStationEditTitle => 'แก้ไขสถานี';
+
+  @override
+  String get radioStationCommitAction => 'บันทึก';
+
+  @override
+  String get radioStationSaveAction => 'บันทึก';
+
+  @override
+  String get radioStationPickFreeFreq => 'เลือกคลื่นว่าง';
+
+  @override
+  String get radioStationPickFreeFreqHint =>
+      'เลื่อนเพื่อเลือกคลื่นที่ยังไม่ถูกใช้';
+
+  @override
+  String get radioStationNameLabel => 'ชื่อสถานี';
+
+  @override
+  String get radioStationPaletteLabel => 'โทนสี';
+
+  @override
+  String get radioStationDescAndBpmLabel => 'คำอธิบายเสียงและจังหวะ';
+
+  @override
+  String get radioStationRestoreDefault => 'คืนค่าเริ่มต้น';
+
+  @override
+  String get radioStationDelete => 'ลบสถานี';
+
+  @override
+  String get radioStationBuiltinTag => 'ทางการ';
+
+  @override
+  String get radioStationCustomTag => 'กำหนดเอง';
+
+  @override
+  String get radioStationCreateFooterHint =>
+      'สถานีที่สร้างจะแสดงเป็น ◉ บนแถบ FM';
+
+  @override
+  String get radioPaletteDustyRose => 'กุหลาบหม่น';
+
+  @override
+  String get radioPaletteSlateMist => 'ฟ้าหมอก';
+
+  @override
+  String get radioPaletteSageAsh => 'เขียวเสจ';
+
+  @override
+  String get radioPaletteOatKhaki => 'น้ำตาลอ่อน';
+
+  @override
+  String get radioPaletteLilacSmoke => 'ม่วงควัน';
+
+  @override
+  String get radioStationerySaveAndSing => 'บันทึกและร้อง';
+
+  @override
+  String get radioStationerySaveOnly => 'บันทึกฉบับร่าง';
+
+  @override
+  String get radioStationeryTitleHint => 'ตั้งชื่อเนื้อเพลง';
+
+  @override
+  String get radioStationeryPlaceholder =>
+      'เว้นบรรทัดตามสบาย · แตะเส้นข้างเพื่อเลือกท่อน';
+
+  @override
+  String get radioStationeryHint => 'ร้องจบตามวลีเพลงอย่างเป็นธรรมชาติ';
+
+  @override
+  String get radioSectionVerse => 'เวิร์ส';
+
+  @override
+  String get radioSectionChorus => 'ฮุก';
+
+  @override
+  String get radioSectionBridge => 'บริดจ์';
+
+  @override
+  String get radioSectionOutro => 'เอาต์โทร';
+
+  @override
+  String get radioSectionInterlude => 'อินเทอร์ลูด';
+
+  @override
+  String get radioAddInterlude => 'อินเทอร์ลูด';
+
+  @override
+  String get radioRemoveBlock => 'ลบท่อนนี้';
+
+  @override
+  String get radioLibraryArchiveTitle => 'คลัง';
+
+  @override
+  String get radioTabSongs => 'เพลง';
+
+  @override
+  String get radioTabLyrics => 'เนื้อเพลง';
+
+  @override
+  String get radioSongsEmptyTitle => 'ยังไม่มีเพลงที่บันทึก';
+
+  @override
+  String get radioSongsEmptyHint => 'แตะหัวใจขณะฟังเพื่อบันทึกเป็น WAV 48 kHz';
+
+  @override
+  String get radioLyricsEmptyTitle => 'ยังไม่มีฉบับร่างเนื้อเพลง';
+
+  @override
+  String get radioLyricsEmptyHint => 'เปิดเขียนเนื้อเพลงในสตูดิโอ หรือแตะ +';
+
+  @override
+  String radioLyricSongCount(int count) {
+    return '$count เพลง';
+  }
+
+  @override
+  String get radioLyricNoSongsYet => 'ยังไม่มีเพลง';
+
+  @override
+  String get radioLyricBuiltinHint => 'ตัวอย่าง · แตะเพื่อร้อง';
+
+  @override
+  String radioLyricOriginTag(String title) {
+    return '“$title”';
+  }
+
+  @override
+  String get radioInstrumentalTag => 'บรรเลง';
+
+  @override
+  String get radioBackToInstrumental => 'กลับเป็นเพลงบรรเลง (เก็บเนื้อเพลงไว้)';
+
+  @override
+  String get radioSwitchAction => 'สลับ';
+
+  @override
+  String get radioShowAllSongs => 'ทั้งหมด';
+
+  @override
+  String get radioPlayingTag => 'กำลังเล่น';
 
   @override
   String radioStatusRollingBuffered(int bufferedSecs) {
@@ -1370,29 +1521,10 @@ class AppLocalizationsTh extends AppLocalizations {
       'เครื่องร้อน · หยุดบัฟเฟอร์ล่วงหน้าเพื่อลดอุณหภูมิ';
 
   @override
-  String get radioLibrarySheetTitle => 'สถานีและรายการโปรด';
-
-  @override
-  String get radioTabChannels => 'สถานีวิทยุ';
-
-  @override
-  String get radioTabFavorites => 'ไฟล์ WAV ที่บันทึก';
-
-  @override
-  String get radioFavoritesEmptyTitle => 'ยังไม่มีคลิปที่บันทึก';
-
-  @override
-  String get radioFavoritesEmptyHint =>
-      'แตะรูปหัวใจขณะฟังเพื่อบันทึก 30 วินาทีล่าสุดเป็น WAV ในเครื่อง';
-
-  @override
   String get radioDeleteFavoriteTooltip => 'ลบคลิปที่บันทึก';
 
   @override
   String get radioFavoritePlayFailed => 'ไม่สามารถเล่นคลิปที่บันทึกได้';
-
-  @override
-  String get radioActiveTag => 'กำลังใช้งาน';
 
   @override
   String radioTotalSegments(int count) {

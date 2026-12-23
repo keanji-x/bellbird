@@ -220,7 +220,6 @@ void main() {
                         showRadioStationLibrarySheet(
                           context: ctx,
                           palette: MorandiPalette.slateMist,
-                          activePresetId: 'rainy_jazz',
                           favorites: const [
                             MusicFavorite(
                               id: 'fav_1',
@@ -234,11 +233,13 @@ void main() {
                               createdAtMs: 1700000000000,
                             ),
                           ],
+                          lyrics: const [],
                           playingFavoriteId: null,
                           initialTab: 0,
-                          onSelectPreset: (_) {},
                           onPlayFavorite: (_) {},
                           onDeleteFavorite: (_) async => true,
+                          onSelectLyric: (_) {},
+                          onSwitchToInstrumental: () {},
                         );
                       },
                     ),

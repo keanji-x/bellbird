@@ -249,6 +249,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     int? bpm,
     required String caption,
     int seconds = 30,
+    String? lyricId,
   }) => _music.musicSaveFavoriteWav(
     title: title,
     presetId: presetId,
@@ -256,6 +257,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     bpm: bpm,
     caption: caption,
     seconds: seconds,
+    lyricId: lyricId,
   );
   @override
   Future<List<MusicFavorite>> musicListFavorites() =>
@@ -265,6 +267,11 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<({bool ok, String code})> musicPlayFavorite(String id) =>
       _music.musicPlayFavorite(id);
+  @override
+  Future<String?> musicLoadStudioJson() => _music.musicLoadStudioJson();
+  @override
+  Future<bool> musicSaveStudioJson(String json) =>
+      _music.musicSaveStudioJson(json);
 
   // --- DiagnosticsBridgeApi ---
   @override

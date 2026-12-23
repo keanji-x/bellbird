@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/l10n/app_strings.dart';
 import 'infinity_fm_view_state.dart';
+import 'lyrics_notebook.dart';
 import 'music_radio_models.dart';
 
 export 'infinity_fm_controls.dart';
@@ -186,7 +187,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                       ),
                       child: Center(
                         child: Text(
-                          effectiveLyrics.replaceAll(RegExp(r'\[.*?\]\s*'), ''),
+                          stripLyricStructureTags(effectiveLyrics),
                           key: const Key('music_lyrics_preview'),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,

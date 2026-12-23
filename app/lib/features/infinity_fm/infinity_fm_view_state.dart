@@ -4,7 +4,7 @@ import 'music_radio_models.dart';
 /// Immutable presentation snapshot consumed by Infinity FM canvas and controls.
 class InfinityFmViewState {
   const InfinityFmViewState({
-    required this.preset,
+    required this.station,
     required this.tune,
     required this.state,
     this.stage = MusicGenStage.none,
@@ -34,7 +34,7 @@ class InfinityFmViewState {
   /// Builds a lightweight view snapshot from [controller].
   factory InfinityFmViewState.fromController(MusicRadioController controller) {
     return InfinityFmViewState(
-      preset: controller.preset,
+      station: controller.station,
       tune: controller.tune,
       state: controller.state,
       stage: controller.stage,
@@ -62,7 +62,7 @@ class InfinityFmViewState {
     );
   }
 
-  final RadioPreset preset;
+  final FmStation station;
   final MusicTuneConfig tune;
   final MusicPlaybackState state;
   final MusicGenStage stage;

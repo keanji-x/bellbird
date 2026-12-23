@@ -39,8 +39,9 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   @override
   TerminalWorkspaceHeaderConfig headerConfig(BuildContext context) {
     final s = AppStrings.of(context);
+    final station = viewState.station;
     return TerminalWorkspaceHeaderConfig(
-      titleOverride: viewState.preset.localizedName(s),
+      titleOverride: 'FM ${station.formattedFrequency} · ${station.displayName(s)}',
       isMusic: true,
       playing: controller.isPlaying,
       amplitude: viewState.amplitude,

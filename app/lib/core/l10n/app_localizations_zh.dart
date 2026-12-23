@@ -1244,58 +1244,208 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioLibraryTooltip => '收藏与电台';
 
   @override
-  String get radioTuneSheetTitle => '调频设置';
-
-  @override
-  String get radioTunePresetsLabel => '精选频道';
-
-  @override
-  String get radioTunePromptLabel => '风格描述词（选填）';
-
-  @override
   String get radioTunePromptHint => '留空沿用当前频道精选提示词';
 
   @override
   String get radioTuneBpmLabel => '速度（BPM）';
 
   @override
-  String get radioTuneBpmAuto => '自动';
+  String get radioTuneRenderModeLabel => '渲染精细度';
 
   @override
-  String get radioTuneLyricsLabel => '歌词（选填，留空为纯器乐）';
+  String get radioComposerTitle => '创作台';
 
   @override
-  String get radioTuneLyricsHint => '留空将自动生成纯器乐';
+  String get radioComposerGenerate => '生成';
 
   @override
-  String get radioTuneApplyBtn => '应用并编曲';
+  String get radioFmFrequencyLabel => '电台频率';
 
   @override
-  String get radioTuneRollingLabel => '无限单曲续写';
+  String get radioBpmAutoTag => '自动';
 
   @override
-  String get radioTuneRollingHint => '衔接上一段尾音潜变量，延续同一旋律';
+  String get radioPlayModeLabel => '播放形态';
 
   @override
-  String get radioTuneRenderModeLabel => '渲染模式';
+  String get radioPlayModeRadio => '电台连播';
 
   @override
-  String get radioTuneRenderExtremeLabel => '极限';
+  String get radioPlayModeRolling => '∞ 无限续写';
 
   @override
-  String get radioTuneRenderTurboLabel => '极速 9 步';
+  String get radioAutoTailHint => '时长由引擎自动完整收尾';
 
   @override
-  String get radioTuneRenderStudioLabel => '无损 16 步';
+  String get radioQualityI => 'I 极速';
 
   @override
-  String get radioTuneRenderModeHint => '极限最快 · 极速均衡 · 无损完整 16 步 DiT';
+  String get radioQualityII => 'II 均衡';
 
   @override
-  String get radioTuneFastStartLabel => '首段快开（5s）';
+  String get radioQualityIII => 'III 录音室';
 
   @override
-  String get radioTuneFastStartHint => '首段先播 5 秒抢先出声，后续自动接 30 秒';
+  String get radioProbeAction => '试测';
+
+  @override
+  String get radioWriteLyricsEntry => '写一段歌词';
+
+  @override
+  String get radioCurrentInstrumental => '当前：纯器乐 · 自由书写，引擎自动唱完';
+
+  @override
+  String radioCurrentLyricEntry(String title) {
+    return '当前词稿：《$title》';
+  }
+
+  @override
+  String get radioBandDirectoryTitle => '频段表';
+
+  @override
+  String get radioStationCreateTitle => '刻录新电台';
+
+  @override
+  String get radioStationEditTitle => '编辑电台';
+
+  @override
+  String get radioStationCommitAction => '刻录';
+
+  @override
+  String get radioStationSaveAction => '保存';
+
+  @override
+  String get radioStationPickFreeFreq => '选定空闲频点';
+
+  @override
+  String get radioStationPickFreeFreqHint => '左右滑动标尺挑一个空频点 · 已有圆点自动避让';
+
+  @override
+  String get radioStationNameLabel => '电台名称';
+
+  @override
+  String get radioStationPaletteLabel => '氛围色板';
+
+  @override
+  String get radioStationDescAndBpmLabel => '声音描述与默认节拍';
+
+  @override
+  String get radioStationRestoreDefault => '恢复默认';
+
+  @override
+  String get radioStationDelete => '删除电台';
+
+  @override
+  String get radioStationBuiltinTag => '官方';
+
+  @override
+  String get radioStationCustomTag => '自建';
+
+  @override
+  String get radioStationCreateFooterHint => '刻录后将在 FM 刻度尺上以双环 ◉ 显示，长按可编辑或删除';
+
+  @override
+  String get radioPaletteDustyRose => '暮玫瑰';
+
+  @override
+  String get radioPaletteSlateMist => '雾海蓝';
+
+  @override
+  String get radioPaletteSageAsh => '松石绿';
+
+  @override
+  String get radioPaletteOatKhaki => '暖檀褐';
+
+  @override
+  String get radioPaletteLilacSmoke => '暮烟紫';
+
+  @override
+  String get radioStationerySaveAndSing => '保存并唱';
+
+  @override
+  String get radioStationerySaveOnly => '仅存入词稿';
+
+  @override
+  String get radioStationeryTitleHint => '给这首词起个标题';
+
+  @override
+  String get radioStationeryPlaceholder => '像写信一样自由空行 · 轻点左侧竖线可标结构';
+
+  @override
+  String get radioStationeryHint => '引擎将按自然乐句完整唱完';
+
+  @override
+  String get radioSectionVerse => '主歌';
+
+  @override
+  String get radioSectionChorus => '副歌';
+
+  @override
+  String get radioSectionBridge => '桥段';
+
+  @override
+  String get radioSectionOutro => '尾声';
+
+  @override
+  String get radioSectionInterlude => '间奏';
+
+  @override
+  String get radioAddInterlude => '间奏';
+
+  @override
+  String get radioRemoveBlock => '移除此段';
+
+  @override
+  String get radioLibraryArchiveTitle => '收藏';
+
+  @override
+  String get radioTabSongs => '歌曲';
+
+  @override
+  String get radioTabLyrics => '词稿';
+
+  @override
+  String get radioSongsEmptyTitle => '还没有收藏的歌曲';
+
+  @override
+  String get radioSongsEmptyHint => '听歌时轻触爱心，即可把音频存为本地 48 kHz WAV。';
+
+  @override
+  String get radioLyricsEmptyTitle => '还没有自建词稿';
+
+  @override
+  String get radioLyricsEmptyHint => '在创作台点击「写一段歌词」，或点右上角 + 新建。';
+
+  @override
+  String radioLyricSongCount(int count) {
+    return '$count 首曲';
+  }
+
+  @override
+  String get radioLyricNoSongsYet => '未成曲';
+
+  @override
+  String get radioLyricBuiltinHint => '内置示例词稿 · 轻触直接开唱';
+
+  @override
+  String radioLyricOriginTag(String title) {
+    return '词《$title》';
+  }
+
+  @override
+  String get radioInstrumentalTag => '纯器乐';
+
+  @override
+  String get radioBackToInstrumental => '切回纯器乐（保留以上词稿）';
+
+  @override
+  String get radioSwitchAction => '切换';
+
+  @override
+  String get radioShowAllSongs => '显示全部';
+
+  @override
+  String get radioPlayingTag => '播放中';
 
   @override
   String radioStatusRollingBuffered(int bufferedSecs) {
@@ -1312,28 +1462,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioThermalCriticalHint => '机身过热 · 已暂停自动预缓冲以散热';
 
   @override
-  String get radioLibrarySheetTitle => '电台与收藏';
-
-  @override
-  String get radioTabChannels => '电台频道';
-
-  @override
-  String get radioTabFavorites => '本地收藏 WAV';
-
-  @override
-  String get radioFavoritesEmptyTitle => '还没有收藏的片段';
-
-  @override
-  String get radioFavoritesEmptyHint => '听歌时轻触爱心按钮，即可把当下 30 秒存为本地 WAV。';
-
-  @override
   String get radioDeleteFavoriteTooltip => '删除收藏片段';
 
   @override
   String get radioFavoritePlayFailed => '无法播放该收藏片段';
-
-  @override
-  String get radioActiveTag => '当前';
 
   @override
   String radioTotalSegments(int count) {

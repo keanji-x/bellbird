@@ -1,0 +1,439 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+
+import 'lyrics_notebook.dart';
+import 'music_radio_models.dart';
+
+/// Persisted real-device speed measurement for one [MusicRenderMode] using the
+/// exact `256f (10.24s)` single-window probe (`1 DiT window + 1 Vulkan block`).
+@immutable
+class MusicQualityProbeRecord {
+  const MusicQualityProbeRecord({
+    required this.mode,
+    required this.elapsedMs,
+    required this.rtf,
+    required this.testedAtMs,
+  });
+
+  final MusicRenderMode mode;
+  final int elapsedMs;
+  final double rtf;
+  final int testedAtMs;
+
+  String get formattedDuration =>
+      '~${(elapsedMs / 1000.0).toStringAsFixed(elapsedMs >= 10000 ? 0 : 1)}s';
+
+  String get formattedRtf => '${rtf.toStringAsFixed(2)}×';
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'elapsedMs': elapsedMs,
+    'rtf': rtf,
+    'testedAtMs': testedAtMs,
+  };
+
+  static MusicQualityProbeRecord? fromJson(
+    MusicRenderMode mode,
+    Map<dynamic, dynamic> map,
+  ) {
+    final rawElapsed = map['elapsedMs'];
+    final rawRtf = map['rtf'];
+    final rawTested = map['testedAtMs'];
+    if (rawElapsed is! num || !rawElapsed.isFinite || rawElapsed <= 0) {
+      return null;
+    }
+    final elapsedMs = rawElapsed.toInt();
+    final rtf = rawRtf is num && rawRtf.isFinite && rawRtf > 0
+        ? rawRtf.toDouble()
+        : elapsedMs / (kProbeSegmentDurationSecs * 1000.0);
+    final testedAtMs = rawTested is num && rawTested.isFinite
+        ? rawTested.toInt()
+        : 0;
+    return MusicQualityProbeRecord(
+      mode: mode,
+      elapsedMs: elapsedMs,
+      rtf: rtf,
+      testedAtMs: testedAtMs,
+    );
+  }
+}
+
+/// Unified client-side store for:
+/// - 7 editable built-in FM stations + user custom FM stations (`◉`)
+/// - Lyric drafts (`LyricDraft`) alongside 3 built-in starter drafts
+/// - Per-quality-tier `256f (10.24s)` real-device speed probe records
+///
+/// Serialized atomically to `filesDir/music_studio.json` (no file paths stored).
+class FmStationStore {
+  FmStationStore({
+    Map<String, FmStation>? builtInOverrides,
+    List<FmStation>? customStations,
+    List<LyricDraft>? userLyrics,
+    Map<MusicRenderMode, MusicQualityProbeRecord>? probeRecords,
+  }) : _builtInOverrides = Map<String, FmStation>.of(builtInOverrides ?? {}),
+       _customStations = List<FmStation>.of(customStations ?? const []),
+       _userLyrics = List<LyricDraft>.of(userLyrics ?? const []),
+       _probeRecords = Map<MusicRenderMode, MusicQualityProbeRecord>.of(
+         probeRecords ?? {},
+       );
+
+  static const int schemaVersion = 1;
+  static const int maxCustomStations = 24;
+  static const int maxUserLyrics = 64;
+  static const double minFrequencyMhz = 88.0;
+  static const double maxFrequencyMhz = 108.0;
+  static const double frequencyStepMhz = 0.2;
+  static final RegExp _safeIdRe = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
+
+  final Map<String, FmStation> _builtInOverrides;
+  final List<FmStation> _customStations;
+  final List<LyricDraft> _userLyrics;
+  final Map<MusicRenderMode, MusicQualityProbeRecord> _probeRecords;
+  int _idSeq = 0;
+
+  /// Rounds [freqMhz] onto the valid `88.0..108.0` `0.2 MHz` tuning grid.
+  static double snapFrequency(double freqMhz) {
+    final clamped = freqMhz.clamp(minFrequencyMhz, maxFrequencyMhz);
+    final steps = ((clamped - minFrequencyMhz) / frequencyStepMhz).round();
+    final snapped = minFrequencyMhz + steps * frequencyStepMhz;
+    return double.parse(snapped.toStringAsFixed(1));
+  }
+
+  /// All stations (7 built-ins with overrides + user custom stations), sorted
+  /// ascending by FM frequency.
+  List<FmStation> get stations {
+    final merged = <FmStation>[
+      for (final def in FmStation.defaultStations)
+        _builtInOverrides[def.id] ?? def,
+      ..._customStations,
+    ];
+    merged.sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
+    return List<FmStation>.unmodifiable(merged);
+  }
+
+  List<FmStation> get customStations =>
+      List<FmStation>.unmodifiable(_customStations);
+
+  /// User drafts first (newest updated first), followed by built-in samples.
+  List<LyricDraft> get allLyrics {
+    final userSorted = List<LyricDraft>.of(_userLyrics)
+      ..sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
+    return List<LyricDraft>.unmodifiable([
+      ...userSorted,
+      ...LyricDraft.builtInSamples,
+    ]);
+  }
+
+  List<LyricDraft> get userLyrics => List<LyricDraft>.unmodifiable(_userLyrics);
+
+  Map<MusicRenderMode, MusicQualityProbeRecord> get probeRecords =>
+      Map<MusicRenderMode, MusicQualityProbeRecord>.unmodifiable(_probeRecords);
+
+  MusicQualityProbeRecord? probeFor(MusicRenderMode mode) =>
+      _probeRecords[mode];
+
+  FmStation stationById(String? id) {
+    if (id == null || id.isEmpty) return stations.first;
+    final builtIn = _builtInOverrides[id];
+    if (builtIn != null) return builtIn;
+    for (final custom in _customStations) {
+      if (custom.id == id) return custom;
+    }
+    for (final def in FmStation.defaultStations) {
+      if (def.id == id) return def;
+    }
+    return stations.first;
+  }
+
+  bool hasBuiltInOverride(String id) => _builtInOverrides.containsKey(id);
+
+  LyricDraft? lyricById(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final draft in _userLyrics) {
+      if (draft.id == id) return draft;
+    }
+    for (final sample in LyricDraft.builtInSamples) {
+      if (sample.id == id) return sample;
+    }
+    return null;
+  }
+
+  bool isFrequencyOccupied(double freqMhz, {String? excludeStationId}) {
+    final snapped = snapFrequency(freqMhz);
+    for (final s in stations) {
+      if (excludeStationId != null && s.id == excludeStationId) continue;
+      if ((s.frequencyMhz - snapped).abs() < 0.15) return true;
+    }
+    return false;
+  }
+
+  /// Returns the closest free `0.2 MHz` frequency to [preferredMhz] inside
+  /// `88.0..108.0`, avoiding every occupied slot (excluding [excludeStationId]).
+  double suggestFreeFrequency(
+    double preferredMhz, {
+    String? excludeStationId,
+  }) {
+    final base = snapFrequency(preferredMhz);
+    if (!isFrequencyOccupied(base, excludeStationId: excludeStationId)) {
+      return base;
+    }
+    const maxSteps = 100; // (108.0 - 88.0) / 0.2
+    for (int delta = 1; delta <= maxSteps; delta++) {
+      final up = snapFrequency(base + delta * frequencyStepMhz);
+      if (up >= minFrequencyMhz &&
+          up <= maxFrequencyMhz &&
+          !isFrequencyOccupied(up, excludeStationId: excludeStationId)) {
+        return up;
+      }
+      final down = snapFrequency(base - delta * frequencyStepMhz);
+      if (down >= minFrequencyMhz &&
+          down <= maxFrequencyMhz &&
+          !isFrequencyOccupied(down, excludeStationId: excludeStationId)) {
+        return down;
+      }
+    }
+    return base;
+  }
+
+  /// Creates a new custom FM station on a free frequency.
+  /// Returns `null` if the frequency is already occupied or the cap is reached.
+  FmStation? addCustomStation({
+    required double frequencyMhz,
+    required String name,
+    required String caption,
+    required int bpm,
+    required int paletteIndex,
+    String keyscale = 'C minor',
+    String timesignature = '4',
+    String defaultLyrics = '',
+    int? nowMs,
+  }) {
+    if (_customStations.length >= maxCustomStations) return null;
+    final cleanName = name.trim();
+    if (cleanName.isEmpty) return null;
+    final snapped = snapFrequency(frequencyMhz);
+    if (isFrequencyOccupied(snapped)) return null;
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final id = 'fm_${ts}_${++_idSeq}';
+    final station = FmStation(
+      id: id,
+      frequencyMhz: snapped,
+      customName: cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName,
+      caption: caption.trim(),
+      bpm: bpm.clamp(40, 240),
+      keyscale: keyscale.trim().isNotEmpty ? keyscale.trim() : 'C minor',
+      timesignature: timesignature.trim().isNotEmpty
+          ? timesignature.trim()
+          : '4',
+      defaultLyrics: defaultLyrics.trim(),
+      paletteIndex: paletteIndex.abs() % 5,
+      isBuiltIn: false,
+    );
+    _customStations.add(station);
+    return station;
+  }
+
+  /// Updates either a built-in station (persisting an override while keeping
+  /// its official frequency) or a custom station (including moving to a free
+  /// frequency). Returns `null` when validation fails.
+  FmStation? updateStation({
+    required String id,
+    double? frequencyMhz,
+    String? customName,
+    String? caption,
+    int? bpm,
+    int? paletteIndex,
+    String? defaultLyrics,
+  }) {
+    final isDef = FmStation.defaultStations.any((d) => d.id == id);
+    if (isDef) {
+      final base = stationById(id);
+      final cleanName = customName?.trim();
+      final updated = base.copyWith(
+        customName: (cleanName != null && cleanName.isNotEmpty)
+            ? (cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName)
+            : base.customName,
+        caption: caption != null ? caption.trim() : base.caption,
+        bpm: bpm?.clamp(40, 240) ?? base.bpm,
+        paletteIndex: paletteIndex != null
+            ? paletteIndex.abs() % 5
+            : base.paletteIndex,
+        defaultLyrics: defaultLyrics != null
+            ? defaultLyrics.trim()
+            : base.defaultLyrics,
+      );
+      _builtInOverrides[id] = updated;
+      return updated;
+    }
+
+    final idx = _customStations.indexWhere((s) => s.id == id);
+    if (idx < 0) return null;
+    final current = _customStations[idx];
+    final nextFreq = frequencyMhz != null
+        ? snapFrequency(frequencyMhz)
+        : current.frequencyMhz;
+    if (isFrequencyOccupied(nextFreq, excludeStationId: id)) return null;
+    final cleanName = customName?.trim();
+    final updated = current.copyWith(
+      frequencyMhz: nextFreq,
+      customName: (cleanName != null && cleanName.isNotEmpty)
+          ? (cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName)
+          : current.customName,
+      caption: caption != null ? caption.trim() : current.caption,
+      bpm: bpm?.clamp(40, 240) ?? current.bpm,
+      paletteIndex: paletteIndex != null
+          ? paletteIndex.abs() % 5
+          : current.paletteIndex,
+      defaultLyrics: defaultLyrics != null
+          ? defaultLyrics.trim()
+          : current.defaultLyrics,
+    );
+    _customStations[idx] = updated;
+    return updated;
+  }
+
+  /// Restores an edited built-in station back to its official default values.
+  bool restoreDefault(String id) => _builtInOverrides.remove(id) != null;
+
+  /// Deletes a user-created custom station. Built-in stations cannot be deleted.
+  bool deleteCustomStation(String id) {
+    final before = _customStations.length;
+    _customStations.removeWhere((s) => s.id == id);
+    return _customStations.length != before;
+  }
+
+  /// Creates or updates a user lyric draft. If [id] refers to a built-in sample
+  /// or is null, saves a new editable user draft without mutating the sample.
+  LyricDraft saveLyricDraft({
+    String? id,
+    required String title,
+    required String rawLyrics,
+    int? nowMs,
+  }) {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final cleanTitle = title.trim().isNotEmpty ? title.trim() : 'Untitled';
+    final cappedTitle =
+        cleanTitle.length > 40 ? cleanTitle.substring(0, 40) : cleanTitle;
+    final cleanLyrics = rawLyrics.trim();
+    final existingIdx = (id != null && _safeIdRe.hasMatch(id))
+        ? _userLyrics.indexWhere((d) => d.id == id)
+        : -1;
+    if (existingIdx >= 0) {
+      final updated = _userLyrics[existingIdx].copyWith(
+        title: cappedTitle,
+        rawLyrics: cleanLyrics,
+        updatedAtMs: ts,
+      );
+      _userLyrics[existingIdx] = updated;
+      return updated;
+    }
+    final newId =
+        (id != null &&
+                _safeIdRe.hasMatch(id) &&
+                !LyricDraft.builtInSamples.any((s) => s.id == id))
+            ? id
+            : 'lyric_${ts}_${++_idSeq}';
+    final created = LyricDraft(
+      id: newId,
+      title: cappedTitle,
+      rawLyrics: cleanLyrics,
+      isBuiltIn: false,
+      updatedAtMs: ts,
+    );
+    _userLyrics.insert(0, created);
+    if (_userLyrics.length > maxUserLyrics) {
+      _userLyrics.removeLast();
+    }
+    return created;
+  }
+
+  bool deleteLyricDraft(String id) {
+    final before = _userLyrics.length;
+    _userLyrics.removeWhere((d) => d.id == id);
+    return _userLyrics.length != before;
+  }
+
+  void recordProbe(MusicQualityProbeRecord record) {
+    _probeRecords[record.mode] = record;
+  }
+
+  String toJsonString() {
+    return jsonEncode(<String, Object?>{
+      'version': schemaVersion,
+      'builtInOverrides': <String, Object?>{
+        for (final e in _builtInOverrides.entries) e.key: e.value.toJson(),
+      },
+      'customStations': [for (final s in _customStations) s.toJson()],
+      'lyrics': [for (final d in _userLyrics) d.toJson()],
+      'probes': <String, Object?>{
+        for (final e in _probeRecords.entries) e.key.name: e.value.toJson(),
+      },
+    });
+  }
+
+  /// Hydrates store state from a persisted JSON string. Corrupt or unknown
+  /// entries are skipped gracefully without throwing.
+  void loadFromJsonString(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      _builtInOverrides.clear();
+      _customStations.clear();
+      _userLyrics.clear();
+      _probeRecords.clear();
+
+      final rawOverrides = decoded['builtInOverrides'];
+      if (rawOverrides is Map) {
+        for (final entry in rawOverrides.entries) {
+          final id = entry.key?.toString() ?? '';
+          final def = FmStation.defaultStations
+              .where((d) => d.id == id)
+              .firstOrNull;
+          if (def == null || entry.value is! Map) continue;
+          final parsed = FmStation.fromJson(
+            entry.value as Map,
+            fallback: def,
+            isBuiltIn: true,
+          );
+          if (parsed != null) _builtInOverrides[id] = parsed;
+        }
+      }
+
+      final rawCustom = decoded['customStations'];
+      if (rawCustom is List) {
+        for (final item in rawCustom) {
+          if (item is! Map) continue;
+          final parsed = FmStation.fromJson(item, isBuiltIn: false);
+          if (parsed == null) continue;
+          if (!_safeIdRe.hasMatch(parsed.id)) continue;
+          if (_customStations.length >= maxCustomStations) break;
+          _customStations.add(parsed);
+        }
+      }
+
+      final rawLyrics = decoded['lyrics'];
+      if (rawLyrics is List) {
+        for (final item in rawLyrics) {
+          if (item is! Map) continue;
+          final draft = LyricDraft.fromJson(item);
+          if (draft == null || !_safeIdRe.hasMatch(draft.id)) continue;
+          if (_userLyrics.length >= maxUserLyrics) break;
+          _userLyrics.add(draft);
+        }
+      }
+
+      final rawProbes = decoded['probes'];
+      if (rawProbes is Map) {
+        for (final mode in MusicRenderMode.values) {
+          final entry = rawProbes[mode.name];
+          if (entry is! Map) continue;
+          final rec = MusicQualityProbeRecord.fromJson(mode, entry);
+          if (rec != null) _probeRecords[mode] = rec;
+        }
+      }
+    } catch (_) {
+      // Corrupt studio cache must never block music playback.
+    }
+  }
+}
