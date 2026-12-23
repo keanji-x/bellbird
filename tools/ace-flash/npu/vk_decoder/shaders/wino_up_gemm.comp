@@ -1,0 +1,99 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Batched 1D Winograd F(2, 3) FP32-accum direct GEMM for upsample (batch=4, gl_WorkGroupID.z=0..3).
+// V: [4, S_H * (W_up + 1), CI4] f16vec4 (kw=0 at w, kw=1 at w+1).
+// U: [4, 2 * CI, N4] f16vec4 (first CI rows = kw=0, next CI rows = kw=1).
+// M: [4, S_H * W_up, N4] f16vec4.
+// Tuned for Adreno 830: 4x8 tile, 16x4 WG, load 1 k/step (100% active lanes on all N>=128).
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer VBuf { f16vec4 V[]; };
+layout(set = 0, binding = 1) readonly buffer UBuf { f16vec4 U[]; };
+layout(set = 0, binding = 2) writeonly buffer MBuf { f16vec4 M[]; };
+
+layout(push_constant) uniform PC {
+    int S_H, W_up, N4, CI4, p_idx;
+} pc;
+
+void main() {
+    int p  = pc.p_idx + int(gl_WorkGroupID.z);
+    int n4 = int(gl_GlobalInvocationID.x) * 2;
+    int m0 = int(gl_GlobalInvocationID.y) * 4;
+    int W_up = pc.W_up;
+    int V_w = W_up + 1;
+    int M_dim = pc.S_H * W_up;
+    int N4 = pc.N4;
+    int K4 = pc.CI4;
+    if (n4 >= N4 || m0 >= M_dim) return;
+
+    int v_base = p * pc.S_H * V_w * K4;
+    int u_base = p * (K4 * 8) * N4 + n4;
+    int m_base = p * M_dim * N4;
+
+    int r0 = m0;
+    int r1 = min(m0 + 1, M_dim - 1);
+    int r2 = min(m0 + 2, M_dim - 1);
+    int r3 = min(m0 + 3, M_dim - 1);
+
+    int h0 = r0 / W_up, w0 = r0 - h0 * W_up;
+    int h1 = r1 / W_up, w1 = r1 - h1 * W_up;
+    int h2 = r2 / W_up, w2 = r2 - h2 * W_up;
+    int h3 = r3 / W_up, w3 = r3 - h3 * W_up;
+
+    int p0 = v_base + (h0 * V_w + w0) * K4;
+    int p1 = v_base + (h1 * V_w + w1) * K4;
+    int p2 = v_base + (h2 * V_w + w2) * K4;
+    int p3 = v_base + (h3 * V_w + w3) * K4;
+
+    vec4 c00 = vec4(0.0), c01 = vec4(0.0);
+    vec4 c10 = vec4(0.0), c11 = vec4(0.0);
+    vec4 c20 = vec4(0.0), c21 = vec4(0.0);
+    vec4 c30 = vec4(0.0), c31 = vec4(0.0);
+
+    int bo = u_base;
+    for (int kw = 0; kw < 2; ++kw) {
+        int kw_off = kw * K4;
+        for (int k4 = 0; k4 < K4; ++k4) {
+            f16vec4 x0 = V[p0 + kw_off + k4];
+            f16vec4 x1 = V[p1 + kw_off + k4];
+            f16vec4 x2 = V[p2 + kw_off + k4];
+            f16vec4 x3 = V[p3 + kw_off + k4];
+            {
+                vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+                c00 = fma(vec4(float(x0.x)), u0, c00); c01 = fma(vec4(float(x0.x)), u1, c01);
+                c10 = fma(vec4(float(x1.x)), u0, c10); c11 = fma(vec4(float(x1.x)), u1, c11);
+                c20 = fma(vec4(float(x2.x)), u0, c20); c21 = fma(vec4(float(x2.x)), u1, c21);
+                c30 = fma(vec4(float(x3.x)), u0, c30); c31 = fma(vec4(float(x3.x)), u1, c31);
+            }
+            {
+                vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+                c00 = fma(vec4(float(x0.y)), u0, c00); c01 = fma(vec4(float(x0.y)), u1, c01);
+                c10 = fma(vec4(float(x1.y)), u0, c10); c11 = fma(vec4(float(x1.y)), u1, c11);
+                c20 = fma(vec4(float(x2.y)), u0, c20); c21 = fma(vec4(float(x2.y)), u1, c21);
+                c30 = fma(vec4(float(x3.y)), u0, c30); c31 = fma(vec4(float(x3.y)), u1, c31);
+            }
+            {
+                vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+                c00 = fma(vec4(float(x0.z)), u0, c00); c01 = fma(vec4(float(x0.z)), u1, c01);
+                c10 = fma(vec4(float(x1.z)), u0, c10); c11 = fma(vec4(float(x1.z)), u1, c11);
+                c20 = fma(vec4(float(x2.z)), u0, c20); c21 = fma(vec4(float(x2.z)), u1, c21);
+                c30 = fma(vec4(float(x3.z)), u0, c30); c31 = fma(vec4(float(x3.z)), u1, c31);
+            }
+            {
+                vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+                c00 = fma(vec4(float(x0.w)), u0, c00); c01 = fma(vec4(float(x0.w)), u1, c01);
+                c10 = fma(vec4(float(x1.w)), u0, c10); c11 = fma(vec4(float(x1.w)), u1, c11);
+                c20 = fma(vec4(float(x2.w)), u0, c20); c21 = fma(vec4(float(x2.w)), u1, c21);
+                c30 = fma(vec4(float(x3.w)), u0, c30); c31 = fma(vec4(float(x3.w)), u1, c31);
+            }
+        }
+    }
+
+    int y0 = m_base + m0 * N4 + n4;
+    M[y0 + 0] = f16vec4(c00); M[y0 + 1] = f16vec4(c01);
+    if (m0 + 1 < M_dim) { M[y0 + N4 + 0] = f16vec4(c10); M[y0 + N4 + 1] = f16vec4(c11); }
+    if (m0 + 2 < M_dim) { M[y0 + 2 * N4 + 0] = f16vec4(c20); M[y0 + 2 * N4 + 1] = f16vec4(c21); }
+    if (m0 + 3 < M_dim) { M[y0 + 3 * N4 + 0] = f16vec4(c30); M[y0 + 3 * N4 + 1] = f16vec4(c31); }
+}

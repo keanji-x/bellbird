@@ -15,10 +15,15 @@ for t in "$glslc" "$cxx" "$readelf"; do
     [[ -x "$t" ]] || { echo "ERROR: required NDK tool missing/non-executable: $t" >&2; exit 1; }
 done
 
+spirv_val="${SPIRV_VAL:-$ndk/shader-tools/linux-x86_64/spirv-val}"
 out_dir="${1:-$here/../../../../target/bird-flash/vk-build}"
 mkdir -p "$out_dir/spv"
 for comp in "$here"/shaders/*.comp; do
-    "$glslc" --target-env=vulkan1.2 -O "$comp" -o "$out_dir/spv/$(basename "${comp%.comp}").spv"
+    spv="$out_dir/spv/$(basename "${comp%.comp}").spv"
+    "$glslc" --target-env=vulkan1.2 -O "$comp" -o "$spv"
+    if [[ -x "$spirv_val" ]]; then
+        "$spirv_val" --target-env vulkan1.2 "$spv"
+    fi
 done
 
 python3 - "$out_dir/spv" "$out_dir/vk_shaders.h" <<'PY'
@@ -26,8 +31,8 @@ import struct, sys
 from pathlib import Path
 spv_dir, hdr = Path(sys.argv[1]), Path(sys.argv[2])
 names = sorted(p.stem for p in spv_dir.glob("*.spv"))
-if len(names) != 8:
-    raise SystemExit(f"ERROR: expected 8 SPIR-V shaders, found {len(names)}: {names}")
+if len(names) != 14:
+    raise SystemExit(f"ERROR: expected 14 SPIR-V shaders, found {len(names)}: {names}")
 with hdr.open("w", encoding="utf-8") as f:
     f.write("#pragma once\n#include <cstdint>\n")
     for s in names:
