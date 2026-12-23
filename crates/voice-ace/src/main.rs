@@ -34,6 +34,7 @@ struct CliArgs {
     out_dir: PathBuf,
     arch: Option<u16>,
     tokens: Option<usize>,
+    quality_profile: Option<flow::QualityProfile>,
     depth: Option<usize>,
     dit_steps: Option<usize>,
     dit_cache: Option<u32>,
@@ -44,7 +45,8 @@ struct CliArgs {
 fn parse_args(args: &[String]) -> AppResult<CliArgs> {
     let (mut stage, mut manifest, mut compiled_dir, mut replay_ids) = (None, None, None, None);
     let (mut data_dir, mut out_dir) = (PathBuf::from("."), PathBuf::from("."));
-    let (mut arch, mut tokens, mut depth, mut dit_steps, mut dit_cache) = (None, None, None, None, None);
+    let (mut arch, mut tokens, mut quality_profile, mut depth, mut dit_steps, mut dit_cache) =
+        (None, None, None, None, None, None);
     let mut seed = 43u64;
     let mut i = 0;
     while i < args.len() {
@@ -61,6 +63,9 @@ fn parse_args(args: &[String]) -> AppResult<CliArgs> {
             "--out-dir" => out_dir = PathBuf::from(take(&mut i, "--out-dir")?),
             "--arch" => arch = Some(take(&mut i, "--arch")?.parse()?),
             "--tokens" => tokens = Some(take(&mut i, "--tokens")?.parse()?),
+            "--quality-profile" => {
+                quality_profile = Some(flow::QualityProfile::parse_str(take(&mut i, "--quality-profile")?)?);
+            }
             "--depth" => depth = Some(take(&mut i, "--depth")?.parse()?),
             "--dit-steps" => dit_steps = Some(take(&mut i, "--dit-steps")?.parse()?),
             "--dit-cache" => dit_cache = Some(take(&mut i, "--dit-cache")?.parse()?),
@@ -80,7 +85,21 @@ fn parse_args(args: &[String]) -> AppResult<CliArgs> {
             .join("..")
             .join("bundle_manifest.json")
     });
-    Ok(CliArgs { stage, manifest, compiled_dir, data_dir, out_dir, arch, tokens, depth, dit_steps, dit_cache, seed, replay_ids })
+    Ok(CliArgs {
+        stage,
+        manifest,
+        compiled_dir,
+        data_dir,
+        out_dir,
+        arch,
+        tokens,
+        quality_profile,
+        depth,
+        dit_steps,
+        dit_cache,
+        seed,
+        replay_ids,
+    })
 }
 
 struct Runner {
@@ -173,11 +192,12 @@ impl Runner {
             mul(prefix_rows, DIT_HIDDEN_DIM)?,
             mul(add(1, frames)?, DIT_HIDDEN_DIM)?,
         );
-        let (state, steps, cache_mode, t_open) = (packed[..latent_size].to_vec(), self.cfg.dit_steps, self.cfg.dit_cache, wall_ms());
+        let (state, solver, t_open) = (packed[..latent_size].to_vec(), self.cfg.effective_solver()?, wall_ms());
         let has_dit01 = dit_blocks.len() == 4 && dit_blocks[0] == "dit0" && dit_blocks[1] == "dit1";
-        if cache_mode == flow::DIT_CACHE_POWER_GRID_TAYLOR_SEER && !has_dit01 {
-            return Err("dit_cache=4 requires dit0/dit1/dit2/tail shard layout".into());
+        if matches!(solver.cache, flow::FlowCachePolicy::TaylorSeerDit01 { .. }) && !has_dit01 {
+            return Err("TaylorSeer caching requires dit0/dit1/dit2/tail shard layout".into());
         }
+        let cache_policy = if has_dit01 { &solver.cache } else { &flow::FlowCachePolicy::None };
         self.group(&graphs, |model| {
             let t_loaded = wall_ms();
             let base = if split_front {
@@ -187,18 +207,22 @@ impl Runner {
                 Some(b)
             } else { None };
             let (mut step_in, mut dit_in) = (vec![0.0; text_off], vec![0.0; dit_floats]);
-            let mut taylor = flow::TaylorSeerCache::new();
-            let (mut cached_mid, mut nfe, mut cached_nfe): (Option<Vec<f32>>, usize, usize) = (None, 0, 0);
-            let mut predict = |x_cur: &[f32], t: f32, allow_cache: bool| -> AppResult<Vec<f32>> {
+            let mut residual_cache = flow::FlowResidualCache::new(cache_policy);
+            let (mut nfe, mut cached_nfe): (usize, usize) = (0, 0);
+            let mut predict = |x_cur: &[f32], t: f32, allow_cache: bool, record_after: bool| -> Result<Vec<f32>, voice_contract::TtsError> {
+                let to_err = |e: Box<dyn std::error::Error>| voice_contract::TtsError::Internal(e.to_string());
                 nfe += 1;
                 let front_out: Vec<f32>;
                 let block0_in: &[f32] = if let Some(ref base_buf) = base {
                     step_in[..latent_size].copy_from_slice(x_cur);
                     flow::fill_time_embed(&mut step_in[latent_size..text_off], t)?;
                     let delta = model.run("front_step", &step_in, &self.cancel)?;
-                    if delta.len() != delta_len { return Err("front_step size mismatch".into()); }
+                    if delta.len() != delta_len {
+                        return Err(voice_contract::TtsError::InvalidModel("front_step size mismatch".into()));
+                    }
                     dit_in.copy_from_slice(base_buf);
-                    dit_in[t_off..add(t_off, DIT_HIDDEN_DIM)?].copy_from_slice(&delta[..DIT_HIDDEN_DIM]);
+                    let t_end = add(t_off, DIT_HIDDEN_DIM).map_err(to_err)?;
+                    dit_in[t_off..t_end].copy_from_slice(&delta[..DIT_HIDDEN_DIM]);
                     for (d, s) in dit_in[audio_off..dit_floats].iter_mut().zip(&delta[DIT_HIDDEN_DIM..delta_len]) { *d += *s; }
                     &dit_in
                 } else {
@@ -207,45 +231,38 @@ impl Runner {
                     front_out = model.run("front", &packed, &self.cancel)?;
                     &front_out
                 };
-                let mut x = if cache_mode == flow::DIT_CACHE_POWER_GRID_TAYLOR_SEER {
-                    let (mut ran_d0, mut ran_d1) = (false, false);
-                    let (_h0, h1) = taylor.eval_dit01(
+                let mut x = if has_dit01 {
+                    let (h1, reused) = residual_cache.eval_dit01(
                         block0_in,
                         t,
                         allow_cache,
-                        |inp| { ran_d0 = true; model.run("dit0", inp, &self.cancel) },
-                        |inp| { ran_d1 = true; model.run("dit1", inp, &self.cancel) },
+                        record_after,
+                        |inp| model.run("dit0", inp, &self.cancel),
+                        |inp| model.run("dit1", inp, &self.cancel),
                     )?;
-                    if !ran_d0 && !ran_d1 {
+                    if reused {
                         cached_nfe += 1;
                     }
                     h1
                 } else {
                     let h0 = model.run(dit_blocks[0], block0_in, &self.cancel)?;
-                    let legacy_mid = cache_mode == 1 || cache_mode == 2;
-                    match (legacy_mid && has_dit01, allow_cache, &cached_mid) {
-                        (true, true, Some(d)) if d.len() == h0.len() => {
-                            cached_nfe += 1;
-                            h0.into_iter().zip(d).map(|(a, b)| a + b).collect()
-                        }
-                        (true, _, _) => {
-                            let h1 = model.run("dit1", &h0, &self.cancel)?;
-                            if h1.len() != h0.len() { return Err("dit1 residual shape mismatch".into()); }
-                            cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                            h1
-                        }
-                        (false, _, _) => model.run(dit_blocks[1], &h0, &self.cancel)?,
-                    }
+                    model.run(dit_blocks[1], &h0, &self.cancel)?
                 };
                 for id in &dit_blocks[2..] { x = model.run(id, &x, &self.cancel)?; }
-                if x.len() != latent_size { return Err("bad velocity size".into()); }
+                if x.len() != latent_size {
+                    return Err(voice_contract::TtsError::InvalidModel("bad velocity size".into()));
+                }
                 Ok(x)
             };
-            let result = ab3_steps_cached(state, steps, cache_mode, &mut predict)?;
+            let result = flow::solve_standalone_ab3_spec(state, &solver, &mut predict)?;
             let infer_ms = wall_ms() - t_loaded;
             println!(
-                "flow frames={frames} dit_seq={dit_seq} steps={steps} cache={cache_mode} nfe={nfe} cached_mid={cached_nfe} load_ms={:.1} infer_ms={infer_ms:.1} flow_rtf={:.3}",
-                t_loaded - t_open, (infer_ms / 1000.0) / (frames as f64 / 25.0),
+                "flow frames={frames} dit_seq={dit_seq} steps={} cache={} rk2={} nfe={nfe} cached_mid={cached_nfe} load_ms={:.1} infer_ms={infer_ms:.1} flow_rtf={:.3}",
+                solver.steps,
+                cache_policy_label(&solver.cache),
+                solver.use_rk2,
+                t_loaded - t_open,
+                (infer_ms / 1000.0) / (frames as f64 / 25.0),
             );
             Ok(save_f32(&self.out_dir.join("latent.out"), &result)?)
         })
@@ -288,63 +305,13 @@ impl Runner {
     }
 }
 
-/// Single-window AB3 solver for the standalone CLI (`Runner::flow`).
-/// Modes `0..=2` keep fixed uniform-step (`dt = 1.0 / steps`) AB3 + step-0 RK2 bit-exact;
-/// modes `3..=4` reuse [`voice_ace::flow::build_time_grid`] and [`voice_ace::flow::adams_weights`]
-/// without step-0 RK2 midpoint.
-fn ab3_steps_cached(
-    mut x: Vec<f32>,
-    steps: usize,
-    cache_mode: u32,
-    predict: &mut impl FnMut(&[f32], f32, bool) -> AppResult<Vec<f32>>,
-) -> AppResult<Vec<f32>> {
-    if cache_mode >= flow::DIT_CACHE_POWER_GRID_NO_CACHE {
-        let grid = flow::build_time_grid(steps, cache_mode)?;
-        let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) = (Vec::with_capacity(3), Vec::with_capacity(3));
-        for step in 0..steps {
-            let (t, next) = (grid[step], grid[step + 1]);
-            let allow_cache = flow::should_reuse_cached_mid(cache_mode, step, steps);
-            let v = predict(&x, t, allow_cache)?;
-            if v.len() != x.len() { return Err("velocity length mismatch".into()); }
-            history.insert(0, v);
-            nodes.insert(0, t);
-            if history.len() > 3 { history.pop(); nodes.pop(); }
-            let mut slope = vec![0.0f32; x.len()];
-            for (w, h) in flow::adams_weights(&nodes, t, next).iter().zip(&history) {
-                for (s, &hv) in slope.iter_mut().zip(h) { *s += w * hv; }
-            }
-            let dt = t - next;
-            for (a, s) in x.iter_mut().zip(slope) { *a -= s * dt; }
-        }
-        if x.iter().any(|v| !v.is_finite()) {
-            return Err("flow solver produced non-finite latents".into());
-        }
-        return Ok(x);
+fn cache_policy_label(policy: &flow::FlowCachePolicy) -> &'static str {
+    match policy {
+        flow::FlowCachePolicy::None => "none",
+        flow::FlowCachePolicy::ReuseDit1Odd => "reuse_dit1_odd",
+        flow::FlowCachePolicy::ReuseDit1Interior => "reuse_dit1_interior",
+        flow::FlowCachePolicy::TaylorSeerDit01 { .. } => "taylor_seer_dit01",
     }
-    if steps == 0 || steps > flow::MAX_DIT_STEPS {
-        return Err(format!("dit_steps {steps} must be within 1..={}", flow::MAX_DIT_STEPS).into());
-    }
-    let (mut last, mut older, dt) = (Vec::new(), Vec::new(), 1.0 / (steps as f32));
-    for step in 0..steps {
-        let t = 1.0 - (step as f32) * dt;
-        let allow_cache = flow::should_reuse_cached_mid(cache_mode, step, steps);
-        let v = predict(&x, t, allow_cache)?;
-        if v.len() != x.len() { return Err("velocity length mismatch".into()); }
-        if step == 0 {
-            let mid: Vec<_> = x.iter().zip(&v).map(|(a, b)| a - b * (dt * 0.5)).collect();
-            let slope = predict(&mid, t - dt * 0.5, false)?;
-            if slope.len() != x.len() { return Err("midpoint slope length mismatch".into()); }
-            for (a, s) in x.iter_mut().zip(slope) { *a -= s * dt; }
-        } else {
-            for j in 0..x.len() {
-                let s = if step == 1 { (3.0 * v[j] - last[j]) / 2.0 } else { (23.0 * v[j] - 16.0 * last[j] + 5.0 * older[j]) / 12.0 };
-                x[j] -= s * dt;
-            }
-        }
-        older = last;
-        last = v;
-    }
-    Ok(x)
 }
 
 fn plan_song_modes<'a>(stage: &'a str, cfg: &AceConfig, replay_ids: Option<&Path>) -> AppResult<Vec<&'a str>> {
@@ -366,9 +333,7 @@ fn main() -> AppResult<()> {
     let mut cfg = AceConfig::from_manifest_path(&args.manifest)?;
     if let Some(a) = args.arch { cfg.target = format!("v{a}"); }
     if let Some(t) = args.tokens { cfg.tokens = t; }
-    if let Some(d) = args.depth { cfg.loop_depth = d; }
-    if let Some(s) = args.dit_steps { cfg.dit_steps = s; }
-    if let Some(c) = args.dit_cache { cfg.dit_cache = c; }
+    cfg.apply_profile_and_overrides(args.quality_profile, args.depth, args.dit_steps, args.dit_cache)?;
     cfg.validate()?;
     let modes = plan_song_modes(&args.stage, &cfg, args.replay_ids.as_deref())?;
     let target_arch = cfg.target_arch()?;
@@ -424,62 +389,112 @@ mod tests {
 
     #[test]
     fn ab3_integrates_fails_fast_and_marks_cache_steps() {
+        let spec0 = flow::FlowSolverSpec::from_legacy(15, 0).unwrap();
         let mut passes = 0;
-        let y = ab3_steps_cached(vec![1.0, -1.0], 15, 0, &mut |_, _, _| { passes += 1; Ok(vec![0.75, -0.5]) }).unwrap();
+        let y = flow::solve_standalone_ab3_spec(vec![1.0, -1.0], &spec0, |_, _, _, _| {
+            passes += 1;
+            Ok(vec![0.75, -0.5])
+        })
+        .unwrap();
         assert_eq!(passes, 16);
         assert!((y[0] - 0.25).abs() < 1e-5 && (y[1] + 0.5).abs() < 1e-5);
 
         // Non-constant linear velocity v(t) = 2*(1 - t): exact integral over [0, 1] is 1.0.
-        let y_lin = ab3_steps_cached(vec![1.0], 8, 0, &mut |_, t, _| Ok(vec![2.0 * (1.0 - t)])).unwrap();
+        let spec_lin = flow::FlowSolverSpec::from_legacy(8, 0).unwrap();
+        let y_lin = flow::solve_standalone_ab3_spec(vec![1.0], &spec_lin, |_, t, _, _| {
+            Ok(vec![2.0 * (1.0 - t)])
+        })
+        .unwrap();
         assert!((y_lin[0] - 0.0).abs() < 1e-5, "got {}", y_lin[0]);
-        assert!(ab3_steps_cached(vec![1.0, 2.0], 4, 0, &mut |_, _, _| Ok(vec![0.0])).is_err());
+        let spec4 = flow::FlowSolverSpec::from_legacy(4, 0).unwrap();
+        assert!(flow::solve_standalone_ab3_spec(vec![1.0, 2.0], &spec4, |_, _, _, _| Ok(vec![0.0])).is_err());
 
         let mut fail_passes = 0;
-        assert!(ab3_steps_cached(vec![1.0], 15, 0, &mut |_, _, _| { fail_passes += 1; Err("interrupted".into()) }).is_err());
+        assert!(flow::solve_standalone_ab3_spec(vec![1.0], &spec0, |_, _, _, _| {
+            fail_passes += 1;
+            Err(voice_contract::TtsError::Internal("interrupted".into()))
+        })
+        .is_err());
         assert_eq!(fail_passes, 1);
 
+        let spec1 = flow::FlowSolverSpec::from_legacy(6, 1).unwrap();
         let mut flags = Vec::new();
-        ab3_steps_cached(vec![0.0], 6, 1, &mut |_, _, allow| { flags.push(allow); Ok(vec![0.0]) }).unwrap();
+        flow::solve_standalone_ab3_spec(vec![0.0], &spec1, |_, _, allow, _| {
+            flags.push(allow);
+            Ok(vec![0.0])
+        })
+        .unwrap();
         assert_eq!(flags, vec![false, false, false, false, true, false, false]);
 
         // Step bounds fail fast before allocation.
         for mode in 0..=4 {
-            assert!(ab3_steps_cached(vec![0.0], 0, mode, &mut |_, _, _| Ok(vec![0.0])).is_err());
-            assert!(ab3_steps_cached(vec![0.0], flow::MAX_DIT_STEPS + 1, mode, &mut |_, _, _| Ok(vec![0.0])).is_err());
-            assert!(ab3_steps_cached(vec![0.0], usize::MAX, mode, &mut |_, _, _| Ok(vec![0.0])).is_err());
+            assert!(flow::FlowSolverSpec::from_legacy(0, mode).is_err());
+            assert!(flow::FlowSolverSpec::from_legacy(flow::MAX_DIT_STEPS + 1, mode).is_err());
+            assert!(flow::FlowSolverSpec::from_legacy(usize::MAX, mode).is_err());
         }
 
         // dit_cache=3: power grid, no step-0 RK2 midpoint, exact `steps` NFE calls.
+        let spec3 = flow::FlowSolverSpec::from_legacy(5, 3).unwrap();
         let mut p3_calls = Vec::new();
-        let y3 = ab3_steps_cached(vec![1.0, -1.0], 5, 3, &mut |_, t, allow| {
-            p3_calls.push((t, allow));
+        let y3 = flow::solve_standalone_ab3_spec(vec![1.0, -1.0], &spec3, |_, t, allow, record| {
+            p3_calls.push((t, allow, record));
             Ok(vec![0.25, -0.5])
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(p3_calls.len(), 5);
-        assert!(p3_calls.iter().all(|&(_, allow)| !allow));
+        assert!(p3_calls.iter().all(|&(_, allow, record)| !allow && !record));
         assert!((y3[0] - 0.75).abs() < 1e-5 && (y3[1] + 0.5).abs() < 1e-5);
 
-        let y3_lin = ab3_steps_cached(vec![1.0], 6, 3, &mut |_, t, _| Ok(vec![2.0 * (1.0 - t)])).unwrap();
+        let spec3_6 = flow::FlowSolverSpec::from_legacy(6, 3).unwrap();
+        let y3_lin = flow::solve_standalone_ab3_spec(vec![1.0], &spec3_6, |_, t, _, _| {
+            Ok(vec![2.0 * (1.0 - t)])
+        })
+        .unwrap();
         assert!(y3_lin[0].abs() < 0.08, "got {}", y3_lin[0]);
 
-        // dit_cache=4: power grid + damped TaylorSeer cache skips dit0/dit1 only at step 2 when steps >= 4.
-        let mut taylor = flow::TaylorSeerCache::new();
+        // dit_cache=4: power grid + FlowResidualCache skips dit0/dit1 at step 2 and releases early.
+        let spec4_ts = flow::FlowSolverSpec::from_legacy(5, 4).unwrap();
+        let mut cache = flow::FlowResidualCache::new(&spec4_ts.cache);
         let (mut d0_calls, mut d1_calls, mut tail_calls, mut skip_flags) = (0usize, 0usize, 0usize, Vec::new());
-        let y4 = ab3_steps_cached(vec![1.0, 2.0], 5, 4, &mut |inp, t, allow| {
-            skip_flags.push(allow);
+        let y4 = flow::solve_standalone_ab3_spec(vec![1.0, 2.0], &spec4_ts, |inp, t, allow, record| {
+            skip_flags.push((allow, record));
             tail_calls += 1;
-            let (_h0, h1) = taylor.eval_dit01(
+            let (h1, _reused) = cache.eval_dit01(
                 inp,
                 t,
                 allow,
+                record,
                 |x| { d0_calls += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
                 |x| { d1_calls += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
             )?;
+            if !record {
+                assert!(cache.is_empty(), "residual buffers must be cleared once record=false");
+            }
             Ok(vec![h1[0] * 0.0 + 0.5, h1[1] * 0.0 - 0.25])
-        }).unwrap();
-        assert_eq!(skip_flags, vec![false, false, true, false, false]);
+        })
+        .unwrap();
+        assert_eq!(
+            skip_flags,
+            vec![(false, true), (false, true), (true, false), (false, false), (false, false)]
+        );
         assert_eq!((d0_calls, d1_calls, tail_calls), (4, 4, 5));
+        assert!(cache.is_empty());
         assert!((y4[0] - 0.5).abs() < 1e-5 && (y4[1] - 2.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn parse_args_supports_quality_profile_flag() {
+        let a = parse_args(&[
+            "flow".into(),
+            "--quality-profile".into(),
+            "fast".into(),
+            "--dit-steps".into(),
+            "7".into(),
+        ])
+        .unwrap();
+        assert_eq!(a.quality_profile, Some(flow::QualityProfile::Fast));
+        assert_eq!(a.dit_steps, Some(7));
+        assert!(parse_args(&["flow".into(), "--quality-profile".into(), "ultra".into()]).is_err());
     }
 
     #[test]

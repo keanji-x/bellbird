@@ -50,6 +50,7 @@ pub struct MusicProgress { pub stage: MusicStage, pub current: usize, pub total:
 #[derive(Debug, Clone)]
 pub struct MusicRequest {
     pub prompt: SongPrompt, pub seed: u64, pub sample_params: SampleParams,
+    pub quality_profile: Option<flow::QualityProfile>,
     pub dit_steps: Option<usize>, pub dit_cache: Option<u32>, pub loop_depth: Option<usize>,
     pub initial_reference_latents: Option<Vec<f32>>,
 }
@@ -153,9 +154,12 @@ impl AceMusicPipeline {
 
     fn effective_config(&self, req: &MusicRequest) -> Result<AceConfig, TtsError> {
         let mut cfg = self.cfg.clone();
-        if let Some(s) = req.dit_steps { cfg.dit_steps = s; }
-        if let Some(c) = req.dit_cache { cfg.dit_cache = c; }
-        if let Some(d) = req.loop_depth { cfg.loop_depth = d; }
+        cfg.apply_profile_and_overrides(
+            req.quality_profile,
+            req.loop_depth,
+            req.dit_steps,
+            req.dit_cache,
+        )?;
         cfg.verify_against_assets(&self.assets)?;
         Ok(cfg)
     }

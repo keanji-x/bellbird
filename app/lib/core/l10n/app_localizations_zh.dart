@@ -1277,13 +1277,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => '极限';
 
   @override
-  String get radioTuneRenderTurboLabel => '极速 6 步';
+  String get radioTuneRenderTurboLabel => '极速';
 
   @override
-  String get radioTuneRenderStudioLabel => '无损 16 步';
+  String get radioTuneRenderStudioLabel => '无损';
 
   @override
-  String get radioTuneRenderModeHint => '极限最快 · 极速均衡 · 无损完整 16 步 DiT';
+  String get radioTuneRenderModeHint => '极限最快 · 极速均衡 · 无损最高音质';
 
   @override
   String get radioTuneFastStartLabel => '首段快开（5s）';

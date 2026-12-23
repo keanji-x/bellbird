@@ -114,21 +114,16 @@ class RadioPreset {
   }
 }
 
-/// DiT/LM render profile mapping to `MusicRequestParams` (`loop_depth` / `dit_steps` / `dit_cache`).
+/// Semantic quality profile forwarded to `MusicRequestParams` (`quality_profile`).
+/// Model-specific solver & caching hyperparameters live in the bundle manifest.
 enum MusicRenderMode {
-  extreme(loopDepth: 1, ditSteps: 5, ditCache: 4),
-  turbo(loopDepth: 2, ditSteps: 6, ditCache: 3),
-  studio(loopDepth: 2, ditSteps: 15, ditCache: 0);
+  extreme('fast'),
+  turbo('balanced'),
+  studio('studio');
 
-  const MusicRenderMode({
-    required this.loopDepth,
-    required this.ditSteps,
-    required this.ditCache,
-  });
+  const MusicRenderMode(this.qualityProfile);
 
-  final int loopDepth;
-  final int ditSteps;
-  final int ditCache;
+  final String qualityProfile;
 }
 
 /// Default segment length aligned to exact 3x256f DiT windows (256+224+224 = 704f)
@@ -218,9 +213,7 @@ class MusicTuneConfig {
       'caption': effectiveCaption,
       'lyrics': effectiveLyrics,
       'duration_secs': reqDuration,
-      'loop_depth': renderMode.loopDepth,
-      'dit_steps': renderMode.ditSteps,
-      'dit_cache': renderMode.ditCache,
+      'quality_profile': renderMode.qualityProfile,
       'bpm': effectiveBpm,
       'keyscale': effectiveKeyscale,
       'timesignature': preset.timesignature,

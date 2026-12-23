@@ -716,6 +716,7 @@ mod tests {
             dit_seq: 10, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0, tokens: 2,
             varlen: false, prompt_max: 0, lyrics_max: 0, text_budget: 0, dit_masked: false, front_split: false,
             flat_layout: false, model_fp: None, dspark: None, short_dit: None,
+            render_profiles: crate::RenderProfiles::default(), solver_override: None,
         };
         let cw = cfg.ctrl_width().unwrap();
         for id in shard_ids() {

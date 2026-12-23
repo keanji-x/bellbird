@@ -141,6 +141,8 @@ fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw()
             dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
             dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
             short_dit: None,
+        render_profiles: crate::RenderProfiles::default(),
+        solver_override: None,
         };
         write_dspark_audits(&tmp.0, &cfg, write_has_v8);
         let state = Arc::new(Mutex::new(TraceState::default()));
@@ -196,6 +198,8 @@ fn verify_block_into_reuses_buffers_across_rounds() {
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None,
+        render_profiles: crate::RenderProfiles::default(),
+        solver_override: None,
     };
     write_dspark_audits(&tmp.0, &cfg, true);
     let state = Arc::new(Mutex::new(TraceState::default()));
@@ -282,6 +286,8 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None,
+        render_profiles: crate::RenderProfiles::default(),
+        solver_override: None,
     };
     write_dspark_audits(&tmp.0, &cfg, true);
     let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
@@ -561,6 +567,8 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
             dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
             dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
             short_dit: None,
+        render_profiles: crate::RenderProfiles::default(),
+        solver_override: None,
         };
         write_dspark_audits(&tmp.0, &cfg, true);
         let sim = Arc::new(Mutex::new(StatefulSim::default()));
@@ -735,6 +743,8 @@ fn prefix_prefill_cache_rejects_different_flash_instance() {
         dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
         short_dit: None,
+        render_profiles: crate::RenderProfiles::default(),
+        solver_override: None,
     };
     write_dspark_audits(&tmp.0, &cfg, true);
     let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
