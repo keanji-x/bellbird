@@ -116,72 +116,15 @@ fn copy_tap_rows(taps: &mut [f32], src: &[f32], slot: usize, n: usize) {
 }
 
 /// Exact FP32 RMSNorm (`weight + 1.0`, `eps = 1e-6`, matching `music::rms_norm_dot_pair`).
+///
+/// Validates dimensions and delegates to L0 `voice_hal::ops::rmsnorm_batch_plus_one_f64acc`.
 pub fn rms_norm_rows(src: &[f32], weight: &[f32], dst: &mut [f32]) -> Result<(), TtsError> {
     let w = weight.len();
     if w == 0 || !src.len().is_multiple_of(w) || dst.len() != src.len() {
         return Err(invalid("rms_norm_rows dimension mismatch"));
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: baseline ARMv8.0-A NEON unconditionally provides float64x2_t and f32<->f64 cvt.
-        unsafe {
-            use core::arch::aarch64::*;
-            let ones = vdupq_n_f64(1.0);
-            for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
-                let mut acc0 = vdupq_n_f64(0.0);
-                let mut acc1 = vdupq_n_f64(0.0);
-                let mut i = 0usize;
-                let xp = x.as_ptr();
-                while i + 4 <= w {
-                    let xv = vld1q_f32(xp.add(i));
-                    let d0 = vcvt_f64_f32(vget_low_f32(xv));
-                    let d1 = vcvt_high_f64_f32(xv);
-                    acc0 = vaddq_f64(acc0, vmulq_f64(d0, d0));
-                    acc1 = vaddq_f64(acc1, vmulq_f64(d1, d1));
-                    i += 4;
-                }
-                let mut sum_sq = vaddvq_f64(vaddq_f64(acc0, acc1));
-                while i < w {
-                    let v = x[i] as f64;
-                    sum_sq += v * v;
-                    i += 1;
-                }
-                let inv_rms = vdupq_n_f64((sum_sq / (w as f64) + 1e-6_f64).sqrt().recip());
-                let inv_rms_s = vgetq_lane_f64(inv_rms, 0);
-                let wp = weight.as_ptr();
-                let yp = y.as_mut_ptr();
-                let mut j = 0usize;
-                while j + 4 <= w {
-                    let xv = vld1q_f32(xp.add(j));
-                    let wv = vld1q_f32(wp.add(j));
-                    let x0 = vcvt_f64_f32(vget_low_f32(xv));
-                    let x1 = vcvt_high_f64_f32(xv);
-                    let w0 = vaddq_f64(vcvt_f64_f32(vget_low_f32(wv)), ones);
-                    let w1 = vaddq_f64(vcvt_high_f64_f32(wv), ones);
-                    let o0 = vcvt_f32_f64(vmulq_f64(vmulq_f64(x0, inv_rms), w0));
-                    let o1 = vcvt_f32_f64(vmulq_f64(vmulq_f64(x1, inv_rms), w1));
-                    vst1q_f32(yp.add(j), vcombine_f32(o0, o1));
-                    j += 4;
-                }
-                while j < w {
-                    y[j] = ((x[j] as f64) * inv_rms_s * ((weight[j] as f64) + 1.0)) as f32;
-                    j += 1;
-                }
-            }
-        }
-        return Ok(());
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
-            let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
-            let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
-            for i in 0..w {
-                y[i] = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
-            }
-        }
-        Ok(())
-    }
+    voice_hal::ops::rmsnorm_batch_plus_one_f64acc(src, weight, 1e-6_f64, dst);
+    Ok(())
 }
 
 fn fill_loop_initial(assets: &AceAssets, pos: usize, dst: &mut [f32]) -> Result<(), TtsError> {

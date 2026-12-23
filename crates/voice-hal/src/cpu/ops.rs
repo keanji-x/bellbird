@@ -1041,6 +1041,213 @@ pub fn snake_beta_inplace_time_major(
     });
 }
 
+/// Exact FP32 orthogonal loop injection over `rows` contiguous rows of length `width`,
+/// using FP64 dot-product accumulation (and baseline ARMv8.0-A NEON on `aarch64`).
+///
+/// For each row `(s, u)`:
+/// - `s[i] *= decay[i]`
+/// - `max_abs = max(0.01, max_i |u[i]|)`, `inv = 1.0 / max_abs`
+/// - `num = sum_i s[i] * (u[i] * inv)`, `den = sum_i (u[i] * inv)^2` (accumulated in FP64)
+/// - `eps = (0.001f32 * inv) as f64`, `factor = (num / (den + eps * eps)) as f32`
+/// - `s[i] = (s[i] - u[i] * inv * factor) + u[i]`
+pub fn ortho_inject_rows(
+    state: &mut [f32],
+    update: &[f32],
+    decay: &[f32],
+    width: usize,
+    rows: usize,
+) {
+    assert!(
+        decay.len() >= width,
+        "ortho_inject_rows decay shorter than width"
+    );
+    let total = elements(rows, width);
+    assert!(
+        state.len() >= total,
+        "ortho_inject_rows state shorter than rows * width"
+    );
+    assert!(
+        update.len() >= total,
+        "ortho_inject_rows update shorter than rows * width"
+    );
+    if rows == 0 || width == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: baseline ARMv8.0-A NEON unconditionally provides float32x4_t / float64x2_t,
+    // and assertions above guarantee `state`, `update`, and `decay` cover all indexed lanes.
+    unsafe {
+        use std::arch::aarch64::*;
+        for r in 0..rows {
+            let s = &mut state[r * width..(r + 1) * width];
+            let u = &update[r * width..(r + 1) * width];
+            let sp = s.as_mut_ptr();
+            let up = u.as_ptr();
+            let dp = decay.as_ptr();
+            let mut max_v = vdupq_n_f32(0.01f32);
+            let mut i = 0usize;
+            while i + 4 <= width {
+                let sv = vmulq_f32(vld1q_f32(sp.add(i)), vld1q_f32(dp.add(i)));
+                vst1q_f32(sp.add(i), sv);
+                let uv = vabsq_f32(vld1q_f32(up.add(i)));
+                max_v = vmaxnmq_f32(max_v, uv);
+                i += 4;
+            }
+            let mut max_abs = vmaxnmvq_f32(max_v);
+            while i < width {
+                let sv = *sp.add(i) * *dp.add(i);
+                *sp.add(i) = sv;
+                max_abs = max_abs.max((*up.add(i)).abs());
+                i += 1;
+            }
+            let inv = 1.0f32 / max_abs;
+            let inv_v = vdupq_n_f32(inv);
+            let mut num0 = vdupq_n_f64(0.0);
+            let mut num1 = vdupq_n_f64(0.0);
+            let mut den0 = vdupq_n_f64(0.0);
+            let mut den1 = vdupq_n_f64(0.0);
+            i = 0;
+            while i + 4 <= width {
+                let sv = vld1q_f32(sp.add(i));
+                let scv = vmulq_f32(vld1q_f32(up.add(i)), inv_v);
+                let s0 = vcvt_f64_f32(vget_low_f32(sv));
+                let s1 = vcvt_high_f64_f32(sv);
+                let c0 = vcvt_f64_f32(vget_low_f32(scv));
+                let c1 = vcvt_high_f64_f32(scv);
+                num0 = vaddq_f64(num0, vmulq_f64(s0, c0));
+                num1 = vaddq_f64(num1, vmulq_f64(s1, c1));
+                den0 = vaddq_f64(den0, vmulq_f64(c0, c0));
+                den1 = vaddq_f64(den1, vmulq_f64(c1, c1));
+                i += 4;
+            }
+            let mut num = vaddvq_f64(vaddq_f64(num0, num1));
+            let mut den = vaddvq_f64(vaddq_f64(den0, den1));
+            while i < width {
+                let sc = (*up.add(i) * inv) as f64;
+                num += (*sp.add(i) as f64) * sc;
+                den += sc * sc;
+                i += 1;
+            }
+            let eps = (0.001f32 * inv) as f64;
+            let factor = (num / (den + eps * eps)) as f32;
+            let factor_v = vdupq_n_f32(factor);
+            i = 0;
+            while i + 4 <= width {
+                let sv = vld1q_f32(sp.add(i));
+                let uv = vld1q_f32(up.add(i));
+                let proj = vmulq_f32(vmulq_f32(uv, inv_v), factor_v);
+                vst1q_f32(sp.add(i), vaddq_f32(vsubq_f32(sv, proj), uv));
+                i += 4;
+            }
+            while i < width {
+                let u_i = *up.add(i);
+                *sp.add(i) = (*sp.add(i) - u_i * inv * factor) + u_i;
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for r in 0..rows {
+            let s = &mut state[r * width..(r + 1) * width];
+            let u = &update[r * width..(r + 1) * width];
+            let mut max_abs = 0.01f32;
+            for i in 0..width {
+                s[i] *= decay[i];
+                max_abs = max_abs.max(u[i].abs());
+            }
+            let inv = 1.0f32 / max_abs;
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for i in 0..width {
+                let sc = (u[i] * inv) as f64;
+                num += (s[i] as f64) * sc;
+                den += sc * sc;
+            }
+            let eps = (0.001f32 * inv) as f64;
+            let factor = (num / (den + eps * eps)) as f32;
+            for i in 0..width {
+                s[i] = (s[i] - u[i] * inv * factor) + u[i];
+            }
+        }
+    }
+}
+
+/// Batched exact FP32 RMSNorm with `(weight + 1.0)` scaling and FP64 variance accumulation
+/// (and baseline ARMv8.0-A NEON on `aarch64`):
+/// `dst[r, i] = ((src[r, i] as f64) * (mean(src[r]^2) + eps).sqrt().recip() * ((weight[i] as f64) + 1.0)) as f32`.
+pub fn rmsnorm_batch_plus_one_f64acc(src: &[f32], weight: &[f32], eps: f64, dst: &mut [f32]) {
+    let w = weight.len();
+    assert!(
+        w > 0 && src.len().is_multiple_of(w) && dst.len() == src.len(),
+        "rmsnorm_batch_plus_one_f64acc dimension mismatch"
+    );
+    if src.is_empty() {
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: baseline ARMv8.0-A NEON unconditionally provides float64x2_t and f32<->f64 cvt,
+    // and assertions above guarantee `src`, `dst`, and `weight` match chunk width `w`.
+    unsafe {
+        use std::arch::aarch64::*;
+        let ones = vdupq_n_f64(1.0);
+        for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            let mut acc0 = vdupq_n_f64(0.0);
+            let mut acc1 = vdupq_n_f64(0.0);
+            let mut i = 0usize;
+            let xp = x.as_ptr();
+            while i + 4 <= w {
+                let xv = vld1q_f32(xp.add(i));
+                let d0 = vcvt_f64_f32(vget_low_f32(xv));
+                let d1 = vcvt_high_f64_f32(xv);
+                acc0 = vaddq_f64(acc0, vmulq_f64(d0, d0));
+                acc1 = vaddq_f64(acc1, vmulq_f64(d1, d1));
+                i += 4;
+            }
+            let mut sum_sq = vaddvq_f64(vaddq_f64(acc0, acc1));
+            while i < w {
+                let v = *xp.add(i) as f64;
+                sum_sq += v * v;
+                i += 1;
+            }
+            let inv_rms = vdupq_n_f64((sum_sq / (w as f64) + eps).sqrt().recip());
+            let inv_rms_s = vgetq_lane_f64(inv_rms, 0);
+            let wp = weight.as_ptr();
+            let yp = y.as_mut_ptr();
+            let mut j = 0usize;
+            while j + 4 <= w {
+                let xv = vld1q_f32(xp.add(j));
+                let wv = vld1q_f32(wp.add(j));
+                let x0 = vcvt_f64_f32(vget_low_f32(xv));
+                let x1 = vcvt_high_f64_f32(xv);
+                let w0 = vaddq_f64(vcvt_f64_f32(vget_low_f32(wv)), ones);
+                let w1 = vaddq_f64(vcvt_high_f64_f32(wv), ones);
+                let o0 = vcvt_f32_f64(vmulq_f64(vmulq_f64(x0, inv_rms), w0));
+                let o1 = vcvt_f32_f64(vmulq_f64(vmulq_f64(x1, inv_rms), w1));
+                vst1q_f32(yp.add(j), vcombine_f32(o0, o1));
+                j += 4;
+            }
+            while j < w {
+                *yp.add(j) = ((*xp.add(j) as f64) * inv_rms_s * ((*wp.add(j) as f64) + 1.0)) as f32;
+                j += 1;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
+            let inv_rms = (mean_sq + eps).sqrt().recip();
+            for i in 0..w {
+                y[i] = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,5 +1708,191 @@ mod tests {
     fn reject_overwide_w8a8_dot() {
         let pool = ClusterThreadPool::with_cores(crate::ClusterRole::PerfSteady, vec![0]);
         sgemm_nt_w8a8(&pool, 1, 8, 131072, &[], &[], &[], &[], None, &mut [0.; 8], 8, 0.);
+    }
+
+    #[test]
+    fn ortho_inject_rows_matches_scalar_reference_across_widths_and_edge_cases() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut seed = 0x9988_7766_5544_3322u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 4.0
+        };
+
+        // Early return for zero rows (with valid decay) / zero width.
+        let mut untouched = [42.0f32; 4];
+        ortho_inject_rows(&mut untouched, &[], &[1.0; 4], 4, 0);
+        ortho_inject_rows(&mut untouched, &[], &[], 0, 3);
+        assert_eq!(untouched, [42.0f32; 4]);
+
+        for &width in &[1usize, 3, 7, 16, 1024] {
+            for &rows in &[1usize, 3] {
+                let len = rows * width;
+                let mut got: Vec<f32> = (0..len).map(|_| rnd()).collect();
+                let mut expected = got.clone();
+                let update: Vec<f32> = (0..len).map(|_| rnd()).collect();
+                let decay: Vec<f32> = (0..width)
+                    .map(|i| 0.5 + 0.5 * ((i % 17) as f32 / 17.0))
+                    .collect();
+
+                ortho_inject_rows(&mut got, &update, &decay, width, rows);
+
+                for r in 0..rows {
+                    let s = &mut expected[r * width..(r + 1) * width];
+                    let u = &update[r * width..(r + 1) * width];
+                    let mut max_abs = 0.01f32;
+                    for i in 0..width {
+                        s[i] *= decay[i];
+                        max_abs = max_abs.max(u[i].abs());
+                    }
+                    let inv = 1.0f32 / max_abs;
+                    let (mut num, mut den) = (0.0f64, 0.0f64);
+                    for i in 0..width {
+                        let sc = (u[i] * inv) as f64;
+                        num += (s[i] as f64) * sc;
+                        den += sc * sc;
+                    }
+                    let eps = (0.001f32 * inv) as f64;
+                    let factor = (num / (den + eps * eps)) as f32;
+                    for i in 0..width {
+                        s[i] = (s[i] - u[i] * inv * factor) + u[i];
+                    }
+                }
+                for (idx, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                    assert!(
+                        g.is_finite() && (g - e).abs() <= 1e-6,
+                        "ortho_inject_rows width={width} rows={rows} idx={idx} got={g} exp={e}"
+                    );
+                }
+            }
+        }
+
+        // Tiny values, zero update, and negative state/update.
+        let mut s_zero = vec![-2.5f32, 3.0, -1.0e-5, 0.0, 1.5, -0.5, 4.0];
+        let s_zero_decay = vec![0.9f32, 0.8, 1.0, 0.5, 0.7, 0.6, 0.4];
+        let s_zero_expected: Vec<f32> = s_zero
+            .iter()
+            .zip(&s_zero_decay)
+            .map(|(a, d)| a * d)
+            .collect();
+        ortho_inject_rows(&mut s_zero, &[0.0f32; 7], &s_zero_decay, 7, 1);
+        for (i, (&g, &e)) in s_zero.iter().zip(&s_zero_expected).enumerate() {
+            assert!(
+                g.is_finite() && (g - e).abs() <= 1e-6,
+                "zero update i={i} got={g} exp={e}"
+            );
+        }
+
+        // Very small update triggers the 0.01 floor in max_abs.
+        let mut s_tiny = vec![1.0f32, -2.0, 0.5];
+        let u_tiny = vec![1.0e-5f32, -2.0e-5, 0.5e-5];
+        let d_tiny = vec![1.0f32; 3];
+        let mut s_tiny_ref = s_tiny.clone();
+        ortho_inject_rows(&mut s_tiny, &u_tiny, &d_tiny, 3, 1);
+        let inv = 1.0f32 / 0.01f32;
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for i in 0..3 {
+            let sc = (u_tiny[i] * inv) as f64;
+            num += (s_tiny_ref[i] as f64) * sc;
+            den += sc * sc;
+        }
+        let eps = (0.001f32 * inv) as f64;
+        let factor = (num / (den + eps * eps)) as f32;
+        for i in 0..3 {
+            s_tiny_ref[i] = (s_tiny_ref[i] - u_tiny[i] * inv * factor) + u_tiny[i];
+            assert!(
+                s_tiny[i].is_finite() && (s_tiny[i] - s_tiny_ref[i]).abs() <= 1e-6,
+                "tiny update i={i} got={} exp={}",
+                s_tiny[i],
+                s_tiny_ref[i]
+            );
+        }
+
+        // Strict bounds checks.
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ortho_inject_rows(&mut [0.0; 3], &[0.0; 4], &[1.0; 4], 4, 1);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ortho_inject_rows(&mut [0.0; 4], &[0.0; 3], &[1.0; 4], 4, 1);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ortho_inject_rows(&mut [0.0; 4], &[0.0; 4], &[1.0; 3], 4, 1);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ortho_inject_rows(&mut [], &[], &[1.0; 3], 4, 0);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ortho_inject_rows(&mut [0.0; 4], &[0.0; 4], &[1.0; 4], usize::MAX, 2);
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn rmsnorm_batch_plus_one_f64acc_matches_scalar_reference_across_widths() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut seed = 0x1357_2468_9abc_def0u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 6.0
+        };
+
+        // Empty batch returns cleanly when width > 0.
+        rmsnorm_batch_plus_one_f64acc(&[], &[0.5, -0.25], 1e-6_f64, &mut []);
+
+        for &width in &[1usize, 3, 7, 16, 1024] {
+            for &rows in &[1usize, 3] {
+                let src: Vec<f32> = (0..rows * width).map(|_| rnd()).collect();
+                let weight: Vec<f32> = (0..width).map(|_| rnd() * 0.5).collect();
+                let mut got = vec![0.0f32; rows * width];
+                let eps = 1e-6_f64;
+                rmsnorm_batch_plus_one_f64acc(&src, &weight, eps, &mut got);
+
+                for (r, (x, y)) in src.chunks_exact(width).zip(got.chunks_exact(width)).enumerate() {
+                    let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (width as f64);
+                    let inv_rms = (mean_sq + eps).sqrt().recip();
+                    for i in 0..width {
+                        let exp = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
+                        assert!(
+                            (y[i] - exp).abs() <= 1e-6 + 1e-6 * exp.abs(),
+                            "width={width} rows={rows} r={r} i={i} got={} exp={exp}",
+                            y[i]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Tiny / zero / negative inputs.
+        let src_edge = vec![0.0f32, 0.0, 0.0, -1.0e-5, 2.0e-5, -3.0e-5];
+        let w_edge = vec![-0.5f32, 0.0, 1.5];
+        let mut dst_edge = vec![9.0f32; 6];
+        rmsnorm_batch_plus_one_f64acc(&src_edge, &w_edge, 1e-6_f64, &mut dst_edge);
+        assert_eq!(&dst_edge[..3], &[0.0f32; 3]);
+        let mean_sq = src_edge[3..].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / 3.0;
+        let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
+        for i in 0..3 {
+            let exp = ((src_edge[3 + i] as f64) * inv_rms * ((w_edge[i] as f64) + 1.0)) as f32;
+            assert!((dst_edge[3 + i] - exp).abs() <= 1e-6);
+        }
+
+        // Strict dimension assertions.
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            rmsnorm_batch_plus_one_f64acc(&[], &[], 1e-6_f64, &mut []);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            rmsnorm_batch_plus_one_f64acc(&[1.0, 2.0], &[0.0, 0.0, 0.0], 1e-6_f64, &mut [0.0, 0.0]);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            rmsnorm_batch_plus_one_f64acc(&[1.0, 2.0], &[0.0, 0.0], 1e-6_f64, &mut [0.0]);
+        }))
+        .is_err());
     }
 }

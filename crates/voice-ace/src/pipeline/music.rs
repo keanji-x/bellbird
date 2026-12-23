@@ -68,92 +68,9 @@ pub fn control_rows_direct(start: usize, n: usize, capacity: usize, ctrl_w: usiz
 
 /// Exact FP32 orthogonal loop injection on CPU (avoids extra FastRPC roundtrips per token).
 ///
-/// Uses baseline ARMv8.0-A NEON with FP64 dot-product accumulation on `aarch64`.
+/// Delegates to L0 `voice_hal::ops::ortho_inject_rows`.
 pub fn ortho_inject_cpu(state: &mut [f32], update: &[f32], decay: &[f32], rows: usize) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        assert!(decay.len() >= LM_WIDTH, "ortho_inject_cpu decay shorter than LM_WIDTH");
-        const { assert!(LM_WIDTH.is_multiple_of(4)); }
-        // SAFETY: baseline ARMv8.0-A NEON unconditionally provides float32x4_t / float64x2_t.
-        unsafe {
-            use core::arch::aarch64::*;
-            for r in 0..rows {
-                let s = &mut state[r * LM_WIDTH..(r + 1) * LM_WIDTH];
-                let u = &update[r * LM_WIDTH..(r + 1) * LM_WIDTH];
-                let sp = s.as_mut_ptr();
-                let up = u.as_ptr();
-                let dp = decay.as_ptr();
-                let mut max_v = vdupq_n_f32(0.01f32);
-                let mut i = 0usize;
-                while i < LM_WIDTH {
-                    let sv = vmulq_f32(vld1q_f32(sp.add(i)), vld1q_f32(dp.add(i)));
-                    vst1q_f32(sp.add(i), sv);
-                    let uv = vabsq_f32(vld1q_f32(up.add(i)));
-                    max_v = vmaxnmq_f32(max_v, uv);
-                    i += 4;
-                }
-                let max_abs = vmaxnmvq_f32(max_v);
-                let inv = 1.0f32 / max_abs;
-                let inv_v = vdupq_n_f32(inv);
-                let mut num0 = vdupq_n_f64(0.0);
-                let mut num1 = vdupq_n_f64(0.0);
-                let mut den0 = vdupq_n_f64(0.0);
-                let mut den1 = vdupq_n_f64(0.0);
-                i = 0;
-                while i < LM_WIDTH {
-                    let sv = vld1q_f32(sp.add(i));
-                    let scv = vmulq_f32(vld1q_f32(up.add(i)), inv_v);
-                    let s0 = vcvt_f64_f32(vget_low_f32(sv));
-                    let s1 = vcvt_high_f64_f32(sv);
-                    let c0 = vcvt_f64_f32(vget_low_f32(scv));
-                    let c1 = vcvt_high_f64_f32(scv);
-                    num0 = vaddq_f64(num0, vmulq_f64(s0, c0));
-                    num1 = vaddq_f64(num1, vmulq_f64(s1, c1));
-                    den0 = vaddq_f64(den0, vmulq_f64(c0, c0));
-                    den1 = vaddq_f64(den1, vmulq_f64(c1, c1));
-                    i += 4;
-                }
-                let num = vaddvq_f64(vaddq_f64(num0, num1));
-                let den = vaddvq_f64(vaddq_f64(den0, den1));
-                let eps = (0.001f32 * inv) as f64;
-                let factor = (num / (den + eps * eps)) as f32;
-                let factor_v = vdupq_n_f32(factor);
-                i = 0;
-                while i < LM_WIDTH {
-                    let sv = vld1q_f32(sp.add(i));
-                    let uv = vld1q_f32(up.add(i));
-                    let proj = vmulq_f32(vmulq_f32(uv, inv_v), factor_v);
-                    vst1q_f32(sp.add(i), vaddq_f32(vsubq_f32(sv, proj), uv));
-                    i += 4;
-                }
-            }
-        }
-        return;
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for r in 0..rows {
-            let s = &mut state[r * LM_WIDTH..(r + 1) * LM_WIDTH];
-            let u = &update[r * LM_WIDTH..(r + 1) * LM_WIDTH];
-            let mut max_abs = 0.01f32;
-            for i in 0..LM_WIDTH {
-                s[i] *= decay[i];
-                max_abs = max_abs.max(u[i].abs());
-            }
-            let inv = 1.0 / max_abs;
-            let (mut num, mut den) = (0.0f64, 0.0f64);
-            for i in 0..LM_WIDTH {
-                let sc = (u[i] * inv) as f64;
-                num += (s[i] as f64) * sc;
-                den += sc * sc;
-            }
-            let eps = (0.001 * inv) as f64;
-            let factor = (num / (den + eps * eps)) as f32;
-            for i in 0..LM_WIDTH {
-                s[i] = (s[i] - u[i] * inv * factor) + u[i];
-            }
-        }
-    }
+    voice_hal::ops::ortho_inject_rows(state, update, decay, LM_WIDTH, rows);
 }
 
 /// Sampling parameters for the Music LM head.
