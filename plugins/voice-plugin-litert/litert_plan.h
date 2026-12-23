@@ -6,7 +6,12 @@
 #include "../voice-plugin-qnn/cache_identity.h"
 #include "voice_accel_plugin.h"
 
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -453,16 +458,93 @@ struct ScopedFd {
     ScopedFd& operator=(const ScopedFd&) = delete;
 };
 
-// Read a regular non-symlink file strictly ONCE via O_NOFOLLOW into `out_bytes` (bounded).
-// Eliminates TOCTOU between SHA-256 verification and model loading.
-inline bool read_regular_file_bytes_nofollow(
-    const std::string&    path,
-    size_t                max_bytes,
-    std::vector<uint8_t>* out_bytes,
-    std::string*          err_out
+class MappedFile;
+
+inline bool map_regular_file_nofollow(
+    const std::string& path,
+    size_t             max_bytes,
+    MappedFile*        out_map,
+    std::string*       err_out
+);
+
+// Minimal move-only RAII wrapper for a read-only private file mapping (`PROT_READ | MAP_PRIVATE`).
+// Keeps the kernel inode pinned after the source fd is closed so unlinking the path never raises
+// SIGBUS, and lets callers drop clean file-backed page-cache RSS via `advise_dontneed()` while
+// preserving the virtual address range for LiteRT's `LiteRtModel` lifetime contract.
+class MappedFile {
+public:
+    MappedFile() noexcept = default;
+    ~MappedFile() noexcept { reset(); }
+
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    MappedFile(MappedFile&& other) noexcept
+        : data_(other.data_), size_(other.size_) {
+        other.data_ = nullptr;
+        other.size_ = 0u;
+    }
+
+    MappedFile& operator=(MappedFile&& other) noexcept {
+        if (this != &other) {
+            reset();
+            data_ = other.data_;
+            size_ = other.size_;
+            other.data_ = nullptr;
+            other.size_ = 0u;
+        }
+        return *this;
+    }
+
+    const uint8_t* data() const noexcept { return data_; }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return data_ == nullptr || size_ == 0u; }
+    explicit operator bool() const noexcept { return data_ != nullptr && size_ > 0u; }
+
+    void reset() noexcept {
+        if (data_ != nullptr && size_ > 0u) {
+            ::munmap(const_cast<uint8_t*>(data_), size_);
+        }
+        data_ = nullptr;
+        size_ = 0u;
+    }
+
+    void advise_dontneed() const noexcept {
+        if (data_ != nullptr && size_ > 0u) {
+            (void)::madvise(const_cast<uint8_t*>(data_), size_, MADV_DONTNEED);
+        }
+    }
+
+private:
+    MappedFile(const uint8_t* data, size_t size) noexcept
+        : data_(data), size_(size) {}
+
+    friend bool map_regular_file_nofollow(
+        const std::string& path,
+        size_t             max_bytes,
+        MappedFile*        out_map,
+        std::string*       err_out
+    );
+
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0u;
+};
+
+// Map a regular non-symlink file read-only via O_NOFOLLOW + MAP_PRIVATE (bounded).
+// Closes the fd immediately after mmap succeeds; the kernel retains an inode reference until
+// `munmap`, eliminating TOCTOU between SHA-256 verification and model loading without pinning
+// anonymous heap memory.
+inline bool map_regular_file_nofollow(
+    const std::string& path,
+    size_t             max_bytes,
+    MappedFile*        out_map,
+    std::string*       err_out
 ) {
-    if (out_bytes == nullptr) return false;
-    out_bytes->clear();
+    if (out_map == nullptr) {
+        if (err_out) *err_out = "map_regular_file_nofollow: NULL out_map";
+        return false;
+    }
+    out_map->reset();
     struct stat st {};
     ScopedFd fd(voice_qnn::open_regular_nofollow(path, &st));
     if (fd.fd < 0) {
@@ -474,36 +556,37 @@ inline bool read_regular_file_bytes_nofollow(
         return false;
     }
     const size_t expected = static_cast<size_t>(st.st_size);
-    std::vector<uint8_t> buf(expected);
-    size_t got_total = 0u;
-    while (got_total < expected) {
-        const ssize_t r = ::read(fd.fd, buf.data() + got_total, expected - got_total);
-        if (r <= 0) {
-            if (err_out) *err_out = "short read on file: " + path;
-            return false;
+    void* ptr = ::mmap(nullptr, expected, PROT_READ, MAP_PRIVATE, fd.fd, 0);
+    if (ptr == MAP_FAILED) {
+        const int saved_errno = errno;
+        if (err_out) {
+            *err_out = "mmap failed for file: " + path +
+                       " (errno=" + std::to_string(saved_errno) + ": " +
+                       std::strerror(saved_errno) + ")";
         }
-        got_total += static_cast<size_t>(r);
+        return false;
     }
-    *out_bytes = std::move(buf);
+    *out_map = MappedFile(static_cast<const uint8_t*>(ptr), expected);
     return true;
 }
 
 // Verify `accel_bundle_manifest.json` for a LiteRT `.tflite` subgraph bundle,
 // reusing `voice_qnn`'s strict RFC 8259 JSON parser, SHA-256, and O_NOFOLLOW helpers.
-// When `out_primary_bytes` is non-null, reads `primary_tflite_filename` ONCE into memory via
-// `O_NOFOLLOW`, verifies SHA-256 over those exact bytes, and returns them to eliminate TOCTOU.
+// When `out_primary_map` is non-null, maps `primary_tflite_filename` read-only via `O_NOFOLLOW`
+// + `MAP_PRIVATE`, verifies SHA-256 directly over the mapped bytes (zero-copy, single fd open),
+// and transfers ownership to `*out_primary_map` to eliminate TOCTOU.
 inline bool verify_litert_bundle_manifest(
-    const std::string&    bundle_dir,
-    const uint8_t         model_fp[16],
-    const std::string&    expected_target_tag,
-    const std::string&    subgraph_id,
-    const std::string&    primary_tflite_filename,
-    std::string*          err_out,
-    std::vector<uint8_t>* out_primary_bytes = nullptr,
-    size_t                max_primary_bytes = (1024u * 1024u * 1024u)
+    const std::string& bundle_dir,
+    const uint8_t      model_fp[16],
+    const std::string& expected_target_tag,
+    const std::string& subgraph_id,
+    const std::string& primary_tflite_filename,
+    std::string*       err_out,
+    MappedFile*        out_primary_map = nullptr,
+    size_t             max_primary_bytes = (1024u * 1024u * 1024u)
 ) {
-    if (out_primary_bytes != nullptr) {
-        out_primary_bytes->clear();
+    if (out_primary_map != nullptr) {
+        out_primary_map->reset();
     }
     if (!is_safe_subgraph_id(subgraph_id)) {
         if (err_out) *err_out = "unsafe subgraph_id: " + subgraph_id;
@@ -578,7 +661,7 @@ inline bool verify_litert_bundle_manifest(
         return false;
     }
 
-    std::vector<uint8_t> loaded_primary;
+    MappedFile mapped_primary;
     for (const auto& kv : files->obj_val) {
         const std::string& fname = kv.first;
         const auto& digest = kv.second;
@@ -590,11 +673,11 @@ inline bool verify_litert_bundle_manifest(
         }
         const std::string full_path = voice_qnn::join_path_simple(bundle_dir, fname);
         std::string actual;
-        if (fname == primary_tflite_filename && out_primary_bytes != nullptr) {
-            if (!read_regular_file_bytes_nofollow(full_path, max_primary_bytes, &loaded_primary, err_out)) {
+        if (fname == primary_tflite_filename && out_primary_map != nullptr) {
+            if (!map_regular_file_nofollow(full_path, max_primary_bytes, &mapped_primary, err_out)) {
                 return false;
             }
-            actual = sha256_bytes_hex(loaded_primary.data(), loaded_primary.size());
+            actual = sha256_bytes_hex(mapped_primary.data(), mapped_primary.size());
         } else {
             actual = voice_qnn::sha256_file_hex(full_path);
         }
@@ -603,8 +686,8 @@ inline bool verify_litert_bundle_manifest(
             return false;
         }
     }
-    if (out_primary_bytes != nullptr) {
-        *out_primary_bytes = std::move(loaded_primary);
+    if (out_primary_map != nullptr) {
+        *out_primary_map = std::move(mapped_primary);
     }
     return true;
 }
