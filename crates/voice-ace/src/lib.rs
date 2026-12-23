@@ -9,6 +9,7 @@
 pub mod dspark;
 pub mod flash;
 pub mod frontend;
+pub(crate) mod perf;
 pub mod pipeline;
 
 // Backward-compatible flat re-exports for downstream crates (`voice-service`, CLI, tests).

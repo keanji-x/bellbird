@@ -798,7 +798,7 @@ pub fn render_multi_window_latents_streaming(
     };
     let mut callbacks = FlowCallbacks { on_progress, on_step: None };
     render_multi_window_latents_streaming_with_shards(
-        &target, music_tokens, seed, initial_reference, &mut callbacks, on_window_finalized, cancel,
+        &target, music_tokens, seed, initial_reference, &mut callbacks, on_window_finalized, 0, cancel,
     )
 }
 
@@ -807,6 +807,7 @@ pub(crate) struct FlowScratch<'a> {
     pub(crate) step_in: &'a mut [f32],
     pub(crate) dit_in: &'a mut [f32],
     pub(crate) done_nfe_steps: &'a mut usize,
+    pub(crate) perf: Option<&'a mut crate::perf::DitWinPerf>,
 }
 
 /// Optional progress and per-step callbacks invoked during flow rendering.
@@ -852,6 +853,8 @@ pub(crate) fn render_flow_window(
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
     if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+    let mut perf = scratch.perf.as_deref_mut().filter(|_| crate::perf::enabled());
+    let t_wall = perf.as_ref().map(|_| std::time::Instant::now());
     let (h, frames, dit_seq, pad_left) = (DIT_HIDDEN_DIM, ctx.frames, ctx.dit_seq, ctx.pad_left);
     let audio_len = window_tokens.len();
     if audio_len == 0 || audio_len > frames {
@@ -862,11 +865,16 @@ pub(crate) fn render_flow_window(
     let source = fill_window_silence(ctx.assets, frames)?;
     let mut codes: Vec<usize> = window_tokens.to_vec();
     codes.resize(frames, *codes.last().unwrap_or(&0));
-    let audio_base = ctx.model.run(
-        ctx.shards.front_cond(),
-        &pack_varlen_audio_cond(ctx.assets, &codes, &source, audio_len, frames)?,
-        cancel,
-    )?;
+    let audio_base = {
+        let audio_cond = pack_varlen_audio_cond(ctx.assets, &codes, &source, audio_len, frames)?;
+        let t_fc = perf.as_ref().map(|_| std::time::Instant::now());
+        let base = ctx.model.run(ctx.shards.front_cond(), &audio_cond, cancel)?;
+        if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_fc) {
+            p.cond_us += crate::perf::elapsed_us(t0);
+            p.shards += 1;
+        }
+        base
+    };
     if audio_base.len() != frames * h { return Err(invalid("front_cond output size mismatch")); }
     let mut random = threefry_noise(frames, ctx.seed)?;
     if audio_len < frames {
@@ -875,7 +883,7 @@ pub(crate) fn render_flow_window(
     let null_tok = ctx.assets.dit_null_token();
     let solver = ctx.cfg.effective_solver()?;
     let mut residual_cache = FlowResidualCache::new(&solver.cache);
-    solve_window_ab3(
+    let res = solve_window_ab3(
         &random,
         &source,
         reference,
@@ -887,32 +895,79 @@ pub(crate) fn render_flow_window(
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             scratch.step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
             fill_time_embed(&mut scratch.step_in[frames * LATENT_DIM..], t)?;
+            let t_fs = perf.as_ref().map(|_| std::time::Instant::now());
             let delta = ctx.model.run(ctx.shards.front_step(), scratch.step_in, cancel)?;
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_fs) {
+                p.cond_us += crate::perf::elapsed_us(t0);
+                p.shards += 1;
+            }
             if delta.len() != (1 + frames) * h { return Err(invalid("front_step output size mismatch")); }
             pack_varlen_dit_in(
                 scratch.dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
                 null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
             )?;
+            let d0_us = std::cell::Cell::new(0u64);
+            let d1_us = std::cell::Cell::new(0u64);
+            let d01_n = std::cell::Cell::new(0usize);
+            let prof_step = perf.is_some();
             let (h1, _reused) = residual_cache.eval_dit01(
                 &solver,
                 scratch.dit_in,
                 t,
                 step,
-                |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
-                |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+                |inp| {
+                    let t0 = prof_step.then(std::time::Instant::now);
+                    let r = ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel);
+                    if let Some(t0) = t0 {
+                        d0_us.set(crate::perf::elapsed_us(t0));
+                        d01_n.set(d01_n.get() + 1);
+                    }
+                    r
+                },
+                |inp| {
+                    let t0 = prof_step.then(std::time::Instant::now);
+                    let r = ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel);
+                    if let Some(t0) = t0 {
+                        d1_us.set(crate::perf::elapsed_us(t0));
+                        d01_n.set(d01_n.get() + 1);
+                    }
+                    r
+                },
             )?;
+            if let Some(p) = perf.as_deref_mut() {
+                p.dit0_us += d0_us.get();
+                p.dit1_us += d1_us.get();
+                p.shards += d01_n.get();
+            }
+            let t_d2 = perf.as_ref().map(|_| std::time::Instant::now());
             let h2 = ctx.model.run_multi(ctx.shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_d2) {
+                p.dit2_us += crate::perf::elapsed_us(t0);
+                p.shards += 1;
+            }
+            let t_tl = perf.as_ref().map(|_| std::time::Instant::now());
             let v = ctx.model.run_multi(ctx.shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_tl) {
+                p.tail_us += crate::perf::elapsed_us(t0);
+                p.shards += 1;
+            }
             if v.len() != frames * LATENT_DIM { return Err(invalid("tail velocity size mismatch")); }
             *scratch.done_nfe_steps += 1;
             if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(*scratch.done_nfe_steps, ctx.total_nfe_steps); }
             if let Some(cb) = callbacks.on_step.as_deref_mut() { cb()?; }
             Ok(v)
         },
-    )
+    );
+    if let (Some(p), Some(t0)) = (perf, t_wall) {
+        p.wall_us += crate::perf::elapsed_us(t0);
+        let npu_sum = p.cond_us + p.dit0_us + p.dit1_us + p.dit2_us + p.tail_us;
+        p.cpu_us = p.wall_us.saturating_sub(npu_sum);
+    }
+    res
 }
 
 /// Internal streaming variant allowing an explicit `short_dit` shard group without weakening `verify_bound_assets`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_multi_window_latents_streaming_with_shards(
     target: &FlowRenderTarget<'_>,
     music_tokens: &[usize],
@@ -920,6 +975,7 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     initial_reference: Option<&[f32]>,
     callbacks: &mut FlowCallbacks<'_, '_>,
     on_window_finalized: WindowFinalizedCallback<'_>,
+    seg_id: u64,
     cancel: &CancelToken,
 ) -> Result<Vec<f32>, TtsError> {
     let (model, assets, cfg) = (target.model, target.assets, target.cfg);
@@ -966,15 +1022,20 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         frames, dit_seq, pad_left, seed, total_nfe_steps,
     };
     let (mut step_in, mut dit_in) = (vec![0.0f32; checked_buf(frames + TIME_ROWS, LATENT_DIM)?], vec![0.0f32; checked_buf(dit_seq, h)?]);
+    let prof = crate::perf::enabled();
+    let mut dit_perf_buf = crate::perf::DitWinPerf::default();
+    let mut win_idx = 0usize;
     while rendered < total_frames {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let overlap = rendered.min(max_overlap);
         let (start, end) = (rendered - overlap, (rendered - overlap + frames).min(total_frames));
         let redo = overlap.min(16);
+        dit_perf_buf.reset();
         let mut scratch = FlowScratch {
             step_in: &mut step_in,
             dit_in: &mut dit_in,
             done_nfe_steps: &mut done_nfe_steps,
+            perf: prof.then_some(&mut dit_perf_buf),
         };
         let win_latents = render_flow_window(
             &ctx,
@@ -985,6 +1046,10 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
             callbacks,
             cancel,
         )?;
+        if prof {
+            dit_perf_buf.emit_win(seg_id, win_idx);
+        }
+        win_idx += 1;
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
         rendered = end;
         let is_final = end == total_frames;

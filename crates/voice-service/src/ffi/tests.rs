@@ -1247,4 +1247,91 @@ fn bridge_header_declares_all_bellbird_exports_and_matches_layout() {
     )));
     assert_eq!(voice_align::MAX_TOKEN_INTS, 384 * 3);
     assert!(header.contains("#define BELLBIRD_MAX_OBSERVATION_LEN    1024"));
+    assert!(header.contains("void bellbird_perf_capture_set(uint8_t enabled);"));
+    assert!(header.contains("uint8_t bellbird_perf_enabled_v1(void);"));
+    assert!(header.contains("uint8_t bellbird_perf_emit_v1(const char* line);"));
+    assert!(header.contains("size_t bellbird_perf_drain(uint8_t* out_buf, size_t out_cap);"));
+}
+
+#[test]
+fn bellbird_perf_bridge_roundtrip_validation_and_truncation() {
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            bellbird_perf_capture_set(0);
+            let _ = voice_runtime::diagnostics::drain_capture_lines();
+        }
+    }
+
+    let _serial = crate::TEST_GLOBAL_SERVICE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _guard = CaptureGuard;
+    let env_on = std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"));
+
+    bellbird_perf_capture_set(0);
+    let _ = voice_runtime::diagnostics::drain_capture_lines();
+    if !env_on {
+        assert_eq!(bellbird_perf_enabled_v1(), 0);
+        unsafe {
+            assert_eq!(bellbird_perf_emit_v1(ptr::null()), 0);
+            assert_eq!(bellbird_perf_emit_v1(c"ev=seg_start seg=0".as_ptr()), 0);
+        }
+    }
+
+    bellbird_perf_capture_set(1);
+    assert_eq!(bellbird_perf_enabled_v1(), 1);
+    unsafe {
+        assert_eq!(bellbird_perf_emit_v1(ptr::null()), 0);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=stage path=/data/secret".as_ptr()), 0);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=stage text=hello".as_ptr()), 0);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=stage name=你好".as_ptr()), 0);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=stage backend=aa:bb:cc:dd:ee:ff".as_ptr()), 0);
+        let oversize = std::ffi::CString::new(format!("ev={}", "x".repeat(520))).unwrap();
+        assert_eq!(bellbird_perf_emit_v1(oversize.as_ptr()), 0);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=seg_start seg=1".as_ptr()), 1);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=seg_start seg=2".as_ptr()), 1);
+        assert_eq!(bellbird_perf_emit_v1(c"ev=seg_start seg=3".as_ptr()), 1);
+
+        // Null / zero cap / >isize::MAX do not drain buffered lines.
+        let mut buf = [0u8; 64];
+        assert_eq!(bellbird_perf_drain(ptr::null_mut(), 64), 0);
+        assert_eq!(bellbird_perf_drain(buf.as_mut_ptr(), 0), 0);
+        assert_eq!(bellbird_perf_drain(buf.as_mut_ptr(), (isize::MAX as usize) + 1), 0);
+
+        // Whole-line boundary truncation (fits first two lines = 37 bytes, drops third).
+        let mut small = [0u8; 45];
+        let n = bellbird_perf_drain(small.as_mut_ptr(), small.len());
+        let text = std::str::from_utf8(&small[..n]).expect("utf8");
+        assert_eq!(text, "ev=seg_start seg=1\nev=seg_start seg=2");
+
+        // Re-draining when empty returns 0.
+        assert_eq!(bellbird_perf_drain(buf.as_mut_ptr(), buf.len()), 0);
+
+        // Capacity smaller than the first line returns 0 cleanly.
+        assert_eq!(bellbird_perf_emit_v1(c"ev=seg_start seg=12345".as_ptr()), 1);
+        let mut tiny = [0u8; 4];
+        assert_eq!(bellbird_perf_drain(tiny.as_mut_ptr(), tiny.len()), 0);
+
+        // Full ring drains 100% of its lines into a MAX_CAPTURE_BYTES buffer with zero loss.
+        let max_bytes = voice_runtime::diagnostics::MAX_CAPTURE_BYTES;
+        let payload = "a".repeat(32);
+        let mut total_pushed = 0usize;
+        for i in 0..500usize {
+            let line = std::ffi::CString::new(format!(
+                "ev=stage t_ms={i:07} stage=locdit backend=qnn-htp-v79 calls=1000 total_us=4000000 max_us=1200000 name={payload} cat=npu role=pri delegate=npu sg=voxcpm2.locdit.layer01.block02 target=qnn:v79 htp_shared=ok component=decode anomaly=silent_output decode_hint=Sustained state=gate_open reason=none outcome=done model=voxcpm action=retry_cpu_only eff=1"
+            ))
+            .unwrap();
+            assert_eq!(bellbird_perf_emit_v1(line.as_ptr()), 1);
+            total_pushed += 1;
+        }
+        let mut full = vec![0u8; max_bytes];
+        let drained = bellbird_perf_drain(full.as_mut_ptr(), full.len());
+        assert!(drained > 0 && drained <= max_bytes);
+        // Ring MUST now be empty (all lines fit in MAX_CAPTURE_BYTES).
+        assert_eq!(bellbird_perf_drain(buf.as_mut_ptr(), buf.len()), 0);
+        let drained_str = std::str::from_utf8(&full[..drained]).expect("utf8");
+        let last_line = drained_str.lines().last().unwrap();
+        assert!(last_line.contains(&format!("t_ms={:07}", total_pushed - 1)));
+    }
 }

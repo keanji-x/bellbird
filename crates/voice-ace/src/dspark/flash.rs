@@ -504,6 +504,26 @@ pub fn start_dspark_flash_session_with_cache<'a>(
     cache_slot: &mut Option<PrefixPrefillCache>,
     cancel: &CancelToken,
 ) -> Result<(FlashDsparkBackend<'a>, DsparkSession, bool), TtsError> {
+    start_dspark_flash_session_with_cache_seg(
+        model, assets, cfg, markov, lm_prefix_ids, max_tokens, seed, params, cache_slot, 0, cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_dspark_flash_session_with_cache_seg<'a>(
+    model: &'a Flash,
+    assets: &'a AceAssets,
+    cfg: &'a AceConfig,
+    markov: &MarkovHead,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
+    cache_slot: &mut Option<PrefixPrefillCache>,
+    seg_id: u64,
+    cancel: &CancelToken,
+) -> Result<(FlashDsparkBackend<'a>, DsparkSession, bool), TtsError> {
+    let t_pf0 = crate::perf::enabled().then(std::time::Instant::now);
     let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
     let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
     let flash_id = backend.model_instance_id();
@@ -540,6 +560,16 @@ pub fn start_dspark_flash_session_with_cache<'a>(
         model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
         initial_has_override, max_tokens, seed, params, cancel,
     )?;
+    if let Some(t0) = t_pf0 {
+        let wall_ms = crate::perf::us_to_ms(crate::perf::elapsed_us(t0));
+        let cached = u8::from(cache_hit);
+        crate::perf::emit(|| {
+            format!(
+                "ev=lm_prefill t_ms={} seg={seg_id} wall_ms={wall_ms:.2} cached={cached} tokens={prefix_len}",
+                crate::perf::mono_ms(),
+            )
+        });
+    }
     Ok((backend, session, cache_hit))
 }
 

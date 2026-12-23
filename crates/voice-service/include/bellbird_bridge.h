@@ -155,6 +155,12 @@ int64_t bellbird_install_breadcrumb(int32_t fd);
 #endif
 uint8_t bellbird_model_family(void);
 size_t bellbird_active_accel_info(int32_t* out, size_t capacity);
+void bellbird_perf_capture_set(uint8_t enabled);
+uint8_t bellbird_perf_enabled_v1(void);
+/* Requires a NUL-terminated UTF-8 ASCII key=value string (<= 512 bytes). */
+uint8_t bellbird_perf_emit_v1(const char* line);
+/* Writes whole-line UTF-8 bytes separated by '\n' without a NUL terminator. */
+size_t bellbird_perf_drain(uint8_t* out_buf, size_t out_cap);
 
 /* Music modality & streaming generation (ffi/music.rs) */
 #define BELLBIRD_MODALITY_UNKNOWN  0u

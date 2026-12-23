@@ -147,3 +147,85 @@ pub unsafe extern "C" fn bellbird_active_accel_info(out: *mut i32, capacity: usi
     slice[3] = fully;
     4
 }
+
+/// Toggle the bounded in-process `BellbirdPerf v2` zero-PII capture ring buffer.
+#[no_mangle]
+pub extern "C" fn bellbird_perf_capture_set(enabled: u8) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        voice_runtime::diagnostics::set_capture_active(enabled != 0);
+    }));
+}
+
+/// Returns `1` if any `BellbirdPerf v2` sink is currently enabled, `0` otherwise.
+/// Intended for L1 C++ plugins (`dlsym`) and the Kotlin app layer.
+#[no_mangle]
+pub extern "C" fn bellbird_perf_enabled_v1() -> u8 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        u8::from(voice_runtime::diagnostics::enabled())
+    }))
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `line` must be null or point to a readable NUL-terminated UTF-8 C string.
+/// Returns `1` if accepted and emitted, `0` if null, invalid, >512 bytes, or disabled.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_perf_emit_v1(line: *const std::ffi::c_char) -> u8 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if line.is_null() {
+            return 0;
+        }
+        let max_len = voice_runtime::diagnostics::MAX_KV_LINE_BYTES;
+        let mut len = 0usize;
+        while len <= max_len {
+            if *line.add(len) == 0 {
+                break;
+            }
+            len += 1;
+        }
+        if len == 0 || len > max_len {
+            return 0;
+        }
+        let bytes = std::slice::from_raw_parts(line.cast::<u8>(), len);
+        let Ok(s) = std::str::from_utf8(bytes) else {
+            return 0;
+        };
+        u8::from(voice_runtime::diagnostics::emit_kv_str(s))
+    }))
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `out_buf` must be writable for `out_cap` bytes (may be uninitialized).
+/// Drains captured `BellbirdPerf v2` lines joined by `'\n'`, truncating cleanly on
+/// whole-line boundaries without a NUL terminator. Returns bytes written (`0` if null,
+/// zero capacity, invalid length, or empty).
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_perf_drain(out_buf: *mut u8, out_cap: usize) -> usize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out_buf.is_null() || out_cap == 0 || out_cap > isize::MAX as usize {
+            return 0;
+        }
+        let lines = voice_runtime::diagnostics::drain_capture_lines();
+        if lines.is_empty() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for line in lines {
+            let bytes = line.as_bytes();
+            let sep = usize::from(written > 0);
+            let needed = sep.saturating_add(bytes.len());
+            if written.saturating_add(needed) > out_cap {
+                break;
+            }
+            if sep > 0 {
+                out_buf.add(written).write(b'\n');
+                written += 1;
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.add(written), bytes.len());
+            written += bytes.len();
+        }
+        written
+    }))
+    .unwrap_or(0)
+}

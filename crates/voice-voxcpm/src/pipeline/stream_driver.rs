@@ -165,7 +165,7 @@ impl StreamJob {
         }
         let initial_prompt_backup = self.initial_prompt.clone();
         let mut fallback_triggered = false;
-        let mut fallback_reason: Option<String> = None;
+        let mut fallback_fault: u8 = 0;
         let mut last_backend_label = String::from("cpu");
         let mut last_profile_label = String::from("CpuOnly");
         let mut last_ar_threads = 0usize;
@@ -241,7 +241,7 @@ impl StreamJob {
                 let npu_only = self.npu_only;
                 let cancel_check = self.cancel.clone();
                 let mut try_fallback = |err: &TtsError| -> bool {
-                    if let TtsError::Internal(reason) = err {
+                    if let TtsError::Internal(_) = err {
                         if htp_offloaded && !cancel_check.is_cancelled() {
                             // Always poison the failing HTP backend latch so subsequent requests
                             // recover cleanly even if PCM was already emitted on this stream.
@@ -251,10 +251,13 @@ impl StreamJob {
                                 && !emitted_any_pcm.load(Ordering::Acquire)
                             {
                                 fallback_triggered = true;
-                                fallback_reason = Some(reason.clone());
-                                diagnostics::log(|| {
+                                let backend_safe = diagnostics::sanitize_label(&last_backend_label);
+                                let fault = observation::Fault::from_tts_error(None, err).kind as u8;
+                                fallback_fault = fault;
+                                diagnostics::emit_kv(|| {
                                     format!(
-                                        "stage=vox_fallback backend={last_backend_label} reason={reason} action=retry_cpu_only"
+                                        "ev=fallback t_ms={} stage=vox_fallback backend={backend_safe} fault={fault} action=retry_cpu_only",
+                                        diagnostics::mono_ms(),
                                     )
                                 });
                                 return true;
@@ -370,10 +373,10 @@ impl StreamJob {
             0.0
         };
         let ttfa_ms = self.trace.update(|s| s.first_emit_ms.unwrap_or(-1.0));
-        let fb_reason = fallback_reason.as_deref().unwrap_or("none");
+        let backend_safe = diagnostics::sanitize_label(&last_backend_label);
         diagnostics::log(|| {
             format!(
-                "stage=vox_stream backend={last_backend_label} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} fallback_triggered={fallback_triggered} fallback_reason={fb_reason}"
+                "stage=vox_stream backend={backend_safe} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} fallback_triggered={fallback_triggered} fault={fallback_fault}"
             )
         });
 

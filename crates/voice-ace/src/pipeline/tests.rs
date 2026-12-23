@@ -2325,6 +2325,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
     let pri = PrioritizedDecoder {
         inner: Arc::new(CancellingDec(dec_cancel.clone())),
         ticket: gate.allocate_ticket(),
+        seg_id: 1,
         gate,
         cancel: dec_cancel,
         local_cancel: CancelToken::new(),
@@ -2691,6 +2692,7 @@ fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_pani
         }),
         gate: gate.clone(),
         ticket: t_holder,
+        seg_id: 1,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -2704,6 +2706,7 @@ fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_pani
         }),
         gate: gate.clone(),
         ticket: t_bg,
+        seg_id: 2,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -2717,6 +2720,7 @@ fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_pani
         }),
         gate: gate.clone(),
         ticket: t_fg,
+        seg_id: 3,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -2778,6 +2782,7 @@ fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_pani
         }),
         gate: gate.clone(),
         ticket: t_low,
+        seg_id: 4,
         cancel: low_cancel.clone(),
         local_cancel: CancelToken::new(),
     };
@@ -2817,6 +2822,7 @@ fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_pani
         }),
         gate: gate.clone(),
         ticket: gate.allocate_ticket(),
+        seg_id: 5,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -2836,6 +2842,7 @@ fn gpu_decode_gate_prioritizes_lower_ticket_cancels_cleanly_and_releases_on_pani
         }),
         gate: gate.clone(),
         ticket: gate.allocate_ticket(),
+        seg_id: 6,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -2914,6 +2921,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
             fg_dec,
             gate_f,
             t_fg,
+            1,
             CancelToken::new(),
             CancelToken::new(),
             None,
@@ -2934,6 +2942,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
         inner: bg_dec,
         gate: gate_b,
         ticket: t_bg,
+        seg_id: 2,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -3028,6 +3037,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
             fg3_dec,
             gate_f3,
             t_fg3,
+            3,
             CancelToken::new(),
             CancelToken::new(),
             None,
@@ -3048,6 +3058,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
         inner: bg3_dec,
         gate: gate_b3,
         ticket: t_bg3,
+        seg_id: 4,
         cancel: CancelToken::new(),
         local_cancel: CancelToken::new(),
     };
@@ -3108,6 +3119,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
         fg4_dec,
         gate.clone(),
         t_fg4,
+        5,
         fg4_ext_cancel.clone(),
         fg4_local_cancel.clone(),
         None,

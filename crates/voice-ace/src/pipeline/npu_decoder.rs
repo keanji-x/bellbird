@@ -520,6 +520,9 @@ pub(crate) struct NpuAceDecoder {
     remaining_skip_samples: usize,
     emitted_samples: usize,
     finished: bool,
+    seg_id: u64,
+    push_count: usize,
+    cum_perf: crate::perf::NpuDecPushPerf,
 }
 
 /// Hard aggregate worst-case byte budget for [`NpuAceDecoder`] covering input scratch
@@ -691,6 +694,9 @@ impl NpuAceDecoder {
             remaining_skip_samples: 0,
             emitted_samples: 0,
             finished: false,
+            seg_id: 0,
+            push_count: 0,
+            cum_perf: crate::perf::NpuDecPushPerf::default(),
         };
         dec.apply_skip_decode_base(initial_skip_samples);
         Ok(dec)
@@ -741,6 +747,10 @@ impl NpuAceDecoder {
         }
         self.remaining_skip_samples =
             skip_samples.saturating_sub(base_lat.saturating_mul(samples_per_latent));
+    }
+
+    pub(crate) fn set_seg_id(&mut self, seg_id: u64) {
+        self.seg_id = seg_id;
     }
 
     pub(crate) fn set_initial_skip_samples(&mut self, skip_samples: usize) {
@@ -934,6 +944,7 @@ impl NpuAceDecoder {
         recycle_rx: Option<&mpsc::Receiver<Vec<f32>>>,
         mut inline_istft: Option<&mut StreamingStereoIstft>,
         cancel: &CancelToken,
+        mut perf: Option<&mut crate::perf::NpuDecPushPerf>,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
         let tail_t = self.meta.tail.stft_frames;
@@ -961,6 +972,7 @@ impl NpuAceDecoder {
             let valid_t = local_t_hi - local_t_lo;
             let chunk_plane = valid_t * freq_bins;
             let spec_len = ACE_CHANNELS * 2 * chunk_plane;
+            let t_alloc = perf.as_ref().map(|_| std::time::Instant::now());
             if let Some(rrx) = recycle_rx {
                 Self::drain_recycled_specs(rrx, &mut self.spec_pool);
             }
@@ -969,18 +981,25 @@ impl NpuAceDecoder {
                 .pop()
                 .unwrap_or_else(|| Vec::with_capacity(self.max_spec_elems));
             spec_buf.resize(spec_len, 0.0);
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_alloc) {
+                p.tail_alloc_us += crate::perf::elapsed_us(t0);
+            }
             let src_plane = tail_t * freq_bins;
 
             for side in 0..ACE_CHANNELS {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
+                let t_sl = perf.as_ref().map(|_| std::time::Instant::now());
                 self.b4_ring[side].slice_all_strips_to_nchw(
                     self.tail_next_start,
                     tail_t,
                     &self.meta.tail.strips,
                     &mut self.strip_bufs,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_sl) {
+                    p.tail_slice_us += crate::perf::elapsed_us(t0);
+                }
                 let inputs: Vec<(&str, &[f32])> = self
                     .meta
                     .tail
@@ -989,31 +1008,54 @@ impl NpuAceDecoder {
                     .zip(&self.strip_bufs)
                     .map(|(s, buf)| (s.input.as_str(), buf.as_slice()))
                     .collect();
+                let t_npu = perf.as_ref().map(|_| std::time::Instant::now());
                 let written = runner.run_multi_into(
                     &self.meta.tail.subgraph,
                     &inputs,
                     &mut self.out_buf[..expected_tail_out],
                     cancel,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_npu) {
+                    p.tail_n += 1;
+                    p.tail_npu_us += crate::perf::elapsed_us(t0);
+                }
                 let side_spec = &self.out_buf[..written];
+                let t_ver = perf.as_ref().map(|_| std::time::Instant::now());
                 Self::verify_output(
                     &self.meta.tail.subgraph,
                     side_spec,
                     expected_tail_out,
                     preverified,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_ver) {
+                    p.tail_ver_us += crate::perf::elapsed_us(t0);
+                }
 
+                let t_dr = perf.as_ref().map(|_| std::time::Instant::now());
                 for part in 0..2 {
                     let src_off = part * src_plane + local_t_lo * freq_bins;
                     let dst_off = (side * 2 + part) * chunk_plane;
                     spec_buf[dst_off..dst_off + chunk_plane]
                         .copy_from_slice(&side_spec[src_off..src_off + chunk_plane]);
                 }
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_dr) {
+                    p.tail_drain_us += crate::perf::elapsed_us(t0);
+                }
             }
 
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
+            let prof_istft = perf.is_some();
+            let mut cb_us = 0u64;
+            let t_istft = prof_istft.then(std::time::Instant::now);
+            let mut wrapped_cb = |pcm: &[f32]| {
+                let t_cb = prof_istft.then(std::time::Instant::now);
+                on_pcm_chunk(pcm);
+                if let Some(t0) = t_cb {
+                    cb_us += crate::perf::elapsed_us(t0);
+                }
+            };
             Self::submit_istft_job(
                 Some(IstftJob {
                     spec: spec_buf,
@@ -1028,8 +1070,13 @@ impl NpuAceDecoder {
                 &mut self.remaining_skip_samples,
                 &mut self.emitted_samples,
                 cancel,
-                on_pcm_chunk,
+                &mut wrapped_cb,
             )?;
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_istft) {
+                let total_istft = crate::perf::elapsed_us(t0);
+                p.cb_us += cb_us;
+                p.istft_us += total_istft.saturating_sub(cb_us);
+            }
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
@@ -1058,6 +1105,7 @@ impl NpuAceDecoder {
         recycle_rx: Option<&mpsc::Receiver<Vec<f32>>>,
         mut inline_istft: Option<&mut StreamingStereoIstft>,
         cancel: &CancelToken,
+        mut perf: Option<&mut crate::perf::NpuDecPushPerf>,
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
         let front_f = self.meta.front.frames;
@@ -1089,30 +1137,47 @@ impl NpuAceDecoder {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
+                let t_sl = perf.as_ref().map(|_| std::time::Instant::now());
                 self.pre_ring[side].slice_to_nchw(
                     self.front_next_start,
                     front_f,
                     &mut self.front_in,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_sl) {
+                    p.front_slice_us += crate::perf::elapsed_us(t0);
+                }
+                let t_npu = perf.as_ref().map(|_| std::time::Instant::now());
                 let written = runner.run_multi_into(
                     &self.meta.front.subgraph,
                     &[(self.meta.front.input.as_str(), &self.front_in)],
                     &mut self.out_buf[..expected_front_out],
                     cancel,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_npu) {
+                    p.front_n += 1;
+                    p.front_npu_us += crate::perf::elapsed_us(t0);
+                }
                 let b4_out = &self.out_buf[..written];
+                let t_ver = perf.as_ref().map(|_| std::time::Instant::now());
                 Self::verify_output(
                     &self.meta.front.subgraph,
                     b4_out,
                     expected_front_out,
                     preverified,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_ver) {
+                    p.front_ver_us += crate::perf::elapsed_us(t0);
+                }
+                let t_rg = perf.as_ref().map(|_| std::time::Instant::now());
                 self.b4_ring[side].append_from_nchw(
                     b4_out,
                     b4_t,
                     local_lat_lo * scale,
                     local_lat_hi * scale,
                 )?;
+                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_rg) {
+                    p.front_ring_us += crate::perf::elapsed_us(t0);
+                }
             }
             self.front_valid_end = (self.front_next_start + local_lat_hi) * scale;
             if is_front_last {
@@ -1133,6 +1198,7 @@ impl NpuAceDecoder {
                 recycle_rx,
                 inline_istft.as_deref_mut(),
                 cancel,
+                perf.as_deref_mut(),
                 on_pcm_chunk,
             )?;
         }
@@ -1176,6 +1242,10 @@ impl NpuAceDecoder {
                 "cannot finalize NPU audio decode: initial_skip_samples exceeds total audio",
             ));
         }
+        let prof = crate::perf::enabled();
+        let t_wall = prof.then(std::time::Instant::now);
+        let mut push_perf = crate::perf::NpuDecPushPerf::default();
+        self.push_count += 1;
 
         let pre_f = self.meta.pre.frames;
         let pre_halo = self.meta.pre.halo_frames;
@@ -1265,12 +1335,17 @@ impl NpuAceDecoder {
                 if valid_in < pre_f {
                     self.pre_in[valid_in * LATENT_DIM..].fill(0.0);
                 }
+                let t_npu = prof.then(std::time::Instant::now);
                 let run_r = runner.run_multi_into(
                     &self.meta.pre.subgraph,
                     &[(self.meta.pre.input.as_str(), &self.pre_in)],
                     &mut self.out_buf[..expected_pre_out],
                     cancel,
                 );
+                if let Some(t0) = t_npu {
+                    push_perf.pre_n += 1;
+                    push_perf.pre_npu_us += crate::perf::elapsed_us(t0);
+                }
                 let written = match run_r {
                     Ok(n) => n,
                     Err(e) => {
@@ -1279,12 +1354,17 @@ impl NpuAceDecoder {
                     }
                 };
                 let pre_out = &self.out_buf[..written];
-                if let Err(e) = Self::verify_output(
+                let t_ver = prof.then(std::time::Instant::now);
+                let ver_r = Self::verify_output(
                     &self.meta.pre.subgraph,
                     pre_out,
                     expected_pre_out,
                     preverified,
-                ) {
+                );
+                if let Some(t0) = t_ver {
+                    push_perf.pre_ver_us += crate::perf::elapsed_us(t0);
+                }
+                if let Err(e) = ver_r {
                     stage_res = Err(e);
                     break;
                 }
@@ -1300,6 +1380,7 @@ impl NpuAceDecoder {
                     stage_res = Err(invalid("NPU vocoder dec_pre produced empty valid span"));
                     break;
                 }
+                let t_rg = prof.then(std::time::Instant::now);
                 for (side, ring) in self.pre_ring.iter_mut().enumerate().take(ACE_CHANNELS) {
                     let s_off = side * side_elems;
                     if let Err(e) = ring.append_from_nchw(
@@ -1311,6 +1392,9 @@ impl NpuAceDecoder {
                         stage_res = Err(e);
                         break;
                     }
+                }
+                if let Some(t0) = t_rg {
+                    push_perf.pre_ring_us += crate::perf::elapsed_us(t0);
                 }
                 if stage_res.is_err() {
                     break;
@@ -1328,6 +1412,7 @@ impl NpuAceDecoder {
                     recycle_rx_opt,
                     inline_istft.as_mut(),
                     cancel,
+                    prof.then_some(&mut push_perf),
                     on_pcm_chunk,
                 );
             }
@@ -1340,6 +1425,7 @@ impl NpuAceDecoder {
                     recycle_rx_opt,
                     inline_istft.as_mut(),
                     cancel,
+                    prof.then_some(&mut push_perf),
                     on_pcm_chunk,
                 );
             }
@@ -1351,6 +1437,7 @@ impl NpuAceDecoder {
                     recycle_rx_opt,
                     inline_istft.as_mut(),
                     cancel,
+                    prof.then_some(&mut push_perf),
                     on_pcm_chunk,
                 );
             }
@@ -1359,17 +1446,31 @@ impl NpuAceDecoder {
             drop(job_tx.take());
             if stage_res.is_ok() {
                 if let Some(rx) = pcm_rx.as_ref() {
+                    let t_drain = prof.then(std::time::Instant::now);
+                    let mut drain_cb_us = 0u64;
+                    let mut wrapped_cb = |pcm: &[f32]| {
+                        let t_cb = prof.then(std::time::Instant::now);
+                        on_pcm_chunk(pcm);
+                        if let Some(t0) = t_cb {
+                            drain_cb_us += crate::perf::elapsed_us(t0);
+                        }
+                    };
                     while let Ok(item) = rx.recv() {
                         if let Err(e) = Self::emit_pcm_chunk(
                             &mut self.remaining_skip_samples,
                             &mut self.emitted_samples,
                             cancel,
                             item,
-                            on_pcm_chunk,
+                            &mut wrapped_cb,
                         ) {
                             stage_res = Err(e);
                             break;
                         }
+                    }
+                    if let Some(t0) = t_drain {
+                        let tot = crate::perf::elapsed_us(t0);
+                        push_perf.cb_us += drain_cb_us;
+                        push_perf.istft_us += tot.saturating_sub(drain_cb_us);
                     }
                 }
             }
@@ -1397,9 +1498,34 @@ impl NpuAceDecoder {
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
+        if let Some(t0) = t_wall {
+            push_perf.wall_us = crate::perf::elapsed_us(t0);
+            self.cum_perf.add_from(&push_perf);
+            let seg_id = self.seg_id;
+            let push = self.push_count;
+            let fin = u8::from(is_final);
+            crate::perf::emit(|| {
+                format!(
+                    "ev=npu_dec_push t_ms={} seg={seg_id} push={push} final={fin} avail={avail} {}",
+                    crate::perf::mono_ms(),
+                    push_perf.fmt_kv(),
+                )
+            });
+        }
         if is_final {
             if !self.pre_done || !self.front_done || !self.tail_done {
                 return Err(invalid("NPU vocoder failed to complete all tiled stages on final push"));
+            }
+            if prof {
+                let seg_id = self.seg_id;
+                let cum = self.cum_perf;
+                crate::perf::emit(|| {
+                    format!(
+                        "ev=npu_dec_sum t_ms={} seg={seg_id} {}",
+                        crate::perf::mono_ms(),
+                        cum.fmt_kv(),
+                    )
+                });
             }
             self.finished = true;
         }

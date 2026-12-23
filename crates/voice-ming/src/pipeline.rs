@@ -79,7 +79,7 @@ struct PieceStats {
     stopped_by_head: bool,
     used_npu_lm: bool,
     fallback_triggered: bool,
-    fallback_reason: Option<String>,
+    fallback_fault: u8,
     prefill_ms: f64,
     lm_ms: f64,
     dit_ms: f64,
@@ -116,8 +116,8 @@ impl PieceStats {
         self.stopped_by_head |= other.stopped_by_head;
         self.used_npu_lm |= other.used_npu_lm;
         self.fallback_triggered |= other.fallback_triggered;
-        if self.fallback_reason.is_none() {
-            self.fallback_reason = other.fallback_reason.clone();
+        if self.fallback_fault == 0 {
+            self.fallback_fault = other.fallback_fault;
         }
         self.prefill_ms += other.prefill_ms;
         self.lm_ms += other.lm_ms;
@@ -676,14 +676,21 @@ impl VoicePipeline for MingPipeline {
                             ) {
                                 resident.lm_health.poison();
                                 piece_stats.fallback_triggered = true;
-                                piece_stats.fallback_reason = Some(anomaly.into());
+                                let fault = if piece_stats.fallback_fault != 0 {
+                                    piece_stats.fallback_fault
+                                } else {
+                                    let f = observation::FaultKind::Internal as u8;
+                                    piece_stats.fallback_fault = f;
+                                    f
+                                };
                                 let peak = piece_stats.peak_abs;
                                 let rms = piece_stats.rms_dbfs();
                                 let jumps = piece_stats.hard_jumps;
                                 let frames = piece_stats.frames;
-                                diagnostics::log(|| {
+                                diagnostics::emit_kv(|| {
                                     format!(
-                                        "stage=ming_anomaly piece={piece_idx} reason={anomaly} frames={frames} peak_abs={peak:.4} rms_dbfs={rms:.1} hard_jumps={jumps} switching_lm_to_cpu=true"
+                                        "ev=fallback t_ms={} stage=ming_anomaly kind={anomaly} fault={fault} piece={piece_idx} frames={frames} peak_abs={peak:.4} rms_dbfs={rms:.1} hard_jumps={jumps} lm_cpu=1",
+                                        diagnostics::mono_ms(),
                                     )
                                 });
                             }
@@ -718,16 +725,19 @@ impl VoicePipeline for MingPipeline {
                 } else {
                     "npu"
                 };
-                let fallback_reason = total_stats.fallback_reason.as_deref().unwrap_or("none");
-                diagnostics::log(|| {
+                let fallback_fault = total_stats.fallback_fault;
+                let backend_safe = diagnostics::sanitize_label(&backend_label);
+                diagnostics::emit_kv(|| {
                     format!(
-                        "stage=ming_stream backend={backend_label} lm_backend={lm_backend} early_wave={last_early_wave} decode_hint={last_decode_hint:?} frames={} eos={} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} peak_abs={:.4} rms_dbfs={:.1} hard_jumps={} fallback_triggered={} fallback_reason={fallback_reason}",
+                        "ev=stage t_ms={} stage=ming_stream backend={backend_safe} lm_backend={lm_backend} early_wave={} decode_hint={last_decode_hint:?} frames={} eos={} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} peak_abs={:.4} rms_dbfs={:.1} hard_jumps={} fallback={} fault={fallback_fault}",
+                        diagnostics::mono_ms(),
+                        u8::from(last_early_wave),
                         total_stats.frames,
-                        total_stats.stopped_by_head,
+                        u8::from(total_stats.stopped_by_head),
                         total_stats.peak_abs,
                         total_stats.rms_dbfs(),
                         total_stats.hard_jumps,
-                        total_stats.fallback_triggered,
+                        u8::from(total_stats.fallback_triggered),
                     )
                 });
                 let end = match result {
@@ -778,6 +788,7 @@ impl Resident {
     /// Advance one autoregressive token using the HTP decode shards while `pos < capacity`,
     /// exporting KV once into `state.cache` and falling back to safe sequential CPU decode
     /// only if an ultra-long chunk reaches `decode.capacity()`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn step_lm(
         &self,
@@ -787,6 +798,21 @@ impl Resident {
         x: Hidden,
         on_npu: &mut bool,
         decode_hint: PerfHint,
+        token: &CancelToken,
+    ) -> Result<Hidden, TtsError> {
+        self.step_lm_tracked(lm, cpu, state, x, on_npu, decode_hint, None, token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_lm_tracked(
+        &self,
+        lm: &Backbone<'_>,
+        cpu: &PoolCpuBackend<'_>,
+        state: &mut State,
+        x: Hidden,
+        on_npu: &mut bool,
+        decode_hint: PerfHint,
+        fallback_fault: Option<&mut u8>,
         token: &CancelToken,
     ) -> Result<Hidden, TtsError> {
         let cap = self.decode.capacity();
@@ -801,9 +827,14 @@ impl Resident {
                     Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                     Err(err) => {
                         self.lm_health.poison();
-                        diagnostics::log(|| {
+                        let fault = observation::Fault::from_tts_error(None, &err).kind as u8;
+                        if let Some(slot) = fallback_fault {
+                            *slot = fault;
+                        }
+                        diagnostics::emit_kv(|| {
                             format!(
-                                "stage=ming_fallback component=decode pos={pos} reason={err}"
+                                "ev=fallback t_ms={} stage=ming_fallback component=decode pos={pos} fault={fault}",
+                                diagnostics::mono_ms(),
                             )
                         });
                     }
@@ -909,10 +940,14 @@ impl Resident {
                 Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                 Err(err) => {
                     self.lm_health.poison();
+                    let fault = observation::Fault::from_tts_error(None, &err).kind as u8;
                     stats.fallback_triggered = true;
-                    stats.fallback_reason = Some(err.to_string());
-                    diagnostics::log(|| {
-                        format!("stage=ming_fallback component=prefill reason={err}")
+                    stats.fallback_fault = fault;
+                    diagnostics::emit_kv(|| {
+                        format!(
+                            "ev=fallback t_ms={} stage=ming_fallback component=prefill fault={fault}",
+                            diagnostics::mono_ms(),
+                        )
                     });
                     self.mutate_scratch(state, |s| {
                         s.cache.reset();
@@ -990,13 +1025,27 @@ impl Resident {
             stats.dit_ms += t_fb.elapsed().as_secs_f64() * 1000.0;
             prev = z;
             let was_on_npu = on_npu;
+            let mut step_fault = 0u8;
             let t_lm = Instant::now();
-            hidden = self.step_lm(lm, cpu, state, next, &mut on_npu, decode_hint, token)?;
+            hidden = self.step_lm_tracked(
+                lm,
+                cpu,
+                state,
+                next,
+                &mut on_npu,
+                decode_hint,
+                Some(&mut step_fault),
+                token,
+            )?;
             stats.lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
             if was_on_npu && !on_npu && self.lm_health.is_poisoned() {
                 stats.fallback_triggered = true;
-                if stats.fallback_reason.is_none() {
-                    stats.fallback_reason = Some("decode_shard_error".into());
+                if stats.fallback_fault == 0 {
+                    stats.fallback_fault = if step_fault != 0 {
+                        step_fault
+                    } else {
+                        observation::FaultKind::Internal as u8
+                    };
                 }
             }
         }

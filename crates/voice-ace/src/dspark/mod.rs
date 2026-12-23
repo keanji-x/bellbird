@@ -765,6 +765,31 @@ impl DsparkSession {
         on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
         cancel: &CancelToken,
     ) -> Result<bool, TtsError> {
+        self.step_until_profiled(
+            backend,
+            markov,
+            target_tokens,
+            params,
+            on_progress,
+            on_step,
+            None,
+            cancel,
+        )
+    }
+
+    /// Same as [`Self::step_until`] with an optional zero-allocation `LmWinPerf` accumulator.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_until_profiled<'p, 's>(
+        &mut self,
+        backend: &mut dyn DsparkBackend,
+        markov: &MarkovHead,
+        target_tokens: usize,
+        params: SampleParams,
+        on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
+        on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+        perf: Option<&mut crate::perf::LmWinPerf>,
+        cancel: &CancelToken,
+    ) -> Result<bool, TtsError> {
         if self.poisoned {
             return Err(invalid("DsparkSession is poisoned after a previous error or cancellation"));
         }
@@ -788,6 +813,7 @@ impl DsparkSession {
             params,
             on_progress,
             on_step,
+            perf,
             cancel,
         );
         if res.is_ok() {
@@ -805,8 +831,12 @@ impl DsparkSession {
         params: SampleParams,
         mut on_progress: Option<&mut (dyn FnMut(usize, usize) + 'p)>,
         mut on_step: Option<&mut (dyn FnMut() -> Result<(), TtsError> + 's)>,
+        perf: Option<&mut crate::perf::LmWinPerf>,
         cancel: &CancelToken,
     ) -> Result<bool, TtsError> {
+        let mut perf = perf.filter(|_| crate::perf::enabled());
+        let t_win = perf.as_ref().map(|_| std::time::Instant::now());
+        let start_toks = self.history.len();
         if !self.initial_progress_emitted {
             self.initial_progress_emitted = true;
             if let Some(cb) = on_progress.as_deref_mut() {
@@ -856,13 +886,18 @@ impl DsparkSession {
                 if let Some(cb) = on_step.as_deref_mut() { cb()?; }
                 continue;
             }
+            let t_draft = perf.as_ref().map(|_| std::time::Instant::now());
             let draft_base = backend.draft_logits(pos, anchor, cancel)?;
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_draft) {
+                p.draft_us += crate::perf::elapsed_us(t0);
+            }
             if draft_base.len() != b * v { return Err(invalid(format!("draft_logits len {} != {}", draft_base.len(), b * v))); }
             ensure_finite("draft logits", &draft_base)?;
             self.block_toks.clear();
             self.block_toks.push(anchor);
             self.draft_hist.clear();
             self.draft_hist.extend_from_slice(&self.history);
+            let t_markov = perf.as_ref().map(|_| std::time::Instant::now());
             for (idx, q_buf) in self.draft_probs.iter_mut().enumerate() {
                 self.draft_row.copy_from_slice(&draft_base[idx * v..(idx + 1) * v]);
                 markov.add_bias_with_pool(self.block_toks[idx], &mut self.draft_row, Some(&self.pool))?;
@@ -871,7 +906,15 @@ impl DsparkSession {
                 self.block_toks.push(tok);
                 self.draft_hist.push(tok);
             }
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_markov) {
+                p.markov_us += crate::perf::elapsed_us(t0);
+            }
+            let t_vnpu = perf.as_ref().map(|_| std::time::Instant::now());
             backend.verify_block_into(pos, &self.block_toks, &ov, &mut self.verify, cancel)?;
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_vnpu) {
+                p.verify_npu_us += crate::perf::elapsed_us(t0);
+            }
+            let t_vcpu = perf.as_ref().map(|_| std::time::Instant::now());
             if self.verify.logits.len() != b * v || self.verify.eos_logits.len() != b || self.verify.gdn_outs.len() != n_visits
                 || self.verify.gdn_outs.iter().any(|o| o.len() != exp_gdn) || self.verify.gdn_traces.len() != n_visits
                 || self.verify.gdn_traces.iter().any(|t| t.len() != exp_tr) || self.verify.taps.is_empty() || !self.verify.taps.len().is_multiple_of(b)
@@ -886,9 +929,16 @@ impl DsparkSession {
                 ensure_all_finite_parallel("verify gdn_out", &self.verify.gdn_outs, Some(&self.pool))?;
                 ensure_all_finite_parallel("verify gdn_trace", &self.verify.gdn_traces, Some(&self.pool))?;
             }
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_vcpu) {
+                p.verify_cpu_us += crate::perf::elapsed_us(t0);
+            }
             let taps_dim = self.verify.taps.len() / b;
             self.stats.rounds += 1;
             self.stats.drafted += b - 1;
+            if let Some(p) = perf.as_deref_mut() {
+                p.rounds += 1;
+            }
+            let t_acc = perf.as_ref().map(|_| std::time::Instant::now());
             let (mut m, mut stopped) = (0usize, false);
             for slot in 0..b {
                 // Keep exact block boundaries relative to max_tokens (not step target_tokens).
@@ -931,15 +981,27 @@ impl DsparkSession {
                     if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
                 }
             }
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_acc) {
+                p.accept_us += crate::perf::elapsed_us(t0);
+            }
             // Overlap CPU GDN state update/rollback (persistent workers) with NPU `append_kv`
             // (calling thread); the two paths touch completely disjoint buffers.
             let taps_slice = &self.verify.taps[..m * taps_dim];
+            let t_ov = perf.as_ref().map(|_| std::time::Instant::now());
+            let mut app_us = 0u64;
             let (cpu_res, append_res) = if m == b {
                 copy_roundtrip_f16_overlapped(
                     &self.verify.gdn_outs,
                     &mut self.prev_gdn,
                     &self.pool,
-                    || backend.append_kv(pos, taps_slice, m, cancel),
+                    || {
+                        let t_app = perf.as_ref().map(|_| std::time::Instant::now());
+                        let r = backend.append_kv(pos, taps_slice, m, cancel);
+                        if let Some(t0) = t_app {
+                            app_us = crate::perf::elapsed_us(t0);
+                        }
+                        r
+                    },
                 )
             } else {
                 rollback_gdn_states_overlapped(
@@ -950,9 +1012,24 @@ impl DsparkSession {
                     &mut self.gdn_scratch,
                     false,
                     &self.pool,
-                    || backend.append_kv(pos, taps_slice, m, cancel),
+                    || {
+                        let t_app = perf.as_ref().map(|_| std::time::Instant::now());
+                        let r = backend.append_kv(pos, taps_slice, m, cancel);
+                        if let Some(t0) = t_app {
+                            app_us = crate::perf::elapsed_us(t0);
+                        }
+                        r
+                    },
                 )
             };
+            if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_ov) {
+                let total_ov = crate::perf::elapsed_us(t0);
+                p.append_us += app_us;
+                p.wait_rb_us += total_ov.saturating_sub(app_us);
+                if m < b {
+                    p.rollback_us += total_ov;
+                }
+            }
             cpu_res?;
             if let Some(res) = append_res {
                 res?;
@@ -968,6 +1045,10 @@ impl DsparkSession {
                 self.finished = true;
                 break;
             }
+        }
+        if let (Some(p), Some(t0)) = (perf, t_win) {
+            p.wall_us += crate::perf::elapsed_us(t0);
+            p.tokens += self.history.len().saturating_sub(start_toks);
         }
         Ok(self.finished)
     }

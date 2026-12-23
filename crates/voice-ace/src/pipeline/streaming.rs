@@ -7,7 +7,7 @@ use std::{
         mpsc, Arc,
     },
     thread::{Scope, ScopedJoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use voice_contract::{CancelToken, TtsError};
 use voice_runtime::LoadedModel;
@@ -18,7 +18,7 @@ use crate::{
     dspark::DSPARK_BLOCK_SIZE,
     dspark_flash,
     frontend::prepare_song,
-    invalid, select_stage_perf_hints, select_text_perf_hint, wall_ms,
+    invalid, select_stage_perf_hints, select_text_perf_hint,
 };
 use super::{
     flow,
@@ -46,11 +46,13 @@ struct GpuDrainBridge<'scope, 'a> {
 }
 
 impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         scope: &'scope Scope<'scope, '_>,
         decoder: Arc<dyn LatentDecoder>,
         gpu_gate: Arc<GpuDecodeGate>,
         gpu_ticket: u64,
+        seg_id: u64,
         assets: Arc<AceAssets>,
         cancel: &'a CancelToken,
         on_decoder_mode_256: &'a mut dyn FnMut(bool),
@@ -68,6 +70,7 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
                 decoder,
                 gpu_gate,
                 gpu_ticket,
+                seg_id,
                 worker_cancel,
                 local_cancel,
                 Some(worker_mode_flag),
@@ -249,11 +252,12 @@ impl AceMusicPipeline {
         target_frames: usize,
         seed: u64,
         sample_params: crate::music::SampleParams,
+        seg_id: u64,
         cancel: &CancelToken,
     ) -> Result<(dspark_flash::FlashDsparkBackend<'a>, crate::dspark::DsparkSession), TtsError> {
         let prefill_key = dspark_flash::PrefixPrefillKey::from_run(cfg, &self.assets, lm_prefix_ids);
         let mut cache_slot = self.take_lm_prefix_cache(lm_flash, &prefill_key);
-        let start_res = dspark_flash::start_dspark_flash_session_with_cache(
+        let start_res = dspark_flash::start_dspark_flash_session_with_cache_seg(
             lm_flash,
             &self.assets,
             cfg,
@@ -263,6 +267,7 @@ impl AceMusicPipeline {
             seed,
             sample_params,
             &mut cache_slot,
+            seg_id,
             cancel,
         );
         match start_res {
@@ -310,14 +315,36 @@ impl AceMusicPipeline {
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
         let gpu_ticket = self.gpu_gate.allocate_ticket();
         let resolved_reference = resolve_reference();
-        let (t_total, cfg) = (wall_ms(), self.effective_config(req)?);
+        let (t_total, cfg) = (Instant::now(), self.effective_config(req)?);
         req.sample_params.validate()?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
         let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
         let text_perf = select_text_perf_hint();
-        let (lm_perf, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
+        let cur_thermal = self.current_thermal();
+        let (lm_perf, flow_perf) = select_stage_perf_hints(req.is_background, cur_thermal);
+        let prof = crate::perf::enabled();
+        let seg_id = crate::perf::next_run_id();
+        if prof {
+            let dec_perf_init = select_decoder_perf_hint(req.is_background, cur_thermal);
+            let dec_backend_name = match &self.decoder_backend {
+                AceDecoderBackend::Npu(_) => "npu",
+                AceDecoderBackend::External(_) | AceDecoderBackend::Vulkan { .. } => "gpu",
+            };
+            let bg = u8::from(req.is_background);
+            let therm = cur_thermal as u8;
+            let lm_p = crate::perf::perf_hint_id(lm_perf);
+            let dit_p = crate::perf::perf_hint_id(flow_perf);
+            let dec_p = crate::perf::perf_hint_id(dec_perf_init);
+            let frames = prepared.target_frames;
+            crate::perf::emit(|| {
+                format!(
+                    "ev=seg_start t_ms={} seg={seg_id} bg={bg} thermal={therm} lm_perf={lm_p} dit_perf={dit_p} dec_perf={dec_p} dec_backend={dec_backend_name} frames={frames}",
+                    crate::perf::mono_ms(),
+                )
+            });
+        }
         // Stage 1: EncodingText with 4-entry LRU cache (lyrics0/1 then prompt0/1 on miss).
         let ((prompt_proj, lyrics_proj), text_ms) =
             self.ensure_text_cond(&cfg, &prepared, text_perf, cancel, on_progress)?;
@@ -397,11 +424,11 @@ impl AceMusicPipeline {
                 let pad_left = eff_text_budget - (p_len + l_len);
                 let max_overlap = flow::window_overlap(flow_frames);
                 let redo_cap = max_overlap.min(ROLLING_REDO_FRAMES);
-                let t_lm_start = wall_ms();
                 struct IntraStreamOut {
                     music_tokens: Vec<usize>,
                     latents: Vec<f32>,
                     emitted_samples: usize,
+                    prefill_ms: f64,
                     lm_ms: f64,
                     flow_ms: f64,
                     decode_ms: f64,
@@ -466,7 +493,7 @@ impl AceMusicPipeline {
                                             skip_applied.set(true);
                                         }
                                     }
-                                    let t_d = wall_ms();
+                                    let t_d = Instant::now();
                                     let mut cb_err: Option<TtsError> = None;
                                     let res = dec.push_finalized_latents(
                                         &**flash,
@@ -495,7 +522,7 @@ impl AceMusicPipeline {
                                             });
                                         },
                                     );
-                                    decode_ms.set(decode_ms.get() + (wall_ms() - t_d).max(0.0));
+                                    decode_ms.set(decode_ms.get() + t_d.elapsed().as_secs_f64() * 1000.0);
                                     if let Some(err) = cb_err {
                                         return Err(err);
                                     }
@@ -557,7 +584,8 @@ impl AceMusicPipeline {
                     let stream_out = match (dec_flash_opt, npu_meta_opt.as_ref(), ext_decoder_opt.as_ref()) {
                         (Some(dec_flash), Some(npu_meta), _) => {
                             on_decoder_mode_256(false);
-                            let npu_dec = NpuAceDecoder::new(npu_meta.clone(), 0)?;
+                            let mut npu_dec = NpuAceDecoder::new(npu_meta.clone(), 0)?;
+                            npu_dec.set_seg_id(seg_id);
                             let bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
                                 &self.active_npu_decoder_bytes,
                                 npu_dec.estimated_rss_bytes(),
@@ -572,7 +600,7 @@ impl AceMusicPipeline {
                             }
                         }
                         (_, _, Some(ext_dec)) => StreamOut::Gpu(GpuDrainBridge::spawn(
-                            scope, ext_dec.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel, on_decoder_mode_256,
+                            scope, ext_dec.clone(), self.gpu_gate.clone(), gpu_ticket, seg_id, self.assets.clone(), cancel, on_decoder_mode_256,
                         )),
                         _ => return Err(TtsError::Internal("no active decoder backend".into())),
                     };
@@ -586,9 +614,10 @@ impl AceMusicPipeline {
                         return Err(err);
                     }
 
+                    let t_prefill = Instant::now();
                     let start_res = self.start_dspark_session_cached(
                         &lm_flash, &cfg, markov, &prepared.lm_prefix_ids,
-                        prepared.target_frames, req.seed, req.sample_params, cancel,
+                        prepared.target_frames, req.seed, req.sample_params, seg_id, cancel,
                     );
                     let (mut lm_backend, mut lm_session) = match start_res {
                         Ok(pair) => pair,
@@ -600,8 +629,12 @@ impl AceMusicPipeline {
                             return Err(err);
                         }
                     };
-                    let mut lm_ms_acc = (wall_ms() - t_lm_start).max(0.0);
+                    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+                    let mut lm_ms_acc = prefill_ms;
                     let mut flow_ms_acc = 0.0f64;
+                    let mut win_idx = 0usize;
+                    let mut lm_perf_buf = crate::perf::LmWinPerf::default();
+                    let mut dit_perf_buf = crate::perf::DitWinPerf::default();
 
                     let count_remaining_windows = |from_rendered: usize, target: usize| -> usize {
                         let mut r = from_rendered;
@@ -686,7 +719,7 @@ impl AceMusicPipeline {
                         if !lm_done {
                             let (step_lm_perf, _) = select_stage_perf_hints(req.is_background, self.current_thermal());
                             lm_flash.set_perf_hint(step_lm_perf);
-                            let t_w = wall_ms();
+                            let t_w = Instant::now();
                             let prog_cell = RefCell::new(&mut *on_progress);
                             let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
                             let mut lm_prog = |cur, tot| {
@@ -695,11 +728,25 @@ impl AceMusicPipeline {
                             let mut lm_step = || -> Result<(), TtsError> {
                                 stream_out.drain_ready(target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())
                             };
-                            match lm_session.step_until(&mut lm_backend, markov, want_end, req.sample_params, Some(&mut lm_prog), Some(&mut lm_step), cancel) {
+                            lm_perf_buf.reset();
+                            let lm_res = lm_session.step_until_profiled(
+                                &mut lm_backend,
+                                markov,
+                                want_end,
+                                req.sample_params,
+                                Some(&mut lm_prog),
+                                Some(&mut lm_step),
+                                prof.then_some(&mut lm_perf_buf),
+                                cancel,
+                            );
+                            match lm_res {
                                 Ok(done) => lm_done = done,
                                 Err(err) => { loop_err = Some(err); break; }
                             }
-                            lm_ms_acc += (wall_ms() - t_w).max(0.0);
+                            if prof {
+                                lm_perf_buf.emit_win(seg_id, win_idx);
+                            }
+                            lm_ms_acc += t_w.elapsed().as_secs_f64() * 1000.0;
                             let drain_res = stream_out.drain_ready(
                                 target_samples_cell.get(),
                                 *prog_cell.borrow_mut(),
@@ -781,7 +828,7 @@ impl AceMusicPipeline {
                         let redo = overlap.min(16);
                         let (_, step_flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
                         flow_flash.set_perf_hint(step_flow_perf);
-                        let t_f = wall_ms();
+                        let t_f = Instant::now();
                         let prog_cell = RefCell::new(&mut *on_progress);
                         let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
                         let mut flow_prog = |cur, tot| {
@@ -790,10 +837,12 @@ impl AceMusicPipeline {
                         let mut flow_step = || -> Result<(), TtsError> {
                             stream_out.drain_ready(target_samples_cell.get(), *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())
                         };
+                        dit_perf_buf.reset();
                         let mut scratch = flow::FlowScratch {
                             step_in: &mut step_in,
                             dit_in: &mut dit_in,
                             done_nfe_steps: &mut done_nfe_steps,
+                            perf: prof.then_some(&mut dit_perf_buf),
                         };
                         let mut callbacks = flow::FlowCallbacks {
                             on_progress: Some(&mut flow_prog),
@@ -811,7 +860,11 @@ impl AceMusicPipeline {
                             Ok(v) => v,
                             Err(err) => { loop_err = Some(err); break; }
                         };
-                        flow_ms_acc += (wall_ms() - t_f).max(0.0);
+                        if prof {
+                            dit_perf_buf.emit_win(seg_id, win_idx);
+                        }
+                        win_idx += 1;
+                        flow_ms_acc += t_f.elapsed().as_secs_f64() * 1000.0;
                         retained.truncate(start * LATENT_DIM);
                         retained.extend_from_slice(&win_lat);
                         rendered = end;
@@ -872,12 +925,18 @@ impl AceMusicPipeline {
                         .and_then(|n| n.checked_mul(samples_per_latent_f32))
                         .ok_or_else(|| invalid("target_samples overflow"))?;
 
+                    let mut emit_release = |lat: &[f32]| {
+                        crate::perf::emit(|| {
+                            format!("ev=npu_release t_ms={} seg={seg_id}", crate::perf::mono_ms())
+                        });
+                        on_npu_released(lat);
+                    };
                     let (emitted_samples, worker_decode_ms) = stream_out.finish(
                         &mut npu_guard,
                         &retained,
                         final_target_samples,
                         cancel,
-                        on_npu_released,
+                        &mut emit_release,
                         on_progress,
                         on_pcm_chunk,
                     )?;
@@ -885,6 +944,7 @@ impl AceMusicPipeline {
                         music_tokens,
                         latents: retained,
                         emitted_samples,
+                        prefill_ms,
                         lm_ms: lm_ms_acc,
                         flow_ms: flow_ms_acc,
                         decode_ms: worker_decode_ms,
@@ -896,8 +956,20 @@ impl AceMusicPipeline {
                     lm_ms: stream_res.lm_ms,
                     flow_ms: stream_res.flow_ms,
                     decode_ms: stream_res.decode_ms,
-                    total_ms: wall_ms() - t_total,
+                    total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
                 };
+                let prefill_ms = stream_res.prefill_ms;
+                let emitted = stream_res.emitted_samples;
+                crate::perf::emit(|| {
+                    format!(
+                        "ev=seg_end t_ms={} seg={seg_id} wall_ms={:.2} prefill_ms={prefill_ms:.2} lm_ms={:.2} dit_ms={:.2} dec_ms={:.2} pcm_samples={emitted}",
+                        crate::perf::mono_ms(),
+                        timings.total_ms,
+                        timings.lm_ms,
+                        timings.flow_ms,
+                        timings.decode_ms,
+                    )
+                });
                 return Ok(GeneratedSongInfo {
                     sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: stream_res.music_tokens.len(),
                     total_samples: stream_res.emitted_samples, music_tokens: stream_res.music_tokens,
@@ -908,17 +980,34 @@ impl AceMusicPipeline {
         }
 
         // Monolithic path: Stage 2 (ComposingLm) then Stage 3 (RenderingFlow || DecodingAudio).
-        let t_lm = wall_ms();
+        let t_lm = Instant::now();
         let (lm_perf, _) = select_stage_perf_hints(req.is_background, self.current_thermal());
+        let mut prefill_ms = 0.0f64;
         let music_tokens = if use_dspark {
             let markov = markov_opt.expect("markov checked when dspark is enabled");
             self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                let t_pf = crate::perf::enabled().then(Instant::now);
                 let (mut backend, mut session) = self.start_dspark_session_cached(
                     m, &cfg, markov, &prepared.lm_prefix_ids,
-                    prepared.target_frames, req.seed, req.sample_params, cancel,
+                    prepared.target_frames, req.seed, req.sample_params, seg_id, cancel,
                 )?;
-                let _ = session.step_until(&mut backend, markov, prepared.target_frames, req.sample_params, Some(&mut lm_prog), None, cancel)?;
+                prefill_ms = t_pf.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                let mut lm_perf_buf = crate::perf::LmWinPerf::default();
+                let lm_prof = crate::perf::enabled();
+                let _ = session.step_until_profiled(
+                    &mut backend,
+                    markov,
+                    prepared.target_frames,
+                    req.sample_params,
+                    Some(&mut lm_prog),
+                    None,
+                    lm_prof.then_some(&mut lm_perf_buf),
+                    cancel,
+                )?;
+                if lm_prof {
+                    lm_perf_buf.emit_win(seg_id, 0);
+                }
                 Ok(session.into_result())
             })?.tokens
         } else {
@@ -928,7 +1017,7 @@ impl AceMusicPipeline {
                 music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
             })?
         };
-        let lm_ms = wall_ms() - t_lm;
+        let lm_ms = t_lm.elapsed().as_secs_f64() * 1000.0;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         if music_tokens.len() < 2 { return Err(invalid("music LM emitted fewer than 2 tokens")); }
 
@@ -959,7 +1048,7 @@ impl AceMusicPipeline {
             // before calling `on_npu_released` and dropping `npu_guard`.
             on_decoder_mode_256(false);
             let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
-            let t_flow_only = wall_ms();
+            let t_flow_only = Instant::now();
             let latents = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, flow_perf, cancel, |m| {
                 let mut flow_prog = |cur, tot| {
                     on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
@@ -981,20 +1070,21 @@ impl AceMusicPipeline {
                     on_step: None,
                 };
                 flow::render_multi_window_latents_streaming_with_shards(
-                    &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, cancel,
+                    &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, seg_id, cancel,
                 )
             })?;
-            let flow_ms = (wall_ms() - t_flow_only).max(0.0);
+            let flow_ms = t_flow_only.elapsed().as_secs_f64() * 1000.0;
 
             let dec_perf = select_decoder_perf_hint(req.is_background, self.current_thermal());
             let dec_ids = npu_meta.subgraph_ids();
             let mut npu_dec = NpuAceDecoder::new(npu_meta.clone(), initial_skip_samples)?;
+            npu_dec.set_seg_id(seg_id);
             let _npu_dec_bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
                 &self.active_npu_decoder_bytes,
                 npu_dec.estimated_rss_bytes(),
             );
             let mut emitted_samples = 0usize;
-            let t_dec = wall_ms();
+            let t_dec = Instant::now();
             self.with_resident_slot_arc(&cfg, NpuGroupSlot::Dec, &dec_ids, dec_perf, cancel, |dec_flash| {
                 let mut cb_err: Option<TtsError> = None;
                 let res = npu_dec.push_finalized_latents(
@@ -1028,7 +1118,7 @@ impl AceMusicPipeline {
                 }
                 res
             })?;
-            let decode_ms = (wall_ms() - t_dec).max(0.0);
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
             if cancel.is_cancelled() {
                 drop(npu_guard.take());
                 return Err(TtsError::Cancelled);
@@ -1039,6 +1129,11 @@ impl AceMusicPipeline {
                     "decoded sample count mismatch: emitted {emitted_samples} != expected {target_samples}"
                 )));
             }
+            if prof {
+                crate::perf::emit(|| {
+                    format!("ev=npu_release t_ms={} seg={seg_id}", crate::perf::mono_ms())
+                });
+            }
             on_npu_released(&latents);
             drop(npu_guard.take());
             (latents, emitted_samples, flow_ms, decode_ms)
@@ -1047,12 +1142,12 @@ impl AceMusicPipeline {
                 .ok_or_else(|| TtsError::Internal("no active decoder backend".into()))?;
             std::thread::scope(|scope| -> Result<(Vec<f32>, usize, f64, f64), TtsError> {
                 let mut bridge = GpuDrainBridge::spawn(
-                    scope, ext_decoder, self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel, on_decoder_mode_256,
+                    scope, ext_decoder, self.gpu_gate.clone(), gpu_ticket, seg_id, self.assets.clone(), cancel, on_decoder_mode_256,
                 );
                 let initial_skip_sent = Cell::new(false);
 
                 let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
-                let t_flow_only = wall_ms();
+                let t_flow_only = Instant::now();
                 let flow_res = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, flow_perf, cancel, |m| {
                     let prog_cell = RefCell::new(&mut *on_progress);
                     let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
@@ -1089,12 +1184,12 @@ impl AceMusicPipeline {
                         on_step: Some(&mut flow_step),
                     };
                     flow::render_multi_window_latents_streaming_with_shards(
-                        &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, cancel,
+                        &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, seg_id, cancel,
                     )
                 });
 
                 // `with_resident_slot` has already dropped the resident mutex; drop `lat_tx` now.
-                let flow_ms = (wall_ms() - t_flow_only).max(0.0);
+                let flow_ms = t_flow_only.elapsed().as_secs_f64() * 1000.0;
                 bridge.close_latents();
 
                 let latents = match flow_res {
@@ -1105,11 +1200,17 @@ impl AceMusicPipeline {
                     }
                 };
 
+                let mut emit_release = |lat: &[f32]| {
+                    crate::perf::emit(|| {
+                        format!("ev=npu_release t_ms={} seg={seg_id}", crate::perf::mono_ms())
+                    });
+                    on_npu_released(lat);
+                };
                 let (emitted_samples, worker_decode_ms) = bridge.finish_gpu_drain(
                     &mut npu_guard,
                     &latents,
                     target_samples,
-                    on_npu_released,
+                    &mut emit_release,
                     on_progress,
                     on_pcm_chunk,
                 )?;
@@ -1117,7 +1218,23 @@ impl AceMusicPipeline {
             })?
         };
 
-        let timings = StageTimings { text_ms, lm_ms, flow_ms, decode_ms, total_ms: wall_ms() - t_total };
+        let timings = StageTimings {
+            text_ms,
+            lm_ms,
+            flow_ms,
+            decode_ms,
+            total_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+        };
+        crate::perf::emit(|| {
+            format!(
+                "ev=seg_end t_ms={} seg={seg_id} wall_ms={:.2} prefill_ms={prefill_ms:.2} lm_ms={:.2} dit_ms={:.2} dec_ms={:.2} pcm_samples={emitted_samples}",
+                crate::perf::mono_ms(),
+                timings.total_ms,
+                timings.lm_ms,
+                timings.flow_ms,
+                timings.decode_ms,
+            )
+        });
         Ok(GeneratedSongInfo {
             sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: music_tokens.len(),
             total_samples: emitted_samples, music_tokens, latents, timings, resolved_language: prepared.resolved_language,
