@@ -462,18 +462,39 @@ class VoicePreferencesTest {
         VoicePreferences.saveLastUiModality(prefs, "tts", longSafe)
         assertEquals("M".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS), VoicePreferences.getLastUiModelLabel(prefs))
 
-        // Explicit updateModality=false leaves modality untouched.
+        // Same-modality saveLastUiModality preserves cached title and palette.
         VoicePreferences.saveLastUiAppearance(
             sharedPrefs = prefs,
             paletteKey = "lilac_smoke",
             title = "雨夜爵士",
+            modality = "music",
+            modelLabel = "ACE Flash",
+        )
+        VoicePreferences.saveLastUiModality(prefs, "music", "ACE Flash v2")
+        assertEquals("music", VoicePreferences.getLastUiModality(prefs))
+        assertEquals("ACE Flash v2", VoicePreferences.getLastUiModelLabel(prefs))
+        assertEquals("lilac_smoke", VoicePreferences.getLastUiPalette(prefs))
+        assertEquals("雨夜爵士", VoicePreferences.getLastUiTitle(prefs))
+
+        // Cross-modality saveLastUiModality atomically clears stale title and palette.
+        VoicePreferences.saveLastUiModality(prefs, "tts", "bellbird-ming-v79")
+        assertEquals("tts", VoicePreferences.getLastUiModality(prefs))
+        assertEquals("bellbird-ming-v79", VoicePreferences.getLastUiModelLabel(prefs))
+        assertNull(VoicePreferences.getLastUiPalette(prefs))
+        assertNull(VoicePreferences.getLastUiTitle(prefs))
+
+        // Explicit updateModality=false leaves modality untouched.
+        VoicePreferences.saveLastUiAppearance(
+            sharedPrefs = prefs,
+            paletteKey = "oat_khaki",
+            title = "晨光木吉他",
             modality = "music",
             modelLabel = null,
             updateModality = false,
             updateModelLabel = false,
         )
         assertEquals("tts", VoicePreferences.getLastUiModality(prefs))
-        assertEquals("M".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS), VoicePreferences.getLastUiModelLabel(prefs))
+        assertEquals("bellbird-ming-v79", VoicePreferences.getLastUiModelLabel(prefs))
     }
 
     @Test

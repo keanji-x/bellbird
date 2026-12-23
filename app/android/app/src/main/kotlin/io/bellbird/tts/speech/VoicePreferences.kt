@@ -308,11 +308,18 @@ object VoicePreferences {
         modelLabel: String?,
     ) {
         val editor = sharedPrefs.edit()
+        val prevModality = getLastUiModality(sharedPrefs)
         val cleanModality = normalizeUiModality(modality)
         if (cleanModality == null) {
             editor.remove(KEY_LAST_UI_MODALITY)
         } else {
             editor.putString(KEY_LAST_UI_MODALITY, cleanModality)
+        }
+        // Clear stale title/palette atomically whenever the modality changes so
+        // cross-modality launches never pair a new modality icon with an old title.
+        if (prevModality != cleanModality) {
+            editor.remove(KEY_LAST_UI_TITLE)
+            editor.remove(KEY_LAST_UI_PALETTE)
         }
         val cleanLabel = sanitizeLastUiModelLabel(modelLabel)
         if (cleanLabel == null) {

@@ -108,15 +108,22 @@ class HomePlaybackController extends ChangeNotifier {
   bool get loading => _loading;
   bool get showWaitHint => _showWaitHint;
   EngineInitProgress? get initProgress => _initProgress;
+  bool get _hasModalityMismatch =>
+      _initProgress?.modality != null &&
+      _cachedStartupModality != null &&
+      _initProgress!.modality != _cachedStartupModality;
+
   ModelModality? get startupModality =>
       _initProgress?.modality ?? _cachedStartupModality;
   String? get startupModelLabel {
     final fromProgress = _initProgress?.modelName.trim() ?? '';
     if (fromProgress.isNotEmpty) return fromProgress;
+    if (_hasModalityMismatch) return null;
     final fromSnapshot = _cachedStartupModelLabel?.trim() ?? '';
     return fromSnapshot.isNotEmpty ? fromSnapshot : null;
   }
   String? get startupTitle {
+    if (_hasModalityMismatch) return null;
     final fromSnapshot = _cachedStartupTitle?.trim() ?? '';
     return fromSnapshot.isNotEmpty ? fromSnapshot : null;
   }
@@ -139,7 +146,11 @@ class HomePlaybackController extends ChangeNotifier {
   MorandiPalette get fromPalette => _fromPalette;
   int get paletteEpoch => _paletteEpoch;
 
-  bool get voicesUnavailable => !_loading && _engineStatus.ready && _voices.isEmpty;
+  bool get voicesUnavailable =>
+      !_loading &&
+      _engineStatus.ready &&
+      ModelModality.fromRaw(_engineStatus.modality) != ModelModality.music &&
+      _voices.isEmpty;
   bool get missingModel => !_loading && !_engineStatus.ready;
   String get modelDownloadUrl =>
       _modelGuideInfo?.downloadUrl ?? DeviceModelGuideInfo.defaultDownloadUrl;
@@ -282,6 +293,20 @@ class HomePlaybackController extends ChangeNotifier {
       (progress) {
         if (_disposed || progress.stage == EngineInitStage.traceUpdated) return;
         _initProgress = progress;
+        if (_loading &&
+            progress.modality != null &&
+            _cachedStartupModality != null &&
+            progress.modality != _cachedStartupModality) {
+          _cachedStartupTitle = null;
+          _cachedStartupModelLabel = null;
+          _fromPalette = MorandiPalette.defaultSurface;
+          _paletteEpoch++;
+          playback.value = (
+            voice: VoiceItem.placeholder,
+            phase: phase,
+            amplitude: 0.0,
+          );
+        }
         if (_loading) _notify();
       },
       onError: (_) {},
@@ -319,12 +344,14 @@ class HomePlaybackController extends ChangeNotifier {
     );
   }
 
-  Future<void> _hydrateFromNative() async {
+  Future<void> _hydrateFromNative({bool isHotReload = false}) async {
     final revision = _refreshRevision;
     final langRevision = _languageRevision;
 
     // Stage 1: restore language and last-known neutral appearance without
-    // waiting on native EngineBridge initialization.
+    // waiting on native EngineBridge initialization. During a hot-reload,
+    // skip applying the prior model's cached snapshot hints so a cross-modality
+    // switch never flashes the old modality's title or palette.
     final startup = await bridge.getStartupSnapshot();
     if (_disposed) return;
     if (langRevision == _languageRevision) {
@@ -332,31 +359,33 @@ class HomePlaybackController extends ChangeNotifier {
         AppLanguage.fromStorageKey(startup.appLanguage),
       );
     }
-    final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
-    _cachedStartupModality = startup.lastModality;
-    _cachedStartupModelLabel = startup.modelLabel;
-    _cachedStartupTitle = startup.title;
-    if (_loading &&
-        (cachedPalette != null ||
-            startup.title != null ||
-            startup.lastModality != null ||
-            startup.modelLabel != null)) {
-      if (cachedPalette != null || startup.title != null) {
-        final shellVoice = VoiceItem.shell(
-          palette: cachedPalette ?? MorandiPalette.defaultSurface,
-          title: startup.title ?? VoiceItem.placeholder.title,
-        );
-        _fromPalette = shellVoice.palette;
-        _paletteEpoch++;
-        playback.value = (voice: shellVoice, phase: phase, amplitude: 0.0);
-        if (!passage.isCustom) {
-          _timeline = PassageTimeline(
-            _defaultPassageFor(shellVoice, _languageCode()),
+    if (!isHotReload) {
+      final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
+      _cachedStartupModality = startup.lastModality;
+      _cachedStartupModelLabel = startup.modelLabel;
+      _cachedStartupTitle = startup.title;
+      if (_loading &&
+          (cachedPalette != null ||
+              startup.title != null ||
+              startup.lastModality != null ||
+              startup.modelLabel != null)) {
+        if (cachedPalette != null || startup.title != null) {
+          final shellVoice = VoiceItem.shell(
+            palette: cachedPalette ?? MorandiPalette.defaultSurface,
+            title: startup.title ?? VoiceItem.placeholder.title,
           );
-          _recomputeEstimatedSeconds();
+          _fromPalette = shellVoice.palette;
+          _paletteEpoch++;
+          playback.value = (voice: shellVoice, phase: phase, amplitude: 0.0);
+          if (!passage.isCustom) {
+            _timeline = PassageTimeline(
+              _defaultPassageFor(shellVoice, _languageCode()),
+            );
+            _recomputeEstimatedSeconds();
+          }
         }
+        _notify();
       }
-      _notify();
     }
 
     // Stage 2 (authoritative): wait once on engine init, then load the catalog
@@ -481,10 +510,19 @@ class HomePlaybackController extends ChangeNotifier {
     ++_refreshRevision;
     _loading = true;
     _initProgress = null;
+    _cachedStartupModality = null;
+    _cachedStartupModelLabel = null;
+    _cachedStartupTitle = null;
+    _fromPalette = MorandiPalette.defaultSurface;
+    _paletteEpoch++;
+    playback.value = (
+      voice: VoiceItem.placeholder,
+      phase: PreviewPhase.loading,
+      amplitude: 0.0,
+    );
     _startLoadingHintTimer();
-    _setPreview(PreviewPhase.loading);
     _notify();
-    _voiceLoad = _hydrateFromNative();
+    _voiceLoad = _hydrateFromNative(isHotReload: true);
     await _voiceLoad;
   }
 

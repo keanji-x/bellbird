@@ -16,6 +16,32 @@ import 'package:material_ui/material_ui.dart';
 import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';
 
+class _ReloadGateBridge extends FakeVoicePlatformBridge {
+  _ReloadGateBridge({
+    super.autoPlay = false,
+    super.initialization,
+    super.cachedModality,
+    super.cachedModelLabel,
+    super.cachedPaletteKey,
+    super.cachedTitle,
+    super.engineStatus,
+    super.voices,
+  });
+
+  final List<Completer<void>> initGates = [];
+
+  @override
+  Future<EngineStatus> getEngineStatus() async {
+    engineStatusCalls++;
+    if (initGates.isNotEmpty) {
+      await initGates.removeAt(0).future;
+    } else {
+      await initialization;
+    }
+    return engineStatus;
+  }
+}
+
 class _BlockingRoles extends FakeRoles {
   _BlockingRoles(this.initFuture, {String active = 'natural'}) {
     this.active = active;
@@ -675,6 +701,232 @@ void main() {
       expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
 
       nativeInit.complete();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Music engine resume and ModelSelectionPage pop never trigger reloadVoices or flash boot stage',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final bridge = FakeVoicePlatformBridge(
+        autoPlay: false,
+        engineStatus: const EngineStatus(
+          ready: true,
+          modality: 'music',
+          engineGeneration: 7,
+          modelName: 'ace_flash.qtts',
+          modelSourceKey: 'bbpack:ace-flash-v79:1',
+          htpActive: true,
+        ),
+        voices: const [],
+      );
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge));
+      await tester.pumpAndSettle();
+
+      final statusCallsAfterReady = bridge.engineStatusCalls;
+      expect(find.byKey(const Key('music_play_btn')), findsOneWidget);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
+
+      // 1. App resume with same generation music engine: 0 extra reloadVoices().
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
+      await tester.pumpAndSettle();
+      // Only 1 getEngineStatus() from refreshSystemTtsStatus(), NOT a 2nd from reloadVoices().
+      expect(bridge.engineStatusCalls, statusCallsAfterReady + 1);
+      expect(find.byKey(const Key('music_play_btn')), findsOneWidget);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
+
+      // 2. Open ModelSelectionPage via header switcher and immediately pop back.
+      final callsBeforeNav = bridge.engineStatusCalls;
+      await tester.tap(find.byKey(const Key('header_model_switcher_btn')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+      tester.state<NavigatorState>(find.byType(Navigator)).pop();
+      await tester.pumpAndSettle();
+
+      expect(bridge.engineStatusCalls, callsBeforeNav + 1);
+      expect(find.byKey(const Key('music_play_btn')), findsOneWidget);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'AnimatedSwitcher ignores pointer, semantics, and focus on exiting stage during 260ms fade-out',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final roles = FakeRoles()..active = 'natural';
+      final bridge = _ReloadGateBridge(
+        autoPlay: false,
+        engineStatus: const EngineStatus(
+          ready: true,
+          modality: 'music',
+          engineGeneration: 1,
+          modelName: 'ace_flash.qtts',
+          modelSourceKey: 'bbpack:ace-flash-v79:1',
+          htpActive: true,
+        ),
+        voices: const [],
+      );
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('music_play_btn')), findsOneWidget);
+      final radioStartsBefore = bridge.musicStartCalls.length;
+
+      // Switch to TTS engine: first getEngineStatus() (refreshSystemTtsStatus) completes
+      // immediately with generation 2; second getEngineStatus() (reloadVoices) blocks
+      // on reloadGate while the music stage fades out over 260ms.
+      final refreshGate = Completer<void>()..complete();
+      final reloadGate = Completer<void>();
+      bridge.initGates.addAll([refreshGate, reloadGate]);
+      bridge.engineStatus = const EngineStatus(
+        ready: true,
+        modality: 'tts',
+        engineGeneration: 2,
+        modelName: 'model.qtts',
+        htpActive: true,
+        supportsStyleControl: true,
+      );
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final exitingMusicBtn = find.byKey(const Key('music_play_btn'));
+      expect(exitingMusicBtn, findsOneWidget);
+      final ignoreAncestors = find.ancestor(
+        of: exitingMusicBtn,
+        matching: find.byType(IgnorePointer),
+      );
+      expect(
+        ignoreAncestors.evaluate().any(
+          (e) => (e.widget as IgnorePointer).ignoring,
+        ),
+        isTrue,
+      );
+      expect(
+        find.ancestor(
+          of: exitingMusicBtn,
+          matching: find.byType(ExcludeSemantics),
+        ),
+        findsWidgets,
+      );
+      expect(
+        find.ancestor(
+          of: exitingMusicBtn,
+          matching: find.byType(ExcludeFocus),
+        ),
+        findsWidgets,
+      );
+      await tester.tap(exitingMusicBtn, warnIfMissed: false);
+      await tester.pump();
+      expect(bridge.musicStartCalls.length, radioStartsBefore);
+      reloadGate.complete();
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'Cross-modality init event and hot reload never leak stale title or palette onto TerminalBootWorkspace',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final nativeInit = Completer<void>();
+      final bridge = _ReloadGateBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+        cachedModality: 'music',
+        cachedModelLabel: 'ACE Flash',
+        cachedPaletteKey: MorandiPalette.oatKhaki.key,
+        cachedTitle: '深夜钢琴 · Lo-Fi',
+        engineStatus: const EngineStatus(
+          ready: true,
+          modality: 'tts',
+          engineGeneration: 1,
+          modelName: 'model.qtts',
+          htpActive: true,
+          supportsStyleControl: true,
+        ),
+      );
+      final roles = _BlockingRoles(nativeInit.future, active: 'natural');
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+      expect(find.text('深夜钢琴 · Lo-Fi'), findsOneWidget);
+
+      // Native reports a TTS model during boot: stale music title & palette clear immediately.
+      bridge.emitEngineInitProgress(
+        EngineInitStage.verifying,
+        modelName: 'bellbird-ming-v79',
+        modality: ModelModality.tts,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('boot_modality_icon_tts')), findsOneWidget);
+      expect(find.text('深夜钢琴 · Lo-Fi'), findsNothing);
+      expect(find.text('ACE Flash'), findsNothing);
+      expect(find.text('bellbird-ming-v79'), findsOneWidget);
+      final headerAfterMismatch = tester.widget<VoiceHeader>(
+        find.byType(VoiceHeader),
+      );
+      expect(headerAfterMismatch.palette.key, MorandiPalette.defaultSurface.key);
+
+      // Finish cold start into TTS.
+      nativeInit.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(ReadingWindow), findsOneWidget);
+
+      // Hot-reload switching to music must NOT re-display stale TTS title/palette from snapshot.
+      bridge.cachedModality = 'tts';
+      bridge.cachedTitle = '标准自然';
+      bridge.cachedModelLabel = 'Old TTS';
+      bridge.cachedPaletteKey = MorandiPalette.lilacSmoke.key;
+      final refreshGate = Completer<void>()..complete();
+      final reloadGate = Completer<void>();
+      bridge.initGates.addAll([refreshGate, reloadGate]);
+      bridge.engineStatus = const EngineStatus(
+        ready: true,
+        modality: 'music',
+        engineGeneration: 2,
+        modelName: 'ace_flash.qtts',
+        modelSourceKey: 'bbpack:ace-flash-v79:1',
+        htpActive: true,
+      );
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 240));
+
+      expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
+      expect(find.text('标准自然'), findsNothing);
+      expect(find.text('Old TTS'), findsNothing);
+      expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
+
+      reloadGate.complete();
       await tester.pumpAndSettle();
     },
   );

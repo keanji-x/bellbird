@@ -858,6 +858,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
                 : const Duration(milliseconds: 260),
             switchInCurve: Curves.easeOutCubic,
             switchOutCurve: Curves.easeOutCubic,
+            layoutBuilder: (Widget? currentChild, List<Widget> previousChildren) {
+              return Stack(
+                fit: StackFit.expand,
+                alignment: Alignment.topCenter,
+                children: <Widget>[
+                  for (final child in previousChildren)
+                    IgnorePointer(
+                      ignoring: true,
+                      child: ExcludeSemantics(
+                        child: ExcludeFocus(child: child),
+                      ),
+                    ),
+                  ?currentChild,
+                ],
+              );
+            },
             child: KeyedSubtree(
               key: ValueKey('stage_${workspace.stageTransitionKey}'),
               child: Column(

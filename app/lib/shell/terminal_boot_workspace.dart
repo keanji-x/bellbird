@@ -45,12 +45,14 @@ class TerminalBootWorkspace extends TerminalWorkspace {
   /// Maps an [EngineInitStage] onto the normalized 0..1 needle position along
   /// the 40-division Braun calibration scale.
   static double progressForStage(EngineInitStage? stage) => switch (stage) {
-    EngineInitStage.discovering => 0.14,
+    EngineInitStage.discovering || EngineInitStage.traceUpdated => 0.14,
     EngineInitStage.verifying => 0.34,
     EngineInitStage.compilingNpu => 0.62,
     EngineInitStage.loadingEngine => 0.64,
     EngineInitStage.ready => 1.0,
-    EngineInitStage.missing || EngineInitStage.failed => 0.0,
+    EngineInitStage.missing ||
+    EngineInitStage.failed ||
+    EngineInitStage.deferred => 0.0,
     null => 0.14,
   };
 
@@ -70,7 +72,8 @@ class TerminalBootWorkspace extends TerminalWorkspace {
 
   bool get _isTerminalStage =>
       initProgress?.stage == EngineInitStage.missing ||
-      initProgress?.stage == EngineInitStage.failed;
+      initProgress?.stage == EngineInitStage.failed ||
+      initProgress?.stage == EngineInitStage.deferred;
 
   bool get _visible => showLoadingHint && !_isTerminalStage;
 

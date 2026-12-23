@@ -1107,109 +1107,119 @@ void main() {
         tester.view.reset();
       });
 
-      for (final (
-            locale,
-            badgeText,
-            verifyingText,
-            loadingText,
-            compilingText,
-            switchModelText,
-          )
-          in const [
-            (
-              Locale('en', 'US'),
-              'Calibrating',
-              'Verifying model… (bellbird-ming-v79)',
-              'Loading model engine… (bellbird-ming-v79)',
-              'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)… (bellbird-ming-litert-npu)',
-              'Switch model',
+      for (final viewportWidth in const [320.0, 360.0]) {
+        for (final (
+              locale,
+              badgeText,
+              verifyingText,
+              loadingText,
+              compilingText,
+              switchModelText,
+            )
+            in const [
+              (
+                Locale('en', 'US'),
+                'Calibrating',
+                'Verifying model… (bellbird-ming-v79)',
+                'Loading model engine… (bellbird-ming-v79)',
+                'Compiling accelerator graphs for your chip (first run only, may take ~30–60s)… (bellbird-ming-litert-npu)',
+                'Switch model',
+              ),
+              (
+                Locale('es', 'MX'),
+                'Calibrando',
+                'Verificando modelo… (bellbird-ming-v79)',
+                'Cargando motor del modelo… (bellbird-ming-v79)',
+                'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)… (bellbird-ming-litert-npu)',
+                'Cambiar modelo',
+              ),
+              (
+                Locale('zh', 'CN'),
+                '校准中',
+                '正在校验模型…（bellbird-ming-v79）',
+                '正在装载模型引擎…（bellbird-ming-v79）',
+                '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（bellbird-ming-litert-npu）',
+                '切换其他模型',
+              ),
+              (
+                Locale('th', 'TH'),
+                'กำลังปรับเทียบ',
+                'กำลังตรวจสอบโมเดล… (bellbird-ming-v79)',
+                'กำลังโหลดเอนจินโมเดล… (bellbird-ming-v79)',
+                'กำลังคอมไพล์กราฟเร่งความเร็วสำหรับชิปของคุณ (เฉพาะครั้งแรก อาจใช้เวลา ~30–60 วินาที)… (bellbird-ming-litert-npu)',
+                'เปลี่ยนโมเดล',
+              ),
+            ]) {
+          tester.platformDispatcher.localesTestValue = [locale];
+          tester.platformDispatcher.localeTestValue = locale;
+          tester.view.physicalSize = Size(viewportWidth * 2, 1280); // @ 2x
+          tester.view.devicePixelRatio = 2.0;
+
+          final nativeInit = Completer<void>();
+          final bridge = FakeVoicePlatformBridge(
+            initialization: nativeInit.future,
+            autoPlay: false,
+          );
+          final roles = FakeRoles()..active = 'natural';
+
+          await tester.pumpWidget(
+            MediaQuery(
+              key: ValueKey('cold_start_${viewportWidth.toInt()}_${locale.languageCode}'),
+              data: MediaQueryData(
+                size: Size(viewportWidth, 640),
+                padding: const EdgeInsets.only(top: 40, bottom: 24),
+                textScaler: const TextScaler.linear(1.35),
+              ),
+              child: BellbirdApp(bridge: bridge, roleApi: roles),
             ),
-            (
-              Locale('es', 'MX'),
-              'Calibrando',
-              'Verificando modelo… (bellbird-ming-v79)',
-              'Cargando motor del modelo… (bellbird-ming-v79)',
-              'Compilando gráficos de aceleración para tu chip (solo la primera vez, puede tardar ~30–60 s)… (bellbird-ming-litert-npu)',
-              'Cambiar modelo',
-            ),
-            (
-              Locale('zh', 'CN'),
-              '校准中',
-              '正在校验模型…（bellbird-ming-v79）',
-              '正在装载模型引擎…（bellbird-ming-v79）',
-              '正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（bellbird-ming-litert-npu）',
-              '切换其他模型',
-            ),
-            (
-              Locale('th', 'TH'),
-              'กำลังปรับเทียบ',
-              'กำลังตรวจสอบโมเดล… (bellbird-ming-v79)',
-              'กำลังโหลดเอนจินโมเดล… (bellbird-ming-v79)',
-              'กำลังคอมไพล์กราฟเร่งความเร็วสำหรับชิปของคุณ (เฉพาะครั้งแรก อาจใช้เวลา ~30–60 วินาที)… (bellbird-ming-litert-npu)',
-              'เปลี่ยนโมเดล',
-            ),
-          ]) {
-        tester.platformDispatcher.localesTestValue = [locale];
-        tester.platformDispatcher.localeTestValue = locale;
-        tester.view.physicalSize = const Size(720, 1280); // 360x640 dp @ 2x
-        tester.view.devicePixelRatio = 2.0;
+          );
+          await tester.pump(const Duration(milliseconds: 280));
+          // Mid-transition frame for header badge & calibration fade-in.
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(tester.takeException(), isNull);
+          await tester.pump(const Duration(milliseconds: 140));
 
-        final nativeInit = Completer<void>();
-        final bridge = FakeVoicePlatformBridge(
-          initialization: nativeInit.future,
-          autoPlay: false,
-        );
-        final roles = FakeRoles()..active = 'natural';
+          expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+          expect(find.text(badgeText), findsOneWidget);
+          expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
+          expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
+          expect(find.text(switchModelText), findsOneWidget);
+          expect(find.byKey(const Key('play_pause_btn')), findsNothing);
+          expect(tester.takeException(), isNull);
 
-        await tester.pumpWidget(
-          MediaQuery(
-            key: ValueKey('cold_start_${locale.languageCode}'),
-            data: const MediaQueryData(
-              size: Size(360, 640),
-              padding: EdgeInsets.only(top: 40, bottom: 24),
-              textScaler: TextScaler.linear(1.35),
-            ),
-            child: BellbirdApp(bridge: bridge, roleApi: roles),
-          ),
-        );
-        await tester.pump(const Duration(milliseconds: 280));
-        await tester.pump(const Duration(milliseconds: 240));
+          bridge.emitEngineInitProgress(
+            EngineInitStage.verifying,
+            modelName: 'bellbird-ming-v79',
+          );
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(tester.takeException(), isNull);
+          await tester.pumpAndSettle();
+          expect(find.text(verifyingText), findsOneWidget);
+          expect(tester.takeException(), isNull);
 
-        expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
-        expect(find.text(badgeText), findsOneWidget);
-        expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
-        expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
-        expect(find.text(switchModelText), findsOneWidget);
-        expect(find.byKey(const Key('play_pause_btn')), findsNothing);
-        expect(tester.takeException(), isNull);
+          bridge.emitEngineInitProgress(
+            EngineInitStage.loadingEngine,
+            modelName: 'bellbird-ming-v79',
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(loadingText), findsOneWidget);
+          expect(tester.takeException(), isNull);
 
-        bridge.emitEngineInitProgress(
-          EngineInitStage.verifying,
-          modelName: 'bellbird-ming-v79',
-        );
-        await tester.pumpAndSettle();
-        expect(find.text(verifyingText), findsOneWidget);
-        expect(tester.takeException(), isNull);
+          bridge.emitEngineInitProgress(
+            EngineInitStage.compilingNpu,
+            modelName: 'bellbird-ming-litert-npu',
+          );
+          await tester.pumpAndSettle();
+          expect(find.text(compilingText), findsOneWidget);
+          expect(tester.takeException(), isNull);
 
-        bridge.emitEngineInitProgress(
-          EngineInitStage.loadingEngine,
-          modelName: 'bellbird-ming-v79',
-        );
-        await tester.pumpAndSettle();
-        expect(find.text(loadingText), findsOneWidget);
-        expect(tester.takeException(), isNull);
-
-        bridge.emitEngineInitProgress(
-          EngineInitStage.compilingNpu,
-          modelName: 'bellbird-ming-litert-npu',
-        );
-        await tester.pumpAndSettle();
-        expect(find.text(compilingText), findsOneWidget);
-        expect(tester.takeException(), isNull);
-
-        nativeInit.complete();
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+          nativeInit.complete();
+          // Mid-crossfade frame between boot stage and ready workspace.
+          await tester.pump(const Duration(milliseconds: 100));
+          expect(tester.takeException(), isNull);
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+        }
       }
     },
   );
