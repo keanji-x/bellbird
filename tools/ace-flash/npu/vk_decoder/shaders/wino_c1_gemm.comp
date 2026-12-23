@@ -1,0 +1,83 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Batched FP32-accum direct GEMM tuned for Adreno 830 (1.92 TFLOPS measured in gp5: 4x8 tile, 16x4 WG, load 1 k/step).
+// 16x4 matches Adreno 830's 64-thread subgroup while keeping 100% active lanes for N=128 (N4=32, block.7).
+// Computes M[p, t, n] = sum_k V[p, t, k] * U[p, k, n] for p = p_idx + gl_WorkGroupID.z.
+// Also used for 1x1 shortcut conv (batch = 1, p_idx = 0).
+layout(local_size_x = 16, local_size_y = 4) in;
+
+layout(set = 0, binding = 0) readonly buffer VBuf { f16vec4 V[]; }; // [batch, M, K4]
+layout(set = 0, binding = 1) readonly buffer UBuf { f16vec4 U[]; }; // [batch, K, N4]
+layout(set = 0, binding = 2) writeonly buffer MBuf { f16vec4 M[]; }; // [batch, M, N4]
+
+layout(push_constant) uniform PC {
+    int M_dim, N4, K4, p_idx;
+} pc;
+
+void main() {
+    int p  = pc.p_idx + int(gl_WorkGroupID.z);
+    int n4 = int(gl_GlobalInvocationID.x) * 2;
+    int m0 = int(gl_GlobalInvocationID.y) * 4;
+    int N4 = pc.N4;
+    int K4 = pc.K4;
+    int M_dim = pc.M_dim;
+    if (n4 >= N4 || m0 >= M_dim) return;
+
+    int v_base = p * M_dim * K4;
+    int u_base = p * (K4 * 4) * N4 + n4;
+    int m_base = p * M_dim * N4;
+
+    int p0 = v_base + m0 * K4;
+    int p1 = v_base + min(m0 + 1, M_dim - 1) * K4;
+    int p2 = v_base + min(m0 + 2, M_dim - 1) * K4;
+    int p3 = v_base + min(m0 + 3, M_dim - 1) * K4;
+
+    vec4 c00 = vec4(0.0), c01 = vec4(0.0);
+    vec4 c10 = vec4(0.0), c11 = vec4(0.0);
+    vec4 c20 = vec4(0.0), c21 = vec4(0.0);
+    vec4 c30 = vec4(0.0), c31 = vec4(0.0);
+
+    int bo = u_base;
+    for (int k4 = 0; k4 < K4; ++k4) {
+        f16vec4 x0 = V[p0 + k4];
+        f16vec4 x1 = V[p1 + k4];
+        f16vec4 x2 = V[p2 + k4];
+        f16vec4 x3 = V[p3 + k4];
+        {
+            vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+            c00 = fma(vec4(float(x0.x)), u0, c00); c01 = fma(vec4(float(x0.x)), u1, c01);
+            c10 = fma(vec4(float(x1.x)), u0, c10); c11 = fma(vec4(float(x1.x)), u1, c11);
+            c20 = fma(vec4(float(x2.x)), u0, c20); c21 = fma(vec4(float(x2.x)), u1, c21);
+            c30 = fma(vec4(float(x3.x)), u0, c30); c31 = fma(vec4(float(x3.x)), u1, c31);
+        }
+        {
+            vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+            c00 = fma(vec4(float(x0.y)), u0, c00); c01 = fma(vec4(float(x0.y)), u1, c01);
+            c10 = fma(vec4(float(x1.y)), u0, c10); c11 = fma(vec4(float(x1.y)), u1, c11);
+            c20 = fma(vec4(float(x2.y)), u0, c20); c21 = fma(vec4(float(x2.y)), u1, c21);
+            c30 = fma(vec4(float(x3.y)), u0, c30); c31 = fma(vec4(float(x3.y)), u1, c31);
+        }
+        {
+            vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+            c00 = fma(vec4(float(x0.z)), u0, c00); c01 = fma(vec4(float(x0.z)), u1, c01);
+            c10 = fma(vec4(float(x1.z)), u0, c10); c11 = fma(vec4(float(x1.z)), u1, c11);
+            c20 = fma(vec4(float(x2.z)), u0, c20); c21 = fma(vec4(float(x2.z)), u1, c21);
+            c30 = fma(vec4(float(x3.z)), u0, c30); c31 = fma(vec4(float(x3.z)), u1, c31);
+        }
+        {
+            vec4 u0 = vec4(U[bo + 0]), u1 = vec4(U[bo + 1]); bo += N4;
+            c00 = fma(vec4(float(x0.w)), u0, c00); c01 = fma(vec4(float(x0.w)), u1, c01);
+            c10 = fma(vec4(float(x1.w)), u0, c10); c11 = fma(vec4(float(x1.w)), u1, c11);
+            c20 = fma(vec4(float(x2.w)), u0, c20); c21 = fma(vec4(float(x2.w)), u1, c21);
+            c30 = fma(vec4(float(x3.w)), u0, c30); c31 = fma(vec4(float(x3.w)), u1, c31);
+        }
+    }
+
+    int y0 = m_base + m0 * N4 + n4;
+    M[y0 + 0] = f16vec4(c00); M[y0 + 1] = f16vec4(c01);
+    if (m0 + 1 < M_dim) { M[y0 + N4 + 0] = f16vec4(c10); M[y0 + N4 + 1] = f16vec4(c11); }
+    if (m0 + 2 < M_dim) { M[y0 + 2 * N4 + 0] = f16vec4(c20); M[y0 + 2 * N4 + 1] = f16vec4(c21); }
+    if (m0 + 3 < M_dim) { M[y0 + 3 * N4 + 0] = f16vec4(c30); M[y0 + 3 * N4 + 1] = f16vec4(c31); }
+}

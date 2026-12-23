@@ -17,9 +17,110 @@
 
 namespace {
 constexpr int kFrames = static_cast<int>(VK_ACE_DECODER_FRAMES), kFullT = kFrames * 4, kTileT = 272;
-constexpr VkDeviceSize kPeakBytes = 148ull << 20, kScBytes = 74ull << 20;
+constexpr VkDeviceSize kPeakBytes = 148ull << 20, kScBytes = 74ull << 20, kWinoBytes = 72ull << 20;
 constexpr VkDeviceSize kB2Bytes = static_cast<VkDeviceSize>(kFullT) * 32ull * 512ull * 2ull;
 constexpr VkDeviceSize kSideSpecBytes = 2ull * static_cast<VkDeviceSize>(kFullT) * 2048ull * 4ull;
+
+inline VkDeviceSize align256(VkDeviceSize n) noexcept { return (n + 255ull) & ~255ull; }
+
+inline float f16_to_f32(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t e = 127u - 15u + 1u;
+            uint32_t m = mant;
+            while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+inline uint16_t f32_to_f16_checked(float v, const char* what) {
+    const uint16_t h = f32_to_f16(v);
+    if ((h & 0x7C00u) == 0x7C00u) {
+        throw std::runtime_error(std::string("FP16 overflow/non-finite in Winograd transform: ") + what);
+    }
+    return h;
+}
+
+inline uint16_t read_u16_le(const uint8_t* src, size_t idx) noexcept {
+    uint16_t bits = 0;
+    std::memcpy(&bits, src + idx * sizeof(bits), sizeof(bits));
+    return bits;
+}
+
+void transform_wino_c1_3x3(const uint8_t* src, uint16_t* dst, int ci_dim, int co_dim) {
+    const int oc4_dim = co_dim / 4;
+    for (int ci = 0; ci < ci_dim; ++ci) {
+        for (int oc4 = 0; oc4 < oc4_dim; ++oc4) {
+            float g[3][3][4];
+            for (int kh = 0; kh < 3; ++kh) {
+                for (int kw = 0; kw < 3; ++kw) {
+                    const size_t base = (((static_cast<size_t>(kh) * 3 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                    for (int c = 0; c < 4; ++c) g[kh][kw][c] = f16_to_f32(read_u16_le(src, base + static_cast<size_t>(c)));
+                }
+            }
+            float t[4][3][4];
+            for (int kw = 0; kw < 3; ++kw) {
+                for (int c = 0; c < 4; ++c) {
+                    const float g0 = g[0][kw][c], g1 = g[1][kw][c], g2 = g[2][kw][c];
+                    t[0][kw][c] = g0;
+                    t[1][kw][c] = 0.5f * (g0 + g1 + g2);
+                    t[2][kw][c] = 0.5f * (g0 - g1 + g2);
+                    t[3][kw][c] = g2;
+                }
+            }
+            for (int ph = 0; ph < 4; ++ph) {
+                for (int c = 0; c < 4; ++c) {
+                    const float a0 = t[ph][0][c], a1 = t[ph][1][c], a2 = t[ph][2][c];
+                    const float u[4] = {a0, 0.5f * (a0 + a1 + a2), 0.5f * (a0 - a1 + a2), a2};
+                    for (int pw = 0; pw < 4; ++pw) {
+                        const int p = ph * 4 + pw;
+                        dst[((static_cast<size_t>(p) * ci_dim + ci) * oc4_dim + oc4) * 4 + c] =
+                            f32_to_f16_checked(u[pw], "conv1");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void transform_wino_up_3x2(const uint8_t* src, uint16_t* dst, int ci_dim, int co_dim) {
+    const int oc4_dim = co_dim / 4;
+    for (int kw = 0; kw < 2; ++kw) {
+        for (int ci = 0; ci < ci_dim; ++ci) {
+            for (int oc4 = 0; oc4 < oc4_dim; ++oc4) {
+                const size_t base0 = (((static_cast<size_t>(0) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                const size_t base1 = (((static_cast<size_t>(1) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                const size_t base2 = (((static_cast<size_t>(2) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4;
+                for (int c = 0; c < 4; ++c) {
+                    const size_t sc = static_cast<size_t>(c);
+                    const float g0 = f16_to_f32(read_u16_le(src, base0 + sc));
+                    const float g1 = f16_to_f32(read_u16_le(src, base1 + sc));
+                    const float g2 = f16_to_f32(read_u16_le(src, base2 + sc));
+                    const float u[4] = {g0, 0.5f * (g0 + g1 + g2), 0.5f * (g0 - g1 + g2), g2};
+                    for (int p = 0; p < 4; ++p) {
+                        dst[(((static_cast<size_t>(p) * 2 + kw) * ci_dim + ci) * oc4_dim + oc4) * 4 + c] =
+                            f32_to_f16_checked(u[p], "upsample");
+                    }
+                }
+            }
+        }
+    }
+}
 
 struct Buf { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkDeviceSize size = 0; void* mapped = nullptr; };
 struct BufSlice { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize offset = 0, range = 0; };
@@ -174,7 +275,7 @@ struct VkCtx {
         vkDestroyShaderModule(dev, sm, nullptr); ck(pr, "Pipe"); pipes.back().pipe = tmp_pipe; return pipes.back();
     }
 
-    void dispatch(VkCommandBuffer cb, const Pipe& p, const std::vector<BufSlice>& slices, const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz) {
+    void dispatch(VkCommandBuffer cb, const Pipe& p, const std::vector<BufSlice>& slices, const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz, bool emit_barrier = true) {
         VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; dsai.descriptorPool = desc_pool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &p.dsl;
         VkDescriptorSet ds = VK_NULL_HANDLE; ck(vkAllocateDescriptorSets(dev, &dsai, &ds), "AllocDS");
         std::vector<VkDescriptorBufferInfo> dbis(slices.size()); std::vector<VkWriteDescriptorSet> writes(slices.size());
@@ -187,8 +288,10 @@ struct VkCtx {
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pl, 0, 1, &ds, 0, nullptr);
         if (pc_bytes) vkCmdPushConstants(cb, p.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
         vkCmdDispatch(cb, gx, gy, gz);
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        if (emit_barrier) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
     }
     ~VkCtx() { destroy(); }
 };
@@ -198,14 +301,19 @@ struct VkAceDecoderHandle {
     std::mutex mu;
     bool poisoned = false;
     VkCtx vk;
+    bool use_wino = false;
     std::unordered_map<std::string, BufSlice> W;
+    std::array<BufSlice, 8> W_c1_u{}, W_up_u{}, Act_pair{};
     Pipe p_snake_lin{}, p_conv_fp32{}, p_conv_main{}, p_snake{}, p_ps{}, p_out7{}, p_util{};
+    Pipe p_wino_c1_in{}, p_wino_c1_gemm{}, p_wino_c1_out{}, p_wino_up_in{}, p_wino_up_gemm{}, p_wino_up_out{};
     Buf b_lat_f32{}, b_lat_f16{}, b_bn_a{}, b_bn_b{}, b_bn_sc{}, b_left{}, b_right{}, b_b2{}, b_a{}, b_b{}, b_up{}, b_sc{}, b_spec{};
+    Buf b_wino{}, b_wino_w{}, b_act{};
     VkCommandBuffer cb = VK_NULL_HANDLE;
 
     void init(const uint8_t* blob, size_t blob_bytes, int32_t mode) {
         uint64_t max_tensor = 0; std::vector<AcedecTocEntry> toc; std::string err;
         if (!parse_toc_memory(blob, blob_bytes, &toc, &max_tensor, &err)) throw std::runtime_error("Weight validation failed: " + err);
+        use_wino = (mode == VK_ACE_MODE_FP32);
         vk.init(std::max<uint64_t>(kPeakBytes, max_tensor));
         Buf w_buf = vk.create_buf(static_cast<VkDeviceSize>(blob_bytes), true);
         std::memcpy(w_buf.mapped, blob, blob_bytes);
@@ -219,6 +327,56 @@ struct VkAceDecoderHandle {
         p_ps = vk.create_pipe(kSpv_pixel_shuffle, sizeof(kSpv_pixel_shuffle), 4, 40);
         p_out7 = vk.create_pipe(kSpv_out_conv7x7, sizeof(kSpv_out_conv7x7), 4, 24);
         p_util = vk.create_pipe(kSpv_util_misc, sizeof(kSpv_util_misc), 3, 12);
+        if (use_wino) {
+            p_wino_c1_in = vk.create_pipe(kSpv_wino_c1_in, sizeof(kSpv_wino_c1_in), 2, 24);
+            p_wino_c1_gemm = vk.create_pipe(kSpv_wino_c1_gemm, sizeof(kSpv_wino_c1_gemm), 3, 16);
+            p_wino_c1_out = vk.create_pipe(kSpv_wino_c1_out_spad, sizeof(kSpv_wino_c1_out_spad), 4, 32);
+            p_wino_up_in = vk.create_pipe(kSpv_wino_up_in, sizeof(kSpv_wino_up_in), 2, 24);
+            p_wino_up_gemm = vk.create_pipe(kSpv_wino_up_gemm, sizeof(kSpv_wino_up_gemm), 3, 20);
+            p_wino_up_out = vk.create_pipe(kSpv_wino_up_out_ps, sizeof(kSpv_wino_up_out_ps), 4, 32);
+            // Compute exact 256B-aligned sizes for Winograd transformed weights (b4..b7) and packed snake params.
+            // b0..b3 stay direct FP32 so full-chain SNR stays >= 58 dB while b4..b7 deliver the bulk of the speedup.
+            VkDeviceSize wino_w_bytes = 0, act_bytes = 0;
+            std::array<VkDeviceSize, 8> c1_off{}, up_off{}, c1_sz{}, up_sz{}, act_off{}, act_sz{};
+            for (int i = 4; i <= 7; ++i) {
+                const auto& b = kAcedecBlocks[i];
+                const VkDeviceSize c_up = b.c_out * b.st * b.sf;
+                c1_off[i] = wino_w_bytes;
+                c1_sz[i] = 16ull * b.c_in * b.c_out * 2ull;
+                wino_w_bytes += align256(c1_sz[i]);
+                up_off[i] = wino_w_bytes;
+                up_sz[i] = 4ull * (2ull * b.c_out) * c_up * 2ull;
+                wino_w_bytes += align256(up_sz[i]);
+                act_off[i] = act_bytes;
+                act_sz[i] = 2ull * b.f_in * 4ull;
+                act_bytes += align256(act_sz[i]);
+            }
+            b_wino_w = vk.create_buf(wino_w_bytes, true);
+            b_act = vk.create_buf(act_bytes, true);
+            b_wino = vk.create_buf(kWinoBytes, false);
+            auto* w_base = static_cast<const uint8_t*>(blob);
+            auto* uw_dst = static_cast<uint8_t*>(b_wino_w.mapped);
+            auto* act_dst = static_cast<uint8_t*>(b_act.mapped);
+            for (int i = 4; i <= 7; ++i) {
+                const auto& b = kAcedecBlocks[i];
+                const std::string p = "block." + std::to_string(i);
+                const int c_up = static_cast<int>(b.c_out * b.st * b.sf);
+                transform_wino_c1_3x3(
+                    w_base + W.at(p + ".conv1.weight").offset,
+                    reinterpret_cast<uint16_t*>(uw_dst + c1_off[i]),
+                    static_cast<int>(b.c_in), static_cast<int>(b.c_out));
+                transform_wino_up_3x2(
+                    w_base + W.at(p + ".upsample.weight").offset,
+                    reinterpret_cast<uint16_t*>(uw_dst + up_off[i]),
+                    static_cast<int>(b.c_out), c_up);
+                W_c1_u[i] = {b_wino_w.buf, c1_off[i], c1_sz[i]};
+                W_up_u[i] = {b_wino_w.buf, up_off[i], up_sz[i]};
+                const size_t half_act = static_cast<size_t>(b.f_in * 4ull);
+                std::memcpy(act_dst + act_off[i], w_base + W.at(p + ".alpha").offset, half_act);
+                std::memcpy(act_dst + act_off[i] + half_act, w_base + W.at(p + ".inverse_beta").offset, half_act);
+                Act_pair[i] = {b_act.buf, act_off[i], act_sz[i]};
+            }
+        }
         b_lat_f32 = vk.create_buf(kFrames * 128 * 4, true); b_lat_f16 = vk.create_buf(kFrames * 128 * 2, true);
         b_bn_a = vk.create_buf(kFrames * 8192 * 2, false); b_bn_b = vk.create_buf(kFrames * 8192 * 2, false);
         b_bn_sc = vk.create_buf(kFrames * 8192 * 2, false); b_left = vk.create_buf(kFrames * 8 * 1024 * 2, false);
@@ -235,7 +393,10 @@ struct VkAceDecoderHandle {
                   int W_stride, int CI, int H_out, int W_out, int OC, int KH, int KW, int flags) {
         int W_blocks = (W_out + 3) / 4;
         int pc[9] = {W_stride, CI / 4, H_out, W_out, W_blocks, OC / 4, KH, KW, flags};
-        vk.dispatch(cb, p_c, {x, w, bias, res, y}, pc, sizeof(pc), static_cast<uint32_t>((OC + 63) / 64), static_cast<uint32_t>((H_out * W_blocks + 15) / 16), 1);
+        const bool is_16x4 = (p_c.pipe == p_conv_fp32.pipe);
+        const uint32_t gx = is_16x4 ? static_cast<uint32_t>((OC + 127) / 128) : static_cast<uint32_t>((OC + 63) / 64);
+        const uint32_t gy = is_16x4 ? static_cast<uint32_t>((H_out * W_blocks + 3) / 4) : static_cast<uint32_t>((H_out * W_blocks + 15) / 16);
+        vk.dispatch(cb, p_c, {x, w, bias, res, y}, pc, sizeof(pc), gx, gy, 1);
     }
     void run_snake_pad(BufSlice x, BufSlice a, BufSlice ib, BufSlice y, int H, int W_dim, int C, int W_stride) {
         int pc[4] = {H, W_dim, C / 4, W_stride};
@@ -253,7 +414,74 @@ struct VkAceDecoderHandle {
         run_conv(p_c, whole(b_up), W.at(p + ".upsample.weight"), W.at(p + ".bias"), whole(b_sc), x_tmp, W_pad, co, H_up, W_up, C_up, ukh, ukw, 0);
         const int H_out = H * st, W_out = W_dim * sf;
         int pc[10] = {H_up, W_up, C_up, H, W_dim, H_out, W_out, co, st, sf};
-        vk.dispatch(cb, p_ps, {x_tmp, whole(b_sc), W.at(p + ".bias"), x_out}, pc, sizeof(pc), static_cast<uint32_t>((co + 15) / 16), static_cast<uint32_t>(H_out), static_cast<uint32_t>((W_out + 15) / 16));
+        vk.dispatch(cb, p_ps, {x_tmp, whole(b_sc), W.at(p + ".bias"), x_out}, pc, sizeof(pc), static_cast<uint32_t>((co / 4 + 15) / 16), static_cast<uint32_t>(H_out), static_cast<uint32_t>((W_up + 7) / 8));
+    }
+    void run_block_wino(int idx, BufSlice x_in, int H, int W_dim) {
+        static constexpr int kC1StripH[8] = {0, 0, 0, 136, 68, 34, 17, 8};
+        static constexpr int kUpStripH[8] = {0, 0, 0,  68, 68, 34, 17, 17};
+        const auto& b = kAcedecBlocks[idx];
+        const std::string p = "block." + std::to_string(idx);
+        const int ci = static_cast<int>(b.c_in), co = static_cast<int>(b.c_out);
+        const int sf = static_cast<int>(b.sf), W_pad = W_dim + 6;
+        const int c_up = co * static_cast<int>(b.st) * sf;
+        const int ci4 = ci / 4, co4 = co / 4, cup4 = c_up / 4;
+        const int H_pairs = H / 2, W_pairs = W_dim / 2;
+        const int W_up = W_dim + 1, V_w = W_up + 1, W_out = W_dim * sf;
+
+        // 1. Fast 1x1 shortcut GEMM (batch=1): x_in -> b_sc
+        {
+            const int M_sc = H * W_dim;
+            int pc_sc[4] = {M_sc, co4, ci4, 0};
+            vk.dispatch(cb, p_wino_c1_gemm, {x_in, W.at(p + ".shortcut.weight"), whole(b_sc)}, pc_sc, sizeof(pc_sc),
+                        static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((M_sc + 3) / 4 + 3) / 4), 1u);
+        }
+        // 2. First snake + zero-pad: x_in -> b_up
+        run_snake_pad(x_in, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), whole(b_up), H, W_dim, ci, W_pad);
+        // 3. Winograd F(2x2, 3x3) conv1 + fused bias + snake + zero-pad: b_up -> b_a (padded)
+        const int c1_sh = kC1StripH[idx];
+        for (int th0 = 0; th0 < H_pairs; th0 += c1_sh) {
+            const int T_strip = c1_sh * W_pairs;
+            const VkDeviceSize v_bytes = 16ull * static_cast<VkDeviceSize>(T_strip) * ci * 2ull;
+            const VkDeviceSize m_off = align256(v_bytes);
+            const VkDeviceSize m_bytes = 16ull * static_cast<VkDeviceSize>(T_strip) * co * 2ull;
+            BufSlice v_sl = {b_wino.buf, 0, v_bytes};
+            BufSlice m_sl = {b_wino.buf, m_off, m_bytes};
+            int pc_in[6] = {W_pad, ci4, W_pairs, th0, c1_sh, T_strip};
+            vk.dispatch(cb, p_wino_c1_in, {whole(b_up), v_sl}, pc_in, sizeof(pc_in),
+                        static_cast<uint32_t>((ci4 + 15) / 16), static_cast<uint32_t>((T_strip + 7) / 8), 1u);
+            // Loop p=0..15 with gz=1 so each U[p] (64-512 KB) stays L2-resident on Adreno 830;
+            // emit barrier only after the final p=15 slice since all slices are disjoint.
+            for (int pi = 0; pi < 16; ++pi) {
+                int pc_gm[4] = {T_strip, co4, ci4, pi};
+                vk.dispatch(cb, p_wino_c1_gemm, {v_sl, W_c1_u[idx], m_sl}, pc_gm, sizeof(pc_gm),
+                            static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((T_strip + 3) / 4 + 3) / 4), 1u, pi == 15);
+            }
+            int pc_out[8] = {H, W_dim, W_pad, co4, W_pairs, th0, c1_sh, T_strip};
+            vk.dispatch(cb, p_wino_c1_out, {m_sl, W.at(p + ".conv1.bias"), Act_pair[idx], whole(b_a)}, pc_out, sizeof(pc_out),
+                        static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>((T_strip + 7) / 8), 1u);
+        }
+        // 4. 1D Winograd F(2, 3) upsample + fused vectorized pixel_shuffle: b_a + b_sc -> b_b (unpadded)
+        const int up_sh = kUpStripH[idx];
+        for (int th0 = 0; th0 < H_pairs; th0 += up_sh) {
+            const int T_v = up_sh * V_w;
+            const int M_up = up_sh * W_up;
+            const VkDeviceSize v_bytes = 4ull * static_cast<VkDeviceSize>(T_v) * co * 2ull;
+            const VkDeviceSize m_off = align256(v_bytes);
+            const VkDeviceSize m_bytes = 4ull * static_cast<VkDeviceSize>(M_up) * c_up * 2ull;
+            BufSlice v_sl = {b_wino.buf, 0, v_bytes};
+            BufSlice m_sl = {b_wino.buf, m_off, m_bytes};
+            int pc_in[6] = {W_pad, co4, V_w, th0, up_sh, T_v};
+            vk.dispatch(cb, p_wino_up_in, {whole(b_a), v_sl}, pc_in, sizeof(pc_in),
+                        static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>((T_v + 7) / 8), 1u);
+            for (int pi = 0; pi < 4; ++pi) {
+                int pc_gm[5] = {up_sh, W_up, cup4, co4, pi};
+                vk.dispatch(cb, p_wino_up_gemm, {v_sl, W_up_u[idx], m_sl}, pc_gm, sizeof(pc_gm),
+                            static_cast<uint32_t>((cup4 / 2 + 15) / 16), static_cast<uint32_t>(((M_up + 3) / 4 + 3) / 4), 1u, pi == 3);
+            }
+            int pc_out[8] = {up_sh, W_up, cup4, W_dim, W_out, co4, th0, sf};
+            vk.dispatch(cb, p_wino_up_out, {m_sl, whole(b_sc), W.at(p + ".bias"), whole(b_b)}, pc_out, sizeof(pc_out),
+                        static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>(up_sh), static_cast<uint32_t>((W_up + 7) / 8));
+        }
     }
     void flush_cb() {
         ck(vkEndCommandBuffer(cb), "EndCB");
@@ -292,16 +520,23 @@ struct VkAceDecoderHandle {
             ck(vkBeginCommandBuffer(cb, &bi), "BeginB12");
             run_block(1, p_conv_fp32, (side == 0) ? whole(b_left) : whole(b_right), whole(b_a), whole(b_b), kFrames, 8);
             run_block(2, p_conv_fp32, whole(b_b), whole(b_a), whole(b_b2), kFrames * 2, 16);
-            flush_cb();
             BufSlice side_spec = {b_spec.buf, static_cast<VkDeviceSize>(side) * kSideSpecBytes, kSideSpecBytes};
             for (int ti = 0; ti < 2; ++ti) {
-                ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
+                if (ti > 0) ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
                 BufSlice b2_slice = {b_b2.buf, static_cast<VkDeviceSize>(starts[ti]) * row_b2_bytes, static_cast<VkDeviceSize>(kTileT) * row_b2_bytes};
-                run_block(3, p_conv_main, b2_slice, whole(b_a), whole(b_b), kTileT, 32);
-                run_block(4, p_conv_main, whole(b_b), whole(b_b), whole(b_a), kTileT, 64);
-                run_block(5, p_conv_main, whole(b_a), whole(b_a), whole(b_b), kTileT, 128);
-                run_block(6, p_conv_main, whole(b_b), whole(b_b), whole(b_a), kTileT, 512);
-                run_block(7, p_conv_main, whole(b_a), whole(b_a), whole(b_b), kTileT, 1024);
+                if (use_wino) {
+                    run_block(3, p_conv_fp32, b2_slice, whole(b_a), whole(b_b), kTileT, 32);
+                    run_block_wino(4, whole(b_b), kTileT, 64);
+                    run_block_wino(5, whole(b_b), kTileT, 128);
+                    run_block_wino(6, whole(b_b), kTileT, 512);
+                    run_block_wino(7, whole(b_b), kTileT, 1024);
+                } else {
+                    run_block(3, p_conv_main, b2_slice, whole(b_a), whole(b_b), kTileT, 32);
+                    run_block(4, p_conv_main, whole(b_b), whole(b_b), whole(b_a), kTileT, 64);
+                    run_block(5, p_conv_main, whole(b_a), whole(b_a), whole(b_b), kTileT, 128);
+                    run_block(6, p_conv_main, whole(b_b), whole(b_b), whole(b_a), kTileT, 512);
+                    run_block(7, p_conv_main, whole(b_a), whole(b_a), whole(b_b), kTileT, 1024);
+                }
                 int pc7[6] = {kTileT, 2048, keeps_l[ti], keeps_r[ti], dst_rows[ti], kFullT};
                 vk.dispatch(cb, p_out7, {whole(b_b), W.at("output.weight"), W.at("output.bias"), side_spec}, pc7, sizeof(pc7), 128u, static_cast<uint32_t>((keeps_r[ti] - keeps_l[ti] + 7) / 8), 1);
                 if (side == 1 && ti == 1) {

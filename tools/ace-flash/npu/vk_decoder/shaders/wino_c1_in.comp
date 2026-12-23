@@ -1,0 +1,81 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Winograd F(2x2, 3x3) input transform: B^T * d * B for padded NHWC f16vec4 input.
+// Input x: [H+2, W_stride, CI4] f16vec4 (active region [0..H+1, 0..W+1]).
+// Output V: [16, S_H * W_pairs, CI4] f16vec4 for one strip starting at tile row th0.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { f16vec4 x[]; };
+layout(set = 0, binding = 1) writeonly buffer VBuf { f16vec4 V[]; };
+
+layout(push_constant) uniform PC {
+    int W_stride, CI4;
+    int W_pairs, th0, S_H;
+    int T_strip; // S_H * W_pairs
+} pc;
+
+void main() {
+    int c4 = int(gl_GlobalInvocationID.x);
+    int t  = int(gl_GlobalInvocationID.y);
+    if (c4 >= pc.CI4 || t >= pc.T_strip) return;
+
+    int th_loc = t / pc.W_pairs;
+    int tw = t - th_loc * pc.W_pairs;
+    int h0 = (pc.th0 + th_loc) << 1;
+    int w0 = tw << 1;
+    int row_s = pc.W_stride * pc.CI4;
+    int base = h0 * row_s + w0 * pc.CI4 + c4;
+
+    // Load 4x4 patch in FP32 to avoid intermediate transform precision loss.
+    vec4 d00 = vec4(x[base + 0 * row_s + 0 * pc.CI4]);
+    vec4 d01 = vec4(x[base + 0 * row_s + 1 * pc.CI4]);
+    vec4 d02 = vec4(x[base + 0 * row_s + 2 * pc.CI4]);
+    vec4 d03 = vec4(x[base + 0 * row_s + 3 * pc.CI4]);
+
+    vec4 d10 = vec4(x[base + 1 * row_s + 0 * pc.CI4]);
+    vec4 d11 = vec4(x[base + 1 * row_s + 1 * pc.CI4]);
+    vec4 d12 = vec4(x[base + 1 * row_s + 2 * pc.CI4]);
+    vec4 d13 = vec4(x[base + 1 * row_s + 3 * pc.CI4]);
+
+    vec4 d20 = vec4(x[base + 2 * row_s + 0 * pc.CI4]);
+    vec4 d21 = vec4(x[base + 2 * row_s + 1 * pc.CI4]);
+    vec4 d22 = vec4(x[base + 2 * row_s + 2 * pc.CI4]);
+    vec4 d23 = vec4(x[base + 2 * row_s + 3 * pc.CI4]);
+
+    vec4 d30 = vec4(x[base + 3 * row_s + 0 * pc.CI4]);
+    vec4 d31 = vec4(x[base + 3 * row_s + 1 * pc.CI4]);
+    vec4 d32 = vec4(x[base + 3 * row_s + 2 * pc.CI4]);
+    vec4 d33 = vec4(x[base + 3 * row_s + 3 * pc.CI4]);
+
+    // Step 1: B^T * d along H
+    vec4 t00 = d00 - d20, t01 = d01 - d21, t02 = d02 - d22, t03 = d03 - d23;
+    vec4 t10 = d10 + d20, t11 = d11 + d21, t12 = d12 + d22, t13 = d13 + d23;
+    vec4 t20 = d20 - d10, t21 = d21 - d11, t22 = d22 - d12, t23 = d23 - d13;
+    vec4 t30 = d10 - d30, t31 = d11 - d31, t32 = d12 - d32, t33 = d13 - d33;
+
+    // Step 2: t * B along W and store [16, T_strip, CI4]
+    int p_stride = pc.T_strip * pc.CI4;
+    int dst = t * pc.CI4 + c4;
+
+    V[0  * p_stride + dst] = f16vec4(t00 - t02);
+    V[1  * p_stride + dst] = f16vec4(t01 + t02);
+    V[2  * p_stride + dst] = f16vec4(t02 - t01);
+    V[3  * p_stride + dst] = f16vec4(t01 - t03);
+
+    V[4  * p_stride + dst] = f16vec4(t10 - t12);
+    V[5  * p_stride + dst] = f16vec4(t11 + t12);
+    V[6  * p_stride + dst] = f16vec4(t12 - t11);
+    V[7  * p_stride + dst] = f16vec4(t11 - t13);
+
+    V[8  * p_stride + dst] = f16vec4(t20 - t22);
+    V[9  * p_stride + dst] = f16vec4(t21 + t22);
+    V[10 * p_stride + dst] = f16vec4(t22 - t21);
+    V[11 * p_stride + dst] = f16vec4(t21 - t23);
+
+    V[12 * p_stride + dst] = f16vec4(t30 - t32);
+    V[13 * p_stride + dst] = f16vec4(t31 + t32);
+    V[14 * p_stride + dst] = f16vec4(t32 - t31);
+    V[15 * p_stride + dst] = f16vec4(t31 - t33);
+}

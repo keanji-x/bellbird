@@ -1,38 +1,120 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
-layout(local_size_x = 16, local_size_y = 1, local_size_z = 16) in;
-layout(set = 0, binding = 0) readonly buffer UpBuf   { float16_t up[]; };
-layout(set = 0, binding = 1) readonly buffer ScBuf   { float16_t sc[]; };
-layout(set = 0, binding = 2) readonly buffer BiasBuf { float bias[]; };
-layout(set = 0, binding = 3) writeonly buffer OutBuf { float16_t outb[]; };
+
+// Vectorized f16vec4 pixel_shuffle with coalesced reads/writes and shared sc/bias reuse.
+// Dispatch: gx = (C_out/4 + 15) / 16, gy = H_out, gz = (W_sc + 15) / 16  (Wait: or W_out/SF)
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer UpBuf   { f16vec4 up[]; };
+layout(set = 0, binding = 1) readonly buffer ScBuf   { f16vec4 sc[]; };
+layout(set = 0, binding = 2) readonly buffer BiasBuf { vec4 bias[]; };
+layout(set = 0, binding = 3) writeonly buffer OutBuf { f16vec4 outb[]; };
+
 layout(push_constant) uniform PC {
     int H_up, W_up, C_up;
     int H_sc, W_sc;
     int H_out, W_out, C_out;
     int ST, SF;
 } pc;
+
 void main() {
-    int c  = int(gl_GlobalInvocationID.x);
+    int c4 = int(gl_GlobalInvocationID.x);
     int ht = int(gl_GlobalInvocationID.y);
-    int wf = int(gl_GlobalInvocationID.z);
-    if (c >= pc.C_out || ht >= pc.H_out || wf >= pc.W_out) return;
-    int hw = ht * pc.W_out + wf;
-    float v_up;
-    if (pc.SF > 1) {
+    int in_w = int(gl_GlobalInvocationID.z);
+    int C_out4 = pc.C_out >> 2;
+    if (c4 >= C_out4 || ht >= pc.H_out || in_w >= pc.W_up) return;
+
+    int C_up4 = pc.C_up >> 2;
+    vec4 b = bias[c4];
+
+    if (pc.SF == 2 && pc.ST == 1) {
+        // Blocks 3, 4, 6, 7: each input (ht, in_w, c4) produces up to 2 output pixels:
+        // wf0 = 2*in_w - 1 (ph_f=0), wf1 = 2*in_w (ph_f=1).
+        int up_base = (ht * pc.W_up + in_w) * C_up4 + (c4 << 1);
+        f16vec4 u0 = up[up_base + 0];
+        f16vec4 u1 = up[up_base + 1];
+        int wf0 = (in_w << 1) - 1;
+        int wf1 = wf0 + 1;
+        int out_row = ht * pc.W_out;
+        int sc_row = ht * pc.W_sc;
+        if (wf0 >= 0 && wf0 < pc.W_out) {
+            int sc_w = wf0 >> 1;
+            vec4 v = vec4(float(u0.x), float(u0.z), float(u1.x), float(u1.z));
+            outb[(out_row + wf0) * C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + sc_w) * C_out4 + c4])) + b);
+        }
+        if (wf1 >= 0 && wf1 < pc.W_out) {
+            int sc_w = wf1 >> 1;
+            vec4 v = vec4(float(u0.y), float(u0.w), float(u1.y), float(u1.w));
+            outb[(out_row + wf1) * C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + sc_w) * C_out4 + c4])) + b);
+        }
+    } else if (pc.SF == 4 && pc.ST == 1) {
+        // Block 5: each input (ht, in_w, c4) produces up to 4 output pixels:
+        // wf = 4*in_w - 2 + ph_f, ph_f in 0..3.
+        int up_base = (ht * pc.W_up + in_w) * C_up4 + (c4 << 2);
+        f16vec4 u0 = up[up_base + 0];
+        f16vec4 u1 = up[up_base + 1];
+        f16vec4 u2 = up[up_base + 2];
+        f16vec4 u3 = up[up_base + 3];
+        int wf_base = (in_w << 2) - 2;
+        int out_row = ht * pc.W_out;
+        int sc_row = ht * pc.W_sc;
+        vec4 v0 = vec4(float(u0.x), float(u1.x), float(u2.x), float(u3.x));
+        vec4 v1 = vec4(float(u0.y), float(u1.y), float(u2.y), float(u3.y));
+        vec4 v2 = vec4(float(u0.z), float(u1.z), float(u2.z), float(u3.z));
+        vec4 v3 = vec4(float(u0.w), float(u1.w), float(u2.w), float(u3.w));
+        if (wf_base + 0 >= 0 && wf_base + 0 < pc.W_out) {
+            int wf = wf_base + 0;
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v0 + s) + b);
+        }
+        if (wf_base + 1 >= 0 && wf_base + 1 < pc.W_out) {
+            int wf = wf_base + 1;
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v1 + s) + b);
+        }
+        if (wf_base + 2 >= 0 && wf_base + 2 < pc.W_out) {
+            int wf = wf_base + 2;
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v2 + s) + b);
+        }
+        if (wf_base + 3 >= 0 && wf_base + 3 < pc.W_out) {
+            int wf = wf_base + 3;
+            vec4 s = vec4(sc[(sc_row + (wf >> 2)) * C_out4 + c4]);
+            outb[(out_row + wf) * C_out4 + c4] = f16vec4((v3 + s) + b);
+        }
+    } else if (pc.SF == 1 && pc.ST == 1) {
+        // Block 0: 1:1 copy + add sc + bias.
+        int idx = (ht * pc.W_out + in_w) * C_out4 + c4;
+        outb[idx] = f16vec4((vec4(up[idx]) + vec4(sc[idx])) + b);
+    } else {
+        // Blocks 1, 2: ST=2, SF=2. Each input (in_h, in_w, c4) contributes to ht = ht_pad - 1 where ph_t = (ht+1)&1.
+        // Here dispatch uses in_w < W_up and ht < H_out.
         int ht_pad = ht + (pc.ST >> 1);
-        int wf_pad = wf + (pc.SF >> 1);
         int in_h = ht_pad / pc.ST;
         int ph_t = ht_pad - in_h * pc.ST;
-        int in_w = wf_pad / pc.SF;
-        int ph_f = wf_pad - in_w * pc.SF;
-        int up_c = (c * pc.ST + ph_t) * pc.SF + ph_f;
-        v_up = float(up[(in_h * pc.W_up + in_w) * pc.C_up + up_c]);
-    } else {
-        v_up = float(up[(ht * pc.W_up + wf) * pc.C_up + c]);
+        int up_base = (in_h * pc.W_up + in_w) * C_up4 + (c4 << 2);
+        // Channel mapping: up_c = ((4*c4 + k)*2 + ph_t)*2 + ph_f = 16*c4 + 4*k + 2*ph_t + ph_f
+        f16vec4 u0 = up[up_base + 0];
+        f16vec4 u1 = up[up_base + 1];
+        f16vec4 u2 = up[up_base + 2];
+        f16vec4 u3 = up[up_base + 3];
+        vec4 v0 = (ph_t == 0) ? vec4(float(u0.x), float(u1.x), float(u2.x), float(u3.x))
+                              : vec4(float(u0.z), float(u1.z), float(u2.z), float(u3.z));
+        vec4 v1 = (ph_t == 0) ? vec4(float(u0.y), float(u1.y), float(u2.y), float(u3.y))
+                              : vec4(float(u0.w), float(u1.w), float(u2.w), float(u3.w));
+        int sc_h = ht / pc.ST;
+        int wf0 = (in_w << 1) - 1;
+        int wf1 = wf0 + 1;
+        int out_row = ht * pc.W_out;
+        int sc_row = sc_h * pc.W_sc;
+        if (wf0 >= 0 && wf0 < pc.W_out) {
+            vec4 s = vec4(sc[(sc_row + (wf0 >> 1)) * C_out4 + c4]);
+            outb[(out_row + wf0) * C_out4 + c4] = f16vec4((v0 + s) + b);
+        }
+        if (wf1 >= 0 && wf1 < pc.W_out) {
+            vec4 s = vec4(sc[(sc_row + (wf1 >> 1)) * C_out4 + c4]);
+            outb[(out_row + wf1) * C_out4 + c4] = f16vec4((v1 + s) + b);
+        }
     }
-    int sc_h = ht / pc.ST;
-    int sc_w = wf / pc.SF;
-    float v_sc = float(sc[(sc_h * pc.W_sc + sc_w) * pc.C_out + c]);
-    outb[hw * pc.C_out + c] = float16_t(v_up + v_sc + bias[c]);
 }

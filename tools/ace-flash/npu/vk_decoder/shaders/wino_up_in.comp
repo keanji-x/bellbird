@@ -1,0 +1,41 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// 1D Winograd F(2, 3) input transform along H for upsample (kh=3, kw=2).
+// Input x: padded NHWC [H+2, W_pad, CI4] f16vec4.
+// Output V: [4, S_H * V_w, CI4] f16vec4 where V_w = W_up + 1 (so kw=0 reads w, kw=1 reads w+1).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { f16vec4 x[]; };
+layout(set = 0, binding = 1) writeonly buffer VBuf { f16vec4 V[]; };
+
+layout(push_constant) uniform PC {
+    int W_pad, CI4;
+    int V_w, th0, S_H;
+    int T_v; // S_H * V_w
+} pc;
+
+void main() {
+    int c4 = int(gl_GlobalInvocationID.x);
+    int t  = int(gl_GlobalInvocationID.y);
+    if (c4 >= pc.CI4 || t >= pc.T_v) return;
+
+    int th_loc = t / pc.V_w;
+    int w = t - th_loc * pc.V_w;
+    int h0 = (pc.th0 + th_loc) << 1;
+    int row_s = pc.W_pad * pc.CI4;
+    int base = h0 * row_s + w * pc.CI4 + c4;
+
+    vec4 d0 = vec4(x[base + 0 * row_s]);
+    vec4 d1 = vec4(x[base + 1 * row_s]);
+    vec4 d2 = vec4(x[base + 2 * row_s]);
+    vec4 d3 = vec4(x[base + 3 * row_s]);
+
+    int p_stride = pc.T_v * pc.CI4;
+    int dst = t * pc.CI4 + c4;
+    V[0 * p_stride + dst] = f16vec4(d0 - d2);
+    V[1 * p_stride + dst] = f16vec4(d1 + d2);
+    V[2 * p_stride + dst] = f16vec4(d2 - d1);
+    V[3 * p_stride + dst] = f16vec4(d1 - d3);
+}

@@ -1,0 +1,90 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused 1D Winograd F(2, 3) output transform + vectorized pixel_shuffle (ST=1, SF=2 or SF=4).
+// Eliminates writing and reading the 143 MB upsample output buffer (x_tmp) in blocks 3..7!
+layout(local_size_x = 16, local_size_y = 1, local_size_z = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer MBuf    { f16vec4 M[]; };    // [4, S_H * W_up, C_up/4]
+layout(set = 0, binding = 1) readonly buffer ScBuf   { f16vec4 sc[]; };   // [H_sc, W_sc, C_out/4]
+layout(set = 0, binding = 2) readonly buffer BiasBuf { vec4 bias[]; };    // [C_out/4]
+layout(set = 0, binding = 3) writeonly buffer OutBuf { f16vec4 outb[]; }; // [H_out, W_out, C_out/4]
+
+layout(push_constant) uniform PC {
+    int S_H, W_up, C_up4;
+    int W_sc, W_out, C_out4;
+    int th0, SF;
+} pc;
+
+void emit_sf2(int ht, int in_w, int c4, f16vec4 u0, f16vec4 u1, vec4 b) {
+    int wf0 = (in_w << 1) - 1;
+    int wf1 = wf0 + 1;
+    int out_row = ht * pc.W_out;
+    int sc_row = ht * pc.W_sc;
+    if (wf0 >= 0 && wf0 < pc.W_out) {
+        vec4 v = vec4(float(u0.x), float(u0.z), float(u1.x), float(u1.z));
+        outb[(out_row + wf0) * pc.C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + (wf0 >> 1)) * pc.C_out4 + c4])) + b);
+    }
+    if (wf1 >= 0 && wf1 < pc.W_out) {
+        vec4 v = vec4(float(u0.y), float(u0.w), float(u1.y), float(u1.w));
+        outb[(out_row + wf1) * pc.C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + (wf1 >> 1)) * pc.C_out4 + c4])) + b);
+    }
+}
+
+void emit_sf4(int ht, int in_w, int c4, f16vec4 u0, f16vec4 u1, f16vec4 u2, f16vec4 u3, vec4 b) {
+    int wf_base = (in_w << 2) - 2;
+    int out_row = ht * pc.W_out;
+    int sc_row = ht * pc.W_sc;
+    if (wf_base + 0 >= 0 && wf_base + 0 < pc.W_out) {
+        int wf = wf_base + 0;
+        vec4 v = vec4(float(u0.x), float(u1.x), float(u2.x), float(u3.x));
+        outb[(out_row + wf) * pc.C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + (wf >> 2)) * pc.C_out4 + c4])) + b);
+    }
+    if (wf_base + 1 >= 0 && wf_base + 1 < pc.W_out) {
+        int wf = wf_base + 1;
+        vec4 v = vec4(float(u0.y), float(u1.y), float(u2.y), float(u3.y));
+        outb[(out_row + wf) * pc.C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + (wf >> 2)) * pc.C_out4 + c4])) + b);
+    }
+    if (wf_base + 2 >= 0 && wf_base + 2 < pc.W_out) {
+        int wf = wf_base + 2;
+        vec4 v = vec4(float(u0.z), float(u1.z), float(u2.z), float(u3.z));
+        outb[(out_row + wf) * pc.C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + (wf >> 2)) * pc.C_out4 + c4])) + b);
+    }
+    if (wf_base + 3 >= 0 && wf_base + 3 < pc.W_out) {
+        int wf = wf_base + 3;
+        vec4 v = vec4(float(u0.w), float(u1.w), float(u2.w), float(u3.w));
+        outb[(out_row + wf) * pc.C_out4 + c4] = f16vec4((v + vec4(sc[(sc_row + (wf >> 2)) * pc.C_out4 + c4])) + b);
+    }
+}
+
+void main() {
+    int c4 = int(gl_GlobalInvocationID.x);
+    int th_loc = int(gl_GlobalInvocationID.y);
+    int in_w = int(gl_GlobalInvocationID.z);
+    if (c4 >= pc.C_out4 || th_loc >= pc.S_H || in_w >= pc.W_up) return;
+
+    int ht0 = (pc.th0 + th_loc) << 1;
+    int ht1 = ht0 + 1;
+    int p_stride = pc.S_H * pc.W_up * pc.C_up4;
+    vec4 b = bias[c4];
+
+    if (pc.SF == 2) {
+        int m_off = (th_loc * pc.W_up + in_w) * pc.C_up4 + (c4 << 1);
+        vec4 m0_0 = vec4(M[0 * p_stride + m_off + 0]), m0_1 = vec4(M[0 * p_stride + m_off + 1]);
+        vec4 m1_0 = vec4(M[1 * p_stride + m_off + 0]), m1_1 = vec4(M[1 * p_stride + m_off + 1]);
+        vec4 m2_0 = vec4(M[2 * p_stride + m_off + 0]), m2_1 = vec4(M[2 * p_stride + m_off + 1]);
+        vec4 m3_0 = vec4(M[3 * p_stride + m_off + 0]), m3_1 = vec4(M[3 * p_stride + m_off + 1]);
+        // Round Winograd output to fp16 before adding sc+bias to match baseline upsample -> ps precision.
+        emit_sf2(ht0, in_w, c4, f16vec4(m0_0 + m1_0 + m2_0), f16vec4(m0_1 + m1_1 + m2_1), b);
+        emit_sf2(ht1, in_w, c4, f16vec4(m1_0 - m2_0 - m3_0), f16vec4(m1_1 - m2_1 - m3_1), b);
+    } else {
+        int m_off = (th_loc * pc.W_up + in_w) * pc.C_up4 + (c4 << 2);
+        vec4 a0 = vec4(M[0 * p_stride + m_off + 0]), a1 = vec4(M[1 * p_stride + m_off + 0]), a2 = vec4(M[2 * p_stride + m_off + 0]), a3 = vec4(M[3 * p_stride + m_off + 0]);
+        vec4 b0 = vec4(M[0 * p_stride + m_off + 1]), b1 = vec4(M[1 * p_stride + m_off + 1]), b2 = vec4(M[2 * p_stride + m_off + 1]), b3 = vec4(M[3 * p_stride + m_off + 1]);
+        vec4 c0 = vec4(M[0 * p_stride + m_off + 2]), c1 = vec4(M[1 * p_stride + m_off + 2]), c2 = vec4(M[2 * p_stride + m_off + 2]), c3 = vec4(M[3 * p_stride + m_off + 2]);
+        vec4 d0 = vec4(M[0 * p_stride + m_off + 3]), d1 = vec4(M[1 * p_stride + m_off + 3]), d2 = vec4(M[2 * p_stride + m_off + 3]), d3 = vec4(M[3 * p_stride + m_off + 3]);
+        emit_sf4(ht0, in_w, c4, f16vec4(a0+a1+a2), f16vec4(b0+b1+b2), f16vec4(c0+c1+c2), f16vec4(d0+d1+d2), b);
+        emit_sf4(ht1, in_w, c4, f16vec4(a1-a2-a3), f16vec4(b1-b2-b3), f16vec4(c1-c2-c3), f16vec4(d1-d2-d3), b);
+    }
+}

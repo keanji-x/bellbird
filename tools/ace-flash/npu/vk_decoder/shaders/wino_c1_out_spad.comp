@@ -1,0 +1,98 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Winograd F(2x2, 3x3) output transform A^T * M * A + conv1.bias + fused snake + zero-pad.
+// Writes directly to padded NHWC buffer y[H+2, W_pad, CO4], eliminating the 2nd snake_pad pass!
+// Note: baseline conv1 uses flags=1 (bias only, NO residual; shortcut is added in pixel_shuffle).
+// act packs [alpha[0..W-1], inv_beta[0..W-1]] (2 * W floats) in a single SSBO (4 SSBOs total).
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) readonly buffer MBuf    { f16vec4 M[]; };    // [16, T_strip, CO4]
+layout(set = 0, binding = 1) readonly buffer BiasBuf { vec4 bias[]; };    // [CO4]
+layout(set = 0, binding = 2) readonly buffer ActBuf  { float act[]; };    // [2 * W]
+layout(set = 0, binding = 3) writeonly buffer YBuf   { f16vec4 y[]; };    // [H+2, W_pad, CO4]
+
+layout(push_constant) uniform PC {
+    int H, W, W_pad, CO4;
+    int W_pairs, th0, S_H;
+    int T_strip;
+} pc;
+
+f16vec4 snake_f(vec4 v, float a, float ib) {
+    vec4 s = sin(v * a);
+    return f16vec4(v + s * s * ib);
+}
+
+void main() {
+    int c4 = int(gl_GlobalInvocationID.x);
+    int t  = int(gl_GlobalInvocationID.y);
+    if (c4 >= pc.CO4 || t >= pc.T_strip) return;
+
+    int th_loc = t / pc.W_pairs;
+    int tw = t - th_loc * pc.W_pairs;
+    int h0 = (pc.th0 + th_loc) << 1;
+    int w0 = tw << 1;
+
+    int p_stride = pc.T_strip * pc.CO4;
+    int m_off = t * pc.CO4 + c4;
+
+    vec4 m00 = vec4(M[0  * p_stride + m_off]), m01 = vec4(M[1  * p_stride + m_off]), m02 = vec4(M[2  * p_stride + m_off]), m03 = vec4(M[3  * p_stride + m_off]);
+    vec4 m10 = vec4(M[4  * p_stride + m_off]), m11 = vec4(M[5  * p_stride + m_off]), m12 = vec4(M[6  * p_stride + m_off]), m13 = vec4(M[7  * p_stride + m_off]);
+    vec4 m20 = vec4(M[8  * p_stride + m_off]), m21 = vec4(M[9  * p_stride + m_off]), m22 = vec4(M[10 * p_stride + m_off]), m23 = vec4(M[11 * p_stride + m_off]);
+    vec4 m30 = vec4(M[12 * p_stride + m_off]), m31 = vec4(M[13 * p_stride + m_off]), m32 = vec4(M[14 * p_stride + m_off]), m33 = vec4(M[15 * p_stride + m_off]);
+
+    // Step 1: A^T * M along H (2x4)
+    vec4 s00 = m00 + m10 + m20, s01 = m01 + m11 + m21, s02 = m02 + m12 + m22, s03 = m03 + m13 + m23;
+    vec4 s10 = m10 - m20 - m30, s11 = m11 - m21 - m31, s12 = m12 - m22 - m32, s13 = m13 - m23 - m33;
+
+    // Step 2: s * A along W (2x2) + conv1.bias (NO residual add here)
+    vec4 b = bias[c4];
+    vec4 y00 = (s00 + s01 + s02) + b;
+    vec4 y01 = (s01 - s02 - s03) + b;
+    vec4 y10 = (s10 + s11 + s12) + b;
+    vec4 y11 = (s11 - s12 - s13) + b;
+
+    // Match baseline conv_fp32 -> fp16 store -> snake_pad fp32 read semantics.
+    y00 = vec4(f16vec4(y00));
+    y01 = vec4(f16vec4(y01));
+    y10 = vec4(f16vec4(y10));
+    y11 = vec4(f16vec4(y11));
+
+    float a0 = act[w0 + 0], ib0 = act[pc.W + w0 + 0];
+    float a1 = act[w0 + 1], ib1 = act[pc.W + w0 + 1];
+
+    int y_row_s = pc.W_pad * pc.CO4;
+    int y_base0 = (h0 + 1) * y_row_s + (w0 + 1) * pc.CO4 + c4;
+    int y_base1 = y_base0 + y_row_s;
+    y[y_base0 + 0]      = snake_f(y00, a0, ib0);
+    y[y_base0 + pc.CO4] = snake_f(y01, a1, ib1);
+    y[y_base1 + 0]      = snake_f(y10, a0, ib0);
+    y[y_base1 + pc.CO4] = snake_f(y11, a1, ib1);
+
+    // Zero-pad borders owned by edge tiles (active padded region is [0..H+1, 0..W+1], plus W+2..W_pad-1).
+    f16vec4 z = f16vec4(0.0hf);
+    if (h0 == 0) {
+        y[(w0 + 1) * pc.CO4 + c4] = z;
+        y[(w0 + 2) * pc.CO4 + c4] = z;
+    }
+    if (h0 + 2 == pc.H) {
+        int b_row = (pc.H + 1) * y_row_s;
+        y[b_row + (w0 + 1) * pc.CO4 + c4] = z;
+        y[b_row + (w0 + 2) * pc.CO4 + c4] = z;
+    }
+    if (w0 == 0) {
+        y[(h0 + 1) * y_row_s + c4] = z;
+        y[(h0 + 2) * y_row_s + c4] = z;
+        if (h0 == 0) y[c4] = z;
+        if (h0 + 2 == pc.H) y[(pc.H + 1) * y_row_s + c4] = z;
+    }
+    if (w0 + 2 == pc.W) {
+        for (int pw = pc.W + 1; pw < pc.W_pad; ++pw) {
+            y[(h0 + 1) * y_row_s + pw * pc.CO4 + c4] = z;
+            y[(h0 + 2) * y_row_s + pw * pc.CO4 + c4] = z;
+            if (h0 == 0) y[pw * pc.CO4 + c4] = z;
+            if (h0 + 2 == pc.H) y[(pc.H + 1) * y_row_s + pw * pc.CO4 + c4] = z;
+        }
+    }
+}
