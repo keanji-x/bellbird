@@ -405,7 +405,7 @@
   "radioTuneRollingHint": "เชื่อมทำนองท้ายช่วงต่อไปยังช่วงถัดไป",
   "radioTuneRenderModeLabel": "โหมดเรนเดอร์",
   "radioTuneRenderExtremeLabel": "สูงสุด",
-  "radioTuneRenderTurboLabel": "Turbo 9-NFE",
+  "radioTuneRenderTurboLabel": "Turbo 6-NFE",
   "radioTuneRenderStudioLabel": "Studio 16-NFE",
   "radioTuneRenderModeHint": "สูงสุด: เร็วที่สุด · Turbo: สมดุล · Studio: 16 ขั้นตอน",
   "radioTuneFastStartLabel": "เริ่มเร็ว (5 วินาที)",

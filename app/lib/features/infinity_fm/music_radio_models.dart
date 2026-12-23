@@ -116,8 +116,8 @@ class RadioPreset {
 
 /// DiT/LM render profile mapping to `MusicRequestParams` (`loop_depth` / `dit_steps` / `dit_cache`).
 enum MusicRenderMode {
-  extreme(loopDepth: 1, ditSteps: 5, ditCache: 1),
-  turbo(loopDepth: 2, ditSteps: 8, ditCache: 1),
+  extreme(loopDepth: 1, ditSteps: 5, ditCache: 4),
+  turbo(loopDepth: 2, ditSteps: 6, ditCache: 3),
   studio(loopDepth: 2, ditSteps: 15, ditCache: 0);
 
   const MusicRenderMode({

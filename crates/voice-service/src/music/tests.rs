@@ -84,7 +84,11 @@ fn request_json_validation_and_pcm_conversion() {
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":65}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":1}"#).is_ok());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_steps":64}"#).is_ok());
-    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_cache":3}"#).is_err());
+    for mode in 0..=4 {
+        let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"dit_cache":{mode}}}"#);
+        assert!(parse_music_request_json(&json).is_ok(), "dit_cache={mode} should be valid");
+    }
+    assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"dit_cache":5}"#).is_err());
     assert!(parse_music_request_json(r#"{"caption":"lofi","duration_secs":10.0,"loop_depth":3}"#).is_err());
     let huge = format!(r#"{{"caption":"{}","duration_secs":10.0}}"#, "a".repeat(MAX_MUSIC_REQUEST_JSON_BYTES));
     assert!(parse_music_request_json(&huge).is_err());

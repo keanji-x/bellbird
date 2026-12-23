@@ -71,7 +71,7 @@ void main() {
       expect(decoded['duration_secs'], 30.0);
       expect(decoded['loop_depth'], 1);
       expect(decoded['dit_steps'], 5);
-      expect(decoded['dit_cache'], 1);
+      expect(decoded['dit_cache'], 4);
       expect(decoded['bpm'], 98);
       expect(decoded['keyscale'], 'F major');
       expect(decoded['timesignature'], '4');
@@ -105,8 +105,8 @@ void main() {
               )
               as Map<String, dynamic>;
       expect(turboJson['loop_depth'], 2);
-      expect(turboJson['dit_steps'], 8);
-      expect(turboJson['dit_cache'], 1);
+      expect(turboJson['dit_steps'], 6);
+      expect(turboJson['dit_cache'], 3);
 
       final studioTune = tune.copyWith(
         renderMode: MusicRenderMode.studio,
@@ -1412,7 +1412,7 @@ void main() {
               as Map<String, dynamic>;
       expect(skipReq['duration_secs'], 5.12);
 
-      // applyTune while active with Turbo + fastStart=true -> 5.12s Turbo 9-NFE.
+      // applyTune while active with Turbo + fastStart=true -> 5.12s Turbo 6-NFE.
       await ctrl.applyTune(
         const MusicTuneConfig(
           presetId: 'city_pop',
@@ -1426,8 +1426,8 @@ void main() {
               as Map<String, dynamic>;
       expect(tuneReq['duration_secs'], 5.12);
       expect(tuneReq['loop_depth'], 2);
-      expect(tuneReq['dit_steps'], 8);
-      expect(tuneReq['dit_cache'], 1);
+      expect(tuneReq['dit_steps'], 6);
+      expect(tuneReq['dit_cache'], 3);
 
       // Post-EOF idle continuation -> full 28.16s (never fast-start).
       final segTune = fake.musicStartCalls.last.segmentId;
@@ -3563,7 +3563,7 @@ void main() {
     );
 
     testWidgets(
-      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=5, dit_cache=1) when selected from studio',
+      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=5, dit_cache=4) when selected from studio',
       (tester) async {
         const initialTune = MusicTuneConfig(
           presetId: 'lofi_piano',
@@ -3616,7 +3616,7 @@ void main() {
                 as Map<String, dynamic>;
         expect(json['loop_depth'], 1);
         expect(json['dit_steps'], 5);
-        expect(json['dit_cache'], 1);
+        expect(json['dit_cache'], 4);
         expect(tester.takeException(), isNull);
       },
     );

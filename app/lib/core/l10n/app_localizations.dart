@@ -2532,7 +2532,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioTuneRenderTurboLabel.
   ///
   /// In en, this message translates to:
-  /// **'Turbo 9-NFE'**
+  /// **'Turbo 6-NFE'**
   String get radioTuneRenderTurboLabel;
 
   /// No description provided for @radioTuneRenderStudioLabel.

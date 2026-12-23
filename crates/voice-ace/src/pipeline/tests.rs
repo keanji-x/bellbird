@@ -486,6 +486,143 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
 }
 
 #[test]
+fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_streaming() {
+    use std::collections::HashMap;
+
+    struct CountSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        eos_at: usize,
+        prefix_len: usize,
+        counts: Arc<Mutex<HashMap<String, usize>>>,
+    }
+    impl CompiledSubgraph for CountSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            *self.counts.lock().unwrap().entry(self.id.clone()).or_insert(0) += 1;
+            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+            for o in outs {
+                o.data.fill(0.0);
+                match o.name.to_str().unwrap_or("") {
+                    "hidden_out" if self.id == "music5" => {
+                        let rows = o.data.len() / LM_WIDTH;
+                        for r in 0..rows {
+                            let tok_idx = (pos + r).saturating_sub(self.prefix_len);
+                            if pos + r >= self.prefix_len && tok_idx >= self.eos_at {
+                                o.data[r * LM_WIDTH] = 50.0;
+                            }
+                        }
+                    }
+                    "y" if self.id == "head_raw" => {
+                        for r in 0..(o.data.len() / LM_VOCAB) { o.data[r * LM_VOCAB + 2] = 10.0; }
+                    }
+                    "y" if self.id == "tail" => o.data.fill(0.05),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+    struct CountBe {
+        health: Arc<AccelBackendHealth>,
+        eos_at: usize,
+        prefix_len: usize,
+        counts: Arc<Mutex<HashMap<String, usize>>>,
+    }
+    impl AccelBackend for CountBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(CountSg { id: id.to_string(), health: self.health.clone(), info, eos_at: self.eos_at, prefix_len: self.prefix_len, counts: self.counts.clone() }))
+        }
+    }
+
+    // 1. Monolithic single window: dit_cache=3 (dit_steps=6 -> 6 NFE, 6 calls each) and dit_cache=4 (dit_steps=5 -> 5 NFE, dit0/1=4, dit2/tail=5).
+    for (dit_steps, dit_cache, want_d01, want_d2t) in [(6usize, 3u32, 6usize, 6usize), (5, 4, 4, 5)] {
+        let tmp = crate::TempTestDir::new("pipe_ts_mono");
+        let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+        let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps, dit_cache,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: None, short_dit: None,
+        };
+        write_audits(&tmp.0, &cfg);
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets, tmp.0.clone(), cfg,
+            Arc::new(CountBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 999, prefix_len: 0, counts: counts.clone() }),
+            Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+        );
+        let req = MusicRequest {
+            prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
+            seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+        };
+        let mut flow_prog = Vec::new();
+        pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
+            if p.stage == MusicStage::RenderingFlow { flow_prog.push((p.current, p.total)); }
+        }).unwrap();
+        let want_prog: Vec<_> = (0..=dit_steps).map(|i| (i, dit_steps)).collect();
+        assert_eq!(flow_prog, want_prog, "mode={dit_cache}");
+        let map = counts.lock().unwrap();
+        assert_eq!(map.get("dit0").copied(), Some(want_d01));
+        assert_eq!(map.get("dit1").copied(), Some(want_d01));
+        assert_eq!(map.get("dit2").copied(), Some(want_d2t));
+        assert_eq!(map.get("tail").copied(), Some(want_d2t));
+    }
+
+    // 2. Intra-song multi-window streaming: 2 windows at EOS=299 with dit_steps=5, dit_cache=4 -> total_nfe = 10, dit0/1 = 8, dit2/tail = 10.
+    let tmp = crate::TempTestDir::new("pipe_ts_intra");
+    let (cap, frames, pmax, lmax, budget, fp) = (1152, 256, 128, 128, 250, [0x99; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+        &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+    ));
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 5, dit_cache: 4,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        short_dit: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    write_dspark_test_audits(&tmp.0, &cfg);
+    let req = MusicRequest {
+        prompt: SongPrompt { caption: "taylor stream".into(), lyrics: "".into(), duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+        dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None,
+    };
+    let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
+    let counts = Arc::new(Mutex::new(HashMap::new()));
+    let pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets, tmp.0.clone(), cfg,
+        Arc::new(CountBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 299, prefix_len, counts: counts.clone() }),
+        Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+    );
+    let mut flow_prog = Vec::new();
+    let song = pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
+        if p.stage == MusicStage::RenderingFlow { flow_prog.push((p.current, p.total)); }
+    }).unwrap();
+    assert_eq!(song.frames, 300);
+    assert_eq!(flow_prog.last().copied(), Some((10, 10)));
+    assert!(flow_prog.windows(2).all(|w| w[1].0 >= w[0].0), "progress not monotonic: {flow_prog:?}");
+    let map = counts.lock().unwrap();
+    assert_eq!(map.get("dit0").copied(), Some(8));
+    assert_eq!(map.get("dit1").copied(), Some(8));
+    assert_eq!(map.get("dit2").copied(), Some(10));
+    assert_eq!(map.get("tail").copied(), Some(10));
+}
+
+#[test]
 fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_markov() {
     let tmp = crate::TempTestDir::new("pipe_v2");
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);

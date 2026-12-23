@@ -1344,7 +1344,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => 'Máx';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo 9-NFE';
+  String get radioTuneRenderTurboLabel => 'Turbo 6-NFE';
 
   @override
   String get radioTuneRenderStudioLabel => 'Estudio 16-NFE';

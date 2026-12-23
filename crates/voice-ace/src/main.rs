@@ -174,6 +174,10 @@ impl Runner {
             mul(add(1, frames)?, DIT_HIDDEN_DIM)?,
         );
         let (state, steps, cache_mode, t_open) = (packed[..latent_size].to_vec(), self.cfg.dit_steps, self.cfg.dit_cache, wall_ms());
+        let has_dit01 = dit_blocks.len() == 4 && dit_blocks[0] == "dit0" && dit_blocks[1] == "dit1";
+        if cache_mode == flow::DIT_CACHE_POWER_GRID_TAYLOR_SEER && !has_dit01 {
+            return Err("dit_cache=4 requires dit0/dit1/dit2/tail shard layout".into());
+        }
         self.group(&graphs, |model| {
             let t_loaded = wall_ms();
             let base = if split_front {
@@ -183,10 +187,12 @@ impl Runner {
                 Some(b)
             } else { None };
             let (mut step_in, mut dit_in) = (vec![0.0; text_off], vec![0.0; dit_floats]);
+            let mut taylor = flow::TaylorSeerCache::new();
             let (mut cached_mid, mut nfe, mut cached_nfe): (Option<Vec<f32>>, usize, usize) = (None, 0, 0);
             let mut predict = |x_cur: &[f32], t: f32, allow_cache: bool| -> AppResult<Vec<f32>> {
                 nfe += 1;
-                let h0 = if let Some(ref base_buf) = base {
+                let front_out: Vec<f32>;
+                let block0_in: &[f32] = if let Some(ref base_buf) = base {
                     step_in[..latent_size].copy_from_slice(x_cur);
                     flow::fill_time_embed(&mut step_in[latent_size..text_off], t)?;
                     let delta = model.run("front_step", &step_in, &self.cancel)?;
@@ -194,25 +200,42 @@ impl Runner {
                     dit_in.copy_from_slice(base_buf);
                     dit_in[t_off..add(t_off, DIT_HIDDEN_DIM)?].copy_from_slice(&delta[..DIT_HIDDEN_DIM]);
                     for (d, s) in dit_in[audio_off..dit_floats].iter_mut().zip(&delta[DIT_HIDDEN_DIM..delta_len]) { *d += *s; }
-                    model.run(dit_blocks[0], &dit_in, &self.cancel)?
+                    &dit_in
                 } else {
                     packed[..latent_size].copy_from_slice(x_cur);
                     flow::fill_time_embed(&mut packed[latent_size..text_off], t)?;
-                    let first = model.run("front", &packed, &self.cancel)?;
-                    model.run(dit_blocks[0], &first, &self.cancel)?
+                    front_out = model.run("front", &packed, &self.cancel)?;
+                    &front_out
                 };
-                let mut x = match (cache_mode > 0 && dit_blocks.len() == 4 && dit_blocks[1] == "dit1", allow_cache, &cached_mid) {
-                    (true, true, Some(d)) if d.len() == h0.len() => {
+                let mut x = if cache_mode == flow::DIT_CACHE_POWER_GRID_TAYLOR_SEER {
+                    let (mut ran_d0, mut ran_d1) = (false, false);
+                    let (_h0, h1) = taylor.eval_dit01(
+                        block0_in,
+                        t,
+                        allow_cache,
+                        |inp| { ran_d0 = true; model.run("dit0", inp, &self.cancel) },
+                        |inp| { ran_d1 = true; model.run("dit1", inp, &self.cancel) },
+                    )?;
+                    if !ran_d0 && !ran_d1 {
                         cached_nfe += 1;
-                        h0.into_iter().zip(d).map(|(a, b)| a + b).collect()
                     }
-                    (true, _, _) => {
-                        let h1 = model.run("dit1", &h0, &self.cancel)?;
-                        if h1.len() != h0.len() { return Err("dit1 residual shape mismatch".into()); }
-                        cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                        h1
+                    h1
+                } else {
+                    let h0 = model.run(dit_blocks[0], block0_in, &self.cancel)?;
+                    let legacy_mid = cache_mode == 1 || cache_mode == 2;
+                    match (legacy_mid && has_dit01, allow_cache, &cached_mid) {
+                        (true, true, Some(d)) if d.len() == h0.len() => {
+                            cached_nfe += 1;
+                            h0.into_iter().zip(d).map(|(a, b)| a + b).collect()
+                        }
+                        (true, _, _) => {
+                            let h1 = model.run("dit1", &h0, &self.cancel)?;
+                            if h1.len() != h0.len() { return Err("dit1 residual shape mismatch".into()); }
+                            cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
+                            h1
+                        }
+                        (false, _, _) => model.run(dit_blocks[1], &h0, &self.cancel)?,
                     }
-                    (false, _, _) => model.run(dit_blocks[1], &h0, &self.cancel)?,
                 };
                 for id in &dit_blocks[2..] { x = model.run(id, &x, &self.cancel)?; }
                 if x.len() != latent_size { return Err("bad velocity size".into()); }
@@ -265,15 +288,42 @@ impl Runner {
     }
 }
 
-/// Fixed uniform-step (`dt = 1.0 / steps`) single-window AB2/AB3 solver dedicated to the
-/// offline benchmark runner (`Runner::flow`). Production multi-window rendering uses
-/// [`voice_ace::flow::solve_window_ab3`] with f64 Gauss-Legendre Adams-Bashforth weights.
+/// Single-window AB3 solver for the standalone CLI (`Runner::flow`).
+/// Modes `0..=2` keep fixed uniform-step (`dt = 1.0 / steps`) AB3 + step-0 RK2 bit-exact;
+/// modes `3..=4` reuse [`voice_ace::flow::build_time_grid`] and [`voice_ace::flow::adams_weights`]
+/// without step-0 RK2 midpoint.
 fn ab3_steps_cached(
     mut x: Vec<f32>,
     steps: usize,
     cache_mode: u32,
     predict: &mut impl FnMut(&[f32], f32, bool) -> AppResult<Vec<f32>>,
 ) -> AppResult<Vec<f32>> {
+    if cache_mode >= flow::DIT_CACHE_POWER_GRID_NO_CACHE {
+        let grid = flow::build_time_grid(steps, cache_mode)?;
+        let (mut history, mut nodes): (Vec<Vec<f32>>, Vec<f32>) = (Vec::with_capacity(3), Vec::with_capacity(3));
+        for step in 0..steps {
+            let (t, next) = (grid[step], grid[step + 1]);
+            let allow_cache = flow::should_reuse_cached_mid(cache_mode, step, steps);
+            let v = predict(&x, t, allow_cache)?;
+            if v.len() != x.len() { return Err("velocity length mismatch".into()); }
+            history.insert(0, v);
+            nodes.insert(0, t);
+            if history.len() > 3 { history.pop(); nodes.pop(); }
+            let mut slope = vec![0.0f32; x.len()];
+            for (w, h) in flow::adams_weights(&nodes, t, next).iter().zip(&history) {
+                for (s, &hv) in slope.iter_mut().zip(h) { *s += w * hv; }
+            }
+            let dt = t - next;
+            for (a, s) in x.iter_mut().zip(slope) { *a -= s * dt; }
+        }
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err("flow solver produced non-finite latents".into());
+        }
+        return Ok(x);
+    }
+    if steps == 0 || steps > flow::MAX_DIT_STEPS {
+        return Err(format!("dit_steps {steps} must be within 1..={}", flow::MAX_DIT_STEPS).into());
+    }
     let (mut last, mut older, dt) = (Vec::new(), Vec::new(), 1.0 / (steps as f32));
     for step in 0..steps {
         let t = 1.0 - (step as f32) * dt;
@@ -391,6 +441,45 @@ mod tests {
         let mut flags = Vec::new();
         ab3_steps_cached(vec![0.0], 6, 1, &mut |_, _, allow| { flags.push(allow); Ok(vec![0.0]) }).unwrap();
         assert_eq!(flags, vec![false, false, false, false, true, false, false]);
+
+        // Step bounds fail fast before allocation.
+        for mode in 0..=4 {
+            assert!(ab3_steps_cached(vec![0.0], 0, mode, &mut |_, _, _| Ok(vec![0.0])).is_err());
+            assert!(ab3_steps_cached(vec![0.0], flow::MAX_DIT_STEPS + 1, mode, &mut |_, _, _| Ok(vec![0.0])).is_err());
+            assert!(ab3_steps_cached(vec![0.0], usize::MAX, mode, &mut |_, _, _| Ok(vec![0.0])).is_err());
+        }
+
+        // dit_cache=3: power grid, no step-0 RK2 midpoint, exact `steps` NFE calls.
+        let mut p3_calls = Vec::new();
+        let y3 = ab3_steps_cached(vec![1.0, -1.0], 5, 3, &mut |_, t, allow| {
+            p3_calls.push((t, allow));
+            Ok(vec![0.25, -0.5])
+        }).unwrap();
+        assert_eq!(p3_calls.len(), 5);
+        assert!(p3_calls.iter().all(|&(_, allow)| !allow));
+        assert!((y3[0] - 0.75).abs() < 1e-5 && (y3[1] + 0.5).abs() < 1e-5);
+
+        let y3_lin = ab3_steps_cached(vec![1.0], 6, 3, &mut |_, t, _| Ok(vec![2.0 * (1.0 - t)])).unwrap();
+        assert!(y3_lin[0].abs() < 0.08, "got {}", y3_lin[0]);
+
+        // dit_cache=4: power grid + damped TaylorSeer cache skips dit0/dit1 only at step 2 when steps >= 4.
+        let mut taylor = flow::TaylorSeerCache::new();
+        let (mut d0_calls, mut d1_calls, mut tail_calls, mut skip_flags) = (0usize, 0usize, 0usize, Vec::new());
+        let y4 = ab3_steps_cached(vec![1.0, 2.0], 5, 4, &mut |inp, t, allow| {
+            skip_flags.push(allow);
+            tail_calls += 1;
+            let (_h0, h1) = taylor.eval_dit01(
+                inp,
+                t,
+                allow,
+                |x| { d0_calls += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
+                |x| { d1_calls += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
+            )?;
+            Ok(vec![h1[0] * 0.0 + 0.5, h1[1] * 0.0 - 0.25])
+        }).unwrap();
+        assert_eq!(skip_flags, vec![false, false, true, false, false]);
+        assert_eq!((d0_calls, d1_calls, tail_calls), (4, 4, 5));
+        assert!((y4[0] - 0.5).abs() < 1e-5 && (y4[1] - 2.25).abs() < 1e-5);
     }
 
     #[test]

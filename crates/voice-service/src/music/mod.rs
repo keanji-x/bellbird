@@ -623,8 +623,8 @@ impl MusicRequestParams {
                 )));
             }
         }
-        if self.dit_cache.is_some_and(|c| c > 2) {
-            return Err(TtsError::InvalidArgument("dit_cache must be 0..=2".into()));
+        if self.dit_cache.is_some_and(|c| c > 4) {
+            return Err(TtsError::InvalidArgument("dit_cache must be 0..=4".into()));
         }
         if let Some(d) = self.loop_depth {
             if d != 1 && d != 2 {

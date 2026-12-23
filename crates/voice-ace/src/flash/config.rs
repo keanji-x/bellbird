@@ -369,7 +369,7 @@ impl AceConfig {
             len.checked_mul(dim).filter(|&n| n <= MAX_TENSOR_LEN)
                 .ok_or_else(|| invalid(format!("{label} overflow or exceeds MAX_TENSOR_LEN")))?;
         }
-        if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_cache > 2 || self.tokens == 0 || self.tokens > self.capacity {
+        if (self.loop_depth != 1 && self.loop_depth != 2) || self.dit_steps == 0 || self.dit_steps > crate::flow::MAX_DIT_STEPS || self.dit_cache > 4 || self.tokens == 0 || self.tokens > self.capacity {
             return Err(invalid("invalid runtime parameter in AceConfig"));
         }
         if let Some(ref ds) = self.dspark {
@@ -446,12 +446,25 @@ mod tests {
         for f in [
             (|x: &mut AceConfig| x.loop_depth = 3) as fn(&mut AceConfig),
             |x| x.dit_steps = 0,
-            |x| x.dit_cache = 3,
+            |x| x.dit_cache = 5,
             |x| x.tokens = 329,
         ] {
             let mut bad = c.clone();
             f(&mut bad);
             assert!(bad.validate().is_err());
+        }
+        for mode in 0..=4 {
+            let mut ok = c.clone();
+            ok.dit_cache = mode;
+            assert!(ok.validate().is_ok(), "dit_cache={mode} should be valid");
+        }
+        let mut ok_max_steps = c.clone();
+        ok_max_steps.dit_steps = crate::flow::MAX_DIT_STEPS;
+        assert!(ok_max_steps.validate().is_ok());
+        for bad_steps in [crate::flow::MAX_DIT_STEPS + 1, usize::MAX] {
+            let mut bad = c.clone();
+            bad.dit_steps = bad_steps;
+            assert!(bad.validate().is_err(), "dit_steps={bad_steps} should be rejected");
         }
         c.include_decoder = true;
         assert!(c.validate().is_ok());
