@@ -189,6 +189,12 @@ impl AceAssets {
         Ok(bytes)
     }
 
+    /// Advise the OS kernel to drop clean file-backed page-cache pages for `ace.decoder.vk_blob`
+    /// once its weights have been uploaded into Vulkan device memory.
+    pub fn reclaim_vk_decoder_blob_pages(&self) -> usize {
+        self.container.advise_dontneed_tensor("ace.decoder.vk_blob")
+    }
+
     fn embed_padded_text(&self, tensor: &str, ids: &[u32], padded_len: usize) -> Result<Vec<f32>, TtsError> {
         if ids.len() > padded_len { return Err(invalid(format!("{tensor} token count {} > padded_len {padded_len}", ids.len()))); }
         let table = self.container.load_embedding(tensor)?;

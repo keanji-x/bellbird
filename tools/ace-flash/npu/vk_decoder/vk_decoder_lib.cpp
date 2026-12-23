@@ -15,12 +15,11 @@
 #include <vulkan/vulkan.h>
 #include "vk_caps.h"
 #include "vk_kernel_plan.h"
+#include "vk_memory_arena.h"
 #include "vk_shaders.h"
 
 namespace {
 constexpr int kFrames = static_cast<int>(VK_ACE_DECODER_FRAMES), kFullT = kFrames * 4, kTileT = 272;
-constexpr VkDeviceSize kPeakBytes = 148ull << 20, kScBytes = 74ull << 20;
-constexpr VkDeviceSize kB2Bytes = static_cast<VkDeviceSize>(kFullT) * 32ull * 512ull * 2ull;
 constexpr VkDeviceSize kSideSpecBytes = 2ull * static_cast<VkDeviceSize>(kFullT) * 2048ull * 4ull;
 
 inline VkDeviceSize align256(VkDeviceSize n) noexcept { return (n + 255ull) & ~255ull; }
@@ -151,6 +150,7 @@ struct VkCtx {
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     std::vector<Buf> bufs;
+    std::vector<VkDeviceMemory> arena_mems;
     std::vector<Pipe> pipes;
 
     void init(uint64_t req_bytes) {
@@ -236,6 +236,10 @@ struct VkCtx {
                 if (b.mem) vkFreeMemory(dev, b.mem, nullptr);
             }
             bufs.clear();
+            for (VkDeviceMemory mem : arena_mems) {
+                if (mem) vkFreeMemory(dev, mem, nullptr);
+            }
+            arena_mems.clear();
             if (desc_pool) { vkDestroyDescriptorPool(dev, desc_pool, nullptr); desc_pool = VK_NULL_HANDLE; }
             if (cmd_pool) { vkDestroyCommandPool(dev, cmd_pool, nullptr); cmd_pool = VK_NULL_HANDLE; }
             vkDestroyDevice(dev, nullptr); dev = VK_NULL_HANDLE;
@@ -267,6 +271,62 @@ struct VkCtx {
         ck(vkBindBufferMemory(dev, bufs.back().buf, bufs.back().mem, 0), "BindMem");
         if (host_vis) { void* tmp_map = nullptr; ck(vkMapMemory(dev, bufs.back().mem, 0, size, 0, &tmp_map), "MapMem"); bufs.back().mapped = tmp_map; }
         return bufs.back();
+    }
+
+    std::vector<Buf> create_aliased_buffers(const std::vector<VkArenaAllocReq>& reqs) {
+        if (reqs.empty()) return {};
+        bufs.reserve(bufs.size() + reqs.size());
+        std::vector<size_t> indices;
+        indices.reserve(reqs.size());
+        std::vector<VkArenaAllocReq> hw_reqs;
+        hw_reqs.reserve(reqs.size());
+        uint32_t common_bits = UINT32_MAX;
+        for (const auto& req : reqs) {
+            Buf b;
+            b.size = req.size;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.size = req.size;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkBuffer tmp_buf = VK_NULL_HANDLE;
+            ck(vkCreateBuffer(dev, &bci, nullptr, &tmp_buf), "CreateAliasedBuf");
+            b.buf = tmp_buf;
+            const size_t pos = bufs.size();
+            bufs.push_back(b); // mem == VK_NULL_HANDLE so destroy() never calls vkFreeMemory on it
+            indices.push_back(pos);
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(dev, b.buf, &mr);
+            common_bits &= mr.memoryTypeBits;
+            uint64_t hw_align = 0;
+            if (!vk_lcm_u64(req.align, mr.alignment, &hw_align)) {
+                throw std::runtime_error("Alignment LCM overflow for aliased arena buffer");
+            }
+            hw_reqs.push_back({req.name, mr.size, hw_align, req.birth, req.death});
+        }
+        if (common_bits == 0u) {
+            throw std::runtime_error("No common Vulkan memory type for aliased arena buffers");
+        }
+        VkArenaPlan arena_plan;
+        std::string err;
+        if (!plan_static_arena(hw_reqs, kAcedecAlign, &arena_plan, &err)) {
+            throw std::runtime_error("Static Vulkan arena planning failed: " + err);
+        }
+        const uint32_t mt = find_mem(common_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        arena_mems.reserve(arena_mems.size() + 1);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = arena_plan.total_bytes;
+        mai.memoryTypeIndex = mt;
+        VkDeviceMemory tmp_mem = VK_NULL_HANDLE;
+        ck(vkAllocateMemory(dev, &mai, nullptr, &tmp_mem), "AllocArenaMem");
+        arena_mems.push_back(tmp_mem);
+        std::vector<Buf> out;
+        out.reserve(indices.size());
+        for (size_t i = 0; i < indices.size(); ++i) {
+            Buf& b = bufs[indices[i]];
+            ck(vkBindBufferMemory(dev, b.buf, tmp_mem, arena_plan.slots[i].offset), "BindArenaMem");
+            out.push_back(b);
+        }
+        return out;
     }
 
     Pipe create_pipe(const uint32_t* spv, size_t spv_bytes, uint32_t n_bind, uint32_t pc_bytes) {
@@ -319,19 +379,23 @@ struct VkAceDecoderHandle {
     std::array<BufSlice, 8> W_c1_u{}, W_up_u{}, Act_pair{};
     Pipe p_snake_lin{}, p_conv_fp32{}, p_conv_main{}, p_snake{}, p_ps{}, p_out7{}, p_util{};
     Pipe p_wino_c1_in{}, p_wino_c1_gemm{}, p_wino_c1_out{}, p_wino_up_in{}, p_wino_up_gemm{}, p_wino_up_out{};
-    Buf b_lat_f32{}, b_lat_f16{}, b_bn_a{}, b_bn_b{}, b_bn_sc{}, b_left{}, b_right{}, b_b2{}, b_a{}, b_b{}, b_up{}, b_sc{}, b_spec{};
-    Buf b_wino{}, b_wino_w{}, b_act{};
+    Buf b_lat_f32{}, b_lat_f16{}, b_bn_a{}, b_bn_b{}, b_bn_sc{}, b_left{}, b_right{}, b_b2{}, b_ping{}, b_pong{}, b_sc{}, b_spec{};
+    Buf b_wino_w{}, b_act{};
+    VkDeviceSize wino_c1_out_offset = 0;
     VkCommandBuffer cb = VK_NULL_HANDLE;
 
     void init(const uint8_t* blob, size_t blob_bytes, int32_t mode) {
         uint64_t max_tensor = 0; std::vector<AcedecTocEntry> toc; std::string err;
         if (!parse_toc_memory(blob, blob_bytes, &toc, &max_tensor, &err)) throw std::runtime_error("Weight validation failed: " + err);
-        vk.init(std::max<uint64_t>(kPeakBytes, max_tensor));
+        const VkDeviceSize max_wino_ping_pong = ace_ping_pong_bytes(true, kDefaultWinoScratchBytes);
+        vk.init(std::max<uint64_t>(max_wino_ping_pong, max_tensor));
         plan = select_vk_kernel_plan(vk.selected_caps, mode, std::getenv("BELLBIRD_VK_KERNEL_PROFILE"));
         std::string plan_err;
         if (!validate_vk_kernel_plan(plan, vk.selected_caps.max_storage_buffer_range, &plan_err)) {
             plan = make_portable_direct_plan();
         }
+        const VkDeviceSize ping_pong_bytes = ace_ping_pong_bytes(plan.uses_winograd(), plan.wino_scratch_bytes);
+        wino_c1_out_offset = plan.uses_winograd() ? vk_align256_u64(plan.wino_scratch_bytes) : 0u;
         Buf w_buf = vk.create_buf(static_cast<VkDeviceSize>(blob_bytes), true);
         std::memcpy(w_buf.mapped, blob, blob_bytes);
         for (const auto& e : toc) W[e.name] = {w_buf.buf, e.offset, e.bytes};
@@ -370,7 +434,6 @@ struct VkAceDecoderHandle {
             }
             b_wino_w = vk.create_buf(wino_w_bytes, true);
             b_act = vk.create_buf(act_bytes, true);
-            b_wino = vk.create_buf(static_cast<VkDeviceSize>(plan.wino_scratch_bytes), false);
             auto* w_base = static_cast<const uint8_t*>(blob);
             auto* uw_dst = static_cast<uint8_t*>(b_wino_w.mapped);
             auto* act_dst = static_cast<uint8_t*>(b_act.mapped);
@@ -396,11 +459,17 @@ struct VkAceDecoderHandle {
             }
         }
         b_lat_f32 = vk.create_buf(kFrames * 128 * 4, true); b_lat_f16 = vk.create_buf(kFrames * 128 * 2, true);
-        b_bn_a = vk.create_buf(kFrames * 8192 * 2, false); b_bn_b = vk.create_buf(kFrames * 8192 * 2, false);
-        b_bn_sc = vk.create_buf(kFrames * 8192 * 2, false); b_left = vk.create_buf(kFrames * 8 * 1024 * 2, false);
-        b_right = vk.create_buf(kFrames * 8 * 1024 * 2, false); b_b2 = vk.create_buf(kB2Bytes, false);
-        b_a = vk.create_buf(kPeakBytes, false); b_b = vk.create_buf(kPeakBytes, false);
-        b_up = vk.create_buf(kPeakBytes, false); b_sc = vk.create_buf(kScBytes, false);
+        const auto arena_reqs = make_ace_decoder_arena_reqs(ping_pong_bytes);
+        const auto arena_bufs = vk.create_aliased_buffers(arena_reqs);
+        b_left  = arena_bufs[0];
+        b_right = arena_bufs[1];
+        b_b2    = arena_bufs[2];
+        b_bn_a  = arena_bufs[3];
+        b_bn_sc = arena_bufs[4];
+        b_bn_b  = arena_bufs[5];
+        b_sc    = arena_bufs[6];
+        b_ping  = arena_bufs[7];
+        b_pong  = arena_bufs[8];
         b_spec = vk.create_buf(2ull * kSideSpecBytes, true);
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cbai.commandPool = vk.cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
@@ -420,21 +489,28 @@ struct VkAceDecoderHandle {
         int pc[4] = {H, W_dim, C / 4, W_stride};
         vk.dispatch(cb, p_snake, {x, a, ib, y}, pc, sizeof(pc), static_cast<uint32_t>((C / 4 + 31) / 32), static_cast<uint32_t>(((H + 2) * W_stride + 7) / 8), 1);
     }
-    void run_block(int idx, const Pipe& p_c, BufSlice x_in, BufSlice x_tmp, BufSlice x_out, int H, int W_dim) {
+    // Conflict-free two-slot ping-pong protocol:
+    // - x_in may alias scratch_a, MUST NOT overlap scratch_b
+    // - x_out may alias scratch_b, MUST NOT overlap scratch_a
+    void run_block(int idx, const Pipe& p_c, BufSlice x_in, BufSlice scratch_a, BufSlice scratch_b, BufSlice x_out, int H, int W_dim) {
         const auto& b = kAcedecBlocks[idx]; const std::string p = "block." + std::to_string(idx); const int W_pad = W_dim + 6;
         const int ci = static_cast<int>(b.c_in), co = static_cast<int>(b.c_out), st = static_cast<int>(b.st), sf = static_cast<int>(b.sf);
         const int ukh = static_cast<int>(b.up_kh), ukw = static_cast<int>(b.up_kw);
         run_conv(p_c, x_in, W.at(p + ".shortcut.weight"), W.at(p + ".bias"), whole(b_sc), whole(b_sc), W_dim, ci, H, W_dim, co, 1, 1, 0);
-        run_snake_pad(x_in, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), whole(b_up), H, W_dim, ci, W_pad);
-        run_conv(p_c, whole(b_up), W.at(p + ".conv1.weight"), W.at(p + ".conv1.bias"), whole(b_sc), x_out, W_pad, ci, H, W_dim, co, 3, 3, 1);
-        run_snake_pad(x_out, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), whole(b_up), H, W_dim, co, W_pad);
+        run_snake_pad(x_in, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), scratch_b, H, W_dim, ci, W_pad);
+        run_conv(p_c, scratch_b, W.at(p + ".conv1.weight"), W.at(p + ".conv1.bias"), whole(b_sc), scratch_a, W_pad, ci, H, W_dim, co, 3, 3, 1);
+        run_snake_pad(scratch_a, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), scratch_b, H, W_dim, co, W_pad);
         const int H_up = H + 2 - ukh + 1, W_up = W_dim + 2 - ukw + 1, C_up = co * st * sf;
-        run_conv(p_c, whole(b_up), W.at(p + ".upsample.weight"), W.at(p + ".bias"), whole(b_sc), x_tmp, W_pad, co, H_up, W_up, C_up, ukh, ukw, 0);
+        run_conv(p_c, scratch_b, W.at(p + ".upsample.weight"), W.at(p + ".bias"), whole(b_sc), scratch_a, W_pad, co, H_up, W_up, C_up, ukh, ukw, 0);
         const int H_out = H * st, W_out = W_dim * sf;
         int pc[10] = {H_up, W_up, C_up, H, W_dim, H_out, W_out, co, st, sf};
-        vk.dispatch(cb, p_ps, {x_tmp, whole(b_sc), W.at(p + ".bias"), x_out}, pc, sizeof(pc), static_cast<uint32_t>((co / 4 + 15) / 16), static_cast<uint32_t>(H_out), static_cast<uint32_t>((W_up + 7) / 8));
+        vk.dispatch(cb, p_ps, {scratch_a, whole(b_sc), W.at(p + ".bias"), x_out}, pc, sizeof(pc), static_cast<uint32_t>((co / 4 + 15) / 16), static_cast<uint32_t>(H_out), static_cast<uint32_t>((W_up + 7) / 8));
     }
-    void run_block_wino(int idx, BufSlice x_in, BufSlice x_out, int H, int W_dim) {
+    // Conflict-free Winograd two-slot protocol:
+    // - x_in may alias scratch_a, MUST NOT overlap scratch_b
+    // - x_out may alias scratch_b, MUST NOT overlap scratch_a
+    // - scratch_a[0..wino_off) holds v_sl/m_sl; scratch_a[wino_off..wino_off+kMaxWinoC1OutBytes) holds c1_out (strictly disjoint)
+    void run_block_wino(int idx, BufSlice x_in, BufSlice scratch_a, BufSlice scratch_b, BufSlice x_out, int H, int W_dim) {
         const auto& bp = plan.blocks[static_cast<size_t>(idx)];
         const auto& b = kAcedecBlocks[idx];
         const std::string p = "block." + std::to_string(idx);
@@ -444,7 +520,7 @@ struct VkAceDecoderHandle {
         const int ci4 = ci / 4, co4 = co / 4, cup4 = c_up / 4;
         const int H_pairs = H / 2, W_pairs = W_dim / 2;
         const int W_up = W_dim + 1, V_w = W_up + 1, W_out = W_dim * sf;
-        const BufSlice wino_mid = (x_out.buf == b_a.buf) ? whole(b_b) : whole(b_a);
+        const BufSlice c1_out = {scratch_a.buf, wino_c1_out_offset, kAceMaxWinoC1OutBytes};
 
         // 1. Fast 1x1 shortcut GEMM (batch=1): x_in -> b_sc
         {
@@ -453,9 +529,9 @@ struct VkAceDecoderHandle {
             vk.dispatch(cb, p_wino_c1_gemm, {x_in, W.at(p + ".shortcut.weight"), whole(b_sc)}, pc_sc, sizeof(pc_sc),
                         static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((M_sc + 3) / 4 + 3) / 4), 1u);
         }
-        // 2. First snake + zero-pad: x_in -> b_up (x_in is dead after this barrier)
-        run_snake_pad(x_in, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), whole(b_up), H, W_dim, ci, W_pad);
-        // 3. Winograd F(2x2, 3x3) conv1 + fused bias + snake + zero-pad: b_up -> wino_mid (padded)
+        // 2. First snake + zero-pad: x_in -> scratch_b (x_in is dead after this barrier)
+        run_snake_pad(x_in, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), scratch_b, H, W_dim, ci, W_pad);
+        // 3. Winograd F(2x2, 3x3) conv1 + fused bias + snake + zero-pad: scratch_b -> c1_out (in scratch_a)
         const int c1_sh = bp.c1_strip_h;
         for (int th0 = 0; th0 < H_pairs; th0 += c1_sh) {
             const int sh = std::min(c1_sh, H_pairs - th0);
@@ -463,10 +539,10 @@ struct VkAceDecoderHandle {
             const VkDeviceSize v_bytes = 16ull * static_cast<VkDeviceSize>(T_strip) * ci * 2ull;
             const VkDeviceSize m_off = align256(v_bytes);
             const VkDeviceSize m_bytes = 16ull * static_cast<VkDeviceSize>(T_strip) * co * 2ull;
-            BufSlice v_sl = {b_wino.buf, 0, v_bytes};
-            BufSlice m_sl = {b_wino.buf, m_off, m_bytes};
+            BufSlice v_sl = {scratch_a.buf, 0, v_bytes};
+            BufSlice m_sl = {scratch_a.buf, m_off, m_bytes};
             int pc_in[6] = {W_pad, ci4, W_pairs, th0, sh, T_strip};
-            vk.dispatch(cb, p_wino_c1_in, {whole(b_up), v_sl}, pc_in, sizeof(pc_in),
+            vk.dispatch(cb, p_wino_c1_in, {scratch_b, v_sl}, pc_in, sizeof(pc_in),
                         static_cast<uint32_t>((ci4 + 15) / 16), static_cast<uint32_t>((T_strip + 7) / 8), 1u);
             // Loop p=0..15 with gz=1 so each U[p] (64-512 KB) stays L2-resident;
             // emit trailing barrier only after p=15 when plan.single_trailing_wino_barrier is enabled.
@@ -477,10 +553,10 @@ struct VkAceDecoderHandle {
                             static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((T_strip + 3) / 4 + 3) / 4), 1u, emit_bar);
             }
             int pc_out[8] = {H, W_dim, W_pad, co4, W_pairs, th0, sh, T_strip};
-            vk.dispatch(cb, p_wino_c1_out, {m_sl, W.at(p + ".conv1.bias"), Act_pair[idx], wino_mid}, pc_out, sizeof(pc_out),
+            vk.dispatch(cb, p_wino_c1_out, {m_sl, W.at(p + ".conv1.bias"), Act_pair[idx], c1_out}, pc_out, sizeof(pc_out),
                         static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>((T_strip + 7) / 8), 1u);
         }
-        // 4. 1D Winograd F(2, 3) upsample + fused vectorized pixel_shuffle: wino_mid + b_sc -> x_out (unpadded)
+        // 4. 1D Winograd F(2, 3) upsample + fused vectorized pixel_shuffle: c1_out + b_sc -> x_out (unpadded)
         const int up_sh = bp.up_strip_h;
         for (int th0 = 0; th0 < H_pairs; th0 += up_sh) {
             const int sh = std::min(up_sh, H_pairs - th0);
@@ -489,10 +565,10 @@ struct VkAceDecoderHandle {
             const VkDeviceSize v_bytes = 4ull * static_cast<VkDeviceSize>(T_v) * co * 2ull;
             const VkDeviceSize m_off = align256(v_bytes);
             const VkDeviceSize m_bytes = 4ull * static_cast<VkDeviceSize>(M_up) * c_up * 2ull;
-            BufSlice v_sl = {b_wino.buf, 0, v_bytes};
-            BufSlice m_sl = {b_wino.buf, m_off, m_bytes};
+            BufSlice v_sl = {scratch_a.buf, 0, v_bytes};
+            BufSlice m_sl = {scratch_a.buf, m_off, m_bytes};
             int pc_in[6] = {W_pad, co4, V_w, th0, sh, T_v};
-            vk.dispatch(cb, p_wino_up_in, {wino_mid, v_sl}, pc_in, sizeof(pc_in),
+            vk.dispatch(cb, p_wino_up_in, {c1_out, v_sl}, pc_in, sizeof(pc_in),
                         static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>((T_v + 7) / 8), 1u);
             for (int pi = 0; pi < 4; ++pi) {
                 const bool emit_bar = !plan.single_trailing_wino_barrier || (pi == 3);
@@ -534,32 +610,38 @@ struct VkAceDecoderHandle {
         run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv1.weight"), W.at("bottleneck.conv1.bias"), whole(b_bn_sc), whole(b_bn_b), kFrames, 128, 1, kFrames, 8192, 1, 1, 1);
         vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_bn_b), W.at("bottleneck.act2.alpha"), W.at("bottleneck.act2.inverse_beta"), whole(b_bn_a)}, pc_sn1, sizeof(pc_sn1), 128, (kFrames + 3) / 4, 1);
         run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv2.weight"), W.at("bottleneck.conv2.bias"), whole(b_bn_sc), whole(b_bn_b), kFrames, 8192, 1, kFrames, 8192, 1, 1, 3);
-        vk.dispatch(cb, p_util, {whole(b_bn_b), whole(b_a), whole(b_a)}, pc_u0, sizeof(pc_u0), 16, (kFrames * 8 + 3) / 4, 1);
-        run_block(0, p_conv_fp32, whole(b_a), whole(b_a), whole(b_b), kFrames, 8);
-        vk.dispatch(cb, p_util, {whole(b_b), whole(b_left), whole(b_right)}, pc_u1, sizeof(pc_u1), 16, (kFrames * 8 + 3) / 4, 1);
+        vk.dispatch(cb, p_util, {whole(b_bn_b), whole(b_ping), whole(b_ping)}, pc_u0, sizeof(pc_u0), 16, (kFrames * 8 + 3) / 4, 1);
+        run_block(0, p_conv_fp32, whole(b_ping), whole(b_ping), whole(b_pong), whole(b_pong), kFrames, 8);
+        vk.dispatch(cb, p_util, {whole(b_pong), whole(b_left), whole(b_right)}, pc_u1, sizeof(pc_u1), 16, (kFrames * 8 + 3) / 4, 1);
         flush_cb();
         for (int side = 0; side < 2; ++side) {
             ck(vkBeginCommandBuffer(cb, &bi), "BeginB12");
-            run_block(1, p_conv_fp32, (side == 0) ? whole(b_left) : whole(b_right), whole(b_a), whole(b_b), kFrames, 8);
-            run_block(2, p_conv_fp32, whole(b_b), whole(b_a), whole(b_b2), kFrames * 2, 16);
+            run_block(1, p_conv_fp32, (side == 0) ? whole(b_left) : whole(b_right), whole(b_ping), whole(b_pong), whole(b_pong), kFrames, 8);
+            run_block(2, p_conv_fp32, whole(b_pong), whole(b_pong), whole(b_ping), whole(b_b2), kFrames * 2, 16);
             BufSlice side_spec = {b_spec.buf, static_cast<VkDeviceSize>(side) * kSideSpecBytes, kSideSpecBytes};
             for (int ti = 0; ti < 2; ++ti) {
                 if (ti > 0) ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
                 BufSlice b2_slice = {b_b2.buf, static_cast<VkDeviceSize>(starts[ti]) * row_b2_bytes, static_cast<VkDeviceSize>(kTileT) * row_b2_bytes};
-                BufSlice cur = whole(b_b), other = whole(b_a);
+                BufSlice cur = b2_slice;
+                bool cur_is_pong = false;
                 if (plan.block_uses_winograd(3)) {
-                    run_block_wino(3, b2_slice, cur, kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
+                    run_block_wino(3, cur, whole(b_ping), whole(b_pong), whole(b_pong), kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
                 } else {
-                    run_block(3, p_conv_main, b2_slice, other, cur, kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
+                    run_block(3, p_conv_main, cur, whole(b_ping), whole(b_pong), whole(b_pong), kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
                 }
+                cur = whole(b_pong);
+                cur_is_pong = true;
                 for (int idx = 4; idx <= 7; ++idx) {
                     const int w_dim = static_cast<int>(kAcedecBlocks[idx].f_in);
+                    const BufSlice scratch_a = cur_is_pong ? whole(b_pong) : whole(b_ping);
+                    const BufSlice scratch_b = cur_is_pong ? whole(b_ping) : whole(b_pong);
                     if (plan.block_uses_winograd(idx)) {
-                        run_block_wino(idx, cur, other, kTileT, w_dim);
+                        run_block_wino(idx, cur, scratch_a, scratch_b, scratch_b, kTileT, w_dim);
                     } else {
-                        run_block(idx, p_conv_main, cur, cur, other, kTileT, w_dim);
+                        run_block(idx, p_conv_main, cur, scratch_a, scratch_b, scratch_b, kTileT, w_dim);
                     }
-                    std::swap(cur, other);
+                    cur = scratch_b;
+                    cur_is_pong = !cur_is_pong;
                 }
                 int pc7[6] = {kTileT, 2048, keeps_l[ti], keeps_r[ti], dst_rows[ti], kFullT};
                 vk.dispatch(cb, p_out7, {cur, W.at("output.weight"), W.at("output.bias"), side_spec}, pc7, sizeof(pc7), 128u, static_cast<uint32_t>((keeps_r[ti] - keeps_l[ti] + 7) / 8), 1);
