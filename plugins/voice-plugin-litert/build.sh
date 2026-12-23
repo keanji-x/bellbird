@@ -163,15 +163,15 @@ cp -f "${DEBUG_SO}" "${OUT_SO}"
 
 echo ""
 echo "[verify] GNU Build ID & symbolication:"
-BID_S=$("${READELF}" -n "${OUT_SO}" | awk '/Build ID:/ {print $3; exit}')
-BID_D=$("${READELF}" -n "${DEBUG_SO}" | awk '/Build ID:/ {print $3; exit}')
+BID_S=$("${READELF}" -n "${OUT_SO}" | awk '/Build ID:/ && !found {print $3; found=1}')
+BID_D=$("${READELF}" -n "${DEBUG_SO}" | awk '/Build ID:/ && !found {print $3; found=1}')
 if [[ -z "${BID_S}" || "${BID_S}" != "${BID_D}" ]]; then
     echo "ERROR: Build ID missing or mismatch for ${OUT_SO} (stripped=${BID_S} debug=${BID_D})" >&2
     exit 1
 fi
 echo "  Build ID: ${BID_S}"
 if command -v "${ADDR2LINE}" >/dev/null 2>&1 || [[ -x "${ADDR2LINE}" ]]; then
-    PROBE_ADDR=$("${NM}" -D --defined-only "${OUT_SO}" | awk '$3 == "voice_accel_probe_v3" {print $1; exit}')
+    PROBE_ADDR=$("${NM}" -D --defined-only "${OUT_SO}" | awk '$3 == "voice_accel_probe_v3" && !found {print $1; found=1}')
     if [[ -z "${PROBE_ADDR}" ]]; then
         echo "ERROR: voice_accel_probe_v3 not found in ${OUT_SO}" >&2
         exit 1
@@ -203,7 +203,7 @@ if [[ -n "${DWARFDUMP}" && -x "${DWARFDUMP}" ]]; then
     fi
     AUDIT_REGEX="${AUDIT_REGEX})"
     GREP_RC=0
-    printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "${AUDIT_REGEX}" >/dev/null || GREP_RC=$?
+    grep -E "${AUDIT_REGEX}" <<< "${DWARF_LINE_OUT}" >/dev/null || GREP_RC=$?
     if [[ "${GREP_RC}" -eq 0 ]]; then
         echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
         exit 1

@@ -32,6 +32,7 @@ from . import (
     _link_or_copy,
     _repo_root,
     _sha256_file,
+    core_native_symbols_dir,
     inspect_qtts_header,
     model_recipe,
     validate_accel_backend_id,
@@ -651,7 +652,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
 
     assets_dir = _repo_root() / "app" / "android" / "app" / "src" / "main" / "assets"
     jnilibs_dir = _repo_root() / "app" / "android" / "app" / "src" / "main" / "jniLibs" / "arm64-v8a"
-    core_sym_dir = jnilibs_dir.parent / "symbols" / "arm64-v8a"
+    core_sym_dir = core_native_symbols_dir(_repo_root())
     built_apk = _repo_root() / "app" / "build" / "app" / "outputs" / "flutter-apk" / "app-release.apk"
 
     staged_files: List[Path] = []

@@ -16,3 +16,5 @@ key.properties
 **/*.apk
 app/src/main/jniLibs/**/*.so
 app/src/main/assets/**/*.qtts
+app/src/main/symbols/
+app/src/main/jniLibs/symbols/

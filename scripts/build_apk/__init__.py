@@ -213,6 +213,12 @@ def _repo_root() -> Path:
     return REPO_ROOT
 
 
+def core_native_symbols_dir(repo_root: Optional[Path] = None) -> Path:
+    """Return the canonical core native `.debug` symbol directory (outside `jniLibs/`)."""
+    base = _repo_root() if repo_root is None else repo_root
+    return base / "app" / "android" / "app" / "src" / "main" / "symbols" / "arm64-v8a"
+
+
 def _profiles_dir() -> Path:
     if _compat_module is not None and hasattr(_compat_module, "PROFILES_DIR"):
         return _compat_module.PROFILES_DIR

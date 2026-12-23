@@ -1,0 +1,647 @@
+use super::*;
+use crate::music;
+
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[test]
+fn flat_bundle_uses_bundle_dir_and_requires_bound_model_fp() {
+    struct CaptureSg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo }
+    impl CompiledSubgraph for CaptureSg {
+        fn subgraph_id(&self) -> &str { "cap" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], _: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> { Ok(()) }
+    }
+    struct CaptureBackend { health: Arc<AccelBackendHealth>, seen: Mutex<Vec<(PathBuf, [u8; 16])>> }
+    impl AccelBackend for CaptureBackend {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, _: &str, graph_dir: &Path, fp: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.seen.lock().unwrap().push((graph_dir.to_owned(), fp));
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(CaptureSg { h: self.health.clone(), info }))
+        }
+    }
+    let runtime_tmp = TempTestDir::new("rt");
+    let bundle_tmp = TempTestDir::new("bundle");
+    let audit = format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#);
+    std::fs::write(bundle_tmp.0.join("front.audit.json"), &audit).unwrap();
+
+    let no_fp = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
+    let f_no_fp = Flash::from_backend(no_fp, &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, None, None).unwrap();
+    assert!(f_no_fp.activate_npu().is_err());
+
+    let be = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
+    let assets = assets::tests::open_synth_assets(&bundle_tmp.0.join("m.qtts"), 8, 4, 16, 16, 24, [0x7E; 16]);
+    let other = assets::tests::open_synth_assets(&bundle_tmp.0.join("b.qtts"), 8, 4, 16, 16, 24, [0x5A; 16]);
+    let f_ok = Flash::from_backend(be.clone(), &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, Some([0x7E; 16]), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+    f_ok.activate_npu().unwrap();
+    assert_eq!(*be.seen.lock().unwrap(), vec![(bundle_tmp.0.clone(), [0x7E; 16])]);
+
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
+        dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
+        varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
+        flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None,
+        render_profiles: RenderProfiles::default(), solver_override: None,
+    };
+    assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
+    assert!(Flash::open_with_config(&bundle_tmp.0, &["front"], &cfg).is_err());
+    let nested_cfg = AceConfig { flat_layout: false, ..cfg.clone() };
+    let req = music::LmRequest { cfg: &nested_cfg, data_dir: &bundle_tmp.0.join("missing"), out_dir: &bundle_tmp.0, seed: 1, replay_ids: None, sample_params: music::SampleParams::default() };
+    assert!(music::generate_stateful(&f_ok, &req, &CancelToken::new()).unwrap_err().to_string().contains("flat/bound"));
+    assert!(Flash::open_with_dirs(&runtime_tmp.0, &bundle_tmp.0, &["front"], &cfg, &assets).is_err());
+}
+
+#[test]
+fn shape_parse_rejects_malformed_and_overflow() {
+    for d in [vec![], vec![0], vec![1; 5], vec![u32::MAX; 4], vec![5000, 5000]] {
+        assert!(Shape::parse(&BTreeMap::from([("x".into(), d)])).is_err());
+    }
+    assert!(Shape::parse(&BTreeMap::new()).is_err());
+    let two = BTreeMap::from([("a".into(), vec![1]), ("b".into(), vec![1])]);
+    assert!(Shape::parse(&two).is_err());
+    let ok = Shape::parse(&BTreeMap::from([("spectrum".into(), vec![2, 2, 512, 2048])])).unwrap();
+    assert_eq!((ok.len, ok.rank), (4_194_304, 4));
+}
+
+#[test]
+fn validate_subgraph_id_rejects_traversal() {
+    for bad in ["", "..", "a..b", "a/b", "../x", "a\\b", "a b", "a-b"] {
+        assert!(validate_subgraph_id(bad).is_err(), "{bad:?}");
+    }
+    for ok in ["music0", "dit2", "ace.decoder", "head_raw", "lyrics0"] {
+        assert!(validate_subgraph_id(ok).is_ok(), "{ok:?}");
+    }
+}
+
+#[test]
+fn resolve_prefill_chunk_matches_plugin_pf16_contract() {
+    assert_eq!(resolve_prefill_chunk(true, Some(16), 16), 16);
+    assert_eq!(resolve_prefill_chunk(false, Some(16), 16), 1);
+    assert_eq!(resolve_prefill_chunk(true, Some(8), 8), 1);
+    assert_eq!(resolve_prefill_chunk(true, Some(8), 16), 1);
+    assert_eq!(resolve_prefill_chunk(true, None, 16), 1);
+}
+
+#[test]
+fn recurrent_and_stateless_pf8_validation() {
+    let rec_pf16: Spec = serde_json::from_str(&format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,2048],"ctrl_in":[1,512],"gdn_in":[6576,128],"k_in":[4,328,128],"v_in":[4,328,128]}},"outputs":{{"hidden_out":[1,2048]}},"pf_inputs":{{"hidden_in":[16,2048],"ctrl_in":[16,512],"gdn_in":[6576,128],"k_in":[4,328,128],"v_in":[4,328,128]}},"pf_outputs":{{"hidden_out":[16,2048]}}}}"#
+    )).unwrap();
+    let rec = validate_recurrent_spec(&rec_pf16, 328, 2048, 512, 16, false).unwrap();
+    assert_eq!(rec.valid_ns, vec![1, 16]);
+    assert_eq!(validate_recurrent_call(&rec, 16 * 2048, 16 * 512, 16 * 2048, 16, 312).unwrap(), (16, 2048, 512));
+    assert!(validate_recurrent_call(&rec, 16 * 2048, 16 * 512, 16 * 2048, 16, 313).is_err());
+    assert!(validate_recurrent_call(&rec, 8 * 2048, 8 * 512, 8 * 2048, 8, 0).is_err());
+    assert!(validate_recurrent_call(&rec, 2047, 512, 2048, 1, 0).is_err());
+
+    // Regression: manifest cap=328 vs graph k_in cap=344 share ctrl_width=512 and must fail fast.
+    let cap_mismatch: Spec = serde_json::from_str(&format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,2048],"ctrl_in":[1,512],"gdn_in":[6576,128],"k_in":[4,344,128],"v_in":[4,344,128]}},"outputs":{{"hidden_out":[1,2048]}}}}"#
+    )).unwrap();
+    assert!(validate_recurrent_spec(&cap_mismatch, 328, 2048, 512, 1, false).is_err());
+    assert!(validate_recurrent_spec(&rec_pf16, 328, 2048, 640, 1, false).is_err());
+    assert!(validate_recurrent_spec(&rec_pf16, 328, 1024, 512, 1, false).is_err());
+    assert!(validate_recurrent_spec(&cap_mismatch, 344, 2048, 512, 16, false).is_err());
+    assert!(check_recurrent_match(&rec, 328, 2048, 512).is_ok());
+    assert!(check_recurrent_match(&rec, 344, 2048, 512).is_err() && check_recurrent_match(&rec, 328, 1024, 512).is_err() && check_recurrent_match(&rec, 328, 2048, 640).is_err());
+
+    let pf8: Spec = serde_json::from_str(&format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"y":[1,2048]}},"pf_inputs":{{"x":[16,2048]}},"pf_outputs":{{"y":[16,2048]}},"v8_inputs":{{"x":[8,2048]}},"v8_outputs":{{"y":[8,2048]}}}}"#
+    )).unwrap();
+    assert_eq!(parse_stateless_pfs(&pf8, false, false).unwrap().len(), 0);
+    assert_eq!(parse_stateless_pfs(&pf8, false, true).unwrap()[0].0.len, 8 * 2048);
+    assert_eq!(parse_stateless_pfs(&pf8, true, true).unwrap().len(), 2);
+    let half: Spec = serde_json::from_str(&format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"y":[1,2048]}},"pf_inputs":{{"x":[16,2048]}}}}"#
+    )).unwrap();
+    assert!(parse_stateless_pfs(&half, false, false).is_err());
+
+    // Recurrent .v8 verify + optional tap_out / gdn_trace + KvPairStateful wrapper tests.
+    type TensorLog = Arc<Mutex<Vec<(String, Vec<u32>, usize)>>>;
+    struct SpySg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo, li: TensorLog, lo: TensorLog, sp: Arc<Mutex<u32>>, calls: Arc<Mutex<usize>> }
+    impl CompiledSubgraph for SpySg {
+        fn subgraph_id(&self) -> &str { "spy" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], p: &AccelRunParams) -> Result<(), String> {
+            *self.calls.lock().unwrap() += 1;
+            *self.li.lock().unwrap() = ins.iter().map(|t| (t.name.to_string_lossy().into(), t.dims[..t.rank as usize].to_vec(), t.data.len())).collect();
+            *self.lo.lock().unwrap() = outs.iter().map(|t| (t.name.to_string_lossy().into(), t.dims[..t.rank as usize].to_vec(), t.data.len())).collect();
+            *self.sp.lock().unwrap() = p.seq_pos;
+            for o in outs.iter_mut() { o.data.fill(1.0); }
+            Ok(())
+        }
+    }
+    struct SpyBe { h: Arc<AccelBackendHealth>, li: TensorLog, lo: TensorLog, sp: Arc<Mutex<u32>>, calls: Arc<Mutex<usize>> }
+    impl AccelBackend for SpyBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(SpySg { h: self.h.clone(), info, li: self.li.clone(), lo: self.lo.clone(), sp: self.sp.clone(), calls: self.calls.clone() }))
+        }
+    }
+    let tmp = TempTestDir::new("ext_wrappers");
+    let (rec_dir, kp_dir) = (tmp.0.join("music0"), tmp.0.join("dspark_draft"));
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    std::fs::create_dir_all(&kp_dir).unwrap();
+    std::fs::write(rec_dir.join("music0.v8.ctx.onnx"), b"stub").unwrap();
+    std::fs::write(rec_dir.join("audit.json"), format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,4],"ctrl_in":[1,128],"gdn_in":[2,4],"k_in":[2,16,4],"v_in":[2,16,4]}},"outputs":{{"hidden_out":[1,4],"gdn_out":[2,4],"k_new":[2,1,4],"v_new":[2,1,4]}},"v8_inputs":{{"hidden_in":[8,4],"ctrl_in":[8,128],"gdn_in":[2,4],"k_in":[2,16,4],"v_in":[2,16,4]}},"v8_outputs":{{"hidden_out":[8,4],"gdn_out":[2,4],"k_new":[2,8,4],"v_new":[2,8,4],"tap_out":[8,4],"gdn_trace":[3,4]}}}}"#
+    )).unwrap();
+    let kp_audit = format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,4],"ctrl_in":[8,384],"k_in":[5,2,16,256],"v_in":[5,2,16,256]}},"outputs":{{"hidden_out":[8,4]}},"append_inputs":{{"taps_in":[1,8],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#
+    );
+    std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
+    std::fs::write(kp_dir.join("dspark_draft.append.ctx.onnx"), b"stub").unwrap();
+    let (li, lo, sp, calls) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let mk = |c: &Arc<Mutex<usize>>| Arc::new(SpyBe { h: Arc::new(AccelBackendHealth::new()), li: li.clone(), lo: lo.clone(), sp: sp.clone(), calls: c.clone() });
+    let exp = ExpectedRecurrent { capacity: 16, hidden: 4, ctrl_w: 128, prefill: 1 };
+    let flash = Flash::from_backend(mk(&calls), &tmp.0, &["music0", "dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    flash.activate_npu().unwrap();
+    assert_eq!(flash.recurrent_verify_info("music0").unwrap().unwrap(), RecurrentVerifyInfo { verify_n: 8, gdn_shape: (2, 4), tap_cols: Some(4), trace_shape: Some((3, 4)) });
+    let (mut ho, mut tap, mut tr, mut go) = (vec![0.0; 32], vec![0.0; 32], vec![0.0; 12], vec![0.0; 8]);
+    flash.run_recurrent_slot_ext("music0", &[0.0; 32], &[0.0; 8 * 128], 8, 1, 4, &mut ho, RecurrentExtArgs { gdn_override: Some(&[0.5; 8]), tap_out: Some(&mut tap), gdn_trace_out: Some(&mut tr), gdn_out: Some(&mut go) }, &CancelToken::new()).unwrap();
+    assert_eq!(*sp.lock().unwrap(), config::pack_recurrent_seq_pos(1, 4).unwrap());
+    assert_eq!(li.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["hidden_in", "ctrl_in", "gdn_in"]);
+    assert_eq!(lo.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["hidden_out", "tap_out", "gdn_trace", "gdn_out"]);
+
+    let mut dho = vec![0.0; 32];
+    flash.run_kv_pair_draft("dspark_draft", &[0.0; 32], &[0.0; 8 * 384], 0, 5, &mut dho, &CancelToken::new()).unwrap();
+    assert_eq!(lo.lock().unwrap().len(), 1);
+    for m in 1..=8 {
+        let c0 = *calls.lock().unwrap();
+        let taps = vec![0.0f32; m * 8];
+        flash.append_kv_pair_rows("dspark_draft", 0, 0, &taps, m, &CancelToken::new()).unwrap();
+        assert!(lo.lock().unwrap().is_empty());
+        assert_eq!((*calls.lock().unwrap() - c0, *sp.lock().unwrap()), (m, config::pack_recurrent_seq_pos(0, m - 1).unwrap()));
+    }
+    // Negative: bad append_seq/head_dim/extra I/O, missing/shadowed append, and capacity mismatch fail before FFI.
+    let calls_before = *calls.lock().unwrap();
+    assert!(flash.run_kv_pair_append("dspark_draft", &[0.0; 16], &[0.0; 512], 2, 0, 5, &CancelToken::new()).is_err());
+    assert_eq!(*calls.lock().unwrap(), calls_before);
+    for bad_kp in [
+        kp_audit.replace(",256]", ",128]"),
+        kp_audit.replace("[1,8]", "[8,8]").replace("[1,256]", "[8,256]").replace("[5,2,1,256]", "[5,2,8,256]"),
+        kp_audit.replace(r#""rope_in":[1,256]"#, r#""rope_in":[1,256],"extra":[1,1]"#),
+        kp_audit.replace(r#""v_new":[5,2,1,256]"#, r#""v_new":[5,2,1,256],"extra":[1,1]"#),
+    ] {
+        std::fs::write(kp_dir.join("audit.json"), &bad_kp).unwrap();
+        let fb = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+        assert!(fb.activate_npu().is_err(), "expected reject: {bad_kp}");
+    }
+    assert_eq!(*calls.lock().unwrap(), calls_before);
+    std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
+    std::fs::write(kp_dir.join("dspark_draft.v8.ctx.onnx"), b"shadow").unwrap();
+    let f_sh = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    f_sh.activate_npu().unwrap();
+    assert!(f_sh.append_kv_pair_rows("dspark_draft", 0, 0, &[0.0; 8], 1, &CancelToken::new()).is_err());
+    assert_eq!(*calls.lock().unwrap(), calls_before);
+    let _ = std::fs::remove_file(kp_dir.join("dspark_draft.v8.ctx.onnx"));
+    let _ = std::fs::remove_file(kp_dir.join("dspark_draft.append.ctx.onnx"));
+    let f_no = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    f_no.activate_npu().unwrap();
+    assert!(f_no.run_kv_pair_append("dspark_draft", &[0.0; 8], &[0.0; 256], 1, 0, 0, &CancelToken::new()).is_err());
+    assert_eq!(*calls.lock().unwrap(), calls_before);
+    let f_cap = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(ExpectedRecurrent { capacity: 32, ..exp }), false, None, None).unwrap();
+    assert!(f_cap.activate_npu().is_err());
+
+    // Multi-input stateless matching (order-independent, rejects missing/extra/dup/bad len).
+    let multi = BTreeMap::from([("x".into(), vec![4, 2]), ("valid_mask".into(), vec![4, 1])]);
+    let shapes = Shape::parse_all(&multi).unwrap();
+    let (x, m) = (vec![0.0f32; 8], vec![1.0f32; 4]);
+    assert!(build_multi_tensor_ins(&shapes, &[("valid_mask", &m), ("x", &x)]).is_ok());
+    assert!(build_multi_tensor_ins(&shapes, &[("x", &x)]).is_err());
+    assert!(build_multi_tensor_ins(&shapes, &[("x", &x), ("x", &x)]).is_err());
+    assert!(build_multi_tensor_ins(&shapes, &[("x", &x), ("other", &m)]).is_err());
+    assert!(build_multi_tensor_ins(&shapes, &[("x", &x[..7]), ("valid_mask", &m)]).is_err());
+}
+
+#[test]
+fn parse_perf_hint_defaults_to_burst_and_honors_overrides() {
+    assert_eq!(parse_perf_hint(None), PerfHint::Burst);
+    assert_eq!(parse_perf_hint(Some("burst")), PerfHint::Burst);
+    assert_eq!(parse_perf_hint(Some("balanced")), PerfHint::Balanced);
+    assert_eq!(parse_perf_hint(Some("sustained")), PerfHint::Sustained);
+    assert_eq!(parse_perf_hint(Some("eco")), PerfHint::Eco);
+    assert_eq!(parse_perf_hint(Some("low_balanced")), PerfHint::Eco);
+    assert_eq!(parse_perf_hint(Some("  LOW_BALANCED ")), PerfHint::Eco);
+    assert_eq!(parse_perf_hint(Some("unknown")), PerfHint::Burst);
+    assert_eq!(parse_perf_hint(Some("")), PerfHint::Burst);
+    if std::env::var_os("ACE_PERF_HINT").is_none() {
+        assert_eq!(perf_hint_from_env(), PerfHint::Burst);
+    }
+}
+
+#[test]
+fn select_stage_perf_hints_policy_and_env_overrides() {
+    // Default policy matrix (no env overrides).
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::None, None, None),
+        (PerfHint::Burst, PerfHint::Balanced)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(true, ThermalLevel::None, None, None),
+        (PerfHint::Sustained, PerfHint::Eco)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::Light, None, None),
+        (PerfHint::Sustained, PerfHint::Eco)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(true, ThermalLevel::Light, None, None),
+        (PerfHint::Sustained, PerfHint::Eco)
+    );
+    for level in [ThermalLevel::Moderate, ThermalLevel::Severe, ThermalLevel::Critical] {
+        assert_eq!(
+            select_stage_perf_hints_with_env(false, level, None, None),
+            (PerfHint::Balanced, PerfHint::Eco)
+        );
+        assert_eq!(
+            select_stage_perf_hints_with_env(true, level, None, None),
+            (PerfHint::Balanced, PerfHint::Eco)
+        );
+    }
+
+    // Global ACE_PERF_HINT override applies to both stages; ACE_FLOW_PERF_HINT overrides flow.
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::Critical, Some("burst"), None),
+        (PerfHint::Burst, PerfHint::Burst)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::None, Some("sustained"), Some("low_balanced")),
+        (PerfHint::Sustained, PerfHint::Eco)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::None, None, Some("eco")),
+        (PerfHint::Burst, PerfHint::Eco)
+    );
+    assert_eq!(
+        select_stage_perf_hints_with_env(false, ThermalLevel::None, None, Some("bogus")),
+        (PerfHint::Burst, PerfHint::Balanced)
+    );
+
+    // Text encoder defaults to Sustained and honors ACE_PERF_HINT.
+    assert_eq!(select_text_perf_hint_with_env(None), PerfHint::Sustained);
+    assert_eq!(select_text_perf_hint_with_env(Some("low_balanced")), PerfHint::Eco);
+    assert_eq!(select_text_perf_hint_with_env(Some("burst")), PerfHint::Burst);
+}
+
+#[test]
+fn flash_dynamic_perf_hint_updates_run_params_without_reopen() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct PerfSpySg {
+        h: Arc<AccelBackendHealth>,
+        info: voice_hal::plugin_abi::AccelInfo,
+        seen_perfs: Arc<Mutex<Vec<u32>>>,
+    }
+    impl CompiledSubgraph for PerfSpySg {
+        fn subgraph_id(&self) -> &str { "front" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            self.seen_perfs.lock().unwrap().push(params.perf_hint);
+            outs[0].data.fill(0.0);
+            Ok(())
+        }
+    }
+    struct PerfSpyBe {
+        h: Arc<AccelBackendHealth>,
+        opens: Arc<AtomicUsize>,
+        seen_perfs: Arc<Mutex<Vec<u32>>>,
+    }
+    impl AccelBackend for PerfSpyBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let info = voice_hal::plugin_abi::AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(PerfSpySg { h: self.h.clone(), info, seen_perfs: self.seen_perfs.clone() }))
+        }
+    }
+
+    let tmp = TempTestDir::new("dyn_perf");
+    std::fs::write(
+        tmp.0.join("front.audit.json"),
+        format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#),
+    ).unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let seen_perfs = Arc::new(Mutex::new(Vec::new()));
+    let be = Arc::new(PerfSpyBe { h: Arc::new(AccelBackendHealth::new()), opens: opens.clone(), seen_perfs: seen_perfs.clone() });
+    let flash = Flash::from_backend(be, &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x33; 16]), None).unwrap();
+    flash.activate_npu().unwrap();
+
+    let x = [0.0f32; 4];
+    let cancel = CancelToken::new();
+    flash.run("front", &x, &cancel).unwrap();
+    flash.set_perf_hint(PerfHint::Sustained);
+    flash.run("front", &x, &cancel).unwrap();
+    flash.set_perf_hint(PerfHint::Eco);
+    flash.run("front", &x, &cancel).unwrap();
+    flash.set_perf_hint(PerfHint::Balanced);
+    flash.run("front", &x, &cancel).unwrap();
+
+    assert_eq!(opens.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *seen_perfs.lock().unwrap(),
+        vec![
+            voice_hal::plugin_abi::AccelPerfHint::Burst as u32,
+            voice_hal::plugin_abi::AccelPerfHint::Sustained as u32,
+            voice_hal::plugin_abi::AccelPerfHint::Eco as u32,
+            voice_hal::plugin_abi::AccelPerfHint::Balanced as u32,
+        ]
+    );
+}
+
+#[test]
+fn flash_short_locks_allow_park_during_run_and_activate() {
+    use std::sync::{atomic::{AtomicBool, Ordering}, Condvar};
+
+    struct BlockingSg {
+        h: Arc<AccelBackendHealth>,
+        info: voice_hal::plugin_abi::AccelInfo,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for BlockingSg {
+        fn drop(&mut self) { self.dropped.store(true, Ordering::SeqCst); }
+    }
+    impl CompiledSubgraph for BlockingSg {
+        fn subgraph_id(&self) -> &str { "blk" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            {
+                let (mu, cv) = &*self.entered;
+                *mu.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (mu, cv) = &*self.release;
+            let mut g = mu.lock().unwrap();
+            while !*g { g = cv.wait(g).unwrap(); }
+            for o in outs { o.data.fill(1.0); }
+            Ok(())
+        }
+    }
+    struct BlockingBe {
+        h: Arc<AccelBackendHealth>,
+        open_entered: Arc<(Mutex<bool>, Condvar)>,
+        open_release: Arc<(Mutex<bool>, Condvar)>,
+        run_entered: Arc<(Mutex<bool>, Condvar)>,
+        run_release: Arc<(Mutex<bool>, Condvar)>,
+        sg_dropped: Arc<AtomicBool>,
+        block_open: AtomicBool,
+    }
+    impl AccelBackend for BlockingBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            if self.block_open.load(Ordering::SeqCst) {
+                {
+                    let (mu, cv) = &*self.open_entered;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (mu, cv) = &*self.open_release;
+                let mut g = mu.lock().unwrap();
+                while !*g { g = cv.wait(g).unwrap(); }
+            }
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(BlockingSg { h: self.h.clone(), info, entered: self.run_entered.clone(), release: self.run_release.clone(), dropped: self.sg_dropped.clone() }))
+        }
+    }
+
+    let tmp = TempTestDir::new("flash_short_lock");
+    std::fs::write(tmp.0.join("front.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#)).unwrap();
+    let open_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let open_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let run_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let run_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let sg_dropped = Arc::new(AtomicBool::new(false));
+    let be = Arc::new(BlockingBe {
+        h: Arc::new(AccelBackendHealth::new()),
+        open_entered: open_entered.clone(), open_release: open_release.clone(),
+        run_entered: run_entered.clone(), run_release: run_release.clone(),
+        sg_dropped: sg_dropped.clone(), block_open: AtomicBool::new(true),
+    });
+    let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x11; 16]), None).unwrap());
+
+    // 1. park_npu completes immediately while activate_npu is blocked in open_subgraph;
+    //    the superseded activation returns Err(Cancelled) and drops the built subgraph.
+    let f_act = flash.clone();
+    let act_th = std::thread::spawn(move || f_act.activate_npu());
+    {
+        let (mu, cv) = &*open_entered;
+        let mut g = mu.lock().unwrap();
+        while !*g { g = cv.wait(g).unwrap(); }
+    }
+    flash.park_npu().unwrap();
+    {
+        let (mu, cv) = &*open_release;
+        *mu.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(matches!(act_th.join().unwrap(), Err(TtsError::Cancelled)));
+    assert_eq!(flash.residency(), ResidencyState::Parked);
+    assert!(sg_dropped.load(Ordering::SeqCst));
+
+    // 2. park_npu completes immediately while run_into is blocked inside run_guarded;
+    //    run_into still finishes cleanly via its cloned Arc, then drops the subgraph.
+    sg_dropped.store(false, Ordering::SeqCst);
+    be.block_open.store(false, Ordering::SeqCst);
+    flash.activate_npu().unwrap();
+    let f_run = flash.clone();
+    let run_th = std::thread::spawn(move || f_run.run("front", &[0.0; 4], &CancelToken::new()));
+    {
+        let (mu, cv) = &*run_entered;
+        let mut g = mu.lock().unwrap();
+        while !*g { g = cv.wait(g).unwrap(); }
+    }
+    flash.park_npu().unwrap();
+    assert_eq!(flash.residency(), ResidencyState::Parked);
+    assert!(!sg_dropped.load(Ordering::SeqCst), "in-flight run holds Arc until completion");
+    {
+        let (mu, cv) = &*run_release;
+        *mu.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert_eq!(run_th.join().unwrap().unwrap(), vec![1.0; 4]);
+    assert!(sg_dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn flash_concurrent_activate_no_lock_and_partial_failure_drops_outside_lock() {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Condvar};
+
+    struct CountSg { id: String, h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo, drops: Arc<AtomicUsize> }
+    impl Drop for CountSg { fn drop(&mut self) { self.drops.fetch_add(1, Ordering::SeqCst); } }
+    impl CompiledSubgraph for CountSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            for o in outs { o.data.fill(1.0); }
+            Ok(())
+        }
+    }
+    struct RaceBe {
+        h: Arc<AccelBackendHealth>,
+        calls: AtomicUsize,
+        drops: Arc<AtomicUsize>,
+        first_entered: Arc<(Mutex<bool>, Condvar)>,
+        first_release: Arc<(Mutex<bool>, Condvar)>,
+        fail_second: std::sync::atomic::AtomicBool,
+    }
+    impl AccelBackend for RaceBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_second.load(Ordering::SeqCst) {
+                if id == "b" {
+                    return Err(TtsError::Internal("partial open failure".into()));
+                }
+            } else if n == 0 {
+                {
+                    let (mu, cv) = &*self.first_entered;
+                    *mu.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (mu, cv) = &*self.first_release;
+                let mut g = mu.lock().unwrap();
+                while !*g { g = cv.wait(g).unwrap(); }
+            }
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(CountSg { id: id.to_string(), h: self.h.clone(), info, drops: self.drops.clone() }))
+        }
+    }
+
+    let tmp = TempTestDir::new("flash_concurrent_act");
+    let audit = format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#);
+    std::fs::write(tmp.0.join("a.audit.json"), &audit).unwrap();
+    std::fs::write(tmp.0.join("b.audit.json"), &audit).unwrap();
+
+    let first_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let first_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let be = Arc::new(RaceBe {
+        h: Arc::new(AccelBackendHealth::new()),
+        calls: AtomicUsize::new(0),
+        drops: drops.clone(),
+        first_entered: first_entered.clone(),
+        first_release: first_release.clone(),
+        fail_second: std::sync::atomic::AtomicBool::new(true),
+    });
+    let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["a", "b"], PerfHint::Burst, None, true, Some([0x22; 16]), None).unwrap());
+
+    // 1. Failed partial activation drops partial subgraph outside lock and stays Parked.
+    assert!(flash.activate_npu().is_err());
+    assert_eq!(flash.residency(), ResidencyState::Parked);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // 2. Concurrent activate_npu calls do not block each other; winner stays Active,
+    //    duplicate build is discarded outside the lock.
+    be.fail_second.store(false, Ordering::SeqCst);
+    be.calls.store(0, Ordering::SeqCst);
+    drops.store(0, Ordering::SeqCst);
+    let f1 = flash.clone();
+    let t1 = std::thread::spawn(move || f1.activate_npu());
+    {
+        let (mu, cv) = &*first_entered;
+        let mut g = mu.lock().unwrap();
+        while !*g { g = cv.wait(g).unwrap(); }
+    }
+    // Second caller must finish immediately without waiting on t1.
+    flash.activate_npu().unwrap();
+    assert_eq!(flash.residency(), ResidencyState::Active);
+    {
+        let (mu, cv) = &*first_release;
+        *mu.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    t1.join().unwrap().unwrap();
+    assert_eq!(flash.residency(), ResidencyState::Active);
+    assert_eq!(drops.load(Ordering::SeqCst), 2, "duplicate activation's 2 subgraphs must be dropped");
+}
+
+#[test]
+fn select_decoder_perf_hint_and_fallback_specs_contract() {
+    assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, None, None), PerfHint::Burst);
+    assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::None, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::Light, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::Critical, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, Some("eco"), None), PerfHint::Eco);
+    assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::Critical, Some("eco"), Some("burst")), PerfHint::Burst);
+    assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, Some("sustained"), Some("bogus")), PerfHint::Sustained);
+
+    // Verify Flash accepts real ace-v5 metrics-only dec_*.audit.json via fallback_specs
+    // and rejects mismatched inputs/outputs if present.
+    struct NoopSg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo }
+    impl CompiledSubgraph for NoopSg {
+        fn subgraph_id(&self) -> &str { "dec_pre" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            for o in outs { o.data.fill(0.0); }
+            Ok(())
+        }
+    }
+    struct NoopBe(Arc<AccelBackendHealth>);
+    impl AccelBackend for NoopBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.0 }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(NoopSg { h: self.0.clone(), info }))
+        }
+    }
+    let meta = config::NpuDecoderMeta {
+        schema_version: 1, sample_rate: 48_000, stft_scale: 4, freq_bins: 2048,
+        pre: config::NpuDecoderPreMeta {
+            subgraph: "dec_pre".into(), input: "latent".into(), output: "pre_out".into(),
+            input_shape: [16, config::LATENT_DIM], output_shape: [2, 2, 16, 4],
+            frames: 16, halo_frames: 2, stride_frames: 12,
+        },
+        front: config::NpuDecoderFrontMeta {
+            subgraph: "dec_front".into(), input: "side_in".into(), output: "b4_out".into(),
+            input_shape: [1, 2, 8, 4], output_shape: [1, 2, 32, 8],
+            frames: 8, halo_frames: 1, stride_frames: 6,
+        },
+        tail: config::NpuDecoderTailMeta {
+            subgraph: "dec_tail".into(), output: "spectrum".into(), output_shape: [1, 2, 16, 2048],
+            stft_frames: 16, halo_stft: 2, stride_stft: 12, num_strips: 1, b4_freq_bins: 8,
+            strips: vec![config::NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 8, out_lo: 0, out_hi: 2048 }],
+        },
+    };
+    let fb = npu_decoder_fallback_specs(&meta).unwrap();
+    let tmp = TempTestDir::new("npu_audit_fb");
+    // Metrics-only audit.json (exact ace-v5 format, no inputs/outputs/source_sha256).
+    std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"subgraph":"dec_pre","vtcm_mb":8,"opt_mode":"3"}"#).unwrap();
+    let be = Arc::new(NoopBe(Arc::new(AccelBackendHealth::new())));
+    let flash = Flash::from_backend_with_specs(be.clone(), &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).unwrap();
+    flash.activate_npu().unwrap();
+    let out = flash.run_multi("dec_pre", &[("latent", &vec![0.0; 16 * config::LATENT_DIM])], &CancelToken::new()).unwrap();
+    assert_eq!(out.len(), 2 * 2 * 16 * 4);
+
+    // Mismatched inputs in audit.json must fail closed.
+    std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"inputs":{"latent":[8,128]}}"#).unwrap();
+    assert!(Flash::from_backend_with_specs(be, &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).is_err());
+}

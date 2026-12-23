@@ -64,6 +64,26 @@ impl VocoderPrecision {
     }
 }
 
+/// Parse a common boolean flag (`1|true|on|yes` / `0|false|off|no`), trimmed and ASCII case-insensitive.
+pub fn parse_bool_flag(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Explicit load-time configuration for model pipelines (zero process-global env vars).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelLoadConfig {
@@ -85,5 +105,19 @@ mod tests {
         assert!(cfg.accel.plugin_dir.is_none());
         assert!(cfg.accel.graph_dir.is_none());
         assert_eq!(cfg.accel.initial_perf_hint, PerfHint::Balanced);
+    }
+
+    #[test]
+    fn parse_bool_flag_handles_truthy_falsy_whitespace_and_unknown() {
+        assert_eq!(parse_bool_flag(None), None);
+        assert_eq!(parse_bool_flag(Some("")), None);
+        assert_eq!(parse_bool_flag(Some("   ")), None);
+        assert_eq!(parse_bool_flag(Some("maybe")), None);
+        for t in ["1", "true", "TRUE", "  On\t", "Yes"] {
+            assert_eq!(parse_bool_flag(Some(t)), Some(true), "truthy={t:?}");
+        }
+        for f in ["0", "false", "FALSE", "  Off ", "No"] {
+            assert_eq!(parse_bool_flag(Some(f)), Some(false), "falsy={f:?}");
+        }
     }
 }
