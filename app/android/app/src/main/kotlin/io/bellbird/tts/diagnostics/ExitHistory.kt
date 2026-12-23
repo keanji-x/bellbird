@@ -47,6 +47,7 @@ internal data class RawExitCandidate(
     val timestampMs: Long,
     val summaryBytes: ByteArray?,
     val openTrace: (() -> InputStream?)?,
+    val correlatedToExact: Boolean = false,
 )
 
 internal fun mapExitReason(reason: Int): Exit = when (reason) {
@@ -132,12 +133,31 @@ internal fun attributeExitCandidates(
     expectedRole: Byte = BellbirdApplication.PROCESS_ROLE_MAIN_APP,
     windowMs: Long = 10_000L,
 ): List<RawExitCandidate> {
-    val anchors = raw.filter {
+    val exactAnchors = if (expectedBootId != 0L) {
+        raw.filter {
+            val d = decodeProcessSummary(it.summaryBytes)
+            d != null &&
+                d.role == expectedRole &&
+                d.coreCode == expectedCoreCode &&
+                d.bootId == expectedBootId
+        }
+    } else {
+        emptyList()
+    }
+    val sameVersionAnchors = raw.filter {
         val d = decodeProcessSummary(it.summaryBytes)
         d != null && d.role == expectedRole && d.coreCode == expectedCoreCode
     }
+    fun matchesAnyAnchor(cand: RawExitCandidate, anchors: List<RawExitCandidate>): Boolean =
+        anchors.any { anchor ->
+            anchor.uid == cand.uid &&
+                anchor.pid == cand.pid &&
+                anchor.processName == cand.processName &&
+                abs(anchor.timestampMs - cand.timestampMs) <= windowMs
+        }
     return raw.map { cand ->
         val decoded = decodeProcessSummary(cand.summaryBytes)
+        var correlatedExact = false
         val match = when {
             decoded != null &&
                 decoded.role == expectedRole &&
@@ -147,15 +167,17 @@ internal fun attributeExitCandidates(
             decoded != null &&
                 decoded.role == expectedRole &&
                 decoded.coreCode == expectedCoreCode -> ExitMatch.SAME_VERSION
-            cand.summaryBytes == null && anchors.any { anchor ->
-                anchor.uid == cand.uid &&
-                    anchor.pid == cand.pid &&
-                    anchor.processName == cand.processName &&
-                    abs(anchor.timestampMs - cand.timestampMs) <= windowMs
-            } -> ExitMatch.CORRELATED
+            cand.summaryBytes == null && matchesAnyAnchor(cand, exactAnchors) -> {
+                correlatedExact = true
+                ExitMatch.CORRELATED
+            }
+            cand.summaryBytes == null && matchesAnyAnchor(cand, sameVersionAnchors) -> ExitMatch.CORRELATED
             else -> ExitMatch.UNATTRIBUTED
         }
-        cand.copy(entry = cand.entry.copy(match = match))
+        cand.copy(
+            entry = cand.entry.copy(match = match),
+            correlatedToExact = correlatedExact,
+        )
     }
 }
 
@@ -173,15 +195,34 @@ internal fun selectNativeTraceCandidates(
     val nativeExits = candidates.filter {
         it.entry.exit == Exit.CRASH_NATIVE || it.entry.exit == Exit.SIGNALED
     }
-    return nativeExits.sortedBy {
-        when (it.entry.match) {
-            ExitMatch.EXACT -> 0
-            ExitMatch.SAME_VERSION -> 1
-            ExitMatch.CORRELATED -> 2
-            ExitMatch.UNATTRIBUTED -> 3
-        }
-    }
+    return nativeExits.sortedWith(
+        compareBy<RawExitCandidate> {
+            when {
+                it.entry.match == ExitMatch.EXACT -> 0
+                it.entry.match == ExitMatch.CORRELATED && it.correlatedToExact -> 1
+                it.entry.match == ExitMatch.SAME_VERSION -> 2
+                it.entry.match == ExitMatch.CORRELATED -> 3
+                else -> 4
+            }
+        }.thenByDescending { it.timestampMs }
+    )
 }
+
+/** Structural identity for one historical exit record (never stored in snapshot or emitted). */
+internal data class ExitCandidateKey(
+    val timestampMs: Long,
+    val pid: Int,
+    val uid: Int,
+    val reasonCode: Int,
+    val status: Int,
+    val processName: String,
+)
+
+/** Collision-free structural cache key binding parsed trace summary to boot ID and ordered candidates. */
+internal data class TraceCacheKey(
+    val expectedBootId: Long,
+    val candidates: List<Pair<ExitCandidateKey, ExitMatch>>,
+)
 
 /** Single-concurrency async tombstone parser with process-local cache and completion listeners. */
 internal object NativeCrashTraceCache {
@@ -192,29 +233,34 @@ internal object NativeCrashTraceCache {
         Thread(r, "BellbirdTraceOpen").apply { isDaemon = true }
     }
     private val inFlight = AtomicBoolean(false)
-    private val cachedSummary = AtomicReference<Pair<Long, NativeCrashSummary>?>(null)
-    private val tracePresence = ConcurrentHashMap<Long, Boolean>()
+    private val cachedSummary = AtomicReference<Pair<TraceCacheKey, NativeCrashSummary>?>(null)
+    private val tracePresence = ConcurrentHashMap<ExitCandidateKey, Boolean>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     @Volatile
-    private var lastCacheKey: Long = 0L
+    private var lastCacheKey: TraceCacheKey? = null
 
-    private fun candidateKey(c: RawExitCandidate): Long = c.timestampMs * 31L + c.pid.toLong()
+    private fun candidateKey(c: RawExitCandidate): ExitCandidateKey = ExitCandidateKey(
+        timestampMs = c.timestampMs,
+        pid = c.pid,
+        uid = c.uid,
+        reasonCode = c.entry.code,
+        status = c.entry.status,
+        processName = c.processName,
+    )
 
     /**
-     * Compute the deterministic attribution cache key covering `expectedBootId` and each native
-     * candidate's identity + attribution match. Used both when scheduling and when reading.
+     * Compute the deterministic, collision-free attribution cache key covering `expectedBootId`
+     * and each native candidate's structural identity + attribution match.
      */
     fun computeCacheKey(
         candidates: List<RawExitCandidate>,
         expectedBootId: Long = 0L,
-    ): Long {
+    ): TraceCacheKey {
         val ordered = selectNativeTraceCandidates(candidates)
-        var key = 17L * 31L + expectedBootId
-        for (c in ordered) {
-            key = key * 31L + candidateKey(c)
-            key = key * 31L + c.entry.match.ordinal.toLong()
-        }
-        return key
+        return TraceCacheKey(
+            expectedBootId = expectedBootId,
+            candidates = ordered.map { candidateKey(it) to it.entry.match },
+        )
     }
 
     private fun openTraceBounded(
@@ -247,7 +293,7 @@ internal object NativeCrashTraceCache {
 
     fun observedTraceAvailability(c: RawExitCandidate): Boolean? = tracePresence[candidateKey(c)]
 
-    fun current(expectedKey: Long): NativeCrashSummary? =
+    fun current(expectedKey: TraceCacheKey): NativeCrashSummary? =
         cachedSummary.get()?.takeIf { it.first == expectedKey }?.second
 
     fun scheduleParseIfNeeded(
@@ -334,7 +380,7 @@ internal object NativeCrashTraceCache {
     internal fun resetForTest() {
         cachedSummary.set(null)
         tracePresence.clear()
-        lastCacheKey = 0L
+        lastCacheKey = null
         inFlight.set(false)
     }
 }

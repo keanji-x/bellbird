@@ -316,11 +316,11 @@ class ObservabilityPr1Test {
                 abortMsg = null,
                 threads = listOf(55L to listOf(frameBytes(0x100L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
             )
-            val c1 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 1, 1, "p", 1000L, null) { null }
-            val c2 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 2, 1, "p", 2000L, null) { null }
-            val c3 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 3, 1, "p", 3000L, null) {
+            val c1 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 1, 1, "p", 3000L, null, openTrace = { null })
+            val c2 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 2, 1, "p", 2000L, null, openTrace = { null })
+            val c3 = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 3, 1, "p", 1000L, null, openTrace = {
                 ByteArrayInputStream(validTombstone)
-            }
+            })
             val candidates = listOf(c1, c2, c3)
             val expectedKey = NativeCrashTraceCache.computeCacheKey(candidates)
             NativeCrashTraceCache.scheduleParseIfNeeded(candidates)
@@ -328,7 +328,7 @@ class ObservabilityPr1Test {
             assertEquals(false, NativeCrashTraceCache.observedTraceAvailability(c1))
             assertEquals(false, NativeCrashTraceCache.observedTraceAvailability(c2))
             assertEquals(true, NativeCrashTraceCache.observedTraceAvailability(c3))
-            assertNull(NativeCrashTraceCache.current(expectedKey + 1L))
+            assertNull(NativeCrashTraceCache.current(NativeCrashTraceCache.computeCacheKey(candidates, expectedBootId = 1L)))
             assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current(expectedKey)?.state)
             assertEquals(NativeLib.LITERT_MTK_COMPILER, NativeCrashTraceCache.current(expectedKey)?.frames?.firstOrNull()?.lib)
         } finally {
@@ -351,9 +351,9 @@ class ObservabilityPr1Test {
                 abortMsg = null,
                 threads = listOf(9L to listOf(frameBytes(0x100L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
             )
-            val oldCand = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 10, 1, "p", 1000L, null) {
+            val oldCand = RawExitCandidate(ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0), 10, 1, "p", 1000L, null, openTrace = {
                 ByteArrayInputStream(validTombstone)
-            }
+            })
             val oldKey = NativeCrashTraceCache.computeCacheKey(listOf(oldCand), expectedBootId = 100L)
             NativeCrashTraceCache.scheduleParseIfNeeded(listOf(oldCand), expectedBootId = 100L)
             assertTrue("expected completion listener", done.await(3, TimeUnit.SECONDS))
@@ -370,6 +370,109 @@ class ObservabilityPr1Test {
             assertEquals(NativeTraceState.NO_TRACE, NativeCrashTraceCache.current(emptyKey)?.state)
         } finally {
             unsub()
+            NativeCrashTraceCache.resetForTest()
+        }
+    }
+
+    @Test fun exactCorrelatedNativeCrashBeatsOlderSameVersionAndStructuralKeysAvoidCollisions() {
+        NativeCrashTraceCache.resetForTest()
+        val exactSummary = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 999L)
+        val oldSummary = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 111L)
+        val sig11Tombstone = buildSyntheticTombstone(
+            tid = 11L,
+            signal = 11,
+            siCode = 1,
+            hasFaultAddr = true,
+            faultAddr = 0x28L,
+            abortMsg = null,
+            threads = listOf(11L to listOf(frameBytes(0x100L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
+        )
+        val sig6Tombstone = buildSyntheticTombstone(
+            tid = 6L,
+            signal = 6,
+            siCode = -6,
+            hasFaultAddr = false,
+            faultAddr = 0L,
+            abortMsg = null,
+            threads = listOf(6L to listOf(frameBytes(0x200L, "/system/lib64/libc.so"))),
+        )
+
+        val currentCrash = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.CRASH, 4, 0),
+            pid = 500,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 20_000L,
+            summaryBytes = exactSummary,
+            openTrace = null,
+        )
+        val currentNative = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0),
+            pid = 500,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 20_000L,
+            summaryBytes = null,
+            openTrace = { ByteArrayInputStream(sig11Tombstone) },
+        )
+        val olderSameVersionNative = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0),
+            pid = 400,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 10_000L,
+            summaryBytes = oldSummary,
+            openTrace = { ByteArrayInputStream(sig6Tombstone) },
+        )
+
+        val attributed = attributeExitCandidates(
+            listOf(currentCrash, currentNative, olderSameVersionNative),
+            expectedCoreCode = 40202,
+            expectedBootId = 999L,
+        )
+        val ordered = selectNativeTraceCandidates(attributed)
+        assertEquals(2, ordered.size)
+        assertEquals(ExitMatch.CORRELATED, ordered[0].entry.match)
+        assertTrue(ordered[0].correlatedToExact)
+        assertEquals(ExitMatch.SAME_VERSION, ordered[1].entry.match)
+
+        val done1 = CountDownLatch(1)
+        val unsub1 = NativeCrashTraceCache.addListener { done1.countDown() }
+        try {
+            val key1 = NativeCrashTraceCache.computeCacheKey(attributed, expectedBootId = 999L)
+            NativeCrashTraceCache.scheduleParseIfNeeded(attributed, expectedBootId = 999L)
+            assertTrue(done1.await(3, TimeUnit.SECONDS))
+            // Must select the current EXACT-correlated SIGSEGV (11), NOT the older SAME_VERSION SIGABRT (6).
+            assertEquals(11, NativeCrashTraceCache.current(key1)?.signal)
+            // Same PID + same timestamp normal CRASH must NOT inherit trace=true from CRASH_NATIVE.
+            assertNull(NativeCrashTraceCache.observedTraceAvailability(attributed[0]))
+            assertEquals(true, NativeCrashTraceCache.observedTraceAvailability(attributed[1]))
+
+            // Values that previously collided under `timestampMs * 31 + pid`:
+            // (ts=100, pid=32) -> 3132 vs (ts=101, pid=1) -> 3132.
+            val colA = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0),
+                pid = 32,
+                uid = 1,
+                processName = "io.bellbird.tts",
+                timestampMs = 100L,
+                summaryBytes = null,
+                openTrace = { ByteArrayInputStream(sig6Tombstone) },
+            )
+            val colB = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 0),
+                pid = 1,
+                uid = 1,
+                processName = "io.bellbird.tts",
+                timestampMs = 101L,
+                summaryBytes = null,
+                openTrace = { ByteArrayInputStream(sig11Tombstone) },
+            )
+            val keyA = NativeCrashTraceCache.computeCacheKey(listOf(colA), expectedBootId = 1L)
+            val keyB = NativeCrashTraceCache.computeCacheKey(listOf(colB), expectedBootId = 1L)
+            assertNotEquals(keyA, keyB)
+        } finally {
+            unsub1()
             NativeCrashTraceCache.resetForTest()
         }
     }

@@ -651,9 +651,11 @@ VOICE_EXPORT int32_t voice_accel_probe_v3(
         set_global_error("");
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
+        emit_fail(VOICE_ACCEL_DIAG_STEP_PROBE, VOICE_ACCEL_ERR_RUNTIME, 0);
         set_global_error_exception("probe_v3", e.what());
         return VOICE_ACCEL_ERR_RUNTIME;
     } catch (...) {
+        emit_fail(VOICE_ACCEL_DIAG_STEP_PROBE, VOICE_ACCEL_ERR_RUNTIME, 0);
         set_global_error_cstr("probe_v3: unknown exception");
         return VOICE_ACCEL_ERR_RUNTIME;
     }
