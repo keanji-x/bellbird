@@ -581,6 +581,12 @@ class AppLocalizationsTh extends AppLocalizations {
   String get engineLoadingBadge => 'กำลังโหลด';
 
   @override
+  String get engineCalibrationBadge => 'กำลังปรับเทียบ';
+
+  @override
+  String get bootSwitchModelAction => 'เปลี่ยนโมเดล';
+
+  @override
   String get engineStepVerify => 'ตรวจสอบ';
 
   @override

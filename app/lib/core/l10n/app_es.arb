@@ -173,6 +173,8 @@
   "benchmarkFailedError": "La prueba falló. Inténtalo de nuevo.",
   "preparingVoice": "Preparando voz",
   "engineLoadingBadge": "Cargando",
+  "engineCalibrationBadge": "Calibrando",
+  "bootSwitchModelAction": "Cambiar modelo",
   "engineStepVerify": "Verificar",
   "engineStepLoad": "Cargar",
   "engineStepReady": "Listo",

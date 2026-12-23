@@ -38,6 +38,7 @@ import io.bellbird.tts.engine.isFirstRunLiteRtCompile
 import io.bellbird.tts.engine.markLiteRtCompileComplete
 import io.bellbird.tts.engine.prioritizeExplicitLocalModel
 import io.bellbird.tts.engine.prioritizeLastWinner
+import io.bellbird.tts.engine.resolveCandidateModality
 import io.bellbird.tts.engine.tryInitializeOrderedModelSources
 import io.bellbird.tts.packaging.BbpackInstaller
 import io.bellbird.tts.packaging.DeviceModelGuide
@@ -314,6 +315,9 @@ object EngineBridge {
     private var pendingReadyLabel: String = ""
 
     @Volatile
+    private var pendingReadySourceKey: String = ""
+
+    @Volatile
     private var lastAppContext: Context? = null
 
     private val cachedVoices = VoiceCatalog { parseVoicesJson(nativeListVoicesJson()) }
@@ -324,8 +328,21 @@ object EngineBridge {
             Log.e(TAG, "Engine init throwable: ${t.javaClass.simpleName}")
         },
         onInitReady = {
-            val label = synchronized(snapshotLock) {
-                pendingReadyLabel.also { pendingReadyLabel = "" }
+            val (label, readyModality, readySourceKey) = synchronized(snapshotLock) {
+                val safeLabel = pendingReadyLabel.also { pendingReadyLabel = "" }
+                val safeSourceKey = pendingReadySourceKey.also { pendingReadySourceKey = "" }
+                val modalityStr = activeSnapshot?.modalityString
+                    ?.takeIf { it == "tts" || it == "music" }
+                    .orEmpty()
+                Triple(safeLabel, modalityStr, safeSourceKey)
+            }
+            lastAppContext?.let { ctx ->
+                if (readySourceKey.isNotEmpty()) {
+                    runCatching { VoicePreferences.setLastModelSourceKey(ctx, readySourceKey) }
+                }
+                if (readyModality.isNotEmpty()) {
+                    runCatching { VoicePreferences.recordReadyModality(ctx, readyModality, label) }
+                }
             }
             Diagnostics.updateEngine {
                 it.progress(InitState.READY).copy(initStep = InitStep.DONE, initError = CrashKind.NONE)
@@ -334,7 +351,7 @@ object EngineBridge {
                 runCatching { CrashLoopGuard.markReady(ctx, BuildConfig.VERSION_CODE) }
                 runCatching { JvmCrashBreadcrumb.confirmHealthyAndClear(ctx) }
             }
-            emitInitProgress(EngineInitProgress.STAGE_READY, label)
+            emitInitProgress(EngineInitProgress.STAGE_READY, label, readyModality)
         },
         onPostInitRollback = {
             rollbackOpenedNativeEngine(
@@ -357,11 +374,21 @@ object EngineBridge {
         listener: (Long, EngineInitProgress) -> Unit,
     ): () -> Unit = initProgressBus.addOrderedListener(listener)
 
-    private fun emitInitProgress(stage: String, modelName: String = "") {
+    private fun emitInitProgress(
+        stage: String,
+        modelName: String = "",
+        modality: String = "",
+    ) {
+        val wireModality = if (modality == EngineInitProgress.MODALITY_UNKNOWN) {
+            EngineInitProgress.MODALITY_UNKNOWN
+        } else {
+            VoicePreferences.normalizeUiModality(modality).orEmpty()
+        }
         initProgressBus.emit(
             EngineInitProgress(
                 stage = stage,
                 modelName = cleanModelDisplayLabel(modelName),
+                modality = wireModality,
             ),
         )
     }
@@ -890,6 +917,7 @@ object EngineBridge {
         synchronized(snapshotLock) {
             activeSnapshot = null
             pendingReadyLabel = ""
+            pendingReadySourceKey = ""
             if (err != null) {
                 lastInitError = err
             }
@@ -900,6 +928,7 @@ object EngineBridge {
     }
 
     private fun initializeLocked(appCtx: Context): Boolean {
+        lastAppContext = appCtx.applicationContext
         installBreadcrumb(appCtx)
         if (CrashLoopGuard.isDeferred()) {
             Diagnostics.updateEngine { cur ->
@@ -908,6 +937,7 @@ object EngineBridge {
             synchronized(snapshotLock) {
                 activeSnapshot = null
                 pendingReadyLabel = ""
+                pendingReadySourceKey = ""
                 lastInitError = "检测到连续初始化异常中断，已暂停自动加载"
             }
             emitInitProgress(EngineInitProgress.STAGE_DEFERRED)
@@ -925,6 +955,7 @@ object EngineBridge {
             synchronized(snapshotLock) {
                 activeSnapshot = null
                 pendingReadyLabel = ""
+                pendingReadySourceKey = ""
                 lastInitError = err
             }
             emitInitProgress(EngineInitProgress.STAGE_FAILED)
@@ -942,6 +973,7 @@ object EngineBridge {
                 synchronized(snapshotLock) {
                     activeSnapshot = null
                     pendingReadyLabel = ""
+                    pendingReadySourceKey = ""
                 }
             }
             Diagnostics.recordInitThrowable(t, markOpenFailed = true)
@@ -949,6 +981,7 @@ object EngineBridge {
             synchronized(snapshotLock) {
                 activeSnapshot = null
                 pendingReadyLabel = ""
+                pendingReadySourceKey = ""
                 lastInitError = err
             }
             emitInitProgress(EngineInitProgress.STAGE_FAILED)
@@ -1050,6 +1083,8 @@ object EngineBridge {
             sourceKey = "external_files",
         )
 
+        val lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx)
+        val lastUiModality = VoicePreferences.getLastUiAppearance(appCtx).modality
         val baseOrderedSources = prioritizeLastWinner(
             sources = buildOrderedModelSources(
                 localApk = localApkSource,
@@ -1057,7 +1092,7 @@ object EngineBridge {
                 externalFilesDir = externalSource,
                 privateBbpacks = bbpackSources,
             ),
-            lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
+            lastWinnerKey = lastWinnerKey,
         )
         val orderedSources = prioritizeExplicitLocalModel(baseOrderedSources, preferredLocal)
 
@@ -1083,6 +1118,8 @@ object EngineBridge {
 
         var firstFailure: String? = null
         var lastOpenedLocalStamp = ""
+        var sourceAttempt = 0
+        var modelAttempt = 0
         val outcome = tryInitializeOrderedModelSources(
             sources = orderedSources,
             wrapSource = { source, block ->
@@ -1122,9 +1159,12 @@ object EngineBridge {
                 }
             },
             prepareSource = { source ->
+                val isFallback = sourceAttempt > 0 || modelAttempt > 0
+                sourceAttempt += 1
                 emitInitProgress(
                     EngineInitProgress.STAGE_VERIFYING,
                     EngineAccelCoordinator.displayModelLabel(source),
+                    resolveCandidateModality(source.sourceKey, lastWinnerKey, lastUiModality, isFallback = isFallback),
                 )
                 val bbPack = (source.payload as? ModelSourcePayload.BbpackPayload)?.installed
                 val packCode = bbPack?.manifest?.minAppVersionCode?.takeIf { it > 0L }
@@ -1193,9 +1233,12 @@ object EngineBridge {
                 } else {
                     EngineInitProgress.STAGE_LOADING_ENGINE
                 }
+                val isFallback = modelAttempt > 0
+                modelAttempt += 1
                 emitInitProgress(
                     initStage,
                     EngineAccelCoordinator.displayModelLabel(source, modelName),
+                    resolveCandidateModality(source.sourceKey, lastWinnerKey, lastUiModality, isFallback = isFallback),
                 )
                 when (val payload = source.payload) {
                     is ModelSourcePayload.AssetPayload -> {
@@ -1346,9 +1389,6 @@ object EngineBridge {
                     lastInitError = null
                 }
                 registerThermalObserver(appCtx)
-                if (source.sourceKey.isNotEmpty()) {
-                    VoicePreferences.setLastModelSourceKey(appCtx, source.sourceKey)
-                }
                 SupportedLanguagesCache.publish(loadedSupportedLanguages, appCtx)
                 // READY + DONE are published by EngineInitGate.onInitReady strictly AFTER
                 // voices.refresh() succeeds and initialized becomes true.
@@ -1360,6 +1400,7 @@ object EngineBridge {
             val label = EngineAccelCoordinator.displayModelLabel(outcome.source, outcome.modelName)
             synchronized(snapshotLock) {
                 pendingReadyLabel = label
+                pendingReadySourceKey = outcome.source.sourceKey
             }
             return true
         }
@@ -1370,6 +1411,8 @@ object EngineBridge {
         val failureErr = firstFailure ?: "未找到模型文件（.qtts），请安装配套模型包或导入本地模型"
         synchronized(snapshotLock) {
             activeSnapshot = null
+            pendingReadyLabel = ""
+            pendingReadySourceKey = ""
             lastInitError = failureErr
         }
         emitInitProgress(EngineInitProgress.STAGE_FAILED)

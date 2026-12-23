@@ -557,6 +557,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get engineLoadingBadge => '装载中';
 
   @override
+  String get engineCalibrationBadge => '校准中';
+
+  @override
+  String get bootSwitchModelAction => '切换其他模型';
+
+  @override
   String get engineStepVerify => '校验模型';
 
   @override

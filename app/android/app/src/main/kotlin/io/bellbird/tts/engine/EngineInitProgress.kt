@@ -15,6 +15,7 @@ import java.io.IOException
 data class EngineInitProgress(
     val stage: String,
     val modelName: String = "",
+    val modality: String = "",
 ) {
     companion object {
         const val STAGE_DISCOVERING = "discovering"
@@ -26,11 +27,13 @@ data class EngineInitProgress(
         const val STAGE_FAILED = "failed"
         const val STAGE_DEFERRED = "deferred"
         const val STAGE_TRACE_UPDATED = "trace_updated"
+        const val MODALITY_UNKNOWN = "unknown"
     }
 
     fun toMap(): Map<String, Any?> = mapOf(
         "stage" to stage,
         "modelName" to modelName,
+        "modality" to modality,
     )
 }
 
@@ -116,6 +119,31 @@ internal fun cleanModelDisplayLabel(rawLabel: String?): String {
         leaf.dropLast(5).trim()
     } else {
         leaf
+    }
+}
+
+/**
+ * Resolve the UI modality hint for a candidate source during cold start.
+ * Returns [lastUiModality] only when the candidate exactly matches [lastWinnerKey];
+ * otherwise returns [EngineInitProgress.MODALITY_UNKNOWN] so a different pack or
+ * anonymous local `.qtts` never reuses the prior model's icon or palette.
+ */
+internal fun resolveCandidateModality(
+    candidateSourceKey: String,
+    lastWinnerKey: String?,
+    lastUiModality: String?,
+    isFallback: Boolean = false,
+): String {
+    if (isFallback) return EngineInitProgress.MODALITY_UNKNOWN
+    val safeModality = lastUiModality?.trim()?.lowercase()?.takeIf { it == "tts" || it == "music" }
+    return if (!lastWinnerKey.isNullOrEmpty() &&
+        candidateSourceKey.isNotEmpty() &&
+        candidateSourceKey == lastWinnerKey &&
+        safeModality != null
+    ) {
+        safeModality
+    } else {
+        EngineInitProgress.MODALITY_UNKNOWN
     }
 }
 

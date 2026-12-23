@@ -75,11 +75,7 @@ class TtsReadingWorkspace extends TerminalWorkspace {
     if (controller.voicesUnavailable) {
       return _buildVoiceLoadError(context, palette);
     }
-    return AnimatedOpacity(
-      opacity: controller.loading && controller.showLoadingHint ? 0.45 : 1.0,
-      duration: const Duration(milliseconds: 240),
-      child: _buildReader(palette),
-    );
+    return _buildReader(palette);
   }
 
   @override
@@ -95,8 +91,6 @@ class TtsReadingWorkspace extends TerminalWorkspace {
       capabilities: capabilities,
       roleMode: controller.catalog != null,
       showWaitHint: controller.showWaitHint,
-      initProgress: controller.initProgress,
-      showLoadingHint: controller.showLoadingHint,
       engineStatus: controller.engineStatus,
       prompt: controller.reading.prompt,
       hideMissingModelNotice: false,

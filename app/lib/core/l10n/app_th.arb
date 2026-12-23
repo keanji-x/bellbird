@@ -173,6 +173,8 @@
   "benchmarkFailedError": "ทดสอบไม่สำเร็จ กรุณาลองอีกครั้ง",
   "preparingVoice": "กำลังเตรียมเสียง",
   "engineLoadingBadge": "กำลังโหลด",
+  "engineCalibrationBadge": "กำลังปรับเทียบ",
+  "bootSwitchModelAction": "เปลี่ยนโมเดล",
   "engineStepVerify": "ตรวจสอบ",
   "engineStepLoad": "โหลด",
   "engineStepReady": "พร้อม",

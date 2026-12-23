@@ -22,6 +22,7 @@ import '../features/models/model_info_sheet.dart';
 import '../features/infinity_fm/radio_library_sheet.dart';
 import '../features/infinity_fm/radio_tune_sheet.dart';
 import 'reading_settings_sheet.dart';
+import 'terminal_boot_workspace.dart';
 import '../features/tts_reading/tts_reading_workspace.dart';
 import '../features/voice_studio/role_menu.dart';
 import 'voice_header.dart';
@@ -69,6 +70,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused,
       resolveSystemLanguageCode: () =>
           mounted ? AppStrings.of(context).languageCode : 'zh',
+      resolveModelLabel: (status, locale) =>
+          safeModelDisplayLabel(status, AppStrings.forLocale(locale)),
       onSelectionHaptic: HapticFeedback.selectionClick,
       onUnavailableHaptic: HapticFeedback.lightImpact,
     )..addListener(_onControllerChanged);
@@ -132,7 +135,26 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     } else if (!isMusic && _musicCtrl.active) {
       unawaited(_musicCtrl.deactivate());
     }
+    if (isMusic) {
+      _syncMusicAppearanceIfActive();
+    }
     if (mounted) setState(() {});
+  }
+
+  void _syncMusicAppearanceIfActive() {
+    if (!mounted ||
+        !_ctrl.engineStatus.ready ||
+        _ctrl.capabilities.modality != ModelModality.music) {
+      return;
+    }
+    final s = AppStrings.of(context);
+    final preset = _musicCtrl.preset;
+    _ctrl.recordUiAppearance(
+      paletteKey: preset.palette.key,
+      title: preset.localizedName(s),
+      modality: ModelModality.music,
+      modelLabel: safeModelDisplayLabel(_ctrl.engineStatus, s),
+    );
   }
 
   void _onCatalogChanged() {
@@ -148,6 +170,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         notify: false,
       );
     });
+    _syncMusicAppearanceIfActive();
   }
 
   @override
@@ -555,6 +578,17 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   TerminalWorkspace _resolveWorkspace({required bool showMissingModel}) {
+    if (!showMissingModel && _ctrl.loading) {
+      return TerminalBootWorkspace(
+        knownModality: _ctrl.startupModality,
+        palette: _ctrl.startupPalette,
+        fromPalette: _ctrl.fromPalette,
+        paletteEpoch: 'boot_${_ctrl.paletteEpoch}',
+        initProgress: _ctrl.initProgress,
+        showLoadingHint: _ctrl.showLoadingHint,
+        onSwitchModel: _openModelSelectionPage,
+      );
+    }
     final capabilities = _ctrl.capabilities;
     if (!showMissingModel &&
         _ctrl.engineStatus.ready &&
@@ -792,14 +826,48 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     MorandiPalette pal,
     TerminalWorkspace workspace,
   ) {
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
     return (compact, maxHeight) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _buildHeaderSlot(pal, compact, workspace),
-        Expanded(child: workspace.buildCanvas(context, pal)),
-        if (workspace.showControls)
-          workspace.buildControls(context, pal, compact),
-        workspace.buildFooter(context, pal, compact, maxHeight),
+        Expanded(
+          child: AnimatedSwitcher(
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 260),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeOutCubic,
+            layoutBuilder: (Widget? currentChild, List<Widget> previousChildren) {
+              return Stack(
+                fit: StackFit.expand,
+                alignment: Alignment.topCenter,
+                children: <Widget>[
+                  for (final child in previousChildren)
+                    IgnorePointer(
+                      ignoring: true,
+                      child: ExcludeSemantics(
+                        child: ExcludeFocus(child: child),
+                      ),
+                    ),
+                  ?currentChild,
+                ],
+              );
+            },
+            child: KeyedSubtree(
+              key: ValueKey('stage_${workspace.stageTransitionKey}'),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(child: workspace.buildCanvas(context, pal)),
+                  if (workspace.showControls)
+                    workspace.buildControls(context, pal, compact),
+                  workspace.buildFooter(context, pal, compact, maxHeight),
+                ],
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -810,11 +878,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     TerminalWorkspace workspace,
   ) {
     final s = AppStrings.of(context);
-    final initTerminal = _ctrl.initProgress?.stage == EngineInitStage.missing ||
-        _ctrl.initProgress?.stage == EngineInitStage.failed;
-    final modelLabel = _ctrl.engineStatus.ready
-        ? safeModelDisplayLabel(_ctrl.engineStatus, s)
-        : null;
+    final isBoot = workspace is TerminalBootWorkspace;
+    final initTerminal = TerminalBootWorkspace.isTerminalStage(
+      _ctrl.initProgress?.stage,
+    );
+    final showBootBadge = _ctrl.loading && _ctrl.showLoadingHint && !initTerminal;
+    final modelLabel = isBoot
+        ? (showBootBadge ? _ctrl.startupModelLabel : null)
+        : (_ctrl.engineStatus.ready
+              ? safeModelDisplayLabel(_ctrl.engineStatus, s)
+              : null);
     final header = workspace.headerConfig(context);
     return VoiceHeader(
       palette: pal,
@@ -822,9 +895,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       titleOverride: header.titleOverride,
       modelLabel: modelLabel,
       isMusic: header.isMusic,
-      onSwitchModel: _openModelSelectionPage,
-      htpActive: _ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null,
-      showLoadingBadge: _ctrl.loading && _ctrl.showLoadingHint && !initTerminal,
+      modalitySymbol: header.modalitySymbol,
+      onSwitchModel: isBoot ? null : _openModelSelectionPage,
+      htpActive: isBoot
+          ? null
+          : (_ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null),
+      showLoadingBadge: showBootBadge,
+      loadingBadgeLabel: isBoot ? s.engineCalibrationBadge : null,
       compact: compact,
       playing: header.playing,
       amplitude: header.amplitude,

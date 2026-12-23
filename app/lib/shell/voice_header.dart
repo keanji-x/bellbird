@@ -20,8 +20,10 @@ class VoiceHeader extends StatelessWidget {
     required this.onSettings,
     this.onCreate,
     this.showLoadingBadge = false,
+    this.loadingBadgeLabel,
     this.modelLabel,
     this.isMusic = false,
+    this.modalitySymbol,
     this.onSwitchModel,
     this.titleOverride,
   });
@@ -36,8 +38,10 @@ class VoiceHeader extends StatelessWidget {
   final VoidCallback? onSettings;
   final VoidCallback? onCreate;
   final bool showLoadingBadge;
+  final String? loadingBadgeLabel;
   final String? modelLabel;
   final bool isMusic;
+  final PlayerSymbol? modalitySymbol;
   final VoidCallback? onSwitchModel;
   final String? titleOverride;
 
@@ -170,10 +174,17 @@ class VoiceHeader extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               PlayerIcon(
-                isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast,
+                modalitySymbol ??
+                    (isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast),
                 key: Key(
-                  isMusic
+                  (modalitySymbol ??
+                              (isMusic
+                                  ? PlayerSymbol.music
+                                  : PlayerSymbol.broadcast)) ==
+                          PlayerSymbol.music
                       ? 'header_modality_icon_music'
+                      : modalitySymbol == PlayerSymbol.waveform
+                      ? 'header_modality_icon_unknown'
                       : 'header_modality_icon_tts',
                 ),
                 size: 13,
@@ -196,85 +207,87 @@ class VoiceHeader extends StatelessWidget {
                   ),
                 ),
               ],
-              AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                child: htpActive == null
-                    ? (showLoading
-                          ? Padding(
-                              key: const ValueKey('backend_loading'),
-                              padding: const EdgeInsets.only(left: 5),
-                              child: DecoratedBox(
-                                key: const Key('header_loading_badge'),
-                                decoration: ShapeDecoration(
-                                  color: palette.ink.withValues(alpha: 0.08),
-                                  shape: StadiumBorder(
-                                    side: BorderSide(
-                                      color: palette.ink.withValues(
-                                        alpha: 0.16,
-                                      ),
-                                      width: 0.8,
-                                    ),
-                                  ),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 1.5,
-                                  ),
-                                  child: Text(
-                                    s.engineLoadingBadge,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w500,
-                                      letterSpacing: 0.2,
-                                      color: palette.inkSecondary.withValues(
-                                        alpha: 0.92,
+              Flexible(
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  child: htpActive == null
+                      ? (showLoading
+                            ? Padding(
+                                key: const ValueKey('backend_loading'),
+                                padding: const EdgeInsets.only(left: 5),
+                                child: DecoratedBox(
+                                  key: const Key('header_loading_badge'),
+                                  decoration: ShapeDecoration(
+                                    color: palette.ink.withValues(alpha: 0.08),
+                                    shape: StadiumBorder(
+                                      side: BorderSide(
+                                        color: palette.ink.withValues(
+                                          alpha: 0.16,
+                                        ),
+                                        width: 0.8,
                                       ),
                                     ),
                                   ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 7,
+                                      vertical: 1.5,
+                                    ),
+                                    child: Text(
+                                      loadingBadgeLabel ?? s.engineLoadingBadge,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w500,
+                                        letterSpacing: 0.2,
+                                        color: palette.inkSecondary.withValues(
+                                          alpha: 0.92,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
-                              ),
-                            )
-                          : const SizedBox.shrink(
-                              key: ValueKey('backend_unknown'),
-                            ))
-                    : Padding(
-                        key: ValueKey('backend_${htpActive!}'),
-                        padding: const EdgeInsets.only(left: 4),
-                        child: SizedBox(
-                          key: const Key('header_backend_badge'),
-                          child: Tooltip(
-                            message: htpActive!
-                                ? s.npuActiveTooltip
-                                : s.cpuActiveTooltip,
-                            triggerMode: TooltipTriggerMode.longPress,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 2,
-                                vertical: 2,
-                              ),
-                              child: PlayerIcon(
-                                htpActive!
-                                    ? PlayerSymbol.npu
-                                    : PlayerSymbol.cpu,
-                                key: Key(
+                              )
+                            : const SizedBox.shrink(
+                                key: ValueKey('backend_unknown'),
+                              ))
+                      : Padding(
+                          key: ValueKey('backend_${htpActive!}'),
+                          padding: const EdgeInsets.only(left: 4),
+                          child: SizedBox(
+                            key: const Key('header_backend_badge'),
+                            child: Tooltip(
+                              message: htpActive!
+                                  ? s.npuActiveTooltip
+                                  : s.cpuActiveTooltip,
+                              triggerMode: TooltipTriggerMode.longPress,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 2,
+                                  vertical: 2,
+                                ),
+                                child: PlayerIcon(
                                   htpActive!
-                                      ? 'header_backend_npu_icon'
-                                      : 'header_backend_cpu_icon',
+                                      ? PlayerSymbol.npu
+                                      : PlayerSymbol.cpu,
+                                  key: Key(
+                                    htpActive!
+                                        ? 'header_backend_npu_icon'
+                                        : 'header_backend_cpu_icon',
+                                  ),
+                                  size: htpActive! ? 12 : 11.5,
+                                  color: htpActive!
+                                      ? palette.accent
+                                      : palette.inkSecondary.withValues(
+                                          alpha: 0.72,
+                                        ),
                                 ),
-                                size: htpActive! ? 12 : 11.5,
-                                color: htpActive!
-                                    ? palette.accent
-                                    : palette.inkSecondary.withValues(
-                                        alpha: 0.72,
-                                      ),
                               ),
                             ),
                           ),
                         ),
-                      ),
+                ),
               ),
               if (onSwitchModel != null) ...[
                 const SizedBox(width: 2),
@@ -292,6 +305,9 @@ class VoiceHeader extends StatelessWidget {
   }
 
   Widget _title(AppStrings s) {
+    if (titleOverride != null && titleOverride!.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
     final override = titleOverride?.trim();
     final hasOverride = override != null && override.isNotEmpty;
     final displayTitle = hasOverride ? override : s.voiceTitle(voice);

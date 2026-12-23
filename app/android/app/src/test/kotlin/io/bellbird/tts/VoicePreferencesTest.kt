@@ -396,23 +396,87 @@ class VoicePreferencesTest {
     }
 
     @Test
-    fun lastUiAppearance_roundTripsTrimsTruncatesAndClearsBlanks() {
+    fun lastUiAppearance_roundTripsSanitizesAndClearsAtomically() {
         val prefs = InMemorySharedPreferences()
-        assertNull(VoicePreferences.getLastUiPalette(prefs))
-        assertNull(VoicePreferences.getLastUiTitle(prefs))
+        assertEquals(VoicePreferences.UiAppearance(), VoicePreferences.getLastUiAppearance(prefs))
 
-        VoicePreferences.saveLastUiAppearance(prefs, " lilac_smoke ", "  沉稳低声  ")
-        assertEquals("lilac_smoke", VoicePreferences.getLastUiPalette(prefs))
-        assertEquals("沉稳低声", VoicePreferences.getLastUiTitle(prefs))
+        // Trims fields, normalizes modality, and preserves valid model label.
+        VoicePreferences.saveLastUiAppearance(
+            sharedPrefs = prefs,
+            paletteKey = " lilac_smoke ",
+            title = "  沉稳低声  ",
+            modality = "  MUSIC  ",
+            modelLabel = "  ACE Flash  ",
+        )
+        assertEquals(
+            VoicePreferences.UiAppearance("lilac_smoke", "沉稳低声", "music", "ACE Flash"),
+            VoicePreferences.getLastUiAppearance(prefs),
+        )
 
-        val longTitle = "😀".repeat(30)
-        VoicePreferences.saveLastUiAppearance(prefs, "slate_mist", longTitle)
-        assertEquals("slate_mist", VoicePreferences.getLastUiPalette(prefs))
-        assertEquals("😀".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS), VoicePreferences.getLastUiTitle(prefs))
+        // Truncates title & model label by Unicode code points without splitting surrogate pairs.
+        VoicePreferences.saveLastUiAppearance(
+            sharedPrefs = prefs,
+            paletteKey = "slate_mist",
+            title = "😀".repeat(30),
+            modality = "tts",
+            modelLabel = "M".repeat(40),
+        )
+        assertEquals(
+            VoicePreferences.UiAppearance(
+                paletteKey = "slate_mist",
+                title = "😀".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS),
+                modality = "tts",
+                modelLabel = "M".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS),
+            ),
+            VoicePreferences.getLastUiAppearance(prefs),
+        )
 
-        VoicePreferences.saveLastUiAppearance(prefs, "   ", "")
-        assertNull(VoicePreferences.getLastUiPalette(prefs))
-        assertNull(VoicePreferences.getLastUiTitle(prefs))
+        // Blank/invalid values clear stored fields instead of leaking stale values.
+        VoicePreferences.saveLastUiAppearance(prefs, "   ", "", "video", "/data/user/0/model.qtts")
+        assertEquals(VoicePreferences.UiAppearance(), VoicePreferences.getLastUiAppearance(prefs))
+    }
+
+    @Test
+    fun recordReadyModality_rejectsUnsafePathsAndClearsStaleAppearanceOnlyOnModalitySwitch() {
+        val prefs = InMemorySharedPreferences()
+
+        // Unsafe filesystem paths, traversals, and package filenames are never persisted.
+        for (unsafe in listOf(
+            "/data/user/0/io.bellbird.tts/model.qtts",
+            "C:\\models\\private.qtts",
+            "custom_private_voice.qtts",
+            "pack.bbpack",
+            "../secret",
+        )) {
+            VoicePreferences.recordReadyModality(prefs, "tts", unsafe)
+            assertEquals(
+                VoicePreferences.UiAppearance(modality = "tts"),
+                VoicePreferences.getLastUiAppearance(prefs),
+            )
+        }
+
+        // Same-modality ready update preserves cached palette & title.
+        VoicePreferences.saveLastUiAppearance(prefs, "lilac_smoke", "雨夜爵士", "music", "ACE Flash")
+        VoicePreferences.recordReadyModality(prefs, "music", "ACE Flash v2")
+        assertEquals(
+            VoicePreferences.UiAppearance("lilac_smoke", "雨夜爵士", "music", "ACE Flash v2"),
+            VoicePreferences.getLastUiAppearance(prefs),
+        )
+
+        // Cross-modality ready update atomically clears stale palette & title.
+        VoicePreferences.recordReadyModality(prefs, "tts", "bellbird-ming-v79")
+        assertEquals(
+            VoicePreferences.UiAppearance(modality = "tts", modelLabel = "bellbird-ming-v79"),
+            VoicePreferences.getLastUiAppearance(prefs),
+        )
+
+        // Invalid modality clears modality and removes old palette/title.
+        VoicePreferences.saveLastUiAppearance(prefs, "oat_khaki", "晨光木吉他", "music", "ACE Flash")
+        VoicePreferences.recordReadyModality(prefs, "video", "ignored-label")
+        assertEquals(
+            VoicePreferences.UiAppearance(modelLabel = "ignored-label"),
+            VoicePreferences.getLastUiAppearance(prefs),
+        )
     }
 
     @Test

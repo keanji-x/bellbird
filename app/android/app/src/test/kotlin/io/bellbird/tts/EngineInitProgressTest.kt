@@ -7,6 +7,7 @@ import io.bellbird.tts.engine.MonotonicInitEventGate
 import io.bellbird.tts.engine.cleanModelDisplayLabel
 import io.bellbird.tts.engine.isFirstRunLiteRtCompile
 import io.bellbird.tts.engine.markLiteRtCompileComplete
+import io.bellbird.tts.engine.resolveCandidateModality
 import io.bellbird.tts.engine.resolveSafeInitModelLabel
 import io.bellbird.tts.packaging.ACCEL_BACKEND_MANIFEST_NAME
 import io.bellbird.tts.packaging.ACCEL_STAGED_MANIFEST_NAME
@@ -38,7 +39,7 @@ class EngineInitProgressTest {
         assertEquals(expected, seen)
         assertEquals(expected.last(), bus.latest)
         assertEquals(
-            mapOf("stage" to "ready", "modelName" to "bellbird-ming-v79"),
+            mapOf("stage" to "ready", "modelName" to "bellbird-ming-v79", "modality" to ""),
             bus.latest?.toMap(),
         )
         unsubscribe()
@@ -180,8 +181,31 @@ class EngineInitProgressTest {
             cleanModelDisplayLabel("bellbird-ming-litert-npu"),
         )
         assertEquals(
-            mapOf("stage" to "compiling_npu", "modelName" to "bellbird-ming-litert-npu"),
+            mapOf("stage" to "compiling_npu", "modelName" to "bellbird-ming-litert-npu", "modality" to ""),
             progress.toMap(),
+        )
+    }
+
+    @Test
+    fun toMapIncludesModalityWhenReported() {
+        val musicReady = EngineInitProgress(
+            stage = EngineInitProgress.STAGE_READY,
+            modelName = "ace-flash",
+            modality = "music",
+        )
+        assertEquals(
+            mapOf("stage" to "ready", "modelName" to "ace-flash", "modality" to "music"),
+            musicReady.toMap(),
+        )
+
+        val ttsReady = EngineInitProgress(
+            stage = EngineInitProgress.STAGE_READY,
+            modelName = "bellbird-ming-v79",
+            modality = "tts",
+        )
+        assertEquals(
+            mapOf("stage" to "ready", "modelName" to "bellbird-ming-v79", "modality" to "tts"),
+            ttsReady.toMap(),
         )
     }
 
@@ -251,5 +275,69 @@ class EngineInitProgressTest {
             root.deleteRecursively()
             outside.deleteRecursively()
         }
+    }
+
+    @Test
+    fun resolveCandidateModalityMatchesOnlyExactLastWinnerSourceKey() {
+        assertEquals(
+            "music",
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:ace-flash-v79:1",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:bellbird-ming-v79:1",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "private_files",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:ace-flash-v79:1",
+                lastWinnerKey = null,
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:ace-flash-v79:1",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "video",
+            ),
+        )
+        // Fallback attempts always return MODALITY_UNKNOWN even when sharing private_files/external_files.
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "private_files",
+                lastWinnerKey = "private_files",
+                lastUiModality = "music",
+                isFallback = true,
+            ),
+        )
+
+        val unknownProgress = EngineInitProgress(
+            stage = EngineInitProgress.STAGE_VERIFYING,
+            modelName = "",
+            modality = EngineInitProgress.MODALITY_UNKNOWN,
+        )
+        assertEquals(
+            mapOf("stage" to "verifying", "modelName" to "", "modality" to "unknown"),
+            unknownProgress.toMap(),
+        )
     }
 }

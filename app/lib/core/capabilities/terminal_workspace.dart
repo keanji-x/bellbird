@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../design/morandi_palettes.dart';
+import '../design/player_symbol.dart';
 import 'model_capabilities.dart';
 
 /// Slot 1 configuration for the Braun top header (`VoiceHeader`).
@@ -8,6 +9,7 @@ class TerminalWorkspaceHeaderConfig {
   const TerminalWorkspaceHeaderConfig({
     this.titleOverride,
     this.isMusic = false,
+    this.modalitySymbol,
     required this.playing,
     required this.amplitude,
     this.onSelect,
@@ -16,6 +18,7 @@ class TerminalWorkspaceHeaderConfig {
 
   final String? titleOverride;
   final bool isMusic;
+  final PlayerSymbol? modalitySymbol;
   final bool playing;
   final double amplitude;
   final VoidCallback? onSelect;
@@ -31,6 +34,12 @@ abstract class TerminalWorkspace {
   const TerminalWorkspace();
 
   ModelModality get modality;
+
+  /// Stable stage identity used by `BraunVoiceHome`'s `AnimatedSwitcher` to
+  /// cross-fade between boot, TTS, and Music stages without resetting subtrees
+  /// inside the same active stage.
+  String get stageTransitionKey => modality.name;
+
   MorandiPalette get targetPalette;
   MorandiPalette get fromPalette;
   String get paletteEpoch;

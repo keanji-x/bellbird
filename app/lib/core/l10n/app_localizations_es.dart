@@ -586,6 +586,12 @@ class AppLocalizationsEs extends AppLocalizations {
   String get engineLoadingBadge => 'Cargando';
 
   @override
+  String get engineCalibrationBadge => 'Calibrando';
+
+  @override
+  String get bootSwitchModelAction => 'Cambiar modelo';
+
+  @override
   String get engineStepVerify => 'Verificar';
 
   @override

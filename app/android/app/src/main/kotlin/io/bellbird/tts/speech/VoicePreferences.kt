@@ -32,6 +32,8 @@ object VoicePreferences {
     private const val KEY_LOCALE_MANAGER_MIGRATED = "locale_manager_migrated"
     private const val KEY_LAST_UI_PALETTE = "last_ui_palette"
     private const val KEY_LAST_UI_TITLE = "last_ui_title"
+    private const val KEY_LAST_UI_MODALITY = "last_ui_modality"
+    private const val KEY_LAST_UI_MODEL_LABEL = "last_ui_model_label"
     const val APP_LANGUAGE_SYSTEM = "system"
     const val APP_LANGUAGE_EN = "en"
     const val APP_LANGUAGE_ES = "es"
@@ -55,6 +57,14 @@ object VoicePreferences {
 
     private val stylePrefsLock = Any()
     private val benchmarkPrefsLock = Any()
+    private val uiAppearanceLock = Any()
+
+    data class UiAppearance(
+        val paletteKey: String? = null,
+        val title: String? = null,
+        val modality: String? = null,
+        val modelLabel: String? = null,
+    )
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -174,36 +184,85 @@ object VoicePreferences {
         editor.apply()
     }
 
-    internal fun getLastUiPalette(sharedPrefs: android.content.SharedPreferences): String? =
-        sharedPrefs.getString(KEY_LAST_UI_PALETTE, null)?.trim()?.takeIf { it.isNotEmpty() }
+    internal fun normalizeUiModality(raw: String?): String? =
+        when (raw?.trim()?.lowercase()) {
+            "tts" -> "tts"
+            "music" -> "music"
+            else -> null
+        }
 
-    fun getLastUiPalette(context: Context): String? = getLastUiPalette(prefs(context))
+    internal fun sanitizeLastUiModelLabel(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        // Never persist filesystem paths, parent traversals, or raw model package filenames.
+        if ('/' in trimmed || '\\' in trimmed || ".." in trimmed) return null
+        if (trimmed.endsWith(".qtts", ignoreCase = true) ||
+            trimmed.endsWith(".bbpack", ignoreCase = true)
+        ) {
+            return null
+        }
+        return truncateCodePoints(trimmed, MAX_DISPLAY_NAME_CHARS).takeIf { it.isNotEmpty() }
+    }
 
-    internal fun getLastUiTitle(sharedPrefs: android.content.SharedPreferences): String? =
-        sharedPrefs.getString(KEY_LAST_UI_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() }
+    private fun android.content.SharedPreferences.Editor.putOrRemove(
+        key: String,
+        value: String?,
+    ): android.content.SharedPreferences.Editor =
+        if (value == null) remove(key) else putString(key, value)
 
-    fun getLastUiTitle(context: Context): String? = getLastUiTitle(prefs(context))
+    internal fun getLastUiAppearance(sharedPrefs: android.content.SharedPreferences): UiAppearance =
+        synchronized(uiAppearanceLock) {
+            UiAppearance(
+                paletteKey = sharedPrefs.getString(KEY_LAST_UI_PALETTE, null)?.trim()?.takeIf { it.isNotEmpty() },
+                title = sharedPrefs.getString(KEY_LAST_UI_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() },
+                modality = normalizeUiModality(sharedPrefs.getString(KEY_LAST_UI_MODALITY, null)),
+                modelLabel = sanitizeLastUiModelLabel(sharedPrefs.getString(KEY_LAST_UI_MODEL_LABEL, null)),
+            )
+        }
 
-    fun saveLastUiAppearance(context: Context, paletteKey: String?, title: String?) =
-        saveLastUiAppearance(prefs(context), paletteKey, title)
+    fun getLastUiAppearance(context: Context): UiAppearance =
+        getLastUiAppearance(prefs(context))
+
+    fun saveLastUiAppearance(
+        context: Context,
+        paletteKey: String?,
+        title: String?,
+        modality: String? = null,
+        modelLabel: String? = null,
+    ) = saveLastUiAppearance(prefs(context), paletteKey, title, modality, modelLabel)
 
     internal fun saveLastUiAppearance(
         sharedPrefs: android.content.SharedPreferences,
         paletteKey: String?,
         title: String?,
-    ) {
-        val cleanKey = paletteKey?.trim().orEmpty()
+        modality: String? = null,
+        modelLabel: String? = null,
+    ) = synchronized(uiAppearanceLock) {
         val cleanTitle = truncateCodePoints(title?.trim().orEmpty(), MAX_DISPLAY_NAME_CHARS)
+            .takeIf { it.isNotEmpty() }
+        sharedPrefs.edit()
+            .putOrRemove(KEY_LAST_UI_PALETTE, paletteKey?.trim()?.takeIf { it.isNotEmpty() })
+            .putOrRemove(KEY_LAST_UI_TITLE, cleanTitle)
+            .putOrRemove(KEY_LAST_UI_MODALITY, normalizeUiModality(modality))
+            .putOrRemove(KEY_LAST_UI_MODEL_LABEL, sanitizeLastUiModelLabel(modelLabel))
+            .apply()
+    }
+
+    fun recordReadyModality(context: Context, modality: String?, modelLabel: String?) =
+        recordReadyModality(prefs(context), modality, modelLabel)
+
+    internal fun recordReadyModality(
+        sharedPrefs: android.content.SharedPreferences,
+        modality: String?,
+        modelLabel: String?,
+    ) = synchronized(uiAppearanceLock) {
+        val prevModality = normalizeUiModality(sharedPrefs.getString(KEY_LAST_UI_MODALITY, null))
+        val cleanModality = normalizeUiModality(modality)
         val editor = sharedPrefs.edit()
-        if (cleanKey.isEmpty()) {
-            editor.remove(KEY_LAST_UI_PALETTE)
-        } else {
-            editor.putString(KEY_LAST_UI_PALETTE, cleanKey)
-        }
-        if (cleanTitle.isEmpty()) {
-            editor.remove(KEY_LAST_UI_TITLE)
-        } else {
-            editor.putString(KEY_LAST_UI_TITLE, cleanTitle)
+            .putOrRemove(KEY_LAST_UI_MODALITY, cleanModality)
+            .putOrRemove(KEY_LAST_UI_MODEL_LABEL, sanitizeLastUiModelLabel(modelLabel))
+        if (prevModality != cleanModality) {
+            editor.remove(KEY_LAST_UI_PALETTE).remove(KEY_LAST_UI_TITLE)
         }
         editor.apply()
     }

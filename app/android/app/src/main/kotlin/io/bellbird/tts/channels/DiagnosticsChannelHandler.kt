@@ -163,12 +163,15 @@ internal class DiagnosticsChannelHandler(
                 result.success(null)
             }
             "getStartupSnapshot" -> {
+                val appearance = VoicePreferences.getLastUiAppearance(appContext)
                 result.success(
                     mapOf(
                         "appLanguage" to VoicePreferences.getAppLanguage(appContext),
                         "readingSetup" to readingSetupMap(),
-                        "paletteKey" to VoicePreferences.getLastUiPalette(appContext),
-                        "title" to VoicePreferences.getLastUiTitle(appContext),
+                        "paletteKey" to appearance.paletteKey,
+                        "title" to appearance.title,
+                        "modality" to appearance.modality,
+                        "modelLabel" to appearance.modelLabel,
                     ),
                 )
             }
@@ -177,6 +180,8 @@ internal class DiagnosticsChannelHandler(
                     appContext,
                     paletteKey = call.argument<String>("paletteKey"),
                     title = call.argument<String>("title"),
+                    modality = call.argument<String>("modality"),
+                    modelLabel = call.argument<String>("modelLabel"),
                 )
                 result.success(null)
             }

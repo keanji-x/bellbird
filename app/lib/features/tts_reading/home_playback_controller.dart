@@ -27,6 +27,7 @@ class HomePlaybackController extends ChangeNotifier {
     this._languageController,
     bool Function()? isAppPaused,
     String Function()? resolveSystemLanguageCode,
+    this._resolveModelLabel,
     this._onUnavailableHaptic,
     this._onSelectionHaptic,
   }) : _isAppPaused = isAppPaused ?? (() => false),
@@ -45,6 +46,7 @@ class HomePlaybackController extends ChangeNotifier {
   AppLanguageController? _languageController;
   final bool Function() _isAppPaused;
   final String Function() _resolveSystemLanguageCode;
+  final String Function(EngineStatus status, Locale locale)? _resolveModelLabel;
   final void Function()? _onUnavailableHaptic;
   final void Function()? _onSelectionHaptic;
 
@@ -69,6 +71,8 @@ class HomePlaybackController extends ChangeNotifier {
   bool _showWaitHint = false;
   Timer? _hintTimer;
   EngineInitProgress? _initProgress;
+  StartupSnapshot? _startupSnapshot;
+  (String, String?, ModelModality, String?)? _lastRecordedAppearance;
   bool _showLoadingHint = false;
   Timer? _loadingHintTimer;
   VoiceItem? _pendingVoice;
@@ -103,6 +107,24 @@ class HomePlaybackController extends ChangeNotifier {
   bool get loading => _loading;
   bool get showWaitHint => _showWaitHint;
   EngineInitProgress? get initProgress => _initProgress;
+  bool get _hasStartupMismatch =>
+      (_initProgress?.modalityUnknown ?? false) ||
+      (_initProgress?.modality != null &&
+          _startupSnapshot?.lastModality != _initProgress!.modality);
+
+  ModelModality? get startupModality => _hasStartupMismatch
+      ? _initProgress?.modality
+      : (_initProgress?.modality ?? _startupSnapshot?.lastModality);
+  String? get startupModelLabel {
+    final live = _initProgress?.modelName.trim() ?? '';
+    if (live.isNotEmpty) return live;
+    return _hasStartupMismatch ? null : _startupSnapshot?.modelLabel;
+  }
+  MorandiPalette get startupPalette =>
+      (_hasStartupMismatch
+          ? null
+          : MorandiPalette.byKey(_startupSnapshot?.paletteKey)) ??
+      MorandiPalette.defaultSurface;
   bool get showLoadingHint => _showLoadingHint;
   bool get configuring => _configuring;
   Future<void> get voiceLoad => _voiceLoad;
@@ -122,7 +144,11 @@ class HomePlaybackController extends ChangeNotifier {
   MorandiPalette get fromPalette => _fromPalette;
   int get paletteEpoch => _paletteEpoch;
 
-  bool get voicesUnavailable => !_loading && _engineStatus.ready && _voices.isEmpty;
+  bool get voicesUnavailable =>
+      !_loading &&
+      _engineStatus.ready &&
+      ModelModality.fromRaw(_engineStatus.modality) != ModelModality.music &&
+      _voices.isEmpty;
   bool get missingModel => !_loading && !_engineStatus.ready;
   String get modelDownloadUrl =>
       _modelGuideInfo?.downloadUrl ?? DeviceModelGuideInfo.defaultDownloadUrl;
@@ -181,16 +207,46 @@ class HomePlaybackController extends ChangeNotifier {
     );
   }
 
-  void _saveUiAppearance(VoiceItem voice) {
-    if (voice.isPlaceholder) return;
-    final localizedTitle = AppStrings.forLocale(
-      Locale(_languageCode()),
-    ).voiceTitle(voice);
+  /// Single persistence entry point for both TTS and Music appearance hints.
+  void recordUiAppearance({
+    required String paletteKey,
+    String? title,
+    required ModelModality modality,
+    String? modelLabel,
+  }) {
+    final trimmedTitle = title?.trim();
+    final trimmedLabel = modelLabel?.trim();
+    final next = (
+      paletteKey,
+      (trimmedTitle == null || trimmedTitle.isEmpty) ? null : trimmedTitle,
+      modality,
+      (trimmedLabel == null || trimmedLabel.isEmpty) ? null : trimmedLabel,
+    );
+    if (_lastRecordedAppearance == next) return;
+    _lastRecordedAppearance = next;
     unawaited(
       bridge.saveUiAppearance(
-        paletteKey: voice.palette.key,
-        title: localizedTitle,
+        paletteKey: next.$1,
+        title: next.$2,
+        modality: next.$3.name,
+        modelLabel: next.$4,
       ),
+    );
+  }
+
+  void _saveUiAppearance(VoiceItem voice, {EngineStatus? status}) {
+    if (voice.isPlaceholder) return;
+    final effectiveStatus = status ?? _engineStatus;
+    if (!effectiveStatus.ready ||
+        ModelModality.fromRaw(effectiveStatus.modality) == ModelModality.music) {
+      return;
+    }
+    final locale = Locale(_languageCode());
+    recordUiAppearance(
+      paletteKey: voice.palette.key,
+      title: AppStrings.forLocale(locale).voiceTitle(voice),
+      modality: ModelModality.tts,
+      modelLabel: _resolveModelLabel?.call(effectiveStatus, locale),
     );
   }
 
@@ -237,7 +293,7 @@ class HomePlaybackController extends ChangeNotifier {
   void _startLoadingHintTimer() {
     _loadingHintTimer?.cancel();
     _showLoadingHint = false;
-    _loadingHintTimer = Timer(const Duration(milliseconds: 300), () {
+    _loadingHintTimer = Timer(const Duration(milliseconds: 280), () {
       if (!_disposed && _loading) {
         _showLoadingHint = true;
         _notify();
@@ -256,7 +312,13 @@ class HomePlaybackController extends ChangeNotifier {
       (progress) {
         if (_disposed || progress.stage == EngineInitStage.traceUpdated) return;
         _initProgress = progress;
-        if (_loading) _notify();
+        if (_loading) {
+          if (_hasStartupMismatch) {
+            _fromPalette = MorandiPalette.defaultSurface;
+            _paletteEpoch++;
+          }
+          _notify();
+        }
       },
       onError: (_) {},
     );
@@ -293,12 +355,14 @@ class HomePlaybackController extends ChangeNotifier {
     );
   }
 
-  Future<void> _hydrateFromNative() async {
+  Future<void> _hydrateFromNative({bool isHotReload = false}) async {
     final revision = _refreshRevision;
     final langRevision = _languageRevision;
 
     // Stage 1: restore language and last-known neutral appearance without
-    // waiting on native EngineBridge initialization.
+    // waiting on native EngineBridge initialization. During a hot-reload,
+    // skip applying the prior model's cached snapshot hints so a cross-modality
+    // switch never flashes the old modality's title or palette.
     final startup = await bridge.getStartupSnapshot();
     if (_disposed) return;
     if (langRevision == _languageRevision) {
@@ -306,22 +370,13 @@ class HomePlaybackController extends ChangeNotifier {
         AppLanguage.fromStorageKey(startup.appLanguage),
       );
     }
-    final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
-    if (_loading && (cachedPalette != null || startup.title != null)) {
-      final shellVoice = VoiceItem.shell(
-        palette: cachedPalette ?? MorandiPalette.defaultSurface,
-        title: startup.title ?? VoiceItem.placeholder.title,
-      );
-      _fromPalette = shellVoice.palette;
-      _paletteEpoch++;
-      playback.value = (voice: shellVoice, phase: phase, amplitude: 0.0);
-      if (!passage.isCustom) {
-        _timeline = PassageTimeline(
-          _defaultPassageFor(shellVoice, _languageCode()),
-        );
-        _recomputeEstimatedSeconds();
+    if (!isHotReload) {
+      _startupSnapshot = startup;
+      if (_loading) {
+        _fromPalette = startupPalette;
+        _paletteEpoch++;
+        _notify();
       }
-      _notify();
     }
 
     // Stage 2 (authoritative): wait once on engine init, then load the catalog
@@ -349,6 +404,7 @@ class HomePlaybackController extends ChangeNotifier {
       }
       _catalog = null;
       _voices = const [];
+      _lastRecordedAppearance = null;
       _voiceActionEpoch++;
       _selectionRevision++;
       _pendingVoice = null;
@@ -384,7 +440,7 @@ class HomePlaybackController extends ChangeNotifier {
         ? VoiceItem.placeholder
         : voices[matchedIdx >= 0 ? matchedIdx : 0];
     final languageCode = _languageCode();
-    _saveUiAppearance(activeVoice);
+    _saveUiAppearance(activeVoice, status: status);
 
     if (revision == _refreshRevision) {
       _engineStatus = status;
@@ -446,10 +502,18 @@ class HomePlaybackController extends ChangeNotifier {
     ++_refreshRevision;
     _loading = true;
     _initProgress = null;
+    _startupSnapshot = null;
+    _lastRecordedAppearance = null;
+    _fromPalette = MorandiPalette.defaultSurface;
+    _paletteEpoch++;
+    playback.value = (
+      voice: VoiceItem.placeholder,
+      phase: PreviewPhase.loading,
+      amplitude: 0.0,
+    );
     _startLoadingHintTimer();
-    _setPreview(PreviewPhase.loading);
     _notify();
-    _voiceLoad = _hydrateFromNative();
+    _voiceLoad = _hydrateFromNative(isHotReload: true);
     await _voiceLoad;
   }
 
@@ -494,6 +558,7 @@ class HomePlaybackController extends ChangeNotifier {
           _catalog != null;
       _catalog = null;
       _voices = const [];
+      _lastRecordedAppearance = null;
       _voiceActionEpoch++;
       _selectionRevision++;
       _pendingVoice = null;
