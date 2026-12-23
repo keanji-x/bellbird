@@ -506,8 +506,9 @@ object EngineBridge {
                 queryHistoricalExitCandidates(appCtx, BuildConfig.VERSION_CODE, expectedBootId = prevBootId)
             }.getOrDefault(emptyList<io.bellbird.tts.diagnostics.RawExitCandidate>() to null)
             NativeCrashTraceCache.scheduleParseIfNeeded(candidates, expectedBootId = prevBootId)
-            val prevExit = candidates.firstOrNull()?.entry?.exit ?: Exit.UNKNOWN
-            val prevExitStatus = candidates.firstOrNull()?.entry?.status ?: 0
+            val prevBootEntry = io.bellbird.tts.diagnostics.selectPreviousBootExit(candidates, prevBootId)
+            val prevExit = prevBootEntry?.exit ?: Exit.UNKNOWN
+            val prevExitStatus = prevBootEntry?.status ?: 0
             val recovery = CrashLoopGuard.evaluatePrevious(
                 appCtx,
                 BuildConfig.VERSION_CODE,
@@ -534,7 +535,9 @@ object EngineBridge {
     fun retryAfterCrashLoop(context: Context): Map<String, Any?> {
         val appCtx = context.applicationContext
         installBreadcrumb(appCtx)
-        CrashLoopGuard.clearForRetry(appCtx, BuildConfig.VERSION_CODE)
+        if (!CrashLoopGuard.consumeDeferredForRetry(appCtx, BuildConfig.VERSION_CODE)) {
+            return getCachedEngineStatus()
+        }
         Diagnostics.updateEngine { cur ->
             if (cur.init == InitState.DEFERRED) cur.copy(init = InitState.UNKNOWN) else cur
         }

@@ -11,6 +11,8 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -224,13 +226,50 @@ internal data class TraceCacheKey(
     val candidates: List<Pair<ExitCandidateKey, ExitMatch>>,
 )
 
+/**
+ * Selects the exit record attributed to the immediately preceding launch for crash-loop gating.
+ * Never falls back to unrelated or stale launches (returns null when `expectedBootId == 0L`).
+ */
+internal fun selectPreviousBootExit(
+    candidates: List<RawExitCandidate>,
+    expectedBootId: Long,
+): ExitHistoryEntry? {
+    if (expectedBootId == 0L) return null
+    val attributed = candidates.filter {
+        it.entry.match == ExitMatch.EXACT || it.correlatedToExact
+    }
+    if (attributed.isEmpty()) return null
+    // Prefer a native/signaled crash (EXACT or correlated tombstone) over a paired non-crash
+    // summary from the same launch, then EXACT over correlated, then newest timestamp.
+    return attributed.minWithOrNull(
+        compareBy<RawExitCandidate>(
+            {
+                when (it.entry.exit) {
+                    Exit.CRASH_NATIVE -> 0
+                    Exit.SIGNALED -> 1
+                    Exit.CRASH -> 2
+                    else -> 3
+                }
+            },
+            { if (it.entry.match == ExitMatch.EXACT) 0 else 1 },
+            { -it.timestampMs },
+        ),
+    )?.entry
+}
+
 /** Single-concurrency async tombstone parser with process-local cache and completion listeners. */
 internal object NativeCrashTraceCache {
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "BellbirdTombstone").apply { isDaemon = true }
+    private val coordinator = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "BellbirdTombstoneCoord").apply { isDaemon = true }
     }
-    private val openExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "BellbirdTraceOpen").apply { isDaemon = true }
+    private val ioExecutor = ThreadPoolExecutor(
+        0,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+    ) { r ->
+        Thread(r, "BellbirdTraceIO").apply { isDaemon = true }
     }
     private val inFlight = AtomicBoolean(false)
     private val cachedSummary = AtomicReference<Pair<TraceCacheKey, NativeCrashSummary>?>(null)
@@ -238,6 +277,12 @@ internal object NativeCrashTraceCache {
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     @Volatile
     private var lastCacheKey: TraceCacheKey? = null
+
+    private data class CandidateTraceOutcome(
+        val streamOpened: Boolean,
+        val summary: NativeCrashSummary?,
+        val timedOut: Boolean = false,
+    )
 
     private fun candidateKey(c: RawExitCandidate): ExitCandidateKey = ExitCandidateKey(
         timestampMs = c.timestampMs,
@@ -263,20 +308,86 @@ internal object NativeCrashTraceCache {
         )
     }
 
-    private fun openTraceBounded(
-        openFn: () -> InputStream?,
-        remainingMs: Long,
-    ): Pair<InputStream?, Boolean> {
-        val future = openExecutor.submit<InputStream?> {
-            runCatching { openFn() }.getOrNull()
+    /**
+     * Executes open + bounded read + parse + close on a cancellable worker future watched by an
+     * independent coordinator deadline so a blocking Binder/pipe read() or close() can never wedge
+     * the coordinator or hold [inFlight] indefinitely.
+     */
+    private fun runCandidateBounded(
+        cand: RawExitCandidate,
+        deadlineNanos: Long,
+    ): CandidateTraceOutcome {
+        val openFn = cand.openTrace ?: return CandidateTraceOutcome(streamOpened = false, summary = null)
+        val remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000L
+        if (remainingMs <= 0L) {
+            return CandidateTraceOutcome(
+                streamOpened = false,
+                summary = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match),
+                timedOut = true,
+            )
+        }
+        val cancelled = AtomicBoolean(false)
+        val future = runCatching {
+            ioExecutor.submit<CandidateTraceOutcome> {
+                val stream = try {
+                    openFn()
+                } catch (_: Throwable) {
+                    return@submit CandidateTraceOutcome(streamOpened = false, summary = null)
+                }
+                if (stream == null) {
+                    return@submit CandidateTraceOutcome(streamOpened = false, summary = null)
+                }
+                if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                    runCatching { stream.close() }
+                    return@submit CandidateTraceOutcome(streamOpened = true, summary = null, timedOut = true)
+                }
+                val parsed = try {
+                    val remainingForParse = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                    stream.use {
+                        TombstoneParser.parse(
+                            it,
+                            match = cand.entry.match,
+                            timeoutMs = remainingForParse,
+                        )
+                    }
+                } catch (_: Throwable) {
+                    runCatching { stream.close() }
+                    NativeCrashSummary(NativeTraceState.INVALID, match = cand.entry.match)
+                }
+                CandidateTraceOutcome(streamOpened = true, summary = parsed)
+            }
+        }.getOrElse {
+            return CandidateTraceOutcome(
+                streamOpened = false,
+                summary = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match),
+                timedOut = true,
+            )
         }
         return try {
-            future.get(remainingMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS) to false
+            future.get(remainingMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
+            cancelled.set(true)
             future.cancel(true)
-            null to true
+            CandidateTraceOutcome(
+                streamOpened = false,
+                summary = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match),
+                timedOut = true,
+            )
+        } catch (_: InterruptedException) {
+            cancelled.set(true)
+            future.cancel(true)
+            CandidateTraceOutcome(
+                streamOpened = false,
+                summary = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match),
+                timedOut = true,
+            )
         } catch (_: Throwable) {
-            null to false
+            cancelled.set(true)
+            future.cancel(true)
+            CandidateTraceOutcome(
+                streamOpened = false,
+                summary = NativeCrashSummary(NativeTraceState.INVALID, match = cand.entry.match),
+            )
         }
     }
 
@@ -316,7 +427,7 @@ internal object NativeCrashTraceCache {
         if (!inFlight.compareAndSet(false, true)) return
         lastCacheKey = key
         val deadlineNanos = System.nanoTime() + totalBudgetMs * 1_000_000L
-        executor.execute {
+        coordinator.execute {
             try {
                 var best: NativeCrashSummary? = null
                 var openedCount = 0
@@ -334,32 +445,22 @@ internal object NativeCrashTraceCache {
                         tracePresence[cKey] = false
                         continue
                     }
-                    // Include potentially blocking getTraceInputStream() inside the timeout budget.
-                    val (stream, timedOut) = openTraceBounded(cand.openTrace, remainingBeforeOpen)
-                    if (timedOut) {
+                    // Include blocking open, read(), parse(), and close() under one independent deadline.
+                    val outcome = runCandidateBounded(cand, deadlineNanos)
+                    if (outcome.timedOut) {
                         if (best == null) {
-                            best = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
+                            best = outcome.summary
+                                ?: NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
                         }
                         break
                     }
-                    if (stream == null) {
-                        tracePresence[cKey] = false
+                    tracePresence[cKey] = outcome.streamOpened
+                    if (!outcome.streamOpened) {
                         continue
                     }
-                    tracePresence[cKey] = true
                     openedCount += 1
-                    val remainingMs = ((deadlineNanos - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
-                    val parsed = runCatching {
-                        stream.use {
-                            TombstoneParser.parse(
-                                it,
-                                match = cand.entry.match,
-                                timeoutMs = remainingMs,
-                            )
-                        }
-                    }.getOrElse {
-                        NativeCrashSummary(NativeTraceState.INVALID, match = cand.entry.match)
-                    }
+                    val parsed = outcome.summary
+                        ?: NativeCrashSummary(NativeTraceState.INVALID, match = cand.entry.match)
                     if (best == null || parsed.state == NativeTraceState.AVAILABLE ||
                         (best.state != NativeTraceState.AVAILABLE && parsed.frames.isNotEmpty())
                     ) {

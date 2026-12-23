@@ -7,7 +7,11 @@ import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
 import 'package:bellbird/features/diagnostics/diagnostics_page.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/features/models/model_selection_page.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -363,4 +367,91 @@ void main() {
       expect(find.text('init=READY'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'crash-loop deferral skips ModelSelectionPage mount and deduplicates Retry taps',
+    (tester) async {
+      final retryCompleter = Completer<EngineStatus>();
+      final bridge = _CrashLoopSpyBridge(retryCompleter);
+      final language = AppLanguageController(AppLanguage.en);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: language,
+            child: BraunVoiceHome(
+              bridge: bridge,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Banner visible, ModelSelectionPage NOT mounted, no local model verification/guide calls.
+      expect(find.byKey(const Key('crash_loop_recovery_banner')), findsOneWidget);
+      expect(find.byType(ModelSelectionPage), findsNothing);
+      expect(bridge.listLocalCalls, 0);
+      expect(bridge.guideCalls, 0);
+
+      // Rapid Retry taps must only fire once while retry is in flight.
+      final retryBtn = find.byKey(const Key('crash_loop_retry_init'));
+      await tester.tap(retryBtn);
+      await tester.pump();
+      expect(tester.widget<OutlinedButton>(retryBtn).onPressed, isNull);
+      await tester.tap(retryBtn, warnIfMissed: false);
+      await tester.pump();
+      expect(bridge.retryAfterCrashLoopCalls, 1);
+
+      // Completing retry still deferred re-enables button without mounting ModelSelectionPage.
+      retryCompleter.complete(
+        const EngineStatus(
+          ready: false,
+          initState: 'DEFERRED',
+          recovery: 'CRASH_LOOP',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.widget<OutlinedButton>(retryBtn).onPressed, isNotNull);
+      expect(find.byType(ModelSelectionPage), findsNothing);
+      expect(bridge.listLocalCalls, 0);
+
+      // Explicitly opening Models mounts ModelSelectionPage on demand.
+      await tester.tap(find.byKey(const Key('crash_loop_open_models')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ModelSelectionPage), findsOneWidget);
+      expect(bridge.listLocalCalls, greaterThan(0));
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+class _CrashLoopSpyBridge extends FakeVoicePlatformBridge {
+  _CrashLoopSpyBridge(this._retryCompleter) {
+    engineStatus = const EngineStatus(
+      ready: false,
+      initState: 'DEFERRED',
+      recovery: 'CRASH_LOOP',
+    );
+  }
+
+  final Completer<EngineStatus> _retryCompleter;
+  int listLocalCalls = 0;
+  int guideCalls = 0;
+
+  @override
+  Future<List<InstalledLocalModel>> listInstalledLocalModels() async {
+    listLocalCalls++;
+    return super.listInstalledLocalModels();
+  }
+
+  @override
+  Future<DeviceModelGuideInfo> getDeviceModelGuideInfo() async {
+    guideCalls++;
+    return super.getDeviceModelGuideInfo();
+  }
+
+  @override
+  Future<EngineStatus> retryAfterCrashLoop() {
+    retryAfterCrashLoopCalls++;
+    return _retryCompleter.future;
+  }
 }

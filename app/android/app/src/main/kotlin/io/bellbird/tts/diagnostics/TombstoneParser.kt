@@ -313,7 +313,7 @@ internal object TombstoneParser {
         var total = 0
         var truncated = false
         while (true) {
-            if (System.nanoTime() > deadlineNanos) {
+            if (Thread.currentThread().isInterrupted || System.nanoTime() > deadlineNanos) {
                 throw BudgetException(NativeTraceState.TIMEOUT)
             }
             val room = maxBytes - total

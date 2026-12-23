@@ -30,15 +30,19 @@ import io.bellbird.tts.diagnostics.classifyNativeLib
 import io.bellbird.tts.diagnostics.diagnosticSnapshot
 import io.bellbird.tts.diagnostics.isNamedNativeLib
 import io.bellbird.tts.diagnostics.readSubReasonReflective
+import io.bellbird.tts.diagnostics.resolveNativeTraceState
 import io.bellbird.tts.diagnostics.selectNativeTraceCandidates
+import io.bellbird.tts.diagnostics.selectPreviousBootExit
 import io.bellbird.tts.diagnostics.verdict
 import io.bellbird.tts.engine.BellbirdApplication
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -642,5 +646,193 @@ class ObservabilityPr1Test {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test fun rotateBootIdPreservesExistingFileOnTempWriteFailure() {
+        val dir = Files.createTempDirectory("bb-bootid-fail-test").toFile()
+        try {
+            val file = File(dir, BellbirdApplication.BOOT_ID_FILE_NAME)
+            assertEquals(0L, BellbirdApplication.rotateBootId(file, 0x0102030405060708L))
+            val originalBytes = file.readBytes()
+
+            // Force temp file creation to fail by placing a directory at `${file.name}.tmp`.
+            val blockingTmp = File(dir, "${file.name}.tmp")
+            assertTrue(blockingTmp.mkdir())
+            assertEquals(0x0102030405060708L, BellbirdApplication.rotateBootId(file, 0x1111222233334444L))
+            assertArrayEquals("existing bootId file must stay intact on failure", originalBytes, file.readBytes())
+            assertTrue("must not delete pre-existing directory", blockingTmp.isDirectory)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun selectPreviousBootExitOnlyMatchesPreviousBootAndNeverMasksExactCrash() {
+        val exactSummary = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 999L)
+        val otherBootSummary = BellbirdApplication.encodeProcessStateSummary(coreCode = 40202, bootId = 111L)
+
+        val staleNativeFirst = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11),
+            pid = 100,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 50_000L,
+            summaryBytes = otherBootSummary,
+            openTrace = null,
+        )
+        val staleAttributed = attributeExitCandidates(listOf(staleNativeFirst), 40202, expectedBootId = 999L)
+        // Stale candidate from another launch must NOT be selected.
+        assertNull(selectPreviousBootExit(staleAttributed, expectedBootId = 999L))
+        // Missing previous bootId must NOT fall back to an unrelated launch.
+        assertNull(selectPreviousBootExit(staleAttributed, expectedBootId = 0L))
+
+        val otherLaunchUser = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.USER, 10, 0),
+            pid = 200,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 60_000L,
+            summaryBytes = otherBootSummary,
+            openTrace = null,
+        )
+        val exactCrashSummary = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.OTHER, 13, 0),
+            pid = 300,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 40_000L,
+            summaryBytes = exactSummary,
+            openTrace = null,
+        )
+        val correlatedNative = RawExitCandidate(
+            entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11),
+            pid = 300,
+            uid = 10001,
+            processName = "io.bellbird.tts",
+            timestampMs = 40_000L,
+            summaryBytes = null,
+            openTrace = null,
+        )
+        val mixed = attributeExitCandidates(
+            listOf(otherLaunchUser, exactCrashSummary, correlatedNative),
+            expectedCoreCode = 40202,
+            expectedBootId = 999L,
+        )
+        val selected = selectPreviousBootExit(mixed, expectedBootId = 999L)
+        assertNotNull(selected)
+        assertEquals(Exit.CRASH_NATIVE, selected!!.exit)
+        assertEquals(11, selected.status)
+    }
+
+    @Test fun traceCacheEnforcesIndependentDeadlineOverBlockingReadAndReleasesInFlight() {
+        NativeCrashTraceCache.resetForTest()
+        val unblock = CountDownLatch(1)
+        val closed = AtomicBoolean(false)
+        val timedOutDone = CountDownLatch(1)
+        val recoveryDone = CountDownLatch(1)
+        var unsub: (() -> Unit)? = null
+        try {
+            val blockingStream = object : InputStream() {
+                override fun read(): Int {
+                    unblock.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    unblock.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
+                override fun close() {
+                    closed.set(true)
+                }
+            }
+            val hungCand = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11, match = ExitMatch.EXACT),
+                pid = 900,
+                uid = 10001,
+                processName = "io.bellbird.tts",
+                timestampMs = 90_000L,
+                summaryBytes = null,
+                openTrace = { blockingStream },
+            )
+            val hungKey = NativeCrashTraceCache.computeCacheKey(listOf(hungCand), expectedBootId = 55L)
+            unsub = NativeCrashTraceCache.addListener { timedOutDone.countDown() }
+            val startNanos = System.nanoTime()
+            NativeCrashTraceCache.scheduleParseIfNeeded(
+                listOf(hungCand),
+                expectedBootId = 55L,
+                totalBudgetMs = 80L,
+            )
+            assertTrue("deadline must publish TIMEOUT without waiting on blocked read()", timedOutDone.await(1, TimeUnit.SECONDS))
+            val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+            assertTrue("TIMEOUT took too long: ${elapsedMs}ms", elapsedMs < 900L)
+            assertEquals(NativeTraceState.TIMEOUT, NativeCrashTraceCache.current(hungKey)?.state)
+            unsub?.invoke()
+
+            // Verify inFlight was released immediately and a healthy request still completes.
+            val validTombstone = buildSyntheticTombstone(
+                tid = 7L,
+                signal = 11,
+                siCode = 1,
+                hasFaultAddr = true,
+                faultAddr = 0x10L,
+                abortMsg = null,
+                threads = listOf(7L to listOf(frameBytes(0x100L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
+            )
+            val healthyCand = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11, match = ExitMatch.EXACT),
+                pid = 901,
+                uid = 10001,
+                processName = "io.bellbird.tts",
+                timestampMs = 91_000L,
+                summaryBytes = null,
+                openTrace = { ByteArrayInputStream(validTombstone) },
+            )
+            val healthyKey = NativeCrashTraceCache.computeCacheKey(listOf(healthyCand), expectedBootId = 56L)
+            unsub = NativeCrashTraceCache.addListener { recoveryDone.countDown() }
+            NativeCrashTraceCache.scheduleParseIfNeeded(listOf(healthyCand), expectedBootId = 56L, totalBudgetMs = 500L)
+            assertTrue("subsequent parse must succeed after TIMEOUT", recoveryDone.await(2, TimeUnit.SECONDS))
+            assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current(healthyKey)?.state)
+        } finally {
+            unsub?.invoke()
+            unblock.countDown()
+            NativeCrashTraceCache.resetForTest()
+        }
+        // Give the unblocked worker a moment to finish closing the timed-out stream.
+        val deadline = System.currentTimeMillis() + 500L
+        while (!closed.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10L)
+        }
+        assertTrue("timed-out blocking stream must be closed once unblocked", closed.get())
+    }
+
+    @Test fun consumeDeferredForRetryIsAtomicAndSingleShot() {
+        val dir = Files.createTempDirectory("bb-retry-test").toFile()
+        try {
+            val f = File(dir, "crash_loop.bin")
+            CrashLoopGuard.evaluatePrevious(f, 40202, Phase.IDLE, Exit.UNKNOWN)
+            CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_DIT, Exit.CRASH_NATIVE)
+            assertEquals(RecoveryState.CRASH_LOOP, CrashLoopGuard.evaluatePrevious(f, 40202, Phase.OPEN_DIT, Exit.CRASH_NATIVE))
+            assertTrue(CrashLoopGuard.consumeDeferredForRetry(f, 40202))
+            assertFalse(CrashLoopGuard.consumeDeferredForRetry(f, 40202))
+            assertFalse(CrashLoopGuard.isDeferred())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun resolveNativeTraceStateChecksSdkBeforeCachedNoTrace() {
+        assertEquals(NativeTraceState.UNSUPPORTED, resolveNativeTraceState(30, null))
+        assertEquals(
+            NativeTraceState.UNSUPPORTED,
+            resolveNativeTraceState(30, NativeCrashSummary(NativeTraceState.NO_TRACE)),
+        )
+        assertEquals(
+            NativeTraceState.UNSUPPORTED,
+            resolveNativeTraceState(30, NativeCrashSummary(NativeTraceState.AVAILABLE)),
+        )
+        assertEquals(NativeTraceState.NO_TRACE, resolveNativeTraceState(31, null))
+        assertEquals(
+            NativeTraceState.AVAILABLE,
+            resolveNativeTraceState(31, NativeCrashSummary(NativeTraceState.AVAILABLE)),
+        )
     }
 }

@@ -159,6 +159,17 @@ internal object CrashLoopGuard {
         writeRecord(file, CrashLoopRecord(currentCoreCode, 0, Phase.IDLE, false))
     }
 
+    /**
+     * Atomically consumes the deferred crash-loop state so concurrent/rapid Retry taps cannot
+     * enqueue duplicate initialization attempts.
+     */
+    fun consumeDeferredForRetry(file: File, currentCoreCode: Int): Boolean = synchronized(lock) {
+        if (state != RecoveryState.CRASH_LOOP) return@synchronized false
+        state = RecoveryState.NONE
+        writeRecord(file, CrashLoopRecord(currentCoreCode, 0, Phase.IDLE, false))
+        true
+    }
+
     fun markReady(file: File, currentCoreCode: Int) = synchronized(lock) {
         state = RecoveryState.NONE
         writeRecord(file, CrashLoopRecord(currentCoreCode, 0, Phase.IDLE, false))
@@ -178,6 +189,9 @@ internal object CrashLoopGuard {
     fun clearForRetry(context: Context, currentCoreCode: Int) {
         clearForRetry(file(context), currentCoreCode)
     }
+
+    fun consumeDeferredForRetry(context: Context, currentCoreCode: Int): Boolean =
+        consumeDeferredForRetry(file(context), currentCoreCode)
 
     fun markReady(context: Context, currentCoreCode: Int) {
         markReady(file(context), currentCoreCode)

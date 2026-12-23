@@ -1540,13 +1540,26 @@ Java_io_bellbird_tts_EngineBridge_nativeActiveAccelInfo(
     (void)clazz;
     int32_t values[4] = {0, 0, 0, -1};
     size_t len = bellbird_active_accel_info(values, 4);
-    if (len == 0 || (*env)->ExceptionCheck(env)) {
+    if (len == 0) {
+        return NULL;
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
         return NULL;
     }
     jintArray out = (*env)->NewIntArray(env, (jsize)len);
-    if (!out || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    if (!out) {
         return NULL;
     }
     (*env)->SetIntArrayRegion(env, out, 0, (jsize)len, (const jint*)values);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, out);
+        return NULL;
+    }
     return out;
 }

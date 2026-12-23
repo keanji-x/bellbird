@@ -63,6 +63,15 @@ internal fun readModelFamily(): ModelFamily = when (EngineBridge.modelFamilySafe
     else -> ModelFamily.UNKNOWN
 }
 
+internal fun resolveNativeTraceState(
+    sdkInt: Int,
+    nativeCrash: NativeCrashSummary?,
+): NativeTraceState = when {
+    sdkInt < Build.VERSION_CODES.S -> NativeTraceState.UNSUPPORTED
+    nativeCrash != null -> nativeCrash.state
+    else -> NativeTraceState.NO_TRACE
+}
+
 // No model initialization, package discovery, log reading, /vendor/lib64 scanning, or DSP activation on export.
 internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     runCatching { JvmCrashBreadcrumb.installHandler(context) }
@@ -82,11 +91,7 @@ internal fun buildDiagnosticSnapshot(context: Context): DiagnosticSnapshot {
     NativeCrashTraceCache.scheduleParseIfNeeded(candidates, expectedBootId = prevBootId)
     val expectedTraceKey = NativeCrashTraceCache.computeCacheKey(candidates, expectedBootId = prevBootId)
     val nativeCrash = NativeCrashTraceCache.current(expectedTraceKey)
-    val traceState = nativeCrash?.state ?: if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-        NativeTraceState.UNSUPPORTED
-    } else {
-        NativeTraceState.NO_TRACE
-    }
+    val traceState = resolveNativeTraceState(Build.VERSION.SDK_INT, nativeCrash)
 
     val hw = runCatching { DeviceModelGuide.hardware() }.getOrNull()
     val socIndex = if (hw != null && hw.displaySocCode.isNotBlank()) {

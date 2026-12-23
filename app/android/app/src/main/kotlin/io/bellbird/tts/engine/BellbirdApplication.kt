@@ -36,7 +36,9 @@ class BellbirdApplication : FlutterApplication() {
 
         /**
          * Reads the previous launch's 8-byte big-endian `bootId` from [file] if present and valid,
-         * then atomically persists [newBootId] (temp file + rename, falling back to direct overwrite).
+         * then atomically persists [newBootId] via temp file + fsync + rename.
+         * On any temp write or rename failure, the temp file is cleaned up and any existing [file]
+         * is left completely intact (never truncated).
          * Returns `0L` if the file is missing, corrupt, unreadable, or stores `0L`.
          */
         internal fun rotateBootId(file: File, newBootId: Long): Long {
@@ -63,20 +65,21 @@ class BellbirdApplication : FlutterApplication() {
                 runCatching { dir.mkdirs() }
             }
             val tmp = File(dir, "${file.name}.tmp")
-            val renamed = runCatching {
+            var wroteTemp = false
+            var renamed = false
+            try {
                 FileOutputStream(tmp).use { out ->
+                    wroteTemp = true
                     out.write(payload)
                     out.fd.sync()
                 }
-                tmp.renameTo(file)
-            }.getOrDefault(false)
-
-            if (!renamed) {
-                runCatching { tmp.delete() }
-                runCatching {
-                    FileOutputStream(file).use { out ->
-                        out.write(payload)
-                        out.fd.sync()
+                renamed = tmp.renameTo(file)
+            } catch (_: Throwable) {
+                // Preserve any existing file untouched; temp cleanup happens in finally.
+            } finally {
+                if (!renamed && wroteTemp) {
+                    runCatching {
+                        if (tmp.isFile) tmp.delete()
                     }
                 }
             }
