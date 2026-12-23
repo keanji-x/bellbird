@@ -3280,35 +3280,34 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         render_profiles: crate::RenderProfiles {
             fast: RenderProfile {
                 loop_depth: 1,
-                solver: FlowSolverSpec {
-                    steps: 6,
-                    grid: TimeGrid::Power { gamma: 1.6 },
-                    use_rk2: false,
-                    cache: FlowCachePolicy::TaylorSeerDit01 {
-                        min_steps: 4,
-                        skip_steps: vec![2, 4],
-                        damp_d0: 0.7,
-                        damp_d1: 0.6,
-                    },
+                dit_steps: 6,
+                grid: TimeGrid::Power { gamma: 1.6 },
+                rk2: false,
+                cache: FlowCachePolicy::TaylorSeerDit01 {
+                    min_steps: 4,
+                    skip_steps: vec![2, 4],
+                    damp_d0: 0.7,
+                    damp_d1: 0.6,
                 },
             },
             balanced: RenderProfile {
                 loop_depth: 2,
-                solver: FlowSolverSpec {
-                    steps: 7,
-                    grid: TimeGrid::Uniform,
-                    use_rk2: true,
-                    cache: FlowCachePolicy::ReuseDit1Odd,
+                dit_steps: 7,
+                grid: TimeGrid::Uniform {},
+                rk2: true,
+                cache: FlowCachePolicy::TaylorSeerDit01 {
+                    min_steps: 4,
+                    skip_steps: vec![3],
+                    damp_d0: 0.75,
+                    damp_d1: 0.65,
                 },
             },
             studio: RenderProfile {
                 loop_depth: 2,
-                solver: FlowSolverSpec {
-                    steps: 10,
-                    grid: TimeGrid::Uniform,
-                    use_rk2: true,
-                    cache: FlowCachePolicy::None,
-                },
+                dit_steps: 10,
+                grid: TimeGrid::Uniform {},
+                rk2: true,
+                cache: FlowCachePolicy::None {},
             },
         },
         solver_override: None,
@@ -3362,7 +3361,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
     }
     let counts = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
     let pipe = AceMusicPipeline::with_backend_and_decoder(
-        assets,
+        assets.clone(),
         tmp.0.clone(),
         cfg.clone(),
         Arc::new(CountingBe {
@@ -3394,7 +3393,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
     let eff_fast = pipe.effective_config(&base_req).unwrap();
     assert_eq!(eff_fast.loop_depth, 1);
     assert_eq!(eff_fast.dit_steps, 6);
-    assert_eq!(eff_fast.effective_solver().unwrap(), cfg.render_profiles.fast.solver);
+    assert_eq!(eff_fast.effective_solver().unwrap(), cfg.render_profiles.fast.solver());
     assert_eq!(eff_fast.effective_solver().unwrap().nfe_per_window().unwrap(), 6);
     pipe.generate_song(&base_req, &CancelToken::new(), &mut |_| {}).unwrap();
     {
@@ -3404,20 +3403,23 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         assert_eq!(c.get("dit1").copied(), Some(4));
     }
 
-    // 2. Custom Balanced profile applies rk2 + ReuseDit1Odd (NFE = 7 + 1 = 8, dit1 skips steps 3 and 5).
+    // 2. Custom Balanced profile applies rk2 + TaylorSeer (NFE = 7 + 1 = 8, dit0/dit1 skip step 3).
     counts.lock().unwrap().clear();
     let mut bal_req = base_req.clone();
     bal_req.quality_profile = Some(QualityProfile::Balanced);
     let eff_bal = pipe.effective_config(&bal_req).unwrap();
     assert_eq!(eff_bal.loop_depth, 2);
     assert_eq!(eff_bal.effective_solver().unwrap().nfe_per_window().unwrap(), 8);
-    assert_eq!(eff_bal.effective_solver().unwrap().cache, FlowCachePolicy::ReuseDit1Odd);
+    assert!(matches!(
+        eff_bal.effective_solver().unwrap().cache,
+        FlowCachePolicy::TaylorSeerDit01 { .. }
+    ));
     pipe.generate_song(&bal_req, &CancelToken::new(), &mut |_| {}).unwrap();
     {
         let c = counts.lock().unwrap();
         assert_eq!(c.get("tail").copied(), Some(8));
-        assert_eq!(c.get("dit0").copied(), Some(8));
-        assert_eq!(c.get("dit1").copied(), Some(6));
+        assert_eq!(c.get("dit0").copied(), Some(7));
+        assert_eq!(c.get("dit1").copied(), Some(7));
     }
 
     // 3. Raw dit_steps overrides step count while keeping profile's grid/cache policy.
@@ -3474,4 +3476,38 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         assert_eq!(c.get("dit0").copied(), Some(3));
         assert_eq!(c.get("dit1").copied(), Some(3));
     }
+
+    // 6. Explicit time grid fails fast with InvalidArgument on mismatched dit_steps override
+    //    (unless dit_cache is also explicitly overridden).
+    let mut explicit_cfg = cfg;
+    explicit_cfg.render_profiles.studio = RenderProfile {
+        loop_depth: 2,
+        dit_steps: 4,
+        grid: TimeGrid::Explicit { timesteps: vec![1.0, 0.7, 0.4, 0.15, 0.0] },
+        rk2: false,
+        cache: FlowCachePolicy::None {},
+    };
+    let explicit_pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets,
+        tmp.0.clone(),
+        explicit_cfg,
+        Arc::new(CountingBe {
+            health: Arc::new(AccelBackendHealth::new()),
+            counts: counts.clone(),
+        }),
+        Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
+    );
+    let mut exp_mismatch = base_req.clone();
+    exp_mismatch.quality_profile = Some(QualityProfile::Studio);
+    exp_mismatch.dit_steps = Some(6);
+    assert!(matches!(
+        explicit_pipe.effective_config(&exp_mismatch),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    let mut exp_ok = exp_mismatch.clone();
+    exp_ok.dit_steps = Some(4);
+    assert_eq!(explicit_pipe.effective_config(&exp_ok).unwrap().dit_steps, 4);
+    let mut exp_legacy = exp_mismatch;
+    exp_legacy.dit_cache = Some(0);
+    assert_eq!(explicit_pipe.effective_config(&exp_legacy).unwrap().dit_steps, 6);
 }
