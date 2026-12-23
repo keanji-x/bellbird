@@ -57,6 +57,8 @@ class Graph:
     ):
         if masked and tower != "dit":
             raise ValueError(f"masked=True is only valid for tower='dit', got tower={tower!r}")
+        if shift_conv and tower != "dit":
+            raise ValueError(f"shift_conv=True is only valid for tower='dit', got tower={tower!r}")
         self.weights = weights
         self.tower = tower
         self.width = 2048 if tower in ("dit", "lm") else 1024

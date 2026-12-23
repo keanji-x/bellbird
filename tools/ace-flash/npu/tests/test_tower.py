@@ -247,7 +247,9 @@ def test_shift_conv_defaults_by_tower():
     assert Graph({}, "prompt", 8).shift_conv is False
     assert Graph({}, "lyrics", 8).shift_conv is False
     assert Graph({}, "dit", 8, shift_conv=False).shift_conv is False
-    assert Graph({}, "lm", 8, shift_conv=True).shift_conv is True
+    for bad_tower in ("lm", "prompt", "lyrics"):
+        with pytest.raises(ValueError, match="shift_conv=True"):
+            Graph({}, bad_tower, 8, shift_conv=True)
 
 
 @pytest.mark.parametrize("layer_idx", [0, 1])
