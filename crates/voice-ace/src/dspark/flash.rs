@@ -68,14 +68,67 @@ pub fn rms_norm_rows(src: &[f32], weight: &[f32], dst: &mut [f32]) -> Result<(),
     if w == 0 || !src.len().is_multiple_of(w) || dst.len() != src.len() {
         return Err(invalid("rms_norm_rows dimension mismatch"));
     }
-    for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
-        let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
-        let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
-        for i in 0..w {
-            y[i] = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: baseline ARMv8.0-A NEON unconditionally provides float64x2_t and f32<->f64 cvt.
+        unsafe {
+            use core::arch::aarch64::*;
+            let ones = vdupq_n_f64(1.0);
+            for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+                let mut acc0 = vdupq_n_f64(0.0);
+                let mut acc1 = vdupq_n_f64(0.0);
+                let mut i = 0usize;
+                let xp = x.as_ptr();
+                while i + 4 <= w {
+                    let xv = vld1q_f32(xp.add(i));
+                    let d0 = vcvt_f64_f32(vget_low_f32(xv));
+                    let d1 = vcvt_high_f64_f32(xv);
+                    acc0 = vaddq_f64(acc0, vmulq_f64(d0, d0));
+                    acc1 = vaddq_f64(acc1, vmulq_f64(d1, d1));
+                    i += 4;
+                }
+                let mut sum_sq = vaddvq_f64(vaddq_f64(acc0, acc1));
+                while i < w {
+                    let v = x[i] as f64;
+                    sum_sq += v * v;
+                    i += 1;
+                }
+                let inv_rms = vdupq_n_f64((sum_sq / (w as f64) + 1e-6_f64).sqrt().recip());
+                let inv_rms_s = vgetq_lane_f64(inv_rms, 0);
+                let wp = weight.as_ptr();
+                let yp = y.as_mut_ptr();
+                let mut j = 0usize;
+                while j + 4 <= w {
+                    let xv = vld1q_f32(xp.add(j));
+                    let wv = vld1q_f32(wp.add(j));
+                    let x0 = vcvt_f64_f32(vget_low_f32(xv));
+                    let x1 = vcvt_high_f64_f32(xv);
+                    let w0 = vaddq_f64(vcvt_f64_f32(vget_low_f32(wv)), ones);
+                    let w1 = vaddq_f64(vcvt_high_f64_f32(wv), ones);
+                    let o0 = vcvt_f32_f64(vmulq_f64(vmulq_f64(x0, inv_rms), w0));
+                    let o1 = vcvt_f32_f64(vmulq_f64(vmulq_f64(x1, inv_rms), w1));
+                    vst1q_f32(yp.add(j), vcombine_f32(o0, o1));
+                    j += 4;
+                }
+                while j < w {
+                    y[j] = ((x[j] as f64) * inv_rms_s * ((weight[j] as f64) + 1.0)) as f32;
+                    j += 1;
+                }
+            }
         }
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (x, y) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+            let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
+            let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
+            for i in 0..w {
+                y[i] = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn fill_loop_initial(assets: &AceAssets, pos: usize, dst: &mut [f32]) -> Result<(), TtsError> {
@@ -371,6 +424,12 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken) -> Result<(), TtsError> {
         self.model.append_kv_pair_rows("dspark_draft", 0, pos, taps, m, cancel)
     }
+
+    fn outputs_prevalidated_finite(&self) -> bool {
+        // Every shard output in `run_visits` flows through `CompiledSubgraph::run_guarded`,
+        // which validates full-buffer IEEE-754 finiteness via ARM64 NEON `all_f32_finite`.
+        true
+    }
 }
 
 /// Prefill prefix and return `(backend, session)` ready for incremental `step_until` calls.
@@ -661,5 +720,81 @@ mod tests {
         assert_eq!(out.gdn_outs[0].as_ptr(), gdn_ptr);
         assert_eq!(out.gdn_traces[0].as_ptr(), trace_ptr);
         assert_eq!(out.eos_logits.as_ptr(), eos_ptr);
+        assert!(backend.outputs_prevalidated_finite());
+    }
+
+    #[test]
+    fn rms_norm_rows_matches_fp64_reference_across_widths() {
+        let mut seed = 0x1357_2468u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 6.0
+        };
+        for &w in &[1usize, 3, 4, 7, 15, LM_WIDTH] {
+            let rows = 3usize;
+            let src: Vec<f32> = (0..rows * w).map(|_| rnd()).collect();
+            let weight: Vec<f32> = (0..w).map(|_| rnd() * 0.25).collect();
+            let mut got = vec![0.0f32; rows * w];
+            rms_norm_rows(&src, &weight, &mut got).unwrap();
+            for (r, (x, y)) in src.chunks_exact(w).zip(got.chunks_exact(w)).enumerate() {
+                let mean_sq = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (w as f64);
+                let inv_rms = (mean_sq + 1e-6_f64).sqrt().recip();
+                for i in 0..w {
+                    let exp = ((x[i] as f64) * inv_rms * ((weight[i] as f64) + 1.0)) as f32;
+                    assert!((y[i] - exp).abs() <= 1e-5 + 1e-6 * exp.abs(), "w={w} r={r} i={i} got={} exp={exp}", y[i]);
+                }
+            }
+        }
+        assert!(rms_norm_rows(&[1.0, 2.0], &[0.0, 0.0, 0.0], &mut [0.0, 0.0]).is_err());
+    }
+
+    #[test]
+    fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
+        struct NanGdnSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo }
+        impl CompiledSubgraph for NanGdnSg {
+            fn subgraph_id(&self) -> &str { &self.id }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs {
+                    o.data.fill(0.0);
+                    if self.id == "music0" && o.name.to_str() == Ok("gdn_trace") {
+                        o.data[7] = f32::NAN;
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct NanGdnBe { health: Arc<AccelBackendHealth> }
+        impl AccelBackend for NanGdnBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(NanGdnSg { id: id.to_string(), health: self.health.clone(), info }))
+            }
+        }
+        let tmp = crate::TempTestDir::new("dsf_nan_guard");
+        let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x55; 16]);
+        let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
+        let cfg = AceConfig {
+            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            dit_seq: budget + 2 + frames, include_decoder: false, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+            tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+            dit_masked: true, front_split: true, flat_layout: true, model_fp: Some(fp),
+            dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+            short_dit: None,
+        };
+        write_dspark_audits(&tmp.0, &cfg, true);
+        let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+        let flash = Flash::from_backend(Arc::new(NanGdnBe { health: Arc::new(AccelBackendHealth::new()) }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+        flash.activate_npu().unwrap();
+        let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
+        assert!(backend.outputs_prevalidated_finite());
+        let ov = vec![None; backend.num_visits()];
+        let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+        assert!(backend.verify_block_into(0, &[0; DSPARK_BLOCK_SIZE], &ov, &mut out, &CancelToken::new()).is_err());
     }
 }
