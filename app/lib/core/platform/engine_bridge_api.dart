@@ -97,17 +97,21 @@ class EngineInitProgress {
     required this.stage,
     this.modelName = '',
     this.modality,
+    this.modalityUnknown = false,
   });
 
   final EngineInitStage stage;
   final String modelName;
   final ModelModality? modality;
+  final bool modalityUnknown;
 
   factory EngineInitProgress.fromMap(Map<dynamic, dynamic> map) {
+    final rawModality = (map['modality'] as String?)?.trim().toLowerCase();
     return EngineInitProgress(
       stage: EngineInitStage.fromWire(map['stage'] as String?),
       modelName: (map['modelName'] as String?)?.trim() ?? '',
-      modality: parseOptionalModality(map['modality']),
+      modality: parseOptionalModality(rawModality),
+      modalityUnknown: rawModality == 'unknown',
     );
   }
 }

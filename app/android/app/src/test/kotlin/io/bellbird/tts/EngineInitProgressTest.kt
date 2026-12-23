@@ -7,6 +7,7 @@ import io.bellbird.tts.engine.MonotonicInitEventGate
 import io.bellbird.tts.engine.cleanModelDisplayLabel
 import io.bellbird.tts.engine.isFirstRunLiteRtCompile
 import io.bellbird.tts.engine.markLiteRtCompileComplete
+import io.bellbird.tts.engine.resolveCandidateModality
 import io.bellbird.tts.engine.resolveSafeInitModelLabel
 import io.bellbird.tts.packaging.ACCEL_BACKEND_MANIFEST_NAME
 import io.bellbird.tts.packaging.ACCEL_STAGED_MANIFEST_NAME
@@ -274,5 +275,59 @@ class EngineInitProgressTest {
             root.deleteRecursively()
             outside.deleteRecursively()
         }
+    }
+
+    @Test
+    fun resolveCandidateModalityMatchesOnlyExactLastWinnerSourceKey() {
+        assertEquals(
+            "music",
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:ace-flash-v79:1",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:bellbird-ming-v79:1",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "private_files",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:ace-flash-v79:1",
+                lastWinnerKey = null,
+                lastUiModality = "music",
+            ),
+        )
+        assertEquals(
+            EngineInitProgress.MODALITY_UNKNOWN,
+            resolveCandidateModality(
+                candidateSourceKey = "bbpack:ace-flash-v79:1",
+                lastWinnerKey = "bbpack:ace-flash-v79:1",
+                lastUiModality = "video",
+            ),
+        )
+
+        val unknownProgress = EngineInitProgress(
+            stage = EngineInitProgress.STAGE_VERIFYING,
+            modelName = "",
+            modality = EngineInitProgress.MODALITY_UNKNOWN,
+        )
+        assertEquals(
+            mapOf("stage" to "verifying", "modelName" to "", "modality" to "unknown"),
+            unknownProgress.toMap(),
+        )
     }
 }

@@ -107,15 +107,10 @@ class HomePlaybackController extends ChangeNotifier {
   bool get loading => _loading;
   bool get showWaitHint => _showWaitHint;
   EngineInitProgress? get initProgress => _initProgress;
-  bool get _hasStartupMismatch {
-    final liveModality = _initProgress?.modality;
-    if (liveModality != null && _startupSnapshot?.lastModality != liveModality) {
-      return true;
-    }
-    final liveName = _initProgress?.modelName.trim() ?? '';
-    final cachedName = _startupSnapshot?.modelLabel?.trim() ?? '';
-    return liveName.isNotEmpty && cachedName.isNotEmpty && liveName != cachedName;
-  }
+  bool get _hasStartupMismatch =>
+      (_initProgress?.modalityUnknown ?? false) ||
+      (_initProgress?.modality != null &&
+          _startupSnapshot?.lastModality != _initProgress!.modality);
 
   ModelModality? get startupModality => _hasStartupMismatch
       ? _initProgress?.modality

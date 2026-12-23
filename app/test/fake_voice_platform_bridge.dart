@@ -380,9 +380,15 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     EngineInitStage stage, {
     String modelName = '',
     ModelModality? modality,
+    bool modalityUnknown = false,
   }) {
     engineInitController.add(
-      EngineInitProgress(stage: stage, modelName: modelName, modality: modality),
+      EngineInitProgress(
+        stage: stage,
+        modelName: modelName,
+        modality: modality,
+        modalityUnknown: modalityUnknown,
+      ),
     );
   }
 

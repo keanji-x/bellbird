@@ -439,6 +439,17 @@ void main() {
       isNull,
     );
     expect(
+      EngineInitProgress.fromMap({'stage': 'ready'}).modalityUnknown,
+      isFalse,
+    );
+    final unknownModality = EngineInitProgress.fromMap({
+      'stage': 'verifying',
+      'modelName': '',
+      'modality': 'unknown',
+    });
+    expect(unknownModality.modality, isNull);
+    expect(unknownModality.modalityUnknown, isTrue);
+    expect(
       EngineInitProgress.fromMap({'stage': 'ready'}).stage,
       EngineInitStage.ready,
     );
@@ -930,7 +941,7 @@ void main() {
   );
 
   testWidgets(
-    'Pre-ready candidate model switch (empty modality) resets stale icon and palette to neutral waveform',
+    'Source-key candidate modality preserves same pack despite label mismatch and clears stale icon/palette on unknown anonymous model',
     (tester) async {
       _setZhLocale(tester);
 
@@ -959,29 +970,34 @@ void main() {
         MorandiPalette.lilacSmoke.key,
       );
 
-      // Same model name without modality preserves cached music icon & palette.
+      // 1. Same official pack (different display label vs pack ID) with exact modality='music':
+      //    must NOT be misclassified as a model swap.
       bridge.emitEngineInitProgress(
         EngineInitStage.verifying,
-        modelName: 'ACE Flash',
+        modelName: 'ace-flash-v79',
+        modality: ModelModality.music,
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+      expect(find.text('ace-flash-v79'), findsOneWidget);
       expect(
         tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
         MorandiPalette.lilacSmoke.key,
       );
 
-      // Real Android pre-ready sequence: different modelName with modality=null.
+      // 2. Fallback to anonymous imported .qtts (modelName='', modality='unknown'):
+      //    must immediately reset to neutral waveform icon, defaultSurface, and no stale label.
       bridge.emitEngineInitProgress(
         EngineInitStage.verifying,
-        modelName: 'bellbird-ming-v79',
+        modelName: '',
+        modalityUnknown: true,
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('boot_modality_icon_music')), findsNothing);
       expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
       expect(find.byKey(const Key('header_modality_icon_unknown')), findsOneWidget);
       expect(find.text('ACE Flash'), findsNothing);
-      expect(find.text('bellbird-ming-v79'), findsOneWidget);
+      expect(find.text('ace-flash-v79'), findsNothing);
       expect(
         tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
         MorandiPalette.defaultSurface.key,

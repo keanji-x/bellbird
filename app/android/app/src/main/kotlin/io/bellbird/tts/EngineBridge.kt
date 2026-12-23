@@ -38,6 +38,7 @@ import io.bellbird.tts.engine.isFirstRunLiteRtCompile
 import io.bellbird.tts.engine.markLiteRtCompileComplete
 import io.bellbird.tts.engine.prioritizeExplicitLocalModel
 import io.bellbird.tts.engine.prioritizeLastWinner
+import io.bellbird.tts.engine.resolveCandidateModality
 import io.bellbird.tts.engine.tryInitializeOrderedModelSources
 import io.bellbird.tts.packaging.BbpackInstaller
 import io.bellbird.tts.packaging.DeviceModelGuide
@@ -373,11 +374,16 @@ object EngineBridge {
         modelName: String = "",
         modality: String = "",
     ) {
+        val wireModality = if (modality == EngineInitProgress.MODALITY_UNKNOWN) {
+            EngineInitProgress.MODALITY_UNKNOWN
+        } else {
+            VoicePreferences.normalizeUiModality(modality).orEmpty()
+        }
         initProgressBus.emit(
             EngineInitProgress(
                 stage = stage,
                 modelName = cleanModelDisplayLabel(modelName),
-                modality = VoicePreferences.normalizeUiModality(modality).orEmpty(),
+                modality = wireModality,
             ),
         )
     }
@@ -1067,6 +1073,8 @@ object EngineBridge {
             sourceKey = "external_files",
         )
 
+        val lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx)
+        val lastUiModality = VoicePreferences.getLastUiAppearance(appCtx).modality
         val baseOrderedSources = prioritizeLastWinner(
             sources = buildOrderedModelSources(
                 localApk = localApkSource,
@@ -1074,7 +1082,7 @@ object EngineBridge {
                 externalFilesDir = externalSource,
                 privateBbpacks = bbpackSources,
             ),
-            lastWinnerKey = VoicePreferences.getLastModelSourceKey(appCtx),
+            lastWinnerKey = lastWinnerKey,
         )
         val orderedSources = prioritizeExplicitLocalModel(baseOrderedSources, preferredLocal)
 
@@ -1142,6 +1150,7 @@ object EngineBridge {
                 emitInitProgress(
                     EngineInitProgress.STAGE_VERIFYING,
                     EngineAccelCoordinator.displayModelLabel(source),
+                    resolveCandidateModality(source.sourceKey, lastWinnerKey, lastUiModality),
                 )
                 val bbPack = (source.payload as? ModelSourcePayload.BbpackPayload)?.installed
                 val packCode = bbPack?.manifest?.minAppVersionCode?.takeIf { it > 0L }
@@ -1213,6 +1222,7 @@ object EngineBridge {
                 emitInitProgress(
                     initStage,
                     EngineAccelCoordinator.displayModelLabel(source, modelName),
+                    resolveCandidateModality(source.sourceKey, lastWinnerKey, lastUiModality),
                 )
                 when (val payload = source.payload) {
                     is ModelSourcePayload.AssetPayload -> {
