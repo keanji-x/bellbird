@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/tts_reading/home_playback_controller.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/core/design/braun_speaker_grille.dart';
 
@@ -99,13 +100,13 @@ void main() {
     });
   }
 
-  testWidgets('Settings cancels queued preview before hydration', (
+  testWidgets('Settings remains reachable during cold boot without showing play button', (
     tester,
   ) async {
     final ready = Completer<void>();
     final fake = FakeVoicePlatformBridge(initialization: ready.future);
     await _mount(tester, fake);
-    await _toggle(tester);
+    expect(find.byKey(const Key('play_pause_btn')), findsNothing);
     await tester.tap(find.byKey(const Key('system_settings_btn')));
     await tester.pump();
     ready.complete();
@@ -188,7 +189,7 @@ void main() {
   );
 
   testWidgets(
-    'One queued tap starts only after hydration with the saved voice at natural speed',
+    'Boot stage hides fake transport controls, then ready hydrates saved voice at natural speed',
     (tester) async {
       final ready = Completer<void>();
       final fake = FakeVoicePlatformBridge(
@@ -199,23 +200,19 @@ void main() {
       );
       await _mount(tester, fake);
       expect(find.byKey(const Key('speed_cycle_btn')), findsNothing);
-      expect(find.byKey(const Key('excerpt_editor_trigger')), findsOneWidget);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
+      expect(find.byKey(const Key('excerpt_editor_trigger')), findsNothing);
       expect(fake.starts, 0);
-      await _toggle(tester);
-      expect(fake.starts, 0);
-      expect(find.byKey(const Key('queued_playback_hint')), findsOneWidget);
-      expect(find.text('引擎就绪后将自动开始朗读…'), findsOneWidget);
-      await tester.pump(const Duration(milliseconds: 400));
-      expect(find.text('正在准备声音'), findsNothing);
-      expect(find.byKey(const Key('queued_playback_hint')), findsOneWidget);
       ready.complete();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('excerpt_editor_trigger')), findsOneWidget);
+      await _toggle(tester);
       await tester.pump();
-      expect(find.byKey(const Key('queued_playback_hint')), findsNothing);
       expect(fake.starts, 1);
       expect(fake.lastPreviewVoiceId, 'speaker_calm');
       expect(fake.lastPreviewRate, 1.0);
       expect(_grillePlaying(tester), isFalse);
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 550));
       expect(find.text('正在准备声音'), findsOneWidget);
       fake.emit();
       await tester.pump();
@@ -226,19 +223,21 @@ void main() {
     },
   );
 
-  testWidgets('Cancel during initialization discards the queued request', (
+  testWidgets('Controller discards a queued request cancelled before hydration', (
     tester,
   ) async {
     final ready = Completer<void>();
     final fake = FakeVoicePlatformBridge(initialization: ready.future);
-    await _mount(tester, fake);
-    await _toggle(tester);
-    await _toggle(tester);
+    final ctrl = HomePlaybackController(bridge: fake, roleApi: null);
+    addTearDown(ctrl.dispose);
+    unawaited(ctrl.togglePlayPause());
+    expect(ctrl.phase, PreviewPhase.queued);
+    await ctrl.togglePlayPause();
     ready.complete();
+    await ctrl.voiceLoad;
     await tester.pumpAndSettle();
     expect(fake.starts, 0);
-    expect(find.byType(CircularProgressIndicator), findsNothing);
-    expect(find.text('重试'), findsNothing);
+    expect(ctrl.phase, PreviewPhase.ready);
   });
 
   testWidgets(

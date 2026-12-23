@@ -416,6 +416,67 @@ class VoicePreferencesTest {
     }
 
     @Test
+    fun lastUiModalityAndModelLabel_persistNormalizeAndRejectUnsafePaths() {
+        val prefs = InMemorySharedPreferences()
+        assertNull(VoicePreferences.getLastUiModality(prefs))
+        assertNull(VoicePreferences.getLastUiModelLabel(prefs))
+
+        // Persist valid music modality & safe short model label.
+        VoicePreferences.saveLastUiAppearance(
+            sharedPrefs = prefs,
+            paletteKey = "slate_mist",
+            title = "深夜钢琴 · Lo-Fi",
+            modality = "  MUSIC  ",
+            modelLabel = "  ACE Flash  ",
+        )
+        assertEquals("music", VoicePreferences.getLastUiModality(prefs))
+        assertEquals("ACE Flash", VoicePreferences.getLastUiModelLabel(prefs))
+
+        // Legacy 3-arg save must NOT clobber persisted modality or model label.
+        VoicePreferences.saveLastUiAppearance(prefs, "sage_ash", "自然")
+        assertEquals("sage_ash", VoicePreferences.getLastUiPalette(prefs))
+        assertEquals("自然", VoicePreferences.getLastUiTitle(prefs))
+        assertEquals("music", VoicePreferences.getLastUiModality(prefs))
+        assertEquals("ACE Flash", VoicePreferences.getLastUiModelLabel(prefs))
+
+        // Explicitly invalid modality clears stored value; unsafe paths/filenames are rejected.
+        VoicePreferences.saveLastUiModality(prefs, "video", "/data/user/0/io.bellbird.tts/model.qtts")
+        assertNull(VoicePreferences.getLastUiModality(prefs))
+        assertNull(VoicePreferences.getLastUiModelLabel(prefs))
+
+        VoicePreferences.saveLastUiModality(prefs, "tts", "C:\\models\\private.qtts")
+        assertEquals("tts", VoicePreferences.getLastUiModality(prefs))
+        assertNull(VoicePreferences.getLastUiModelLabel(prefs))
+
+        VoicePreferences.saveLastUiModality(prefs, "tts", "custom_private_voice.qtts")
+        assertNull(VoicePreferences.getLastUiModelLabel(prefs))
+
+        VoicePreferences.saveLastUiModality(prefs, "tts", "pack.bbpack")
+        assertNull(VoicePreferences.getLastUiModelLabel(prefs))
+
+        VoicePreferences.saveLastUiModality(prefs, "tts", "../secret")
+        assertNull(VoicePreferences.getLastUiModelLabel(prefs))
+
+        // Truncates safe label to MAX_DISPLAY_NAME_CHARS code points.
+        val longSafe = "M".repeat(40)
+        VoicePreferences.saveLastUiModality(prefs, "tts", longSafe)
+        assertEquals("M".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS), VoicePreferences.getLastUiModelLabel(prefs))
+
+        // Explicit updateModality=false leaves modality untouched.
+        VoicePreferences.saveLastUiAppearance(
+            sharedPrefs = prefs,
+            paletteKey = "lilac_smoke",
+            title = "雨夜爵士",
+            modality = "music",
+            modelLabel = null,
+            updateModality = false,
+            updateModelLabel = false,
+        )
+        assertEquals("tts", VoicePreferences.getLastUiModality(prefs))
+        assertEquals("M".repeat(VoicePreferences.MAX_DISPLAY_NAME_CHARS), VoicePreferences.getLastUiModelLabel(prefs))
+    }
+
+    @Test
     fun legacyPreferencesJson_toleratesOverflowIntsAndDepthUpTo32WhileStrictDefaultRejectsThem() {
         val deepNested = "{\"x\":".repeat(20) + "1" + "}".repeat(20)
         val mixedBenchmarks = """

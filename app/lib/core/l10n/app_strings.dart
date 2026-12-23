@@ -498,6 +498,8 @@ class AppStrings {
   String get benchmarkFailedError => _l10n.benchmarkFailedError;
   String get preparingVoice => _l10n.preparingVoice;
   String get engineLoadingBadge => _l10n.engineLoadingBadge;
+  String get engineCalibrationBadge => _l10n.engineCalibrationBadge;
+  String get bootSwitchModelAction => _l10n.bootSwitchModelAction;
   String get engineStepVerify => _l10n.engineStepVerify;
   String get engineStepLoad => _l10n.engineStepLoad;
   String get engineStepReady => _l10n.engineStepReady;

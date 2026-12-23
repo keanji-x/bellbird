@@ -4,9 +4,22 @@ import 'dart:ui' show PlatformDispatcher;
 import 'package:flutter/services.dart';
 
 import '../../features/tts_reading/reading_setup.dart';
+import '../capabilities/model_capabilities.dart';
 import '../l10n/app_strings.dart';
 import 'bellbird_channels.dart';
 import 'voice_models.dart';
+
+/// Parses an optional modality wire string strictly (`'tts'` / `'music'`).
+/// Returns `null` for missing or unknown values so cold-start UI can render
+/// a neutral icon instead of assuming TTS.
+ModelModality? parseOptionalModality(Object? raw) {
+  final normalized = (raw as String?)?.trim().toLowerCase();
+  return switch (normalized) {
+    'tts' => ModelModality.tts,
+    'music' => ModelModality.music,
+    _ => null,
+  };
+}
 
 /// Fast, model-agnostic local startup snapshot read without blocking on native
 /// engine initialization (`initLock`). Never caches hardware acceleration (`htpActive`).
@@ -16,12 +29,16 @@ class StartupSnapshot {
     this.readingSetup = const ReadingSetup(),
     this.paletteKey,
     this.title,
+    this.lastModality,
+    this.modelLabel,
   });
 
   final String appLanguage;
   final ReadingSetup readingSetup;
   final String? paletteKey;
   final String? title;
+  final ModelModality? lastModality;
+  final String? modelLabel;
 
   factory StartupSnapshot.fromMap(Map<dynamic, dynamic> map) {
     final setupMap = map['readingSetup'];
@@ -34,11 +51,16 @@ class StartupSnapshot {
         : const ReadingSetup();
     final rawKey = (map['paletteKey'] as String?)?.trim();
     final rawTitle = (map['title'] as String?)?.trim();
+    final rawModelLabel = (map['modelLabel'] as String?)?.trim();
     return StartupSnapshot(
       appLanguage: (map['appLanguage'] as String?) ?? 'system',
       readingSetup: setup,
       paletteKey: (rawKey != null && rawKey.isNotEmpty) ? rawKey : null,
       title: (rawTitle != null && rawTitle.isNotEmpty) ? rawTitle : null,
+      lastModality: parseOptionalModality(map['modality']),
+      modelLabel: (rawModelLabel != null && rawModelLabel.isNotEmpty)
+          ? rawModelLabel
+          : null,
     );
   }
 }
@@ -74,15 +96,18 @@ class EngineInitProgress {
   const EngineInitProgress({
     required this.stage,
     this.modelName = '',
+    this.modality,
   });
 
   final EngineInitStage stage;
   final String modelName;
+  final ModelModality? modality;
 
   factory EngineInitProgress.fromMap(Map<dynamic, dynamic> map) {
     return EngineInitProgress(
       stage: EngineInitStage.fromWire(map['stage'] as String?),
       modelName: (map['modelName'] as String?)?.trim() ?? '',
+      modality: parseOptionalModality(map['modality']),
     );
   }
 }
@@ -93,6 +118,8 @@ abstract class EngineBridgeApi {
   Future<void> saveUiAppearance({
     required String paletteKey,
     required String title,
+    String? modality,
+    String? modelLabel,
   });
   Future<EngineStatus> getEngineStatus();
   Future<EngineStatus> retryAfterCrashLoop();
@@ -156,11 +183,15 @@ class AndroidEngineBridge implements EngineBridgeApi {
   Future<void> saveUiAppearance({
     required String paletteKey,
     required String title,
+    String? modality,
+    String? modelLabel,
   }) async {
     try {
       await _channel.invokeMethod<void>('saveUiAppearance', {
         'paletteKey': paletteKey,
         'title': title,
+        'modality': ?modality,
+        'modelLabel': ?modelLabel,
       });
     } on Exception {
       // Best-effort UI hint persistence.

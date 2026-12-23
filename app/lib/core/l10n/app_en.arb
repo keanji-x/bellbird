@@ -243,6 +243,8 @@
   "benchmarkFailedError": "Benchmark failed. Please try again.",
   "preparingVoice": "Preparing voice",
   "engineLoadingBadge": "Loading",
+  "engineCalibrationBadge": "Calibrating",
+  "bootSwitchModelAction": "Switch model",
   "engineStepVerify": "Verify",
   "engineStepLoad": "Load",
   "engineStepReady": "Ready",

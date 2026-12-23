@@ -173,6 +173,8 @@
   "benchmarkFailedError": "测试失败，请重试。",
   "preparingVoice": "正在准备声音",
   "engineLoadingBadge": "装载中",
+  "engineCalibrationBadge": "校准中",
+  "bootSwitchModelAction": "切换其他模型",
   "engineStepVerify": "校验模型",
   "engineStepLoad": "装载引擎",
   "engineStepReady": "就绪",

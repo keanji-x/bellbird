@@ -365,13 +365,12 @@ void main() {
     await showPlayer('slow', slow);
     await advance();
     await snapshot('01_initializing');
+    init.complete();
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('play_pause_btn')));
     await advance();
-    expect(find.text('引擎就绪后将自动开始朗读…'), findsOneWidget);
-    await snapshot('02_prep');
-    init.complete();
-    await advance();
     expect(find.text('正在准备声音'), findsOneWidget);
+    await snapshot('02_prep');
     await snapshot('03_generating');
     slow.emit(failed: true);
     await tester.pumpAndSettle();

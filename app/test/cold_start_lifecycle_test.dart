@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:bellbird/main.dart';
+import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/features/voice_studio/role_api.dart';
@@ -98,14 +99,16 @@ void main() {
       await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
       await tester.pump();
 
-      // Stage 1 (First frame during ensureInitialized):
-      // Neutral Slate Mist shell, no Dusty Rose pink, no legacy fake voice, no NPU/CPU badge.
+      // Stage 1 (First frame during ensureInitialized, 0–280ms quiet window):
+      // Neutral Slate Mist shell, zero ReadingWindow/placeholder title, zero fake play button, no NPU/CPU badge.
       final headerLoading = tester.widget<VoiceHeader>(
         find.byType(VoiceHeader),
       );
       expect(headerLoading.palette.key, MorandiPalette.defaultSurface.key);
       expect(headerLoading.htpActive, isNull);
-      expect(find.text('Bellbird'), findsOneWidget);
+      expect(find.byType(ReadingWindow), findsNothing);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
+      expect(find.text('Bellbird'), findsNothing);
       expect(find.text('温润女播音'), findsNothing);
       expect(find.byKey(const Key('header_backend_badge')), findsNothing);
       expect(find.text('NPU'), findsNothing);
@@ -128,9 +131,10 @@ void main() {
       expect(find.byKey(const Key('header_create_role_btn')), findsOneWidget);
       // Capability-driven: style-control model never needed redundant listVoices().
       expect(bridge.listVoicesCalls, 0);
-      // Persisted neutral appearance hint for next cold start.
+      // Persisted neutral appearance hint (including modality) for next cold start.
       expect(bridge.cachedPaletteKey, MorandiPalette.slateMist.key);
       expect(bridge.cachedTitle, '标准自然');
+      expect(bridge.cachedModality, 'tts');
 
       // Stage 3 (First playback + runtime HTP fallback to CPU via event stream):
       await tester.tap(find.byKey(const Key('play_pause_btn')));
@@ -196,17 +200,25 @@ void main() {
       await tester.pump();
       await tester.pump();
 
-      // Still loading engine, yet palette, title, and English passage already match!
-      final headerStage1 = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
-      expect(headerStage1.palette.key, MorandiPalette.lilacSmoke.key);
+      // Still in 0–280ms quiet window: palette is restored, zero text/reading window flashes.
+      final headerQuiet = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
+      expect(headerQuiet.palette.key, MorandiPalette.lilacSmoke.key);
       expect(
-        headerStage1.palette.surfaceTop,
+        headerQuiet.palette.surfaceTop,
         MorandiPalette.lilacSmoke.surfaceTop,
       );
-      expect(headerStage1.htpActive, isNull);
-      expect(find.text('Calm & Deep'), findsOneWidget);
-      expect(find.text('Across the quiet harbor at dawn,'), findsOneWidget);
+      expect(headerQuiet.htpActive, isNull);
+      expect(find.byType(ReadingWindow), findsNothing);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
+      expect(find.text('Calm & Deep'), findsNothing);
       expect(find.text('NPU'), findsNothing);
+
+      // Past 280ms: boot stage fades in with cached title & calibration scale (still zero ReadingWindow).
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(find.text('Calm & Deep'), findsOneWidget);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
+      expect(find.byType(ReadingWindow), findsNothing);
 
       nativeInit.complete();
       await tester.pumpAndSettle();
@@ -215,6 +227,7 @@ void main() {
       expect(headerStage2.palette.key, MorandiPalette.lilacSmoke.key);
       expect(headerStage2.htpActive, isTrue);
       expect(find.text('Calm & Deep'), findsOneWidget);
+      expect(find.text('Across the quiet harbor at dawn,'), findsOneWidget);
       expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
       expect(find.text('NPU'), findsNothing);
     },
@@ -350,6 +363,8 @@ void main() {
             },
             'paletteKey': 'sage_ash',
             'title': 'Ágil',
+            'modality': 'music',
+            'modelLabel': 'ACE Flash',
           };
         }
         if (call.method == 'getEngineStatus') {
@@ -368,6 +383,8 @@ void main() {
       expect(snap.readingSetup.enabled, isTrue);
       expect(snap.paletteKey, 'sage_ash');
       expect(snap.title, 'Ágil');
+      expect(snap.lastModality, ModelModality.music);
+      expect(snap.modelLabel, 'ACE Flash');
 
       final status = await bridge.getEngineStatus();
       expect(status.ready, isTrue);
@@ -385,9 +402,11 @@ void main() {
     final verifying = EngineInitProgress.fromMap({
       'stage': 'verifying',
       'modelName': '  bellbird-ming-v79  ',
+      'modality': 'tts',
     });
     expect(verifying.stage, EngineInitStage.verifying);
     expect(verifying.modelName, 'bellbird-ming-v79');
+    expect(verifying.modality, ModelModality.tts);
     expect(
       EngineInitProgress.fromMap({'stage': 'loading_engine'}).stage,
       EngineInitStage.loadingEngine,
@@ -395,9 +414,15 @@ void main() {
     final compiling = EngineInitProgress.fromMap({
       'stage': 'compiling_npu',
       'modelName': 'bellbird-ming-litert-npu',
+      'modality': 'music',
     });
     expect(compiling.stage, EngineInitStage.compilingNpu);
     expect(compiling.modelName, 'bellbird-ming-litert-npu');
+    expect(compiling.modality, ModelModality.music);
+    expect(
+      EngineInitProgress.fromMap({'stage': 'ready'}).modality,
+      isNull,
+    );
     expect(
       EngineInitProgress.fromMap({'stage': 'ready'}).stage,
       EngineInitStage.ready,
@@ -417,7 +442,7 @@ void main() {
   });
 
   testWidgets(
-    'Fast cold start (<300ms) never flickers loading stepper or loading badge',
+    'Fast cold start (<280ms) never flickers calibration scale, loading badge, or ReadingWindow',
     (tester) async {
       tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
       tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
@@ -436,28 +461,27 @@ void main() {
       await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
       await tester.pump(const Duration(milliseconds: 250));
 
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
       expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
       expect(find.byKey(const Key('header_loading_badge')), findsNothing);
-      final opacity = tester.widget<AnimatedOpacity>(
-        find.ancestor(
-          of: find.byType(ReadingWindow),
-          matching: find.byType(AnimatedOpacity),
-        ),
-      );
-      expect(opacity.opacity, 1.0);
+      expect(find.byKey(const Key('boot_switch_model_btn')), findsNothing);
+      expect(find.byType(ReadingWindow), findsNothing);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
 
       nativeInit.complete();
       await tester.pumpAndSettle();
 
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
       expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
       expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+      expect(find.byType(ReadingWindow), findsOneWidget);
       expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
       expect(find.text('NPU'), findsNothing);
     },
   );
 
   testWidgets(
-    'Slow cold start (>=300ms) shows loading badge, dims reader to 0.45, advances stepper stages, and clears on ready',
+    'Slow cold start (>=280ms) shows Braun calibration scale, never renders ReadingWindow, advances stages, and clears on ready',
     (tester) async {
       tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
       tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
@@ -482,77 +506,176 @@ void main() {
       await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
       await tester.pump();
 
-      // Emit discovering before the 300ms anti-flicker window elapses.
+      // Emit discovering before the 280ms anti-flicker window elapses.
       bridge.emitEngineInitProgress(EngineInitStage.discovering);
-      await tester.pump(const Duration(milliseconds: 299));
+      await tester.pump(const Duration(milliseconds: 279));
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
       expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
       expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+      expect(find.byType(ReadingWindow), findsNothing);
 
-      // Cross 300ms threshold.
+      // Cross 280ms threshold.
       await tester.pump(const Duration(milliseconds: 1));
+      await tester.pump(const Duration(milliseconds: 240));
+      expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
       expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
       expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
-      expect(find.text('装载中'), findsOneWidget);
+      expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
+      expect(find.byKey(const Key('boot_switch_model_btn')), findsOneWidget);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
+      expect(find.byType(ReadingWindow), findsNothing);
+      expect(find.text('校准中'), findsOneWidget);
       expect(find.text('正在扫描本地模型…'), findsOneWidget);
+      expect(find.text('校准中 · 14%'), findsOneWidget);
 
-      final dimmed = tester.widget<AnimatedOpacity>(
-        find.ancestor(
-          of: find.byType(ReadingWindow),
-          matching: find.byType(AnimatedOpacity),
-        ),
-      );
-      expect(dimmed.opacity, 0.45);
-
-      // Advance to verifying.
+      // Advance to verifying (with TTS modality hint).
       bridge.emitEngineInitProgress(
         EngineInitStage.verifying,
         modelName: 'bellbird-ming-v79',
+        modality: ModelModality.tts,
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('boot_modality_icon_tts')), findsOneWidget);
+      expect(find.text('校准中 · 34%'), findsOneWidget);
       expect(find.text('正在校验模型…（bellbird-ming-v79）'), findsOneWidget);
 
       // Advance to loading_engine.
       bridge.emitEngineInitProgress(
         EngineInitStage.loadingEngine,
         modelName: 'bellbird-ming-v79',
+        modality: ModelModality.tts,
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.text('校准中 · 64%'), findsOneWidget);
       expect(find.text('正在装载模型引擎…（bellbird-ming-v79）'), findsOneWidget);
 
       // Advance to compiling_npu (first-run LiteRT compilation).
       bridge.emitEngineInitProgress(
         EngineInitStage.compilingNpu,
         modelName: 'bellbird-ming-litert-npu',
+        modality: ModelModality.tts,
       );
-      await tester.pump();
+      await tester.pumpAndSettle();
+      expect(find.text('校准中 · 62%'), findsOneWidget);
       expect(
         find.text('正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（bellbird-ming-litert-npu）'),
         findsOneWidget,
       );
       expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
-      final stillDimmed = tester.widget<AnimatedOpacity>(
-        find.ancestor(
-          of: find.byType(ReadingWindow),
-          matching: find.byType(AnimatedOpacity),
-        ),
-      );
-      expect(stillDimmed.opacity, 0.45);
+      expect(find.byType(ReadingWindow), findsNothing);
 
-      // Complete initialization and verify all loading chrome clears cleanly.
+      // Complete initialization and verify cross-fade into TTS workspace.
       nativeInit.complete();
       await tester.pumpAndSettle();
 
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
       expect(find.byKey(const Key('engine_loading_stepper')), findsNothing);
       expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+      expect(find.byType(ReadingWindow), findsOneWidget);
       expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
       expect(find.text('NPU'), findsNothing);
-      final restored = tester.widget<AnimatedOpacity>(
-        find.ancestor(
-          of: find.byType(ReadingWindow),
-          matching: find.byType(AnimatedOpacity),
+    },
+  );
+
+  testWidgets(
+    'Music cold start shows music icon and calibration scale with zero ReadingWindow, and persists music appearance on ready',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final nativeInit = Completer<void>();
+      final bridge = FakeVoicePlatformBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+        cachedModality: 'music',
+        cachedModelLabel: 'ACE Flash',
+        cachedPaletteKey: MorandiPalette.slateMist.key,
+        cachedTitle: '深夜钢琴 · Lo-Fi',
+        engineStatus: const EngineStatus(
+          ready: true,
+          modality: 'music',
+          modelName: 'ace_flash.qtts',
+          modelSourceKey: 'bbpack:ace-flash-v79:1',
+          htpActive: true,
+        ),
+        voices: const [],
+      );
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge));
+      await tester.pump(const Duration(milliseconds: 280));
+      await tester.pump(const Duration(milliseconds: 240));
+
+      expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
+      expect(find.byKey(const Key('header_modality_icon_music')), findsOneWidget);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
+      expect(find.text('ACE Flash'), findsOneWidget);
+      expect(find.text('深夜钢琴 · Lo-Fi'), findsOneWidget);
+      expect(find.byType(ReadingWindow), findsNothing);
+      expect(find.byKey(const Key('play_pause_btn')), findsNothing);
+
+      nativeInit.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('boot_calibration_scale')), findsNothing);
+      expect(find.byType(ReadingWindow), findsNothing);
+      expect(bridge.cachedModality, 'music');
+      expect(bridge.cachedPaletteKey, isNotNull);
+      expect(bridge.cachedTitle, isNotEmpty);
+      expect(bridge.saveUiAppearanceCalls, greaterThan(0));
+    },
+  );
+
+  testWidgets(
+    'Boot footer switch model link meets 48dp touch target, navigates to ModelSelectionPage, and handles disableAnimations',
+    (tester) async {
+      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+      addTearDown(() {
+        tester.platformDispatcher.clearLocalesTestValue();
+        tester.platformDispatcher.clearLocaleTestValue();
+      });
+
+      final nativeInit = Completer<void>();
+      final bridge = FakeVoicePlatformBridge(
+        initialization: nativeInit.future,
+        autoPlay: false,
+        cachedModality: 'tts',
+      );
+
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(360, 720),
+            disableAnimations: true,
+          ),
+          child: BellbirdApp(bridge: bridge),
         ),
       );
-      expect(restored.opacity, 1.0);
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final btn = find.byKey(const Key('boot_switch_model_btn'));
+      expect(btn, findsOneWidget);
+      expect(tester.getSize(btn).height, greaterThanOrEqualTo(48.0));
+
+      // Stage changes snap immediately under disableAnimations without exceptions.
+      bridge.emitEngineInitProgress(
+        EngineInitStage.loadingEngine,
+        modelName: 'bellbird-ming-v79',
+      );
+      await tester.pump();
+      expect(find.text('校准中 · 64%'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(btn);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('model_selection_page')), findsOneWidget);
+
+      nativeInit.complete();
+      await tester.pumpAndSettle();
     },
   );
 

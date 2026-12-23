@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
 import 'package:bellbird/features/diagnostics/model_benchmark.dart';
 import 'package:bellbird/features/models/model_guide_info.dart';
@@ -48,6 +49,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     this.voices,
     this.cachedPaletteKey,
     this.cachedTitle,
+    this.cachedModality,
+    this.cachedModelLabel,
     this.engineStatus = const EngineStatus(
       ready: true,
       modelName: 'model.qtts',
@@ -80,6 +83,9 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String appLanguage;
   String? cachedPaletteKey;
   String? cachedTitle;
+  String? cachedModality;
+  String? cachedModelLabel;
+  int saveUiAppearanceCalls = 0;
   List<VoiceItem>? voices;
   EngineStatus engineStatus;
   DeviceModelGuideInfo deviceModelGuideInfo;
@@ -151,15 +157,22 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     ),
     paletteKey: cachedPaletteKey,
     title: cachedTitle,
+    lastModality: parseOptionalModality(cachedModality),
+    modelLabel: cachedModelLabel,
   );
 
   @override
   Future<void> saveUiAppearance({
     required String paletteKey,
     required String title,
+    String? modality,
+    String? modelLabel,
   }) async {
+    saveUiAppearanceCalls++;
     cachedPaletteKey = paletteKey;
     cachedTitle = title;
+    if (modality != null) cachedModality = modality;
+    if (modelLabel != null) cachedModelLabel = modelLabel;
   }
 
   @override
@@ -363,9 +376,13 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Stream<ModelDownloadProgress> get modelDownloadEvents =>
       downloadProgressController.stream;
 
-  void emitEngineInitProgress(EngineInitStage stage, {String modelName = ''}) {
+  void emitEngineInitProgress(
+    EngineInitStage stage, {
+    String modelName = '',
+    ModelModality? modality,
+  }) {
     engineInitController.add(
-      EngineInitProgress(stage: stage, modelName: modelName),
+      EngineInitProgress(stage: stage, modelName: modelName, modality: modality),
     );
   }
 

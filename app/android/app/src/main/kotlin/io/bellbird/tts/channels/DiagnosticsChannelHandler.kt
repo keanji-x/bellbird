@@ -169,14 +169,22 @@ internal class DiagnosticsChannelHandler(
                         "readingSetup" to readingSetupMap(),
                         "paletteKey" to VoicePreferences.getLastUiPalette(appContext),
                         "title" to VoicePreferences.getLastUiTitle(appContext),
+                        "modality" to VoicePreferences.getLastUiModality(appContext),
+                        "modelLabel" to VoicePreferences.getLastUiModelLabel(appContext),
                     ),
                 )
             }
             "saveUiAppearance" -> {
+                val hasModality = call.hasArgument("modality")
+                val hasModelLabel = call.hasArgument("modelLabel")
                 VoicePreferences.saveLastUiAppearance(
                     appContext,
                     paletteKey = call.argument<String>("paletteKey"),
                     title = call.argument<String>("title"),
+                    modality = if (hasModality) call.argument<String>("modality") else null,
+                    modelLabel = if (hasModelLabel) call.argument<String>("modelLabel") else null,
+                    updateModality = hasModality,
+                    updateModelLabel = hasModelLabel,
                 )
                 result.success(null)
             }

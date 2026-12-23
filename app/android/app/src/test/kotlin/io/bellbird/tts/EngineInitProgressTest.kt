@@ -38,7 +38,7 @@ class EngineInitProgressTest {
         assertEquals(expected, seen)
         assertEquals(expected.last(), bus.latest)
         assertEquals(
-            mapOf("stage" to "ready", "modelName" to "bellbird-ming-v79"),
+            mapOf("stage" to "ready", "modelName" to "bellbird-ming-v79", "modality" to ""),
             bus.latest?.toMap(),
         )
         unsubscribe()
@@ -180,8 +180,31 @@ class EngineInitProgressTest {
             cleanModelDisplayLabel("bellbird-ming-litert-npu"),
         )
         assertEquals(
-            mapOf("stage" to "compiling_npu", "modelName" to "bellbird-ming-litert-npu"),
+            mapOf("stage" to "compiling_npu", "modelName" to "bellbird-ming-litert-npu", "modality" to ""),
             progress.toMap(),
+        )
+    }
+
+    @Test
+    fun toMapIncludesModalityWhenReported() {
+        val musicReady = EngineInitProgress(
+            stage = EngineInitProgress.STAGE_READY,
+            modelName = "ace-flash",
+            modality = "music",
+        )
+        assertEquals(
+            mapOf("stage" to "ready", "modelName" to "ace-flash", "modality" to "music"),
+            musicReady.toMap(),
+        )
+
+        val ttsReady = EngineInitProgress(
+            stage = EngineInitProgress.STAGE_READY,
+            modelName = "bellbird-ming-v79",
+            modality = "tts",
+        )
+        assertEquals(
+            mapOf("stage" to "ready", "modelName" to "bellbird-ming-v79", "modality" to "tts"),
+            ttsReady.toMap(),
         )
     }
 

@@ -324,8 +324,19 @@ object EngineBridge {
             Log.e(TAG, "Engine init throwable: ${t.javaClass.simpleName}")
         },
         onInitReady = {
-            val label = synchronized(snapshotLock) {
-                pendingReadyLabel.also { pendingReadyLabel = "" }
+            val (label, readyModality) = synchronized(snapshotLock) {
+                val safeLabel = pendingReadyLabel.also { pendingReadyLabel = "" }
+                val modalityStr = activeSnapshot?.modalityString
+                    ?.takeIf { it == "tts" || it == "music" }
+                    .orEmpty()
+                safeLabel to modalityStr
+            }
+            if (readyModality.isNotEmpty()) {
+                lastAppContext?.let { ctx ->
+                    runCatching {
+                        VoicePreferences.saveLastUiModality(ctx, readyModality, label)
+                    }
+                }
             }
             Diagnostics.updateEngine {
                 it.progress(InitState.READY).copy(initStep = InitStep.DONE, initError = CrashKind.NONE)
@@ -334,7 +345,7 @@ object EngineBridge {
                 runCatching { CrashLoopGuard.markReady(ctx, BuildConfig.VERSION_CODE) }
                 runCatching { JvmCrashBreadcrumb.confirmHealthyAndClear(ctx) }
             }
-            emitInitProgress(EngineInitProgress.STAGE_READY, label)
+            emitInitProgress(EngineInitProgress.STAGE_READY, label, readyModality)
         },
         onPostInitRollback = {
             rollbackOpenedNativeEngine(
@@ -357,11 +368,16 @@ object EngineBridge {
         listener: (Long, EngineInitProgress) -> Unit,
     ): () -> Unit = initProgressBus.addOrderedListener(listener)
 
-    private fun emitInitProgress(stage: String, modelName: String = "") {
+    private fun emitInitProgress(
+        stage: String,
+        modelName: String = "",
+        modality: String = "",
+    ) {
         initProgressBus.emit(
             EngineInitProgress(
                 stage = stage,
                 modelName = cleanModelDisplayLabel(modelName),
+                modality = VoicePreferences.normalizeUiModality(modality).orEmpty(),
             ),
         )
     }
@@ -900,6 +916,7 @@ object EngineBridge {
     }
 
     private fun initializeLocked(appCtx: Context): Boolean {
+        lastAppContext = appCtx.applicationContext
         installBreadcrumb(appCtx)
         if (CrashLoopGuard.isDeferred()) {
             Diagnostics.updateEngine { cur ->

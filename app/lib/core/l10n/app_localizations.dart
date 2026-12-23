@@ -1137,6 +1137,18 @@ abstract class AppLocalizations {
   /// **'Loading'**
   String get engineLoadingBadge;
 
+  /// No description provided for @engineCalibrationBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Calibrating'**
+  String get engineCalibrationBadge;
+
+  /// No description provided for @bootSwitchModelAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch model'**
+  String get bootSwitchModelAction;
+
   /// No description provided for @engineStepVerify.
   ///
   /// In en, this message translates to:

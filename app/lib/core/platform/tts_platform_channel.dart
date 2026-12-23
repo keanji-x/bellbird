@@ -78,7 +78,14 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> saveUiAppearance({
     required String paletteKey,
     required String title,
-  }) => _engine.saveUiAppearance(paletteKey: paletteKey, title: title);
+    String? modality,
+    String? modelLabel,
+  }) => _engine.saveUiAppearance(
+    paletteKey: paletteKey,
+    title: title,
+    modality: modality,
+    modelLabel: modelLabel,
+  );
   @override
   Future<EngineStatus> getEngineStatus() => _engine.getEngineStatus();
   @override

@@ -15,6 +15,7 @@ import java.io.IOException
 data class EngineInitProgress(
     val stage: String,
     val modelName: String = "",
+    val modality: String = "",
 ) {
     companion object {
         const val STAGE_DISCOVERING = "discovering"
@@ -31,6 +32,7 @@ data class EngineInitProgress(
     fun toMap(): Map<String, Any?> = mapOf(
         "stage" to stage,
         "modelName" to modelName,
+        "modality" to modality,
     )
 }
 

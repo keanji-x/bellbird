@@ -20,8 +20,10 @@ class VoiceHeader extends StatelessWidget {
     required this.onSettings,
     this.onCreate,
     this.showLoadingBadge = false,
+    this.loadingBadgeLabel,
     this.modelLabel,
     this.isMusic = false,
+    this.modalitySymbol,
     this.onSwitchModel,
     this.titleOverride,
   });
@@ -36,8 +38,10 @@ class VoiceHeader extends StatelessWidget {
   final VoidCallback? onSettings;
   final VoidCallback? onCreate;
   final bool showLoadingBadge;
+  final String? loadingBadgeLabel;
   final String? modelLabel;
   final bool isMusic;
+  final PlayerSymbol? modalitySymbol;
   final VoidCallback? onSwitchModel;
   final String? titleOverride;
 
@@ -170,10 +174,17 @@ class VoiceHeader extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               PlayerIcon(
-                isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast,
+                modalitySymbol ??
+                    (isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast),
                 key: Key(
-                  isMusic
+                  (modalitySymbol ??
+                              (isMusic
+                                  ? PlayerSymbol.music
+                                  : PlayerSymbol.broadcast)) ==
+                          PlayerSymbol.music
                       ? 'header_modality_icon_music'
+                      : modalitySymbol == PlayerSymbol.waveform
+                      ? 'header_modality_icon_unknown'
                       : 'header_modality_icon_tts',
                 ),
                 size: 13,
@@ -222,7 +233,7 @@ class VoiceHeader extends StatelessWidget {
                                     vertical: 1.5,
                                   ),
                                   child: Text(
-                                    s.engineLoadingBadge,
+                                    loadingBadgeLabel ?? s.engineLoadingBadge,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
@@ -292,6 +303,9 @@ class VoiceHeader extends StatelessWidget {
   }
 
   Widget _title(AppStrings s) {
+    if (titleOverride != null && titleOverride!.trim().isEmpty) {
+      return const SizedBox.shrink();
+    }
     final override = titleOverride?.trim();
     final hasOverride = override != null && override.isNotEmpty;
     final displayTitle = hasOverride ? override : s.voiceTitle(voice);
