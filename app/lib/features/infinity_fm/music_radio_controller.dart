@@ -25,6 +25,7 @@ class MusicRadioController extends ChangeNotifier {
     int initialSeed = 1001,
     this.savedBannerDuration = const Duration(seconds: 3),
     this.latePrebufferTimeout = const Duration(seconds: 60),
+    this.channelWarmupDebounce = const Duration(milliseconds: 300),
     int Function()? nowMs,
   }) : _nextSeed = initialSeed,
        _favoritesState = MusicFavoritesState(
@@ -41,6 +42,7 @@ class MusicRadioController extends ChangeNotifier {
   final VoicePlatformBridge bridge;
   final Duration savedBannerDuration;
   final Duration latePrebufferTimeout;
+  final Duration channelWarmupDebounce;
 
   final MusicFavoritesState _favoritesState;
   final MusicPrebufferState _prebuffer;
@@ -86,6 +88,7 @@ class MusicRadioController extends ChangeNotifier {
   int _rollingSeq = 0;
   String _thermalLevel = 'normal';
   String? _lastWarmupKey;
+  Timer? _warmupDebounceTimer;
   int _activeEngineGeneration = -1;
 
   MorandiPalette _fromPalette = RadioPreset.defaultPresets.first.palette;
@@ -157,6 +160,7 @@ class MusicRadioController extends ChangeNotifier {
     _eventSub ??= bridge.musicEvents().listen(_onMusicEvent, onError: (_) {});
     await Future.wait([loadFavorites(expectedGen: gen), _syncStateFromNative(gen)]);
     if (_disposed || gen != _opGen) return;
+    _cancelWarmupDebounce();
     _triggerWarmup();
     _notify();
   }
@@ -169,6 +173,7 @@ class MusicRadioController extends ChangeNotifier {
     }
     _activeEngineGeneration = engineGeneration;
     _lastWarmupKey = null;
+    _cancelWarmupDebounce();
     _triggerWarmup();
   }
 
@@ -178,6 +183,7 @@ class MusicRadioController extends ChangeNotifier {
     _active = false;
     _activeEngineGeneration = -1;
     _lastWarmupKey = null;
+    _cancelWarmupDebounce();
     ++_opGen;
     _continuation.onStop();
     _favoritesState.clearBanner();
@@ -416,15 +422,44 @@ class MusicRadioController extends ChangeNotifier {
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     if (wasActive) {
+      _cancelWarmupDebounce();
       await _startNewSegment(gen, continueRolling: false, fastStart: true);
     } else {
-      _triggerWarmup();
+      _scheduleWarmup();
       _notify();
     }
   }
 
+  bool get _canRunIdleWarmup =>
+      !_disposed &&
+      _active &&
+      _state == MusicPlaybackState.idle &&
+      !_isSessionActive &&
+      !_continuation.continuousRadioActive &&
+      !_prebuffer.prebuffering &&
+      !_prebuffer.waitingForLatePrebuffer &&
+      !_prebuffer.bufferedNext;
+
+  void _cancelWarmupDebounce() {
+    _warmupDebounceTimer?.cancel();
+    _warmupDebounceTimer = null;
+  }
+
+  void _scheduleWarmup() {
+    _cancelWarmupDebounce();
+    if (!_canRunIdleWarmup) return;
+    if (channelWarmupDebounce <= Duration.zero) {
+      _triggerWarmup();
+      return;
+    }
+    _warmupDebounceTimer = Timer(channelWarmupDebounce, () {
+      _warmupDebounceTimer = null;
+      _triggerWarmup();
+    });
+  }
+
   void _triggerWarmup() {
-    if (_disposed || !_active || _state != MusicPlaybackState.idle) return;
+    if (!_canRunIdleWarmup) return;
     final requestJson = _tune.toRequestJson(seed: 0, warmupOnly: true);
     if (requestJson == _lastWarmupKey) return;
     _lastWarmupKey = requestJson;
@@ -509,6 +544,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<bool> playFavorite(String id) async {
     if (_disposed || id.trim().isEmpty) return false;
     final gen = ++_opGen;
+    _cancelWarmupDebounce();
     _clearBufferState();
     _continuation.onFavoriteStart();
     _hasInteractedWithNative = true;
@@ -604,6 +640,7 @@ class MusicRadioController extends ChangeNotifier {
             _tune.effectiveDurationSecs > MusicTuneConfig.fastStartDurationSecs)
         ? MusicTuneConfig.fastStartDurationSecs
         : _tune.effectiveDurationSecs;
+    _cancelWarmupDebounce();
     _clearBufferState();
     _continuation.onStartNewSegment();
     _hasInteractedWithNative = true;
@@ -656,6 +693,7 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<void> _stopInternal(int gen, {required bool clearError}) async {
+    _cancelWarmupDebounce();
     _continuation.onStop();
     _resetToIdleSnapshot(clearError: clearError);
     _hasInteractedWithNative = false;
@@ -1232,6 +1270,7 @@ class MusicRadioController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     ++_opGen;
+    _cancelWarmupDebounce();
     _clearResumeAck();
     _favoritesState.dispose();
     _prebuffer.dispose();

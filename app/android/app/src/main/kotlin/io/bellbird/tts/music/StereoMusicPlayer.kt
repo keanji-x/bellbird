@@ -1611,7 +1611,7 @@ internal class StereoMusicPlayer(
                                                     "stage=$pollStage role=$streamRole elapsed_ms=$elapsed cur=$pollCur tot=$pollTot",
                                                 )
                                             }
-                                            if (pollProg[0] >= 1L) {
+                                            if (isLmActiveProgress(pollProg[0], pollProg[1])) {
                                                 onNpuActive?.invoke(SystemClock.elapsedRealtime())
                                             }
                                             if (!npuReleaseSignal.isSignaled) {
@@ -1670,7 +1670,7 @@ internal class StereoMusicPlayer(
                     },
                     pollProgress = { prog ->
                         val st = EngineBridge.nativeMusicGetProgress(streamPtr, prog)
-                        if (st == EngineBridge.STATUS_OK && prog[0] >= 1L) {
+                        if (st == EngineBridge.STATUS_OK && isLmActiveProgress(prog[0], prog[1])) {
                             onNpuActive?.invoke(SystemClock.elapsedRealtime())
                         }
                         st
@@ -1726,9 +1726,9 @@ internal class StereoMusicPlayer(
             hasRollingReference = seg.hasRollingReference,
             streamStartMs = SystemClock.elapsedRealtime(),
         )
-        var startTriggered = false
+        val startTriggered = AtomicBoolean(false)
         fun maybeTriggerStart(readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) {
-            if (startTriggered || isStale()) return
+            if (startTriggered.get() || isStale()) return
             val appendedTotalMs = seg.appendedDurationMs
             val opened = startGateCoord.onChunk(
                 readStartMs = readStartMs,
@@ -1738,8 +1738,7 @@ internal class StereoMusicPlayer(
                 npuReleased = handle.npuReleased,
                 onOpened = { handle.startGateOpened = true },
             )
-            if (opened || (eof && seg.hasFirstChunk)) {
-                startTriggered = true
+            if ((opened || (eof && seg.hasFirstChunk)) && startTriggered.compareAndSet(false, true)) {
                 stopPoller()
                 onFirstChunk()
             }
@@ -1754,8 +1753,12 @@ internal class StereoMusicPlayer(
             requireGeneratingForProgress = true,
             isStale = isStale,
             onNpuActive = startGateCoord::onNpuActive,
-            onNpuReleased = { _ ->
+            onNpuReleased = { stopPoller ->
                 handle.npuReleased = true
+                val openedNow = startGateCoord.onNpuReleased(
+                    npuReleased = true,
+                    onOpened = { handle.startGateOpened = true },
+                )
                 val shouldPush = synchronized(stateLock) {
                     if (destroyed.get() ||
                         !genGuard.isPlaybackCurrent(expectedPlaybackGen) ||
@@ -1769,7 +1772,10 @@ internal class StereoMusicPlayer(
                         false
                     }
                 }
-                if (shouldPush) {
+                if (openedNow && !isStale() && seg.hasFirstChunk && startTriggered.compareAndSet(false, true)) {
+                    stopPoller()
+                    onFirstChunk()
+                } else if (shouldPush) {
                     pushState(expectedPlaybackGen = expectedPlaybackGen)
                 }
             },
