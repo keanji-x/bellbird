@@ -127,6 +127,7 @@ struct RawHexArch {
     default_qnn_soc_model: u32,
     native_w4a16: bool,
     preferred_weight_bits: u8,
+    vtcm_mb: u8,
     example_socs: String,
 }
 
@@ -272,6 +273,7 @@ fn flush_section(
                 "default_qnn_soc_model",
                 "native_w4a16",
                 "preferred_weight_bits",
+                "vtcm_mb",
                 "example_socs",
             ];
             for k in fields.keys() {
@@ -312,6 +314,14 @@ fn flush_section(
                 pref_u32, expected_bits,
                 "soc_registry.toml: preferred_weight_bits={pref_u32} contradicts native_w4a16={native_w4a16} for v{arch}"
             );
+            let vtcm_u32 = fields
+                .get("vtcm_mb")
+                .map(|v| parse_toml_u32(v, "hexagon_arch.vtcm_mb"))
+                .unwrap_or(0);
+            assert!(
+                vtcm_u32 <= 64,
+                "soc_registry.toml: hexagon_arch.vtcm_mb out of range 0..=64 for v{arch}: {vtcm_u32}"
+            );
             let example_socs = parse_toml_string(get("example_socs"), "hexagon_arch.example_socs");
             assert_ascii_printable(&example_socs, 63, "hexagon_arch.example_socs");
 
@@ -321,6 +331,7 @@ fn flush_section(
                 default_qnn_soc_model,
                 native_w4a16,
                 preferred_weight_bits: pref_u32 as u8,
+                vtcm_mb: vtcm_u32 as u8,
                 example_socs,
             });
         }
@@ -556,12 +567,13 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
     for h in &hex_arches {
         writeln!(
             out,
-            "    HexagonArchSpec {{ arch: {}, target_tag: {:?}, default_qnn_soc_model: {}, native_w4a16: {}, preferred_weight_bits: {}, example_socs: {:?} }},",
+            "    HexagonArchSpec {{ arch: {}, target_tag: {:?}, default_qnn_soc_model: {}, native_w4a16: {}, preferred_weight_bits: {}, vtcm_mb: {}, example_socs: {:?} }},",
             h.arch,
             h.target_tag,
             h.default_qnn_soc_model,
             h.native_w4a16,
             h.preferred_weight_bits,
+            h.vtcm_mb,
             h.example_socs
         )
         .unwrap();

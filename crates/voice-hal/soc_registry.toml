@@ -27,6 +27,7 @@ target_tag = "qnn:v69"
 default_qnn_soc_model = 42
 native_w4a16 = false
 preferred_weight_bits = 8
+vtcm_mb = 0
 example_socs = "SM8475 (Snapdragon 8+ Gen 1)"
 
 [[hexagon_arch]]
@@ -35,6 +36,7 @@ target_tag = "qnn:v73"
 default_qnn_soc_model = 43
 native_w4a16 = true
 preferred_weight_bits = 4
+vtcm_mb = 0
 example_socs = "SM8550 (Snapdragon 8 Gen 2)"
 
 [[hexagon_arch]]
@@ -43,6 +45,7 @@ target_tag = "qnn:v75"
 default_qnn_soc_model = 57
 native_w4a16 = true
 preferred_weight_bits = 4
+vtcm_mb = 0
 example_socs = "SM8650 (Snapdragon 8 Gen 3)"
 
 [[hexagon_arch]]
@@ -51,6 +54,7 @@ target_tag = "qnn:v79"
 default_qnn_soc_model = 69
 native_w4a16 = true
 preferred_weight_bits = 4
+vtcm_mb = 8
 example_socs = "SM8750 (Snapdragon 8 Elite)"
 
 [[hexagon_arch]]
@@ -59,6 +63,7 @@ target_tag = "qnn:v81"
 default_qnn_soc_model = 87
 native_w4a16 = true
 preferred_weight_bits = 4
+vtcm_mb = 8
 example_socs = "SM8850 (Snapdragon 8 Elite Gen 5)"
 
 [[hexagon_arch]]
@@ -67,6 +72,7 @@ target_tag = "qnn:v85"
 default_qnn_soc_model = 113
 native_w4a16 = true
 preferred_weight_bits = 4
+vtcm_mb = 8
 example_socs = "SM8950 (Snapdragon 8 Elite Gen 6)"
 
 # --- Real-silicon verified Qualcomm Snapdragon flagship SoCs ---

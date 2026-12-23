@@ -796,6 +796,7 @@ def build_manifest(
     ort_qnn_pkg_version: str,
     qnn_sdk_version: str,
     ir_version: int,
+    vtcm_mb: int = 0,
 ) -> Dict[str, Any]:
     """Inventory only the `.ctx.onnx` and `.bin` artifacts produced for `jobs`."""
     scoped: Dict[str, Path] = {}
@@ -817,6 +818,7 @@ def build_manifest(
         "htp_arch": target.htp_arch,
         "soc_model": target.soc_model,
         "native_w4a16": target.native_w4a16,
+        "vtcm_mb": int(vtcm_mb),
         "onnxruntime_version": ort_version,
         "onnxruntime_qnn_version": ort_qnn_pkg_version,
         "qnn_sdk_version": qnn_sdk_version,

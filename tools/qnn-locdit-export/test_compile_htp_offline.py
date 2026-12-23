@@ -1386,3 +1386,178 @@ def test_execute_jobs_write_manifest_false_still_verifies_artifacts(
     assert not (ok_dir / "accel_bundle_manifest.json").exists()
     assert manifest["qnn_sdk_version"] == "2.48.40"
     assert manifest["onnx_ir_version"] == 10
+
+
+def test_hexagon_target_vtcm_mb_registry_values() -> None:
+    for arch in ("v79", "v81", "v85"):
+        assert cho.HEXAGON_TARGETS[arch].vtcm_mb == 8
+    for arch in ("v69", "v73", "v75"):
+        assert cho.HEXAGON_TARGETS[arch].vtcm_mb == 0
+
+    assert cho.resolve_vtcm_mb(cho.HEXAGON_TARGETS["v79"]) == 8
+    assert cho.resolve_vtcm_mb(cho.HEXAGON_TARGETS["v75"]) == 0
+    assert cho.resolve_vtcm_mb(cho.HEXAGON_TARGETS["v79"], 0) == 0
+    assert cho.resolve_vtcm_mb(cho.HEXAGON_TARGETS["v75"], 8) == 8
+    for bad in (-1, 65, True, False, 8.0, "8"):
+        with pytest.raises(ValueError, match="vtcm_mb"):
+            cho.resolve_vtcm_mb(cho.HEXAGON_TARGETS["v79"], bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("arch", "cli_vtcm", "shared", "expected_opt", "expected_manifest"),
+    [
+        ("v79", None, False, "8", 8),
+        ("v79", None, True, "8", 8),
+        ("v75", None, False, None, 0),
+        ("v75", None, True, None, 0),
+        ("v79", 0, False, None, 0),
+        ("v75", 4, True, "4", 4),
+    ],
+)
+def test_execute_jobs_threads_vtcm_mb_option(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    arch: str,
+    cli_vtcm: int | None,
+    shared: bool,
+    expected_opt: str | None,
+    expected_manifest: int,
+) -> None:
+    from types import SimpleNamespace
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    target = cho.HEXAGON_TARGETS[arch]
+    if shared:
+        (in_dir / "voxcpm2.base_lm.p0.onnx").write_bytes(b"m1")
+        (in_dir / "voxcpm2.base_lm.p0.pf16.onnx").write_bytes(
+            _make_minimal_onnx(
+                {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+            )
+        )
+        jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.base_lm.p0"])
+    else:
+        (in_dir / "voxcpm2.locdit.b1.onnx").write_bytes(b"locdit")
+        jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["voxcpm2.locdit.b1"])
+
+    seen_opts: list[dict[str, str]] = []
+    expected_outputs = list(jobs[0].outputs)
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            seen_opts.append(dict(opts))
+
+    def session(path, sess_options):
+        ctx = expected_outputs.pop(0)
+        if shared:
+            bin_name = "voxcpm2.base_lm.p0.ctx_qnn.bin"
+            (out_dir / bin_name).write_bytes(b"shared")
+            meta = (
+                {cho.layout.PF16_RESIDUAL_LAYOUT_KEY: cho.layout.PF16_RESIDUAL_LAYOUT_VALUE}
+                if ctx.name.endswith(".pf16.ctx.onnx")
+                else None
+            )
+            ctx.write_bytes(
+                _make_lm_epctx_onnx(bin_name, 512, ep_sdk_version="v2.48.40.260702", metadata=meta)
+            )
+        else:
+            ctx.write_bytes(
+                _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.48.40.260702")
+            )
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=Options,
+        InferenceSession=session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.4.0", "2.48.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+    manifest = cho.execute_jobs(
+        jobs,
+        target,
+        in_dir,
+        out_dir,
+        opt_mode="3",
+        intra_threads=1,
+        ir_version=10,
+        vtcm_mb=cli_vtcm,
+        write_manifest=False,
+    )
+    assert len(seen_opts) == (2 if shared else 1)
+    for opts in seen_opts:
+        assert opts.get("vtcm_mb") == expected_opt
+    assert manifest["vtcm_mb"] == expected_manifest
+
+
+def test_cli_vtcm_mb_override_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    captured: list[int | None] = []
+
+    def fake_execute(**kwargs):
+        captured.append(kwargs.get("vtcm_mb"))
+        return {}
+
+    monkeypatch.setattr(cho, "execute_jobs", fake_execute)
+    rc = cho.main(
+        [
+            "--arch",
+            "v79",
+            "--in-dir",
+            str(in_dir),
+            "--out-dir",
+            str(out_dir),
+            "--subgraphs",
+            "voxcpm2.locdit.b1",
+            "--model-fp",
+            "a" * 32,
+            "--vtcm-mb",
+            "4",
+        ]
+    )
+    assert rc == 0
+    assert captured == [4]
+
+    with pytest.raises(ValueError, match="vtcm_mb"):
+        cho.main(
+            [
+                "--arch",
+                "v79",
+                "--in-dir",
+                str(in_dir),
+                "--out-dir",
+                str(out_dir),
+                "--subgraphs",
+                "voxcpm2.locdit.b1",
+                "--vtcm-mb",
+                "-1",
+                "--dry-run",
+            ]
+        )
+
+    with pytest.raises(ValueError, match="vtcm_mb"):
+        cho.main(
+            [
+                "--arch",
+                "v79",
+                "--in-dir",
+                str(in_dir),
+                "--out-dir",
+                str(out_dir),
+                "--subgraphs",
+                "voxcpm2.locdit.b1",
+                "--vtcm-mb",
+                "99",
+                "--dry-run",
+            ]
+        )
