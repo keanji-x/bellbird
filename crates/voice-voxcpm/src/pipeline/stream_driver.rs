@@ -81,12 +81,7 @@ struct SentenceProsodyCtx<'a> {
 type PromptAndAudit = (Option<(u64, VoxCpmVoicePrompt)>, Option<(u64, Vec<Vec<f32>>)>);
 
 pub(super) fn parse_bool_env(name: &str) -> bool {
-    std::env::var(name).ok().is_some_and(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
-        )
-    })
+    voice_runtime::parse_bool_flag(std::env::var(name).ok().as_deref()).unwrap_or(false)
 }
 
 pub(super) fn htp_vocoder_threads_override() -> Option<usize> {

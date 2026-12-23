@@ -137,7 +137,7 @@ impl PerfHint {
             "burst" => Some(Self::Burst),
             "sustained" => Some(Self::Sustained),
             "balanced" => Some(Self::Balanced),
-            "eco" => Some(Self::Eco),
+            "eco" | "low_balanced" => Some(Self::Eco),
             _ => None,
         }
     }
@@ -1134,5 +1134,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn perf_hint_from_str_name_supports_aliases_case_and_whitespace() {
+        assert_eq!(PerfHint::from_str_name("burst"), Some(PerfHint::Burst));
+        assert_eq!(PerfHint::from_str_name("  Sustained\t"), Some(PerfHint::Sustained));
+        assert_eq!(PerfHint::from_str_name("BALANCED"), Some(PerfHint::Balanced));
+        assert_eq!(PerfHint::from_str_name("eco"), Some(PerfHint::Eco));
+        assert_eq!(PerfHint::from_str_name("low_balanced"), Some(PerfHint::Eco));
+        assert_eq!(PerfHint::from_str_name("  LOW_BALANCED "), Some(PerfHint::Eco));
+        assert_eq!(PerfHint::from_str_name(""), None);
+        assert_eq!(PerfHint::from_str_name("   "), None);
+        assert_eq!(PerfHint::from_str_name("unknown"), None);
     }
 }
