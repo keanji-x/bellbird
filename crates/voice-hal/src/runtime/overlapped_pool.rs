@@ -7,10 +7,42 @@
 //!   a thread to a single core; every returned mask contains at least 2 cores).
 //! - Guarantees unwind-safe joins before returning from `dispatch` or `dispatch_overlapped`.
 
+use std::cell::RefCell;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+
+thread_local! {
+    // Tracks `Arc::as_ptr(&PoolInner) as usize` for pools currently executing on this thread
+    // (either as caller or as worker) so re-entrant calls into the same pool degrade cleanly
+    // to inline execution instead of deadlocking on `dispatch_mu`.
+    static ACTIVE_POOLS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn is_pool_active_on_current_thread(pool_id: usize) -> bool {
+    ACTIVE_POOLS.with(|stack| stack.borrow().contains(&pool_id))
+}
+
+struct ReentrancyGuard(usize);
+
+impl ReentrancyGuard {
+    fn enter(pool_id: usize) -> Self {
+        ACTIVE_POOLS.with(|stack| stack.borrow_mut().push(pool_id));
+        Self(pool_id)
+    }
+}
+
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        ACTIVE_POOLS.with(|stack| {
+            let mut s = stack.borrow_mut();
+            if let Some(pos) = s.iter().rposition(|&id| id == self.0) {
+                s.remove(pos);
+            }
+        });
+    }
+}
 
 #[cfg(all(target_os = "android", target_arch = "aarch64"))]
 use crate::runtime::thread_pool::pin_current_thread_to_mask;
@@ -65,25 +97,57 @@ impl Drop for JoinGuard<'_> {
     }
 }
 
+fn dedup_cores(cores: &[usize]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(cores.len());
+    for &c in cores {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn sanitize_thread_name(thread_name: &str) -> String {
+    let cleaned: String = thread_name.chars().filter(|&c| c != '\0').collect();
+    if cleaned.is_empty() {
+        "voice-hal-worker".to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Plan fail-safe per-worker CPU affinity masks for big-core cooperative scheduling.
 ///
-/// Never pins threads to a single core: every returned mask contains at least 2 cores.
-/// Returns an empty list when no multi-core cluster mask is safely available.
+/// Deduplicates input core IDs and never pins threads to a single core: every returned
+/// mask contains at least 2 distinct cores. Returns an empty list when no multi-core
+/// cluster mask is safely available.
 pub fn plan_big_core_worker_masks(
     non_little: &[usize],
     prime: &[usize],
     perf: &[usize],
     extra_workers: usize,
 ) -> Vec<Vec<usize>> {
-    if extra_workers == 0 || non_little.len() < 2 {
+    if extra_workers == 0 {
         return Vec::new();
     }
+    let non_little = dedup_cores(non_little);
+    if non_little.len() < 2 {
+        return Vec::new();
+    }
+    let prime: Vec<usize> = dedup_cores(prime)
+        .into_iter()
+        .filter(|c| non_little.contains(c))
+        .collect();
+    let perf: Vec<usize> = dedup_cores(perf)
+        .into_iter()
+        .filter(|c| non_little.contains(c))
+        .collect();
     let use_prime = prime.len() >= 2 && prime.len() < non_little.len();
-    let perf_mask: &[usize] = if perf.len() >= 2 { perf } else { non_little };
+    let perf_mask: &[usize] = if perf.len() >= 2 { &perf } else { &non_little };
     let mut masks = Vec::with_capacity(extra_workers);
     for idx in 0..extra_workers {
         if use_prime && idx < 2 {
-            masks.push(prime.to_vec());
+            masks.push(prime.clone());
         } else {
             masks.push(perf_mask.to_vec());
         }
@@ -154,6 +218,7 @@ impl OverlappedWorkerPool {
             aborted: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
         });
+        let safe_name = sanitize_thread_name(thread_name);
         let masks = discover_big_core_worker_masks(extra_workers);
         let mut workers = Vec::with_capacity(extra_workers);
         for worker_idx in 0..extra_workers {
@@ -163,7 +228,7 @@ impl OverlappedWorkerPool {
             #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
             let _ = (&masks, worker_idx);
             match std::thread::Builder::new()
-                .name(thread_name.to_string())
+                .name(safe_name.clone())
                 .spawn(move || {
                     #[cfg(all(target_os = "android", target_arch = "aarch64"))]
                     if let Some(ref core_mask) = mask {
@@ -188,7 +253,13 @@ impl OverlappedWorkerPool {
         self.workers.len()
     }
 
+    fn pool_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     fn worker_loop(inner: Arc<PoolInner>) {
+        let pool_id = Arc::as_ptr(&inner) as usize;
+        let _reentry = ReentrancyGuard::enter(pool_id);
         let mut seen_gen = 0u64;
         loop {
             let (job_ptr, total) = {
@@ -263,13 +334,17 @@ impl OverlappedWorkerPool {
         if total_items == 0 {
             return;
         }
-        if self.workers.is_empty() || total_items == 1 {
+        if self.workers.is_empty()
+            || total_items == 1
+            || is_pool_active_on_current_thread(self.pool_id())
+        {
             for idx in 0..total_items {
                 f(idx);
             }
             return;
         }
         let _dispatch_guard = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _reentry = ReentrancyGuard::enter(self.pool_id());
         let join_guard = self.start_job(total_items, f);
 
         let caller_res = catch_unwind(AssertUnwindSafe(|| loop {
@@ -316,7 +391,7 @@ impl OverlappedWorkerPool {
         if total_items == 0 {
             return Some(caller_task());
         }
-        if self.workers.is_empty() {
+        if self.workers.is_empty() || is_pool_active_on_current_thread(self.pool_id()) {
             for idx in 0..total_items {
                 if has_worker_error() {
                     return None;
@@ -329,6 +404,7 @@ impl OverlappedWorkerPool {
             return Some(caller_task());
         }
         let _dispatch_guard = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _reentry = ReentrancyGuard::enter(self.pool_id());
         let join_guard = self.start_job(total_items, f);
 
         let caller_res = catch_unwind(AssertUnwindSafe(caller_task));
@@ -402,10 +478,67 @@ mod tests {
             plan_big_core_worker_masks(&[2, 3, 4, 5, 6, 7], &[7], &[2, 3, 4, 5, 6], 3);
         assert_eq!(sm8650_masks, vec![vec![2, 3, 4, 5, 6]; 3]);
 
-        // Single-core or empty non_little or 0 workers -> empty masks (no-op).
+        // Single-core, duplicate single-core, or empty non_little or 0 workers -> empty masks.
         assert!(plan_big_core_worker_masks(&[0], &[0], &[], 3).is_empty());
+        assert!(plan_big_core_worker_masks(&[7, 7], &[7, 7], &[7, 7], 3).is_empty());
         assert!(plan_big_core_worker_masks(&[], &[], &[], 3).is_empty());
         assert!(plan_big_core_worker_masks(&[0, 1, 2, 3], &[2, 3], &[0, 1], 0).is_empty());
+
+        // Duplicate prime cores collapse to a single core so workers fall back to deduplicated perf.
+        let dup_prime = plan_big_core_worker_masks(&[2, 2, 3, 4, 7, 7], &[7, 7], &[2, 3, 3, 4], 2);
+        assert_eq!(dup_prime, vec![vec![2, 3, 4], vec![2, 3, 4]]);
+    }
+
+    #[test]
+    fn thread_name_with_nul_or_empty_is_sanitized_without_panic() {
+        let p_nul = OverlappedWorkerPool::new("bad\0name", 1);
+        assert_eq!(p_nul.num_extra_workers(), 1);
+        let p_empty = OverlappedWorkerPool::new("\0\0", 1);
+        assert_eq!(p_empty.num_extra_workers(), 1);
+        let sum = AtomicUsize::new(0);
+        p_nul.dispatch(4, &|i| {
+            sum.fetch_add(i + 1, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn reentrant_dispatch_and_overlapped_degrade_inline_without_deadlock() {
+        let pool = OverlappedWorkerPool::new("hal-reentry-test", 2);
+        let total = AtomicUsize::new(0);
+        pool.dispatch(4, &|outer| {
+            pool.dispatch(3, &|inner| {
+                total.fetch_add((outer + 1) * (inner + 1), Ordering::Relaxed);
+            });
+        });
+        assert_eq!(total.load(Ordering::Relaxed), (1 + 2 + 3 + 4) * (1 + 2 + 3));
+
+        let nested_total = AtomicUsize::new(0);
+        let res: Option<Result<usize, &'static str>> = pool.dispatch_overlapped(
+            3,
+            &|outer| {
+                let inner_res: Option<Result<usize, &'static str>> = pool.dispatch_overlapped(
+                    2,
+                    &|inner| {
+                        nested_total.fetch_add(outer + inner + 1, Ordering::Relaxed);
+                    },
+                    &|| false,
+                    || Ok(1usize),
+                );
+                assert_eq!(inner_res, Some(Ok(1)));
+            },
+            &|| false,
+            || {
+                pool.dispatch(2, &|k| {
+                    nested_total.fetch_add(100 + k, Ordering::Relaxed);
+                });
+                Ok(99usize)
+            },
+        );
+        assert_eq!(res, Some(Ok(99)));
+        // Worker outer in 0..3, inner in 0..2: sum (outer + inner + 1) = (1+2)+(2+3)+(3+4) = 15.
+        // Caller nested dispatch: 100 + 101 = 201.
+        assert_eq!(nested_total.load(Ordering::Relaxed), 216);
     }
 
     #[test]
@@ -484,24 +617,37 @@ mod tests {
         );
         assert_eq!(aborted_res, Some(Err("caller err")));
 
-        // 4. Caller panic joins all workers before unwinding.
+        // 4. Caller panic joins all active workers before unwinding (synchronized deterministically).
+        let worker_entered = Arc::new(AtomicBool::new(false));
         let worker_finished = Arc::new(AtomicBool::new(false));
+        let we = Arc::clone(&worker_entered);
         let wf = Arc::clone(&worker_finished);
         let caught = catch_unwind(AssertUnwindSafe(|| {
             let _: Option<Result<(), &'static str>> = pool.dispatch_overlapped(
                 2,
                 &|_| {
+                    we.store(true, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(15));
                     wf.store(true, Ordering::Release);
                 },
                 &|| false,
-                || -> Result<(), &'static str> { panic!("caller boom") },
+                || -> Result<(), &'static str> {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !worker_entered.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        worker_entered.load(Ordering::Acquire),
+                        "expected worker to enter job before caller panic"
+                    );
+                    panic!("caller boom")
+                },
             );
         }));
         assert!(caught.is_err());
         assert!(
             worker_finished.load(Ordering::Acquire),
-            "JoinGuard must wait for workers before unwinding"
+            "JoinGuard must wait for active workers before unwinding"
         );
 
         // 5. Worker panic propagates safely and leaves pool reusable.
