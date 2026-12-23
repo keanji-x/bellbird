@@ -728,6 +728,7 @@ internal class StereoMusicPlayer(
             slotCoord.bufferingPaused = false
             slotCoord.launchingBufferedNext = false
             slotCoord.npuReleased = false
+            slotCoord.renderComplete = false
             slotCoord.lastForegroundEofMs = 0L
             rolling.clear()
             runCatching { currentTrack?.pause() }
@@ -837,6 +838,7 @@ internal class StereoMusicPlayer(
                     val updateDur = synchronized(stateLock) {
                         if (isProducerCurrent()) {
                             slotCoord.durationMs = streamingSeg.exactDurationMs
+                            slotCoord.renderComplete = true
                             true
                         } else {
                             false
@@ -1368,6 +1370,7 @@ internal class StereoMusicPlayer(
             slotCoord.bufferingPaused = false
             slotCoord.launchingBufferedNext = false
             slotCoord.npuReleased = false
+            slotCoord.renderComplete = false
             slotCoord.lastForegroundEofMs = 0L
             rolling.clear()
             // Never call track.release() concurrently; owning playLoop releases it in finally.
@@ -1436,6 +1439,8 @@ internal class StereoMusicPlayer(
 
     fun deleteFavorite(id: String): Boolean = favorites.deleteFavorite(id)
 
+    fun clearFavoriteLyricId(lyricId: String): Int = favorites.clearLyricId(lyricId)
+
     /** Reserve a fresh playback generation synchronously before reading a favorite WAV off disk. */
     fun reservePlaybackGeneration(): Long = synchronized(stateLock) {
         if (destroyed.get() || reloadDrainGate.isDraining()) return@synchronized -1L
@@ -1453,6 +1458,7 @@ internal class StereoMusicPlayer(
         slotCoord.clearPrebufferLocked()
         slotCoord.bufferingPaused = false
         slotCoord.npuReleased = false
+        slotCoord.renderComplete = false
         slotCoord.lastForegroundEofMs = 0L
         rolling.clear()
         runCatching { currentTrack?.pause() }
@@ -1526,6 +1532,7 @@ internal class StereoMusicPlayer(
             // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }
             slotCoord.npuReleased = false
+            slotCoord.renderComplete = false
             slotCoord.lastForegroundEofMs = 0L
             slotCoord.state = "idle"
             slotCoord.amplitude = 0.0

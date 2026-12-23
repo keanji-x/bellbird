@@ -72,6 +72,13 @@ class MusicStudioAndFavoritesTest {
             assertEquals("lyric_builtin_last_train", listed.first { it.id == "fav_linked" }.lyricId)
             assertNull(listed.first { it.id == "fav_bad_link" }.lyricId)
             assertEquals("lyric_builtin_last_train", listed.first { it.id == "fav_linked" }.toMap()["lyricId"])
+
+            // Clear dangling lyricId atomically across saved favorites.
+            assertEquals(1, store.clearLyricId("lyric_builtin_last_train"))
+            assertEquals(0, store.clearLyricId("../bad"))
+            val afterClear = store.listFavorites()
+            assertNull(afterClear.first { it.id == "fav_linked" }.lyricId)
+            assertNull(afterClear.first { it.id == "fav_linked" }.toMap()["lyricId"])
         } finally {
             dir.deleteRecursively()
         }

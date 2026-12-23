@@ -396,9 +396,11 @@ class FmStationStore {
 
       final rawOverrides = decoded['builtInOverrides'];
       if (rawOverrides is Map) {
+        final seenOverrides = <String>{};
         for (final entry in rawOverrides.entries) {
           try {
-            final id = entry.key?.toString() ?? '';
+            final id = entry.key?.toString().trim() ?? '';
+            if (id.isEmpty || !seenOverrides.add(id)) continue;
             final def = FmStation.defaultStations
                 .where((d) => d.id == id)
                 .firstOrNull;

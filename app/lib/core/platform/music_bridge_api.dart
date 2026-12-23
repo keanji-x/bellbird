@@ -43,6 +43,7 @@ abstract class MusicBridgeApi {
   });
   Future<List<MusicFavorite>> musicListFavorites();
   Future<bool> musicDeleteFavorite(String id);
+  Future<int> musicClearFavoriteLyricId(String lyricId);
   Future<({bool ok, String code})> musicPlayFavorite(String id);
   Future<String?> musicLoadStudioJson();
   Future<bool> musicSaveStudioJson(String json);
@@ -268,6 +269,20 @@ class AndroidMusicBridge implements MusicBridgeApi {
       return raw?['ok'] == true;
     } on Exception {
       return false;
+    }
+  }
+
+  @override
+  Future<int> musicClearFavoriteLyricId(String lyricId) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicClearFavoriteLyricId',
+        {'lyricId': lyricId},
+      );
+      final cleared = raw?['cleared'];
+      return cleared is num ? cleared.toInt() : 0;
+    } on Exception {
+      return 0;
     }
   }
 

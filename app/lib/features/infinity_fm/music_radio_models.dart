@@ -179,9 +179,14 @@ class FmStation {
     final id = (map['id'] as String?)?.trim() ?? fallback?.id ?? '';
     if (id.isEmpty) return null;
     final rawFreq = map['frequencyMhz'];
-    final freq = rawFreq is num && rawFreq.isFinite
-        ? rawFreq.toDouble().clamp(88.0, 108.0)
-        : fallback?.frequencyMhz;
+    final double? freq;
+    if (rawFreq is num && rawFreq.isFinite) {
+      final d = rawFreq.toDouble();
+      if (!isBuiltIn && (d < 88.0 || d > 108.0)) return null;
+      freq = d.clamp(88.0, 108.0);
+    } else {
+      freq = fallback?.frequencyMhz;
+    }
     if (freq == null) return null;
     final rawBpm = map['bpm'];
     final bpm = rawBpm is num && rawBpm.isFinite
@@ -507,6 +512,7 @@ class MusicPlaybackEvent {
     this.prebufferSegmentId = '',
     this.bufferingPaused = false,
     this.npuReleased = false,
+    this.renderComplete = false,
     this.reason,
     this.error,
   });
@@ -535,6 +541,7 @@ class MusicPlaybackEvent {
   final String prebufferSegmentId;
   final bool bufferingPaused;
   final bool npuReleased;
+  final bool renderComplete;
   final String? reason;
   final String? error;
 
@@ -601,6 +608,7 @@ class MusicPlaybackEvent {
       prebufferSegmentId: (map['prebufferSegmentId'] as String?)?.trim() ?? '',
       bufferingPaused: map['bufferingPaused'] == true,
       npuReleased: map['npuReleased'] == true,
+      renderComplete: map['renderComplete'] == true,
       reason: (map['reason'] as String?)?.trim(),
       error: error,
     );

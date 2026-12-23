@@ -139,6 +139,22 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     final hasBlankSplit = _paragraphSplitRe.hasMatch(normalized);
     if (!hasTags && !hasBlankSplit) return;
 
+    // Standalone structure tag (e.g. `[chorus]` / `[instrumental]`) with no body:
+    // switch this stanza's margin marker or interlude divider and clear brackets!
+    final trimmedTagOnly = RegExp(
+      r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
+      caseSensitive: false,
+    ).firstMatch(normalized);
+    if (trimmedTagOnly != null) {
+      final kind = LyricSectionKind.fromTag(trimmedTagOnly.group(1)!)!;
+      setState(() {
+        _blocks[index].kind = kind;
+        _blocks[index].controller.clear();
+        _openMenuIndex = null;
+      });
+      return;
+    }
+
     final parsed = hasTags
         ? parseLyricsToBlocks(normalized)
         : normalized
@@ -147,7 +163,14 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
               .where((p) => p.isNotEmpty)
               .map((p) => LyricBlock(kind: _blocks[index].kind, text: p))
               .toList(growable: false);
-    if (parsed.isEmpty && !normalized.endsWith('\n\n')) return;
+    if (parsed.isEmpty && !normalized.endsWith('\n\n')) {
+      final stripped = normalized.replaceAll(_tagTokenRe, '').trim();
+      setState(() {
+        _blocks[index].controller.text = stripped;
+        _openMenuIndex = null;
+      });
+      return;
+    }
 
     setState(() {
       final old = _blocks.removeAt(index);

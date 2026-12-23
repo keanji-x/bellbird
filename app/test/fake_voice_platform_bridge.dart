@@ -684,6 +684,33 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
+  Future<int> musicClearFavoriteLyricId(String lyricId) async {
+    int cleared = 0;
+    musicFavorites = [
+      for (final f in musicFavorites)
+        if (f.lyricId == lyricId)
+          () {
+            cleared++;
+            return MusicFavorite(
+              id: f.id,
+              title: f.title,
+              presetId: f.presetId,
+              seed: f.seed,
+              bpm: f.bpm,
+              caption: f.caption,
+              durationMs: f.durationMs,
+              sizeBytes: f.sizeBytes,
+              createdAtMs: f.createdAtMs,
+              lyricId: null,
+            );
+          }()
+        else
+          f,
+    ];
+    return cleared;
+  }
+
+  @override
   Future<({bool ok, String code})> musicPlayFavorite(String id) async {
     musicPlayedFavoriteIds.add(id);
     final gate = musicPlayFavoriteGate;

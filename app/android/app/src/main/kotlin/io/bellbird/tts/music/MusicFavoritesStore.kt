@@ -165,6 +165,25 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         return deletedWav || deletedJson
     }
 
+    /** Clears matching [lyricId] from every saved sidecar atomically; returns updated count. */
+    fun clearLyricId(lyricId: String): Int {
+        val target = lyricId.trim()
+        if (!isSafeId(target)) return 0
+        var cleared = 0
+        for (meta in listFavorites()) {
+            if (meta.lyricId != target) continue
+            val jsonFile = safeChild(meta.id, "json")
+            val jsonTmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
+            val updated = meta.copy(lyricId = null)
+            runCatching {
+                jsonTmp.writeText(updated.toJson(), Charsets.UTF_8)
+                check(jsonTmp.renameTo(jsonFile)) { "failed to clear lyricId" }
+                cleared++
+            }.onFailure { jsonTmp.delete() }
+        }
+        return cleared
+    }
+
     fun favoriteFile(id: String): File? {
         if (!isSafeId(id)) return null
         val wav = safeChild(id, "wav")

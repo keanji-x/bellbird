@@ -201,6 +201,14 @@ void main() {
             'bpm': 90,
             'paletteIndex': 2,
           },
+          {
+            'id': 'fm_out_of_band', // Out of 88.0..108.0 -> skipped.
+            'frequencyMhz': 112.4,
+            'customName': '越界频点',
+            'caption': 'bad freq',
+            'bpm': 90,
+            'paletteIndex': 2,
+          },
         ],
         'lyrics': [
           {'id': 'bad_missing_lyrics', 'title': 'Oops'},
@@ -289,10 +297,24 @@ void main() {
       final persisted = FmStationStore()..loadFromJsonString(bridge.musicStudioJson);
       expect(persisted.userLyrics.any((d) => d.title == '串行A'), isTrue);
       expect(persisted.userLyrics.any((d) => d.title == '串行B'), isTrue);
+
+      // R3 P1-1: failed save rollback does NOT overwrite a concurrent channel switch.
+      final switchGate = Completer<bool>();
+      bridge.saveGates.add(switchGate);
+      final failedEdit = ctrl.saveStationEdit(
+        id: 'lofi_piano',
+        customName: '会失败的改名',
+      );
+      await pumpEventQueue();
+      await ctrl.selectPreset('city_pop');
+      switchGate.complete(false);
+      expect(await failedEdit, isNull);
+      expect(ctrl.station.id, 'city_pop');
+      expect(ctrl.studio.stationById('lofi_piano').customName, isNull);
       ctrl.dispose();
     });
 
-    test('P1-3: 256f probe waits strictly for stage.done (not npuReleased) and pause/resume keeps radio off', () async {
+    test('P1-3: 256f probe obeys real Android event sequence (stage=done/renderComplete=false ignored; pause/resume stays isolated)', () async {
       int clockMs = 1000;
       final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
       final ctrl = MusicRadioController(
@@ -302,7 +324,6 @@ void main() {
       );
       await ctrl.activate();
 
-      // Probe error discards dirty timing and never commits.
       await ctrl.probeRenderMode(MusicRenderMode.extreme);
       expect(ctrl.continuousRadioActive, isFalse);
       expect(ctrl.segmentsPlayed, 0);
@@ -317,22 +338,23 @@ void main() {
       );
       await pumpEventQueue();
       clockMs = 9000;
+      // Mirrors StereoMusicPlayer.kt:824 — onFirstChunk emits stage=done with renderComplete=false!
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
-          stage: MusicGenStage.decodingAudio,
+          stage: MusicGenStage.done,
           npuReleased: true,
+          renderComplete: false,
           positionMs: 1000,
           durationMs: 10240,
           segmentId: errSeg,
         ),
       );
       await pumpEventQueue();
-      // npuReleased alone MUST NOT commit before decoding reaches stage.done!
       expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
       expect(fake.musicPrebufferCalls, isEmpty);
 
-      // Pause & resume active probe segment MUST NOT enable continuousRadioActive.
+      // Pause & resume while renderComplete=false MUST NOT enable radio continuation.
       await ctrl.togglePlayPause();
       expect(ctrl.state, MusicPlaybackState.paused);
       await ctrl.togglePlayPause();
@@ -353,7 +375,8 @@ void main() {
       expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
       expect(ctrl.probeError, 'DECODE_ERR');
 
-      // Successful probe commits only upon stage == MusicGenStage.done.
+      // Successful probe commits only when renderComplete == true, and post-commit pause/resume
+      // on the same probe clip STILL keeps continuousRadioActive == false!
       clockMs = 10000;
       await ctrl.probeRenderMode(MusicRenderMode.turbo);
       final okSeg = fake.musicStartCalls.last.segmentId;
@@ -372,6 +395,7 @@ void main() {
           state: MusicPlaybackState.playing,
           stage: MusicGenStage.done,
           npuReleased: true,
+          renderComplete: true,
           durationMs: 10240,
           segmentId: okSeg,
         ),
@@ -380,6 +404,9 @@ void main() {
       expect(ctrl.probingRenderMode, isNull);
       expect(ctrl.probeRecords[MusicRenderMode.turbo]?.elapsedMs, 10240);
       expect(ctrl.probeRecords[MusicRenderMode.turbo]?.rtf, closeTo(1.0, 0.001));
+      await ctrl.togglePlayPause();
+      await ctrl.togglePlayPause();
+      expect(ctrl.continuousRadioActive, isFalse);
       expect(fake.musicPrebufferCalls, isEmpty);
       ctrl.dispose();
     });
@@ -438,12 +465,13 @@ void main() {
       expect(updated, isNotNull);
       expect(ctrl.tune.customLyrics, '[chorus]\n第二版副歌');
 
-      // Delete draft -> _tune.activeLyricId clears cleanly.
+      // Delete draft -> _tune.activeLyricId AND existing saved favorite lyricId clear cleanly.
       expect(await ctrl.deleteLyricDraft(draft.id), isTrue);
       expect(ctrl.tune.activeLyricId, isNull);
+      expect(ctrl.favorites.firstWhere((f) => f.title == '末班车 · 暮色人声').lyricId, isNull);
 
-      // R2 P1-5: deleting a playing custom station preserves real origin in saved favorite
-      // and never persists a dangling lyricId after draft deletion.
+      // R2/R3 P1-5: prebuffered segment promoted to foreground preserves custom station origin
+      // after deleting the custom station, and never persists dangling lyricId.
       final custom = await ctrl.createCustomStation(
         frequencyMhz: 93.6,
         name: '雨夜茶屋',
@@ -464,6 +492,26 @@ void main() {
         ctrl.tune.copyWith(customLyrics: draft2!.rawLyrics, activeLyricId: draft2.id),
         startImmediately: true,
       );
+      final seg1 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 12000,
+          durationMs: 28160,
+          segmentId: seg1,
+        ),
+      );
+      await pumpEventQueue();
+      final prebufSeg = fake.musicPrebufferCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          positionMs: 100,
+          durationMs: 28160,
+          segmentId: prebufSeg,
+        ),
+      );
+      await pumpEventQueue();
       await ctrl.deleteLyricDraft(draft2.id);
       await ctrl.deleteCustomStation(custom.id);
       expect(await ctrl.saveCurrentClip(title: 'fallback'), isTrue);
@@ -531,6 +579,15 @@ void main() {
       expect(find.byKey(const Key('stationery_block_field_3')), findsNothing);
       expect(find.textContaining('[chorus]'), findsNothing);
       expect(find.text('副歌'), findsOneWidget);
+
+      // R3 P2-2: standalone `[bridge]` clears brackets and switches margin label.
+      await tester.enterText(
+        find.byKey(const Key('stationery_block_field_2')),
+        '[bridge]',
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('[bridge]'), findsNothing);
+      expect(find.text('桥段'), findsOneWidget);
     });
 
     testWidgets('P1-5: Archive never mislabels unlinked vocal song as Instrumental', (tester) async {

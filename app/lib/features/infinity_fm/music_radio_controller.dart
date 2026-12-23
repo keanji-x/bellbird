@@ -53,6 +53,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> _studioWriteQueue = Future<void>.value();
   bool _studioLoaded = false;
   _SegmentMetaSnapshot? _activeSegmentMeta;
+  _SegmentMetaSnapshot? _prebufferedSegmentMeta;
   final MusicFavoritesState _favoritesState;
   final MusicPrebufferState _prebuffer;
   final MusicRemoteActionGate _remoteActionGate;
@@ -103,6 +104,7 @@ class MusicRadioController extends ChangeNotifier {
   String? _benchmarkSegmentId;
   int? _benchmarkStartedAtMs;
   bool _benchmarkTimingFromComposing = false;
+  bool _benchmarkRecorded = false;
   String? _probeError;
 
   MorandiPalette _fromPalette = FmStation.defaultStations.first.palette;
@@ -122,7 +124,8 @@ class MusicRadioController extends ChangeNotifier {
   List<LyricDraft> get lyricsNotebook => _studio.allLyrics;
   Map<MusicRenderMode, MusicQualityProbeRecord> get probeRecords =>
       _studio.probeRecords;
-  MusicRenderMode? get probingRenderMode => _benchmarkMode;
+  MusicRenderMode? get probingRenderMode =>
+      _benchmarkRecorded ? null : _benchmarkMode;
   String? get probeError => _probeError;
   MusicTuneConfig get tune => _tune;
   MusicPlaybackState get state => _state;
@@ -295,10 +298,7 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || (expectedGen != null && expectedGen != _opGen)) return;
   }
 
-  Future<bool> _persistStudioOrRollback(
-    String previousJson, {
-    MusicTuneConfig? previousTune,
-  }) async {
+  Future<bool> _persistStudioOrRollback(String previousJson) async {
     bool ok = false;
     try {
       ok = await bridge.musicSaveStudioJson(_studio.toJsonString());
@@ -307,12 +307,16 @@ class MusicRadioController extends ChangeNotifier {
     }
     if (!ok) {
       _studio.loadFromJsonString(previousJson);
-      if (previousTune != null) {
-        _tune = previousTune;
+      // Never overwrite a concurrent channel switch; fall back only if current ID vanished.
+      final curId = _tune.presetId;
+      final exists =
+          FmStation.defaultStations.any((d) => d.id == curId) ||
+          _studio.customStations.any((s) => s.id == curId);
+      if (exists) {
+        _tune = _tune.copyWith(stationSnapshot: _studio.stationById(curId));
       } else {
-        _tune = _tune.copyWith(
-          stationSnapshot: _studio.stationById(_tune.presetId),
-        );
+        final fallback = _studio.stations.first;
+        _tune = _tune.copyWith(presetId: fallback.id, stationSnapshot: fallback);
       }
       if (!_disposed) _notify();
     }
@@ -324,6 +328,7 @@ class MusicRadioController extends ChangeNotifier {
     _benchmarkStartedAtMs = null;
     _benchmarkMode = null;
     _benchmarkTimingFromComposing = false;
+    _benchmarkRecorded = false;
     if (error != null) _probeError = error;
   }
 
@@ -580,7 +585,6 @@ class MusicRadioController extends ChangeNotifier {
     return _enqueueStudioMutation<FmStation?>(() async {
       if (_disposed) return null;
       final prevJson = _studio.toJsonString();
-      final prevTune = _tune;
       final updated = _studio.updateStation(
         id: id,
         frequencyMhz: frequencyMhz,
@@ -591,6 +595,9 @@ class MusicRadioController extends ChangeNotifier {
         defaultLyrics: defaultLyrics,
       );
       if (updated == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return null;
+      }
       if (_tune.presetId == id) {
         final oldPalette = _tune.station.palette;
         _tune = _tune.copyWith(stationSnapshot: updated);
@@ -598,9 +605,6 @@ class MusicRadioController extends ChangeNotifier {
           _fromPalette = oldPalette;
           _paletteEpoch++;
         }
-      }
-      if (!await _persistStudioOrRollback(prevJson, previousTune: prevTune)) {
-        return null;
       }
       if (!_disposed) _notify();
       return updated;
@@ -611,8 +615,10 @@ class MusicRadioController extends ChangeNotifier {
     return _enqueueStudioMutation<bool>(() async {
       if (_disposed) return false;
       final prevJson = _studio.toJsonString();
-      final prevTune = _tune;
       if (!_studio.restoreDefault(id)) return false;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return false;
+      }
       final fresh = _studio.stationById(id);
       if (_tune.presetId == id) {
         final oldPalette = _tune.station.palette;
@@ -621,9 +627,6 @@ class MusicRadioController extends ChangeNotifier {
           _fromPalette = oldPalette;
           _paletteEpoch++;
         }
-      }
-      if (!await _persistStudioOrRollback(prevJson, previousTune: prevTune)) {
-        return false;
       }
       if (!_disposed) _notify();
       return true;
@@ -634,17 +637,16 @@ class MusicRadioController extends ChangeNotifier {
     return _enqueueStudioMutation<bool>(() async {
       if (_disposed) return false;
       final prevJson = _studio.toJsonString();
-      final prevTune = _tune;
       if (!_studio.deleteCustomStation(id)) return false;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return false;
+      }
       if (_tune.presetId == id) {
         final fallback = _studio.stations.first;
         _tune = _tune.copyWith(
           presetId: fallback.id,
           stationSnapshot: fallback,
         );
-      }
-      if (!await _persistStudioOrRollback(prevJson, previousTune: prevTune)) {
-        return false;
       }
       if (!_disposed) _notify();
       return true;
@@ -661,7 +663,6 @@ class MusicRadioController extends ChangeNotifier {
     return _enqueueStudioMutation<LyricDraft?>(() async {
       if (_disposed) return null;
       final prevJson = _studio.toJsonString();
-      final prevTune = _tune;
       final draft = _studio.saveLyricDraft(
         id: id,
         title: title,
@@ -669,11 +670,11 @@ class MusicRadioController extends ChangeNotifier {
         nowMs: _nowMs(),
       );
       if (draft == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return null;
+      }
       if (_tune.activeLyricId == draft.id) {
         _tune = _tune.copyWith(customLyrics: draft.rawLyrics);
-      }
-      if (!await _persistStudioOrRollback(prevJson, previousTune: prevTune)) {
-        return null;
       }
       if (!_disposed) _notify();
       return draft;
@@ -684,18 +685,22 @@ class MusicRadioController extends ChangeNotifier {
     return _enqueueStudioMutation<bool>(() async {
       if (_disposed) return false;
       final prevJson = _studio.toJsonString();
-      final prevTune = _tune;
-      final prevMeta = _activeSegmentMeta;
       if (!_studio.deleteLyricDraft(id)) return false;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return false;
+      }
       if (_tune.activeLyricId == id) {
         _tune = _tune.copyWith(clearActiveLyricId: true);
       }
       if (_activeSegmentMeta?.lyricId == id) {
         _activeSegmentMeta = _activeSegmentMeta!.clearLyricId();
       }
-      if (!await _persistStudioOrRollback(prevJson, previousTune: prevTune)) {
-        _activeSegmentMeta = prevMeta;
-        return false;
+      if (_prebufferedSegmentMeta?.lyricId == id) {
+        _prebufferedSegmentMeta = _prebufferedSegmentMeta!.clearLyricId();
+      }
+      final clearedFavs = await bridge.musicClearFavoriteLyricId(id);
+      if (clearedFavs > 0 && !_disposed) {
+        await loadFavorites();
       }
       if (!_disposed) _notify();
       return true;
@@ -855,9 +860,16 @@ class MusicRadioController extends ChangeNotifier {
       );
       if (_disposed) return false;
       if (res.ok) {
+        final savedFav = res.favorite;
+        if (targetLyricId != null &&
+            savedFav != null &&
+            _studio.lyricById(targetLyricId) == null) {
+          // Concurrent draft deletion during save -> clear the dangling link.
+          await bridge.musicClearFavoriteLyricId(targetLyricId);
+        }
         _favoritesState.linkSegmentFavorite(
           targetSegmentId,
-          res.favorite?.id ?? '',
+          savedFav?.id ?? '',
         );
         await loadFavorites();
         if (_disposed) return false;
@@ -963,6 +975,7 @@ class MusicRadioController extends ChangeNotifier {
     _favoriteHasStartedPlaying = false;
     _segmentId = '';
     _activeSegmentMeta = null;
+    _prebufferedSegmentMeta = null;
     _clearBenchmarkTracking();
     _state = MusicPlaybackState.idle;
     _stage = MusicGenStage.none;
@@ -997,9 +1010,11 @@ class MusicRadioController extends ChangeNotifier {
       _benchmarkSegmentId = segId;
       _benchmarkStartedAtMs = _nowMs();
       _benchmarkTimingFromComposing = false;
+      _benchmarkRecorded = false;
     } else if (_benchmarkSegmentId != null) {
       _clearBenchmarkTracking();
     }
+    _prebufferedSegmentMeta = null;
     _cancelWarmupDebounce();
     _clearBufferState();
     _continuation.onStartNewSegment();
@@ -1469,6 +1484,11 @@ class MusicRadioController extends ChangeNotifier {
         (awaitingId == null || event.segmentId == awaitingId);
 
     if (segmentChanged) {
+      if (_prebufferedSegmentMeta != null &&
+          event.segmentId == _prebufferedSegmentMeta!.segmentId) {
+        _activeSegmentMeta = _prebufferedSegmentMeta;
+        _prebufferedSegmentMeta = null;
+      }
       _prebuffer.onSegmentChanged(event.segmentId);
       _lastObservedPosMs = 0;
     }
@@ -1522,9 +1542,13 @@ class MusicRadioController extends ChangeNotifier {
         _benchmarkStartedAtMs = _nowMs();
         _benchmarkTimingFromComposing = true;
       } else if (event.error == null &&
-          event.stage == MusicGenStage.done &&
+          event.renderComplete &&
+          !_benchmarkRecorded &&
           _benchmarkMode != null &&
           _benchmarkStartedAtMs != null) {
+        // Mark recorded WITHOUT clearing _benchmarkSegmentId so pause/resume
+        // during the remainder of the probe clip never enables radio continuation.
+        _benchmarkRecorded = true;
         final elapsedMs = (_nowMs() - _benchmarkStartedAtMs!).clamp(1, 600000);
         final record = MusicQualityProbeRecord(
           mode: _benchmarkMode!,
@@ -1532,7 +1556,6 @@ class MusicRadioController extends ChangeNotifier {
           rtf: elapsedMs / (kProbeSegmentDurationSecs * 1000.0),
           testedAtMs: _nowMs(),
         );
-        _clearBenchmarkTracking();
         _probeError = null;
         unawaited(_commitBenchmarkRecord(record));
       } else if (segmentChanged || event.state == MusicPlaybackState.idle) {
@@ -1582,6 +1605,12 @@ class MusicRadioController extends ChangeNotifier {
     final res = await bridge.musicCrossfadeToNext(automatic: true);
     if (_disposed || expectedGen != _opGen) return;
     if (res.ok) {
+      // Promote prebuffered metadata snapshot immediately when crossfade commits.
+      if (_prebufferedSegmentMeta != null &&
+          _prebufferedSegmentMeta!.segmentId == _prebuffer.prebufferedSegmentId) {
+        _activeSegmentMeta = _prebufferedSegmentMeta;
+        _prebufferedSegmentMeta = null;
+      }
       // Keep wait state & prebufferedSegmentId alive until target B emits playing/generating.
       _prebuffer.markCrossfadeStarted();
       _notify();
@@ -1638,6 +1667,16 @@ class MusicRadioController extends ChangeNotifier {
     final myPrebufGen = _prebuffer.beginPrebuffer(
       forSegmentId: forSegmentId,
       nextSegmentId: nextSegId,
+    );
+    final prebufStation = _studio.stationById(_tune.presetId);
+    _prebufferedSegmentMeta = _SegmentMetaSnapshot(
+      segmentId: nextSegId,
+      presetId: prebufStation.id,
+      stationName: prebufStation.customName ?? '',
+      caption: _tune.effectiveCaption,
+      bpm: _tune.effectiveBpm,
+      lyricId:
+          _tune.effectiveLyrics.trim().isNotEmpty ? _tune.activeLyricId : null,
     );
     if (_tune.rollingContinuation && _rollingSessionId == null) {
       _resetRollingSession();
