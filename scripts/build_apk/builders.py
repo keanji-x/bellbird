@@ -190,7 +190,8 @@ def _should_bundle_vk_ace_decoder(
     needs_vk_ace = (
         is_core
         or (plan.model_id == ACE_MODEL_ID)
-        or plan.profile_id.startswith("ace")
+        or plan.profile_id == "ace"
+        or plan.profile_id.startswith(("ace-", "ace_"))
     )
     return bool(
         needs_vk_ace

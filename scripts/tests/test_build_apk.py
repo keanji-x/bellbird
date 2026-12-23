@@ -3104,6 +3104,11 @@ def test_should_bundle_vk_ace_decoder_gating(tmp_path: Path):
         _plan("ming_tts", "ming-npu-v79"),
         is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
     ) is False
+    # Unrelated profile names starting with "ace" (e.g. "acer-...") must not false-match
+    assert _should_bundle_vk_ace_decoder(
+        _plan("voxcpm2", "acer-voxcpm2-v79"),
+        is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is False
     # bbpack mode never bundles .so
     assert _should_bundle_vk_ace_decoder(
         _plan(ACE_MODEL_ID, "ace-v5-bbpack"),

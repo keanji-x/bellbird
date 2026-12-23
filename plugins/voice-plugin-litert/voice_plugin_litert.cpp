@@ -762,8 +762,12 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             }
             void* mapped = nullptr;
             st = LiteRtLockTensorBuffer(h->in_buffers[s], &mapped, kLiteRtTensorBufferLockModeWrite);
-            if (st != kLiteRtStatusOk || mapped == nullptr) {
+            if (st != kLiteRtStatusOk) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(in)", st));
+            }
+            if (mapped == nullptr) {
+                (void)LiteRtUnlockTensorBuffer(h->in_buffers[s]);
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, "LiteRtLockTensorBuffer(in) returned null pointer");
             }
             std::memcpy(mapped, src.data, copy_bytes);
             if (copy_bytes < total_bytes) {
@@ -798,8 +802,12 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             }
             void* mapped = nullptr;
             st = LiteRtLockTensorBuffer(h->out_buffers[s], &mapped, kLiteRtTensorBufferLockModeRead);
-            if (st != kLiteRtStatusOk || mapped == nullptr) {
+            if (st != kLiteRtStatusOk) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(out)", st));
+            }
+            if (mapped == nullptr) {
+                (void)LiteRtUnlockTensorBuffer(h->out_buffers[s]);
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, "LiteRtLockTensorBuffer(out) returned null pointer");
             }
             if (copy_elems > 0u) {
                 std::memcpy(h->out_staging[s].data(), mapped, copy_bytes);
