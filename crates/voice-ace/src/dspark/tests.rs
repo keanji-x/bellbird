@@ -756,18 +756,31 @@ fn dispatch_overlapped_runs_concurrently_and_preserves_error_and_panic_safety() 
         );
         assert_eq!(aborted_res, Some(Err(TtsError::Cancelled)));
 
-        // 3. Caller panic joins all workers before unwinding.
+        // 3. Caller panic joins all active workers before unwinding (synchronized deterministically).
+        let worker_entered = std::sync::Arc::new(AtomicBool::new(false));
         let worker_finished = std::sync::Arc::new(AtomicBool::new(false));
+        let we = std::sync::Arc::clone(&worker_entered);
         let wf = std::sync::Arc::clone(&worker_finished);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: Option<Result<(), TtsError>> = pool.dispatch_overlapped(
                 2,
                 &|_| {
+                    we.store(true, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(15));
                     wf.store(true, Ordering::Release);
                 },
                 &|| false,
-                || -> Result<(), TtsError> { panic!("caller boom") },
+                || -> Result<(), TtsError> {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !worker_entered.load(Ordering::Acquire) && Instant::now() < deadline {
+                        std::thread::yield_now();
+                    }
+                    assert!(
+                        worker_entered.load(Ordering::Acquire),
+                        "expected at least one worker to enter before caller panics"
+                    );
+                    panic!("caller boom")
+                },
             );
         }));
         assert!(caught.is_err());
