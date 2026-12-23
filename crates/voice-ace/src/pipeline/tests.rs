@@ -3459,4 +3459,19 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         assert_eq!(c.get("dit0").copied(), Some(7));
         assert_eq!(c.get("dit1").copied(), Some(7));
     }
+
+    // 5. Runtime reduced dit_steps=3 on TaylorSeer profile succeeds cleanly without skipping.
+    counts.lock().unwrap().clear();
+    let mut short_override = base_req.clone();
+    short_override.dit_steps = Some(3);
+    let eff_short = pipe.effective_config(&short_override).unwrap();
+    assert_eq!(eff_short.dit_steps, 3);
+    assert!(!eff_short.effective_solver().unwrap().should_reuse_at(2));
+    pipe.generate_song(&short_override, &CancelToken::new(), &mut |_| {}).unwrap();
+    {
+        let c = counts.lock().unwrap();
+        assert_eq!(c.get("tail").copied(), Some(3));
+        assert_eq!(c.get("dit0").copied(), Some(3));
+        assert_eq!(c.get("dit1").copied(), Some(3));
+    }
 }

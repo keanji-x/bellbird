@@ -200,7 +200,23 @@ pub struct FlowSolverSpec {
     pub cache: FlowCachePolicy,
 }
 
+/// Explicit per-evaluation residual cache action replacing ambiguous `(allow, record)` booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStepAction {
+    /// Run fresh `(dit0, dit1)` and record residuals for future reuse.
+    Record,
+    /// Run fresh `(dit0, dit1)` without reading, recording, or clearing history (e.g., RK2 midpoint).
+    Bypass,
+    /// Reuse/extrapolate if valid while retaining history; on fallback, run fresh and record.
+    ReuseKeep,
+    /// Reuse/extrapolate if valid then immediately drop history; on fallback, run fresh and drop.
+    ReuseAndRelease,
+    /// Run fresh `(dit0, dit1)` without recording and immediately drop history.
+    Release,
+}
+
 impl FlowSolverSpec {
+    /// Runtime validation allowing reduced `steps` overrides (e.g., `Fast` profile with `dit_steps=3`).
     pub fn validate(&self) -> Result<(), TtsError> {
         if self.steps == 0 || self.steps > MAX_DIT_STEPS {
             return Err(invalid(format!(
@@ -261,6 +277,34 @@ impl FlowSolverSpec {
         Ok(())
     }
 
+    /// Strict validation for manifest-declared profiles: rejects unreachable `skip_steps` and
+    /// `min_steps > steps` so dead cache configurations fail fast at load time.
+    pub fn validate_declared_profile(&self) -> Result<(), TtsError> {
+        self.validate()?;
+        if let FlowCachePolicy::TaylorSeerDit01 {
+            min_steps,
+            skip_steps,
+            ..
+        } = &self.cache
+        {
+            if *min_steps > self.steps {
+                return Err(invalid(format!(
+                    "taylor_seer min_steps {min_steps} exceeds declared steps {}",
+                    self.steps
+                )));
+            }
+            for &s in skip_steps {
+                if s >= self.steps {
+                    return Err(invalid(format!(
+                        "taylor_seer skip step {s} is unreachable for declared steps {}",
+                        self.steps
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn nfe_per_window(&self) -> Result<usize, TtsError> {
         if self.use_rk2 {
             self.steps
@@ -288,6 +332,17 @@ impl FlowSolverSpec {
 
     pub fn will_reuse_after(&self, step: usize) -> bool {
         ((step + 1)..self.steps).any(|s| self.should_reuse_at(s))
+    }
+
+    pub fn cache_action_at(&self, step: usize) -> CacheStepAction {
+        let reuse = self.should_reuse_at(step);
+        let keep = self.will_reuse_after(step);
+        match (reuse, keep) {
+            (true, true) => CacheStepAction::ReuseKeep,
+            (true, false) => CacheStepAction::ReuseAndRelease,
+            (false, true) => CacheStepAction::Record,
+            (false, false) => CacheStepAction::Release,
+        }
     }
 
     /// Map legacy `(steps, dit_cache)` (`0..=4`) bit-exactly into an orthogonal [`FlowSolverSpec`].
@@ -549,19 +604,22 @@ impl FlowResidualCache {
         }
     }
 
-    /// Evaluate `(dit0, dit1)` returning `(h1, reused_cache)`.
+    /// Evaluate `(dit0, dit1)` returning `(h1, reused_cache)` according to [`CacheStepAction`].
     ///
-    /// When `record_after` is `false`, no residual diff is computed or stored and any retained
-    /// residual history buffers are dropped immediately.
+    /// - `Record`: fresh eval + record residual history.
+    /// - `Bypass`: fresh eval without reading, recording, or clearing history (for RK2 midpoints).
+    /// - `ReuseKeep`: reuse/extrapolate if valid keeping history; on fallback, fresh eval + record.
+    /// - `ReuseAndRelease`: reuse/extrapolate if valid then drop history; on fallback, fresh eval + drop.
+    /// - `Release`: fresh eval without recording and immediately drop history.
     pub fn eval_dit01(
         &mut self,
         dit_in: &[f32],
         t: f32,
-        allow_cache: bool,
-        record_after: bool,
+        action: CacheStepAction,
         mut run_dit0: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
         mut run_dit1: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
     ) -> Result<(Vec<f32>, bool), TtsError> {
+        let allow_cache = matches!(action, CacheStepAction::ReuseKeep | CacheStepAction::ReuseAndRelease);
         match &mut self.state {
             FlowResidualState::None => {
                 let h0 = run_dit0(dit_in)?;
@@ -594,7 +652,7 @@ impl FlowResidualCache {
                             })
                             .collect();
                         if all_finite {
-                            if !record_after {
+                            if action == CacheStepAction::ReuseAndRelease {
                                 *cached_mid = None;
                             }
                             return Ok((h1, true));
@@ -605,10 +663,14 @@ impl FlowResidualCache {
                 if h1.len() != h0.len() {
                     return Err(invalid("dit1 residual shape mismatch"));
                 }
-                if record_after {
-                    *cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                } else {
-                    *cached_mid = None;
+                match action {
+                    CacheStepAction::Record | CacheStepAction::ReuseKeep => {
+                        *cached_mid = Some(h1.iter().zip(&h0).map(|(a, b)| a - b).collect());
+                    }
+                    CacheStepAction::ReuseAndRelease | CacheStepAction::Release => {
+                        *cached_mid = None;
+                    }
+                    CacheStepAction::Bypass => {}
                 }
                 Ok((h1, false))
             }
@@ -625,7 +687,7 @@ impl FlowResidualCache {
                         Some((h0, h1))
                     });
                     if let Some((_h0, h1)) = extrapolated {
-                        if !record_after {
+                        if action == CacheStepAction::ReuseAndRelease {
                             d0.clear();
                             d1.clear();
                         }
@@ -640,12 +702,16 @@ impl FlowResidualCache {
                 if h1.len() != h0.len() {
                     return Err(invalid("dit1 residual shape mismatch"));
                 }
-                if record_after {
-                    d0.record_diff(t, &h0, dit_in);
-                    d1.record_diff(t, &h1, &h0);
-                } else {
-                    d0.clear();
-                    d1.clear();
+                match action {
+                    CacheStepAction::Record | CacheStepAction::ReuseKeep => {
+                        d0.record_diff(t, &h0, dit_in);
+                        d1.record_diff(t, &h1, &h0);
+                    }
+                    CacheStepAction::ReuseAndRelease | CacheStepAction::Release => {
+                        d0.clear();
+                        d1.clear();
+                    }
+                    CacheStepAction::Bypass => {}
                 }
                 Ok((h1, false))
             }
@@ -781,8 +847,8 @@ pub fn adams_weights(nodes: &[f32], start: f32, end: f32) -> Vec<f32> {
 }
 
 /// Solve one window with AB3 + optional RK2 midpoint driven by an orthogonal [`FlowSolverSpec`].
-/// Passes `(x_cur, t, allow_cache, record_after)` to `predict`; on step-0 RK2 midpoint passes
-/// `(allow_cache = false, record_after = false)`.
+/// Passes `(x_cur, t, cache_action)` to `predict`; on step-0 RK2 midpoint passes
+/// [`CacheStepAction::Bypass`] so step-0 residual history is preserved.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_window_ab3_spec(
     random: &[f32],
@@ -792,7 +858,7 @@ pub fn solve_window_ab3_spec(
     window_frames: usize,
     redo: usize,
     spec: &FlowSolverSpec,
-    mut predict: impl FnMut(&[f32], f32, bool, bool) -> Result<Vec<f32>, TtsError>,
+    mut predict: impl FnMut(&[f32], f32, CacheStepAction) -> Result<Vec<f32>, TtsError>,
 ) -> Result<Vec<f32>, TtsError> {
     spec.validate()?;
     let steps = spec.steps;
@@ -814,7 +880,7 @@ pub fn solve_window_ab3_spec(
         (Vec::with_capacity(3), Vec::with_capacity(3));
     let (mut state, mut buf, mut mid_x0, mut mid_eps) =
         (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
-    let mut eval = |a: &[f32], b: &[f32], t: f32, allow: bool, record: bool, dst: &mut [f32]| {
+    let mut eval = |a: &[f32], b: &[f32], t: f32, action: CacheStepAction, dst: &mut [f32]| {
         for i in 0..valid_elems {
             dst[i] = if i < locked {
                 (1.0 - t) * reference[i] + t * random[i]
@@ -823,7 +889,7 @@ pub fn solve_window_ab3_spec(
             };
         }
         dst[valid_elems..].copy_from_slice(&source[valid_elems..]);
-        predict(dst, t, allow, record)
+        predict(dst, t, action)
     };
     let grid = build_time_grid_for_spec(spec)?;
     for step in 0..steps {
@@ -831,9 +897,8 @@ pub fn solve_window_ab3_spec(
         for i in 0..n {
             state[i] = (1.0 - t) * x0[i] + t * eps[i];
         }
-        let allow = spec.should_reuse_at(step);
-        let record = spec.will_reuse_after(step);
-        let v = eval(&x0, &eps, t, allow, record, &mut buf)?;
+        let action = spec.cache_action_at(step);
+        let v = eval(&x0, &eps, t, action, &mut buf)?;
         if v.len() != n {
             return Err(invalid("velocity length mismatch"));
         }
@@ -848,7 +913,13 @@ pub fn solve_window_ab3_spec(
                 mid_x0[i] = state[i] - t * history[0][i];
                 mid_eps[i] = state[i] + (1.0 - t) * history[0][i];
             }
-            let mv = eval(&mid_x0, &mid_eps, t - (t - next) * 0.5, false, false, &mut buf)?;
+            let mv = eval(
+                &mid_x0,
+                &mid_eps,
+                t - (t - next) * 0.5,
+                CacheStepAction::Bypass,
+                &mut buf,
+            )?;
             if mv.len() != n {
                 return Err(invalid("midpoint velocity length mismatch"));
             }
@@ -889,11 +960,11 @@ pub fn solve_window_ab3_spec(
 /// Standalone single-window AB3 solver shared with `voice-ace` CLI (`main.rs`).
 /// Preserves bit-exact uniform `dt = 1/N` AB3 + step-0 RK2 math for `TimeGrid::Uniform` with
 /// `use_rk2 == true`, and uses [`build_time_grid_for_spec`] + [`adams_weights`] otherwise.
-/// Passes `(x_cur, t, allow_cache, record_after)` to `predict` (with `(false, false)` on RK2 midpoint).
+/// Passes `(x_cur, t, cache_action)` to `predict` (with [`CacheStepAction::Bypass`] on RK2 midpoint).
 pub fn solve_standalone_ab3_spec(
     mut x: Vec<f32>,
     spec: &FlowSolverSpec,
-    mut predict: impl FnMut(&[f32], f32, bool, bool) -> Result<Vec<f32>, TtsError>,
+    mut predict: impl FnMut(&[f32], f32, CacheStepAction) -> Result<Vec<f32>, TtsError>,
 ) -> Result<Vec<f32>, TtsError> {
     spec.validate()?;
     let steps = spec.steps;
@@ -901,15 +972,14 @@ pub fn solve_standalone_ab3_spec(
         let (mut last, mut older, dt) = (Vec::new(), Vec::new(), 1.0 / (steps as f32));
         for step in 0..steps {
             let t = 1.0 - (step as f32) * dt;
-            let allow = spec.should_reuse_at(step);
-            let record = spec.will_reuse_after(step);
-            let v = predict(&x, t, allow, record)?;
+            let action = spec.cache_action_at(step);
+            let v = predict(&x, t, action)?;
             if v.len() != x.len() {
                 return Err(invalid("velocity length mismatch"));
             }
             if step == 0 {
                 let mid: Vec<_> = x.iter().zip(&v).map(|(a, b)| a - b * (dt * 0.5)).collect();
-                let slope = predict(&mid, t - dt * 0.5, false, false)?;
+                let slope = predict(&mid, t - dt * 0.5, CacheStepAction::Bypass)?;
                 if slope.len() != x.len() {
                     return Err(invalid("midpoint slope length mismatch"));
                 }
@@ -935,9 +1005,8 @@ pub fn solve_standalone_ab3_spec(
             (Vec::with_capacity(3), Vec::with_capacity(3));
         for step in 0..steps {
             let (t, next) = (grid[step], grid[step + 1]);
-            let allow = spec.should_reuse_at(step);
-            let record = spec.will_reuse_after(step);
-            let v = predict(&x, t, allow, record)?;
+            let action = spec.cache_action_at(step);
+            let v = predict(&x, t, action)?;
             if v.len() != x.len() {
                 return Err(invalid("velocity length mismatch"));
             }
@@ -954,7 +1023,7 @@ pub fn solve_standalone_ab3_spec(
                     .zip(&history[0])
                     .map(|(a, b)| a - b * (dt * 0.5))
                     .collect();
-                let slope = predict(&mid, t - dt * 0.5, false, false)?;
+                let slope = predict(&mid, t - dt * 0.5, CacheStepAction::Bypass)?;
                 if slope.len() != x.len() {
                     return Err(invalid("midpoint slope length mismatch"));
                 }
@@ -995,7 +1064,10 @@ pub fn solve_window_ab3(
         window_frames,
         redo,
         &spec,
-        |x_cur, t, allow, _record| predict(x_cur, t, allow),
+        |x_cur, t, action| {
+            let allow = matches!(action, CacheStepAction::ReuseKeep | CacheStepAction::ReuseAndRelease);
+            predict(x_cur, t, allow)
+        },
     )
 }
 
@@ -1132,7 +1204,7 @@ pub(crate) fn render_flow_window(
         frames,
         redo,
         &solver,
-        |x_cur, t, allow_cache, record_after| {
+        |x_cur, t, cache_action| {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             scratch.step_in[..frames * LATENT_DIM].copy_from_slice(x_cur);
             fill_time_embed(&mut scratch.step_in[frames * LATENT_DIM..], t)?;
@@ -1145,8 +1217,7 @@ pub(crate) fn render_flow_window(
             let (h1, _reused) = residual_cache.eval_dit01(
                 scratch.dit_in,
                 t,
-                allow_cache,
-                record_after,
+                cache_action,
                 |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
                 |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
             )?;
@@ -1503,21 +1574,25 @@ mod tests {
             },
         };
         assert_eq!(
-            (0..5).map(|s| (spec_single.should_reuse_at(s), spec_single.will_reuse_after(s))).collect::<Vec<_>>(),
-            vec![(false, true), (false, true), (true, false), (false, false), (false, false)]
+            (0..5).map(|s| spec_single.cache_action_at(s)).collect::<Vec<_>>(),
+            vec![
+                CacheStepAction::Record,
+                CacheStepAction::Record,
+                CacheStepAction::ReuseAndRelease,
+                CacheStepAction::Release,
+                CacheStepAction::Release,
+            ]
         );
         let grid5 = build_time_grid_for_spec(&spec_single).unwrap();
         let mut cache = FlowResidualCache::new(&spec_single.cache);
         let (mut d0_calls, mut d1_calls, mut reused_steps) = (0usize, 0usize, Vec::new());
         for (step, &t) in grid5.iter().take(5).enumerate() {
-            let allow = spec_single.should_reuse_at(step);
-            let record = spec_single.will_reuse_after(step);
+            let action = spec_single.cache_action_at(step);
             let (h1, reused) = cache
                 .eval_dit01(
                     &[1.0, 2.0],
                     t,
-                    allow,
-                    record,
+                    action,
                     |inp| { d0_calls += 1; Ok(inp.iter().map(|&v| v + 0.5 * t).collect()) },
                     |inp| { d1_calls += 1; Ok(inp.iter().map(|&v| v + 0.25 * t).collect()) },
                 )
@@ -1551,14 +1626,12 @@ mod tests {
         let mut cache_multi = FlowResidualCache::new(&spec_multi.cache);
         let (mut m0, mut m1, mut m_reused) = (0usize, 0usize, Vec::new());
         for (step, &t) in grid6.iter().take(6).enumerate() {
-            let allow = spec_multi.should_reuse_at(step);
-            let record = spec_multi.will_reuse_after(step);
+            let action = spec_multi.cache_action_at(step);
             let (_h1, reused) = cache_multi
                 .eval_dit01(
                     &[0.5, -0.5],
                     t,
-                    allow,
-                    record,
+                    action,
                     |inp| { m0 += 1; Ok(inp.iter().map(|&v| v + 0.1 * t).collect()) },
                     |inp| { m1 += 1; Ok(inp.iter().map(|&v| v + 0.2 * t).collect()) },
                 )
@@ -1575,21 +1648,20 @@ mod tests {
         assert_eq!(m_reused, vec![2, 4]);
         assert_eq!((m0, m1), (4, 4));
 
-        // 3. Non-finite extrapolation falls back cleanly and clears when record_after=false.
+        // 3. Non-finite extrapolation falls back cleanly and clears when action=ReuseAndRelease.
         let mut nf_cache = FlowResidualCache::new(&spec_single.cache);
         nf_cache
-            .eval_dit01(&[0.0], 1.0, false, true, |_| Ok(vec![f32::MAX]), |h| Ok(vec![h[0]]))
+            .eval_dit01(&[0.0], 1.0, CacheStepAction::Record, |_| Ok(vec![f32::MAX]), |h| Ok(vec![h[0]]))
             .unwrap();
         nf_cache
-            .eval_dit01(&[0.0], 0.7, false, true, |_| Ok(vec![-f32::MAX]), |h| Ok(vec![h[0]]))
+            .eval_dit01(&[0.0], 0.7, CacheStepAction::Record, |_| Ok(vec![-f32::MAX]), |h| Ok(vec![h[0]]))
             .unwrap();
         let (mut fc0, mut fc1) = (0usize, 0usize);
         let (h1, reused) = nf_cache
             .eval_dit01(
                 &[0.0],
                 0.4,
-                true,
-                false,
+                CacheStepAction::ReuseAndRelease,
                 |_| { fc0 += 1; Ok(vec![0.5]) },
                 |h| { fc1 += 1; Ok(vec![h[0] + 0.25]) },
             )
@@ -1604,10 +1676,9 @@ mod tests {
         let mut odd_cache = FlowResidualCache::new(&spec_odd.cache);
         let mut odd_reused = Vec::new();
         for step in 0..5 {
-            let allow = spec_odd.should_reuse_at(step);
-            let record = spec_odd.will_reuse_after(step);
+            let action = spec_odd.cache_action_at(step);
             let (_h1, reused) = odd_cache
-                .eval_dit01(&[1.0], 1.0 - step as f32 * 0.2, allow, record, |x| Ok(x.to_vec()), |x| Ok(vec![x[0] + 0.5]))
+                .eval_dit01(&[1.0], 1.0 - step as f32 * 0.2, action, |x| Ok(x.to_vec()), |x| Ok(vec![x[0] + 0.5]))
                 .unwrap();
             if reused {
                 odd_reused.push(step);
@@ -1617,5 +1688,118 @@ mod tests {
             }
         }
         assert_eq!(odd_reused, vec![3]);
+    }
+
+    #[test]
+    fn rk2_midpoint_bypasses_and_preserves_taylorseer_history_in_both_solvers() {
+        let spec = FlowSolverSpec {
+            steps: 5,
+            grid: TimeGrid::Uniform,
+            use_rk2: true,
+            cache: FlowCachePolicy::TaylorSeerDit01 {
+                min_steps: 4,
+                skip_steps: vec![2],
+                damp_d0: 0.75,
+                damp_d1: 0.65,
+            },
+        };
+        let expected_actions = vec![
+            CacheStepAction::Record,          // step 0
+            CacheStepAction::Bypass,          // step 0 RK2 midpoint (MUST NOT clear step-0 history)
+            CacheStepAction::Record,          // step 1
+            CacheStepAction::ReuseAndRelease, // step 2 (extrapolates from step 0 & step 1, then drops)
+            CacheStepAction::Release,         // step 3
+            CacheStepAction::Release,         // step 4
+        ];
+
+        // 1. solve_window_ab3_spec
+        let (frames, n) = (4, 4 * LATENT_DIM);
+        let (random, source) = (vec![1.0f32; n], vec![0.0f32; n]);
+        let mut win_cache = FlowResidualCache::new(&spec.cache);
+        let (mut win_actions, mut win_reused, mut win_d0, mut win_d1) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        let mut win_idx = 0usize;
+        let _ = solve_window_ab3_spec(&random, &source, &[], frames, frames, 0, &spec, |inp, t, action| {
+            win_actions.push(action);
+            let (h1, reused) = win_cache.eval_dit01(
+                inp,
+                t,
+                action,
+                |x| { win_d0 += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
+                |x| { win_d1 += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
+            )?;
+            if reused {
+                win_reused.push(win_idx);
+            }
+            if action == CacheStepAction::Bypass {
+                assert!(!win_cache.is_empty(), "RK2 midpoint must preserve step-0 TaylorSeer history");
+            }
+            if win_idx >= 3 {
+                assert!(win_cache.is_empty(), "cache must be empty immediately after step 2");
+            }
+            win_idx += 1;
+            Ok(vec![h1[0] * 0.0 + 0.25; n])
+        })
+        .unwrap();
+        assert_eq!(win_actions, expected_actions);
+        assert_eq!(win_reused, vec![3], "eval index 3 is solver step 2");
+        assert_eq!((win_d0, win_d1), (5, 5), "6 total NFEs minus 1 skipped step 2");
+        assert!(win_cache.is_empty());
+
+        // 2. solve_standalone_ab3_spec
+        let mut cli_cache = FlowResidualCache::new(&spec.cache);
+        let (mut cli_actions, mut cli_reused, mut cli_d0, mut cli_d1) = (Vec::new(), Vec::new(), 0usize, 0usize);
+        let mut cli_idx = 0usize;
+        let _ = solve_standalone_ab3_spec(vec![1.0, 2.0], &spec, |inp, t, action| {
+            cli_actions.push(action);
+            let (h1, reused) = cli_cache.eval_dit01(
+                inp,
+                t,
+                action,
+                |x| { cli_d0 += 1; Ok(x.iter().map(|&v| v + 0.1 * t).collect()) },
+                |x| { cli_d1 += 1; Ok(x.iter().map(|&v| v + 0.2 * t).collect()) },
+            )?;
+            if reused {
+                cli_reused.push(cli_idx);
+            }
+            if action == CacheStepAction::Bypass {
+                assert!(!cli_cache.is_empty(), "RK2 midpoint must preserve step-0 TaylorSeer history");
+            }
+            if cli_idx >= 3 {
+                assert!(cli_cache.is_empty(), "cache must be empty immediately after step 2");
+            }
+            cli_idx += 1;
+            Ok(vec![h1[0] * 0.0 + 0.25, h1[1] * 0.0 - 0.5])
+        })
+        .unwrap();
+        assert_eq!(cli_actions, expected_actions);
+        assert_eq!(cli_reused, vec![3]);
+        assert_eq!((cli_d0, cli_d1), (5, 5));
+        assert!(cli_cache.is_empty());
+
+        // 3. Also verify Power grid + rk2=true path inside solve_standalone_ab3_spec.
+        let power_rk2 = FlowSolverSpec {
+            grid: TimeGrid::Power { gamma: 1.4 },
+            ..spec
+        };
+        let mut p_cache = FlowResidualCache::new(&power_rk2.cache);
+        let (mut p_actions, mut p_reused) = (Vec::new(), 0usize);
+        let _ = solve_standalone_ab3_spec(vec![1.0, 2.0], &power_rk2, |inp, t, action| {
+            p_actions.push(action);
+            let (h1, reused) = p_cache.eval_dit01(
+                inp,
+                t,
+                action,
+                |x| Ok(x.iter().map(|&v| v + 0.1 * t).collect()),
+                |x| Ok(x.iter().map(|&v| v + 0.2 * t).collect()),
+            )?;
+            if reused {
+                p_reused += 1;
+            }
+            Ok(vec![h1[0] * 0.0 + 0.25, h1[1] * 0.0 - 0.5])
+        })
+        .unwrap();
+        assert_eq!(p_actions, expected_actions);
+        assert_eq!(p_reused, 1);
+        assert!(p_cache.is_empty());
     }
 }

@@ -24,7 +24,7 @@ pub use pipeline::{
     StageTimings,
 };
 pub use pipeline::flow::{
-    FlowCachePolicy, FlowResidualCache, FlowSolverSpec, QualityProfile, TimeGrid,
+    CacheStepAction, FlowCachePolicy, FlowResidualCache, FlowSolverSpec, QualityProfile, TimeGrid,
 };
 
 pub(crate) use flash::{invalid, ExpectedRecurrent};

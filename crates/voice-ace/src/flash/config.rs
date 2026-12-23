@@ -211,7 +211,7 @@ impl RenderProfile {
                 self.loop_depth
             )));
         }
-        self.solver.validate()
+        self.solver.validate_declared_profile()
     }
 }
 
@@ -284,16 +284,16 @@ impl RenderProfiles {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum TimeGridDto {
-    Uniform,
+    Uniform {},
     Power { gamma: f64 },
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum CachePolicyDto {
-    None,
-    ReuseDit1Odd,
-    ReuseDit1Interior,
+    None {},
+    ReuseDit1Odd {},
+    ReuseDit1Interior {},
     TaylorSeerDit01 {
         min_steps: usize,
         skip_steps: Vec<usize>,
@@ -326,13 +326,13 @@ struct RenderProfilesDto {
 impl RenderProfileDto {
     fn into_profile(self) -> Result<RenderProfile, TtsError> {
         let grid = match self.grid {
-            TimeGridDto::Uniform => crate::flow::TimeGrid::Uniform,
+            TimeGridDto::Uniform {} => crate::flow::TimeGrid::Uniform,
             TimeGridDto::Power { gamma } => crate::flow::TimeGrid::Power { gamma },
         };
         let cache = match self.cache {
-            CachePolicyDto::None => crate::flow::FlowCachePolicy::None,
-            CachePolicyDto::ReuseDit1Odd => crate::flow::FlowCachePolicy::ReuseDit1Odd,
-            CachePolicyDto::ReuseDit1Interior => crate::flow::FlowCachePolicy::ReuseDit1Interior,
+            CachePolicyDto::None {} => crate::flow::FlowCachePolicy::None,
+            CachePolicyDto::ReuseDit1Odd {} => crate::flow::FlowCachePolicy::ReuseDit1Odd,
+            CachePolicyDto::ReuseDit1Interior {} => crate::flow::FlowCachePolicy::ReuseDit1Interior,
             CachePolicyDto::TaylorSeerDit01 {
                 min_steps,
                 skip_steps,
@@ -937,6 +937,14 @@ mod tests {
             custom_accel.replace(r#""skip_steps":[2,4]"#, r#""skip_steps":[]"#),
             // Invalid min_steps
             custom_accel.replace(r#""min_steps":5"#, r#""min_steps":2"#),
+            // Extra fields inside internally-tagged empty struct variants MUST be rejected
+            custom_nested.replace(r#"{"type":"uniform"}"#, r#"{"type":"uniform","gamma":1.5}"#),
+            custom_nested.replace(r#"{"type":"none"}"#, r#"{"type":"none","damp_d0":0.5}"#),
+            custom_nested.replace(r#"{"type":"reuse_dit1_odd"}"#, r#"{"type":"reuse_dit1_odd","extra":1}"#),
+            custom_nested.replace(r#"{"type":"reuse_dit1_interior"}"#, r#"{"type":"reuse_dit1_interior","extra":1}"#),
+            // Unreachable skip_steps (>= declared steps) and min_steps > declared steps MUST be rejected
+            custom_accel.replace(r#""dit_steps":7"#, r#""dit_steps":5"#).replace(r#""skip_steps":[2,4]"#, r#""skip_steps":[5]"#),
+            custom_accel.replace(r#""dit_steps":7"#, r#""dit_steps":3"#).replace(r#""min_steps":5"#, r#""min_steps":4"#),
         ] {
             assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
         }
