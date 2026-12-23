@@ -30,8 +30,12 @@ class RadioComposerHooks {
   final bool Function(String id)? hasBuiltInOverride;
   final List<LyricDraft> lyricsNotebook;
   final Map<MusicRenderMode, MusicQualityProbeRecord> probeRecords;
-  final Future<FmStation?> Function(FmStationSaved data, int paletteIndex, String keyscale)?
-  onCreateStation;
+  final Future<FmStation?> Function(
+    FmStationSaved data,
+    int paletteIndex,
+    String keyscale,
+    String timesignature,
+  )? onCreateStation;
   final Future<FmStation?> Function(String id, FmStationSaved data)?
   onSaveStationEdit;
   final Future<bool> Function(String id)? onRestoreBuiltInStation;
@@ -99,6 +103,7 @@ class _RadioComposerSheetContentState
   late String? _keyscale;
   late bool _rollingContinuation;
   late MusicRenderMode _renderMode;
+  String? _saveError;
   late final TextEditingController _captionCtrl;
 
   @override
@@ -193,20 +198,34 @@ class _RadioComposerSheetContentState
     if (!mounted || res == null) return;
 
     if (existing == null && res is FmStationSaved) {
+      final inheritedKey = (_keyscale?.trim().isNotEmpty == true)
+          ? _keyscale!.trim()
+          : active.keyscale;
       final created = widget.hooks.onCreateStation != null
-          ? await widget.hooks.onCreateStation!(res, res.paletteIndex, active.keyscale)
+          ? await widget.hooks.onCreateStation!(
+              res,
+              res.paletteIndex,
+              inheritedKey,
+              active.timesignature,
+            )
           : FmStation(
               id: 'fm_local_${DateTime.now().millisecondsSinceEpoch}',
               frequencyMhz: FmStationStore.snapFrequency(res.frequencyMhz),
               customName: res.name,
               caption: res.caption,
               bpm: res.bpm,
-              keyscale: active.keyscale,
+              keyscale: inheritedKey,
+              timesignature: active.timesignature,
               paletteIndex: res.paletteIndex,
               isBuiltIn: false,
             );
-      if (!mounted || created == null) return;
+      if (!mounted) return;
+      if (created == null) {
+        setState(() => _saveError = AppStrings.of(context).radioStudioSaveFailed);
+        return;
+      }
       setState(() {
+        _saveError = null;
         _stations = [..._stations, created]
           ..sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
         _presetId = created.id;
@@ -225,28 +244,41 @@ class _RadioComposerSheetContentState
               bpm: res.bpm,
               paletteIndex: res.paletteIndex,
             );
-      if (!mounted || updated == null) return;
+      if (!mounted) return;
+      if (updated == null) {
+        setState(() => _saveError = AppStrings.of(context).radioStudioSaveFailed);
+        return;
+      }
       setState(() {
+        _saveError = null;
         _stations = [for (final s in _stations) s.id == existing.id ? updated : s]
           ..sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
       });
     } else if (existing != null && res is FmStationRestored) {
       if (widget.hooks.onRestoreBuiltInStation != null &&
           !await widget.hooks.onRestoreBuiltInStation!(existing.id)) {
+        if (mounted) {
+          setState(() => _saveError = AppStrings.of(context).radioStudioSaveFailed);
+        }
         return;
       }
       if (!mounted) return;
       setState(() {
+        _saveError = null;
         _stations = [for (final s in _stations) s.id == existing.id ? FmStation.byId(existing.id) : s]
           ..sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
       });
     } else if (existing != null && res is FmStationDeleted) {
       if (widget.hooks.onDeleteCustomStation != null &&
           !await widget.hooks.onDeleteCustomStation!(existing.id)) {
+        if (mounted) {
+          setState(() => _saveError = AppStrings.of(context).radioStudioSaveFailed);
+        }
         return;
       }
       if (!mounted) return;
       setState(() {
+        _saveError = null;
         _stations = _stations.where((s) => s.id != existing.id).toList();
         if (_presetId == existing.id && _stations.isNotEmpty) {
           _presetId = _stations.first.id;
@@ -275,11 +307,14 @@ class _RadioComposerSheetContentState
         rawLyrics: res.rawLyrics,
       );
       if (!mounted) return;
-      // If limit reached or disk write failed, keep editor state untouched without faking save.
-      if (draft == null) return;
+      if (draft == null) {
+        setState(() => _saveError = AppStrings.of(context).radioStudioSaveFailed);
+        return;
+      }
       savedId = draft.id;
     }
     setState(() {
+      _saveError = null;
       _customLyrics = res.rawLyrics;
       _activeLyricId = res.rawLyrics.isEmpty ? null : savedId;
       _activeLyricTitle = res.rawLyrics.isEmpty ? null : res.title;
@@ -327,6 +362,14 @@ class _RadioComposerSheetContentState
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (_saveError != null) ...[
+                Text(
+                  _saveError!,
+                  key: const Key('radio_composer_save_error'),
+                  style: const TextStyle(color: Color(0xFFF3B6A5), fontSize: 12),
+                ),
+                const SizedBox(height: 8),
+              ],
               BraunPromptBox(
                 fieldKey: const Key('radio_tune_caption_field'),
                 controller: _captionCtrl,

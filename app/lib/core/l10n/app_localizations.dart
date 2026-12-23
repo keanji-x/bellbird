@@ -2859,6 +2859,12 @@ abstract class AppLocalizations {
   /// **'Playing'**
   String get radioPlayingTag;
 
+  /// No description provided for @radioStudioSaveFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save; previous state restored'**
+  String get radioStudioSaveFailed;
+
   /// No description provided for @radioStatusRollingBuffered.
   ///
   /// In en, this message translates to:

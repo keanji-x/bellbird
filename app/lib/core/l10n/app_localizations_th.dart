@@ -1505,6 +1505,9 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioPlayingTag => 'กำลังเล่น';
 
   @override
+  String get radioStudioSaveFailed => 'บันทึกไม่สำเร็จ กู้คืนค่าเดิมแล้ว';
+
+  @override
   String radioStatusRollingBuffered(int bufferedSecs) {
     return '∞ เพลงต่อเนื่อง · บัฟเฟอร์ +$bufferedSecs วินาที';
   }

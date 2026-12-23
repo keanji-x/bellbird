@@ -415,14 +415,30 @@ class FmStationStore {
         }
       }
 
+      final seenStationIds = <String>{
+        for (final d in FmStation.defaultStations) d.id,
+      };
+      final seenFreqs = <double>[
+        for (final d in FmStation.defaultStations) d.frequencyMhz,
+      ];
       final rawCustom = decoded['customStations'];
       if (rawCustom is List) {
         for (final item in rawCustom) {
           try {
             if (item is! Map) continue;
             final parsed = FmStation.fromJson(item, isBuiltIn: false);
-            if (parsed == null || !_safeIdRe.hasMatch(parsed.id)) continue;
+            if (parsed == null ||
+                !_safeIdRe.hasMatch(parsed.id) ||
+                parsed.caption.trim().isEmpty) {
+              continue;
+            }
+            if (seenStationIds.contains(parsed.id)) continue;
+            if (seenFreqs.any((f) => (f - parsed.frequencyMhz).abs() < 0.05)) {
+              continue;
+            }
             if (_customStations.length >= maxCustomStations) break;
+            seenStationIds.add(parsed.id);
+            seenFreqs.add(parsed.frequencyMhz);
             _customStations.add(parsed);
           } catch (_) {
             // Skip malformed single station without dropping others.
@@ -430,6 +446,9 @@ class FmStationStore {
         }
       }
 
+      final seenLyricIds = <String>{
+        for (final s in LyricDraft.builtInSamples) s.id,
+      };
       final rawLyrics = decoded['lyrics'];
       if (rawLyrics is List) {
         for (final item in rawLyrics) {
@@ -437,6 +456,7 @@ class FmStationStore {
             if (item is! Map) continue;
             final draft = LyricDraft.fromJson(item);
             if (draft == null || !_safeIdRe.hasMatch(draft.id)) continue;
+            if (!seenLyricIds.add(draft.id)) continue;
             if (_userLyrics.length >= maxUserLyrics) break;
             _userLyrics.add(draft);
           } catch (_) {

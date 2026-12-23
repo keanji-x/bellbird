@@ -445,7 +445,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         hasBuiltInOverride: _musicCtrl.studio.hasBuiltInOverride,
         lyricsNotebook: _musicCtrl.lyricsNotebook,
         probeRecords: _musicCtrl.probeRecords,
-        onCreateStation: (data, paletteIndex, keyscale) =>
+        onCreateStation: (data, paletteIndex, keyscale, timesignature) =>
             _musicCtrl.createCustomStation(
               frequencyMhz: data.frequencyMhz,
               name: data.name,
@@ -453,6 +453,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
               bpm: data.bpm,
               paletteIndex: paletteIndex,
               keyscale: keyscale,
+              timesignature: timesignature,
               select: false,
             ),
         onSaveStationEdit: (id, data) => _musicCtrl.saveStationEdit(
@@ -504,7 +505,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
     if (!mounted || res == null) return;
     if (res is FmStationSaved) {
-      await _musicCtrl.saveStationEdit(
+      final saved = await _musicCtrl.saveStationEdit(
         id: st.id,
         frequencyMhz: res.frequencyMhz,
         customName: res.name,
@@ -512,10 +513,19 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         bpm: res.bpm,
         paletteIndex: res.paletteIndex,
       );
+      if (saved == null && mounted) {
+        _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      }
     } else if (res is FmStationRestored) {
-      await _musicCtrl.restoreBuiltInStation(st.id);
+      final ok = await _musicCtrl.restoreBuiltInStation(st.id);
+      if (!ok && mounted) {
+        _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      }
     } else if (res is FmStationDeleted) {
-      await _musicCtrl.deleteCustomStation(st.id);
+      final ok = await _musicCtrl.deleteCustomStation(st.id);
+      if (!ok && mounted) {
+        _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      }
     }
   }
 
@@ -573,7 +583,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       title: res.title,
       rawLyrics: res.rawLyrics,
     );
-    if (!mounted || draft == null || !res.saveAndSing) return;
+    if (!mounted) return;
+    if (draft == null) {
+      _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      return;
+    }
+    if (!res.saveAndSing) return;
     await _musicCtrl.applyTune(
       _musicCtrl.tune.copyWith(
         customLyrics: draft.rawLyrics,

@@ -460,6 +460,7 @@
   "radioSwitchAction": "สลับ",
   "radioShowAllSongs": "ทั้งหมด",
   "radioPlayingTag": "กำลังเล่น",
+  "radioStudioSaveFailed": "บันทึกไม่สำเร็จ กู้คืนค่าเดิมแล้ว",
   "radioStatusRollingBuffered": "∞ เพลงต่อเนื่อง · บัฟเฟอร์ +{bufferedSecs} วินาที",
   "radioStatusRollingPreparing": "∞ เพลงต่อเนื่อง · กำลังต่อทำนอง…",
   "radioThermalSevereHint": "เครื่องเริ่มอุ่น · ชะลอจังหวะช่วงถัดไปเล็กน้อย",

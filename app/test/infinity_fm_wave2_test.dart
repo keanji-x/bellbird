@@ -32,6 +32,8 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
 
   Completer<String?>? loadGate;
   bool saveResult = true;
+  final List<Completer<bool>> saveGates = [];
+  final List<String> savedPayloads = [];
 
   @override
   Future<String?> musicLoadStudioJson() async {
@@ -43,6 +45,13 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
   @override
   Future<bool> musicSaveStudioJson(String json) async {
     musicSaveStudioCalls++;
+    savedPayloads.add(json);
+    if (saveGates.isNotEmpty) {
+      final gate = saveGates.removeAt(0);
+      final ok = await gate.future;
+      if (ok) musicStudioJson = json;
+      return ok;
+    }
     if (!saveResult) return false;
     musicStudioJson = json;
     return true;
@@ -151,7 +160,7 @@ void main() {
       expect(hydrated.stations.length, 7);
     });
 
-    test('P1-2: single corrupt JSON entry never blocks subsequent valid entries', () {
+    test('P1-2: duplicate IDs, conflicting freqs, empty caption, and corrupt entries are skipped cleanly', () {
       final raw = jsonEncode({
         'version': 1,
         'builtInOverrides': {
@@ -166,7 +175,8 @@ void main() {
           },
         },
         'customStations': [
-          {'id': 'bad_no_name', 'frequencyMhz': 93.6},
+          {'id': 'bad_no_name', 'frequencyMhz': 93.6, 'caption': 'x'},
+          {'id': 'bad_empty_cap', 'frequencyMhz': 93.8, 'customName': '空描述', 'caption': '   '},
           {
             'id': 'fm_ok_1',
             'frequencyMhz': 94.2,
@@ -174,6 +184,22 @@ void main() {
             'caption': 'warm tape synth',
             'bpm': 88,
             'paletteIndex': 1,
+          },
+          {
+            'id': 'fm_ok_1', // Duplicate ID -> skipped.
+            'frequencyMhz': 94.6,
+            'customName': '重复ID',
+            'caption': 'dup id',
+            'bpm': 90,
+            'paletteIndex': 2,
+          },
+          {
+            'id': 'fm_dup_freq', // Conflicts with 94.2 -> skipped.
+            'frequencyMhz': 94.2,
+            'customName': '重复频点',
+            'caption': 'dup freq',
+            'bpm': 90,
+            'paletteIndex': 2,
           },
         ],
         'lyrics': [
@@ -184,6 +210,12 @@ void main() {
             'rawLyrics': '[verse]\n微风吹过',
             'updatedAtMs': 100,
           },
+          {
+            'id': 'lyric_ok_1', // Duplicate ID -> skipped.
+            'title': '重复词稿',
+            'rawLyrics': '[verse]\n重复内容',
+            'updatedAtMs': 200,
+          },
         ],
         'probes': {
           'extreme': {'elapsedMs': -5},
@@ -193,7 +225,9 @@ void main() {
       final store = FmStationStore()..loadFromJsonString(raw);
       expect(store.stationById('rainy_jazz').customName, '好爵士');
       expect(store.customStations.map((s) => s.id).toList(), ['fm_ok_1']);
+      expect(store.customStations.first.customName, '海边夜色');
       expect(store.userLyrics.map((d) => d.id).toList(), ['lyric_ok_1']);
+      expect(store.userLyrics.first.title, '有效词稿');
       expect(store.probeFor(MusicRenderMode.extreme), isNull);
       expect(store.probeFor(MusicRenderMode.turbo)?.elapsedMs, 12800);
     });
@@ -237,10 +271,28 @@ void main() {
       );
       expect(failed, isNull);
       expect(ctrl.studio.userLyrics.any((d) => d.title == '失败词稿'), isFalse);
+
+      // R2 P1-1: overlapping saves serialize strictly (zero stale overwrite).
+      bridge.saveResult = true;
+      final gate1 = Completer<bool>();
+      final gate2 = Completer<bool>();
+      bridge.saveGates.addAll([gate1, gate2]);
+      final f1 = ctrl.saveLyricDraft(title: '串行A', rawLyrics: '[verse]\nA');
+      final f2 = ctrl.saveLyricDraft(title: '串行B', rawLyrics: '[verse]\nB');
+      await pumpEventQueue();
+      expect(bridge.savedPayloads.length, 3); // Only first queued save in flight.
+      gate1.complete(true);
+      await pumpEventQueue();
+      expect(bridge.savedPayloads.length, 4); // Second save starts AFTER first commits.
+      gate2.complete(true);
+      await Future.wait([f1, f2]);
+      final persisted = FmStationStore()..loadFromJsonString(bridge.musicStudioJson);
+      expect(persisted.userLyrics.any((d) => d.title == '串行A'), isTrue);
+      expect(persisted.userLyrics.any((d) => d.title == '串行B'), isTrue);
       ctrl.dispose();
     });
 
-    test('P1-3: 256f probe isolates from radio continuation/prebuffer and discards on error', () async {
+    test('P1-3: 256f probe waits strictly for stage.done (not npuReleased) and pause/resume keeps radio off', () async {
       int clockMs = 1000;
       final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
       final ctrl = MusicRadioController(
@@ -268,15 +320,24 @@ void main() {
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
-          stage: MusicGenStage.renderingFlow,
+          stage: MusicGenStage.decodingAudio,
+          npuReleased: true,
           positionMs: 1000,
           durationMs: 10240,
           segmentId: errSeg,
         ),
       );
       await pumpEventQueue();
-      // First chunk playing MUST NOT record probe RTF yet.
+      // npuReleased alone MUST NOT commit before decoding reaches stage.done!
       expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
+      expect(fake.musicPrebufferCalls, isEmpty);
+
+      // Pause & resume active probe segment MUST NOT enable continuousRadioActive.
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.paused);
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.continuousRadioActive, isFalse);
       expect(fake.musicPrebufferCalls, isEmpty);
 
       // Error mid-probe clears tracking and records nothing.
@@ -292,7 +353,7 @@ void main() {
       expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
       expect(ctrl.probeError, 'DECODE_ERR');
 
-      // Successful probe commits only upon npuReleased / done.
+      // Successful probe commits only upon stage == MusicGenStage.done.
       clockMs = 10000;
       await ctrl.probeRenderMode(MusicRenderMode.turbo);
       final okSeg = fake.musicStartCalls.last.segmentId;
@@ -309,7 +370,7 @@ void main() {
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
-          stage: MusicGenStage.decodingAudio,
+          stage: MusicGenStage.done,
           npuReleased: true,
           durationMs: 10240,
           segmentId: okSeg,
@@ -380,6 +441,38 @@ void main() {
       // Delete draft -> _tune.activeLyricId clears cleanly.
       expect(await ctrl.deleteLyricDraft(draft.id), isTrue);
       expect(ctrl.tune.activeLyricId, isNull);
+
+      // R2 P1-5: deleting a playing custom station preserves real origin in saved favorite
+      // and never persists a dangling lyricId after draft deletion.
+      final custom = await ctrl.createCustomStation(
+        frequencyMhz: 93.6,
+        name: '雨夜茶屋',
+        caption: 'warm cello in rain',
+        bpm: 78,
+        paletteIndex: 2,
+        keyscale: 'E minor',
+        timesignature: '3',
+      );
+      expect(custom, isNotNull);
+      expect(custom!.keyscale, 'E minor');
+      expect(custom.timesignature, '3');
+      final draft2 = await ctrl.saveLyricDraft(
+        title: '临时词',
+        rawLyrics: '[verse]\n雨点落',
+      );
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(customLyrics: draft2!.rawLyrics, activeLyricId: draft2.id),
+        startImmediately: true,
+      );
+      await ctrl.deleteLyricDraft(draft2.id);
+      await ctrl.deleteCustomStation(custom.id);
+      expect(await ctrl.saveCurrentClip(title: 'fallback'), isTrue);
+      final saved = ctrl.favorites.first;
+      expect(saved.presetId, custom.id);
+      expect(saved.title, '雨夜茶屋');
+      expect(saved.caption, 'warm cello in rain');
+      expect(saved.bpm, 78);
+      expect(saved.lyricId, isNull);
       ctrl.dispose();
     });
   });
@@ -429,11 +522,13 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('stationery_block_field_0')),
-        '[verse]\n第一段\n\n[chorus]\n第二段副歌',
+        '前句 [chorus] 后句\n\n',
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('stationery_block_field_1')), findsOneWidget);
-      expect(find.textContaining('[verse]'), findsNothing);
+      expect(find.byKey(const Key('stationery_block_field_2')), findsOneWidget);
+      // Trailing `\n\n` creates EXACTLY 1 empty block (index 2), never 2!
+      expect(find.byKey(const Key('stationery_block_field_3')), findsNothing);
       expect(find.textContaining('[chorus]'), findsNothing);
       expect(find.text('副歌'), findsOneWidget);
     });

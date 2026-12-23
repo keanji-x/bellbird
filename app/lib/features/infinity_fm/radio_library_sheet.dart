@@ -113,6 +113,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
   late String? _activeFavId;
   late MusicPlaybackState _favState;
   late String? _lyricFilterId;
+  String? _actionError;
 
   @override
   void initState() {
@@ -133,8 +134,15 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
 
   Future<void> _deleteFavorite(String id) async {
     HapticFeedback.selectionClick();
-    if (!await widget.onDeleteFavorite(id) || !mounted) return;
+    if (!await widget.onDeleteFavorite(id)) {
+      if (mounted) {
+        setState(() => _actionError = AppStrings.of(context).radioStudioSaveFailed);
+      }
+      return;
+    }
+    if (!mounted) return;
     setState(() {
+      _actionError = null;
       _favorites = _favorites.where((f) => f.id != id).toList(growable: false);
       if (_activeFavId == id) {
         _activeFavId = null;
@@ -147,8 +155,15 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final cb = widget.onDeleteLyric;
     if (cb == null) return;
     HapticFeedback.selectionClick();
-    if (!await cb(id) || !mounted) return;
+    if (!await cb(id)) {
+      if (mounted) {
+        setState(() => _actionError = AppStrings.of(context).radioStudioSaveFailed);
+      }
+      return;
+    }
+    if (!mounted) return;
     setState(() {
+      _actionError = null;
       _lyrics = _lyrics.where((d) => d.id != id).toList(growable: false);
       if (_lyricFilterId == id) _lyricFilterId = null;
     });
@@ -186,6 +201,14 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ],
             ),
             const SizedBox(height: 10),
+            if (_actionError != null) ...[
+              Text(
+                _actionError!,
+                key: const Key('radio_library_action_error'),
+                style: const TextStyle(color: Color(0xFFF3B6A5), fontSize: 12),
+              ),
+              const SizedBox(height: 8),
+            ],
             if (_tabIndex == 0) _buildSongs(s, pal, hairline) else _buildLyrics(s, pal, hairline),
           ],
         ),

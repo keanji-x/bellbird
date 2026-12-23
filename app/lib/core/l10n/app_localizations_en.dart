@@ -1507,6 +1507,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioPlayingTag => 'Playing';
 
   @override
+  String get radioStudioSaveFailed => 'Could not save; previous state restored';
+
+  @override
   String radioStatusRollingBuffered(int bufferedSecs) {
     return '∞ Rolling track · Buffered +${bufferedSecs}s';
   }

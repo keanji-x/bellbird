@@ -51,15 +51,23 @@ final RegExp _sectionTagLineRe = RegExp(
   r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
   caseSensitive: false,
 );
+final RegExp _inlineSectionTagRe = RegExp(
+  r'\[(verse|chorus|bridge|outro|instrumental)\]',
+  caseSensitive: false,
+);
 
-/// Parses raw engine lyrics (with optional `[verse]`/`[chorus]`/`[bridge]`/
-/// `[outro]`/`[instrumental]` tag lines) into clean visual [LyricBlock]s with
-/// zero code brackets in block text.
+/// Parses raw engine lyrics (with line-level or inline `[verse]`/`[chorus]`/
+/// `[bridge]`/`[outro]`/`[instrumental]` tags) into clean visual
+/// [LyricBlock]s with zero code brackets anywhere in block text.
 List<LyricBlock> parseLyricsToBlocks(String raw) {
-  final normalized = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
-  if (normalized.isEmpty) return const [];
+  final expanded = raw
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAllMapped(_inlineSectionTagRe, (m) => '\n[${m.group(1)!.toLowerCase()}]\n')
+      .trim();
+  if (expanded.isEmpty) return const [];
 
-  final lines = normalized.split('\n');
+  final lines = expanded.split('\n');
   final blocks = <LyricBlock>[];
   LyricSectionKind currentKind = LyricSectionKind.verse;
   final buffer = <String>[];

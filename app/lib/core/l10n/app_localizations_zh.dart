@@ -1448,6 +1448,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioPlayingTag => '播放中';
 
   @override
+  String get radioStudioSaveFailed => '保存失败，已恢复之前内容';
+
+  @override
   String radioStatusRollingBuffered(int bufferedSecs) {
     return '∞ 单曲续写中 · 已预缓冲 +${bufferedSecs}s';
   }

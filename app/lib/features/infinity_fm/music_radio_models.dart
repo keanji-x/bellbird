@@ -193,12 +193,17 @@ class FmStation {
         : (fallback?.paletteIndex ?? 1);
     final customName = (map['customName'] as String?)?.trim();
     if (!isBuiltIn && (customName == null || customName.isEmpty)) return null;
+    final rawCaption = (map['caption'] as String?)?.trim() ?? '';
+    if (!isBuiltIn && rawCaption.isEmpty) return null;
+    final caption = rawCaption.isNotEmpty
+        ? rawCaption
+        : (fallback?.caption ?? '');
     return FmStation(
       id: id,
       frequencyMhz: isBuiltIn && fallback != null
           ? fallback.frequencyMhz
           : double.parse(freq.toStringAsFixed(1)),
-      caption: (map['caption'] as String?)?.trim() ?? fallback?.caption ?? '',
+      caption: caption,
       bpm: bpm,
       keyscale:
           ((map['keyscale'] as String?)?.trim().isNotEmpty == true)

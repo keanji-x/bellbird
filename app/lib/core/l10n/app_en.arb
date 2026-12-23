@@ -635,6 +635,7 @@
   "radioSwitchAction": "Switch",
   "radioShowAllSongs": "Show all",
   "radioPlayingTag": "Playing",
+  "radioStudioSaveFailed": "Could not save; previous state restored",
   "radioStatusRollingBuffered": "∞ Rolling track · Buffered +{bufferedSecs}s",
   "@radioStatusRollingBuffered": {
     "placeholders": {

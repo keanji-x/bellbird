@@ -143,9 +143,11 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
         ? parseLyricsToBlocks(normalized)
         : normalized
               .split(_paragraphSplitRe)
-              .map((p) => LyricBlock(kind: _blocks[index].kind, text: p.trim()))
+              .map((p) => p.trim())
+              .where((p) => p.isNotEmpty)
+              .map((p) => LyricBlock(kind: _blocks[index].kind, text: p))
               .toList(growable: false);
-    if (parsed.isEmpty) return;
+    if (parsed.isEmpty && !normalized.endsWith('\n\n')) return;
 
     setState(() {
       final old = _blocks.removeAt(index);
@@ -157,14 +159,10 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
             text: parsed[i].text,
           ),
       ];
-      _blocks.insertAll(index, replacements);
-      // Trailing blank paragraph after split keeps typing effortless.
       if (normalized.endsWith('\n\n')) {
-        _blocks.insert(
-          index + replacements.length,
-          _EditableBlock(kind: LyricSectionKind.verse, text: ''),
-        );
+        replacements.add(_EditableBlock(kind: LyricSectionKind.verse, text: ''));
       }
+      _blocks.insertAll(index, replacements);
       _openMenuIndex = null;
     });
   }

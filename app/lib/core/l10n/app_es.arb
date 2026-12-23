@@ -460,6 +460,7 @@
   "radioSwitchAction": "Cambiar",
   "radioShowAllSongs": "Ver todo",
   "radioPlayingTag": "Sonando",
+  "radioStudioSaveFailed": "No se pudo guardar; se restauró el estado anterior",
   "radioStatusRollingBuffered": "∞ Pista continua · Búfer +{bufferedSecs}s",
   "radioStatusRollingPreparing": "∞ Pista continua · Continuando…",
   "radioThermalSevereHint": "Dispositivo tibio · preparando con calma",

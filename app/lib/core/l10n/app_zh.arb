@@ -460,6 +460,7 @@
   "radioSwitchAction": "切换",
   "radioShowAllSongs": "显示全部",
   "radioPlayingTag": "播放中",
+  "radioStudioSaveFailed": "保存失败，已恢复之前内容",
   "radioStatusRollingBuffered": "∞ 单曲续写中 · 已预缓冲 +{bufferedSecs}s",
   "radioStatusRollingPreparing": "∞ 单曲续写中 · 正在续写下一段…",
   "radioThermalSevereHint": "机身偏热 · 已放缓下一段预缓冲",

@@ -767,6 +767,7 @@ class AppStrings {
   String get radioSwitchAction => _l10n.radioSwitchAction;
   String get radioShowAllSongs => _l10n.radioShowAllSongs;
   String get radioPlayingTag => _l10n.radioPlayingTag;
+  String get radioStudioSaveFailed => _l10n.radioStudioSaveFailed;
   String radioStatusRollingBuffered(int bufferedSecs) => _l10n.radioStatusRollingBuffered(bufferedSecs);
   String get radioStatusRollingPreparing => _l10n.radioStatusRollingPreparing;
   String get radioThermalSevereHint => _l10n.radioThermalSevereHint;
