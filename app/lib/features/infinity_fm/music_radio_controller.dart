@@ -74,6 +74,10 @@ class MusicRadioController extends ChangeNotifier {
   /// events are never dropped by this sequence gate).
   int _lastStateEventSeq = 0;
 
+  /// Monotonic sequence incremented on every favorites list query and after
+  /// successful deletion so late out-of-order responses never revert state.
+  int _favoritesLoadSeq = 0;
+
   /// True only after the active favorite clip has emitted a matching `playing`
   /// event; prevents loading-time/paused `idle` snapshots from clearing it.
   bool _favoriteHasStartedPlaying = false;
@@ -263,8 +267,13 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<void> loadFavorites({int? expectedGen}) async {
+    final seq = ++_favoritesLoadSeq;
     final list = await bridge.musicListFavorites();
-    if (_disposed || (expectedGen != null && expectedGen != _opGen)) return;
+    if (_disposed ||
+        seq != _favoritesLoadSeq ||
+        (expectedGen != null && expectedGen != _opGen)) {
+      return;
+    }
     _favoritesState.setFavorites(list);
     _notify();
   }
@@ -646,7 +655,7 @@ class MusicRadioController extends ChangeNotifier {
       if (!await _persistStudioOrRollback(prevJson)) {
         return null;
       }
-      if (_tune.presetId == id) {
+      if (_tune.presetId == updated.id) {
         final oldPalette = _tune.station.palette;
         _tune = _tune.copyWith(stationSnapshot: updated);
         if (oldPalette.key != updated.palette.key) {
@@ -997,6 +1006,7 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || id.trim().isEmpty) return false;
     final deleted = await bridge.musicDeleteFavorite(id);
     if (_disposed || !deleted) return false;
+    ++_favoritesLoadSeq;
     _favoritesState.unlinkFavorite(id);
     if (_playingFavoriteId == id) {
       await _stopInternal(++_opGen, clearError: true);

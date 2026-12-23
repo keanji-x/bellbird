@@ -311,8 +311,11 @@ class FmStationStore {
   }
 
   /// Updates either a built-in station (persisting an override while keeping
-  /// its official frequency) or a custom station (including moving to a free
-  /// frequency). Blank caption preserves the station's existing caption.
+  /// its official frequency) or a live custom station (including moving to a
+  /// free frequency). Blank caption preserves a live station's existing caption.
+  /// If [id] is neither a built-in nor a live custom station (e.g. stale edit
+  /// for a deleted custom station), delegates to [saveCustomStation] to mint a
+  /// fresh `Random.secure()` ID with conflict and limit checks.
   FmStation? updateStation({
     required String id,
     double? frequencyMhz,
@@ -350,7 +353,16 @@ class FmStationStore {
     }
 
     final idx = _customStations.indexWhere((s) => s.id == id);
-    if (idx < 0) return null;
+    if (idx < 0) {
+      return saveCustomStation(
+        frequencyMhz: frequencyMhz ?? suggestFreeFrequency(minFrequencyMhz),
+        name: customName ?? '',
+        caption: caption ?? '',
+        bpm: bpm ?? FmStation.defaultStations.first.bpm,
+        paletteIndex: paletteIndex ?? 0,
+        defaultLyrics: defaultLyrics ?? '',
+      );
+    }
     final current = _customStations[idx];
     final nextFreq = frequencyMhz != null
         ? snapFrequency(frequencyMhz)

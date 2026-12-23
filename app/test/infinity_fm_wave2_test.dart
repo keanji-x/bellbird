@@ -35,6 +35,15 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
   Completer<void>? saveFavoriteGate;
   final List<Completer<bool>> saveGates = [];
   final List<String> savedPayloads = [];
+  final List<Completer<List<MusicFavorite>>> listFavoritesGates = [];
+
+  @override
+  Future<List<MusicFavorite>> musicListFavorites() {
+    if (listFavoritesGates.isNotEmpty) {
+      return listFavoritesGates.removeAt(0).future;
+    }
+    return super.musicListFavorites();
+  }
 
   @override
   Future<String?> musicLoadStudioJson() async {
@@ -817,6 +826,109 @@ void main() {
       ))!;
       expect(fromBuiltInId.id, isNot('lofi_piano'));
       expect(fromBuiltInId.isBuiltIn, isFalse);
+      ctrl.dispose();
+    });
+
+    test('R7 final: saveStationEdit with deleted custom ID mints fresh Random.secure() ID without hijacking old favorites', () async {
+      final stationIdRe = RegExp(r'^fm_[0-9a-f]{32}$');
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      // Create custom station -> save favorite -> delete custom station.
+      final oldStation = (await ctrl.createCustomStation(
+        frequencyMhz: 93.6,
+        name: '旧台A',
+        caption: 'warm cello',
+        bpm: 78,
+        paletteIndex: 2,
+        select: true,
+      ))!;
+      expect(await ctrl.saveCurrentClip(title: '旧台曲A'), isTrue);
+      expect(await ctrl.deleteCustomStation(oldStation.id), isTrue);
+
+      // Occupied frequency still rejected when falling back to create.
+      final conflict = await ctrl.saveStationEdit(
+        id: oldStation.id,
+        frequencyMhz: 88.4,
+        customName: '冲突频点',
+        caption: 'warm synth',
+        bpm: 90,
+        paletteIndex: 0,
+      );
+      expect(conflict, isNull);
+
+      // Valid edit on deleted ID allocates a brand-new Random.secure() ID.
+      final recreated = (await ctrl.saveStationEdit(
+        id: oldStation.id,
+        frequencyMhz: 93.6,
+        customName: '重生台A',
+        caption: 'ambient synth',
+        bpm: 100,
+        paletteIndex: 1,
+      ))!;
+      expect(recreated.id, isNot(oldStation.id));
+      expect(stationIdRe.hasMatch(recreated.id), isTrue);
+      expect(recreated.isBuiltIn, isFalse);
+      expect(recreated.frequencyMhz, 93.6);
+      final oldFav = ctrl.favorites.firstWhere((f) => f.title == '旧台曲A');
+      expect(oldFav.presetId, oldStation.id);
+      expect(ctrl.studio.findById(oldFav.presetId), isNull);
+
+      // Live custom station still updates in place; built-in override still works.
+      final editedLive = (await ctrl.saveStationEdit(
+        id: recreated.id,
+        frequencyMhz: 94.2,
+        customName: '重生台A2',
+      ))!;
+      expect(editedLive.id, recreated.id);
+      expect(editedLive.frequencyMhz, 94.2);
+
+      final editedBuiltIn = (await ctrl.saveStationEdit(
+        id: 'lofi_piano',
+        customName: '官方覆盖',
+      ))!;
+      expect(editedBuiltIn.id, 'lofi_piano');
+      expect(editedBuiltIn.isBuiltIn, isTrue);
+      expect(ctrl.studio.hasBuiltInOverride('lofi_piano'), isTrue);
+      ctrl.dispose();
+    });
+
+    test('R7 final: deleting two favorites drops stale out-of-order musicListFavorites response', () async {
+      final bridge = _ControllableStudioBridge(engineStatus: _musicReady());
+      final ctrl = MusicRadioController(
+        bridge: bridge,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await ctrl.activate();
+
+      expect(await ctrl.saveCurrentClip(title: '曲目一'), isTrue);
+      expect(await ctrl.saveCurrentClip(title: '曲目二'), isTrue);
+      expect(ctrl.favorites.length, 2);
+      final fav1 = ctrl.favorites[0];
+      final fav2 = ctrl.favorites[1];
+
+      final firstListGate = Completer<List<MusicFavorite>>();
+      final secondListGate = Completer<List<MusicFavorite>>();
+      bridge.listFavoritesGates.addAll([firstListGate, secondListGate]);
+
+      final del1 = ctrl.deleteFavorite(fav1.id);
+      await pumpEventQueue();
+      final del2 = ctrl.deleteFavorite(fav2.id);
+      await pumpEventQueue();
+
+      // Second (newer) list returns empty first -> count becomes 0.
+      secondListGate.complete(const []);
+      expect(await del2, isTrue);
+      expect(ctrl.favorites, isEmpty);
+
+      // First (stale) list resolves late with [fav2] -> MUST be dropped!
+      firstListGate.complete([fav2]);
+      expect(await del1, isTrue);
+      expect(ctrl.favorites, isEmpty);
       ctrl.dispose();
     });
   });
