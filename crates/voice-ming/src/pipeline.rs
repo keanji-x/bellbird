@@ -405,26 +405,50 @@ impl LoadedModel for MingPipeline {
         }
     }
     fn park_npu(&self) -> Result<(), TtsError> {
-        let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|r| Arc::strong_count(r) > 1) {
-            return Err(TtsError::InvalidArgument("Ming stream active".into()));
-        }
-        slot.take();
+        let detached = {
+            let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|r| Arc::strong_count(r) > 1) {
+                return Err(TtsError::InvalidArgument("Ming stream active".into()));
+            }
+            slot.take()
+        };
+        drop(detached);
         Ok(())
     }
     fn activate_npu(&self) -> Result<(), TtsError> {
-        let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_healthy() {
             return Err(TtsError::Internal("reload failed Ming backend".into()));
         }
-        if slot.is_none() {
+        let already_active = self
+            .resident
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !already_active {
             let pkg = self.weights.borrow_owner();
-            *slot = Some(Arc::new(Resident::open(
+            let opened = Arc::new(Resident::open(
                 pkg,
                 &self.backend,
                 &self.graphs,
                 self.hint,
-            )?));
+            )?);
+            let mut rejected_unhealthy = false;
+            let discarded = {
+                let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.is_healthy() {
+                    rejected_unhealthy = true;
+                    Some(opened)
+                } else if slot.is_some() {
+                    Some(opened)
+                } else {
+                    *slot = Some(opened);
+                    None
+                }
+            };
+            drop(discarded);
+            if rejected_unhealthy {
+                return Err(TtsError::Internal("reload failed Ming backend".into()));
+            }
         }
         // Clear any stale VoxCPM2 operator inventory so Ming diagnostics never report foreign subgraphs.
         observation::Catalog::default().publish();

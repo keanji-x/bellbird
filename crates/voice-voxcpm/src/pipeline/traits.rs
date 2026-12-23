@@ -395,18 +395,20 @@ impl LoadedModel for VoxCpm15Pipeline {
     }
 
     fn park_npu(&self) -> Result<(), TtsError> {
-        let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let old = take_resident_if_idle(&self.prepared, &self.residency)?;
-        // Drop `PreparedVox` strictly outside the `prepared` write lock so all ABI v3
-        // `AccelSubgraphHandle`s close (`voice_accel_close_v3`) and release HTP VTCM/ION/KV
+        let old = {
+            let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+            take_resident_if_idle(&self.prepared, &self.residency)?
+        };
+        // Drop `PreparedVox` strictly outside `residency_lock` and the `prepared` write lock so
+        // all ABI v3 `AccelSubgraphHandle`s close (`voice_accel_close_v3`) and release HTP VTCM/ION/KV
         // while keeping `WeightPackage` mmap, `RepackCache`, and `VoxCpmSharedCache` warm.
         drop(old);
         Ok(())
     }
 
     fn activate_npu(&self) -> Result<(), TtsError> {
-        let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
+            let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
             let slot = self.prepared.read().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {
                 self.residency
@@ -442,10 +444,22 @@ impl LoadedModel for VoxCpm15Pipeline {
                 )
             },
         )?;
-        let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(Arc::new(fresh));
-        self.residency
-            .store(ResidencyState::Active as u8, Ordering::Release);
+        let discarded = {
+            let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                self.residency
+                    .store(ResidencyState::Active as u8, Ordering::Release);
+                Some(fresh)
+            } else {
+                *slot = Some(Arc::new(fresh));
+                self.residency
+                    .store(ResidencyState::Active as u8, Ordering::Release);
+                None
+            }
+        };
+        // Drop any losing `PreparedVox` strictly outside `residency_lock` and the `prepared` lock.
+        drop(discarded);
         Ok(())
     }
 

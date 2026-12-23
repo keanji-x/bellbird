@@ -162,6 +162,7 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
             rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
             thermal: runtime().thermal().clone(),
             source: ModelSourceKey::Path("ace_test.qtts".into()),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
     }
 
@@ -246,6 +247,7 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
             rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
             thermal: runtime().thermal().clone(),
             source: ModelSourceKey::Path("ace_cancel.qtts".into()),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
     }
     let tok = CancelToken::new();
@@ -434,6 +436,7 @@ fn rolling_latent_anchor_reuses_same_session_isolates_switch_self_check_and_unlo
             rolling_anchor: Arc::clone(&anchor_arc),
             thermal: runtime().thermal().clone(),
             source: ModelSourceKey::Path("ace_rolling.qtts".into()),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
     }
 
@@ -1704,4 +1707,80 @@ fn request_json_is_background_defaults_false_and_forwards_to_ace() {
     assert!(params_to_ace_request(&bg_params).unwrap().is_background);
 
     assert!(!MusicRequestParams::self_check().is_background);
+}
+
+#[test]
+fn reset_and_unload_reject_while_music_stream_active_without_clearing_slot() {
+    let _serial = TEST_GLOBAL_SERVICE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev_tts = {
+        let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
+    };
+    let prev_music = {
+        let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
+    };
+
+    let model = Arc::new(DummyMusicModel { healthy: AtomicBool::new(true) });
+    let protected = runtime()
+        .register_protected(Arc::clone(&model) as Arc<dyn LoadedModel>)
+        .unwrap();
+    let handle_id = protected.handle();
+    let active_streams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runner = Arc::new(FakeMusicRunner {
+        chunks: 1,
+        chunk_frames: 4,
+        wait_cancel: true,
+        seen_caption: Mutex::new(String::new()),
+        seen_ref: Mutex::new(None),
+        emit_tail: None,
+    });
+    {
+        let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(DefaultMusicBinding {
+            protected,
+            model: Arc::clone(&model) as Arc<dyn LoadedModel>,
+            runner: Arc::clone(&runner) as Arc<dyn MusicRunner>,
+            rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
+            thermal: runtime().thermal().clone(),
+            source: ModelSourceKey::Path("ace_busy.qtts".into()),
+            active_streams: Arc::clone(&active_streams),
+        });
+    }
+
+    let tok = CancelToken::new();
+    let stream = crate::open_music_stream(MusicRequestParams::self_check(), tok.clone()).unwrap();
+    assert_eq!(active_streams.load(std::sync::atomic::Ordering::Acquire), 1);
+
+    // Both current_engine_with_stream_guard() and reset/unload must preserve the active music slot.
+    assert!(matches!(
+        crate::current_engine_with_stream_guard(),
+        Err(TtsError::InvalidModel(msg)) if msg.contains("music")
+    ));
+    assert!(matches!(
+        crate::reset_default_engine(),
+        Err(TtsError::Internal(msg)) if msg.contains("music stream is active")
+    ));
+    assert!(DEFAULT_MUSIC_SLOT.read().unwrap_or_else(|e| e.into_inner()).is_some());
+    assert!(matches!(
+        unload_model(handle_id),
+        Err(TtsError::Internal(msg)) if msg.contains("music stream is active")
+    ));
+    assert!(DEFAULT_MUSIC_SLOT.read().unwrap_or_else(|e| e.into_inner()).is_some());
+
+    // Simulate a reader observing the slot even under an explicit extra active counter while
+    // `MusicStreamHandle` has exited; dropping the handle decrements to 0 and allows unload.
+    drop(stream);
+    assert_eq!(active_streams.load(std::sync::atomic::Ordering::Acquire), 0);
+    unload_model(handle_id).unwrap();
+    assert!(DEFAULT_MUSIC_SLOT.read().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    if let Some(binding) = prev_music {
+        *DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+    }
+    if let Some(binding) = prev_tts {
+        *DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+    }
 }

@@ -271,12 +271,20 @@ internal object NativeCrashTraceCache {
     ) { r ->
         Thread(r, "BellbirdTraceIO").apply { isDaemon = true }
     }
+    private const val MAX_TRACE_PRESENCE_ENTRIES = 64
     private val inFlight = AtomicBoolean(false)
     private val cachedSummary = AtomicReference<Pair<TraceCacheKey, NativeCrashSummary>?>(null)
     private val tracePresence = ConcurrentHashMap<ExitCandidateKey, Boolean>()
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
     @Volatile
     private var lastCacheKey: TraceCacheKey? = null
+
+    private fun recordTracePresence(key: ExitCandidateKey, available: Boolean) {
+        if (tracePresence.size >= MAX_TRACE_PRESENCE_ENTRIES && !tracePresence.containsKey(key)) {
+            tracePresence.clear()
+        }
+        tracePresence[key] = available
+    }
 
     private data class CandidateTraceOutcome(
         val streamOpened: Boolean,
@@ -443,7 +451,7 @@ internal object NativeCrashTraceCache {
                     }
                     val cKey = candidateKey(cand)
                     if (cand.openTrace == null) {
-                        tracePresence[cKey] = false
+                        recordTracePresence(cKey, false)
                         continue
                     }
                     // Include blocking open, read(), parse(), and close() under one independent deadline.
@@ -455,7 +463,7 @@ internal object NativeCrashTraceCache {
                         }
                         break
                     }
-                    tracePresence[cKey] = outcome.streamOpened
+                    recordTracePresence(cKey, outcome.streamOpened)
                     if (!outcome.streamOpened) {
                         continue
                     }

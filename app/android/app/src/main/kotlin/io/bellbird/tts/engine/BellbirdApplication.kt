@@ -35,26 +35,28 @@ class BellbirdApplication : FlutterApplication() {
             private set
 
         /**
-         * Reads the previous launch's 8-byte big-endian `bootId` from [file] if present and valid,
-         * then atomically persists [newBootId] via temp file + fsync + rename.
-         * On any temp write or rename failure, the temp file is cleaned up and any existing [file]
-         * is left completely intact (never truncated).
+         * Reads the previous launch's 8-byte big-endian `bootId` from [file] if present and valid.
          * Returns `0L` if the file is missing, corrupt, unreadable, or stores `0L`.
          */
-        internal fun rotateBootId(file: File, newBootId: Long): Long {
-            val prev = runCatching {
-                if (!file.isFile || file.length() != BOOT_ID_LENGTH.toLong()) {
+        internal fun readPreviousBootId(file: File): Long = runCatching {
+            if (!file.isFile || file.length() != BOOT_ID_LENGTH.toLong()) {
+                0L
+            } else {
+                val bytes = file.readBytes()
+                if (bytes.size != BOOT_ID_LENGTH) {
                     0L
                 } else {
-                    val bytes = file.readBytes()
-                    if (bytes.size != BOOT_ID_LENGTH) {
-                        0L
-                    } else {
-                        ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).long
-                    }
+                    ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).long
                 }
-            }.getOrDefault(0L)
+            }
+        }.getOrDefault(0L)
 
+        /**
+         * Atomically persists [newBootId] to [file] via temp file + fsync + rename.
+         * On any temp write or rename failure, the temp file is cleaned up and any existing [file]
+         * is left completely intact (never truncated).
+         */
+        internal fun persistBootId(file: File, newBootId: Long) {
             val payload = ByteBuffer.allocate(BOOT_ID_LENGTH)
                 .order(ByteOrder.BIG_ENDIAN)
                 .putLong(newBootId)
@@ -83,6 +85,15 @@ class BellbirdApplication : FlutterApplication() {
                     }
                 }
             }
+        }
+
+        /**
+         * Reads the previous launch's 8-byte big-endian `bootId` from [file] if present and valid,
+         * then atomically persists [newBootId] via temp file + fsync + rename.
+         */
+        internal fun rotateBootId(file: File, newBootId: Long): Long {
+            val prev = readPreviousBootId(file)
+            persistBootId(file, newBootId)
             return prev
         }
 
@@ -105,8 +116,9 @@ class BellbirdApplication : FlutterApplication() {
         super.onCreate()
         val bootId = runCatching { SecureRandom().nextLong() }.getOrElse { System.nanoTime() }
         val nonZeroBootId = if (bootId == 0L) 1L else bootId
+        val bootIdFile = File(noBackupFilesDir, BOOT_ID_FILE_NAME)
         val prevBootId = runCatching {
-            rotateBootId(File(noBackupFilesDir, BOOT_ID_FILE_NAME), nonZeroBootId)
+            readPreviousBootId(bootIdFile)
         }.getOrDefault(0L)
         previousBootId = prevBootId
         currentBootId = nonZeroBootId
@@ -121,5 +133,11 @@ class BellbirdApplication : FlutterApplication() {
                 manager?.setProcessStateSummary(summary)
             }
         }
+        Thread(
+            { runCatching { persistBootId(bootIdFile, nonZeroBootId) } },
+            "BellbirdBootIdPersist",
+        ).apply {
+            isDaemon = true
+        }.start()
     }
 }

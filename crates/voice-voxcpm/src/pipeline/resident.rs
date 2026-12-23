@@ -110,6 +110,7 @@ pub(super) const STYLE_ANCHOR_PERMIT_POLL_MS: u64 = 15;
 /// Context for [`recover_prepared_resident`].
 pub(super) struct ResidentRecoveryCtx<'a> {
     pub(super) prepared: &'a std::sync::RwLock<Option<Arc<PreparedVox>>>,
+    pub(super) residency_lock: &'a std::sync::Mutex<()>,
     pub(super) npu_only: bool,
     pub(super) cache_dir: &'a Path,
     pub(super) accel_cfg: &'a AccelOffloadConfig,
@@ -122,36 +123,43 @@ pub(super) struct ResidentRecoveryCtx<'a> {
 
 /// Recover a poisoned resident `PreparedVox` using either bounded Full-NPU re-initialization
 /// (for `npu_only` slim bundles) or clean `CpuOnly` fallback (for full hybrid bundles).
-/// Fails fast when the pipeline is currently parked (`None`).
+/// Fails fast when the pipeline is currently parked (`None`), builds the replacement strictly
+/// outside `prepared` and `residency_lock`, and drops any superseded/losing `PreparedVox`
+/// strictly outside both locks.
 pub(super) fn recover_prepared_resident(
     ctx: &ResidentRecoveryCtx<'_>,
 ) -> Result<(Arc<PreparedVox>, bool), TtsError> {
     let parked_err = || TtsError::Internal("VoxCPM model is parked; activate before synthesis".into());
-    let current = {
-        let guard = ctx.prepared.read().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(Arc::clone).ok_or_else(parked_err)?
-    };
     let needs_recovery = |cur: &PreparedVox| {
         let (_, _, health) = cur.borrow_owner();
         health.is_poisoned()
             && (ctx.npu_only || cur.borrow_dependent().execution_profile().uses_accel())
     };
-    if !needs_recovery(&current) {
-        return Ok((current, true));
-    }
-    let mut slot = ctx.prepared.write().unwrap_or_else(|e| e.into_inner());
-    let cur = slot.as_ref().ok_or_else(parked_err)?;
-    if !needs_recovery(cur) {
-        return Ok((Arc::clone(cur), true));
-    }
-    let (container, repack, _) = cur.borrow_owner();
-    let recovered = if ctx.npu_only {
-        let attempt = ctx.npu_reinit_attempts.fetch_add(1, Ordering::AcqRel);
-        if attempt >= MAX_NPU_ONLY_REINITS {
-            return Err(TtsError::InvalidModel(format!(
-                "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
-            )));
+    let (container, repack, dit_mean_mode) = {
+        let guard = ctx.prepared.read().unwrap_or_else(|e| e.into_inner());
+        let cur = guard.as_ref().ok_or_else(parked_err)?;
+        if !needs_recovery(cur) {
+            return Ok((Arc::clone(cur), true));
         }
+        let (c, r, _) = cur.borrow_owner();
+        (Arc::clone(c), Arc::clone(r), cur.borrow_dependent().dims.dit_mean_mode)
+    };
+    let recovered = if ctx.npu_only {
+        let attempt = loop {
+            let cur = ctx.npu_reinit_attempts.load(Ordering::Acquire);
+            if cur >= MAX_NPU_ONLY_REINITS {
+                return Err(TtsError::InvalidModel(format!(
+                    "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
+                )));
+            }
+            if ctx
+                .npu_reinit_attempts
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break cur;
+            }
+        };
         diagnostics::log(|| {
             format!(
                 "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
@@ -163,14 +171,14 @@ pub(super) fn recover_prepared_resident(
             ctx.cache_dir,
             container.model_fingerprint,
             true,
-            cur.borrow_dependent().dims.dit_mean_mode,
+            dit_mean_mode,
             ctx.accel_cfg,
             ctx.staged_backends,
             false,
         );
         let fresh_health = Arc::clone(&fresh_bundle.health);
         PreparedVox::try_new(
-            (Arc::clone(container), Arc::clone(repack), fresh_health),
+            (container, repack, fresh_health),
             |(model, cache, _)| {
                 VoxCpm15Engine::load_with_bundle_and_precision(
                     model,
@@ -190,7 +198,7 @@ pub(super) fn recover_prepared_resident(
         let cpu_bundle = VoxCpmHtpBundle::cpu_only();
         let cpu_health = Arc::clone(&cpu_bundle.health);
         PreparedVox::try_new(
-            (Arc::clone(container), Arc::clone(repack), cpu_health),
+            (container, repack, cpu_health),
             |(model, cache, _)| {
                 VoxCpm15Engine::load_with_bundle_and_precision(
                     model,
@@ -203,9 +211,30 @@ pub(super) fn recover_prepared_resident(
             },
         )?
     };
-    let fresh = Arc::new(recovered);
-    *slot = Some(Arc::clone(&fresh));
-    Ok((fresh, false))
+    let mut dropped_old: Option<Arc<PreparedVox>> = None;
+    let mut dropped_new: Option<PreparedVox> = None;
+    let result = {
+        let _guard = ctx.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = ctx.prepared.write().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            None => {
+                dropped_new = Some(recovered);
+                Err(parked_err())
+            }
+            Some(cur) if !needs_recovery(cur) => {
+                dropped_new = Some(recovered);
+                Ok((Arc::clone(cur), true))
+            }
+            Some(_) => {
+                let fresh = Arc::new(recovered);
+                dropped_old = slot.replace(Arc::clone(&fresh));
+                Ok((fresh, false))
+            }
+        }
+    };
+    drop(dropped_new);
+    drop(dropped_old);
+    result
 }
 
 /// Acquire a synthesis worker permit with bounded cancellable polling so tapping Save right

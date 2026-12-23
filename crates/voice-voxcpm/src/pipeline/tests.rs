@@ -1369,11 +1369,13 @@ fn voxcpm_model_factory_arch_matching_and_parked_recovery_fail_fast() {
     assert!(!factory.supports_arch("mock"));
 
     let parked_slot = std::sync::RwLock::new(None);
+    let residency_lock = std::sync::Mutex::new(());
     let shared = Arc::new(tiny_shared_cache());
     let profile = DeviceProfile::probe();
     let npu_reinit_attempts = std::sync::atomic::AtomicUsize::new(0);
     let err = recover_prepared_resident(&ResidentRecoveryCtx {
         prepared: &parked_slot,
+        residency_lock: &residency_lock,
         npu_only: false,
         cache_dir: Path::new("."),
         accel_cfg: &AccelOffloadConfig::default(),

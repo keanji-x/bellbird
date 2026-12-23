@@ -532,11 +532,12 @@ class HomePlaybackController extends ChangeNotifier {
       bridge.getEngineStatus(),
     ).wait;
     if (_disposed || revision != _refreshRevision) return;
-    final guide = status.ready ? null : await bridge.getDeviceModelGuideInfo();
+    final skipGuide = status.ready || status.isCrashLoopDeferred;
+    final guide = skipGuide ? null : await bridge.getDeviceModelGuideInfo();
     if (_disposed || revision != _refreshRevision) return;
     final prevStatus = _engineStatus;
     _engineStatus = status;
-    _modelGuideInfo = status.ready ? null : guide;
+    _modelGuideInfo = skipGuide ? null : guide;
     reading.refresh(setup, modelReady: status.ready);
     final hasModelIdentity =
         status.modelName.isNotEmpty || status.modelSourceKey.isNotEmpty;

@@ -51,6 +51,7 @@ pub(super) struct StreamJob {
     pub(super) initial_prompt: Option<(u64, VoxCpmVoicePrompt)>,
     pub(super) decoder_factory: Option<DecoderFactory<[f32]>>,
     pub(super) prepared: Arc<std::sync::RwLock<Option<Arc<PreparedVox>>>>,
+    pub(super) residency_lock: Arc<std::sync::Mutex<()>>,
     pub(super) npu_only: bool,
     pub(super) cache_dir: PathBuf,
     pub(super) accel_cfg: AccelOffloadConfig,
@@ -191,6 +192,7 @@ impl StreamJob {
                 let bind_start = Instant::now();
                 let (resident, reused) = match recover_prepared_resident(&ResidentRecoveryCtx {
                     prepared: &self.prepared,
+                    residency_lock: &self.residency_lock,
                     npu_only: self.npu_only,
                     cache_dir: &self.cache_dir,
                     accel_cfg: &self.accel_cfg,

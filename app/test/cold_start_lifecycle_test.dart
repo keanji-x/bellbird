@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bellbird/main.dart';
 import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/models/model_guide_info.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/features/voice_studio/role_api.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
@@ -1050,6 +1051,46 @@ void main() {
       }
     },
   );
+
+  testWidgets(
+    'refreshSystemTtsStatus skips getDeviceModelGuideInfo when crash-loop deferred',
+    (tester) async {
+      _setZhLocale(tester);
+
+      final bridge = _GuideCountingBridge(
+        engineStatus: const EngineStatus(
+          ready: false,
+          initState: 'DEFERRED',
+          recovery: 'CRASH_LOOP',
+        ),
+      );
+
+      await tester.pumpWidget(BellbirdApp(bridge: bridge));
+      await tester.pumpAndSettle();
+      expect(bridge.guideCalls, 0);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+
+      expect(bridge.engineStatusCalls, greaterThanOrEqualTo(2));
+      expect(bridge.guideCalls, 0);
+    },
+  );
+}
+
+class _GuideCountingBridge extends FakeVoicePlatformBridge {
+  _GuideCountingBridge({
+    super.engineStatus,
+  }) : super(autoPlay: false);
+
+  int guideCalls = 0;
+
+  @override
+  Future<DeviceModelGuideInfo> getDeviceModelGuideInfo() async {
+    guideCalls++;
+    return super.getDeviceModelGuideInfo();
+  }
 }
 
 class _DelayedSnapshotBridge extends FakeVoicePlatformBridge {

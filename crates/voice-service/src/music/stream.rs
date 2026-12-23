@@ -8,6 +8,8 @@ use std::time::Duration;
 use voice_contract::{CancelToken, ChunkMeta, TtsError};
 use voice_runtime::NpuLeaseGuard;
 
+use crate::ActiveStreamGuard;
+
 use super::{
     f32_stereo_to_pcm16_le, normalized_rolling_session_id, AnchorNodeKind, BellbirdMusicProgress,
     MusicRequestParams, MusicRunner, RollingAnchorStore, RollingLatentAnchor, RollingLatentTail,
@@ -150,14 +152,16 @@ struct MusicReaderState {
 
 /// Opaque Pull-mode 48 kHz stereo music generation stream.
 ///
-/// Field declaration order guarantees `reader` and `worker` drop BEFORE `_lease`, so the worker
-/// thread exits completely before releasing exclusive NPU ownership.
+/// Field declaration order guarantees `reader` and `worker` drop BEFORE `_active_stream` and
+/// `_lease`, so the worker thread exits completely before releasing active-stream tracking or
+/// exclusive NPU ownership.
 pub struct MusicStreamHandle {
     queue: Arc<MusicStreamQueue>,
     reader: Mutex<MusicReaderState>,
     cancel: CancelToken,
     progress: Arc<Mutex<BellbirdMusicProgress>>,
     worker: Option<JoinHandle<()>>,
+    _active_stream: Option<ActiveStreamGuard>,
     _lease: Option<NpuLeaseGuard>,
 }
 
@@ -399,8 +403,13 @@ impl MusicStreamHandle {
             cancel,
             progress,
             worker: Some(worker),
+            _active_stream: None,
             _lease: lease,
         })
+    }
+
+    pub(crate) fn set_active_stream_guard(&mut self, guard: ActiveStreamGuard) {
+        self._active_stream = Some(guard);
     }
 
     fn rollback_if_uncommitted(&self, reader: &MusicReaderState) {
