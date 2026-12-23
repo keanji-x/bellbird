@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'music_radio_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import '../../core/design/morandi_palettes.dart';
+import 'music_continuation_state.dart';
 import 'music_favorites_state.dart';
 import 'music_prebuffer_state.dart';
 import 'music_radio_policy.dart';
@@ -45,6 +46,7 @@ class MusicRadioController extends ChangeNotifier {
   final MusicPrebufferState _prebuffer;
   final MusicRemoteActionGate _remoteActionGate;
   final MusicResumeAckGate _resumeAckGate = MusicResumeAckGate();
+  final MusicContinuationState _continuation = MusicContinuationState();
 
   StreamSubscription<MusicPlaybackEvent>? _eventSub;
   bool _disposed = false;
@@ -59,21 +61,6 @@ class MusicRadioController extends ChangeNotifier {
   /// controller's lifetime (one-shot `remoteAction` / `prebufferCancelled`
   /// events are never dropped by this sequence gate).
   int _lastStateEventSeq = 0;
-
-  /// True while endless radio playback should continue across segment boundaries.
-  bool _continuousRadioActive = false;
-
-  /// True when paused specifically while waiting for a late prebuffer (R2 P1-2):
-  /// prebuffer may complete and store `bufferedNext`, but MUST stay paused until resumed.
-  bool _bufferingPaused = false;
-
-  /// True while the foreground segment entered `generating` via seamless
-  /// continuation promotion (rather than cold-start `_startNewSegment`), so
-  /// tapping the primary button pauses the buffering wait instead of killing
-  /// both the promoted segment and the next background prebuffer.
-  bool _isPromotedBuffering = false;
-  bool _npuReleased = false;
-  bool _explicitlyStopped = false;
 
   /// True only after the active favorite clip has emitted a matching `playing`
   /// event; prevents loading-time/paused `idle` snapshots from clearing it.
@@ -91,8 +78,6 @@ class MusicRadioController extends ChangeNotifier {
   int _currentSeed = 0;
   int _nextSeed;
   int _segmentCounter = 0;
-  int _segmentsPlayed = 0;
-  String _lastCountedSegmentId = '';
   int _lastObservedPosMs = 0;
   int _listenedMs = 0;
   String? _playingFavoriteId;
@@ -108,11 +93,11 @@ class MusicRadioController extends ChangeNotifier {
 
   // --- Public read-only getters ---
   bool get active => _active;
-  bool get continuousRadioActive => _continuousRadioActive;
+  bool get continuousRadioActive => _continuation.continuousRadioActive;
   bool get waitingForLatePrebuffer => _prebuffer.waitingForLatePrebuffer;
-  bool get bufferingPaused => _bufferingPaused;
-  bool get isPromotedBuffering => _isPromotedBuffering;
-  bool get npuReleased => _npuReleased;
+  bool get bufferingPaused => _continuation.bufferingPaused;
+  bool get isPromotedBuffering => _continuation.isPromotedBuffering;
+  bool get npuReleased => _continuation.npuReleased;
   bool get waitingThermalRecovery => _prebuffer.waitingThermalRecovery;
   RadioPreset get preset => _tune.preset;
   MusicTuneConfig get tune => _tune;
@@ -130,7 +115,7 @@ class MusicRadioController extends ChangeNotifier {
   double get amplitude => _amplitude;
   String get segmentId => _segmentId;
   int get currentSeed => _currentSeed;
-  int get segmentsPlayed => _segmentsPlayed;
+  int get segmentsPlayed => _continuation.segmentsPlayed;
   int get listenedMs => _listenedMs;
   bool get prebuffering => _prebuffer.prebuffering;
   List<MusicFavorite> get favorites => _favoritesState.favorites;
@@ -194,8 +179,7 @@ class MusicRadioController extends ChangeNotifier {
     _activeEngineGeneration = -1;
     _lastWarmupKey = null;
     ++_opGen;
-    _explicitlyStopped = true;
-    _continuousRadioActive = false;
+    _continuation.onStop();
     _favoritesState.clearBanner();
     final sub = _eventSub;
     _eventSub = null;
@@ -256,8 +240,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> _pauseBufferingWait() async {
     final gen = ++_opGen;
     _clearResumeAck();
-    _bufferingPaused = true;
-    _continuousRadioActive = false;
+    _continuation.onPauseBufferingWait();
     _prebuffer.cancelTimer();
     _state = MusicPlaybackState.paused;
     _amplitude = 0.0;
@@ -278,14 +261,12 @@ class MusicRadioController extends ChangeNotifier {
         }
         final gen = ++_opGen;
         _clearResumeAck();
-        _bufferingPaused = false;
-        _continuousRadioActive = true;
+        _continuation.onBeginContinuousPlay();
         await _startNewSegment(gen, fastStart: true);
       case MusicPlaybackState.playing:
         final gen = ++_opGen;
         _clearResumeAck();
-        _bufferingPaused = false;
-        _continuousRadioActive = false;
+        _continuation.onPauseActivePlayback();
         _prebuffer.cancelWait();
         _state = MusicPlaybackState.paused;
         _amplitude = 0.0;
@@ -294,16 +275,20 @@ class MusicRadioController extends ChangeNotifier {
         if (_disposed || gen != _opGen) return;
       case MusicPlaybackState.paused:
         final gen = ++_opGen;
-        _explicitlyStopped = false;
-        if (_bufferingPaused) {
+        _continuation.clearExplicitlyStopped();
+        if (_continuation.bufferingPaused) {
           final isIdleThermalResume =
               _prebuffer.waitingThermalRecovery &&
               !_prebuffer.bufferedNext &&
               !_prebuffer.prebuffering;
-          if (isIdleThermalResume &&
-              allowAutoPrebuffer &&
-              _playingFavoriteId == null) {
-            _continuousRadioActive = true;
+          if (_continuation.shouldStartFreshOnBufferingResume(
+            waitingThermalRecovery: _prebuffer.waitingThermalRecovery,
+            bufferedNext: _prebuffer.bufferedNext,
+            prebuffering: _prebuffer.prebuffering,
+            allowAutoPrebuffer: allowAutoPrebuffer,
+            isPlayingFavorite: _playingFavoriteId != null,
+          )) {
+            _continuation.onBeginContinuousPlay();
             await _startNewSegment(
               gen,
               continueRolling: _tune.rollingContinuation,
@@ -314,8 +299,7 @@ class MusicRadioController extends ChangeNotifier {
           // clear bufferingPaused natively via musicResume(), exit paused UI,
           // and re-arm the bounded late-prebuffer wait timer (unless critical).
           _resumeAckGate.begin();
-          _bufferingPaused = false;
-          _continuousRadioActive = true;
+          _continuation.onResumeBufferingWait();
           _prebuffer.setAwaitingStartSegmentId(null);
           _enterLatePrebufferWait();
           _state = isIdleThermalResume
@@ -344,27 +328,32 @@ class MusicRadioController extends ChangeNotifier {
           if (!_disposed && gen == _opGen) {
             final triggered = _maybeTriggerEarlyPrebuffer(
               _segmentId,
-              npuReleased: _npuReleased,
+              npuReleased: _continuation.npuReleased,
             );
             if (triggered) _notify();
           }
           return;
         }
-        if (_playingFavoriteId == null) _continuousRadioActive = true;
+        _continuation.onResumeActivePlayback(
+          isPlayingFavorite: _playingFavoriteId != null,
+        );
         _state = MusicPlaybackState.playing;
         _notify();
         await bridge.musicResume();
         if (_disposed || gen != _opGen) return;
-        if (_maybeTriggerEarlyPrebuffer(_segmentId, npuReleased: _npuReleased)) {
+        if (_maybeTriggerEarlyPrebuffer(
+          _segmentId,
+          npuReleased: _continuation.npuReleased,
+        )) {
           _notify();
         }
       case MusicPlaybackState.generating:
-        if (_isPromotedBuffering) {
+        if (_continuation.isPromotedBuffering) {
           await _pauseBufferingWait();
           return;
         }
         final gen = ++_opGen;
-        _continuousRadioActive = false;
+        _continuation.disableContinuousRadio();
         await _stopInternal(gen, clearError: true);
         if (_disposed || gen != _opGen) return;
         _notify();
@@ -376,9 +365,8 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> skipNext() async {
     if (_disposed) return;
     final gen = ++_opGen;
-    _continuousRadioActive = true;
+    _continuation.onSkipNext();
     _clearResumeAck();
-    _bufferingPaused = false;
     _prebuffer.clearErrorRetries();
     _prebuffer.cancelWait();
     _resetRollingSession();
@@ -421,14 +409,13 @@ class MusicRadioController extends ChangeNotifier {
       _fromPalette = oldPalette;
       _paletteEpoch++;
     }
-    final wasActive = _isSessionActive || _continuousRadioActive;
+    final wasActive = _isSessionActive || _continuation.continuousRadioActive;
     final gen = ++_opGen;
     _clearBufferState();
-    _npuReleased = false;
+    _continuation.onApplyTune(wasActive: wasActive);
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     if (wasActive) {
-      _continuousRadioActive = true;
       await _startNewSegment(gen, continueRolling: false, fastStart: true);
     } else {
       _triggerWarmup();
@@ -522,12 +509,9 @@ class MusicRadioController extends ChangeNotifier {
   Future<bool> playFavorite(String id) async {
     if (_disposed || id.trim().isEmpty) return false;
     final gen = ++_opGen;
-    _continuousRadioActive = false;
     _clearBufferState();
+    _continuation.onFavoriteStart();
     _hasInteractedWithNative = true;
-    _explicitlyStopped = false;
-    _isPromotedBuffering = false;
-    _npuReleased = false;
     _playingFavoriteId = id;
     _favoriteHasStartedPlaying = false;
     _errorMessage = null;
@@ -539,7 +523,7 @@ class MusicRadioController extends ChangeNotifier {
     final res = await bridge.musicPlayFavorite(id);
     if (_disposed || gen != _opGen) return false;
     if (!res.ok) {
-      _npuReleased = false;
+      _continuation.clearNpuReleased();
       _playingFavoriteId = null;
       _favoriteHasStartedPlaying = false;
       _state = res.code == 'SUPERSEDED'
@@ -568,8 +552,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> stop() async {
     if (_disposed) return;
     final gen = ++_opGen;
-    _explicitlyStopped = true;
-    _continuousRadioActive = false;
+    _continuation.onStop();
     await _stopInternal(gen, clearError: true);
     if (_disposed || gen != _opGen) return;
     _notify();
@@ -577,16 +560,15 @@ class MusicRadioController extends ChangeNotifier {
 
   void _clearBufferState() {
     _clearResumeAck();
-    _bufferingPaused = false;
+    _continuation.clearBufferingPaused();
     _prebuffer.clearAll();
   }
 
   void _resetToIdleSnapshot({required bool clearError}) {
     _clearBufferState();
-    _isPromotedBuffering = false;
+    _continuation.onReset();
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
-    _npuReleased = false;
     _segmentId = '';
     _state = MusicPlaybackState.idle;
     _stage = MusicGenStage.none;
@@ -623,12 +605,10 @@ class MusicRadioController extends ChangeNotifier {
         ? MusicTuneConfig.fastStartDurationSecs
         : _tune.effectiveDurationSecs;
     _clearBufferState();
+    _continuation.onStartNewSegment();
     _hasInteractedWithNative = true;
-    _explicitlyStopped = false;
-    _isPromotedBuffering = false;
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
-    _npuReleased = false;
     _errorMessage = null;
     _segmentId = segId;
     _prebuffer.setAwaitingStartSegmentId(segId);
@@ -656,23 +636,19 @@ class MusicRadioController extends ChangeNotifier {
     );
     if (_disposed || gen != _opGen) return;
     if (res.ok) {
-      if (_lastCountedSegmentId != segId) {
-        _segmentsPlayed++;
-        _lastCountedSegmentId = segId;
-      }
+      _continuation.recordSegmentPlayed(segId);
       _notify();
       return;
     }
     if (res.reloading && _segmentId == segId) {
-      _explicitlyStopped = true;
-      _continuousRadioActive = false;
+      _continuation.onStop();
       _resetToIdleSnapshot(clearError: true);
       _notify();
       return;
     }
     if (_segmentId == segId) {
       _prebuffer.setAwaitingStartSegmentId(null);
-      _continuousRadioActive = false;
+      _continuation.onStartSegmentFailed();
       _state = MusicPlaybackState.error;
       _errorMessage = 'START_FAILED';
       _notify();
@@ -680,8 +656,7 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<void> _stopInternal(int gen, {required bool clearError}) async {
-    _explicitlyStopped = true;
-    _continuousRadioActive = false;
+    _continuation.onStop();
     _resetToIdleSnapshot(clearError: clearError);
     _hasInteractedWithNative = false;
     await bridge.musicStop();
@@ -721,7 +696,7 @@ class MusicRadioController extends ChangeNotifier {
       _handlePrebufferCancelledEvent(event);
       return;
     }
-    if (_explicitlyStopped) {
+    if (_continuation.explicitlyStopped) {
       return;
     }
 
@@ -734,27 +709,27 @@ class MusicRadioController extends ChangeNotifier {
     // During critical thermal recovery wait with no active prebuffer/buffer,
     // native pause / cooldown receipts legitimately arrive as state=idle; keep
     // _bufferingPaused so cooldown never auto-resumes and primary tap exits pause.
-    if (_bufferingPaused) {
-      final isExpectedThermalIdle =
-          event.state == MusicPlaybackState.idle &&
-          event.error == null &&
-          _prebuffer.waitingThermalRecovery &&
-          !_prebuffer.prebuffering &&
-          !_prebuffer.bufferedNext;
-      if (event.state == MusicPlaybackState.error ||
-          (event.state == MusicPlaybackState.idle && !isExpectedThermalIdle)) {
-        _bufferingPaused = false;
+    if (_continuation.bufferingPaused) {
+      final absorbed = _continuation.reconcileBufferingPausedEvent(
+        state: event.state,
+        error: event.error,
+        incomingSegmentId: event.segmentId,
+        currentSegmentId: _segmentId,
+        eventNpuReleased: event.npuReleased,
+        waitingThermalRecovery: _prebuffer.waitingThermalRecovery,
+        prebuffering: _prebuffer.prebuffering,
+        bufferedNext: _prebuffer.bufferedNext,
+      );
+      if (!absorbed) {
         _prebuffer.cancelWait();
       } else {
         _thermalLevel = event.thermalLevel;
-        if (event.segmentId.isEmpty || event.segmentId == _segmentId) {
-          _npuReleased = event.npuReleased;
-          if (event.state == MusicPlaybackState.generating &&
-              event.stage != MusicGenStage.none) {
-            _stage = event.stage;
-            _stageCurrent = event.stageCurrent;
-            _stageTotal = event.stageTotal;
-          }
+        if ((event.segmentId.isEmpty || event.segmentId == _segmentId) &&
+            event.state == MusicPlaybackState.generating &&
+            event.stage != MusicGenStage.none) {
+          _stage = event.stage;
+          _stageCurrent = event.stageCurrent;
+          _stageTotal = event.stageTotal;
         }
         if (event.bufferedNext) {
           _prebuffer.absorbBufferedNext(event.bufferedMs);
@@ -804,7 +779,7 @@ class MusicRadioController extends ChangeNotifier {
         (prevThermal == 'critical' && _prebuffer.waitingForLatePrebuffer);
     if (prebufferAdvanced &&
         _prebuffer.waitingForLatePrebuffer &&
-        !_bufferingPaused &&
+        !_continuation.bufferingPaused &&
         allowAutoPrebuffer &&
         !wasThermalWaiting) {
       _armLatePrebufferTimer();
@@ -825,16 +800,14 @@ class MusicRadioController extends ChangeNotifier {
     _thermalLevel = event.thermalLevel;
     if (remote == 'stop') {
       ++_opGen;
-      _explicitlyStopped = true;
-      _continuousRadioActive = false;
+      _continuation.onStop();
       _resetToIdleSnapshot(clearError: false);
       _notify();
       return true;
     }
     if (remote == 'pause') {
       // R3 P1-3: Trust Android's explicit bufferingPaused flag over local _prebuffering.
-      _bufferingPaused = event.bufferingPaused;
-      _continuousRadioActive = false;
+      _continuation.onRemotePause(bufferingPaused: event.bufferingPaused);
       if (event.bufferingPaused) {
         _prebuffer.cancelTimer();
       } else {
@@ -850,17 +823,17 @@ class MusicRadioController extends ChangeNotifier {
       // R2 P2-1: If Android returns remoteHandled=false on idle with no buffer to resume
       // (candidate vanished right before remote Play), recover cleanly here while respecting
       // thermal/stop limits.
-      _bufferingPaused = event.bufferingPaused;
-      if (event.state != MusicPlaybackState.idle) {
-        _explicitlyStopped = false;
-      }
-      if (_playingFavoriteId == null) _continuousRadioActive = true;
+      _continuation.onRemotePlay(
+        bufferingPaused: event.bufferingPaused,
+        state: event.state,
+        isPlayingFavorite: _playingFavoriteId != null,
+      );
       final unhandledIdleRecovery =
           !event.remoteHandled &&
           event.state == MusicPlaybackState.idle &&
           !event.bufferedNext &&
           event.prebufferSegmentId.isEmpty &&
-          !_explicitlyStopped &&
+          !_continuation.explicitlyStopped &&
           _playingFavoriteId == null;
       final resumingIntoWait =
           !unhandledIdleRecovery &&
@@ -896,7 +869,10 @@ class MusicRadioController extends ChangeNotifier {
           );
         }
       } else {
-        _maybeTriggerEarlyPrebuffer(_segmentId, npuReleased: _npuReleased);
+        _maybeTriggerEarlyPrebuffer(
+          _segmentId,
+          npuReleased: _continuation.npuReleased,
+        );
       }
       _notify();
       return true;
@@ -921,8 +897,8 @@ class MusicRadioController extends ChangeNotifier {
       _prebuffer.enterThermalRecoveryWait(clearAwaitingStart: true);
     } else if (event.reason == 'error' &&
         outcome.matchesPending &&
-        _continuousRadioActive &&
-        !_bufferingPaused &&
+        _continuation.continuousRadioActive &&
+        !_continuation.bufferingPaused &&
         _playingFavoriteId == null &&
         (_state == MusicPlaybackState.idle ||
             _prebuffer.waitingForLatePrebuffer)) {
@@ -957,7 +933,7 @@ class MusicRadioController extends ChangeNotifier {
     // P1-6 / R2 P1-4: Thermal recovered below critical while waiting — retry promptly.
     if (wasThermalWaiting &&
         allowAutoPrebuffer &&
-        _continuousRadioActive &&
+        _continuation.continuousRadioActive &&
         _playingFavoriteId == null) {
       _prebuffer.clearThermalRecovery();
       if (_prebuffer.bufferedNext) {
@@ -975,7 +951,7 @@ class MusicRadioController extends ChangeNotifier {
     }
     // P1-1: Never allow continuous endless radio to stall at idle between segments.
     if (_playingFavoriteId == null &&
-        _continuousRadioActive &&
+        _continuation.continuousRadioActive &&
         _state == MusicPlaybackState.idle) {
       if (_prebuffer.bufferedNext) {
         if (_prebuffer.isContinuingFor(_segmentId)) return;
@@ -998,7 +974,7 @@ class MusicRadioController extends ChangeNotifier {
     // Continue seamlessly when a late prebuffer finishes while waiting in idle.
     if (_prebuffer.waitingForLatePrebuffer &&
         _prebuffer.bufferedNext &&
-        _continuousRadioActive) {
+        _continuation.continuousRadioActive) {
       if (_prebuffer.continuingForSegmentId == _segmentId) return;
       _prebuffer.setContinuingForSegmentId(_segmentId);
       unawaited(_crossfadeOrRestart(_opGen));
@@ -1011,8 +987,8 @@ class MusicRadioController extends ChangeNotifier {
     // thermal-adaptive progress-ratio prebuffer on in-segment updates.
     if (allowAutoPrebuffer &&
         _playingFavoriteId == null &&
-        _continuousRadioActive &&
-        !_bufferingPaused &&
+        _continuation.continuousRadioActive &&
+        !_continuation.bufferingPaused &&
         event.segmentId.isNotEmpty &&
         event.segmentId == _segmentId) {
       final triggeredEarly = _maybeTriggerEarlyPrebuffer(
@@ -1038,26 +1014,22 @@ class MusicRadioController extends ChangeNotifier {
     String segmentId, {
     required bool npuReleased,
   }) {
-    if (!allowAutoPrebuffer ||
-        _playingFavoriteId != null ||
-        !_continuousRadioActive ||
-        _bufferingPaused ||
-        segmentId.isEmpty ||
-        segmentId != _segmentId) {
+    if (!_continuation.canTriggerEarlyPrebuffer(
+      allowAutoPrebuffer: allowAutoPrebuffer,
+      isPlayingFavorite: _playingFavoriteId != null,
+      segmentId: segmentId,
+      currentSegmentId: _segmentId,
+      npuReleased: npuReleased,
+      thermalLevel: _thermalLevel,
+      state: _state,
+      bufferedNext: _prebuffer.bufferedNext,
+      prebuffering: _prebuffer.prebuffering,
+      hasPrebufferedForSegment: _prebuffer.hasPrebufferedFor(segmentId),
+    )) {
       return false;
     }
-    if (shouldTriggerEarlyPrebuffer(
-          npuReleased: npuReleased,
-          thermalLevel: _thermalLevel,
-          state: _state,
-        ) &&
-        !_prebuffer.bufferedNext &&
-        !_prebuffer.prebuffering &&
-        !_prebuffer.hasPrebufferedFor(segmentId)) {
-      _triggerPrebuffer(segmentId);
-      return true;
-    }
-    return false;
+    _triggerPrebuffer(segmentId);
+    return true;
   }
 
   /// Returns `true` when [event] transitioned to a different segment ID.
@@ -1076,33 +1048,16 @@ class MusicRadioController extends ChangeNotifier {
       _prebuffer.onSegmentChanged(event.segmentId);
       _lastObservedPosMs = 0;
     }
-    if (_playingFavoriteId == null &&
-        event.state == MusicPlaybackState.playing &&
-        event.segmentId.isNotEmpty &&
-        event.segmentId != _lastCountedSegmentId) {
-      _segmentsPlayed++;
-      _lastCountedSegmentId = event.segmentId;
-    }
     if (confirmedStart) _prebuffer.cancelWait();
 
-    if (event.state == MusicPlaybackState.generating) {
-      if (segmentChanged &&
-          _playingFavoriteId == null &&
-          _continuousRadioActive) {
-        _isPromotedBuffering = true;
-      }
-    } else if (event.state == MusicPlaybackState.paused &&
-        event.bufferingPaused) {
-      // Preserve _isPromotedBuffering across pauses during StartGate wait.
-    } else {
-      _isPromotedBuffering = false;
-    }
-
-    _bufferingPaused =
-        event.bufferingPaused &&
-        event.state != MusicPlaybackState.error &&
-        event.state != MusicPlaybackState.idle;
-    _npuReleased = event.npuReleased;
+    _continuation.reconcileEvent(
+      state: event.state,
+      incomingSegmentId: event.segmentId,
+      segmentChanged: segmentChanged,
+      eventBufferingPaused: event.bufferingPaused,
+      eventNpuReleased: event.npuReleased,
+      isPlayingFavorite: _playingFavoriteId != null,
+    );
     if (event.segmentId.isNotEmpty) _segmentId = event.segmentId;
     if (event.seed > 0) _currentSeed = event.seed;
 
@@ -1130,8 +1085,6 @@ class MusicRadioController extends ChangeNotifier {
 
     if (event.state == MusicPlaybackState.error) {
       _clearResumeAck();
-      _npuReleased = false;
-      _continuousRadioActive = false;
       _prebuffer.cancelWait();
     }
     if (_playingFavoriteId != null && event.segmentId == _playingFavoriteId) {
@@ -1163,11 +1116,11 @@ class MusicRadioController extends ChangeNotifier {
         !_prebuffer.waitingForLatePrebuffer ||
         !allowAutoPrebuffer ||
         _prebuffer.waitingThermalRecovery ||
-        _bufferingPaused) {
+        _continuation.bufferingPaused) {
       return;
     }
     _prebuffer.cancelWait();
-    if (_continuousRadioActive && _playingFavoriteId == null) {
+    if (_continuation.continuousRadioActive && _playingFavoriteId == null) {
       unawaited(_startNewSegment(++_opGen));
     }
   };
@@ -1183,8 +1136,8 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (res.code == 'STOPPED' ||
-        _explicitlyStopped ||
-        !_continuousRadioActive) {
+        _continuation.explicitlyStopped ||
+        !_continuation.continuousRadioActive) {
       // Stop raced ahead of automatic handoff: do NOT restart or prebuffer.
       _prebuffer.setAwaitingStartSegmentId(null);
       _prebuffer.setContinuingForSegmentId(null);
@@ -1193,7 +1146,7 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (res.code == 'PAUSED' ||
-        _bufferingPaused ||
+        _continuation.bufferingPaused ||
         _state == MusicPlaybackState.paused) {
       // Pause raced ahead of automatic handoff: stay paused and preserve buffered candidate.
       _prebuffer.setAwaitingStartSegmentId(null);
@@ -1259,7 +1212,8 @@ class MusicRadioController extends ChangeNotifier {
               return;
             }
             _prebuffer.failInFlightPrebuffer();
-            if (_prebuffer.waitingForLatePrebuffer && _continuousRadioActive) {
+            if (_prebuffer.waitingForLatePrebuffer &&
+                _continuation.continuousRadioActive) {
               if (!allowAutoPrebuffer) {
                 // R3 P2-1: Defer fallback under sustained critical thermal throttling.
                 _enterLatePrebufferWait();
