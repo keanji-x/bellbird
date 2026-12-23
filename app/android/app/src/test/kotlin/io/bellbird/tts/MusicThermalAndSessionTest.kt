@@ -5,7 +5,11 @@ import io.bellbird.tts.music.MusicMediaCallback
 import io.bellbird.tts.music.MusicMediaHost
 import io.bellbird.tts.music.MusicNowPlayingSnapshot
 import io.bellbird.tts.music.MusicPrebufferThermalGate
+import io.bellbird.tts.music.MusicServiceDispatchAction
+import io.bellbird.tts.music.MusicServiceLifecyclePolicy
+import io.bellbird.tts.music.MusicServiceReconcileAction
 import io.bellbird.tts.music.MusicServiceSnapshotPolicy
+import io.bellbird.tts.music.MusicServiceStartAction
 import io.bellbird.tts.music.MusicThermalPolicy
 import io.bellbird.tts.music.PrebufferTaskState
 import java.util.concurrent.CountDownLatch
@@ -677,5 +681,399 @@ class MusicThermalAndSessionTest {
         staleOsPub.updateOsLevel(0)
         assertEquals(0, staleOsPub.currentOsLevel())
         assertEquals(listOf(4, 0), staleOsOut)
+    }
+
+    /** Lightweight simulator wired directly to `MusicServiceLifecyclePolicy` + `MusicMediaHost`. */
+    private class FakeMusicServiceHarness {
+        var liveInstance: FakeInstance? = null
+        val events = mutableListOf<String>()
+
+        inner class FakeInstance {
+            var foregroundPromoted = false
+            var destroyed = false
+
+            fun onCreate() {
+                destroyed = false
+                liveInstance = this
+                events.add("onCreate")
+            }
+
+            fun onStartCommand(isStopAction: Boolean = false) {
+                if (destroyed) {
+                    events.add("onStartCommand:ignoredDestroyed")
+                    return
+                }
+                if (isStopAction) {
+                    handleExplicitStop()
+                    return
+                }
+                val snap = MusicMediaHost.currentSnapshot()
+                when (
+                    MusicServiceLifecyclePolicy.decideOnStartCommand(
+                        destroyed = destroyed,
+                        isStopAction = false,
+                        snapshotActive = snap.isActive,
+                        foregroundPromoted = foregroundPromoted,
+                    )
+                ) {
+                    MusicServiceStartAction.APPLY_ACTIVE -> {
+                        liveInstance = this
+                        foregroundPromoted = true
+                        events.add("onStartCommand:applyActive(${snap.state})")
+                    }
+                    MusicServiceStartAction.STOP_FOREGROUND_AND_SELF -> stopForegroundAndSelf()
+                    MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP -> ensureForegroundBeforeStop()
+                    MusicServiceStartAction.NO_OP -> Unit
+                }
+            }
+
+            fun handleExplicitStop() {
+                if (destroyed) return
+                val wasAlreadyPromoted = foregroundPromoted
+                MusicMediaHost.dispatchStop()
+                when (
+                    MusicServiceLifecyclePolicy.decideExplicitStopAfterDispatch(
+                        destroyed = destroyed,
+                        wasAlreadyPromoted = wasAlreadyPromoted,
+                        isCurrentlyPromoted = foregroundPromoted,
+                    )
+                ) {
+                    MusicServiceStartAction.STOP_FOREGROUND_AND_SELF -> stopForegroundAndSelf()
+                    MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP -> ensureForegroundBeforeStop()
+                    MusicServiceStartAction.APPLY_ACTIVE,
+                    MusicServiceStartAction.NO_OP,
+                    -> events.add("explicitStop:noOp")
+                }
+            }
+
+            fun reconcileFromHost() {
+                val snap = MusicMediaHost.currentSnapshot()
+                when (
+                    MusicServiceLifecyclePolicy.decideReconcile(
+                        destroyed = destroyed,
+                        isLiveInstance = liveInstance === this,
+                        hasOtherLiveInstance = liveInstance != null && liveInstance !== this,
+                        snapshotActive = snap.isActive,
+                        foregroundPromoted = foregroundPromoted,
+                    )
+                ) {
+                    MusicServiceReconcileAction.NO_OP -> events.add("reconcile:noOp")
+                    MusicServiceReconcileAction.APPLY_ACTIVE -> {
+                        foregroundPromoted = true
+                        events.add("reconcile:applyActive(${snap.state})")
+                    }
+                    MusicServiceReconcileAction.START_FOREGROUND_SERVICE -> {
+                        events.add("context.startForegroundService")
+                    }
+                    MusicServiceReconcileAction.STOP_FOREGROUND_AND_SELF -> stopForegroundAndSelf()
+                }
+            }
+
+            fun stopForegroundAndSelf() {
+                foregroundPromoted = false
+                if (liveInstance === this) {
+                    liveInstance = null
+                }
+                events.add("stopForegroundAndSelf")
+            }
+
+            fun ensureForegroundBeforeStop() {
+                if (destroyed) return
+                MusicServiceSnapshotPolicy.stopWithForegroundContract(
+                    alreadyPromoted = foregroundPromoted,
+                    promoteMinimal = {
+                        foregroundPromoted = true
+                        events.add("startForeground:minimal")
+                    },
+                    stopAndSelf = ::stopForegroundAndSelf,
+                )
+            }
+
+            fun onDestroy() {
+                destroyed = true
+                foregroundPromoted = false
+                if (liveInstance === this) {
+                    liveInstance = null
+                }
+                events.add("onDestroy")
+            }
+        }
+
+        fun syncState(snapshot: MusicNowPlayingSnapshot) {
+            MusicMediaHost.updateSnapshot(snapshot)
+            val inst = liveInstance
+            when (
+                MusicServiceLifecyclePolicy.decideSyncDispatch(
+                    snapshotActive = snapshot.isActive,
+                    hasLiveInstance = inst != null,
+                )
+            ) {
+                MusicServiceDispatchAction.RECONCILE_LIVE_INSTANCE -> inst?.reconcileFromHost()
+                MusicServiceDispatchAction.START_FOREGROUND_SERVICE -> events.add("context.startForegroundService")
+                MusicServiceDispatchAction.NO_OP -> events.add("sync:noOp")
+            }
+        }
+
+        fun stopService() {
+            MusicMediaHost.updateSnapshot(MusicNowPlayingSnapshot(state = "idle"))
+            val inst = liveInstance
+            when (
+                MusicServiceLifecyclePolicy.decideStopDispatch(
+                    hasLiveInstance = inst != null,
+                )
+            ) {
+                MusicServiceDispatchAction.RECONCILE_LIVE_INSTANCE -> inst?.reconcileFromHost()
+                MusicServiceDispatchAction.START_FOREGROUND_SERVICE -> error("unreachable")
+                MusicServiceDispatchAction.NO_OP -> events.add("stop:noOp")
+            }
+        }
+    }
+
+    @Test
+    fun lifecycleStopBeforeOnCreateNeverCallsContextStopService() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+
+        // startForegroundService -> stopService BEFORE onCreate
+        harness.syncState(MusicNowPlayingSnapshot(state = "generating"))
+        harness.stopService()
+        assertFalse(harness.events.any { it.contains("context.stopService") })
+
+        // Subsequent onCreate + onStartCommand observes idle, promotes minimal, then stops.
+        inst.onCreate()
+        inst.onStartCommand()
+
+        assertEquals(
+            listOf(
+                "context.startForegroundService",
+                "stop:noOp",
+                "onCreate",
+                "startForeground:minimal",
+                "stopForegroundAndSelf",
+            ),
+            harness.events,
+        )
+        assertEquals(null, harness.liveInstance)
+        assertFalse(inst.foregroundPromoted)
+    }
+
+    @Test
+    fun lifecycleStopThenRestartBeforeOnCreatePromotesActiveWithoutStopping() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+
+        harness.syncState(MusicNowPlayingSnapshot(state = "generating"))
+        harness.stopService()
+        harness.syncState(MusicNowPlayingSnapshot(state = "playing"))
+        inst.onCreate()
+        inst.onStartCommand()
+
+        assertEquals(
+            listOf(
+                "context.startForegroundService",
+                "stop:noOp",
+                "context.startForegroundService",
+                "onCreate",
+                "onStartCommand:applyActive(playing)",
+            ),
+            harness.events,
+        )
+        assertTrue(inst.foregroundPromoted)
+        assertTrue(harness.liveInstance === inst)
+    }
+
+    @Test
+    fun lifecycleStopAfterOnCreateBeforeOnStartCommandDefersPromotionToOnStartCommand() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+
+        harness.syncState(MusicNowPlayingSnapshot(state = "generating"))
+        inst.onCreate()
+        harness.stopService()
+        // reconcile MUST NOT call startForeground or stopSelf before onStartCommand runs.
+        assertEquals(
+            listOf("context.startForegroundService", "onCreate", "reconcile:noOp"),
+            harness.events,
+        )
+        assertFalse(inst.foregroundPromoted)
+
+        // onStartCommand fulfills the FGS contract cleanly.
+        inst.onStartCommand()
+        assertEquals(
+            listOf(
+                "context.startForegroundService",
+                "onCreate",
+                "reconcile:noOp",
+                "startForeground:minimal",
+                "stopForegroundAndSelf",
+            ),
+            harness.events,
+        )
+        assertEquals(null, harness.liveInstance)
+    }
+
+    @Test
+    fun lifecycleDuplicateStopBeforeOnDestroyDoesNotRePromote() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+
+        harness.syncState(MusicNowPlayingSnapshot(state = "playing"))
+        inst.onCreate()
+        inst.onStartCommand()
+        harness.stopService()
+        harness.stopService()
+
+        assertEquals(
+            listOf(
+                "context.startForegroundService",
+                "onCreate",
+                "onStartCommand:applyActive(playing)",
+                "stopForegroundAndSelf",
+                "stop:noOp",
+            ),
+            harness.events,
+        )
+        assertFalse(harness.events.contains("startForeground:minimal"))
+        assertEquals(null, harness.liveInstance)
+    }
+
+    @Test
+    fun lifecycleStopWhenNeverStartedIsNoOp() {
+        val harness = FakeMusicServiceHarness()
+        harness.stopService()
+        harness.syncState(MusicNowPlayingSnapshot(state = "idle"))
+        assertEquals(listOf("stop:noOp", "sync:noOp"), harness.events)
+    }
+
+    @Test
+    fun lifecycleSyncActiveAfterStopBeforeOnDestroyTriggersFreshStartForegroundServiceAndReRegisters() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+
+        harness.syncState(MusicNowPlayingSnapshot(state = "playing"))
+        inst.onCreate()
+        inst.onStartCommand()
+        inst.stopForegroundAndSelf()
+        assertEquals(null, harness.liveInstance)
+
+        // User presses Play before onDestroy(): liveInstance is null, so syncState calls startForegroundService().
+        harness.syncState(MusicNowPlayingSnapshot(state = "generating"))
+        // If Android delivers the start to the existing not-yet-destroyed instance, it re-registers liveInstance.
+        inst.onStartCommand()
+
+        assertEquals(
+            listOf(
+                "context.startForegroundService",
+                "onCreate",
+                "onStartCommand:applyActive(playing)",
+                "stopForegroundAndSelf",
+                "context.startForegroundService",
+                "onStartCommand:applyActive(generating)",
+            ),
+            harness.events,
+        )
+        assertTrue(harness.liveInstance === inst)
+        assertTrue(inst.foregroundPromoted)
+    }
+
+    @Test
+    fun lifecycleQueuedReconcileAfterStopForegroundAndSelfRestartsActiveAndIgnoresIdle() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+
+        harness.syncState(MusicNowPlayingSnapshot(state = "playing"))
+        inst.onCreate()
+        inst.onStartCommand()
+        inst.stopForegroundAndSelf()
+
+        // Queued idle reconcile on dying instance is a no-op (no duplicate stop/promote).
+        MusicMediaHost.updateSnapshot(MusicNowPlayingSnapshot(state = "idle"))
+        inst.reconcileFromHost()
+        assertEquals("reconcile:noOp", harness.events.last())
+
+        // Queued active reconcile posted before stopForegroundAndSelf cleared liveInstance restarts FGS cleanly.
+        MusicMediaHost.updateSnapshot(MusicNowPlayingSnapshot(state = "playing"))
+        inst.reconcileFromHost()
+        assertEquals("context.startForegroundService", harness.events.last())
+
+        // If another instance already owns liveInstance, the dying instance stays silent.
+        val replacement = harness.FakeInstance()
+        harness.liveInstance = replacement
+        inst.reconcileFromHost()
+        assertEquals("reconcile:noOp", harness.events.last())
+    }
+
+    @Test
+    fun lifecycleExplicitStopAfterInlineDispatchStopSkipsDuplicateStopAndMinimalPromote() {
+        val harness = FakeMusicServiceHarness()
+        val inst = harness.FakeInstance()
+        val cb = object : MusicMediaCallback {
+            override fun onRemotePlay() {}
+            override fun onRemotePause() {}
+            override fun onRemoteSkipNext() {}
+            override fun onRemoteStop() { harness.stopService() }
+        }
+        MusicMediaHost.register(cb)
+
+        // Promoted service: inline dispatchStop() stops it; outer handleExplicitStop() does not duplicate.
+        harness.syncState(MusicNowPlayingSnapshot(state = "playing"))
+        inst.onCreate()
+        inst.onStartCommand()
+        inst.onStartCommand(isStopAction = true)
+        assertEquals(
+            listOf(
+                "context.startForegroundService",
+                "onCreate",
+                "onStartCommand:applyActive(playing)",
+                "stopForegroundAndSelf",
+                "explicitStop:noOp",
+            ),
+            harness.events,
+        )
+
+        // Unpromoted service: inline dispatchStop() is a no-op; outer handleExplicitStop() fulfills FGS contract.
+        harness.events.clear()
+        val inst2 = harness.FakeInstance()
+        inst2.onCreate()
+        inst2.onStartCommand(isStopAction = true)
+        assertEquals(
+            listOf(
+                "onCreate",
+                "reconcile:noOp",
+                "startForeground:minimal",
+                "stopForegroundAndSelf",
+            ),
+            harness.events,
+        )
+    }
+
+    @Test
+    fun lifecycleDestroyedInstanceIgnoresAllMutations() {
+        assertEquals(
+            MusicServiceReconcileAction.NO_OP,
+            MusicServiceLifecyclePolicy.decideReconcile(
+                destroyed = true,
+                isLiveInstance = true,
+                snapshotActive = true,
+                foregroundPromoted = true,
+            ),
+        )
+        assertEquals(
+            MusicServiceStartAction.NO_OP,
+            MusicServiceLifecyclePolicy.decideOnStartCommand(
+                destroyed = true,
+                isStopAction = false,
+                snapshotActive = true,
+                foregroundPromoted = false,
+            ),
+        )
+        assertEquals(
+            MusicServiceStartAction.NO_OP,
+            MusicServiceLifecyclePolicy.decideExplicitStopAfterDispatch(
+                destroyed = true,
+                wasAlreadyPromoted = false,
+                isCurrentlyPromoted = false,
+            ),
+        )
     }
 }

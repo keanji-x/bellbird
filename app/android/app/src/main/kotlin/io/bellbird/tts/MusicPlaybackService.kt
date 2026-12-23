@@ -15,10 +15,16 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import io.bellbird.tts.music.MusicMediaHost
 import io.bellbird.tts.music.MusicNowPlayingSnapshot
+import io.bellbird.tts.music.MusicServiceDispatchAction
+import io.bellbird.tts.music.MusicServiceLifecyclePolicy
+import io.bellbird.tts.music.MusicServiceReconcileAction
 import io.bellbird.tts.music.MusicServiceSnapshotPolicy
+import io.bellbird.tts.music.MusicServiceStartAction
 
 /**
  * Offline Android Framework `MediaSession` foreground service for Infinity FM Walkman playback.
@@ -38,44 +44,60 @@ class MusicPlaybackService : Service() {
         @Volatile
         private var liveInstance: MusicPlaybackService? = null
 
+        private fun startForegroundServiceIntent(context: Context) {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, MusicPlaybackService::class.java).apply {
+                action = ACTION_UPDATE
+            }
+            // API 31+ may throw ForegroundServiceStartNotAllowedException (subclass of IllegalStateException)
+            // or SecurityException when started from background; never crash audio playback.
+            runCatching {
+                appContext.startForegroundService(intent)
+            }
+        }
+
         internal fun syncState(context: Context, snapshot: MusicNowPlayingSnapshot) {
             MusicMediaHost.updateSnapshot(snapshot)
             val inst = liveInstance
-            if (snapshot.isActive) {
-                if (inst != null) {
-                    inst.applySnapshot(snapshot)
-                } else {
-                    val intent = Intent(context.applicationContext, MusicPlaybackService::class.java).apply {
-                        action = ACTION_UPDATE
-                    }
-                    // API 31+ may throw ForegroundServiceStartNotAllowedException (subclass of IllegalStateException)
-                    // or SecurityException when started from background; never crash audio playback.
-                    runCatching {
-                        context.applicationContext.startForegroundService(intent)
-                    }
+            when (
+                MusicServiceLifecyclePolicy.decideSyncDispatch(
+                    snapshotActive = snapshot.isActive,
+                    hasLiveInstance = inst != null,
+                )
+            ) {
+                MusicServiceDispatchAction.RECONCILE_LIVE_INSTANCE -> {
+                    inst?.runOnMain { inst.reconcileFromHost() }
                 }
-            } else {
-                stopService(context)
+                MusicServiceDispatchAction.START_FOREGROUND_SERVICE -> {
+                    startForegroundServiceIntent(context)
+                }
+                MusicServiceDispatchAction.NO_OP -> Unit
             }
         }
 
         internal fun stopService(context: Context) {
             MusicMediaHost.updateSnapshot(MusicNowPlayingSnapshot(state = "idle"))
             val inst = liveInstance
-            if (inst != null) {
-                inst.ensureForegroundBeforeStop()
-            } else {
-                runCatching {
-                    context.applicationContext.stopService(
-                        Intent(context.applicationContext, MusicPlaybackService::class.java),
-                    )
+            when (
+                MusicServiceLifecyclePolicy.decideStopDispatch(
+                    hasLiveInstance = inst != null,
+                )
+            ) {
+                MusicServiceDispatchAction.RECONCILE_LIVE_INSTANCE -> {
+                    inst?.runOnMain { inst.reconcileFromHost() }
                 }
+                MusicServiceDispatchAction.START_FOREGROUND_SERVICE,
+                MusicServiceDispatchAction.NO_OP,
+                -> Unit
             }
         }
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var foregroundPromoted = false
+    @Volatile
+    private var destroyed = false
     private var mediaSession: MediaSession? = null
     private var noisyReceiverRegistered = false
     private val noisyReceiver = object : BroadcastReceiver() {
@@ -86,8 +108,17 @@ class MusicPlaybackService : Service() {
         }
     }
 
+    private fun runOnMain(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
         liveInstance = this
         ensureNotificationChannel()
 
@@ -106,13 +137,7 @@ class MusicPlaybackService : Service() {
                 }
 
                 override fun onStop() {
-                    val alreadyPromoted = foregroundPromoted
-                    MusicMediaHost.dispatchStop()
-                    if (alreadyPromoted) {
-                        stopForegroundAndSelf()
-                    } else {
-                        ensureForegroundBeforeStop()
-                    }
+                    runOnMain { handleExplicitStop() }
                 }
             })
             isActive = true
@@ -131,28 +156,35 @@ class MusicPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (destroyed) {
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             ACTION_PLAY -> MusicMediaHost.dispatchPlay()
             ACTION_PAUSE -> MusicMediaHost.dispatchPause()
             ACTION_SKIP_NEXT -> MusicMediaHost.dispatchSkipNext()
             ACTION_STOP -> {
-                val alreadyPromoted = foregroundPromoted
-                MusicMediaHost.dispatchStop()
-                if (alreadyPromoted) {
-                    stopForegroundAndSelf()
-                } else {
-                    ensureForegroundBeforeStop()
-                }
+                handleExplicitStop()
                 return START_NOT_STICKY
             }
         }
         val snap = MusicMediaHost.currentSnapshot()
-        if (snap.isActive) {
-            applySnapshot(snap)
-            return START_NOT_STICKY
+        when (
+            MusicServiceLifecyclePolicy.decideOnStartCommand(
+                destroyed = destroyed,
+                isStopAction = false,
+                snapshotActive = snap.isActive,
+                foregroundPromoted = foregroundPromoted,
+            )
+        ) {
+            MusicServiceStartAction.APPLY_ACTIVE -> {
+                liveInstance = this
+                applySnapshot(snap)
+            }
+            MusicServiceStartAction.STOP_FOREGROUND_AND_SELF -> stopForegroundAndSelf()
+            MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP -> ensureForegroundBeforeStop()
+            MusicServiceStartAction.NO_OP -> Unit
         }
-        // Fulfill foreground contract cleanly if started just as playback went idle.
-        ensureForegroundBeforeStop()
         return START_NOT_STICKY
     }
 
@@ -163,11 +195,50 @@ class MusicPlaybackService : Service() {
         super.onDestroy()
     }
 
+    private fun handleExplicitStop() {
+        if (destroyed) return
+        val wasAlreadyPromoted = foregroundPromoted
+        MusicMediaHost.dispatchStop()
+        when (
+            MusicServiceLifecyclePolicy.decideExplicitStopAfterDispatch(
+                destroyed = destroyed,
+                wasAlreadyPromoted = wasAlreadyPromoted,
+                isCurrentlyPromoted = foregroundPromoted,
+            )
+        ) {
+            MusicServiceStartAction.STOP_FOREGROUND_AND_SELF -> stopForegroundAndSelf()
+            MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP -> ensureForegroundBeforeStop()
+            MusicServiceStartAction.APPLY_ACTIVE,
+            MusicServiceStartAction.NO_OP,
+            -> Unit
+        }
+    }
+
+    private fun reconcileFromHost() {
+        val snap = MusicMediaHost.currentSnapshot()
+        when (
+            MusicServiceLifecyclePolicy.decideReconcile(
+                destroyed = destroyed,
+                isLiveInstance = liveInstance === this,
+                hasOtherLiveInstance = liveInstance != null && liveInstance !== this,
+                snapshotActive = snap.isActive,
+                foregroundPromoted = foregroundPromoted,
+            )
+        ) {
+            MusicServiceReconcileAction.NO_OP -> Unit
+            MusicServiceReconcileAction.APPLY_ACTIVE -> applySnapshot(snap)
+            MusicServiceReconcileAction.START_FOREGROUND_SERVICE -> startForegroundServiceIntent(this)
+            MusicServiceReconcileAction.STOP_FOREGROUND_AND_SELF -> stopForegroundAndSelf()
+        }
+    }
+
     private fun cleanupAndRelease() {
+        destroyed = true
         foregroundPromoted = false
         if (liveInstance === this) {
             liveInstance = null
         }
+        mainHandler.removeCallbacksAndMessages(null)
         if (noisyReceiverRegistered) {
             runCatching { unregisterReceiver(noisyReceiver) }
             noisyReceiverRegistered = false
@@ -181,11 +252,15 @@ class MusicPlaybackService : Service() {
 
     private fun stopForegroundAndSelf() {
         foregroundPromoted = false
+        if (liveInstance === this) {
+            liveInstance = null
+        }
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         runCatching { stopSelf() }
     }
 
     private fun ensureForegroundBeforeStop() {
+        if (destroyed) return
         MusicServiceSnapshotPolicy.stopWithForegroundContract(
             alreadyPromoted = foregroundPromoted,
             promoteMinimal = {
@@ -254,6 +329,7 @@ class MusicPlaybackService : Service() {
     }
 
     private fun applySnapshot(snap: MusicNowPlayingSnapshot) {
+        if (destroyed) return
         val session = mediaSession ?: return
         val playbackStateCode = when (snap.state) {
             "playing" -> PlaybackState.STATE_PLAYING

@@ -121,6 +121,116 @@ internal object MusicServiceSnapshotPolicy {
     ): Boolean = !destroyed && !taskAlreadyNotified && isPrebufferCurrent && allowPrebuffer
 }
 
+/** Decisions for `MusicPlaybackService.syncState` / `stopService` companion entrypoints. */
+internal enum class MusicServiceDispatchAction {
+    RECONCILE_LIVE_INSTANCE,
+    START_FOREGROUND_SERVICE,
+    NO_OP,
+}
+
+/** Decisions for `MusicPlaybackService.reconcileFromHost()` on the main thread. */
+internal enum class MusicServiceReconcileAction {
+    NO_OP,
+    APPLY_ACTIVE,
+    START_FOREGROUND_SERVICE,
+    STOP_FOREGROUND_AND_SELF,
+}
+
+/** Decisions for `MusicPlaybackService.onStartCommand()` / explicit stop on the main thread. */
+internal enum class MusicServiceStartAction {
+    NO_OP,
+    APPLY_ACTIVE,
+    STOP_FOREGROUND_AND_SELF,
+    ENSURE_FOREGROUND_AND_STOP,
+}
+
+/**
+ * Pure JVM lifecycle policy preventing Android 15 `ForegroundServiceDidNotStartInTimeException`
+ * when `stopService()` races ahead of `onCreate()` / `onStartCommand()`.
+ */
+internal object MusicServiceLifecyclePolicy {
+    fun decideSyncDispatch(
+        snapshotActive: Boolean,
+        hasLiveInstance: Boolean,
+    ): MusicServiceDispatchAction = when {
+        hasLiveInstance -> MusicServiceDispatchAction.RECONCILE_LIVE_INSTANCE
+        snapshotActive -> MusicServiceDispatchAction.START_FOREGROUND_SERVICE
+        else -> MusicServiceDispatchAction.NO_OP
+    }
+
+    /**
+     * Never call `Context.stopService()` when `liveInstance == null`: if a `startForegroundService()`
+     * is in flight, stopping it before `onStartCommand()` promotes it schedules an uncatchable
+     * Android 15 `ForegroundServiceDidNotStartInTimeException`. When `onStartCommand()` runs, it
+     * observes the idle snapshot and fulfills `startForeground()` -> `stopForeground()` -> `stopSelf()`.
+     */
+    fun decideStopDispatch(
+        hasLiveInstance: Boolean,
+    ): MusicServiceDispatchAction =
+        if (hasLiveInstance) {
+            MusicServiceDispatchAction.RECONCILE_LIVE_INSTANCE
+        } else {
+            MusicServiceDispatchAction.NO_OP
+        }
+
+    fun decideReconcile(
+        destroyed: Boolean,
+        isLiveInstance: Boolean,
+        hasOtherLiveInstance: Boolean = false,
+        snapshotActive: Boolean,
+        foregroundPromoted: Boolean,
+    ): MusicServiceReconcileAction = when {
+        destroyed -> MusicServiceReconcileAction.NO_OP
+        snapshotActive ->
+            when {
+                isLiveInstance -> MusicServiceReconcileAction.APPLY_ACTIVE
+                hasOtherLiveInstance -> MusicServiceReconcileAction.NO_OP
+                // This instance cleared liveInstance inside stopForegroundAndSelf() while a
+                // worker-posted reconcile was in flight; start a fresh foreground command
+                // instead of mutating a dying instance.
+                else -> MusicServiceReconcileAction.START_FOREGROUND_SERVICE
+            }
+        !isLiveInstance -> MusicServiceReconcileAction.NO_OP
+        foregroundPromoted -> MusicServiceReconcileAction.STOP_FOREGROUND_AND_SELF
+        // Leave unpromoted services to onStartCommand() so startForeground() is not invoked early.
+        else -> MusicServiceReconcileAction.NO_OP
+    }
+
+    fun decideOnStartCommand(
+        destroyed: Boolean,
+        isStopAction: Boolean,
+        snapshotActive: Boolean,
+        foregroundPromoted: Boolean,
+    ): MusicServiceStartAction = when {
+        destroyed -> MusicServiceStartAction.NO_OP
+        isStopAction ->
+            if (foregroundPromoted) {
+                MusicServiceStartAction.STOP_FOREGROUND_AND_SELF
+            } else {
+                MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP
+            }
+        snapshotActive -> MusicServiceStartAction.APPLY_ACTIVE
+        foregroundPromoted -> MusicServiceStartAction.STOP_FOREGROUND_AND_SELF
+        else -> MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP
+    }
+
+    /**
+     * Resolve explicit stop handling (`ACTION_STOP` / `MediaSession.Callback.onStop`) after
+     * `MusicMediaHost.dispatchStop()` runs synchronously on the main thread and may already
+     * have invoked `stopForegroundAndSelf()` via `stopService()`.
+     */
+    fun decideExplicitStopAfterDispatch(
+        destroyed: Boolean,
+        wasAlreadyPromoted: Boolean,
+        isCurrentlyPromoted: Boolean,
+    ): MusicServiceStartAction = when {
+        destroyed -> MusicServiceStartAction.NO_OP
+        isCurrentlyPromoted -> MusicServiceStartAction.STOP_FOREGROUND_AND_SELF
+        wasAlreadyPromoted -> MusicServiceStartAction.NO_OP
+        else -> MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP
+    }
+}
+
 /** Per-prebuffer task tracking with exactly-once cancellation/failure notification (R2 P1-5 / P2). */
 internal class PrebufferTaskState(
     val playGen: Long,
