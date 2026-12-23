@@ -8,7 +8,7 @@
 #include <cstring>
 #include <string>
 
-#include "vk_ace_decoder.h"
+#include "vk_ace_decoder_ext.h"
 #include "vk_caps.h"
 
 // Capability-driven Vulkan kernel dispatch plan (zero Vulkan header dependency).

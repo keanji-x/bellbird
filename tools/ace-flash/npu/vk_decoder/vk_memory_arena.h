@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "vk_ace_decoder.h"
+#include "vk_ace_decoder_ext.h"
 #include "vk_caps.h"
 
 // Deterministic static-lifetime arena memory planner (zero Vulkan header dependency).
