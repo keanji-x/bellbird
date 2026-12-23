@@ -78,18 +78,24 @@ if [[ "${TARGET}" == "android" ]]; then
     STRIP="${TOOLCHAIN}/llvm-strip"
     ADDR2LINE="${TOOLCHAIN}/llvm-addr2line"
     DWARFDUMP="${TOOLCHAIN}/llvm-dwarfdump"
+    # In clang, EARLIER -ffile-prefix-map flags win:
+    # keep specific mappings FIRST and HOME=/user LAST.
     PREFIX_FLAGS=(
         "-ffile-prefix-map=${REPO_ROOT}=/src"
         "-ffile-prefix-map=${LITERT_HEADERS}=/litert"
-        "-ffile-prefix-map=${NDK_HOME}=/ndk"
-        "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
-        "-ffile-prefix-map=${HOME}=/home"
     )
     if [[ -n "${LITERT_ROOT:-}" ]]; then
         PREFIX_FLAGS+=("-ffile-prefix-map=${LITERT_ROOT}=/litert")
     fi
+    PREFIX_FLAGS+=(
+        "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+        "-ffile-prefix-map=${NDK_HOME}=/ndk"
+    )
     if [[ -n "${TMPDIR:-}" ]]; then
         PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+    fi
+    if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        PREFIX_FLAGS+=("-ffile-prefix-map=${HOME}=/user")
     fi
     EXTRA_LIBS=(-llog -ldl -lm)
     if [[ ! -x "${CXX}" ]]; then
@@ -103,17 +109,20 @@ else
     NM="${NM:-nm}"
     STRIP="${STRIP:-strip}"
     ADDR2LINE="${ADDR2LINE:-addr2line}"
-    DWARFDUMP="${DWARFDUMP:-}"
+    DWARFDUMP="${DWARFDUMP:-$(command -v llvm-dwarfdump || true)}"
+    # Keep specific mappings FIRST and HOME=/user LAST.
     PREFIX_FLAGS=(
         "-ffile-prefix-map=${REPO_ROOT}=/src"
         "-ffile-prefix-map=${LITERT_HEADERS}=/litert"
-        "-ffile-prefix-map=${HOME}=/home"
     )
     if [[ -n "${LITERT_ROOT:-}" ]]; then
         PREFIX_FLAGS+=("-ffile-prefix-map=${LITERT_ROOT}=/litert")
     fi
     if [[ -n "${TMPDIR:-}" ]]; then
         PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+    fi
+    if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        PREFIX_FLAGS+=("-ffile-prefix-map=${HOME}=/user")
     fi
     EXTRA_LIBS=(-ldl -lm -lpthread)
 fi
@@ -179,11 +188,27 @@ else
     echo "ERROR: addr2line not found at ${ADDR2LINE}" >&2
     exit 1
 fi
+if [[ "${TARGET}" == "android" && ! -x "${DWARFDUMP}" ]]; then
+    echo "ERROR: llvm-dwarfdump not found or not executable at ${DWARFDUMP}" >&2
+    exit 1
+fi
 if [[ -n "${DWARFDUMP}" && -x "${DWARFDUMP}" ]]; then
     # Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
-    DWARF_LINE_OUT=$("${DWARFDUMP}" --debug-line "${DEBUG_SO}" | sed '1{/:[[:space:]]file format /d}')
-    if printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "(/mnt/data2/|/home/|${HOME})" >/dev/null; then
+    DWARF_LINE_RAW=$("${DWARFDUMP}" --debug-line "${DEBUG_SO}")
+    DWARF_LINE_OUT=$(printf '%s\n' "${DWARF_LINE_RAW}" | sed '1{/:[[:space:]]file format /d}')
+    AUDIT_REGEX='(/mnt/data2/|/home/'
+    if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+        HOME_ESC=$(printf '%s' "${HOME}" | sed 's/[][(){}.+*?^$|\\]/\\&/g')
+        AUDIT_REGEX="${AUDIT_REGEX}|${HOME_ESC}"
+    fi
+    AUDIT_REGEX="${AUDIT_REGEX})"
+    GREP_RC=0
+    printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "${AUDIT_REGEX}" >/dev/null || GREP_RC=$?
+    if [[ "${GREP_RC}" -eq 0 ]]; then
         echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
+        exit 1
+    elif [[ "${GREP_RC}" -ne 1 ]]; then
+        echo "ERROR: DWARF .debug_line path audit grep failed (rc=${GREP_RC}) for ${DEBUG_SO}" >&2
         exit 1
     fi
     echo "  DWARF .debug_line path audit: CLEAN"

@@ -22,7 +22,7 @@ sh_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME:+${HOME}/.cargo}}"
 SEP=$'\x1f'
 ENCODED_RUSTFLAGS=""
 if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
@@ -33,28 +33,50 @@ elif [[ -n "${RUSTFLAGS:-}" ]]; then
     ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
   done
 fi
+# In rustc, LATER --remap-path-prefix flags override earlier ones:
+# keep HOME=/user FIRST so specific mappings placed AFTER it win.
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=${HOME}=/user"
+fi
+if [[ -n "${CARGO_HOME_DIR}" ]]; then
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+fi
 for _flag in \
-  "--remap-path-prefix=${REPO_ROOT}=/src" \
-  "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
-  "--remap-path-prefix=${HOME}=/home" \
   "--remap-path-prefix=${NDK}=/ndk" \
   "--remap-path-prefix=${TOOLCHAIN}=/toolchain" \
+  "--remap-path-prefix=${REPO_ROOT}=/src"; do
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
+done
+if [[ -n "${TMPDIR:-}" ]]; then
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${SEP}--remap-path-prefix=${TMPDIR}=/tmp-build"
+fi
+for _flag in \
   "-C" \
   "link-arg=-Wl,-soname,libvoice_engine.so" \
   "-C" \
   "link-arg=-Wl,-z,max-page-size=16384" \
   "-C" \
   "link-arg=-Wl,--build-id=sha1"; do
-  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
+  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${SEP}${_flag}"
 done
-if [[ -n "${TMPDIR:-}" ]]; then
-  ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${SEP}--remap-path-prefix=${TMPDIR}=/tmp-build"
-fi
 
-CC_PREFIX_FLAGS="$(sh_quote "-ffile-prefix-map=${REPO_ROOT}=/src") $(sh_quote "-ffile-prefix-map=${HOME}=/home") $(sh_quote "-ffile-prefix-map=${NDK}=/ndk") $(sh_quote "-ffile-prefix-map=${TOOLCHAIN}=/toolchain")"
+# In clang, EARLIER -ffile-prefix-map flags win:
+# keep specific mappings FIRST and HOME=/user LAST.
+JNI_PREFIX_FLAGS=(
+  "-ffile-prefix-map=${REPO_ROOT}=/src"
+  "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+  "-ffile-prefix-map=${NDK}=/ndk"
+)
 if [[ -n "${TMPDIR:-}" ]]; then
-  CC_PREFIX_FLAGS="${CC_PREFIX_FLAGS} $(sh_quote "-ffile-prefix-map=${TMPDIR}=/tmp-build")"
+  JNI_PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
 fi
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+  JNI_PREFIX_FLAGS+=("-ffile-prefix-map=${HOME}=/user")
+fi
+CC_PREFIX_FLAGS=""
+for _pflag in "${JNI_PREFIX_FLAGS[@]}"; do
+  CC_PREFIX_FLAGS="${CC_PREFIX_FLAGS:+${CC_PREFIX_FLAGS} }$(sh_quote "${_pflag}")"
+done
 export CFLAGS_aarch64_linux_android="${CFLAGS_aarch64_linux_android:+${CFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
 export CXXFLAGS_aarch64_linux_android="${CXXFLAGS_aarch64_linux_android:+${CXXFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
 
@@ -82,10 +104,7 @@ cp -f "$TARGET_DIR/aarch64-linux-android/release/libvoice_engine.so" "$JNILIBS_D
 
 echo "==> [2/2] Building C JNI bridge libvoice_jni.so (aarch64-linux-android, 16KB aligned)..."
 "$CLANG" -shared -fPIC -O2 -g1 -Wall -Wextra -Werror \
-  -ffile-prefix-map="${REPO_ROOT}=/src" \
-  -ffile-prefix-map="${HOME}=/home" \
-  -ffile-prefix-map="${NDK}=/ndk" \
-  -ffile-prefix-map="${TOOLCHAIN}=/toolchain" \
+  "${JNI_PREFIX_FLAGS[@]}" \
   -I"$REPO_ROOT/crates/voice-contract/include" \
   -I"$REPO_ROOT/crates/voice-service/include" \
   "$REPO_ROOT/app/android/app/src/main/cpp/voice_jni.c" \
@@ -151,15 +170,29 @@ verify_build_id_and_symbolize() {
     exit 1
   fi
   dwarfdump="$TOOLCHAIN/llvm-dwarfdump"
-  if [[ -x "$dwarfdump" ]]; then
-    # Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
-    dwarf_out=$("$dwarfdump" --debug-line "$debug_so" | sed '1{/:[[:space:]]file format /d}')
-    if printf '%s\n' "$dwarf_out" | grep -E "(/mnt/data2/|/home/|${HOME})" >/dev/null; then
-      echo "ERROR: Local filesystem path leaked into DWARF .debug_line of $debug_so" >&2
-      exit 1
-    fi
-    echo "  DWARF .debug_line path audit ($(basename "$debug_so")): CLEAN"
+  if [[ ! -x "$dwarfdump" ]]; then
+    echo "ERROR: llvm-dwarfdump not found or not executable at $dwarfdump" >&2
+    exit 1
   fi
+  # Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
+  local dwarf_raw audit_regex home_esc grep_rc=0
+  dwarf_raw=$("$dwarfdump" --debug-line "$debug_so")
+  dwarf_out=$(printf '%s\n' "$dwarf_raw" | sed '1{/:[[:space:]]file format /d}')
+  audit_regex='(/mnt/data2/|/home/'
+  if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+    home_esc=$(printf '%s' "${HOME}" | sed 's/[][(){}.+*?^$|\\]/\\&/g')
+    audit_regex="${audit_regex}|${home_esc}"
+  fi
+  audit_regex="${audit_regex})"
+  printf '%s\n' "$dwarf_out" | grep -E "$audit_regex" >/dev/null || grep_rc=$?
+  if [[ "$grep_rc" -eq 0 ]]; then
+    echo "ERROR: Local filesystem path leaked into DWARF .debug_line of $debug_so" >&2
+    exit 1
+  elif [[ "$grep_rc" -ne 1 ]]; then
+    echo "ERROR: DWARF .debug_line path audit grep failed (rc=$grep_rc) for $debug_so" >&2
+    exit 1
+  fi
+  echo "  DWARF .debug_line path audit ($(basename "$debug_so")): CLEAN"
 }
 
 echo "==> Verifying 16KB alignment, Build IDs, and symbols..."

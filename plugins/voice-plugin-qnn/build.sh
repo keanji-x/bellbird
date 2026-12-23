@@ -58,12 +58,11 @@ NM="${TOOLCHAIN}/llvm-nm"
 STRIP="${TOOLCHAIN}/llvm-strip"
 ADDR2LINE="${TOOLCHAIN}/llvm-addr2line"
 DWARFDUMP="${TOOLCHAIN}/llvm-dwarfdump"
+# In clang, EARLIER -ffile-prefix-map flags win:
+# keep specific mappings FIRST and HOME=/user LAST.
 PREFIX_FLAGS=(
     "-ffile-prefix-map=${REPO_ROOT}=/src"
     "-ffile-prefix-map=${ORT_HEADERS}=/ort"
-    "-ffile-prefix-map=${NDK_HOME}=/ndk"
-    "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
-    "-ffile-prefix-map=${HOME}=/home"
 )
 if [[ -n "${ORT_ROOT:-}" ]]; then
     PREFIX_FLAGS+=("-ffile-prefix-map=${ORT_ROOT}=/ort")
@@ -71,8 +70,15 @@ fi
 if [[ -n "${QNN_SDK_ROOT:-}" ]]; then
     PREFIX_FLAGS+=("-ffile-prefix-map=${QNN_SDK_ROOT}=/qnn")
 fi
+PREFIX_FLAGS+=(
+    "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+    "-ffile-prefix-map=${NDK_HOME}=/ndk"
+)
 if [[ -n "${TMPDIR:-}" ]]; then
     PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
+fi
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+    PREFIX_FLAGS+=("-ffile-prefix-map=${HOME}=/user")
 fi
 
 if [[ ! -x "${CXX}" ]]; then
@@ -151,15 +157,29 @@ else
     echo "ERROR: llvm-addr2line not found at ${ADDR2LINE}" >&2
     exit 1
 fi
-if [[ -x "${DWARFDUMP}" ]]; then
-    # Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
-    DWARF_LINE_OUT=$("${DWARFDUMP}" --debug-line "${DEBUG_SO}" | sed '1{/:[[:space:]]file format /d}')
-    if printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "(/mnt/data2/|/home/|${HOME})" >/dev/null; then
-        echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
-        exit 1
-    fi
-    echo "  DWARF .debug_line path audit: CLEAN"
+if [[ ! -x "${DWARFDUMP}" ]]; then
+    echo "ERROR: llvm-dwarfdump not found or not executable at ${DWARFDUMP}" >&2
+    exit 1
 fi
+# Exclude llvm-dwarfdump's own line-1 file-format header (which echoes the CLI path).
+DWARF_LINE_RAW=$("${DWARFDUMP}" --debug-line "${DEBUG_SO}")
+DWARF_LINE_OUT=$(printf '%s\n' "${DWARF_LINE_RAW}" | sed '1{/:[[:space:]]file format /d}')
+AUDIT_REGEX='(/mnt/data2/|/home/'
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+    HOME_ESC=$(printf '%s' "${HOME}" | sed 's/[][(){}.+*?^$|\\]/\\&/g')
+    AUDIT_REGEX="${AUDIT_REGEX}|${HOME_ESC}"
+fi
+AUDIT_REGEX="${AUDIT_REGEX})"
+GREP_RC=0
+printf '%s\n' "${DWARF_LINE_OUT}" | grep -E "${AUDIT_REGEX}" >/dev/null || GREP_RC=$?
+if [[ "${GREP_RC}" -eq 0 ]]; then
+    echo "ERROR: Local filesystem path leaked into DWARF .debug_line of ${DEBUG_SO}" >&2
+    exit 1
+elif [[ "${GREP_RC}" -ne 1 ]]; then
+    echo "ERROR: DWARF .debug_line path audit grep failed (rc=${GREP_RC}) for ${DEBUG_SO}" >&2
+    exit 1
+fi
+echo "  DWARF .debug_line path audit: CLEAN"
 
 echo ""
 echo "[verify] File size:"
