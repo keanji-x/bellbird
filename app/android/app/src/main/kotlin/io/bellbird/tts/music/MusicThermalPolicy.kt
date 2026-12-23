@@ -98,21 +98,23 @@ internal class MusicPrebufferThermalGate(
     fun awaitCooldown(
         isCancelled: () -> Boolean,
         shouldBypass: () -> Boolean,
+        onBeforeWaitForTest: (() -> Unit)? = null,
     ): Boolean {
-        if (isCancelled()) return false
-        if (shouldBypass()) return true
-        val initial = advice
-        if (!initial.allowPrebuffer) return false
-        val waitMs = initial.prebufferCooldownMs
-        if (waitMs <= 0L) return true
-        val deadline = clockMs() + waitMs
         synchronized(monitor) {
+            if (isCancelled()) return false
+            if (shouldBypass()) return true
+            val initial = advice
+            if (!initial.allowPrebuffer) return false
+            val waitMs = initial.prebufferCooldownMs
+            if (waitMs <= 0L) return true
+            val deadline = clockMs() + waitMs
             while (!isCancelled()) {
                 if (shouldBypass()) return true
                 val cur = advice
                 if (!cur.allowPrebuffer) return false
                 val remaining = deadline - clockMs()
                 if (remaining <= 0L) return true
+                onBeforeWaitForTest?.invoke()
                 try {
                     monitor.wait(remaining.coerceAtMost(250L))
                 } catch (_: InterruptedException) {

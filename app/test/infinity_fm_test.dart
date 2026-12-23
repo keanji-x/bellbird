@@ -5496,5 +5496,266 @@ void main() {
       expect(fakeC.musicPrebufferCalls.length, 1);
       ctrlC.dispose();
     });
+
+    test('R2 P1-1: foreground error or idle termination clears bufferingPaused instead of staying paused', () async {
+      // Subcase A: foreground error while bufferingPaused.
+      final fakeErr = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrlErr = MusicRadioController(
+        bridge: fakeErr,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrlErr.activate();
+      await ctrlErr.togglePlayPause();
+      final e1 = fakeErr.musicStartCalls.single.segmentId;
+      fakeErr.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: e1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final e2 = fakeErr.musicPrebufferCalls.single.segmentId;
+      fakeErr.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: e2,
+          durationMs: 28160,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      fakeErr.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: e2,
+          durationMs: 28160,
+          bufferingPaused: true,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrlErr.bufferingPaused, isTrue);
+      expect(ctrlErr.state, MusicPlaybackState.paused);
+
+      fakeErr.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.error,
+          segmentId: e2,
+          error: 'MUSIC_READ_FAILED:-3',
+          bufferingPaused: true,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrlErr.bufferingPaused, isFalse);
+      expect(ctrlErr.isPromotedBuffering, isFalse);
+      expect(ctrlErr.state, MusicPlaybackState.error);
+      expect(ctrlErr.errorMessage, 'MUSIC_READ_FAILED:-3');
+      ctrlErr.dispose();
+
+      // Subcase B: foreground idle termination while bufferingPaused must clear pause and NOT auto-restart.
+      final fakeIdle = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrlIdle = MusicRadioController(
+        bridge: fakeIdle,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrlIdle.activate();
+      await ctrlIdle.togglePlayPause();
+      final i1 = fakeIdle.musicStartCalls.single.segmentId;
+      fakeIdle.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: i1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final i2 = fakeIdle.musicPrebufferCalls.single.segmentId;
+      fakeIdle.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.renderingFlow,
+          stageCurrent: 1,
+          stageTotal: 3,
+          segmentId: i2,
+          durationMs: 28160,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      fakeIdle.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: i2,
+          durationMs: 28160,
+          bufferingPaused: true,
+          remoteAction: 'pause',
+          remoteHandled: true,
+          remoteActionSeq: 1,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrlIdle.bufferingPaused, isTrue);
+
+      fakeIdle.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: i2,
+          bufferingPaused: true,
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrlIdle.bufferingPaused, isFalse);
+      expect(ctrlIdle.isPromotedBuffering, isFalse);
+      expect(ctrlIdle.state, MusicPlaybackState.idle);
+      expect(fakeIdle.musicStartCalls.length, 1);
+      ctrlIdle.dispose();
+    });
+
+    test('R2 P2-2: primary toggle pauses promoted buffering wait without stopping streams and keeps cold-start cancel', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        latePrebufferTimeout: const Duration(seconds: 20),
+      );
+      await ctrl.activate();
+
+      // Cold-start generating keeps cancel/stop behavior.
+      await ctrl.togglePlayPause();
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.isPromotedBuffering, isFalse);
+      await ctrl.togglePlayPause();
+      expect(fake.musicStopCount, 1);
+      expect(fake.musicPauseCount, 0);
+      expect(ctrl.state, MusicPlaybackState.idle);
+
+      // Start fresh session -> seg_1 plays -> seg_2 promoted -> seg_3 prebuffering.
+      await ctrl.togglePlayPause();
+      final seg1 = fake.musicStartCalls.last.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg1,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final seg2 = fake.musicPrebufferCalls.single.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.generating,
+          stage: MusicGenStage.decodingAudio,
+          stageCurrent: 1,
+          stageTotal: 7,
+          segmentId: seg2,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.isPromotedBuffering, isTrue);
+      expect(fake.musicPrebufferCalls.length, 2);
+
+      // Direct primary tap pauses buffering wait without killing seg_2 + seg_3.
+      await ctrl.togglePlayPause();
+      expect(fake.musicStopCount, 1);
+      expect(fake.musicPauseCount, 1);
+      expect(ctrl.state, MusicPlaybackState.paused);
+      expect(ctrl.bufferingPaused, isTrue);
+      expect(ctrl.isPromotedBuffering, isTrue);
+      expect(ctrl.prebuffering, isTrue);
+
+      // Resume -> still promoted buffering until StartGate opens; second tap pauses again!
+      await ctrl.togglePlayPause();
+      expect(fake.musicResumeCount, 1);
+      expect(ctrl.bufferingPaused, isFalse);
+      expect(ctrl.state, MusicPlaybackState.generating);
+      expect(ctrl.isPromotedBuffering, isTrue);
+
+      await ctrl.togglePlayPause();
+      expect(fake.musicStopCount, 1);
+      expect(fake.musicPauseCount, 2);
+      expect(ctrl.bufferingPaused, isTrue);
+
+      // Once seg_2 starts playing, isPromotedBuffering clears.
+      await ctrl.togglePlayPause();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: seg2,
+          positionMs: 100,
+          durationMs: 28160,
+          npuReleased: true,
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.isPromotedBuffering, isFalse);
+      ctrl.dispose();
+    });
+
+    testWidgets('R2 P2-2: InfinityFmControls shows Pause for promoted buffering and Stop for cold-start generating', (tester) async {
+      Widget buildControls({required bool promoted}) => MaterialApp(
+        home: Scaffold(
+          body: InfinityFmControls(
+            palette: RadioPreset.defaultPresets.first.palette,
+            compact: false,
+            viewState: InfinityFmViewState(
+              preset: RadioPreset.defaultPresets.first,
+              tune: const MusicTuneConfig(),
+              state: MusicPlaybackState.generating,
+              isPromotedBuffering: promoted,
+            ),
+            onTune: () {},
+            onSkip: () {},
+            onPlayPause: () {},
+            onFavorite: () {},
+            onLibrary: () {},
+          ),
+        ),
+      );
+
+      await tester.pumpWidget(buildControls(promoted: true));
+      final promotedBtn = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(promotedBtn.icon, Icons.pause_rounded);
+      expect(promotedBtn.busy, isTrue);
+      expect(
+        promotedBtn.label,
+        AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
+            .radioPauseTooltip,
+      );
+
+      await tester.pumpWidget(buildControls(promoted: false));
+      final coldStartBtn = tester.widget<TransportKey>(
+        find.byKey(const Key('music_play_btn')),
+      );
+      expect(coldStartBtn.icon, Icons.stop_rounded);
+      expect(coldStartBtn.busy, isTrue);
+      expect(
+        coldStartBtn.label,
+        AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
+            .radioStopGeneratingTooltip,
+      );
+    });
   });
 }

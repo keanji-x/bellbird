@@ -36,6 +36,7 @@ import io.bellbird.tts.music.resolvePostCooldownAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
 import io.bellbird.tts.music.runStreamingSegmentLoop
+import io.bellbird.tts.music.shouldClearBufferingPausedOnPrebufferClear
 import io.bellbird.tts.music.shouldEnterBufferingPaused
 import io.bellbird.tts.music.withLivenessTransition
 import java.io.ByteArrayOutputStream
@@ -1459,23 +1460,24 @@ class StreamingPrebufferHandoffTest {
         val seg2 = newPrebufferHandle("seg_2", playGen, pbGen)
         val thermalGate = MusicPrebufferThermalGate(initialStatus = MusicThermalPolicy.STATUS_MODERATE)
 
-        val workerEntered = CountDownLatch(1)
+        val workerEnteredWait = CountDownLatch(1)
         val workerDone = CountDownLatch(1)
         val proceedResult = AtomicBoolean(false)
         val startNs = System.nanoTime()
 
         Thread({
-            workerEntered.countDown()
             val ok = thermalGate.awaitCooldown(
                 isCancelled = { seg2.isStale({ false }, guard, prodGen::get, seq) },
                 shouldBypass = { seg2.promotedToForeground },
+                onBeforeWaitForTest = { workerEnteredWait.countDown() },
             )
             proceedResult.set(ok)
             workerDone.countDown()
         }, "r1-p1-1-cooldown-worker").start()
 
-        assertTrue(workerEntered.await(1, TimeUnit.SECONDS))
-        // Promote seg_2 while worker is sleeping in 3s moderate cooldown, and escalate thermal to critical.
+        assertTrue("Worker must enter synchronized cooldown wait", workerEnteredWait.await(1, TimeUnit.SECONDS))
+        // Promote seg_2 while worker is inside monitor lock right before monitor.wait(),
+        // then escalate thermal to critical (blocks on monitor until worker releases in wait()).
         val committed = promoteActivePrebufferAtomicLocked(
             destroyed = false,
             thermalAllowed = true,
@@ -1498,6 +1500,9 @@ class StreamingPrebufferHandoffTest {
         assertTrue("Expected fast wakeup (< 1000ms), got ${elapsedMs}ms", elapsedMs < 1_000L)
         assertTrue("Promoted foreground handle must bypass cooldown even if thermal escalated", proceedResult.get())
 
+        // Entry race: already-critical gate still allows bypass when promoted before entering synchronized block.
+        assertTrue(thermalGate.awaitCooldown(isCancelled = { false }, shouldBypass = { true }))
+        assertFalse(thermalGate.awaitCooldown(isCancelled = { false }, shouldBypass = { false }))
         // Cancelled always wins over shouldBypass.
         assertFalse(thermalGate.awaitCooldown(isCancelled = { true }, shouldBypass = { true }))
 
@@ -1643,5 +1648,59 @@ class StreamingPrebufferHandoffTest {
                 awaitingForegroundStart = true,
             ),
         )
+    }
+
+    @Test
+    fun r2_p1_2_backgroundPrebufferClearPreservesForegroundBufferingPaused() {
+        // Clearing background seg_3 while foreground seg_2 is awaiting StartGate MUST preserve bufferingPaused.
+        assertFalse(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = true,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertFalse(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = false,
+                awaitingForegroundStart = true,
+            ),
+        )
+        assertFalse(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = false,
+                awaitingForegroundStart = false,
+            ),
+        )
+        // Idle late-prebuffer cancel clears bufferingPaused when no foreground segment is waiting.
+        assertTrue(
+            shouldClearBufferingPausedOnPrebufferClear(
+                clearBufferedNext = true,
+                awaitingForegroundStart = false,
+            ),
+        )
+
+        // After seg_3 is cancelled/failed (prebufferInFlight=false, hasBufferedNext=false),
+        // seg_2's paused state and MediaSession snapshot remain paused until resumed.
+        assertTrue(
+            resolveEffectiveBufferingPaused(
+                state = "generating",
+                bufferingPaused = true,
+                prebufferInFlight = false,
+                hasBufferedNext = false,
+                awaitingForegroundStart = true,
+            ),
+        )
+        val snapAfterSeg3Cancel = MusicServiceSnapshotPolicy.resolve(
+            title = "lofi_piano",
+            playerState = "generating",
+            prebufferInFlight = false,
+            hasBufferedNext = false,
+            positionMs = 0L,
+            durationMs = 28_160L,
+            bufferingPaused = true,
+            awaitingForegroundStart = true,
+        )
+        assertEquals("paused", snapAfterSeg3Cancel.state)
+        assertEquals("Bellbird · Paused", snapAfterSeg3Cancel.subtitle)
     }
 }

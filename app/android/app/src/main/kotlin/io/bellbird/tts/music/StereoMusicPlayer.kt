@@ -126,7 +126,13 @@ internal class StereoMusicPlayer(
         resetPrebufferProgressLocked()
         if (clearBufferedNext) {
             bufferedNext = null
-            bufferingPaused = false
+            if (shouldClearBufferingPausedOnPrebufferClear(
+                    clearBufferedNext = true,
+                    awaitingForegroundStart = isAwaitingForegroundStartLocked(),
+                )
+            ) {
+                bufferingPaused = false
+            }
         }
     }
 
@@ -184,6 +190,7 @@ internal class StereoMusicPlayer(
         launchingBufferedNext = false
         bufferingPaused = false
         npuReleased = committed.handle.npuReleased
+        thermalGate.wakeAll()
         return committed
     }
 
@@ -355,6 +362,7 @@ internal class StereoMusicPlayer(
                     inv
                 }
                 launchingBufferedNext = false
+                bufferingPaused = false
                 npuReleased = false
                 lastError = errorCode
                 state = "error"
@@ -1061,6 +1069,7 @@ internal class StereoMusicPlayer(
             prebufferNpuHandoff.wakeAll()
             cancelAllHandlesLocked()
             clearPrebufferLocked()
+            bufferingPaused = false
             launchingBufferedNext = false
             npuReleased = false
             lastForegroundEofMs = 0L
@@ -1734,6 +1743,7 @@ internal class StereoMusicPlayer(
             warmupCoord.cancelActive()
             cancelAllHandlesLocked()
             clearPrebufferLocked()
+            bufferingPaused = false
             launchingBufferedNext = false
             npuReleased = false
             lastForegroundEofMs = 0L
@@ -1818,6 +1828,7 @@ internal class StereoMusicPlayer(
         warmupCoord.cancelActive()
         cancelAllHandlesLocked()
         clearPrebufferLocked()
+        bufferingPaused = false
         npuReleased = false
         lastForegroundEofMs = 0L
         rolling.clear()
@@ -1887,6 +1898,7 @@ internal class StereoMusicPlayer(
             warmupCoord.clearWarmed()
             cancelAllHandlesLocked()
             clearPrebufferLocked()
+            bufferingPaused = false
             rolling.clear()
             // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }

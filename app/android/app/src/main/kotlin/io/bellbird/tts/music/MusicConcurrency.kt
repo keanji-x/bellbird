@@ -553,6 +553,16 @@ internal fun resolveEffectiveBufferingPaused(
             (state == "generating" && awaitingForegroundStart))
 
 /**
+ * Returns `true` when clearing the background prebuffer slot may also clear `bufferingPaused`.
+ * Foreground StartGate waits own `bufferingPaused` independently so background `seg_3`
+ * cancellation/failure can never clobber foreground `seg_2`'s paused state.
+ */
+internal fun shouldClearBufferingPausedOnPrebufferClear(
+    clearBufferedNext: Boolean,
+    awaitingForegroundStart: Boolean,
+): Boolean = clearBufferedNext && !awaitingForegroundStart
+
+/**
  * Resolves how a prebuffer worker must behave after thermal cooldown completes
  * or exits early, ensuring promoted foreground handles never drop into
  * background thermal rejection or silently stall in `generating`.
