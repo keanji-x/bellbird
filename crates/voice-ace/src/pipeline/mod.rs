@@ -14,7 +14,7 @@ mod text_cache;
 #[cfg(test)]
 mod tests;
 
-pub use factory::{AceLoadedModel, AceModelFactory, AceMusicRunner};
+pub use factory::{AceLoadedModel, AceModelFactory, AceMusicRunner, AceStreamHooks};
 pub use text_cache::resolve_effective_reference;
 
 use std::{
@@ -466,80 +466,22 @@ impl AceMusicPipeline {
         Ok(())
     }
 
-    /// Run all stages end-to-end, streaming interleaved 48 kHz stereo PCM chunks as windows finalize.
+    /// Run all stages end-to-end, streaming interleaved 48 kHz stereo PCM chunks as windows
+    /// finalize and invoking any optional lifecycle hooks configured on `hooks`.
     pub fn generate_streaming(
-        &self, req: &MusicRequest, cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(MusicProgress), on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        &self,
+        req: &MusicRequest,
+        cancel: &CancelToken,
+        hooks: &mut AceStreamHooks<'_>,
     ) -> Result<GeneratedSongInfo, TtsError> {
-        self.generate_streaming_with_hooks(req, cancel, on_progress, on_pcm_chunk, &mut |_| {})
-    }
-
-    /// Run all stages end-to-end, invoking `on_npu_released` with the finalized DiT latents once
-    /// all flow windows complete and `FLOW_SHARDS` are parked (just before releasing the NPU gate
-    /// so waiters always observe published state), then draining remaining GPU-decoded PCM chunks.
-    pub fn generate_streaming_with_hooks(
-        &self, req: &MusicRequest, cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        self.generate_streaming_inner(
-            req,
-            cancel,
-            &mut || req.initial_reference_latents.clone(),
-            on_progress,
-            on_pcm_chunk,
-            on_npu_released,
-            &mut |_| {},
-        )
-    }
-
-    /// Streaming variant that resolves `initial_reference_latents` only after acquiring the NPU
-    /// stage gate, guaranteeing visibility of any `Pending` anchor published by the preceding
-    /// stream before it released the gate.
-    pub fn generate_streaming_with_deferred_ref(
-        &self, req: &MusicRequest, cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        self.generate_streaming_inner(
-            req,
-            cancel,
-            resolve_reference,
-            on_progress,
-            on_pcm_chunk,
-            on_npu_released,
-            &mut |_| {},
-        )
-    }
-
-    /// Streaming variant that also reports the actual per-stream decoder chunk mode
-    /// (`true` when `StreamingLatentDecoder` enters 256f mode, `false` for 128f or fallback).
-    #[allow(clippy::too_many_arguments)]
-    pub fn generate_streaming_with_mode(
-        &self, req: &MusicRequest, cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-        on_decoder_mode_256: &mut dyn FnMut(bool),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        self.generate_streaming_inner(
-            req,
-            cancel,
-            resolve_reference,
-            on_progress,
-            on_pcm_chunk,
-            on_npu_released,
-            on_decoder_mode_256,
-        )
+        self.generate_streaming_inner(req, cancel, hooks)
     }
 
     pub fn generate_song(&self, req: &MusicRequest, cancel: &CancelToken, on_progress: &mut dyn FnMut(MusicProgress)) -> Result<GeneratedSong, TtsError> {
         let mut pcm_stereo = Vec::new();
-        let info = self.generate_streaming(req, cancel, on_progress, &mut |c| pcm_stereo.extend_from_slice(c))?;
+        let mut on_pcm = |c: &[f32]| pcm_stereo.extend_from_slice(c);
+        let mut hooks = AceStreamHooks::new(on_progress, &mut on_pcm);
+        let info = self.generate_streaming(req, cancel, &mut hooks)?;
         Ok(GeneratedSong {
             pcm_stereo, sample_rate: info.sample_rate, channels: info.channels, frames: info.frames,
             music_tokens: info.music_tokens, latents: info.latents, timings: info.timings, resolved_language: info.resolved_language,

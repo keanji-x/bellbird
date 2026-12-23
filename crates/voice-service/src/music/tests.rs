@@ -45,15 +45,14 @@ impl MusicRunner for FakeMusicRunner {
     fn run_streaming(
         &self,
         params: &MusicRequestParams,
-        initial_reference: Option<&[f32]>,
         cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(u8, u32, u32),
-        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        hooks: &mut MusicStreamHooks<'_>,
     ) -> Result<Option<RollingLatentTail>, TtsError> {
         *self.seen_caption.lock().unwrap() = params.caption.clone();
-        *self.seen_ref.lock().unwrap() = initial_reference.map(|r| r.to_vec());
-        on_progress(MUSIC_STAGE_ENCODING_TEXT, 2, 2);
-        on_progress(MUSIC_STAGE_COMPOSING_LM, 1, 4);
+        *self.seen_ref.lock().unwrap() =
+            hooks.resolve_reference.as_deref_mut().and_then(|f| f());
+        (hooks.on_progress)(MUSIC_STAGE_ENCODING_TEXT, 2, 2);
+        (hooks.on_progress)(MUSIC_STAGE_COMPOSING_LM, 1, 4);
         if self.wait_cancel {
             while !cancel.is_cancelled() {
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -65,8 +64,8 @@ impl MusicRunner for FakeMusicRunner {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            on_progress(MUSIC_STAGE_DECODING_AUDIO, (i + 1) as u32, self.chunks as u32);
-            on_pcm_f32(&buf);
+            (hooks.on_progress)(MUSIC_STAGE_DECODING_AUDIO, (i + 1) as u32, self.chunks as u32);
+            (hooks.on_pcm_f32)(&buf);
         }
         Ok(self.emit_tail.clone())
     }
@@ -274,16 +273,15 @@ fn ace_runner_adapter_maps_stages_and_audio() {
             &self,
             req: &voice_ace::MusicRequest,
             _cancel: &CancelToken,
-            on_progress: &mut dyn FnMut(voice_ace::MusicProgress),
-            on_pcm_chunk: &mut dyn FnMut(&[f32]),
+            hooks: &mut voice_ace::AceStreamHooks<'_>,
         ) -> Result<voice_ace::GeneratedSongInfo, TtsError> {
             assert_eq!(req.prompt.caption, "test synth");
-            on_progress(voice_ace::MusicProgress {
+            (hooks.on_progress)(voice_ace::MusicProgress {
                 stage: voice_ace::MusicStage::RenderingFlow,
                 current: 2,
                 total: 5,
             });
-            on_pcm_chunk(&[0.25, -0.25]);
+            (hooks.on_pcm_chunk)(&[0.25, -0.25]);
             Ok(voice_ace::GeneratedSongInfo {
                 sample_rate: MUSIC_SAMPLE_RATE,
                 channels: 2,
@@ -299,13 +297,13 @@ fn ace_runner_adapter_maps_stages_and_audio() {
     let adapter = AceRunnerAdapter(Arc::new(MockAce));
     let params = parse_music_request_json(r#"{"caption":"test synth","duration_secs":4.0}"#).unwrap();
     let (mut seen_stage, mut seen_pcm) = (None, 0usize);
+    let mut on_prog = |st, cur, tot| seen_stage = Some((st, cur, tot));
+    let mut on_pcm = |pcm: &[f32]| seen_pcm += pcm.len();
     adapter
         .run_streaming(
             &params,
-            None,
             &CancelToken::new(),
-            &mut |st, cur, tot| seen_stage = Some((st, cur, tot)),
-            &mut |pcm| seen_pcm += pcm.len(),
+            &mut MusicStreamHooks::new(&mut on_prog, &mut on_pcm),
         )
         .unwrap();
     assert_eq!(seen_stage, Some((MUSIC_STAGE_RENDERING_FLOW, 2, 5)));
@@ -319,10 +317,8 @@ fn worker_panic_returns_internal_error_instead_of_eof() {
         fn run_streaming(
             &self,
             _params: &MusicRequestParams,
-            _initial_reference: Option<&[f32]>,
             _cancel: &CancelToken,
-            _on_progress: &mut dyn FnMut(u8, u32, u32),
-            _on_pcm_f32: &mut dyn FnMut(&[f32]),
+            _hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
             panic!("simulated worker crash");
         }
@@ -347,15 +343,13 @@ fn concurrent_read_and_progress_poll_are_consistent_and_deadlock_free() {
         fn run_streaming(
             &self,
             _params: &MusicRequestParams,
-            _initial_reference: Option<&[f32]>,
             _cancel: &CancelToken,
-            on_progress: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
             let pcm = vec![0.25f32; 8 * 2];
             for i in 0..6u32 {
-                on_progress(MUSIC_STAGE_DECODING_AUDIO, i + 1, 6);
-                on_pcm_f32(&pcm);
+                (hooks.on_progress)(MUSIC_STAGE_DECODING_AUDIO, i + 1, 6);
+                (hooks.on_pcm_f32)(&pcm);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Ok(None)
@@ -573,13 +567,15 @@ fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
         }
         fn generate_streaming(
             &self,
-            req: &voice_ace::MusicRequest,
+            _req: &voice_ace::MusicRequest,
             _cancel: &CancelToken,
-            _on_progress: &mut dyn FnMut(voice_ace::MusicProgress),
-            _on_pcm_chunk: &mut dyn FnMut(&[f32]),
+            hooks: &mut voice_ace::AceStreamHooks<'_>,
         ) -> Result<voice_ace::GeneratedSongInfo, TtsError> {
-            *self.seen_ref_len.lock().unwrap() =
-                req.initial_reference_latents.as_ref().map(|v| v.len());
+            *self.seen_ref_len.lock().unwrap() = hooks
+                .resolve_reference
+                .as_deref_mut()
+                .and_then(|f| f())
+                .map(|v| v.len());
             Ok(voice_ace::GeneratedSongInfo {
                 sample_rate: MUSIC_SAMPLE_RATE,
                 channels: 2,
@@ -600,13 +596,19 @@ fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
         r#"{"caption":"lofi","duration_secs":10.0,"continue_rolling":true,"rolling_session_id":"s1"}"#,
     )
     .unwrap();
+    let run_with_ref = |p: &MusicRequestParams, r: &[f32]| {
+        let mut ref_buf = Some(r.to_vec());
+        let mut resolve = || ref_buf.take();
+        let mut noop_prog = |_, _, _| {};
+        let mut noop_pcm = |_: &[f32]| {};
+        let mut hooks =
+            MusicStreamHooks::new(&mut noop_prog, &mut noop_pcm).with_deferred_ref(&mut resolve);
+        adapter.run_streaming(p, &CancelToken::new(), &mut hooks)
+    };
 
     // Reference > ROLLING_REF_FRAMES (65) is dropped safely at adapter boundary.
     let huge_ref = vec![0.1f32; (ROLLING_REF_FRAMES + 1) * ROLLING_LATENT_DIM];
-    let tail = adapter
-        .run_streaming(&params, Some(&huge_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
-        .unwrap()
-        .unwrap();
+    let tail = run_with_ref(&params, &huge_ref).unwrap().unwrap();
     assert!(ace.seen_ref_len.lock().unwrap().is_none());
     // Captured tail clamped to window_frames / 2 = 36.
     assert_eq!(tail.frames, 36);
@@ -614,9 +616,7 @@ fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
     // Valid finite reference within ROLLING_REF_FRAMES is forwarded to pipeline
     // (pipeline clamps against actual post-LM token count and window_frames).
     let ok_ref = vec![0.2f32; 36 * ROLLING_LATENT_DIM];
-    adapter
-        .run_streaming(&params, Some(&ok_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
-        .unwrap();
+    run_with_ref(&params, &ok_ref).unwrap();
     assert_eq!(*ace.seen_ref_len.lock().unwrap(), Some(36 * ROLLING_LATENT_DIM));
 
     // 60-frame reference on short duration (2.0s) is forwarded to pipeline for post-LM clamping.
@@ -625,17 +625,13 @@ fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
     )
     .unwrap();
     let ref_60 = vec![0.2f32; 60 * ROLLING_LATENT_DIM];
-    adapter
-        .run_streaming(&short_params, Some(&ref_60), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
-        .unwrap();
+    run_with_ref(&short_params, &ref_60).unwrap();
     assert_eq!(*ace.seen_ref_len.lock().unwrap(), Some(60 * ROLLING_LATENT_DIM));
 
     // Non-finite reference is dropped cleanly.
     let mut nan_ref = vec![0.2f32; 16 * ROLLING_LATENT_DIM];
     nan_ref[3] = f32::NAN;
-    adapter
-        .run_streaming(&params, Some(&nan_ref), &CancelToken::new(), &mut |_, _, _| {}, &mut |_| {})
-        .unwrap();
+    run_with_ref(&params, &nan_ref).unwrap();
     assert!(ace.seen_ref_len.lock().unwrap().is_none());
 }
 
@@ -697,27 +693,16 @@ fn bellbird_music_progress_layout_and_npu_released_flag() {
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
             _: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            _: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
-            unreachable!()
-        }
-        fn run_streaming_with_hooks(
-            &self,
-            _: &MusicRequestParams,
-            _: Option<&[f32]>,
-            _: &CancelToken,
-            on_progress: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
-            on_npu_released: &mut dyn FnMut(&[f32]),
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
-            on_progress(MUSIC_STAGE_RENDERING_FLOW, 2, 2);
+            (hooks.on_progress)(MUSIC_STAGE_RENDERING_FLOW, 2, 2);
             let lat = vec![0.25f32; 4 * ROLLING_LATENT_DIM];
-            on_npu_released(&lat);
+            if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                cb(&lat);
+            }
             assert!(self.gate.wait_timeout(Duration::from_secs(5)));
-            on_pcm_f32(&[0.1, -0.1, 0.2, -0.2]);
+            (hooks.on_pcm_f32)(&[0.1, -0.1, 0.2, -0.2]);
             Ok(None)
         }
     }
@@ -757,27 +742,17 @@ fn decoder_256_flag_is_set_only_when_entered_and_cleared_on_fallback() {
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
             _: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            _: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
-            unreachable!()
-        }
-        fn run_streaming_with_mode(
-            &self,
-            _: &MusicRequestParams,
-            _: &mut dyn FnMut() -> Option<Vec<f32>>,
-            _: &CancelToken,
-            on_progress: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
-            on_npu_released: &mut dyn FnMut(&[f32]),
-            on_decoder_mode_256: &mut dyn FnMut(bool),
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
-            on_progress(MUSIC_STAGE_COMPOSING_LM, 10, 100);
-            on_npu_released(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
-            on_decoder_mode_256(self.enters_256);
-            on_pcm_f32(&[0.0, 0.0, 0.1, -0.1]);
+            (hooks.on_progress)(MUSIC_STAGE_COMPOSING_LM, 10, 100);
+            if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                cb(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
+            }
+            if let Some(cb) = hooks.on_decoder_mode_256.as_deref_mut() {
+                cb(self.enters_256);
+            }
+            (hooks.on_pcm_f32)(&[0.0, 0.0, 0.1, -0.1]);
             Ok(None)
         }
         fn decoder_supports_256(&self) -> bool {
@@ -806,13 +781,11 @@ fn decoder_256_flag_is_set_only_when_entered_and_cleared_on_fallback() {
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
             _: &CancelToken,
-            on_progress: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
-            on_progress(MUSIC_STAGE_COMPOSING_LM, 10, 100);
-            on_pcm_f32(&[0.0, 0.0, 0.1, -0.1]);
+            (hooks.on_progress)(MUSIC_STAGE_COMPOSING_LM, 10, 100);
+            (hooks.on_pcm_f32)(&[0.0, 0.0, 0.1, -0.1]);
             Ok(None)
         }
         fn decoder_supports_256(&self) -> bool {
@@ -832,29 +805,21 @@ fn decoder_256_flag_is_set_only_when_entered_and_cleared_on_fallback() {
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
             _: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            _: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
-            unreachable!()
-        }
-        fn run_streaming_with_mode(
-            &self,
-            _: &MusicRequestParams,
-            _: &mut dyn FnMut() -> Option<Vec<f32>>,
-            _: &CancelToken,
-            on_progress: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
-            on_npu_released: &mut dyn FnMut(&[f32]),
-            on_decoder_mode_256: &mut dyn FnMut(bool),
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
-            on_decoder_mode_256(true);
+            if let Some(cb) = hooks.on_decoder_mode_256.as_deref_mut() {
+                cb(true);
+            }
             self.supports_256.store(false, Ordering::Relaxed);
-            on_decoder_mode_256(false);
-            on_progress(MUSIC_STAGE_DECODING_AUDIO, 1, 10);
-            on_npu_released(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
-            on_pcm_f32(&[0.0, 0.0, 0.1, -0.1]);
+            if let Some(cb) = hooks.on_decoder_mode_256.as_deref_mut() {
+                cb(false);
+            }
+            (hooks.on_progress)(MUSIC_STAGE_DECODING_AUDIO, 1, 10);
+            if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                cb(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
+            }
+            (hooks.on_pcm_f32)(&[0.0, 0.0, 0.1, -0.1]);
             Ok(None)
         }
         fn decoder_supports_256(&self) -> bool {
@@ -887,25 +852,15 @@ fn speculative_rolling_anchor_ordering_transitive_rollback_and_late_eof_isolatio
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
-            _: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            _: &mut dyn FnMut(&[f32]),
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
-            unreachable!()
-        }
-        fn run_streaming_with_hooks(
-            &self,
-            _: &MusicRequestParams,
-            initial_reference: Option<&[f32]>,
             cancel: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
-            on_npu_released: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
-            *self.seen_ref.lock().unwrap() = initial_reference.map(|r| r.to_vec());
+            *self.seen_ref.lock().unwrap() =
+                hooks.resolve_reference.as_deref_mut().and_then(|f| f());
             let lat = vec![self.tag; 4 * ROLLING_LATENT_DIM];
-            on_npu_released(&lat);
+            if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                cb(&lat);
+            }
             if let Some(g) = &self.after_release {
                 assert!(g.wait_timeout(Duration::from_secs(5)));
             }
@@ -915,7 +870,7 @@ fn speculative_rolling_anchor_ordering_transitive_rollback_and_late_eof_isolatio
             if self.fail_gpu {
                 return Err(TtsError::Internal("gpu tail failed".into()));
             }
-            on_pcm_f32(&[0.1, -0.1]);
+            (hooks.on_pcm_f32)(&[0.1, -0.1]);
             Ok(Some(RollingLatentTail { latents: lat, frames: 4 }))
         }
     }
@@ -1148,30 +1103,19 @@ fn queue_does_not_deadlock_before_npu_release_and_cancels_promptly_when_full() {
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
-            _: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            _: &mut dyn FnMut(&[f32]),
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
-            unreachable!()
-        }
-        fn run_streaming_with_hooks(
-            &self,
-            _: &MusicRequestParams,
-            _: Option<&[f32]>,
             cancel: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
-            on_npu_released: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
             let pcm = vec![0.1f32; 8 * 2];
             if self.release_after_burst {
                 // Stream A: emit >8 chunks before releasing NPU (must NOT block!).
                 *self.npu_busy.lock().unwrap() = true;
                 for _ in 0..self.chunks {
-                    on_pcm_f32(&pcm);
+                    (hooks.on_pcm_f32)(&pcm);
                 }
-                on_npu_released(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
+                if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                    cb(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
+                }
                 *self.npu_busy.lock().unwrap() = false;
                 if let Some(g) = &self.hold_after_release {
                     assert!(g.wait_timeout(Duration::from_secs(5)));
@@ -1180,7 +1124,7 @@ fn queue_does_not_deadlock_before_npu_release_and_cancels_promptly_when_full() {
                     if cancel.is_cancelled() {
                         return Err(TtsError::Cancelled);
                     }
-                    on_pcm_f32(&pcm);
+                    (hooks.on_pcm_f32)(&pcm);
                 }
                 Ok(None)
             } else {
@@ -1190,8 +1134,10 @@ fn queue_does_not_deadlock_before_npu_release_and_cancels_promptly_when_full() {
                     assert!(std::time::Instant::now() < deadline);
                     std::thread::yield_now();
                 }
-                on_npu_released(&vec![0.2f32; 4 * ROLLING_LATENT_DIM]);
-                on_pcm_f32(&pcm);
+                if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                    cb(&vec![0.2f32; 4 * ROLLING_LATENT_DIM]);
+                }
+                (hooks.on_pcm_f32)(&pcm);
                 if let Some(s) = &self.signal_done {
                     s.open();
                 }
@@ -1284,32 +1230,22 @@ fn dropped_completed_nodes_preserve_boundaries_and_gc_stays_bounded() {
         fn run_streaming(
             &self,
             _: &MusicRequestParams,
-            _: Option<&[f32]>,
-            _: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            _: &mut dyn FnMut(&[f32]),
-        ) -> Result<Option<RollingLatentTail>, TtsError> {
-            unreachable!()
-        }
-        fn run_streaming_with_hooks(
-            &self,
-            _: &MusicRequestParams,
-            initial_reference: Option<&[f32]>,
             cancel: &CancelToken,
-            _: &mut dyn FnMut(u8, u32, u32),
-            on_pcm_f32: &mut dyn FnMut(&[f32]),
-            on_npu_released: &mut dyn FnMut(&[f32]),
+            hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
-            *self.seen_ref.lock().unwrap() = initial_reference.map(|r| r.to_vec());
+            *self.seen_ref.lock().unwrap() =
+                hooks.resolve_reference.as_deref_mut().and_then(|f| f());
             let lat = vec![self.tag; 4 * ROLLING_LATENT_DIM];
-            on_npu_released(&lat);
+            if let Some(cb) = hooks.on_npu_released.as_deref_mut() {
+                cb(&lat);
+            }
             if let Some(g) = &self.after_release {
                 assert!(g.wait_timeout(Duration::from_secs(5)));
             }
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
-            on_pcm_f32(&[0.1, -0.1]);
+            (hooks.on_pcm_f32)(&[0.1, -0.1]);
             Ok(Some(RollingLatentTail { latents: lat, frames: 4 }))
         }
     }
@@ -1603,10 +1539,8 @@ fn warmup_only_returns_zero_pcm_sets_npu_released_preserves_anchor_and_honors_ca
         fn run_streaming(
             &self,
             _params: &MusicRequestParams,
-            _initial_reference: Option<&[f32]>,
             _cancel: &CancelToken,
-            _on_progress: &mut dyn FnMut(u8, u32, u32),
-            _on_pcm_f32: &mut dyn FnMut(&[f32]),
+            _hooks: &mut MusicStreamHooks<'_>,
         ) -> Result<Option<RollingLatentTail>, TtsError> {
             self.run_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(None)

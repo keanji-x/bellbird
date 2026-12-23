@@ -12,9 +12,9 @@ use crate::ActiveStreamGuard;
 
 use super::{
     f32_stereo_to_pcm16_le, normalized_rolling_session_id, AnchorNodeKind, BellbirdMusicProgress,
-    MusicRequestParams, MusicRunner, RollingAnchorStore, RollingLatentAnchor, RollingLatentTail,
-    MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES,
-    MUSIC_STAGE_DONE, ROLLING_LATENT_DIM,
+    MusicRequestParams, MusicRunner, MusicStreamHooks, RollingAnchorStore, RollingLatentAnchor,
+    RollingLatentTail, MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256, MUSIC_FLAG_NPU_RELEASED,
+    MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE, ROLLING_LATENT_DIM,
 };
 
 enum MusicStreamMsg {
@@ -329,15 +329,11 @@ impl MusicStreamHandle {
                         }
                     }
                 };
-                let res = runner.run_streaming_with_mode(
-                    &params,
-                    &mut resolve_reference,
-                    &worker_cancel,
-                    &mut on_progress,
-                    &mut on_pcm_f32,
-                    &mut on_npu_released,
-                    &mut on_decoder_mode_256,
-                );
+                let mut hooks = MusicStreamHooks::new(&mut on_progress, &mut on_pcm_f32)
+                    .with_deferred_ref(&mut resolve_reference)
+                    .with_npu_released(&mut on_npu_released)
+                    .with_decoder_mode_256(&mut on_decoder_mode_256);
+                let res = runner.run_streaming(&params, &worker_cancel, &mut hooks);
                 match res {
                     Ok(tail_opt) if !worker_cancel.is_cancelled() => {
                         let candidate = match (active_sid.as_ref(), tail_opt) {

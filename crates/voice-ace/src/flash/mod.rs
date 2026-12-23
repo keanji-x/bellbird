@@ -19,20 +19,6 @@ pub fn wall_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64() * 1000.0).unwrap_or(0.0)
 }
 
-pub fn load_f32(path: &Path, expected_len: usize) -> Result<Vec<f32>, TtsError> {
-    let data = std::fs::read(path).map_err(|e| invalid(format!("read {}: {e}", path.display())))?;
-    let expected_bytes = expected_len.checked_mul(4).ok_or_else(|| invalid("byte size overflow"))?;
-    if data.len() != expected_bytes {
-        return Err(invalid(format!("bad size for {}: {} != {expected_bytes}", path.display(), data.len())));
-    }
-    Ok(data.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
-}
-
-pub fn save_f32(path: &Path, x: &[f32]) -> Result<(), TtsError> {
-    let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
-    std::fs::write(path, bytes).map_err(|e| invalid(format!("write {}: {e}", path.display())))
-}
-
 /// Validate a subgraph directory ID, rejecting traversal and unsafe characters.
 pub fn validate_subgraph_id(id: &str) -> Result<(), TtsError> {
     if id.is_empty() || id.contains("..") || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'_') {
@@ -560,13 +546,7 @@ pub struct Flash {
 impl Flash {
     pub fn open(root: &Path, ids: &[&str], arch: u16) -> Result<Self, TtsError> {
         let flat = ids.first().is_some_and(|id| root.join(format!("{id}.audit.json")).is_file());
-        Self::open_inner(root, root, ids, arch, perf_hint_from_env(), None, flat, None, None)
-    }
-    pub fn open_with_config(root: &Path, ids: &[&str], cfg: &AceConfig) -> Result<Self, TtsError> {
-        cfg.validate()?;
-        if cfg.flat_layout { return Err(invalid("flat bundles require Flash::open_with_dirs with bound AceAssets")); }
-        let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-        Self::open_inner(root, root, ids, cfg.target_arch()?, perf_hint_from_env(), Some(exp), false, cfg.model_fp, None)
+        Self::open_inner_with_specs(root, root, ids, arch, perf_hint_from_env(), None, flat, None, None, None)
     }
     /// Open using separate plugin (`runtime_dir`) and graph bundle (`bundle_dir`) dirs bound to `assets`.
     pub fn open_with_dirs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets) -> Result<Self, TtsError> {
@@ -590,10 +570,6 @@ impl Flash {
             return Err(invalid("Flash handle is not bound to the supplied .qtts assets"));
         }
         Ok(())
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn open_inner(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
-        Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, arch, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, None)
     }
     #[allow(clippy::too_many_arguments)]
     fn open_inner_with_specs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, Spec>>) -> Result<Self, TtsError> {

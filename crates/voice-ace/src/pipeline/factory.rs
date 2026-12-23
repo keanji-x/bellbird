@@ -16,74 +16,60 @@ use crate::config::AceConfig;
 use crate::pipeline::{AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest};
 use crate::vk_decoder::VK_ACE_MODE_FP32;
 
+pub type DeferredRefFn<'a> = &'a mut dyn FnMut() -> Option<Vec<f32>>;
+pub type LatentsCallback<'a> = &'a mut dyn FnMut(&[f32]);
+
+/// Streaming callbacks passed to [`AceMusicRunner::generate_streaming`] and
+/// [`AceMusicPipeline::generate_streaming`].
+pub struct AceStreamHooks<'a> {
+    pub on_progress: &'a mut dyn FnMut(MusicProgress),
+    pub on_pcm_chunk: LatentsCallback<'a>,
+    pub resolve_reference: Option<DeferredRefFn<'a>>,
+    pub on_npu_released: Option<LatentsCallback<'a>>,
+    pub on_decoder_mode_256: Option<&'a mut dyn FnMut(bool)>,
+}
+
+impl<'a> AceStreamHooks<'a> {
+    pub fn new(
+        on_progress: &'a mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &'a mut dyn FnMut(&[f32]),
+    ) -> Self {
+        Self {
+            on_progress,
+            on_pcm_chunk,
+            resolve_reference: None,
+            on_npu_released: None,
+            on_decoder_mode_256: None,
+        }
+    }
+
+    pub fn with_deferred_ref(
+        mut self,
+        resolve_reference: &'a mut dyn FnMut() -> Option<Vec<f32>>,
+    ) -> Self {
+        self.resolve_reference = Some(resolve_reference);
+        self
+    }
+
+    pub fn with_npu_released(mut self, on_npu_released: &'a mut dyn FnMut(&[f32])) -> Self {
+        self.on_npu_released = Some(on_npu_released);
+        self
+    }
+
+    pub fn with_decoder_mode_256(mut self, on_decoder_mode_256: &'a mut dyn FnMut(bool)) -> Self {
+        self.on_decoder_mode_256 = Some(on_decoder_mode_256);
+        self
+    }
+}
+
 /// Lightweight streaming execution trait implemented by [`AceMusicPipeline`] and test mocks.
 pub trait AceMusicRunner: Send + Sync {
     fn generate_streaming(
         &self,
         req: &MusicRequest,
         cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        hooks: &mut AceStreamHooks<'_>,
     ) -> Result<GeneratedSongInfo, TtsError>;
-
-    fn generate_streaming_with_hooks(
-        &self,
-        req: &MusicRequest,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        _on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        self.generate_streaming(req, cancel, on_progress, on_pcm_chunk)
-    }
-
-    fn generate_streaming_with_deferred_ref(
-        &self,
-        req: &MusicRequest,
-        cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        let mut req_copy;
-        let effective_req = match resolve_reference() {
-            Some(r) => {
-                req_copy = req.clone();
-                req_copy.initial_reference_latents = Some(r);
-                &req_copy
-            }
-            None => req,
-        };
-        self.generate_streaming_with_hooks(
-            effective_req,
-            cancel,
-            on_progress,
-            on_pcm_chunk,
-            on_npu_released,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn generate_streaming_with_mode(
-        &self,
-        req: &MusicRequest,
-        cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-        _on_decoder_mode_256: &mut dyn FnMut(bool),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        self.generate_streaming_with_deferred_ref(
-            req,
-            cancel,
-            resolve_reference,
-            on_progress,
-            on_pcm_chunk,
-            on_npu_released,
-        )
-    }
 
     fn is_healthy(&self) -> bool {
         true
@@ -114,59 +100,9 @@ impl AceMusicRunner for AceMusicPipeline {
         &self,
         req: &MusicRequest,
         cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        hooks: &mut AceStreamHooks<'_>,
     ) -> Result<GeneratedSongInfo, TtsError> {
-        AceMusicPipeline::generate_streaming(self, req, cancel, on_progress, on_pcm_chunk)
-    }
-
-    fn generate_streaming_with_hooks(
-        &self,
-        req: &MusicRequest,
-        cancel: &CancelToken,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        AceMusicPipeline::generate_streaming_with_hooks(
-            self, req, cancel, on_progress, on_pcm_chunk, on_npu_released,
-        )
-    }
-
-    fn generate_streaming_with_deferred_ref(
-        &self,
-        req: &MusicRequest,
-        cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        AceMusicPipeline::generate_streaming_with_deferred_ref(
-            self, req, cancel, resolve_reference, on_progress, on_pcm_chunk, on_npu_released,
-        )
-    }
-
-    fn generate_streaming_with_mode(
-        &self,
-        req: &MusicRequest,
-        cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-        on_decoder_mode_256: &mut dyn FnMut(bool),
-    ) -> Result<GeneratedSongInfo, TtsError> {
-        AceMusicPipeline::generate_streaming_with_mode(
-            self,
-            req,
-            cancel,
-            resolve_reference,
-            on_progress,
-            on_pcm_chunk,
-            on_npu_released,
-            on_decoder_mode_256,
-        )
+        AceMusicPipeline::generate_streaming(self, req, cancel, hooks)
     }
 
     fn is_healthy(&self) -> bool {

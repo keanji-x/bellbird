@@ -30,7 +30,6 @@ use voice_models::mock::MockPipeline;
 use voice_models::style::{builtin_style_presets, StylePreset};
 use voice_models::voice_store::StoredVoiceMeta;
 use voice_models::{BatchSynthesisPipeline, PipelineDiagnostics, VoiceAnchorStore, VoicePipeline};
-#[cfg(any(feature = "voxcpm", feature = "ming", feature = "ace"))]
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::{BatchChunkMeta, BatchPcmStream, PcmStream};
 #[cfg(any(feature = "voxcpm", feature = "ming", feature = "ace"))]
@@ -157,6 +156,7 @@ pub fn tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
 fn load_tts_with_runtime<R, F>(
     rt: &EngineRuntime,
     source: &ModelSource,
+    preopened: Option<Arc<QttsContainer>>,
     cache_dir: &Path,
     output: OutputMode,
     config: ModelLoadConfig,
@@ -167,7 +167,7 @@ where
 {
     #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
     {
-        let _ = output;
+        let _ = (output, preopened);
         let entry = TtsRegistration::new(MockModelFactory);
         rt.load_with_arch_protected_then("mock", source, cache_dir, config, |model| {
             prepare(entry.pipeline(model)?)
@@ -176,7 +176,10 @@ where
 
     #[cfg(any(feature = "voxcpm", feature = "ming"))]
     {
-        let container = Arc::new(QttsContainer::open(source)?);
+        let container = match preopened {
+            Some(existing) => existing,
+            None => Arc::new(QttsContainer::open(source)?),
+        };
         let arch = container.arch_str();
         let entry = tts_registrations(output)
             .into_iter()
@@ -199,7 +202,7 @@ where
 
     #[cfg(all(not(feature = "mock-backend"), not(feature = "voxcpm"), not(feature = "ming")))]
     {
-        let _ = (rt, source, cache_dir, output, config, prepare);
+        let _ = (rt, source, preopened, cache_dir, output, config, prepare);
         Err(TtsError::InvalidModel(
             "no compute backend feature enabled".into(),
         ))
@@ -225,7 +228,7 @@ pub fn open_tts_pipeline(
     let rt = EngineRuntime::new(DeviceProfile::probe());
     register_tts_factories(&rt, output);
     let (_protected, pipeline) =
-        load_tts_with_runtime(&rt, source, cache_dir, output, config, Ok)?;
+        load_tts_with_runtime(&rt, source, None, cache_dir, output, config, Ok)?;
     Ok(pipeline)
 }
 
@@ -615,15 +618,14 @@ fn init_with_output_and_config(
     };
 
     #[cfg(feature = "ace")]
-    {
-        let cache_path = Path::new(&cache_dir);
-        if let Ok(container) = QttsContainer::open(&source) {
+    let preopened_qtts: Option<Arc<QttsContainer>> = match QttsContainer::open(&source) {
+        Ok(container) => {
+            let container = Arc::new(container);
             if container.arch_str() == voice_ace::assets::ACE_ARCH {
-                let container = Arc::new(container);
                 let req = ModelLoadRequest {
                     source: &source,
                     package: Some(container),
-                    cache_dir: cache_path,
+                    cache_dir: Path::new(&cache_dir),
                     device: rt.device_profile(),
                     thermal: thermal.clone(),
                     config: config.clone(),
@@ -659,12 +661,20 @@ fn init_with_output_and_config(
                 });
                 return Ok(());
             }
+            Some(container)
         }
-    }
+        #[cfg(any(feature = "voxcpm", feature = "ming"))]
+        Err(e) => return Err(e),
+        #[cfg(not(any(feature = "voxcpm", feature = "ming")))]
+        Err(_) => None,
+    };
+    #[cfg(not(feature = "ace"))]
+    let preopened_qtts: Option<Arc<QttsContainer>> = None;
 
     let (protected, (pipeline, apply_guard)) = load_tts_with_runtime(
         rt,
         &source,
+        preopened_qtts,
         Path::new(&cache_dir),
         output,
         config,

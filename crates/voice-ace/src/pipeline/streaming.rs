@@ -27,8 +27,8 @@ use super::{
     npu_decoder::NpuAceDecoder,
     residency::{NpuGroupSlot, NpuStageGuard, PipelineReentrantGuard},
     text_cache::{choose_flow_group, resolve_effective_reference},
-    AceDecoderBackend, AceMusicPipeline, ActiveNpuDecoderBytesGuard, GeneratedSongInfo,
-    MusicProgress, MusicRequest, MusicStage, StageTimings, ROLLING_REDO_FRAMES,
+    AceDecoderBackend, AceMusicPipeline, AceStreamHooks, ActiveNpuDecoderBytesGuard,
+    GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings, ROLLING_REDO_FRAMES,
 };
 use crate::select_decoder_perf_hint;
 
@@ -281,15 +281,31 @@ impl AceMusicPipeline {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_streaming_inner(
-        &self, req: &MusicRequest, cancel: &CancelToken,
-        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
-        on_progress: &mut dyn FnMut(MusicProgress),
-        on_pcm_chunk: &mut dyn FnMut(&[f32]),
-        on_npu_released: &mut dyn FnMut(&[f32]),
-        on_decoder_mode_256: &mut dyn FnMut(bool),
+        &self,
+        req: &MusicRequest,
+        cancel: &CancelToken,
+        hooks: &mut AceStreamHooks<'_>,
     ) -> Result<GeneratedSongInfo, TtsError> {
+        let mut default_ref = || req.initial_reference_latents.clone();
+        let mut noop_npu = |_: &[f32]| {};
+        let mut noop_mode = |_: bool| {};
+        let resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>> =
+            match hooks.resolve_reference.as_deref_mut() {
+                Some(f) => f,
+                None => &mut default_ref,
+            };
+        let on_progress: &mut dyn FnMut(MusicProgress) = &mut *hooks.on_progress;
+        let on_pcm_chunk: &mut dyn FnMut(&[f32]) = &mut *hooks.on_pcm_chunk;
+        let on_npu_released: &mut dyn FnMut(&[f32]) = match hooks.on_npu_released.as_deref_mut() {
+            Some(f) => f,
+            None => &mut noop_npu,
+        };
+        let on_decoder_mode_256: &mut dyn FnMut(bool) =
+            match hooks.on_decoder_mode_256.as_deref_mut() {
+                Some(f) => f,
+                None => &mut noop_mode,
+            };
         let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
         let gpu_ticket = self.gpu_gate.allocate_ticket();

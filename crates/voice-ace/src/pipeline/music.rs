@@ -1,49 +1,16 @@
 //! Stateful Music LM generation aligned with `ExecMode::RecurrentStateful`.
 
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
-};
-
 use voice_contract::{CancelToken, TtsError};
 
 use crate::{
     assets::AceAssets,
     config::{AceConfig, LM_VOCAB, LM_WIDTH},
-    invalid, load_f32, save_f32, wall_ms, Flash,
+    invalid, Flash,
 };
 
 const SHARD_IDS: [&str; 8] = [
     "music0", "music1", "music2", "music3", "music4", "music5", "write", "head",
 ];
-
-/// Read and validate `expected_tokens` whitespace-separated music token IDs in `[0, LM_VOCAB)`.
-pub fn read_ids(path: &Path, expected_tokens: usize) -> Result<Vec<usize>, TtsError> {
-    if expected_tokens == 0 { return Err(invalid("expected_tokens must be > 0")); }
-    let text = std::fs::read_to_string(path).map_err(|e| invalid(format!("read {}: {e}", path.display())))?;
-    let ids: Vec<usize> = text.split_whitespace().map(str::parse).collect::<Result<_, _>>()
-        .map_err(|e| invalid(format!("parse {}: {e}", path.display())))?;
-    if ids.len() != expected_tokens || ids.iter().any(|&i| i >= LM_VOCAB) {
-        return Err(invalid(format!("invalid sequence in {}: got {}, expected {expected_tokens}", path.display(), ids.len())));
-    }
-    Ok(ids)
-}
-
-/// Infer and validate `prefix_len` from the byte size of `lm.prefix`.
-pub fn infer_prefix_len(prefix_path: &Path, capacity: usize, tokens: usize) -> Result<usize, TtsError> {
-    let meta = std::fs::metadata(prefix_path).map_err(|e| invalid(format!("stat {}: {e}", prefix_path.display())))?;
-    let row_bytes = (LM_WIDTH * 4) as u64;
-    if meta.len() == 0 || meta.len() % row_bytes != 0 {
-        return Err(invalid(format!("{} must be a non-empty multiple of {row_bytes} bytes", prefix_path.display())));
-    }
-    let prefix_len = usize::try_from(meta.len() / row_bytes).map_err(|_| invalid("prefix_len overflow"))?;
-    let total = prefix_len.checked_add(tokens).ok_or_else(|| invalid("prefix_len + tokens overflow"))?;
-    if total > capacity {
-        return Err(invalid(format!("prefix_len ({prefix_len}) + tokens ({tokens}) > capacity ({capacity})")));
-    }
-    Ok(prefix_len)
-}
 
 /// Build direct-indexed RoPE + causal mask control rows matching `cache_graph.controls`.
 pub fn control_rows_direct(start: usize, n: usize, capacity: usize, ctrl_w: usize) -> Result<Vec<f32>, TtsError> {
@@ -161,11 +128,6 @@ pub fn visit_schedule(loop_depth: usize) -> Result<Vec<(usize, u8)>, TtsError> {
         2 => Ok(vec![(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (3, 1), (4, 0), (5, 0)]),
         _ => Err(invalid(format!("unsupported loop_depth {loop_depth}"))),
     }
-}
-
-pub struct LmRequest<'a> {
-    pub cfg: &'a AceConfig, pub data_dir: &'a Path, pub out_dir: &'a Path,
-    pub seed: u64, pub replay_ids: Option<&'a Path>, pub sample_params: SampleParams,
 }
 
 fn check_write_len(actual: usize, n: usize) -> Result<(), TtsError> {
@@ -384,80 +346,6 @@ pub fn generate_stateful_in_memory(
     Ok(history)
 }
 
-/// Run stateful Music LM prefill and token generation on an activated [`Flash`] group.
-pub fn generate_stateful(
-    model: &Flash,
-    req: &LmRequest<'_>,
-    cancel: &CancelToken,
-) -> Result<Vec<usize>, TtsError> {
-    if model.is_flat_layout() || req.cfg.flat_layout {
-        return Err(invalid("flat/bound Flash handles must use generate_stateful_in_memory"));
-    }
-    req.cfg.validate()?;
-    req.sample_params.validate()?;
-    let cfg = req.cfg;
-    let ctrl_w = cfg.ctrl_width()?;
-    let prefix_path = req.data_dir.join("lm.prefix");
-    let prefix_len = infer_prefix_len(&prefix_path, cfg.capacity, cfg.tokens)?;
-    let prefix = load_f32(&prefix_path, prefix_len * LM_WIDTH)?;
-    let initial = load_f32(&req.data_dir.join("loop_initial"), cfg.capacity * LM_WIDTH)?;
-    let decay = load_f32(&req.data_dir.join("loop_decay"), LM_WIDTH)?;
-    let mut table = File::open(req.data_dir.join("music_emb"))
-        .map_err(|e| invalid(format!("open music_emb: {e}")))?;
-    let fixed = req.replay_ids.map(|p| read_ids(p, cfg.tokens)).transpose()?;
-    let visits = visit_schedule(cfg.loop_depth)?;
-    let pf_chunk = prepare_recurrent_prefill(model, cfg, &visits, ctrl_w)?;
-    if cancel.is_cancelled() {
-        return Err(TtsError::Cancelled);
-    }
-    let out_name = if fixed.is_some() { "replay.ids" } else { "sample.ids" };
-    let mut output = File::create(req.out_dir.join(out_name)).map_err(|e| invalid(format!("create {out_name}: {e}")))?;
-
-    let t_start = wall_ms();
-    let mut runner = RecurrentRunner::new(model, cfg, ctrl_w, &visits, &decay, pf_chunk, cancel);
-    let mut fill_initial = |pos: usize, dst: &mut [f32]| -> Result<(), TtsError> {
-        let start = pos * LM_WIDTH;
-        dst.copy_from_slice(&initial[start..start + dst.len()]);
-        Ok(())
-    };
-    let mut step_x = runner.prefill_prefix(&prefix, prefix_len, pf_chunk, &mut fill_initial)?;
-    let t_prefill = wall_ms();
-    let (mut seed, mut history, mut emb_buf) = (req.seed, Vec::with_capacity(cfg.tokens), vec![0u8; LM_WIDTH * 4]);
-    for step in 0..cfg.tokens {
-        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let logits = model.run("head", &step_x, cancel)?;
-        if logits.len() != LM_VOCAB {
-            return Err(invalid(format!("bad logit len {}", logits.len())));
-        }
-        let id = if let Some(ref ids) = fixed {
-            save_f32(&req.out_dir.join(format!("scores{step}.f32")), &logits)?;
-            ids[step]
-        } else {
-            choose(logits, &history, &req.sample_params, &mut seed)
-        };
-        history.push(id);
-        writeln!(output, "{id}").map_err(|e| invalid(format!("write {out_name}: {e}")))?;
-        if step + 1 == cfg.tokens {
-            break;
-        }
-        table
-            .seek(SeekFrom::Start((id * LM_WIDTH * 4) as u64))
-            .and_then(|_| table.read_exact(&mut emb_buf))
-            .map_err(|e| invalid(format!("read music_emb[{id}]: {e}")))?;
-        for (dst, &chunk) in step_x.iter_mut().zip(emb_buf.as_chunks::<4>().0.iter()) {
-            *dst = f32::from_le_bytes(chunk);
-        }
-        runner.advance(&mut step_x, prefix_len + step, 1, &mut fill_initial)?;
-    }
-    let decode_ms = wall_ms() - t_prefill;
-    println!(
-        "music_stateful depth={} pf={} prefix={} tokens={} prefill_ms={:.1} decode_ms={:.1} ms_per_tok={:.2} decode_rtf={:.3}",
-        cfg.loop_depth, pf_chunk, prefix_len, cfg.tokens, t_prefill - t_start,
-        decode_ms, decode_ms / (cfg.tokens as f64), (decode_ms / 1000.0) / cfg.window_secs(),
-    );
-    Ok(history)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,165 +512,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn generate_stateful_honors_cancellation_before_prefill_and_decode() {
-        use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
-        use voice_hal::plugin_abi::{AccelInfo, AccelRunParams, TensorIn, TensorOut};
-        use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, LoadedModel, PerfHint};
-
-        struct CancelSg {
-            id: String,
-            h: Arc<AccelBackendHealth>,
-            info: AccelInfo,
-            cancel_on_id: Option<String>,
-            cancel: CancelToken,
-            head_calls: Arc<AtomicUsize>,
-            total_calls: Arc<AtomicUsize>,
-        }
-        impl CompiledSubgraph for CancelSg {
-            fn subgraph_id(&self) -> &str { &self.id }
-            fn backend_name(&self) -> &str { "mock" }
-            fn info(&self) -> &AccelInfo { &self.info }
-            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
-            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
-                for out in outs.iter_mut() {
-                    out.data.fill(0.0);
-                }
-                Ok(())
-            }
-            fn run_guarded(
-                &self,
-                _stage: &str,
-                _inputs: &[TensorIn<'_>],
-                outs: &mut [TensorOut<'_>],
-                _params: &AccelRunParams,
-                cancel: &CancelToken,
-            ) -> Result<(), TtsError> {
-                if cancel.is_cancelled() {
-                    return Err(TtsError::Cancelled);
-                }
-                self.total_calls.fetch_add(1, Ordering::Relaxed);
-                if self.id == "head" {
-                    self.head_calls.fetch_add(1, Ordering::Relaxed);
-                }
-                for out in outs.iter_mut() {
-                    out.data.fill(0.0);
-                }
-                // Intentionally return Ok(()) after cancelling so the caller's own
-                // loop-entry `if cancel.is_cancelled()` guard is exercised directly.
-                if self.cancel_on_id.as_deref() == Some(self.id.as_str()) {
-                    self.cancel.cancel();
-                }
-                Ok(())
-            }
-        }
-        struct CancelBackend {
-            health: Arc<AccelBackendHealth>,
-            cancel_on_id: Option<String>,
-            cancel: CancelToken,
-            head_calls: Arc<AtomicUsize>,
-            total_calls: Arc<AtomicUsize>,
-        }
-        impl AccelBackend for CancelBackend {
-            fn backend_id(&self) -> &str { "qnn" }
-            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
-            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
-            fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
-                let info = AccelInfo {
-                    abi_version: 3, max_batch: 1, flags: 0,
-                    backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
-                };
-                Ok(Arc::new(CancelSg {
-                    id: id.to_string(),
-                    h: self.health.clone(),
-                    info,
-                    cancel_on_id: self.cancel_on_id.clone(),
-                    cancel: self.cancel.clone(),
-                    head_calls: self.head_calls.clone(),
-                    total_calls: self.total_calls.clone(),
-                }))
-            }
-        }
-
-        let tmp = crate::TempTestDir::new("music_cancel");
-        let data_dir = tmp.0.join("data");
-        let out_dir = tmp.0.join("out");
-        let bundle_dir = tmp.0.join("bundle");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let zero_sha = "0".repeat(64);
-        let cfg = AceConfig {
-            target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 2, lyrics_len: 2,
-            dit_seq: 10, include_decoder: false, loop_depth: 1, dit_steps: 1, dit_cache: 0, tokens: 2,
-            varlen: false, prompt_max: 0, lyrics_max: 0, text_budget: 0, dit_masked: false, front_split: false,
-            flat_layout: false, model_fp: None, dspark: None, short_dit: None, npu_decoder: None,
-            render_profiles: crate::RenderProfiles::default(), solver_override: None,
-        };
-        let cw = cfg.ctrl_width().unwrap();
-        for id in shard_ids() {
-            let dir = bundle_dir.join(id);
-            std::fs::create_dir_all(&dir).unwrap();
-            let audit = match *id {
-                "write" => format!(r#"{{"source_sha256":"{zero_sha}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_WIDTH}]}}}}"#),
-                "head" => format!(r#"{{"source_sha256":"{zero_sha}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}}}}"#),
-                _ => format!(r#"{{"source_sha256":"{zero_sha}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[1,128],"k_in":[1,8,128],"v_in":[1,8,128]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}]}}}}"#),
-            };
-            std::fs::write(dir.join("audit.json"), audit).unwrap();
-        }
-        save_f32(&data_dir.join("lm.prefix"), &vec![0.0f32; LM_WIDTH]).unwrap();
-        save_f32(&data_dir.join("loop_initial"), &vec![0.0f32; cfg.capacity * LM_WIDTH]).unwrap();
-        save_f32(&data_dir.join("loop_decay"), &vec![1.0f32; LM_WIDTH]).unwrap();
-        std::fs::write(data_dir.join("music_emb"), vec![0u8; LM_WIDTH * 4]).unwrap();
-
-        let exp = crate::ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cw, prefill: cfg.prefill };
-        let req = LmRequest {
-            cfg: &cfg, data_dir: &data_dir, out_dir: &out_dir, seed: 42, replay_ids: None, sample_params: SampleParams::default(),
-        };
-
-        // 1. Pre-cancelled token exits before running any shard AND never truncates existing .ids.
-        let sample_ids_path = out_dir.join("sample.ids");
-        std::fs::write(&sample_ids_path, "KEEP_ME\n").unwrap();
-        let pre_cancel = CancelToken::new();
-        pre_cancel.cancel();
-        let (head_pre, total_pre) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let be_pre = Arc::new(CancelBackend {
-            health: Arc::new(AccelBackendHealth::new()), cancel_on_id: None, cancel: pre_cancel.clone(),
-            head_calls: head_pre.clone(), total_calls: total_pre.clone(),
-        });
-        let flash_pre = Flash::from_backend(be_pre, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
-        flash_pre.activate_npu().unwrap();
-        assert_eq!(generate_stateful(&flash_pre, &req, &pre_cancel).unwrap_err(), TtsError::Cancelled);
-        assert_eq!(total_pre.load(Ordering::Relaxed), 0);
-        assert_eq!(std::fs::read_to_string(&sample_ids_path).unwrap(), "KEEP_ME\n");
-
-        // 2. Cancelled at the end of prefill ("music5") exits at the top of the token loop before "head".
-        let mid_cancel = CancelToken::new();
-        let (head_mid, total_mid) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let be_mid = Arc::new(CancelBackend {
-            health: Arc::new(AccelBackendHealth::new()), cancel_on_id: Some("music5".into()), cancel: mid_cancel.clone(),
-            head_calls: head_mid.clone(), total_calls: total_mid.clone(),
-        });
-        let flash_mid = Flash::from_backend(be_mid, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
-        flash_mid.activate_npu().unwrap();
-        assert_eq!(generate_stateful(&flash_mid, &req, &mid_cancel).unwrap_err(), TtsError::Cancelled);
-        // loop_depth=1 prefill executes music0, music1, write, music2, music3, music4, music5 (7 calls).
-        assert_eq!(total_mid.load(Ordering::Relaxed), 7);
-        assert_eq!(head_mid.load(Ordering::Relaxed), 0);
-
-        // 3. Cancelled during step-0 "head" stops cleanly before any step-1 "head" inference.
-        let step0_req = LmRequest {
-            sample_params: SampleParams { temperature: 0.0, ..Default::default() },
-            ..req
-        };
-        let step0_cancel = CancelToken::new();
-        let (head_s0, total_s0) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let be_s0 = Arc::new(CancelBackend {
-            health: Arc::new(AccelBackendHealth::new()), cancel_on_id: Some("head".into()), cancel: step0_cancel.clone(),
-            head_calls: head_s0.clone(), total_calls: total_s0.clone(),
-        });
-        let flash_s0 = Flash::from_backend(be_s0, &bundle_dir, shard_ids(), PerfHint::Sustained, Some(exp), false, None, None).unwrap();
-        flash_s0.activate_npu().unwrap();
-        assert_eq!(generate_stateful(&flash_s0, &step0_req, &step0_cancel).unwrap_err(), TtsError::Cancelled);
-        assert_eq!(head_s0.load(Ordering::Relaxed), 1);
-    }
 }

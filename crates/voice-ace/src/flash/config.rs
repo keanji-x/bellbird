@@ -723,7 +723,6 @@ pub struct AceConfig {
     pub prompt_len: usize,
     pub lyrics_len: usize,
     pub dit_seq: usize,
-    pub include_decoder: bool,
     pub loop_depth: usize,
     pub dit_steps: usize,
     pub dit_cache: u32,
@@ -732,8 +731,6 @@ pub struct AceConfig {
     pub prompt_max: usize,
     pub lyrics_max: usize,
     pub text_budget: usize,
-    pub dit_masked: bool,
-    pub front_split: bool,
     pub flat_layout: bool,
     pub model_fp: Option<[u8; 16]>,
     pub dspark: Option<DsparkMeta>,
@@ -752,6 +749,7 @@ struct ManifestDto {
     #[serde(default)] prompt_len: usize,
     #[serde(default)] lyrics_len: usize,
     dit_seq: usize,
+    // Legacy fields accepted and ignored for backward compatibility with existing manifests.
     #[serde(default)] include_decoder: Option<bool>,
     #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] loop_depth: Option<usize>,
@@ -762,8 +760,8 @@ struct ManifestDto {
     #[serde(default)] prompt_max: Option<usize>,
     #[serde(default)] lyrics_max: Option<usize>,
     #[serde(default)] text_budget: Option<usize>,
-    #[serde(default)] dit_masked: bool,
-    #[serde(default)] front_split: bool,
+    #[serde(default, rename = "dit_masked")] _dit_masked: bool,
+    #[serde(default, rename = "front_split")] _front_split: bool,
     #[serde(default)] layout: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>,
     #[serde(default)] short_dit: Option<ShortDitMeta>,
@@ -785,18 +783,19 @@ struct AceBundleMeta {
     #[serde(default)] varlen: bool,
     capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize,
     dit_seq: usize, prefill: usize,
-    #[serde(default)] dit_masked: bool, #[serde(default)] front_split: bool,
-    #[serde(default)] include_decoder: Option<bool>, #[serde(default)] decoder_backend: Option<String>,
+    // Legacy fields accepted and ignored for backward compatibility with existing manifests.
+    #[serde(default, rename = "dit_masked")] _dit_masked: bool,
+    #[serde(default, rename = "front_split")] _front_split: bool,
+    #[serde(default)] include_decoder: Option<bool>,
+    #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
     #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
     #[serde(default)] render_profiles: RenderProfiles,
 }
 
-fn resolve_decoder(explicit: Option<bool>, backend: Option<&str>) -> Result<bool, TtsError> {
+fn validate_legacy_decoder_backend(explicit: Option<bool>, backend: Option<&str>) -> Result<(), TtsError> {
     match (explicit, backend) {
-        (Some(v), _) => Ok(v),
-        (None, Some("qnn")) => Ok(true),
-        (None, Some("vulkan")) | (None, None) => Ok(false),
+        (Some(_), _) | (None, Some("qnn") | Some("vulkan") | None) => Ok(()),
         (None, Some(other)) => Err(invalid(format!("unsupported decoder_backend: {other:?}"))),
     }
 }
@@ -813,14 +812,14 @@ impl AceConfig {
             if d.compile_options.lm_max_seq.is_some_and(|m| m != b.capacity) {
                 return Err(invalid("compile_options.lm_max_seq disagrees with ace_bundle.capacity"));
             }
+            validate_legacy_decoder_backend(b.include_decoder, b.decoder_backend.as_deref())?;
             let render_profiles = b.render_profiles;
             Self {
                 target, capacity: b.capacity, frames: b.frames, prefill: b.prefill,
                 prompt_len: b.prompt_max, lyrics_len: b.lyrics_max, dit_seq: b.dit_seq,
-                include_decoder: resolve_decoder(b.include_decoder, b.decoder_backend.as_deref())?,
                 loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: b.frames,
                 varlen: b.varlen, prompt_max: b.prompt_max, lyrics_max: b.lyrics_max,
-                text_budget: b.text_budget, dit_masked: b.dit_masked, front_split: b.front_split,
+                text_budget: b.text_budget,
                 flat_layout: true, model_fp: fp, dspark: b.dspark, short_dit: b.short_dit,
                 npu_decoder: b.npu_decoder,
                 render_profiles, solver_override: None,
@@ -832,17 +831,18 @@ impl AceConfig {
                 Some("nested") | None => false,
                 Some(o) => return Err(invalid(format!("unsupported bundle layout: {o:?}"))),
             };
+            validate_legacy_decoder_backend(dto.include_decoder, dto.decoder_backend.as_deref())?;
             let render_profiles = dto.render_profiles;
             let (p_max, l_max) = (dto.prompt_max.unwrap_or(if dto.varlen { dto.prompt_len } else { 0 }), dto.lyrics_max.unwrap_or(if dto.varlen { dto.lyrics_len } else { 0 }));
             Self {
                 target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
                 prompt_len: if dto.prompt_len > 0 { dto.prompt_len } else { p_max },
                 lyrics_len: if dto.lyrics_len > 0 { dto.lyrics_len } else { l_max },
-                dit_seq: dto.dit_seq, include_decoder: resolve_decoder(dto.include_decoder, dto.decoder_backend.as_deref())?,
+                dit_seq: dto.dit_seq,
                 loop_depth: dto.loop_depth.unwrap_or(2), dit_steps: dto.dit_steps.unwrap_or(15),
                 dit_cache: dto.dit_cache.unwrap_or(0), tokens: dto.tokens.unwrap_or(dto.frames),
                 varlen: dto.varlen, prompt_max: p_max, lyrics_max: l_max, text_budget: dto.text_budget.unwrap_or(0),
-                dit_masked: dto.dit_masked, front_split: dto.front_split, flat_layout, model_fp: None,
+                flat_layout, model_fp: None,
                 dspark: dto.dspark, short_dit: dto.short_dit, npu_decoder: dto.npu_decoder,
                 render_profiles, solver_override: None,
             }
@@ -1008,12 +1008,10 @@ mod tests {
     fn parses_v79_short_and_v75_long_manifests() {
         let s = AceConfig::from_manifest_json(&manifest_json("v79", 328, 128, 16, 122, 27, "vulkan")).unwrap();
         assert_eq!((s.target_arch().unwrap(), s.ctrl_width().unwrap(), s.tokens), (79, 512, 128));
-        assert!(!s.include_decoder);
         assert_eq!(s.condition_floats().unwrap(), 6058 * 128);
 
         let l = AceConfig::from_manifest_json(&manifest_json("v75", 1104, 768, 8, 147, 91, "qnn")).unwrap();
         assert_eq!((l.target_arch().unwrap(), l.ctrl_width().unwrap(), l.dit_prefix()), (75, 1280, 240));
-        assert!(l.include_decoder);
         assert_eq!(l.condition_floats().unwrap(), 768 * 4864 + 256 + 238 * 1024);
     }
 
@@ -1032,7 +1030,7 @@ mod tests {
         ] {
             assert!(AceConfig::from_manifest_json(&json).is_err(), "expected err: {json}");
         }
-        let mut c = AceConfig::from_manifest_json(&manifest_json("v79", 328, 128, 16, 122, 27, "vulkan")).unwrap();
+        let c = AceConfig::from_manifest_json(&manifest_json("v79", 328, 128, 16, 122, 27, "vulkan")).unwrap();
         for f in [
             (|x: &mut AceConfig| x.loop_depth = 3) as fn(&mut AceConfig),
             |x| x.dit_steps = 0,
@@ -1058,7 +1056,6 @@ mod tests {
             bad.dit_steps = bad_steps;
             assert!(bad.validate().is_err(), "dit_steps={bad_steps} should be rejected");
         }
-        c.include_decoder = true;
         assert!(c.validate().is_ok());
     }
 
@@ -1090,7 +1087,7 @@ mod tests {
             r#"{{"schema_version":1,"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":2048}},"ace_bundle":{{"varlen":true,"capacity":2048,"frames":768,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":1280,"prefill":16,"dit_masked":true,"front_split":true,"decoder_backend":"vulkan"}}}}"#
         );
         let v = AceConfig::from_manifest_json(&flat).unwrap();
-        assert!(v.varlen && v.dit_masked && v.front_split && v.flat_layout && !v.include_decoder);
+        assert!(v.varlen && v.flat_layout);
         assert_eq!((v.capacity, v.frames, v.prompt_max, v.lyrics_max, v.text_budget, v.dit_seq, v.dit_prefix()), (2048, 768, 256, 384, 510, 1280, 512));
         assert_eq!(v.model_fp.unwrap()[0], 0x01);
         for bad in [
@@ -1111,8 +1108,8 @@ mod tests {
         let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("bind.qtts"), 8, 4, 16, 16, 24, [0xAB; 16]);
         let mut bind = AceConfig {
             target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
-            dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
-            varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
+            dit_seq: 30, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
+            varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24,
             flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None, npu_decoder: None,
             render_profiles: RenderProfiles::default(), solver_override: None,
         };
