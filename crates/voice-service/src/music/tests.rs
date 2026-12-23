@@ -744,6 +744,132 @@ fn bellbird_music_progress_layout_and_npu_released_flag() {
 }
 
 #[test]
+fn decoder_256_flag_is_set_only_when_entered_and_cleared_on_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Dec256Runner {
+        supports_256: AtomicBool,
+        enters_256: bool,
+    }
+    impl MusicRunner for Dec256Runner {
+        fn run_streaming(
+            &self,
+            _: &MusicRequestParams,
+            _: Option<&[f32]>,
+            _: &CancelToken,
+            _: &mut dyn FnMut(u8, u32, u32),
+            _: &mut dyn FnMut(&[f32]),
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            unreachable!()
+        }
+        fn run_streaming_with_mode(
+            &self,
+            _: &MusicRequestParams,
+            _: &mut dyn FnMut() -> Option<Vec<f32>>,
+            _: &CancelToken,
+            on_progress: &mut dyn FnMut(u8, u32, u32),
+            on_pcm_f32: &mut dyn FnMut(&[f32]),
+            on_npu_released: &mut dyn FnMut(&[f32]),
+            on_decoder_mode_256: &mut dyn FnMut(bool),
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            on_progress(MUSIC_STAGE_COMPOSING_LM, 10, 100);
+            on_npu_released(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
+            on_decoder_mode_256(self.enters_256);
+            on_pcm_f32(&[0.0, 0.0, 0.1, -0.1]);
+            Ok(None)
+        }
+        fn decoder_supports_256(&self) -> bool {
+            self.supports_256.load(Ordering::Relaxed)
+        }
+    }
+
+    // Stream that actually enters 256f sets MUSIC_FLAG_DECODER_256.
+    let r = Arc::new(Dec256Runner { supports_256: AtomicBool::new(true), enters_256: true });
+    let h = MusicStreamHandle::spawn(r.clone(), MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    let mut buf = [0u8; 32];
+    while h.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_eq!(h.progress().flags, MUSIC_FLAG_NPU_RELEASED | MUSIC_FLAG_DECODER_256);
+
+    // Short clip (<= 128f / 128f decode) must NOT set MUSIC_FLAG_DECODER_256 even when
+    // decoder_supports_256() is true.
+    let r_short = Arc::new(Dec256Runner { supports_256: AtomicBool::new(true), enters_256: false });
+    let h_short = MusicStreamHandle::spawn(r_short, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    while h_short.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_eq!(h_short.progress().flags, MUSIC_FLAG_NPU_RELEASED);
+
+    // Unset mode (e.g. short clip finished without ever reporting 256f) also stays 0 even when
+    // decoder_supports_256() is true.
+    struct StaticCapOnlyRunner;
+    impl MusicRunner for StaticCapOnlyRunner {
+        fn run_streaming(
+            &self,
+            _: &MusicRequestParams,
+            _: Option<&[f32]>,
+            _: &CancelToken,
+            on_progress: &mut dyn FnMut(u8, u32, u32),
+            on_pcm_f32: &mut dyn FnMut(&[f32]),
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            on_progress(MUSIC_STAGE_COMPOSING_LM, 10, 100);
+            on_pcm_f32(&[0.0, 0.0, 0.1, -0.1]);
+            Ok(None)
+        }
+        fn decoder_supports_256(&self) -> bool {
+            true
+        }
+    }
+    let h_static = MusicStreamHandle::spawn(Arc::new(StaticCapOnlyRunner), MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    assert_eq!(h_static.progress().flags & MUSIC_FLAG_DECODER_256, 0);
+    while h_static.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_eq!(h_static.progress().flags & MUSIC_FLAG_DECODER_256, 0);
+
+    // Runtime fallback from 256f to 128f clears MUSIC_FLAG_DECODER_256 before PCM emission.
+    struct FallbackRunner {
+        supports_256: AtomicBool,
+    }
+    impl MusicRunner for FallbackRunner {
+        fn run_streaming(
+            &self,
+            _: &MusicRequestParams,
+            _: Option<&[f32]>,
+            _: &CancelToken,
+            _: &mut dyn FnMut(u8, u32, u32),
+            _: &mut dyn FnMut(&[f32]),
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            unreachable!()
+        }
+        fn run_streaming_with_mode(
+            &self,
+            _: &MusicRequestParams,
+            _: &mut dyn FnMut() -> Option<Vec<f32>>,
+            _: &CancelToken,
+            on_progress: &mut dyn FnMut(u8, u32, u32),
+            on_pcm_f32: &mut dyn FnMut(&[f32]),
+            on_npu_released: &mut dyn FnMut(&[f32]),
+            on_decoder_mode_256: &mut dyn FnMut(bool),
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            on_decoder_mode_256(true);
+            self.supports_256.store(false, Ordering::Relaxed);
+            on_decoder_mode_256(false);
+            on_progress(MUSIC_STAGE_DECODING_AUDIO, 1, 10);
+            on_npu_released(&vec![0.1f32; 4 * ROLLING_LATENT_DIM]);
+            on_pcm_f32(&[0.0, 0.0, 0.1, -0.1]);
+            Ok(None)
+        }
+        fn decoder_supports_256(&self) -> bool {
+            self.supports_256.load(Ordering::Relaxed)
+        }
+    }
+    let h2 = MusicStreamHandle::spawn(
+        Arc::new(FallbackRunner { supports_256: AtomicBool::new(true) }),
+        MusicRequestParams::self_check(),
+        CancelToken::new(),
+        None,
+        None,
+    ).unwrap();
+    while h2.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_eq!(h2.progress().flags, MUSIC_FLAG_NPU_RELEASED);
+}
+
+#[test]
 fn speculative_rolling_anchor_ordering_transitive_rollback_and_late_eof_isolation() {
     let mk_lat = |val: f32| vec![val; 4 * ROLLING_LATENT_DIM];
     let anchor_arc = Arc::new(Mutex::new(RollingAnchorStore::default()));

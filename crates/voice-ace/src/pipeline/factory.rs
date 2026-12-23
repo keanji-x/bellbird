@@ -64,6 +64,27 @@ pub trait AceMusicRunner: Send + Sync {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn generate_streaming_with_mode(
+        &self,
+        req: &MusicRequest,
+        cancel: &CancelToken,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        _on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        self.generate_streaming_with_deferred_ref(
+            req,
+            cancel,
+            resolve_reference,
+            on_progress,
+            on_pcm_chunk,
+            on_npu_released,
+        )
+    }
+
     fn is_healthy(&self) -> bool {
         true
     }
@@ -81,6 +102,10 @@ pub trait AceMusicRunner: Send + Sync {
 
     fn window_frames(&self) -> Option<usize> {
         None
+    }
+
+    fn decoder_supports_256(&self) -> bool {
+        false
     }
 }
 
@@ -122,6 +147,28 @@ impl AceMusicRunner for AceMusicPipeline {
         )
     }
 
+    fn generate_streaming_with_mode(
+        &self,
+        req: &MusicRequest,
+        cancel: &CancelToken,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        AceMusicPipeline::generate_streaming_with_mode(
+            self,
+            req,
+            cancel,
+            resolve_reference,
+            on_progress,
+            on_pcm_chunk,
+            on_npu_released,
+            on_decoder_mode_256,
+        )
+    }
+
     fn is_healthy(&self) -> bool {
         AceMusicPipeline::is_healthy(self)
     }
@@ -132,6 +179,10 @@ impl AceMusicRunner for AceMusicPipeline {
 
     fn window_frames(&self) -> Option<usize> {
         Some(self.config().frames)
+    }
+
+    fn decoder_supports_256(&self) -> bool {
+        AceMusicPipeline::decoder_supports_256(self)
     }
 }
 

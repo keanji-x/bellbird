@@ -1,12 +1,25 @@
 //! Lazy `dlopen` loader for the standalone `libvk_ace_decoder.so` C-ABI library.
 
-use std::{ffi::{c_char, c_void, CStr, CString}, os::unix::ffi::OsStrExt, path::Path};
+use std::{
+    ffi::{c_char, c_void, CStr, CString},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use voice_contract::TtsError;
-use crate::{audio::{LatentDecoder, DECODER_CHUNK_FRAMES, DECODER_SPEC_FLOATS}, config::LATENT_DIM, invalid};
+use crate::{
+    audio::{
+        LatentDecoder, DECODER_CHUNK_FRAMES, DECODER_CHUNK_FRAMES_256,
+        DECODER_SPEC_FLOATS, DECODER_SPEC_FLOATS_256,
+    },
+    config::LATENT_DIM,
+    invalid,
+};
 
 pub const VK_ACE_DECODER_LIB_NAME: &str = "libvk_ace_decoder.so";
 pub const VK_ACE_DECODER_ABI_VERSION: u32 = 1;
 pub const VK_ACE_OK: i32 = 0;
+pub const VK_ACE_ERR_UNSUP: i32 = -2;
 pub const VK_ACE_MODE_FP32: i32 = 0;
 pub const VK_ACE_MODE_MIX: i32 = 1;
 pub const VK_ACE_MODE_FP16: i32 = 2;
@@ -14,15 +27,27 @@ pub const VK_ACE_MODE_FP16: i32 = 2;
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type OpenMemoryFn = unsafe extern "C" fn(*const u8, usize, i32, *mut c_char, usize) -> *mut c_void;
 type Decode128Fn = unsafe extern "C" fn(*mut c_void, *const f32, usize, *mut f32, usize, *mut c_char, usize) -> i32;
+type Decode256Fn = unsafe extern "C" fn(*mut c_void, *const f32, usize, *mut f32, usize, *mut c_char, usize) -> i32;
 type CloseFn = unsafe extern "C" fn(*mut c_void);
 
-struct VkDecoderFns { abi_version: AbiVersionFn, open_memory: OpenMemoryFn, decode_128: Decode128Fn, close: CloseFn }
+struct VkDecoderFns {
+    abi_version: AbiVersionFn,
+    open_memory: OpenMemoryFn,
+    decode_128: Decode128Fn,
+    decode_256: Option<Decode256Fn>,
+    close: CloseFn,
+}
 
 /// Handle to `VkAceDecoderHandle` from lazily loaded `libvk_ace_decoder.so`.
 /// `Drop` calls `vk_ace_decoder_close` strictly before `dlclose`.
-pub struct VkAceDecoder { lib: *mut c_void, handle: *mut c_void, fns: VkDecoderFns }
+pub struct VkAceDecoder {
+    lib: *mut c_void,
+    handle: *mut c_void,
+    fns: VkDecoderFns,
+    supports_256: AtomicBool,
+}
 
-// Safety: C library guards all `decode_128` calls with an internal `std::mutex`.
+// Safety: C library guards all decode calls with an internal `std::mutex`.
 unsafe impl Send for VkAceDecoder {}
 unsafe impl Sync for VkAceDecoder {}
 
@@ -43,6 +68,13 @@ unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<T, TtsError>
     if ptr.is_null() { return Err(invalid(format!("missing symbol {name} in {VK_ACE_DECODER_LIB_NAME}: {}", last_dlerror()))); }
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
 }
+unsafe fn load_opt_sym<T: Copy>(lib: *mut c_void, name: &str) -> Result<Option<T>, TtsError> {
+    let c_name = CString::new(name).map_err(|_| invalid("invalid symbol name"))?;
+    unsafe { let _ = libc::dlerror(); }
+    let ptr = unsafe { libc::dlsym(lib, c_name.as_ptr()) };
+    if ptr.is_null() { return Ok(None); }
+    Ok(Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) }))
+}
 
 impl VkAceDecoder {
     pub fn open_from_path(so_path: &Path, blob: &[u8], mode: i32) -> Result<Self, TtsError> {
@@ -57,6 +89,7 @@ impl VkAceDecoder {
                     abi_version: load_sym(lib, "vk_ace_decoder_abi_version")?,
                     open_memory: load_sym(lib, "vk_ace_decoder_open_memory")?,
                     decode_128: load_sym(lib, "vk_ace_decoder_decode_128")?,
+                    decode_256: load_opt_sym(lib, "vk_ace_decoder_decode_256")?,
                     close: load_sym(lib, "vk_ace_decoder_close")?,
                 }
             };
@@ -70,7 +103,10 @@ impl VkAceDecoder {
             Ok((fns, handle))
         })();
         match init {
-            Ok((fns, handle)) => Ok(Self { lib, handle, fns }),
+            Ok((fns, handle)) => {
+                let has_256 = fns.decode_256.is_some();
+                Ok(Self { lib, handle, fns, supports_256: AtomicBool::new(has_256) })
+            }
             Err(e) => { unsafe { libc::dlclose(lib); } Err(e) }
         }
     }
@@ -97,6 +133,34 @@ impl LatentDecoder for VkAceDecoder {
         };
         if rc != VK_ACE_OK {
             return Err(TtsError::Internal(format!("vk_ace_decoder_decode_128 failed (rc={rc}): {}", err_buf_to_string(&err_buf))));
+        }
+        Ok(())
+    }
+
+    fn supports_256(&self) -> bool {
+        self.fns.decode_256.is_some() && self.supports_256.load(Ordering::Relaxed)
+    }
+
+    fn decode_256(&self, latents: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError> {
+        let Some(decode_256) = self.fns.decode_256 else {
+            return Err(invalid("vk_ace_decoder_decode_256 symbol not present"));
+        };
+        if !self.supports_256.load(Ordering::Relaxed) {
+            return Err(invalid("vk_ace_decoder_decode_256 unsupported on this device"));
+        }
+        if latents.len() != DECODER_CHUNK_FRAMES_256 * LATENT_DIM || spectrum_out.len() != DECODER_SPEC_FLOATS_256 {
+            return Err(invalid("decode_256 latent/spectrum length mismatch"));
+        }
+        let mut err_buf = vec![0 as c_char; 512];
+        let rc = unsafe {
+            decode_256(self.handle, latents.as_ptr(), latents.len(), spectrum_out.as_mut_ptr(), spectrum_out.len(), err_buf.as_mut_ptr(), err_buf.len())
+        };
+        if rc == VK_ACE_ERR_UNSUP {
+            self.supports_256.store(false, Ordering::Relaxed);
+            return Err(invalid(format!("vk_ace_decoder_decode_256 unsupported (rc={rc}): {}", err_buf_to_string(&err_buf))));
+        }
+        if rc != VK_ACE_OK {
+            return Err(TtsError::Internal(format!("vk_ace_decoder_decode_256 failed (rc={rc}): {}", err_buf_to_string(&err_buf))));
         }
         Ok(())
     }

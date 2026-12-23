@@ -6,17 +6,23 @@
 #include <string>
 #include <vector>
 
-#include "vk_ace_decoder.h"
+#include "vk_ace_decoder_ext.h"
 #include "vk_caps.h"
 
 // Deterministic static-lifetime arena memory planner (zero Vulkan header dependency).
 // Reusable across static compute graphs to alias buffers with disjoint [birth, death] intervals.
 
-constexpr uint64_t kAceDirectPeakBytes = 140ull << 20;      // covers max snake_pad (137.82 MiB)
-constexpr uint64_t kAceScBytes = 70ull << 20;               // covers max shortcut (68.0 MiB)
-constexpr uint64_t kAceMaxWinoC1OutBytes = 72ull << 20;     // covers max wino_c1_out (69.30 MiB)
+constexpr uint64_t kAceDirectPeakBytes = 140ull << 20;      // covers max 128f snake_pad (137.82 MiB)
+constexpr uint64_t kAceDirectPeakBytes256 = 160ull << 20;   // covers max 256f/tile288 snake_pad (145.85 MiB)
+constexpr uint64_t kAceScBytes = 70ull << 20;               // covers max 128f shortcut (68.0 MiB)
+constexpr uint64_t kAceScBytes256 = 80ull << 20;            // covers max 256f/tile288 shortcut (72.0 MiB)
+constexpr uint64_t kAceWinoScratchBytes256 = 80ull << 20;   // aligned Winograd scratch for 256f arena
+constexpr uint64_t kAceMaxWinoC1OutBytes = 72ull << 20;     // covers max 128f wino_c1_out (69.30 MiB)
+constexpr uint64_t kAceMaxWinoC1OutBytes256 = 80ull << 20;  // covers max 256f/tile288 wino_c1_out (73.35 MiB)
 constexpr uint64_t kAceB2Bytes =
     static_cast<uint64_t>(VK_ACE_DECODER_FRAMES) * 4ull * 32ull * 512ull * 2ull;
+constexpr uint64_t kAceB2Bytes256 =
+    static_cast<uint64_t>(VK_ACE_DECODER_FRAMES_256) * 4ull * 32ull * 512ull * 2ull;
 
 struct VkArenaAllocReq {
     const char* name = "";
@@ -223,24 +229,37 @@ inline bool plan_static_arena(
     return true;
 }
 
-inline uint64_t ace_ping_pong_bytes(bool uses_winograd, uint64_t wino_scratch_bytes) noexcept {
-    if (!uses_winograd) return kAceDirectPeakBytes;
+inline uint64_t ace_ping_pong_bytes(
+    bool uses_winograd,
+    uint64_t wino_scratch_bytes,
+    bool support_256 = false
+) noexcept {
+    const uint64_t direct_peak = support_256 ? kAceDirectPeakBytes256 : kAceDirectPeakBytes;
+    if (!uses_winograd) return direct_peak;
+    const uint64_t max_c1_out = support_256 ? kAceMaxWinoC1OutBytes256 : kAceMaxWinoC1OutBytes;
     const uint64_t aligned_wino = (wino_scratch_bytes + (kAcedecAlign - 1ull)) & ~(kAcedecAlign - 1ull);
-    return std::max<uint64_t>(kAceDirectPeakBytes, aligned_wino + kAceMaxWinoC1OutBytes);
+    return std::max<uint64_t>(direct_peak, aligned_wino + max_c1_out);
 }
 
 // Single source of truth for the ACE Vulkan decoder's device-local aliased arena layout.
-inline std::vector<VkArenaAllocReq> make_ace_decoder_arena_reqs(uint64_t ping_pong_bytes) {
-    constexpr uint64_t kFrames = static_cast<uint64_t>(VK_ACE_DECODER_FRAMES);
+inline std::vector<VkArenaAllocReq> make_ace_decoder_arena_reqs(
+    uint64_t ping_pong_bytes,
+    bool support_256 = false
+) {
+    const uint64_t frames = static_cast<uint64_t>(
+        support_256 ? VK_ACE_DECODER_FRAMES_256 : VK_ACE_DECODER_FRAMES
+    );
+    const uint64_t b2_bytes = support_256 ? kAceB2Bytes256 : kAceB2Bytes;
+    const uint64_t sc_bytes = support_256 ? kAceScBytes256 : kAceScBytes;
     return {
-        {"b_left",  kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
-        {"b_right", kFrames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
-        {"b_b2",    kAceB2Bytes,                     kAcedecAlign, 0, 10},
-        {"b_bn_a",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
-        {"b_bn_sc", kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
-        {"b_bn_b",  kFrames * 8192ull * 2ull,        kAcedecAlign, 0,  1},
-        {"b_sc",    kAceScBytes,                     kAcedecAlign, 2, 10},
-        {"b_ping",  ping_pong_bytes,                 kAcedecAlign, 1, 10},
-        {"b_pong",  ping_pong_bytes,                 kAcedecAlign, 2, 10},
+        {"b_left",  frames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
+        {"b_right", frames * 8ull * 1024ull * 2ull, kAcedecAlign, 0, 10},
+        {"b_b2",    b2_bytes,                       kAcedecAlign, 0, 10},
+        {"b_bn_a",  frames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
+        {"b_bn_sc", frames * 8192ull * 2ull,        kAcedecAlign, 0,  0},
+        {"b_bn_b",  frames * 8192ull * 2ull,        kAcedecAlign, 0,  1},
+        {"b_sc",    sc_bytes,                       kAcedecAlign, 2, 10},
+        {"b_ping",  ping_pong_bytes,                kAcedecAlign, 1, 10},
+        {"b_pong",  ping_pong_bytes,                kAcedecAlign, 2, 10},
     };
 }

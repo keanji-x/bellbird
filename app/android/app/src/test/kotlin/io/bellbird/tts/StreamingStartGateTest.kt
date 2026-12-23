@@ -1050,4 +1050,513 @@ class StreamingStartGateTest {
         // Malformed JSON passes through untouched.
         assertEquals("{bad", io.bellbird.tts.music.withIsBackgroundFlag("{bad", isBackground = true))
     }
+
+    private data class ProgressPoll(
+        val timeMs: Long,
+        val stageCode: Long,
+        val stageCurrent: Long,
+        val stageTotal: Long = 0L,
+    )
+
+    private fun runSliced256Simulation(
+        totalDurationMs: Long,
+        onNpuActiveMs: Long,
+        winReadyMs: LongArray,
+        blockDecodeMs: Long,
+        autoDetect: Boolean,
+        sliceMs: Long = 200L,
+        explicitFlag256: Boolean = false,
+        reportWin1Progress: Boolean = true,
+        customPolls: List<ProgressPoll>? = null,
+        stallAtAudioMs: Long = -1L,
+        stallDurationMs: Long = 0L,
+    ): Triple<Int, Long, List<Pair<Long, Long>>> {
+        val blockUnlockWin = intArrayOf(1, 2, 2)
+        val blockAudioAfter = longArrayOf(9_280L, 18_240L, totalDurationMs)
+        val coord = StartGateCoordinator(
+            estimatedDurationMs = totalDurationMs,
+            streamStartMs = 1L,
+            nowMs = { 0L },
+            decoderChunkFrames = if (autoDetect) StreamingStartGate.DECODER_CHUNK_FRAMES else StreamingStartGate.DECODER_CHUNK_FRAMES_256,
+            autoDetectChunk256 = autoDetect,
+        )
+        if (explicitFlag256) {
+            coord.onDecoderChunkMode(true)
+        }
+        coord.onNpuActive(onNpuActiveMs)
+
+        // Merge block arrivals, progress polls, and NPU release chronologically.
+        data class Event(val timeMs: Long, val kind: String, val blockIdx: Int = -1, val poll: ProgressPoll? = null)
+        val events = ArrayList<Event>()
+        if (customPolls != null) {
+            for (p in customPolls) {
+                events.add(Event(p.timeMs, "poll", poll = p))
+            }
+        } else if (reportWin1Progress) {
+            events.add(Event(winReadyMs[1], "poll", poll = ProgressPoll(winReadyMs[1], stageCode = 1L, stageCurrent = 480L)))
+        }
+        var gpuFreeMs = 0L
+        val blockStarts = LongArray(blockAudioAfter.size)
+        for (i in blockAudioAfter.indices) {
+            val bs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val be = bs + blockDecodeMs
+            gpuFreeMs = be
+            blockStarts[i] = bs
+            events.add(Event(be, "block", i))
+        }
+        val npuRelMs = winReadyMs.last()
+        events.add(Event(npuRelMs, "npu_rel"))
+        events.sortWith(
+            compareBy<Event> { it.timeMs }.thenBy {
+                when (it.kind) {
+                    "poll" -> 0
+                    "block" -> 1
+                    else -> 2
+                }
+            },
+        )
+
+        var appendedMs = 0L
+        var npuReleased = false
+        var openBlock = -1
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        var stallApplied = false
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (ev in events) {
+            when (ev.kind) {
+                "poll" -> {
+                    val p = ev.poll!!
+                    coord.onProgress(p.stageCode, p.stageCurrent, p.timeMs, p.stageTotal)
+                }
+                "npu_rel" -> {
+                    npuReleased = true
+                    if (coord.onNpuReleased(npuReleased = true, fallbackReadEndMs = ev.timeMs)) {
+                        openCount++
+                        openTimeMs = ev.timeMs
+                        openAudioMs = appendedMs
+                    }
+                }
+                else -> {
+                    val i = ev.blockIdx
+                    val blockTarget = blockAudioAfter[i]
+                    var stallShift = 0L
+                    var firstSlice = true
+                    var lastSliceEnd = ev.timeMs
+                    while (appendedMs < blockTarget) {
+                        val readStart = if (firstSlice) blockStarts[i] else lastSliceEnd
+                        firstSlice = false
+                        val nextAppended = (appendedMs + sliceMs).coerceAtMost(blockTarget)
+                        if (!stallApplied && stallAtAudioMs in (appendedMs + 1)..nextAppended && stallDurationMs > 0L) {
+                            stallApplied = true
+                            stallShift += stallDurationMs
+                        }
+                        appendedMs = nextAppended
+                        lastSliceEnd = ev.timeMs + stallShift
+                        val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                        if (coord.onChunk(readStart, lastSliceEnd, appendedMs, eof = eof, npuReleased = npuReleased)) {
+                            openCount++
+                            openBlock = i
+                            openTimeMs = lastSliceEnd
+                            openAudioMs = appendedMs
+                        }
+                    }
+                    arrivals.add(ev.timeMs to blockTarget)
+                }
+            }
+        }
+
+        assertEquals("Gate must open strictly once", 1, openCount)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+        assertTrue(
+            "EOF must arrive before playback ends: ${arrivals.last().first - openTimeMs}ms < ${totalDurationMs}ms",
+            arrivals.last().first - openTimeMs < totalDurationMs,
+        )
+        return Triple(openBlock, openTimeMs, arrivals)
+    }
+
+    @Test
+    fun vocoder256f704fColdAndWarmAceV4OpenAtNpuReleaseWithZeroUnderrun() {
+        // Cold ace-v4 with normal windows [9.5, 18.5, 27.5]s and 5.75s/block GPU:
+        // opens immediately at npuReleased = 27.5s (saves 5.75s vs waiting for blk1) with 0 underrun.
+        val (_, coldOpenMs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(9_500L, 18_500L, 27_500L),
+            blockDecodeMs = 5_750L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+        )
+        assertEquals(27_500L, coldOpenMs)
+
+        // Warm ace-v4: w=[11, 21, 31]s, GPU 6.5s/block -> opens at 31.0s with zero underrun.
+        val (_, warmOpenMs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(11_000L, 21_000L, 31_000L),
+            blockDecodeMs = 6_500L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+        )
+        assertEquals(31_000L, warmOpenMs)
+    }
+
+    @Test
+    fun vocoder256f704fSlowGpuWaitsForBlock1WithZeroUnderrun() {
+        // Slow GPU 8.0s/block -> blk0 arrives at 29.0s, NPU releases at 31.0s -> waits for blk1 (39.0s).
+        val (blk8, open8, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(11_000L, 21_000L, 31_000L),
+            blockDecodeMs = 8_000L,
+            autoDetect = false,
+            reportWin1Progress = true,
+        )
+        assertEquals(1, blk8)
+        assertEquals(39_000L, open8)
+
+        // Very slow GPU 10.0s/block -> blk0 arrives at 29.0s (after NPU release at 28.0s) -> waits for blk1 (39.0s).
+        val (blk10, open10, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+        )
+        assertEquals(1, blk10)
+        assertEquals(39_000L, open10)
+    }
+
+    @Test
+    fun vocoder256f201msJitterAt4000msNeverMisclassifiesAs128fOrUnderruns() {
+        // Astra R1 P1 #3 exact counterexample: [10000, 19000, 28000], 10s GPU, 201 ms stall at 4000 ms.
+        // Without explicit flag (auto-detect fallback): must NOT misclassify as 128f or open at 29201 ms.
+        val (blkAuto, openAuto, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = false,
+            reportWin1Progress = false,
+            stallAtAudioMs = 4_200L,
+            stallDurationMs = 201L,
+        )
+        assertEquals(1, blkAuto)
+        assertTrue("Must not open before blk1 (39s), got ${openAuto}ms", openAuto >= 39_000L)
+
+        // With explicit BELLBIRD_MUSIC_FLAG_DECODER_256: even a 3,000 ms OS stall at 4,000 ms cannot misclassify.
+        val (blkExplicit, openExplicit, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+            stallAtAudioMs = 4_200L,
+            stallDurationMs = 3_000L,
+        )
+        assertEquals(1, blkExplicit)
+        assertTrue("Must wait for blk1 (39s), got ${openExplicit}ms", openExplicit >= 39_000L)
+    }
+
+    @Test
+    fun vocoder256fUnevenWindowsSlowGpuNeverUnderruns() {
+        // Astra R1 P1 #4 exact counterexample: [10000, 19000, 34000], 10s GPU.
+        // Previously linear winFrac guessed win1=23500 -> GPU=5500 -> opened at 34000 and starved at 43280!
+        // With observed win1 timestamp (19000): GPU=10000 -> waits safely for blk1 (44000).
+        val (blkObs, openObs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+        )
+        assertEquals(1, blkObs)
+        assertEquals(44_000L, openObs)
+
+        // Without observed win1 timestamp: refuses linear extrapolation and waits safely for blk1 (44000).
+        val (blkUnobs, openUnobs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = false,
+        )
+        assertEquals(1, blkUnobs)
+        assertEquals(44_000L, openUnobs)
+    }
+
+    @Test
+    fun vocoder256fDelayedPollCounterexampleNeverUnderruns() {
+        // Astra R2 P1 exact counterexample: [10000, 19000, 34000], 10s/blk, explicit 256,
+        // delayed poller sees LM current=570 at 23000ms.
+        // Previously using 23000ms as GPU start estimated 6000ms instead of 10000ms -> 720ms underrun!
+
+        // Case 1: With prior pre-unlock LM poll at 18000ms (current=450 <= 480) -> lower bound 18000ms
+        // estimates 11000ms GPU (>= true 10000ms) -> waits safely for blk1 (44000ms) with 0 underrun.
+        val (blkWithPre, openWithPre, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            customPolls = listOf(
+                ProgressPoll(18_000L, stageCode = 1L, stageCurrent = 450L),
+                ProgressPoll(23_000L, stageCode = 1L, stageCurrent = 570L),
+            ),
+        )
+        assertEquals(1, blkWithPre)
+        assertEquals(44_000L, openWithPre)
+
+        // Case 2: With prior pre-unlock RenderingFlow poll at 18500ms (10/18 < 2/3) -> lower bound 18500ms
+        // estimates 10500ms GPU (>= true 10000ms) -> waits safely for blk1 (44000ms) with 0 underrun.
+        val (blkFlowPre, openFlowPre, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            customPolls = listOf(
+                ProgressPoll(18_500L, stageCode = 2L, stageCurrent = 10L, stageTotal = 18L),
+                ProgressPoll(23_000L, stageCode = 1L, stageCurrent = 570L),
+            ),
+        )
+        assertEquals(1, blkFlowPre)
+        assertEquals(44_000L, openFlowPre)
+
+        // Case 3: Without ANY prior pre-unlock poll (only delayed LM current=570 at 23000ms):
+        // refuses to guess from 23000ms -> waits safely for blk1 (44000ms) with 0 underrun.
+        val (blkNoPre, openNoPre, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            customPolls = listOf(
+                ProgressPoll(23_000L, stageCode = 1L, stageCurrent = 570L),
+            ),
+        )
+        assertEquals(1, blkNoPre)
+        assertEquals(44_000L, openNoPre)
+    }
+
+    @Test
+    fun vocoder256fFinalWindowUnlockNeverUsesDelayedReleaseAsGpuStart() {
+        // Astra R3 P1 exact counterexample: 16s / 400f non-Rolling explicit 256f clip.
+        // Two windows ready at 10s / 19s (first block unlocks on final window 1 at 19s).
+        // GPU takes 10s/block -> blk0 arrives at 29s, blk1 (EOF) arrives at 39s.
+        // Delayed NPU release poll is observed at 23s. Falling back to releasedAt=23s
+        // estimated 6s GPU and opened at 29s, starving 720ms before blk1 at 39s!
+        fun run400fTwoWindowSimulation(polls: List<ProgressPoll>): Pair<Int, Long> {
+            val totalDurationMs = 16_000L
+            val winReadyMs = longArrayOf(10_000L, 19_000L)
+            val blockUnlockWin = intArrayOf(1, 1)
+            val blockAudioAfter = longArrayOf(9_280L, totalDurationMs)
+            val blockDecodeMs = 10_000L
+            val delayedReleaseObservedMs = 23_000L
+
+            val coord = StartGateCoordinator(
+                estimatedDurationMs = totalDurationMs,
+                hasRollingReference = false,
+                streamStartMs = 1L,
+                nowMs = { 0L },
+                decoderChunkFrames = StreamingStartGate.DECODER_CHUNK_FRAMES,
+                autoDetectChunk256 = true,
+            )
+            coord.onDecoderChunkMode(true)
+            coord.onNpuActive(1_000L)
+
+            data class Event(val timeMs: Long, val kind: String, val blockIdx: Int = -1, val poll: ProgressPoll? = null)
+            val events = ArrayList<Event>()
+            for (p in polls) {
+                events.add(Event(p.timeMs, "poll", poll = p))
+            }
+            events.add(Event(delayedReleaseObservedMs, "npu_rel"))
+            var gpuFreeMs = 0L
+            val blockStarts = LongArray(blockAudioAfter.size)
+            for (i in blockAudioAfter.indices) {
+                val bs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+                val be = bs + blockDecodeMs
+                gpuFreeMs = be
+                blockStarts[i] = bs
+                events.add(Event(be, "block", i))
+            }
+            events.sortWith(
+                compareBy<Event> { it.timeMs }.thenBy {
+                    when (it.kind) {
+                        "poll" -> 0
+                        "block" -> 1
+                        else -> 2
+                    }
+                },
+            )
+
+            var appendedMs = 0L
+            var npuReleased = false
+            var openBlock = -1
+            var openTimeMs = -1L
+            var openAudioMs = 0L
+            var openCount = 0
+            val arrivals = ArrayList<Pair<Long, Long>>()
+
+            for (ev in events) {
+                when (ev.kind) {
+                    "poll" -> {
+                        val p = ev.poll!!
+                        coord.onProgress(p.stageCode, p.stageCurrent, p.timeMs, p.stageTotal)
+                    }
+                    "npu_rel" -> {
+                        npuReleased = true
+                        if (coord.onNpuReleased(npuReleased = true, fallbackReadEndMs = ev.timeMs)) {
+                            openCount++
+                            openTimeMs = ev.timeMs
+                            openAudioMs = appendedMs
+                        }
+                    }
+                    else -> {
+                        val i = ev.blockIdx
+                        val blockTarget = blockAudioAfter[i]
+                        var firstSlice = true
+                        while (appendedMs < blockTarget) {
+                            val readStart = if (firstSlice) blockStarts[i] else ev.timeMs
+                            firstSlice = false
+                            appendedMs = (appendedMs + 200L).coerceAtMost(blockTarget)
+                            val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                            if (coord.onChunk(readStart, ev.timeMs, appendedMs, eof = eof, npuReleased = npuReleased)) {
+                                openCount++
+                                openBlock = i
+                                openTimeMs = ev.timeMs
+                                openAudioMs = appendedMs
+                            }
+                        }
+                        arrivals.add(ev.timeMs to blockTarget)
+                    }
+                }
+            }
+
+            assertEquals("Gate must open strictly once", 1, openCount)
+            var availableBeforeBlock = openAudioMs
+            for ((readyMs, audioMs) in arrivals) {
+                if (readyMs <= openTimeMs) continue
+                val consumedMs = readyMs - openTimeMs
+                assertTrue(
+                    "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                    consumedMs < availableBeforeBlock,
+                )
+                availableBeforeBlock = audioMs
+            }
+            assertTrue(
+                "EOF must arrive before playback ends: ${arrivals.last().first - openTimeMs}ms < ${totalDurationMs}ms",
+                arrivals.last().first - openTimeMs < totalDurationMs,
+            )
+            return openBlock to openTimeMs
+        }
+
+        // Case 1: With confirmed pre-unlock LM poll at 18s (current=380 <= 400) before delayed release at 23s.
+        val (blkLmPre, openLmPre) = run400fTwoWindowSimulation(
+            polls = listOf(
+                ProgressPoll(18_000L, stageCode = 1L, stageCurrent = 380L),
+                ProgressPoll(23_000L, stageCode = 3L, stageCurrent = 0L),
+            ),
+        )
+        assertEquals(1, blkLmPre)
+        assertEquals(39_000L, openLmPre)
+
+        // Case 2: With confirmed pre-unlock RenderingFlow poll at 18.5s (10/12 < 2/2) before delayed release at 23s.
+        val (blkFlowPre, openFlowPre) = run400fTwoWindowSimulation(
+            polls = listOf(
+                ProgressPoll(18_500L, stageCode = 2L, stageCurrent = 10L, stageTotal = 12L),
+                ProgressPoll(23_000L, stageCode = 2L, stageCurrent = 12L, stageTotal = 12L),
+            ),
+        )
+        assertEquals(1, blkFlowPre)
+        assertEquals(39_000L, openFlowPre)
+
+        // Case 3: Without ANY pre-unlock poll (only delayed release poll at 23s):
+        // must NOT fall back to releasedAt=23s -> waits safely for blk1/EOF (39s) with 0 underrun.
+        val (blkNoPre, openNoPre) = run400fTwoWindowSimulation(
+            polls = emptyList(),
+        )
+        assertEquals(1, blkNoPre)
+        assertEquals(39_000L, openNoPre)
+    }
+
+    @Test
+    fun autoDetectChunk256FallsBackCleanlyTo128fSchedule() {
+        val totalDurationMs = 28_160L
+        val winReadyMs = longArrayOf(17_800L, 28_800L, 39_800L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L)
+        val blockDecodeMs = 2_500L
+
+        val gate = StreamingStartGate(
+            estimatedDurationMs = totalDurationMs,
+            streamStartMs = 1L,
+            autoDetectChunk256 = true,
+        )
+        gate.onNpuActive(6_800L)
+
+        var gpuFreeMs = 0L
+        var appendedMs = 0L
+        var openBlock = -1
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val blockStart = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val blockReady = blockStart + blockDecodeMs
+            gpuFreeMs = blockReady
+            val blockTarget = blockAudioAfter[i]
+            val npuRel = (blockUnlockWin[i] == winReadyMs.lastIndex)
+            arrivals.add(blockReady to blockTarget)
+            var firstSlice = true
+            while (appendedMs < blockTarget) {
+                val readStart = if (firstSlice) blockStart else blockReady
+                firstSlice = false
+                appendedMs = (appendedMs + 200L).coerceAtMost(blockTarget)
+                val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                if (gate.onReadResult(readStart, blockReady, appendedMs, eof = eof, npuReleased = npuRel)) {
+                    openCount++
+                    openBlock = i
+                    openTimeMs = blockReady
+                    openAudioMs = appendedMs
+                }
+            }
+        }
+        assertEquals(1, openCount)
+        assertEquals("Legacy 128f stream must fall back to opening at blk 2 (31.3s)", 2, openBlock)
+        assertEquals(31_300L, openTimeMs)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            assertTrue(readyMs - openTimeMs < availableBeforeBlock)
+            availableBeforeBlock = audioMs
+        }
+    }
 }

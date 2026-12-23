@@ -2908,6 +2908,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
             t_fg,
             CancelToken::new(),
             CancelToken::new(),
+            None,
             |_, dst| {
                 dst.fill(0.0);
                 Ok(())
@@ -3021,6 +3022,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
             t_fg3,
             CancelToken::new(),
             CancelToken::new(),
+            None,
             |_, dst| {
                 dst.fill(0.0);
                 Ok(())
@@ -3100,6 +3102,7 @@ fn gpu_decode_gate_production_worker_queued_reuse_backpressure_and_disconnect() 
         t_fg4,
         fg4_ext_cancel.clone(),
         fg4_local_cancel.clone(),
+        None,
         |_, dst| {
             dst.fill(0.0);
             Ok(())

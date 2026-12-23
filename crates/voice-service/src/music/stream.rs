@@ -11,8 +11,8 @@ use voice_runtime::NpuLeaseGuard;
 use super::{
     f32_stereo_to_pcm16_le, normalized_rolling_session_id, AnchorNodeKind, BellbirdMusicProgress,
     MusicRequestParams, MusicRunner, RollingAnchorStore, RollingLatentAnchor, RollingLatentTail,
-    MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE,
-    ROLLING_LATENT_DIM,
+    MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES,
+    MUSIC_STAGE_DONE, ROLLING_LATENT_DIM,
 };
 
 enum MusicStreamMsg {
@@ -252,6 +252,9 @@ impl MusicStreamHandle {
                         guard.stage = stage;
                         guard.current = current;
                         guard.total = total;
+                        if !runner.decoder_supports_256() {
+                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                        }
                     }
                 };
                 let mut aborted_send = false;
@@ -273,6 +276,9 @@ impl MusicStreamHandle {
                     if let Ok(mut guard) = worker_progress.lock() {
                         guard.emitted_samples =
                             guard.emitted_samples.saturating_add(added_samples);
+                        if !runner.decoder_supports_256() {
+                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                        }
                     }
                 };
                 let mut on_npu_released = |latents: &[f32]| {
@@ -310,13 +316,23 @@ impl MusicStreamHandle {
                         worker_queue.mark_npu_released();
                     }
                 };
-                let res = runner.run_streaming_with_deferred_ref(
+                let mut on_decoder_mode_256 = |is_256: bool| {
+                    if let Ok(mut guard) = worker_progress.lock() {
+                        if is_256 {
+                            guard.flags |= MUSIC_FLAG_DECODER_256;
+                        } else {
+                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                        }
+                    }
+                };
+                let res = runner.run_streaming_with_mode(
                     &params,
                     &mut resolve_reference,
                     &worker_cancel,
                     &mut on_progress,
                     &mut on_pcm_f32,
                     &mut on_npu_released,
+                    &mut on_decoder_mode_256,
                 );
                 match res {
                     Ok(tail_opt) if !worker_cancel.is_cancelled() => {

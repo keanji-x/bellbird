@@ -273,6 +273,8 @@ internal fun runMusicStreamLoop(
     onChunk: (bytesRead: Int, readStartMs: Long, readEndMs: Long, eof: Boolean) -> Unit,
     onEof: (readStartMs: Long, readEndMs: Long) -> Unit,
     onError: (errorCode: String) -> Unit,
+    decoder256FlagMask: Long = 2L,
+    onDecoderChunkMode: ((Boolean) -> Unit)? = null,
 ): MusicStreamLoopResult {
     var reachedEof = false
     while (!isStale()) {
@@ -289,8 +291,15 @@ internal fun runMusicStreamLoop(
             onError(err)
             return MusicStreamLoopResult.Failed(err)
         }
-        if (!npuReleaseSignal.isSignaled && pollProgress(readProgress) == statusOk) {
-            npuReleaseSignal.checkProgress(readProgress, onNpuReleased)
+        if ((!npuReleaseSignal.isSignaled || onDecoderChunkMode != null) &&
+            pollProgress(readProgress) == statusOk
+        ) {
+            if (readProgress.size >= 5) {
+                onDecoderChunkMode?.invoke((readProgress[4] and decoder256FlagMask) != 0L)
+            }
+            if (!npuReleaseSignal.isSignaled) {
+                npuReleaseSignal.checkProgress(readProgress, onNpuReleased)
+            }
         }
         if (r.bytesRead > 0) {
             onChunk(r.bytesRead, r.readStartMs, r.readEndMs, r.eof)

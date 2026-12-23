@@ -1219,6 +1219,10 @@ fn bridge_header_declares_all_bellbird_exports_and_matches_layout() {
         "#define BELLBIRD_MUSIC_FLAG_NPU_RELEASED    {}u",
         crate::music::MUSIC_FLAG_NPU_RELEASED
     )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_FLAG_DECODER_256     {}u",
+        crate::music::MUSIC_FLAG_DECODER_256
+    )));
 
     // Assert key numeric macros in bellbird_bridge.h match Rust constants.
     assert!(header.contains(&format!(

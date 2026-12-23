@@ -526,6 +526,7 @@ pub const MUSIC_STAGE_DECODING_AUDIO: u8 = 3;
 pub const MUSIC_STAGE_DONE: u8 = 4;
 
 pub const MUSIC_FLAG_NPU_RELEASED: u8 = 1;
+pub const MUSIC_FLAG_DECODER_256: u8 = 2;
 
 /// C-ABI compatible snapshot of background music generation progress (pull-only, zero JNI callbacks).
 #[repr(C)]
@@ -749,6 +750,27 @@ pub(crate) trait MusicRunner: Send + Sync {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_streaming_with_mode(
+        &self,
+        params: &MusicRequestParams,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        _on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
+        self.run_streaming_with_deferred_ref(
+            params,
+            resolve_reference,
+            cancel,
+            on_progress,
+            on_pcm_f32,
+            on_npu_released,
+        )
+    }
+
     fn warmup(
         &self,
         _params: &MusicRequestParams,
@@ -762,6 +784,10 @@ pub(crate) trait MusicRunner: Send + Sync {
 
     fn window_frames(&self) -> Option<usize> {
         None
+    }
+
+    fn decoder_supports_256(&self) -> bool {
+        false
     }
 }
 
@@ -859,6 +885,27 @@ impl MusicRunner for AceRunnerAdapter {
         on_pcm_f32: &mut dyn FnMut(&[f32]),
         on_npu_released: &mut dyn FnMut(&[f32]),
     ) -> Result<Option<RollingLatentTail>, TtsError> {
+        self.run_streaming_with_mode(
+            params,
+            resolve_reference,
+            cancel,
+            on_progress,
+            on_pcm_f32,
+            on_npu_released,
+            &mut |_| {},
+        )
+    }
+
+    fn run_streaming_with_mode(
+        &self,
+        params: &MusicRequestParams,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
         let window_frames = self.0.window_frames();
         let mut validate_ref = || -> Option<Vec<f32>> {
             let ref_lat = resolve_reference()?;
@@ -885,13 +932,14 @@ impl MusicRunner for AceRunnerAdapter {
                 u32::try_from(p.total).unwrap_or(u32::MAX),
             );
         };
-        let info = self.0.generate_streaming_with_deferred_ref(
+        let info = self.0.generate_streaming_with_mode(
             &req,
             cancel,
             &mut validate_ref,
             &mut prog_cb,
             on_pcm_f32,
             on_npu_released,
+            on_decoder_mode_256,
         )?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
@@ -916,6 +964,10 @@ impl MusicRunner for AceRunnerAdapter {
 
     fn window_frames(&self) -> Option<usize> {
         self.0.window_frames()
+    }
+
+    fn decoder_supports_256(&self) -> bool {
+        self.0.decoder_supports_256()
     }
 }
 

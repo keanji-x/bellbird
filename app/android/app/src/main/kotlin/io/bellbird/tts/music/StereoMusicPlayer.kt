@@ -1054,6 +1054,7 @@ internal class StereoMusicPlayer(
                 hasRollingReference = handle.segment.hasRollingReference,
                 streamStartMs = SystemClock.elapsedRealtime(),
                 nowMs = SystemClock::elapsedRealtime,
+                autoDetectChunk256 = true,
             )
 
             fun dispatchPromotedOrBackgroundGate(
@@ -1132,6 +1133,8 @@ internal class StereoMusicPlayer(
                     },
                     isStale = isHandleStale,
                     onNpuActive = startGateCoord::onNpuActive,
+                    onDecoderChunkMode = startGateCoord::onDecoderChunkMode,
+                    onProgressSample = startGateCoord::onProgress,
                     onNpuReleased = { stopPoller ->
                         handle.npuReleased = true
                         val openedNow = if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
@@ -1581,6 +1584,8 @@ internal class StereoMusicPlayer(
         prebufferHeartbeat: ((stage: String, cur: Long, tot: Long) -> Unit)? = null,
         isStale: () -> Boolean,
         onNpuActive: ((Long) -> Unit)? = null,
+        onDecoderChunkMode: ((Boolean) -> Unit)? = null,
+        onProgressSample: ((stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long) -> Unit)? = null,
         onNpuReleased: ((stopPoller: () -> Unit) -> Unit)? = null,
         onChunk: (tmp: ByteArray, length: Int, readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) -> Unit,
         onEof: (readStartMs: Long, readEndMs: Long, stopPoller: () -> Unit) -> Unit = { _, _, _ -> },
@@ -1699,9 +1704,12 @@ internal class StereoMusicPlayer(
                                         var pollCur = 0L
                                         var pollTot = 0L
                                         var pollFlags = 0L
+                                        var pollSampleMs = 0L
                                         streamSlot.poll { ptr ->
+                                            val beforeMs = SystemClock.elapsedRealtime()
                                             if (EngineBridge.nativeMusicGetProgress(ptr, pollProg) == EngineBridge.STATUS_OK) {
                                                 pollOk = true
+                                                pollSampleMs = beforeMs
                                                 pollStage = stageName(pollProg[0])
                                                 pollCur = pollProg[1]
                                                 pollTot = pollProg[2]
@@ -1717,8 +1725,10 @@ internal class StereoMusicPlayer(
                                                     "stage=$pollStage role=$streamRole elapsed_ms=$elapsed cur=$pollCur tot=$pollTot",
                                                 )
                                             }
+                                            onDecoderChunkMode?.invoke((pollFlags and EngineBridge.MUSIC_FLAG_DECODER_256) != 0L)
+                                            onProgressSample?.invoke(pollProg[0], pollProg[1], pollSampleMs, pollProg[2])
                                             if (isLmActiveProgress(pollProg[0], pollProg[1])) {
-                                                onNpuActive?.invoke(SystemClock.elapsedRealtime())
+                                                onNpuActive?.invoke(pollSampleMs)
                                             }
                                             if (!npuReleaseSignal.isSignaled) {
                                                 npuReleaseSignal.checkFlags(pollFlags, handleNpuReleasedWithLog)
@@ -1775,9 +1785,16 @@ internal class StereoMusicPlayer(
                         )
                     },
                     pollProgress = { prog ->
+                        val sampleBeforeMs = SystemClock.elapsedRealtime()
                         val st = EngineBridge.nativeMusicGetProgress(streamPtr, prog)
-                        if (st == EngineBridge.STATUS_OK && isLmActiveProgress(prog[0], prog[1])) {
-                            onNpuActive?.invoke(SystemClock.elapsedRealtime())
+                        if (st == EngineBridge.STATUS_OK) {
+                            if (prog.size >= 5) {
+                                onDecoderChunkMode?.invoke((prog[4] and EngineBridge.MUSIC_FLAG_DECODER_256) != 0L)
+                            }
+                            onProgressSample?.invoke(prog[0], prog[1], sampleBeforeMs, prog[2])
+                            if (isLmActiveProgress(prog[0], prog[1])) {
+                                onNpuActive?.invoke(sampleBeforeMs)
+                            }
                         }
                         st
                     },
@@ -1789,6 +1806,8 @@ internal class StereoMusicPlayer(
                     },
                     onEof = { readStartMs, readEndMs -> onEof(readStartMs, readEndMs, ::stopPoller) },
                     onError = onError,
+                    decoder256FlagMask = EngineBridge.MUSIC_FLAG_DECODER_256,
+                    onDecoderChunkMode = onDecoderChunkMode,
                 )
                 val totalElapsedMs = SystemClock.elapsedRealtime() - streamOpenMs
                 Log.i("BellbirdMusic", "stream_end role=$streamRole elapsed_ms=$totalElapsedMs outcome=${loopOutcome.javaClass.simpleName}")
@@ -1831,6 +1850,8 @@ internal class StereoMusicPlayer(
             estimatedDurationMs = seg.estimatedDurationMs,
             hasRollingReference = seg.hasRollingReference,
             streamStartMs = SystemClock.elapsedRealtime(),
+            nowMs = SystemClock::elapsedRealtime,
+            autoDetectChunk256 = true,
         )
         val startTriggered = AtomicBoolean(false)
         fun maybeTriggerStart(readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) {
@@ -1859,6 +1880,8 @@ internal class StereoMusicPlayer(
             requireGeneratingForProgress = true,
             isStale = isStale,
             onNpuActive = startGateCoord::onNpuActive,
+            onDecoderChunkMode = startGateCoord::onDecoderChunkMode,
+            onProgressSample = startGateCoord::onProgress,
             onNpuReleased = { stopPoller ->
                 handle.npuReleased = true
                 val openedNow = startGateCoord.onNpuReleased(

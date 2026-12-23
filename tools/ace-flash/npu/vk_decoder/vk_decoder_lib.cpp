@@ -1,6 +1,6 @@
 // In-process Vulkan 1.2 FP16/FP32-acc Audio Decoder shared library for ACE Music Flash.
-// Exports pure C-ABI (vk_ace_decoder.h), reads ACEDEC01 from memory, serializes decode_128 via mutex.
-#include "vk_ace_decoder.h"
+// Exports pure C-ABI (vk_ace_decoder.h), reads ACEDEC01 from memory, serializes decode calls via mutex.
+#include "vk_ace_decoder_ext.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -19,8 +19,18 @@
 #include "vk_shaders.h"
 
 namespace {
-constexpr int kFrames = static_cast<int>(VK_ACE_DECODER_FRAMES), kFullT = kFrames * 4, kTileT = 272;
-constexpr VkDeviceSize kSideSpecBytes = 2ull * static_cast<VkDeviceSize>(kFullT) * 2048ull * 4ull;
+constexpr int kFrames128 = static_cast<int>(VK_ACE_DECODER_FRAMES);
+constexpr int kTileT128 = 272;
+constexpr int kFrames256 = static_cast<int>(VK_ACE_DECODER_FRAMES_256);
+constexpr int kTileT256 = 288;
+constexpr std::array<int, 2> kStarts128 = {0, 240};
+constexpr std::array<int, 2> kKeepsL128 = {0, 16};
+constexpr std::array<int, 2> kKeepsR128 = {256, 272};
+constexpr std::array<int, 2> kDstRows128 = {0, 256};
+constexpr std::array<int, 4> kStarts256 = {0, 256, 512, 736};
+constexpr std::array<int, 4> kKeepsL256 = {0, 16, 16, 48};
+constexpr std::array<int, 4> kKeepsR256 = {272, 272, 272, 288};
+constexpr std::array<int, 4> kDstRows256 = {0, 272, 528, 784};
 
 inline VkDeviceSize align256(VkDeviceSize n) noexcept { return (n + 255ull) & ~255ull; }
 
@@ -153,7 +163,7 @@ struct VkCtx {
     std::vector<VkDeviceMemory> arena_mems;
     std::vector<Pipe> pipes;
 
-    void init(uint64_t req_bytes) {
+    void init(uint64_t req_bytes, uint32_t min_wg_y = kMinWorkGroupCountY) {
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO}; app.apiVersion = VK_API_VERSION_1_2;
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ici.pApplicationInfo = &app;
         VkInstance tmp_inst = VK_NULL_HANDLE; ck(vkCreateInstance(&ici, nullptr, &tmp_inst), "CreateInstance"); inst = tmp_inst;
@@ -196,7 +206,13 @@ struct VkCtx {
                 snap.subgroup_size = sg_props.subgroupSize;
             }
             std::string reason;
-            if (check_vk_decoder_caps(snap, req_bytes, &reason)) { pd = pds[i]; qf = qfam; selected_caps = snap; ok = true; break; }
+            if (check_vk_decoder_caps(snap, req_bytes, &reason)) {
+                if (snap.max_compute_work_group_count[1] >= min_wg_y) {
+                    pd = pds[i]; qf = qfam; selected_caps = snap; ok = true; break;
+                }
+                reason = "maxComputeWorkGroupCount[1] (" + std::to_string(snap.max_compute_work_group_count[1]) +
+                         ") < " + std::to_string(min_wg_y);
+            }
             rejections += "\n  - GPU[" + std::to_string(i) + "] " + props.deviceName + ": " + reason;
         }
         if (!ok) throw std::runtime_error("No Vulkan physical device meets ACE decoder requirements:" + rejections);
@@ -373,6 +389,7 @@ struct VkCtx {
 struct VkAceDecoderHandle {
     std::mutex mu;
     bool poisoned = false;
+    bool supports_256 = false;
     VkCtx vk;
     VkKernelPlan plan{};
     std::unordered_map<std::string, BufSlice> W;
@@ -382,20 +399,33 @@ struct VkAceDecoderHandle {
     Buf b_lat_f32{}, b_lat_f16{}, b_bn_a{}, b_bn_b{}, b_bn_sc{}, b_left{}, b_right{}, b_b2{}, b_ping{}, b_pong{}, b_sc{}, b_spec{};
     Buf b_wino_w{}, b_act{};
     VkDeviceSize wino_c1_out_offset = 0;
+    VkDeviceSize max_wino_c1_out_bytes = kAceMaxWinoC1OutBytes;
     VkCommandBuffer cb = VK_NULL_HANDLE;
 
     void init(const uint8_t* blob, size_t blob_bytes, int32_t mode) {
         uint64_t max_tensor = 0; std::vector<AcedecTocEntry> toc; std::string err;
         if (!parse_toc_memory(blob, blob_bytes, &toc, &max_tensor, &err)) throw std::runtime_error("Weight validation failed: " + err);
-        const VkDeviceSize max_wino_ping_pong = ace_ping_pong_bytes(true, kDefaultWinoScratchBytes);
-        vk.init(std::max<uint64_t>(max_wino_ping_pong, max_tensor));
+        const VkDeviceSize max_wino_pp_256 = ace_ping_pong_bytes(true, kAceWinoScratchBytes256, true);
+        const VkDeviceSize max_wino_pp_128 = ace_ping_pong_bytes(true, kDefaultWinoScratchBytes, false);
+        try {
+            vk.init(std::max<uint64_t>(max_wino_pp_256, max_tensor), kMinWorkGroupCountY256);
+            supports_256 = true;
+        } catch (...) {
+            vk.destroy();
+            vk.init(std::max<uint64_t>(max_wino_pp_128, max_tensor), kMinWorkGroupCountY);
+            supports_256 = false;
+        }
         plan = select_vk_kernel_plan(vk.selected_caps, mode, std::getenv("BELLBIRD_VK_KERNEL_PROFILE"));
         std::string plan_err;
         if (!validate_vk_kernel_plan(plan, vk.selected_caps.max_storage_buffer_range, &plan_err)) {
             plan = make_portable_direct_plan();
         }
-        const VkDeviceSize ping_pong_bytes = ace_ping_pong_bytes(plan.uses_winograd(), plan.wino_scratch_bytes);
-        wino_c1_out_offset = plan.uses_winograd() ? vk_align256_u64(plan.wino_scratch_bytes) : 0u;
+        const VkDeviceSize arena_wino_scratch = supports_256
+            ? std::max<VkDeviceSize>(kAceWinoScratchBytes256, plan.wino_scratch_bytes)
+            : plan.wino_scratch_bytes;
+        max_wino_c1_out_bytes = supports_256 ? kAceMaxWinoC1OutBytes256 : kAceMaxWinoC1OutBytes;
+        const VkDeviceSize ping_pong_bytes = ace_ping_pong_bytes(plan.uses_winograd(), arena_wino_scratch, supports_256);
+        wino_c1_out_offset = plan.uses_winograd() ? vk_align256_u64(arena_wino_scratch) : 0u;
         Buf w_buf = vk.create_buf(static_cast<VkDeviceSize>(blob_bytes), true);
         std::memcpy(w_buf.mapped, blob, blob_bytes);
         for (const auto& e : toc) W[e.name] = {w_buf.buf, e.offset, e.bytes};
@@ -458,8 +488,14 @@ struct VkAceDecoderHandle {
                 Act_pair[i] = {b_act.buf, act_off[i], act_sz[i]};
             }
         }
-        b_lat_f32 = vk.create_buf(kFrames * 128 * 4, true); b_lat_f16 = vk.create_buf(kFrames * 128 * 2, true);
-        const auto arena_reqs = make_ace_decoder_arena_reqs(ping_pong_bytes);
+        const int max_frames = supports_256 ? kFrames256 : kFrames128;
+        const VkDeviceSize max_spec_bytes =
+            2ull * 2ull * static_cast<VkDeviceSize>(max_frames * 4) * 2048ull * 4ull;
+        b_lat_f32 = vk.create_buf(static_cast<VkDeviceSize>(max_frames) * 128ull * 4ull, true);
+        b_lat_f16 = vk.create_buf(static_cast<VkDeviceSize>(max_frames) * 128ull * 2ull, true);
+        std::memset(b_lat_f32.mapped, 0, static_cast<size_t>(b_lat_f32.size));
+        std::memset(b_lat_f16.mapped, 0, static_cast<size_t>(b_lat_f16.size));
+        const auto arena_reqs = make_ace_decoder_arena_reqs(ping_pong_bytes, supports_256);
         const auto arena_bufs = vk.create_aliased_buffers(arena_reqs);
         b_left  = arena_bufs[0];
         b_right = arena_bufs[1];
@@ -470,7 +506,8 @@ struct VkAceDecoderHandle {
         b_sc    = arena_bufs[6];
         b_ping  = arena_bufs[7];
         b_pong  = arena_bufs[8];
-        b_spec = vk.create_buf(2ull * kSideSpecBytes, true);
+        b_spec = vk.create_buf(max_spec_bytes, true);
+        std::memset(b_spec.mapped, 0, static_cast<size_t>(b_spec.size));
         VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         cbai.commandPool = vk.cmd_pool; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
         ck(vkAllocateCommandBuffers(vk.dev, &cbai, &cb), "AllocCB");
@@ -520,7 +557,7 @@ struct VkAceDecoderHandle {
         const int ci4 = ci / 4, co4 = co / 4, cup4 = c_up / 4;
         const int H_pairs = H / 2, W_pairs = W_dim / 2;
         const int W_up = W_dim + 1, V_w = W_up + 1, W_out = W_dim * sf;
-        const BufSlice c1_out = {scratch_a.buf, wino_c1_out_offset, kAceMaxWinoC1OutBytes};
+        const BufSlice c1_out = {scratch_a.buf, wino_c1_out_offset, max_wino_c1_out_bytes};
 
         // 1. Fast 1x1 shortcut GEMM (batch=1): x_in -> b_sc
         {
@@ -596,38 +633,50 @@ struct VkAceDecoderHandle {
         if (r_dp != VK_SUCCESS || r_cb != VK_SUCCESS) poisoned = true;
     }
 
-    void decode(const float* latents, float* spectrum_out) {
-        std::memcpy(b_lat_f32.mapped, latents, VK_ACE_DECODER_LATENT_FLOATS * sizeof(float));
+    void decode_impl(
+        int frames,
+        int tile_t,
+        const int* starts,
+        const int* keeps_l,
+        const int* keeps_r,
+        const int* dst_rows,
+        size_t n_tiles,
+        const float* latents,
+        float* spectrum_out
+    ) {
+        const int full_t = frames * 4;
+        const size_t lat_floats = static_cast<size_t>(frames) * 128u;
+        const VkDeviceSize side_spec_bytes = 2ull * static_cast<VkDeviceSize>(full_t) * 2048ull * 4ull;
+        std::memcpy(b_lat_f32.mapped, latents, lat_floats * sizeof(float));
         uint16_t* lf16 = reinterpret_cast<uint16_t*>(b_lat_f16.mapped);
-        for (size_t i = 0; i < VK_ACE_DECODER_LATENT_FLOATS; ++i) lf16[i] = f32_to_f16(latents[i]);
-        const std::array<int, 2> starts = {0, 240}, keeps_l = {0, 16}, keeps_r = {256, 272}, dst_rows = {0, 256};
+        for (size_t i = 0; i < lat_floats; ++i) lf16[i] = f32_to_f16(latents[i]);
         const VkDeviceSize row_b2_bytes = 32ull * 512ull * 2ull;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         ck(vkBeginCommandBuffer(cb, &bi), "BeginPre");
-        run_conv(p_conv_fp32, whole(b_lat_f16), W.at("bottleneck.shortcut.weight"), W.at("bottleneck.shortcut.bias"), whole(b_bn_sc), whole(b_bn_sc), kFrames, 128, 1, kFrames, 8192, 1, 1, 1);
-        int pc_sn0[3] = {kFrames, 128, 0}, pc_sn1[3] = {kFrames, 8192, 1}, pc_u0[3] = {kFrames, 0, 0}, pc_u1[3] = {kFrames * 8, 0, 1};
-        vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_lat_f16), W.at("bottleneck.act.alpha"), W.at("bottleneck.act.inverse_beta"), whole(b_bn_a)}, pc_sn0, sizeof(pc_sn0), 2, (kFrames + 3) / 4, 1);
-        run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv1.weight"), W.at("bottleneck.conv1.bias"), whole(b_bn_sc), whole(b_bn_b), kFrames, 128, 1, kFrames, 8192, 1, 1, 1);
-        vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_bn_b), W.at("bottleneck.act2.alpha"), W.at("bottleneck.act2.inverse_beta"), whole(b_bn_a)}, pc_sn1, sizeof(pc_sn1), 128, (kFrames + 3) / 4, 1);
-        run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv2.weight"), W.at("bottleneck.conv2.bias"), whole(b_bn_sc), whole(b_bn_b), kFrames, 8192, 1, kFrames, 8192, 1, 1, 3);
-        vk.dispatch(cb, p_util, {whole(b_bn_b), whole(b_ping), whole(b_ping)}, pc_u0, sizeof(pc_u0), 16, (kFrames * 8 + 3) / 4, 1);
-        run_block(0, p_conv_fp32, whole(b_ping), whole(b_ping), whole(b_pong), whole(b_pong), kFrames, 8);
-        vk.dispatch(cb, p_util, {whole(b_pong), whole(b_left), whole(b_right)}, pc_u1, sizeof(pc_u1), 16, (kFrames * 8 + 3) / 4, 1);
+        run_conv(p_conv_fp32, whole(b_lat_f16), W.at("bottleneck.shortcut.weight"), W.at("bottleneck.shortcut.bias"), whole(b_bn_sc), whole(b_bn_sc), frames, 128, 1, frames, 8192, 1, 1, 1);
+        int pc_sn0[3] = {frames, 128, 0}, pc_sn1[3] = {frames, 8192, 1}, pc_u0[3] = {frames, 0, 0}, pc_u1[3] = {frames * 8, 0, 1};
+        vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_lat_f16), W.at("bottleneck.act.alpha"), W.at("bottleneck.act.inverse_beta"), whole(b_bn_a)}, pc_sn0, sizeof(pc_sn0), 2, static_cast<uint32_t>((frames + 3) / 4), 1);
+        run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv1.weight"), W.at("bottleneck.conv1.bias"), whole(b_bn_sc), whole(b_bn_b), frames, 128, 1, frames, 8192, 1, 1, 1);
+        vk.dispatch(cb, p_snake_lin, {whole(b_lat_f32), whole(b_bn_b), W.at("bottleneck.act2.alpha"), W.at("bottleneck.act2.inverse_beta"), whole(b_bn_a)}, pc_sn1, sizeof(pc_sn1), 128, static_cast<uint32_t>((frames + 3) / 4), 1);
+        run_conv(p_conv_fp32, whole(b_bn_a), W.at("bottleneck.conv2.weight"), W.at("bottleneck.conv2.bias"), whole(b_bn_sc), whole(b_bn_b), frames, 8192, 1, frames, 8192, 1, 1, 3);
+        vk.dispatch(cb, p_util, {whole(b_bn_b), whole(b_ping), whole(b_ping)}, pc_u0, sizeof(pc_u0), 16, static_cast<uint32_t>((frames * 8 + 3) / 4), 1);
+        run_block(0, p_conv_fp32, whole(b_ping), whole(b_ping), whole(b_pong), whole(b_pong), frames, 8);
+        vk.dispatch(cb, p_util, {whole(b_pong), whole(b_left), whole(b_right)}, pc_u1, sizeof(pc_u1), 16, static_cast<uint32_t>((frames * 8 + 3) / 4), 1);
         flush_cb();
         for (int side = 0; side < 2; ++side) {
             ck(vkBeginCommandBuffer(cb, &bi), "BeginB12");
-            run_block(1, p_conv_fp32, (side == 0) ? whole(b_left) : whole(b_right), whole(b_ping), whole(b_pong), whole(b_pong), kFrames, 8);
-            run_block(2, p_conv_fp32, whole(b_pong), whole(b_pong), whole(b_ping), whole(b_b2), kFrames * 2, 16);
-            BufSlice side_spec = {b_spec.buf, static_cast<VkDeviceSize>(side) * kSideSpecBytes, kSideSpecBytes};
-            for (int ti = 0; ti < 2; ++ti) {
+            run_block(1, p_conv_fp32, (side == 0) ? whole(b_left) : whole(b_right), whole(b_ping), whole(b_pong), whole(b_pong), frames, 8);
+            run_block(2, p_conv_fp32, whole(b_pong), whole(b_pong), whole(b_ping), whole(b_b2), frames * 2, 16);
+            BufSlice side_spec = {b_spec.buf, static_cast<VkDeviceSize>(side) * side_spec_bytes, side_spec_bytes};
+            for (size_t ti = 0; ti < n_tiles; ++ti) {
                 if (ti > 0) ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
-                BufSlice b2_slice = {b_b2.buf, static_cast<VkDeviceSize>(starts[ti]) * row_b2_bytes, static_cast<VkDeviceSize>(kTileT) * row_b2_bytes};
+                BufSlice b2_slice = {b_b2.buf, static_cast<VkDeviceSize>(starts[ti]) * row_b2_bytes, static_cast<VkDeviceSize>(tile_t) * row_b2_bytes};
                 BufSlice cur = b2_slice;
                 bool cur_is_pong = false;
                 if (plan.block_uses_winograd(3)) {
-                    run_block_wino(3, cur, whole(b_ping), whole(b_pong), whole(b_pong), kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
+                    run_block_wino(3, cur, whole(b_ping), whole(b_pong), whole(b_pong), tile_t, static_cast<int>(kAcedecBlocks[3].f_in));
                 } else {
-                    run_block(3, p_conv_main, cur, whole(b_ping), whole(b_pong), whole(b_pong), kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
+                    run_block(3, p_conv_main, cur, whole(b_ping), whole(b_pong), whole(b_pong), tile_t, static_cast<int>(kAcedecBlocks[3].f_in));
                 }
                 cur = whole(b_pong);
                 cur_is_pong = true;
@@ -636,25 +685,96 @@ struct VkAceDecoderHandle {
                     const BufSlice scratch_a = cur_is_pong ? whole(b_pong) : whole(b_ping);
                     const BufSlice scratch_b = cur_is_pong ? whole(b_ping) : whole(b_pong);
                     if (plan.block_uses_winograd(idx)) {
-                        run_block_wino(idx, cur, scratch_a, scratch_b, scratch_b, kTileT, w_dim);
+                        run_block_wino(idx, cur, scratch_a, scratch_b, scratch_b, tile_t, w_dim);
                     } else {
-                        run_block(idx, p_conv_main, cur, scratch_a, scratch_b, scratch_b, kTileT, w_dim);
+                        run_block(idx, p_conv_main, cur, scratch_a, scratch_b, scratch_b, tile_t, w_dim);
                     }
                     cur = scratch_b;
                     cur_is_pong = !cur_is_pong;
                 }
-                int pc7[6] = {kTileT, 2048, keeps_l[ti], keeps_r[ti], dst_rows[ti], kFullT};
+                int pc7[6] = {tile_t, 2048, keeps_l[ti], keeps_r[ti], dst_rows[ti], full_t};
                 vk.dispatch(cb, p_out7, {cur, W.at("output.weight"), W.at("output.bias"), side_spec}, pc7, sizeof(pc7), 128u, static_cast<uint32_t>((keeps_r[ti] - keeps_l[ti] + 7) / 8), 1);
-                if (side == 1 && ti == 1) {
+                if (side == 1 && ti + 1 == n_tiles) {
                     VkMemoryBarrier hm{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; hm.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; hm.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
                     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hm, 0, nullptr, 0, nullptr);
                 }
                 flush_cb();
             }
         }
-        std::memcpy(spectrum_out, b_spec.mapped, static_cast<size_t>(2ull * kSideSpecBytes));
+        std::memcpy(spectrum_out, b_spec.mapped, static_cast<size_t>(2ull * side_spec_bytes));
+    }
+
+    void decode_128(const float* latents, float* spectrum_out) {
+        decode_impl(kFrames128, kTileT128, kStarts128.data(), kKeepsL128.data(), kKeepsR128.data(), kDstRows128.data(), kStarts128.size(), latents, spectrum_out);
+    }
+
+    void decode_256(const float* latents, float* spectrum_out) {
+        decode_impl(kFrames256, kTileT256, kStarts256.data(), kKeepsL256.data(), kKeepsR256.data(), kDstRows256.data(), kStarts256.size(), latents, spectrum_out);
     }
 };
+
+static int32_t decode_entry(
+    VkAceDecoderHandle* handle,
+    const float* latents,
+    size_t latent_floats,
+    float* spectrum_out,
+    size_t spectrum_floats,
+    bool is_256,
+    char* err_buf,
+    size_t err_cap
+) {
+    const size_t exp_lat = is_256 ? VK_ACE_DECODER_LATENT_FLOATS_256 : VK_ACE_DECODER_LATENT_FLOATS;
+    const size_t exp_spec = is_256 ? VK_ACE_DECODER_SPEC_FLOATS_256 : VK_ACE_DECODER_SPEC_FLOATS;
+    try {
+        if (!handle || !latents || !spectrum_out) {
+            set_err(err_buf, err_cap, is_256 ? "null argument passed to vk_ace_decoder_decode_256" : "null argument passed to vk_ace_decoder_decode_128");
+            return VK_ACE_ERR_INVALID;
+        }
+        if (latent_floats != exp_lat) {
+            set_err(err_buf, err_cap, is_256 ? "latent_floats must equal 32768 (256x128)" : "latent_floats must equal 16384 (128x128)");
+            return VK_ACE_ERR_INVALID;
+        }
+        if (spectrum_floats != exp_spec) {
+            set_err(err_buf, err_cap, is_256 ? "spectrum_floats must equal 8388608 (2x2x1024x2048)" : "spectrum_floats must equal 4194304 (2x2x512x2048)");
+            return VK_ACE_ERR_INVALID;
+        }
+        for (size_t i = 0; i < latent_floats; ++i) {
+            if (!std::isfinite(latents[i])) {
+                set_err(err_buf, err_cap, "non-finite value in latents input");
+                return VK_ACE_ERR_INVALID;
+            }
+        }
+        std::lock_guard<std::mutex> lock(handle->mu);
+        if (handle->poisoned) {
+            set_err(err_buf, err_cap, "decoder handle is poisoned after prior Vulkan failure");
+            return VK_ACE_ERR_RUNTIME;
+        }
+        if (is_256 && !handle->supports_256) {
+            set_err(err_buf, err_cap, "device does not meet 256-frame Vulkan decoder requirements");
+            return VK_ACE_ERR_UNSUP;
+        }
+        try {
+            if (is_256) {
+                handle->decode_256(latents, spectrum_out);
+            } else {
+                handle->decode_128(latents, spectrum_out);
+            }
+        } catch (...) {
+            handle->recover_after_failure();
+            throw;
+        }
+        set_err(err_buf, err_cap, "");
+        return VK_ACE_OK;
+    } catch (const std::exception& e) {
+        set_err(err_buf, err_cap, e.what());
+        return VK_ACE_ERR_RUNTIME;
+    } catch (...) {
+        set_err(err_buf, err_cap,
+                is_256 ? "unknown exception in vk_ace_decoder_decode_256"
+                       : "unknown exception in vk_ace_decoder_decode_128");
+        return VK_ACE_ERR_RUNTIME;
+    }
+}
 
 extern "C" uint32_t vk_ace_decoder_abi_version(void) { return VK_ACE_DECODER_ABI_VERSION; }
 
@@ -670,23 +790,11 @@ extern "C" VkAceDecoderHandle* vk_ace_decoder_open_memory(const uint8_t* blob, s
 }
 
 extern "C" int32_t vk_ace_decoder_decode_128(VkAceDecoderHandle* handle, const float* latents, size_t latent_floats, float* spectrum_out, size_t spectrum_floats, char* err_buf, size_t err_cap) {
-    try {
-        if (!handle || !latents || !spectrum_out) { set_err(err_buf, err_cap, "null argument passed to vk_ace_decoder_decode_128"); return VK_ACE_ERR_INVALID; }
-        if (latent_floats != VK_ACE_DECODER_LATENT_FLOATS) { set_err(err_buf, err_cap, "latent_floats must equal 16384 (128x128)"); return VK_ACE_ERR_INVALID; }
-        if (spectrum_floats != VK_ACE_DECODER_SPEC_FLOATS) { set_err(err_buf, err_cap, "spectrum_floats must equal 4194304 (2x2x512x2048)"); return VK_ACE_ERR_INVALID; }
-        for (size_t i = 0; i < latent_floats; ++i)
-            if (!std::isfinite(latents[i])) { set_err(err_buf, err_cap, "non-finite value in latents input"); return VK_ACE_ERR_INVALID; }
-        std::lock_guard<std::mutex> lock(handle->mu);
-        if (handle->poisoned) { set_err(err_buf, err_cap, "decoder handle is poisoned after prior Vulkan failure"); return VK_ACE_ERR_RUNTIME; }
-        try {
-            handle->decode(latents, spectrum_out);
-        } catch (...) {
-            handle->recover_after_failure();
-            throw;
-        }
-        set_err(err_buf, err_cap, ""); return VK_ACE_OK;
-    } catch (const std::exception& e) { set_err(err_buf, err_cap, e.what()); return VK_ACE_ERR_RUNTIME; }
-    catch (...) { set_err(err_buf, err_cap, "unknown exception in vk_ace_decoder_decode_128"); return VK_ACE_ERR_RUNTIME; }
+    return decode_entry(handle, latents, latent_floats, spectrum_out, spectrum_floats, false, err_buf, err_cap);
+}
+
+extern "C" int32_t vk_ace_decoder_decode_256(VkAceDecoderHandle* handle, const float* latents, size_t latent_floats, float* spectrum_out, size_t spectrum_floats, char* err_buf, size_t err_cap) {
+    return decode_entry(handle, latents, latent_floats, spectrum_out, spectrum_floats, true, err_buf, err_cap);
 }
 
 extern "C" void vk_ace_decoder_close(VkAceDecoderHandle* handle) {

@@ -248,13 +248,29 @@ internal class StreamingStartGate(
     private val hasRollingReference: Boolean = false,
     private val singleWindowMaxMs: Long = DEFAULT_SINGLE_WINDOW_MAX_MS,
     private val streamStartMs: Long = 0L,
+    private val decoderChunkFrames: Int = DECODER_CHUNK_FRAMES,
+    private val autoDetectChunk256: Boolean = false,
 ) {
     private class MultiWindowSchedule(
         val totalFrames: Int,
         val windowCount: Int,
+        val windowEnds: IntArray,
         val blockUnlockWin: IntArray,
         val blockAudioAfterMs: DoubleArray,
     )
+
+    private var activeChunkFrames: Int = when {
+        autoDetectChunk256 -> 0 // undecided until explicit flag or first burst confirms 128f vs 256f
+        decoderChunkFrames == DECODER_CHUNK_FRAMES_256 -> DECODER_CHUNK_FRAMES_256
+        else -> DECODER_CHUNK_FRAMES
+    }
+    private var decoderModeExplicit: Boolean = !autoDetectChunk256
+    private var probeStartMs: Long = 0L
+    private var probeAudioMs: Long = 0L
+    private var npuReleasedAtMs: Long = 0L
+    private var chunk0StartMs: Long = 0L
+    private var lastPreUnlockObservedMs: Long = 0L
+    private var sawPostUnlockProgress: Boolean = false
 
     private var opened = false
     private var firstBlockLatched = false
@@ -263,6 +279,21 @@ internal class StreamingStartGate(
     private var initialRawBlockMsLatched = false
     private var initialRawBlockMs = 0.0
     @Volatile private var npuActiveStartMs: Long = 0L
+
+    private val is256Mode: Boolean
+        get() = activeChunkFrames == DECODER_CHUNK_FRAMES_256
+    private val effChunkFrames: Int
+        get() = if (is256Mode) DECODER_CHUNK_FRAMES_256 else DECODER_CHUNK_FRAMES
+    private val effStrideFrames: Int
+        get() = if (is256Mode) DECODER_STRIDE_FRAMES_256 else DECODER_STRIDE_FRAMES
+    private val effFirstBlockAudioMs: Double
+        get() = if (is256Mode) FIRST_BLOCK_AUDIO_MS_256 else FIRST_BLOCK_AUDIO_MS
+    private val effStrideAudioMs: Double
+        get() = if (is256Mode) STRIDE_AUDIO_MS_256 else STRIDE_AUDIO_MS
+    private val effFirstBlockLatchMs: Long
+        get() = if (is256Mode) FIRST_BLOCK_LATCH_MS_256 else FIRST_BLOCK_LATCH_MS
+    private val effPostFirstMeasureMinMs: Long
+        get() = if (is256Mode) POST_FIRST_MEASURE_MIN_MS_256 else POST_FIRST_MEASURE_MIN_MS
 
     // Exact multi-window block observer preventing cross-window NPU idle gaps
     // from polluting GPU block decode rate while catching real same-window
@@ -286,6 +317,57 @@ internal class StreamingStartGate(
         }
     }
 
+    /** Explicitly sets the native decoder chunk mode (from `BELLBIRD_MUSIC_FLAG_DECODER_256`). */
+    fun onDecoderChunkMode(is256: Boolean) {
+        if (firstBlockLatched) return
+        val target = if (is256) DECODER_CHUNK_FRAMES_256 else DECODER_CHUNK_FRAMES
+        if (!decoderModeExplicit || activeChunkFrames != target) {
+            decoderModeExplicit = true
+            activeChunkFrames = target
+            schedule = null
+            probeStartMs = 0L
+            probeAudioMs = 0L
+        }
+    }
+
+    /** Records an observed timestamp when chunk 0 decode actually began (window 1 ready). */
+    fun onChunk0DecodeStarted(startedAtMs: Long) {
+        if (chunk0StartMs <= 0L && startedAtMs > 0L) {
+            chunk0StartMs = startedAtMs
+        }
+    }
+
+    /**
+     * Observes native progress snapshots to latch active LM start and, for 256f multi-window
+     * streams, record the latest confirmed pre-unlock poll timestamp (`lastPreUnlockObservedMs`)
+     * strictly BEFORE window `firstWinIdx` completes so `lastPreUnlockObservedMs <= trueGpuStart`
+     * is a guaranteed conservative lower bound even under delayed polling.
+     */
+    fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long = 0L) {
+        if (isLmActiveProgress(stageCode, stageCurrent)) {
+            onNpuActive(nowMs)
+        }
+        if (is256Mode && !sawPostUnlockProgress && npuReleasedAtMs <= 0L && nowMs > 0L && estimatedDurationMs > 0L) {
+            val sched = ensureSchedule() ?: return
+            val firstWinIdx = sched.blockUnlockWin.firstOrNull() ?: return
+            val triggerFrames = sched.windowEnds[firstWinIdx]
+            val isPostUnlock = (stageCode == 1L && stageCurrent > triggerFrames) ||
+                (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
+                    stageCurrent * sched.windowCount >= stageTotal * (firstWinIdx + 1)) ||
+                stageCode >= 3L
+            if (isPostUnlock) {
+                sawPostUnlockProgress = true
+            } else {
+                val isConfirmedPreUnlock = (stageCode == 1L && stageCurrent <= triggerFrames) ||
+                    (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
+                        stageCurrent * sched.windowCount < stageTotal * (firstWinIdx + 1))
+                if (isConfirmedPreUnlock && nowMs > lastPreUnlockObservedMs) {
+                    lastPreUnlockObservedMs = nowMs
+                }
+            }
+        }
+    }
+
     private fun ensureSchedule(): MultiWindowSchedule? {
         schedule?.let { return it }
         if (estimatedDurationMs <= 0L) return null
@@ -296,6 +378,7 @@ internal class StreamingStartGate(
         // end_1 = min(256, totalFrames), end_w = min(end_{w-1} - 32 + 256, totalFrames),
         // finalized_w = if (isFinal) totalFrames else end_w - 16.
         val windowFinalized = ArrayList<Int>()
+        val windowEnds = ArrayList<Int>()
         var end = 0
         var w = 0
         while (end < totalFrames) {
@@ -305,14 +388,21 @@ internal class StreamingStartGate(
                 minOf(end - WINDOW_OVERLAP + WINDOW_FRAMES, totalFrames)
             }
             val isFinal = (end == totalFrames)
+            windowEnds.add(end)
             windowFinalized.add(if (isFinal) totalFrames else (end - WINDOW_LOCK_MARGIN).coerceAtLeast(0))
             w++
         }
 
-        // Exact discrete StreamingLatentDecoder blocks (audio.rs:156-160):
-        // block k >= 0 needs 128 + k * 96 finalized frames and delivers
-        // min(estimatedDurationMs, 4_160L + k * 3_840L); final padded block
-        // unlocks on the final window and delivers estimatedDurationMs.
+        // Exact discrete StreamingLatentDecoder blocks (audio.rs):
+        // - 128f/stride-96: block k >= 0 needs 128 + k*96 finalized frames and delivers
+        //   min(estimatedDurationMs, 4_160 + k*3_840).
+        // - 256f/stride-224: block k >= 0 needs 256 + k*224 finalized frames and delivers
+        //   min(estimatedDurationMs, 9_280 + k*8_960).
+        // Final padded block unlocks on the final window and delivers estimatedDurationMs.
+        val chunkFrames = effChunkFrames
+        val strideFrames = effStrideFrames
+        val firstAudioMs = effFirstBlockAudioMs
+        val strideAudioMs = effStrideAudioMs
         val targetDurationMs = estimatedDurationMs.toDouble()
         val allWindowsDoneIdx = windowFinalized.lastIndex
         val unlockWins = ArrayList<Int>()
@@ -322,9 +412,9 @@ internal class StreamingStartGate(
         while (prevAudio < targetDurationMs) {
             val nonFinalAudioMs = minOf(
                 targetDurationMs,
-                FIRST_BLOCK_AUDIO_MS + blockIdx * STRIDE_AUDIO_MS,
+                firstAudioMs + blockIdx * strideAudioMs,
             )
-            val needFrames = DECODER_CHUNK_FRAMES + blockIdx * DECODER_STRIDE_FRAMES
+            val needFrames = chunkFrames + blockIdx * strideFrames
             val unlockWinIdx = windowFinalized.indexOfFirst { it >= needFrames }
             val isFinalBlock = unlockWinIdx < 0 || needFrames >= totalFrames
             val blockAudioAfterMs = if (isFinalBlock) targetDurationMs else nonFinalAudioMs
@@ -338,6 +428,7 @@ internal class StreamingStartGate(
         return MultiWindowSchedule(
             totalFrames = totalFrames,
             windowCount = windowFinalized.size,
+            windowEnds = windowEnds.toIntArray(),
             blockUnlockWin = unlockWins.toIntArray(),
             blockAudioAfterMs = audioAfter.toDoubleArray(),
         ).also { schedule = it }
@@ -402,8 +493,13 @@ internal class StreamingStartGate(
         appendedTotalMs: Long,
         eof: Boolean,
         npuReleased: Boolean = true,
+        npuReleasedAtMs: Long = 0L,
     ): Boolean {
         if (opened) return false
+
+        if (npuReleased && this.npuReleasedAtMs <= 0L) {
+            this.npuReleasedAtMs = if (npuReleasedAtMs > 0L) npuReleasedAtMs else readEndMs
+        }
 
         if (eof && appendedTotalMs > 0L) {
             opened = true
@@ -416,27 +512,77 @@ internal class StreamingStartGate(
             return false
         }
 
-        if (!firstBlockLatched) {
+        // Fallback auto-detection when explicit onDecoderChunkMode has not been signaled:
+        // - If audio reaches >= 9,000 ms -> 256f/stride-224.
+        // - Never lock into 128f on a small scheduler hiccup (e.g. 201 ms); require either a
+        //   full discrete stride jump (>= 3,800 ms) or a genuine GPU-scale gap (>= 1,500 ms).
+        if (!decoderModeExplicit && activeChunkFrames == 0) {
+            if (appendedTotalMs >= FIRST_BLOCK_LATCH_MS_256) {
+                activeChunkFrames = DECODER_CHUNK_FRAMES_256
+                schedule = null
+                firstBlockLatched = true
+                firstBlockEndMs = if (probeStartMs > 0L && readEndMs - probeStartMs <= SAME_BURST_MS) {
+                    probeStartMs
+                } else {
+                    readEndMs
+                }
+                firstBlockAudioMs = appendedTotalMs
+                observeMultiWindowBlocks(firstBlockEndMs, appendedTotalMs)
+                return evaluate256FirstBlockAfterNpuRelease(appendedTotalMs)
+            }
             if (appendedTotalMs >= FIRST_BLOCK_LATCH_MS) {
+                if (probeStartMs <= 0L) {
+                    probeStartMs = readEndMs
+                    probeAudioMs = appendedTotalMs
+                    return false
+                }
+                val sliceDeltaMs = appendedTotalMs - probeAudioMs
+                val gapMs = readEndMs - probeStartMs
+                if (gapMs >= MIN_CONFIRM_128_GAP_MS || sliceDeltaMs >= POST_FIRST_MEASURE_MIN_MS) {
+                    activeChunkFrames = DECODER_CHUNK_FRAMES
+                    schedule = null
+                    firstBlockLatched = true
+                    firstBlockEndMs = probeStartMs
+                    firstBlockAudioMs = probeAudioMs
+                    observeMultiWindowBlocks(probeStartMs, probeAudioMs)
+                    // Fall through to evaluate this confirmed 128f post-first sample.
+                } else {
+                    probeAudioMs = appendedTotalMs
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+
+        if (!firstBlockLatched) {
+            if (appendedTotalMs >= effFirstBlockLatchMs) {
                 firstBlockLatched = true
                 firstBlockEndMs = readEndMs
                 firstBlockAudioMs = appendedTotalMs
                 observeMultiWindowBlocks(readEndMs, appendedTotalMs)
+                if (is256Mode && npuReleased) {
+                    return evaluate256FirstBlockAfterNpuRelease(appendedTotalMs)
+                }
             }
             return false
         }
 
         val postFirstAudioMs = appendedTotalMs - firstBlockAudioMs
-        if (postFirstAudioMs < POST_FIRST_MEASURE_MIN_MS) {
+        if (postFirstAudioMs < effPostFirstMeasureMinMs) {
             // Observe any block boundaries crossed by tail slices (e.g. the 160 ms tail
             // completing the 4,160 ms first block) so same-window GPU deltas stay exact.
             observeMultiWindowBlocks(readEndMs, appendedTotalMs)
+            if (is256Mode && !initialRawBlockMsLatched && npuReleased) {
+                return evaluate256FirstBlockAfterNpuRelease(appendedTotalMs)
+            }
             return false
         }
 
+        val strideAudioMs = effStrideAudioMs
         val elapsedMs = (readEndMs - firstBlockEndMs).coerceAtLeast(0L)
         val decodeRtf = elapsedMs.toDouble() / postFirstAudioMs.toDouble()
-        val rawMeasuredBlockMs = decodeRtf * STRIDE_AUDIO_MS
+        val rawMeasuredBlockMs = decodeRtf * strideAudioMs
         if (!initialRawBlockMsLatched) {
             initialRawBlockMs = rawMeasuredBlockMs
             initialRawBlockMsLatched = true
@@ -444,8 +590,7 @@ internal class StreamingStartGate(
         observeMultiWindowBlocks(readEndMs, appendedTotalMs)
         val blockTimeMs = rawMeasuredBlockMs * DECODE_RTF_HEADROOM
         val requiredGpuBufferMs = if (estimatedDurationMs > 0L) {
-            val remMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L)
-            val remBlocks = if (remMs == 0L) 0 else ceil(remMs / STRIDE_AUDIO_MS).toInt()
+            val remBlocks = remainingBlockCount(appendedTotalMs, strideAudioMs)
             if (remBlocks == 0) {
                 0L
             } else if (decodeRtf <= FAST_DECODE_RTF_THRESHOLD) {
@@ -453,7 +598,7 @@ internal class StreamingStartGate(
             } else {
                 var maxDeficitMs = 0.0
                 for (k in 1..remBlocks) {
-                    val deficit = k * blockTimeMs - (k - 1) * STRIDE_AUDIO_MS
+                    val deficit = k * blockTimeMs - (k - 1) * strideAudioMs
                     if (deficit > maxDeficitMs) maxDeficitMs = deficit
                 }
                 ceil(maxDeficitMs).toLong() + SAFETY_MARGIN_MS
@@ -524,19 +669,78 @@ internal class StreamingStartGate(
         return false
     }
 
+    private fun remainingBlockCount(appendedTotalMs: Long, strideAudioMs: Double): Int {
+        if (is256Mode) {
+            val sched = ensureSchedule()
+            if (sched != null) {
+                return sched.blockAudioAfterMs.count { it > appendedTotalMs.toDouble() }
+            }
+        }
+        val remMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L)
+        return if (remMs == 0L) 0 else ceil(remMs / strideAudioMs).toInt()
+    }
+
+    /**
+     * For 256f/stride-224 streams, block 0 (9,280 ms) unlocks after window `firstWinIdx`
+     * (e.g. window 1 on 704f, or the final window on 257–480f clips). Once NPU releases,
+     * compute chunk 0's GPU decode duration strictly from an observed pre-unlock lower bound
+     * or chunk-0 start timestamp (never from `npuReleasedAtMs`, which may be observed late).
+     * If no valid start timestamp was observed, wait conservatively for block 1 (or EOF).
+     */
+    private fun evaluate256FirstBlockAfterNpuRelease(appendedTotalMs: Long): Boolean {
+        if (opened || !is256Mode || initialRawBlockMsLatched) return false
+        if (estimatedDurationMs <= 0L || npuReleasedAtMs <= 0L) {
+            return false
+        }
+        val observedStartMs = when {
+            chunk0StartMs > 0L -> chunk0StartMs
+            lastPreUnlockObservedMs > 0L -> lastPreUnlockObservedMs
+            else -> return false
+        }
+        if (firstBlockEndMs < observedStartMs) {
+            return false
+        }
+        val estBlock0Ms = (firstBlockEndMs - observedStartMs).toDouble()
+        val blockTimeMs = estBlock0Ms * DECODE_RTF_HEADROOM
+        val remBlocks = remainingBlockCount(appendedTotalMs, STRIDE_AUDIO_MS_256)
+        val requiredMs = if (remBlocks == 0) {
+            0L
+        } else {
+            var maxDeficitMs = 0.0
+            for (k in 1..remBlocks) {
+                val deficit = k * blockTimeMs - (k - 1) * STRIDE_AUDIO_MS_256
+                if (deficit > maxDeficitMs) maxDeficitMs = deficit
+            }
+            ceil(maxDeficitMs).toLong() + SAFETY_MARGIN_MS
+        }
+        if (appendedTotalMs >= requiredMs) {
+            opened = true
+            return true
+        }
+        return false
+    }
+
     companion object {
         const val DEFAULT_SINGLE_WINDOW_MAX_MS = 30_720L
         const val SINGLE_WINDOW_MAX_MS = DEFAULT_SINGLE_WINDOW_MAX_MS
         const val FIRST_BLOCK_LATCH_MS = 4_000L
         const val FIRST_BLOCK_AUDIO_MS = 4_160.0
         const val STRIDE_AUDIO_MS = 3_840.0
+        const val FIRST_BLOCK_LATCH_MS_256 = 9_000L
+        const val FIRST_BLOCK_AUDIO_MS_256 = 9_280.0
+        const val STRIDE_AUDIO_MS_256 = 8_960.0
+        const val SAME_BURST_MS = 200L
+        const val MIN_CONFIRM_128_GAP_MS = 1_500L
         const val FRAME_MS = 40.0
         const val WINDOW_FRAMES = 256
         const val WINDOW_OVERLAP = 32
         const val WINDOW_LOCK_MARGIN = 16
         const val DECODER_CHUNK_FRAMES = 128
         const val DECODER_STRIDE_FRAMES = 96
+        const val DECODER_CHUNK_FRAMES_256 = 256
+        const val DECODER_STRIDE_FRAMES_256 = 224
         const val POST_FIRST_MEASURE_MIN_MS = 3_800L
+        const val POST_FIRST_MEASURE_MIN_MS_256 = 8_900L
         const val FAST_DECODE_RTF_THRESHOLD = 0.85
         const val UNKNOWN_FAST_DECODE_RTF_THRESHOLD = 0.90
         const val DECODE_RTF_HEADROOM = 1.15
@@ -556,6 +760,8 @@ internal class StartGateCoordinator(
     singleWindowMaxMs: Long = StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS,
     streamStartMs: Long = 0L,
     private val nowMs: () -> Long = { 0L },
+    decoderChunkFrames: Int = StreamingStartGate.DECODER_CHUNK_FRAMES,
+    autoDetectChunk256: Boolean = false,
 ) {
     private val lock = Any()
     private val gate = StreamingStartGate(
@@ -563,9 +769,12 @@ internal class StartGateCoordinator(
         hasRollingReference = hasRollingReference,
         singleWindowMaxMs = singleWindowMaxMs,
         streamStartMs = streamStartMs,
+        decoderChunkFrames = decoderChunkFrames,
+        autoDetectChunk256 = autoDetectChunk256,
     )
     private var opened = false
     private var npuReleasedLatched = false
+    private var npuReleasedAtMs = 0L
     private var lastReadStartMs = 0L
     private var lastReadEndMs = 0L
     private var lastAppendedDurationMs = 0L
@@ -575,6 +784,18 @@ internal class StartGateCoordinator(
 
     fun onNpuActive(activeAtMs: Long) {
         synchronized(lock) { gate.onNpuActive(activeAtMs) }
+    }
+
+    fun onDecoderChunkMode(is256: Boolean) {
+        synchronized(lock) { gate.onDecoderChunkMode(is256) }
+    }
+
+    fun onChunk0DecodeStarted(startedAtMs: Long) {
+        synchronized(lock) { gate.onChunk0DecodeStarted(startedAtMs) }
+    }
+
+    fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long = 0L) {
+        synchronized(lock) { gate.onProgress(stageCode, stageCurrent, nowMs, stageTotal) }
     }
 
     /** Records read timing/duration atomically without evaluating the gate. */
@@ -624,7 +845,11 @@ internal class StartGateCoordinator(
         fallbackReadEndMs: Long = nowMs(),
         onOpened: () -> Unit = {},
     ): Boolean = synchronized(lock) {
-        val readEnd = if (lastReadEndMs > 0L) lastReadEndMs else fallbackReadEndMs
+        val observedNow = if (fallbackReadEndMs > 0L) fallbackReadEndMs else nowMs()
+        if (npuReleased && npuReleasedAtMs <= 0L && observedNow > 0L) {
+            npuReleasedAtMs = observedNow
+        }
+        val readEnd = if (lastReadEndMs > 0L) lastReadEndMs else observedNow
         evaluateLocked(
             readStartMs = lastReadStartMs,
             readEndMs = readEnd,
@@ -641,7 +866,13 @@ internal class StartGateCoordinator(
         npuReleased: Boolean,
         onOpened: () -> Unit,
     ): Boolean {
-        if (npuReleased) npuReleasedLatched = true
+        if (npuReleased) {
+            npuReleasedLatched = true
+            if (npuReleasedAtMs <= 0L) {
+                val now = nowMs()
+                npuReleasedAtMs = if (now > 0L) now else readEndMs
+            }
+        }
         if (opened) return false
         val ok = gate.onReadResult(
             readStartMs = readStartMs,
@@ -649,6 +880,7 @@ internal class StartGateCoordinator(
             appendedTotalMs = lastAppendedDurationMs,
             eof = eof,
             npuReleased = npuReleasedLatched,
+            npuReleasedAtMs = npuReleasedAtMs,
         )
         if (ok) {
             opened = true
