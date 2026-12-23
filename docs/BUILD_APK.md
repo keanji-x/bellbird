@@ -28,7 +28,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 
 | Profile ID | Target Hardware | Offload Mode | Bundled Artifacts |
 | :--- | :--- | :--- | :--- |
-| `voxcpm2-core-qcom` | Supported Qualcomm native `W4A16` NPU tiers (`v73`/`v75`/`v79`/`v81`/`v85`) | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with Ed25519-signed `.bbpack` model archives |
+| `voxcpm2-core-qcom` | Supported Qualcomm native `W4A16` NPU tiers (`v73`/`v75`/`v79`/`v81`/`v85`) | Qualcomm Multi-Arch Core (defaults to `--mode core`, `--release-naming`) | Single `~35–65 MB` Qualcomm Core APK (`bellbird-<ver>-qcom-arm64.apk`): ABI v3 QNN plugin + `libvk_ace_decoder.so` + common QNN/ORT libs + present multi-arch Hexagon Stub/Skel pairs; zero `.qtts` / `.ctx.onnx`, pairs with Ed25519-signed `.bbpack` model archives |
 | `voxcpm2-npu-v79` (**default**) | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Full-NPU Slim (`slim_npu=true`, 5 subgraphs) | Slim `voxcpm2.qtts` (`~490 MiB`, keeps voice cloning, strips 1.41 GiB duplicate CPU weights) + compressed `v79` graphs + ABI v3 QNN plugin (`~1.72 GiB`) |
 | `voxcpm2-npu-v75` | Snapdragon 8 Gen 3 (`SM8650` / Hexagon `v75`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v75` graphs + ABI v3 QNN plugin |
 | `voxcpm2-npu-v81` | Snapdragon 8 Elite Gen 5 (`SM8850` / Hexagon `v81`) | Full-NPU Slim (`slim_npu=true`) | Slim `voxcpm2.qtts` + compressed `v81` graphs + ABI v3 QNN plugin |
@@ -37,7 +37,7 @@ build/profiles/<profile>.toml   (+ optional gitignored build/local.toml  + CLI o
 | `voxcpm2-litert-hybrid` (**experimental**) | MediaTek / Google Tensor / GPU (`litert:npu`) | LiteRT Hybrid (`LocDiT` + `LocEnc` `.tflite`) | Full `voxcpm2.qtts` + stateless `.tflite` subgraphs via ABI v3 LiteRT plugin |
 | `ming-npu-v79` | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | Full-NPU 20-subgraph HTP (`ming.dit`, `ming.feedback`, 6-stage AudioVAE, 6-stage prefill, 6-stage decode via `_ming_qnn.toml`) | `ming.qtts` + compressed `v79` Ming graphs (`--mode bbpack` emits slug `ming-sd8elite-v79` unless overridden) |
 | `ming-litert-npu` (**experimental**) | MediaTek Dimensity / Google Pixel Tensor (`litert:npu`) | Full-NPU 20 stateless LiteRT `.tflite` subgraphs (defaults to `--mode bbpack`, `--release-naming`) | `ming.qtts` + 20 `.tflite` subgraphs (DiT, feedback, 6-stage AudioVAE, 6-stage prefill, 6-stage W8A16 decode) |
-| `ace-npu-v79` | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | ACE Music Flash 18-subgraph varlen HTP (defaults to `--mode bbpack`, `--release-naming`) | `ace_flash.qtts` (Vulkan decoder) + flat `accel_qnn/` bundle with `accel_bundle_manifest.json` (`--mode bbpack` emits slug `ace-sd8elite-v79`) |
+| `ace-npu-v79` | Snapdragon 8 Elite (`SM8750` / Hexagon `v79`) | ACE Music Flash 18-subgraph varlen HTP (defaults to `--mode bbpack`, `--release-naming`) | `ace_flash.qtts` + flat `accel_qnn/` bundle with `accel_bundle_manifest.json` (`--mode bbpack` emits slug `ace-sd8elite-v79`); runtime supports both the V79 NPU FP16 vocoder (All-NPU cool radio, `#235`/`#240`) and the Vulkan 256f vocoder (`#234`) |
 | `voxcpm2-npu-v69` (**legacy/experimental**) | Snapdragon 8+ Gen 1 (`SM8475` / Hexagon `v69`) | Hybrid W8A16 (`LocDiT`+`LocEnc`; lacks native `W4A16`) | Full `voxcpm2.qtts` (LM runs on CPU) + compressed `v69` graphs; **excluded from official releases** |
 | `shell` | Any arm64-v8a Android (local UI/Kotlin dev only) | None (~19 MB dev shell) | Loads `.qtts` externally from app storage; **not a generic CPU release track** |
 
@@ -113,7 +113,8 @@ Official `v0.4.0+` releases split distribution cleanly across three channels (le
 > **Hardware Support & Platform Roadmap**:
 > - **Supported (native `W4A16`)**: `v85` (8 Elite Gen 6 / Extreme Gen 6), `v81` (8 Elite Gen 5), `v79` (8 Elite), `v75` (8 Gen 3), `v73` (8 Gen 2; 8s Gen 3/4 and 7+ Gen 3 are `detect_only` pending real-device `soc_id` verification).
 > - **Unsupported**: `v69` (8+/8 Gen 1 and earlier, lacks native `W4A16`) and pure-CPU generic distribution buckets.
-> - **MediaTek Dimensity (e.g., 9400+)**: NeuroPilot SDK is closed-source (NDA-gated) and `libneuron*_adapter*.so` is not exposed to third-party apps on tested devices; Dimensity support is planned separately via Vulkan Compute GPU.
+> - **MediaTek Dimensity / Google Tensor (experimental LiteRT NPU)**: Supported experimentally via the ABI v3 `libvoice_plugin_litert.so` plugin (`litert:npu`) using profiles `voxcpm2-core-litert`, `voxcpm2-litert-hybrid`, and `ming-litert-npu` (MediaTek Neuron dispatch via `libLiteRtDispatch_MediaTek.so` and Google Tensor dispatch via `libLiteRtDispatch_GoogleTensor.so`; see PR `#231` and `plugins/voice-plugin-litert/`).
+> - **ACE Music Decoder Bundling (`libvk_ace_decoder.so`)**: Built and bundled automatically for Universal Core QNN APKs (`--mode core`, including `voxcpm2-core-qcom`) and ACE QNN all-in-one APKs, and omitted for pure VoxCPM2/Ming all-in-one APKs and `.bbpack` builds (`_should_bundle_vk_ace_decoder` in `scripts/build_apk/builders.py`). When V79 NPU FP16 vocoder subgraphs (`dec_pre`/`dec_front`/`dec_tail`) are present, ACE prefers the All-NPU cool-radio path (`#235`/`#240`) with streaming stereo iSTFT, while keeping the Vulkan 256f vocoder (`#234`) available.
 
 ### Track 1: Build Hardware Detector (`Bellbird-Detect.apk`)
 

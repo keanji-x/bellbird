@@ -37,7 +37,7 @@ crates/voice-hal/                build/profiles/*.toml               crates/voic
 
 - Internal shared templates start with `_` and are hidden from `--list-profiles` (and rejected if passed to `--profile`):
   - `_base.toml` *(model-agnostic & backend-agnostic base)*: `schema_version = 1`, `[native]` (`kleidiai-backend`, API 31), `[signing]`, `[audit]` (`16 KB` alignment + forbidden `QUERY_ALL_PACKAGES`; main app allows `INTERNET` strictly for model catalog/download with 100% offline inference, while custom TOMLs may opt-in to forbidding `INTERNET` and `--mode bbpack` emits signed pure-data `.bbpack` archives). Inherit from `_base` for CPU-only shells, non-QNN backends, non-`native_w4a16` hybrid targets (e.g. `v69`), or Hybrid `B=4` profiles (`slim_npu = false`).
-  - `_voxcpm2_qnn_full.toml` *(VoxCPM2 2.0B Full-NPU QNN template)*: `extends = "_base"`, shared 5-subgraph Full-NPU VoxCPM2 (`base_lm.p0`, `base_lm.p1`, `res_lm`, `locdit.b1`, `locenc.b1`) + `slim_npu = true` + `quantize_embed_q8 = true` + QNN ORT settings + companion prosody defaults. Inherit from `_voxcpm2_qnn_full` only for `native_w4a16 = true` Qualcomm Hexagon Full-NPU buckets (`v73`/`v75`/`v79`/`v81`/`v85`).
+  - `_voxcpm2_qnn_full.toml` *(VoxCPM2 2.0B Full-NPU QNN template)*: `extends = "_base"`, shared 5-subgraph Full-NPU VoxCPM2 (`base_lm.p0`, `base_lm.p1`, `res_lm`, `locdit.b1`, `locenc.b1`) + `slim_npu = true` + `quantize_embed_q8 = true` + QNN ORT settings. Inherit from `_voxcpm2_qnn_full` only for `native_w4a16 = true` Qualcomm Hexagon Full-NPU buckets (`v73`/`v75`/`v79`/`v81`/`v85`).
   - `_ming_qnn.toml` *(Ming 3.0 QNN template)*: `extends = "_base"`, shared Ming 3.0 QNN configuration inherited by `ming-npu-v79`.
   - `_ace_qnn.toml` *(ACE Music Flash QNN template)*: `extends = "_base"`, shared ACE varlen HTP configuration inherited by `ace-npu-v79`.
 - Selectable profiles: `shell`, `voxcpm2-core-qcom`, `voxcpm2-core-litert`, `voxcpm2-litert-hybrid`, `voxcpm2-npu-v69`, `voxcpm2-npu-v75`, `voxcpm2-npu-v79`, `voxcpm2-npu-v81`, `voxcpm2-npu-v85`, `ming-npu-v79`, `ming-litert-npu`, and `ace-npu-v79`. Profiles inherit via `extends` and declare only their delta (`hexagon_arch`, `graph_dirs`, `runtime_libs_dir`, or LiteRT backend config).
@@ -54,7 +54,7 @@ crates/voice-hal/                build/profiles/*.toml               crates/voic
 
 ## 3. Layer 3 — Typed Runtime Offload (`AccelPolicy` & `ExecutionProfile`)
 
-All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelOffloadConfig }` (with `HtpOffloadConfig` retained as a type alias) and zero process-global behavior env vars:
+All runtime pipelines accept typed `ModelLoadConfig { vocoder_precision, accel: AccelOffloadConfig }` (with `HtpOffloadConfig` retained as a type alias) as the primary control path. A small set of narrow diagnostic/override environment variables remains in model crates and runtime diagnostics (never part of the public C-ABI): e.g. `ACE_DECODER_BACKEND`, `ACE_PERF_HINT`, `ACE_FLOW_PERF_HINT`, `ACE_DEC_PERF_HINT` (`voice-ace`), `VOICE_VOX_HTP_VOC_THREADS` (`voice-voxcpm`), `VOICE_MING_CPU_LM`, `VOICE_MING_STEADY_WAVE`, `VOICE_MING_DECODE_PERF` (`voice-ming`), and `VOICE_PROFILE` (`voice-runtime`):
 
 | `AccelPolicy` | CLI `--accel-policy` | Runtime Resolution Behavior |
 | :--- | :--- | :--- |
@@ -106,7 +106,7 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
 
 1. Implement the frozen 6-symbol `voice_accel_v3` C-ABI (`crates/voice-hal/include/voice_accel_plugin.h`) as `libvoice_plugin_<backend>.so`.
 2. Register `<backend>` in `DEFAULT_PLUGIN_BACKENDS` (`crates/voice-hal/src/abi/plugin_abi.rs`) and authorize target SoCs in `soc_registry.toml` (or `AllowSelfProbe`).
-3. Add backend-specific graph staging & manifest emission in `scripts/build-apk.py` (Step 3 currently handles QNN `.ctx.onnx` / `.onnx` artifacts via `compile_htp_offline.py`; non-QNN backends need a matching staging branch that packages their native graph format and writes `accel_bundle_manifest.json`).
+3. Backend-specific graph staging & manifest emission live in `scripts/build_apk/` (QNN `.ctx.onnx` / `.onnx` artifacts via `compile_htp_offline.py`; **LiteRT `.tflite` staging and manifest emission are implemented** via `find_litert_subgraph_artifacts` and `emit_litert_bundle_manifest` in `scripts/build_apk/doctor.py`). New backends add a matching staging branch that packages their native graph format and writes `accel_bundle_manifest.json`.
 4. Add a build profile with `extends = "_base"` and `[accel] backend = "<backend>"`, `target_tag = "<backend>:<subtag>"`, `subgraphs = [...]`, `required_runtime_libs = [...]`.
 5. Once `accel_bundle_manifest.json` declares the backend's `subgraphs`, `AccelPolicy::Auto` discovers and selects the active profile with zero changes to `voice-service` or `voice-contract`.
 
@@ -118,6 +118,6 @@ All runtime pipelines accept `ModelLoadConfig { vocoder_precision, accel: AccelO
   3. `AccelPolicy::Auto` reads `accel_bundle_manifest.json` inside `backend_cache_dir`, detects `b4` without LM shards, and binds Hybrid `B=4` automatically (or force via `--accel-policy hybrid-b4`).
 - **2-Step MeanFlow (`dit_mean_mode = true`)**:
   1. Pack the distilled `.qtts` (`dit_mean_mode = true`) and matching 5 Full-NPU subgraphs, then add a profile inheriting from `_voxcpm2_qnn_full` overriding `[model]` and `graph_dirs`.
-- **Future Full-NPU `B=4`**:
-  - Current Full-NPU LM shards (`base_lm.p0`, `base_lm.p1`, `res_lm`) execute `B=1` only. Full-NPU `B=4` is a future extension once NPU `LM B=4` graphs and batched stateful KV sessions exist.
+- **Full-NPU `B=4` (implemented in runtime)**:
+  - `crates/voice-voxcpm/src/accel/plugin/bundle.rs` supports Full-NPU `B=4` when the plugin reports `max_batch >= 4`, `PluginLmBackbone::batch4_ready` holds, and the `.b4` bundle subgraphs are present (`voxcpm2.base_lm.p0.b4`, `voxcpm2.base_lm.p1.b4`, `voxcpm2.res_lm.b4`, `locdit.b4`, `locenc.b4`), pairing batched LM decoding (`BatchDecodeCtx`) with `.b4.ctx.onnx` graphs. When `.b4` shards are absent, Full-NPU runs `B=1`.
 - Validate any new variant with `cargo test --workspace` and `pytest scripts/tests/test_build_apk.py`.

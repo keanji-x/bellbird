@@ -1,7 +1,7 @@
 # Bellbird 产品架构与功能主导 UI/UX 设计文档
 
 > **视角**：用户（User）+ 导演（Director）
-> **基线版本**：`v0.5.0` 架构演进期（对应 `origin/main` `290d61c`）
+> **基线版本**：`v0.5.0` 架构演进期（已同步至 `origin/main` `cc2b854`）
 > **核心准则**：功能主导 UI/UX（Function-Driven UI/UX）——先定义用户目标、完整功能树与运行时能力契约，再决定每一幕画面的主注意力分配与组件形态；绝不为旧界面硬塞按钮，也绝不在前端写死模型 ID 分支。
 > **适用范围**：Bellbird Android App（Flutter 表现层 + Kotlin 7 子包桥接层 + Rust 端侧推理引擎），覆盖 TTS 家族（VoxCPM2、Ming 3.0）与端侧无尽音乐电台（ACE Flash / Infinity FM）。
 
@@ -90,7 +90,7 @@ flowchart LR
 | **F6.4–6.5** | 本地自检诊断 / 多语 / 图标 | 全模态（其中自检 WAV 导出面向 TTS `PublicSelfCheck.run` 链路） | L2 设置 → `DiagnosticsPage` | 100% 本地零隐私泄露；统一 24u / 1.5px 几何图标家族 | **已落地**（#121 / Wave A） |
 
 > [!NOTE]
-> **关于 `Prosody` 能力的架构边界**：`Prosody`（韵律/情感增强）目前仅作为**引擎与 AIDL 侧可选能力**保留（面向有声书与外部 AIDL 调用场景）；**Bellbird App 交互层暂不暴露任何 Prosody 入口或开关**，遵循“零幽灵接口、零无表现控件”原则。后续 Flutter/Android 通道层清理工作由总架构师在结构波次统一收口。
+> **关于能力边界的减法原则**：任何未在生产 UI/AIDL 暴露的可选韵律导演模块已在 Wave C-1（PR `#244`）物理移除，遵循“零幽灵接口、零无表现控件”与最低维护成本原则（`app/lib/` 由 CI 强制守卫）。
 
 ---
 
@@ -142,7 +142,7 @@ flowchart LR
      - 中央严守**无外圈裸 48px `▶ / ⏸` 主播放键**。
      - 五键语义：`[调频（风格描述/BPM/可选歌词/Rolling 续写）]` `[换一段 / 重抽]` `[▶ / ⏸ 无尽流]` `[收藏当前 30s WAV]` `[电台与收藏库]`。
   4. **Settings & System Integration**：`systemTtsEligible == false` 时自动彻底隐藏「设为系统默认 TTS」与息屏朗读保活组；后台播放由 Android `MediaSession` 前台服务（`MusicPlaybackService`）承接锁屏/蓝牙线控切歌，并在高热时执行温控退让。
-  5. **双缓冲与 Rolling Latent 引擎策略**：通过 NPU‖GPU 并发管线（`npuReleased` 提前释放 NPU 许可触发下一段预生成），段间执行等功率交叉淡化；开启 Rolling Continuation 时复用尾部 Latent 锚点连绵续写同一段旋律。
+  5. **双缓冲、Rolling Latent 与双声码器后端**：通过 NPU‖GPU 并发管线（`npuReleased` 提前释放 NPU 许可触发下一段预生成），段间执行等功率交叉淡化；开启 Rolling Continuation 时复用尾部 Latent 锚点连绵续写同一段旋律。声码器同时支持 V79 **All-NPU FP16 声码器**（`dec_pre`/`dec_front`/`dec_tail` 配合流式立体声 iSTFT，`#235`/`#240`）与 **Vulkan 256f 声码器**（`libvk_ace_decoder.so`，`#234`）。
 
 ### 第六幕：跑分与排障（信任闭环）
 - **不服跑个分（`BenchmarkPage`）**：`ModelCapabilities.benchmarkKind`（`none` / `ttsRtf` / `musicRtf`）用于描述当前活跃模型的跑分能力与模态（设置页/模型管理页的跑分入口本身不以 `benchmarkKind` 做显隐门控）；TTS（`BenchmarkKind.ttsRtf`，`PublicSelfCheck.run`）与 Music（`BenchmarkKind.musicRtf`，`PublicSelfCheck.runMusic`）均已实现真实自检、RTF / TTFA 汇报及真实后端（`NPU`/`CPU`）标识；当前通道层（`DiagnosticsChannelHandler.runModelBenchmark`）统一返回状态码 `OK`、`BUSY`、`CANCELLED`、`ENGINE_NOT_READY` 或 `FAILED`。
@@ -225,32 +225,32 @@ class ModelCapabilities {
 | **单飞安装管线与工程分层** | `#150` / `#156` / `#161` / `#165` / `#168` / `#176` / `#178` / `#179` | `soc_registry.toml` 生成 Kotlin/Dart 表、单文件 SAF 与 ZIP64（>4 GiB `.bbpack`）、`ModelStoreController` 上提、Android `io.bellbird.tts` 拆分为 7 个领域子包（`channels`/`diagnostics`/`engine`/`music`/`packaging`/`roles`/`speech`） |
 | **Wave A 表现层收口（本分支）** | `feat/ux-wave-a-sheets-v4-and-spec` | `ExcerptEditorSheet` 与 `VoiceListSheet` 全面收口至 v4 无卡片 `0.8px` 细线 + 1.5px 统一几何图标 + 左侧激活指示条，并同步本文档至 `290d61c` |
 
-### 6.2 面向「架构即功能」的目标 Flutter 目录蓝图（Wave B / C，由总架构师统一收口）
+### 6.2 已落地的「架构即功能」Flutter 目录结构（`app/lib/`）
 
-在 Android 侧完成 7 子包治理（`#179`）后，Flutter 侧将由总架构师按以下蓝图推进解耦与分包，使目录树 1:1 映射产品功能树 `F1–F6`（**零功能回归，且本 Wave A 不触碰目录搬迁与控制器/服务层**）：
+在 Android 侧完成 7 子包治理（`#179`）后，Flutter 侧的 `app/lib/{core,shell,features}` 纵切结构**已全面落地主线**，目录树直接映射产品功能树：
 
 ```text
 app/lib/
+├── main.dart                     # 薄入口（启动与主题装配）
 ├── core/                         # 跨模态中性底座（零 TTS/Music 假设）
-│   ├── engine/                   # 中性 EngineSessionController（冷启动/热切/能力契约/语言）
 │   ├── capabilities/             # ModelCapabilities + TerminalWorkspace 四插槽接口
-│   ├── platform/                 # 按域拆分 Bridge（Engine / ModelStore / Tts / Music / Diagnostics）
-│   ├── design/                   # MorandiPalette / SheetContainer / PlayerSymbol(1.5px) / BraunPlayButton / SpeakerGrille
-│   └── l10n/
-├── shell/                        # Braun 四段式中性外壳（仅消费 TerminalWorkspace，零 modality 分支）
-│   ├── terminal_shell.dart       # 原 BraunVoiceHome 瘦身壳
-│   ├── terminal_header.dart      # 原 VoiceHeader 中性化
-│   └── app_settings_sheet.dart   # 原 ReadingSettingsSheet 中性化（保留 systemTtsEligible 门控）
-└── features/                     # 1:1 镜像功能树 F1–F6
-    ├── models/                   # F1 + F6.1 模型探测、三段式下载/导入与本地仓库
-    ├── tts_reading/              # F2 朗读窗、游标、试听文本抽屉、音色列表、TtsPlaybackController
+│   ├── platform/                 # 按域拆分 Bridge（engine / model_store / tts / music / diagnostics + channel/models）
+│   ├── design/                   # Braun/Morandi 视觉原语（braun_calibration_scale / play_button / speaker_grille / sheet_container / player_symbol）
+│   └── l10n/                     # 多语种文案（en / zh / es / th）
+├── shell/                        # Braun 四段式中性外壳（消费 TerminalWorkspace）
+│   ├── braun_voice_home.dart     # 主壳
+│   ├── voice_header.dart         # 方案 1C 双层顶栏
+│   ├── reading_settings_sheet.dart # 设置抽屉（受 systemTtsEligible 门控）
+│   └── terminal_boot_workspace.dart # 模态中性启动校准页（Wave 1, #236）
+└── features/                     # 1:1 镜像功能树（系统 TTS 引导收口在 settings / tts_reading，无独立目录）
+    ├── models/                   # F1 + F6.1 模型探测、三段式下载/导入与本地仓库（含生成文件 soc_arches_gen.dart）
+    ├── tts_reading/              # F2 朗读窗、游标、试听文本抽屉、音色列表、HomePlaybackController
     ├── voice_studio/             # F3 声音工坊（RoleEditor / Trim / InlineRecorder / RoleApi）
-    ├── system_tts/               # F4 系统默认 TTS 与息屏保活引导
-    ├── infinity_fm/              # F5 无尽电台（Controller / Canvas / Deck / TuneSheet / LibrarySheet / ViewState）
+    ├── infinity_fm/              # F5 无尽电台（Controller / Canvas / Controls / TuneSheet / LibrarySheet / ViewState / ResumeAckGate）
     └── diagnostics/              # F6.3–6.4 双模态跑分与隐私自检
 ```
 
-- **Wave B（状态与协议解耦）**：抽出中性 `EngineSessionController`，按域拆分 `tts_platform_channel.dart`，收敛 `InfinityFmViewState` 并拆分 `InfinityFmControls`，清理 Flutter/Android UI 通道层无表现的 `Prosody` 幽灵链路（底层引擎与 AIDL 完整保留）。
-- **Wave C（目录即功能树）**：落地上述 `core/` + `shell/` + `features/` 分包结构，使新增第 3 模态无需修改外壳。
+- 跨模态会话控制器目前暂驻 `features/tts_reading/home_playback_controller.dart`（待接入第 3 模态时再按需上提），系统 TTS 引导直接收口在设置抽屉与 `features/tts_reading/` 内。
+- 纯 Dart 续写接缝（`music_playback_state.dart`、`music_radio_policy.dart`、`music_continuation_state.dart`）由 CI 强制守卫零 Flutter/`dart:ui` 导入。
 
 > 注：设计评审阶段的 Morandi 视觉示意图保存在本地评审工作区（不入库二进制大图），所有正式视觉规范以上述文字与能力契约为单一真源。

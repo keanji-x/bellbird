@@ -14,7 +14,7 @@ Bellbird 的业务极其聚焦——离线长听 TTS。我们在 `main` 里其�
 
 本设计只是把这一种模式干净地往前推一步，**整个异构底座只有 3 个小构件**：
 
-1. **粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + `runtime/subgraph.rs` 中的 `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel`（及其每流独占会话 `LmBackboneSession`）（代表整块扩散求解、特征编码或 LM 分片，而不是单个矩阵乘；Sway / CFG-Zero* / Euler 扩散数学统一由 Rust 持有，插件只做纯单步静态张量图执行）；
+1. **粗粒度 Stage Trait**：已有的 `StreamingDecoder<I>` + `crates/voice-runtime/src/accel/`（`CompiledSubgraph` / `AccelBackend`）以及模型侧 `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession`（代表整块扩散求解、特征编码或 LM 分片，而不是单个矩阵乘；Sway / CFG-Zero* / Euler 扩散数学统一由 Rust 持有，插件只做纯单步静态张量图执行）；
 2. **加载前封闭式档位决议 `ExecutionProfile`**：在 `Engine::load` 之前决定每个 Stage 跑 CPU 还是外置加速器（`CpuOnly` | `HybridAccel(AccelTarget)` | `FullAccel(AccelTarget)`），并让 CPU **跳过**已划归加速器子图的权重绑定（仅保留轻量词表嵌入 `base_lm.embed_tokens` 与标量胶水层，避免重复常驻大权重页）；
 3. **6 函数纯 C-ABI 动态插件接口（`crates/voice-hal/include/voice_accel_plugin.h` ABI v3）**：通过 `dlopen` 按需加载独立 `.so`（如 `libvoice_plugin_qnn.so`），核心 `libvoice_engine.so` 永远保持零厂商 SDK 依赖、100% 纯 CPU 兜底。
 
@@ -40,9 +40,9 @@ flowchart TB
     Contract["crates/voice-contract (冻结 6-API C-ABI, 0 改动)"]
     Service["crates/voice-service (单例 / 并发准入 / 温控 / 插件目录配置)"]
 
-    subgraph Models["14-crate 分层 (见 crates/README.md)"]
-        Runtime["voice-runtime (ExecutionProfile / AccelBackend / Stage Traits / observation)"]
-        ModelCrates["voice-voxcpm · voice-ming · voice-ace · voice-prosody"]
+    subgraph Models["13-crate 分层 (见 crates/README.md)"]
+        Runtime["voice-runtime (ExecutionProfile / AccelBackend / observation)"]
+        ModelCrates["voice-voxcpm · voice-ming · voice-ace"]
         Shared["voice-models · voice-tokenizer · voice-nn · voice-dsp"]
     end
 
@@ -54,7 +54,7 @@ flowchart TB
 
     subgraph Plugins["可选独立插件 .so (不编进 libvoice_engine.so)"]
         QNN["libvoice_plugin_qnn.so (高通 QNN HTP v69/v73/v75/v79/v81/v85 · src/ 4 模式执行器 + cache_identity.h)"]
-        Future["LiteRT (voice-plugin-litert) / 未来可扩展: CoreML / Vulkan"]
+        LiteRT["libvoice_plugin_litert.so (plugins/voice-plugin-litert · litert:npu 试验性) / 未来可扩展: CoreML / Vulkan"]
     end
 
     App --> Contract --> Service --> ModelCrates
@@ -65,7 +65,7 @@ flowchart TB
     Runtime --> CPU
     Runtime -. "命中时走插件" .-> PAbi
     PAbi -. "dlopen" .-> QNN
-    PAbi -. "dlopen" .-> Future
+    PAbi -. "dlopen" .-> LiteRT
 ```
 
 ### 运行时单块错峰时序（消灭 LPDDR5 总线争抢）
@@ -103,7 +103,7 @@ sequenceDiagram
 pub enum NpuVendor {
     #[default]
     None,
-    QualcommHexagon { arch: u16 }, // e.g. 69 (8+ Gen 1), 73 (8G2), 75 (8G3), 79 (8 Elite), 81 (8 Elite Gen 5)
+    QualcommHexagon { arch: u16 }, // e.g. 69 (8+ Gen 1), 73 (8G2), 75 (8G3), 79 (8 Elite), 81 (8 Elite Gen 5), 85 (8 Elite Gen 6 / SM8950, SM8975)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,9 +358,15 @@ int32_t voice_accel_prepare_cache_v3(
 
 | 阶段 | 核心交付 | 当前状态与说明 |
 | :--- | :--- | :--- |
-| **Phase A · 最小抽象底座** | 新增 `runtime/subgraph.rs`（`ExecutionProfile` / `PatchDiffusionSolver` / `PatchEncoder` / `LmBackboneAccel` / `LmBackboneSession`）、`hal/plugin_abi.rs`（现已演进至 ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（早期草稿中的 `runtime/planner.rs` / `runtime/cache.rs` 未单独建文件，决议逻辑收敛于 `runtime/subgraph.rs`） |
+| **Phase A · 最小抽象底座** | 建立 `crates/voice-runtime/src/accel/`（`ExecutionProfile` / `CompiledSubgraph` / `AccelBackend`）、模型侧 Stage Trait、`hal/abi/plugin_abi.rs`（ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（抽象底座统一收口在 `crates/voice-runtime/src/accel/`） |
 | **Phase B · 真权重端到端与 Full-NPU** | 真权重校准导出 `LocDiT` / `LocEnc` / `LM` 分片，完成 K60（`v69` `HybridAccel`）与小米 15（`v79` `FullAccel` + 权重共享 `m=16` Prefill）端到端实听与 SenseVoice 盲测 | **✅ 已落地主线**（最终选定 `W8A16` 守住 `LocDiT` 音质、离线按架构桶预编译 + `accel_bundle_manifest.json` 校验交付） |
 | **Phase C · 去 ORT 纯 QNN C API（远期可选）** | 如需进一步压缩运行库体积与 RSS，可在不改 ABI v3 的前提下将插件内部由 ORT-QNN 切换为纯 QNN C API | **⏳ 留待后续按需评估** |
+
+### 当前多模型与多后端落地索引
+
+- **Ming 3.0 TTS（20 子图卸载）**：`crates/voice-ming/` 支持 QNN HTP 20 子图（`ming.dit`、`ming.feedback`、6 段 AudioVAE、6 段 prefill、6 段 decode，`build/profiles/_ming_qnn.toml`）与实验性 LiteRT 20 子图（`build/profiles/ming-litert-npu.toml`）。
+- **ACE Music Flash（双声码器后端）**：`crates/voice-ace/` 通过 18 子图 varlen HTP（`build/profiles/_ace_qnn.toml`）运行编曲/DiT，声码器同时支持 **V79 NPU FP16 声码器**（All-NPU 低功耗电台，`#235`/`#240`）与独立 16 KB 对齐 **Vulkan 256f 声码器**（`tools/ace-flash/npu/vk_decoder/`，`#234`，经 `voice_hal::plugin_abi::NativeLibrary` 加载）。
+- **LiteRT ABI v3 插件（实验性）**：`plugins/voice-plugin-litert/` 实现同一 ABI v3 6 函数契约，面向 MediaTek Dimensity / Google Tensor（`litert:npu`），与 QNN 共用 `plugins/common/cache_identity.h`。
 
 ---
 

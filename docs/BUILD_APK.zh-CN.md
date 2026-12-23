@@ -28,7 +28,7 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
 
 | Profile ID | 目标芯片档位 | 加速策略 | 打包内容 |
 | :--- | :--- | :--- | :--- |
-| `voxcpm2-core-qcom` | 支持原生 `W4A16` 的高通芯片档位（`v73`/`v75`/`v79`/`v81`/`v85`） | Qualcomm Multi-Arch Core（默认 `--mode core`、`--release-naming`） | 约 `35–65 MB` 高通全系 Core APK（`bellbird-<ver>-qcom-arm64.apk`）：ABI v3 QNN 插件 + 通用高通/ORT 库 + 同目录多架构 Stub/Skel 库；零 `.qtts`、零 `.ctx.onnx`，搭配 Ed25519 签名的 `.bbpack` 模型归档使用 |
+| `voxcpm2-core-qcom` | 支持原生 `W4A16` 的高通芯片档位（`v73`/`v75`/`v79`/`v81`/`v85`） | Qualcomm Multi-Arch Core（默认 `--mode core`、`--release-naming`） | 约 `35–65 MB` 高通全系 Core APK（`bellbird-<ver>-qcom-arm64.apk`）：ABI v3 QNN 插件 + `libvk_ace_decoder.so` + 通用高通/ORT 库 + 同目录多架构 Stub/Skel 库；零 `.qtts`、零 `.ctx.onnx`，搭配 Ed25519 签名的 `.bbpack` 模型归档使用 |
 | `voxcpm2-npu-v79`（**默认**） | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Full-NPU 精简（`slim_npu=true`，5 子图全上 NPU） | 精简 `voxcpm2.qtts`（`~490 MiB`，保留克隆，裁 1.41 GiB 冗余 CPU 权重）+ 压缩 `v79` 图 + ABI v3 QNN 插件（约 `1.72 GiB`） |
 | `voxcpm2-npu-v75` | 骁龙 8 Gen 3（`SM8650` / Hexagon `v75`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v75` 图 + ABI v3 QNN 插件 |
 | `voxcpm2-npu-v81` | 骁龙 8 Elite Gen 5（`SM8850` / Hexagon `v81`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v81` 图 + ABI v3 QNN 插件 |
@@ -37,7 +37,7 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
 | `voxcpm2-litert-hybrid`（**实验性**） | 联发科天玑 / Google Tensor / GPU（`litert:npu`） | LiteRT Hybrid（`LocDiT` + `LocEnc` `.tflite`） | 完整 `voxcpm2.qtts` + 无状态 `.tflite` 子图（经 ABI v3 LiteRT 插件） |
 | `ming-npu-v79` | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Full-NPU 20 子图 HTP（`ming.dit`、`ming.feedback`、6 段 AudioVAE、6 段 prefill、6 段 decode，见 `_ming_qnn.toml`） | `ming.qtts` + 压缩 `v79` Ming 图（`--mode bbpack` 默认芯片 slug 为 `ming-sd8elite-v79`） |
 | `ming-litert-npu`（**实验性**） | 联发科天玑 / Google Pixel Tensor（`litert:npu`） | Full-NPU 20 子图无状态 LiteRT `.tflite`（默认 `--mode bbpack`、`--release-naming`） | `ming.qtts` + 20 个 `.tflite` 子图（DiT、feedback、6 段 AudioVAE、6 段 prefill、6 段 W8A16 decode） |
-| `ace-npu-v79` | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | ACE Music Flash 18 子图 varlen HTP（默认 `--mode bbpack`、`--release-naming`） | `ace_flash.qtts`（Vulkan 解码器）+ flat `accel_qnn/` 包与 `accel_bundle_manifest.json`（`--mode bbpack` 默认芯片 slug 为 `ace-sd8elite-v79`） |
+| `ace-npu-v79` | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | ACE Music Flash 18 子图 varlen HTP（默认 `--mode bbpack`、`--release-naming`） | `ace_flash.qtts` + flat `accel_qnn/` 包与 `accel_bundle_manifest.json`（`--mode bbpack` 默认芯片 slug 为 `ace-sd8elite-v79`）；运行时同时支持 V79 NPU FP16 声码器（All-NPU 低功耗电台，`#235`/`#240`）与 Vulkan 256f 声码器（`#234`） |
 | `voxcpm2-npu-v69`（**旧版 / 实验性**） | 骁龙 8+ Gen 1（`SM8475` / Hexagon `v69`） | Hybrid W8A16（`LocDiT`+`LocEnc`；缺少原生 `W4A16`） | 完整 `voxcpm2.qtts`（LM 走 CPU）+ 压缩 `v69` 图；**不纳入正式发版** |
 | `shell` | 任意 arm64-v8a（仅限本地 UI/Kotlin 调试） | 无（约 19 MB 轻壳） | 从应用外部目录加载 `.qtts`；**不作为通用纯 CPU 分发轨道** |
 
@@ -114,7 +114,8 @@ python3 scripts/build-apk.py \
 > **硬件支持范围与平台规划**：
 > - **正式支持（原生 `W4A16`）**：`v85`（骁龙 8 Elite Gen 6 / Extreme Gen 6）、`v81`（骁龙 8 Elite Gen 5）、`v79`（骁龙 8 至尊版）、`v75`（骁龙 8 Gen 3）、`v73`（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 为 `detect_only`，待实机验证 `soc_id`）。
 > - **明确不支持**：`v69`（骁龙 8+/8 Gen 1 及更早，缺少原生 `W4A16`）与纯 CPU 通用分发包。
-> - **联发科天玑（如 9400+）**：NeuroPilot SDK 闭源（需 NDA），实测设备上未向第三方应用开放 `libneuron*_adapter*.so`，规划后续独立走 Vulkan Compute GPU 后端。
+> - **联发科天玑 / Google Tensor（实验性 LiteRT NPU）**：通过 ABI v3 `libvoice_plugin_litert.so` 插件（`litert:npu`）与 `voxcpm2-core-litert`、`voxcpm2-litert-hybrid`、`ming-litert-npu` 配置提供实验性支持（分别由 `libLiteRtDispatch_MediaTek.so` 与 `libLiteRtDispatch_GoogleTensor.so` 承担天玑 Neuron 与 Tensor NPU 分发，见 PR `#231` 与 `plugins/voice-plugin-litert/`）。
+> - **ACE 音乐声码器打包规则（`libvk_ace_decoder.so`）**：仅对通用 Core QNN APK（`--mode core`，如 `voxcpm2-core-qcom`）与 ACE QNN 一体包自动编译并打包，纯 VoxCPM2/Ming 一体包与 `.bbpack` 构建会自动跳过（见 `scripts/build_apk/builders.py` 的 `_should_bundle_vk_ace_decoder`）。当模型包包含 V79 NPU FP16 声码器子图（`dec_pre`/`dec_front`/`dec_tail`）时，ACE 优先走 All-NPU 低功耗电台路径（`#235`/`#240`）配合流式立体声 iSTFT，同时保留 Vulkan 256f 声码器（`#234`）。
 
 ### 轨道 1：构建硬件检测工具 `Bellbird-Detect.apk`
 
