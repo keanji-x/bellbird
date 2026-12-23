@@ -3059,3 +3059,63 @@ def test_ace_npu_v79_profile_doctor_and_signed_bbpack_end_to_end(
     _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", 3), "opt_mode")
     _assert_bad_compile_opt(lambda o: o.__setitem__("opt_mode", "2"), "opt_mode")
     manifest_path.write_text(saved_manifest, encoding="utf-8")
+
+
+def test_should_bundle_vk_ace_decoder_gating(tmp_path: Path):
+    from types import SimpleNamespace
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from build_apk.builders import _should_bundle_vk_ace_decoder
+    from build_apk.doctor import ACE_MODEL_ID
+
+    ndk_dir = tmp_path / "ndk"
+    ndk_dir.mkdir()
+    build_sh = tmp_path / "build.sh"
+    build_sh.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    def _plan(model_id: str, profile_id: str, accel_backend: str = "qnn"):
+        return SimpleNamespace(
+            model_id=model_id,
+            profile_id=profile_id,
+            accel_backend=accel_backend,
+        )
+
+    # Universal Core QNN APK keeps libvk_ace_decoder.so
+    assert _should_bundle_vk_ace_decoder(
+        _plan("voxcpm2", "core-qnn"),
+        is_core=True, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is True
+    # ACE all-in-one QNN APK keeps libvk_ace_decoder.so (by model_id or profile_id)
+    assert _should_bundle_vk_ace_decoder(
+        _plan(ACE_MODEL_ID, "music-qnn-v79"),
+        is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is True
+    assert _should_bundle_vk_ace_decoder(
+        _plan("custom_music", "ace-v5-qnn-v79"),
+        is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is True
+    # Pure VoxCPM2 / Ming all-in-one APKs skip libvk_ace_decoder.so
+    assert _should_bundle_vk_ace_decoder(
+        _plan("voxcpm2", "voxcpm2-npu-v79"),
+        is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is False
+    assert _should_bundle_vk_ace_decoder(
+        _plan("ming_tts", "ming-npu-v79"),
+        is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is False
+    # Unrelated profile names starting with "ace" (e.g. "acer-...") must not false-match
+    assert _should_bundle_vk_ace_decoder(
+        _plan("voxcpm2", "acer-voxcpm2-v79"),
+        is_core=False, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is False
+    # bbpack mode never bundles .so
+    assert _should_bundle_vk_ace_decoder(
+        _plan(ACE_MODEL_ID, "ace-v5-bbpack"),
+        is_core=False, is_bbpack=True, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is False
+    # Non-QNN backends skip libvk_ace_decoder.so even for core
+    assert _should_bundle_vk_ace_decoder(
+        _plan("voxcpm2", "core-litert", accel_backend="litert"),
+        is_core=True, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
+    ) is False

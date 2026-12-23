@@ -561,7 +561,7 @@ int32_t run_kv_batch(
     // per-shard capability after optional session creation and binding.
     if (ni == 1 && no == 1 && valid(in[0], "query_b4", 1) && valid(out[0], "b4_ready", 1)) {
         out[0].data[0] = kv.b4 ? 1.0f : 0.0f;
-        h->last_error[0] = '\0';
+        clear_handle_error(h);
         return VOICE_ACCEL_OK;
     }
     if (!kv.b4 || no != 1 || !out->data || !out->name || ni == 0) {
@@ -590,7 +590,7 @@ int32_t run_kv_batch(
             std::copy_n(kv.v_in_bufs[l].data(), count, b.lm_v_in_bufs[l].data() + id * count);
         }
         out[0].data[0] = static_cast<float>(b.positions[id]);
-        h->last_error[0] = '\0';
+        clear_handle_error(h);
         return VOICE_ACCEL_OK;
     }
     if (ni != (kv.spec.has_rope ? 4u : 2u) || !valid(in[0], "x_in", 4 * H) ||
@@ -657,7 +657,7 @@ int32_t run_kv_batch(
         }
     }
     std::copy_n(b.lm_x_out_buf.data(), 4 * H, out[0].data);
-    h->last_error[0] = '\0';
+    clear_handle_error(h);
     return VOICE_ACCEL_OK;
 }
 
@@ -942,7 +942,7 @@ int32_t run_kv_shard(
 
         kv.valid_len = pos + seq_len;
         kv.dirty_len = std::max(kv.dirty_len, kv.valid_len);
-        h->last_error[0] = '\0';
+        clear_handle_error(h);
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
         kv.valid_len = 0u;

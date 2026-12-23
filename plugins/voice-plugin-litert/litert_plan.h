@@ -3,7 +3,7 @@
 // Zero LiteRT link dependency so unit tests execute cleanly on host.
 #pragma once
 
-#include "../voice-plugin-qnn/cache_identity.h"
+#include "../common/cache_identity.h"
 #include "voice_accel_plugin.h"
 
 #include <sys/mman.h>
@@ -143,7 +143,8 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
     }
     size_t total = 1u;
     for (int64_t d : shape) {
-        if (d <= 0) {
+        if (d <= 0 ||
+            static_cast<uint64_t>(d) > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
         const size_t du = static_cast<size_t>(d);
@@ -153,6 +154,44 @@ inline bool checked_shape_numel(const std::vector<int64_t>& shape, size_t* out_n
         total *= du;
     }
     *out_numel = total;
+    return true;
+}
+
+inline bool validate_perf_hint(uint32_t perf_hint, std::string* err_out) {
+    if (perf_hint > VOICE_PERF_ECO) {
+        if (err_out) {
+            *err_out = "invalid perf_hint=" + std::to_string(perf_hint) +
+                       " (expected 0.." + std::to_string(VOICE_PERF_ECO) + ")";
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool validate_stateless_run_params(
+    const VoiceAccelRunParams* params,
+    std::string*               err_out
+) {
+    if (params == nullptr) {
+        if (err_out) *err_out = "params is NULL";
+        return false;
+    }
+    if (params->flags != 0u ||
+        params->reserved[0] != 0u || params->reserved[1] != 0u ||
+        params->reserved[2] != 0u || params->reserved[3] != 0u) {
+        if (err_out) *err_out = "params.flags and params.reserved must be 0";
+        return false;
+    }
+    if (!validate_perf_hint(params->perf_hint, err_out)) {
+        return false;
+    }
+    if (params->seq_pos != 0u) {
+        if (err_out) {
+            *err_out = "stateless plugin requires params.seq_pos == 0 (got " +
+                       std::to_string(params->seq_pos) + ")";
+        }
+        return false;
+    }
     return true;
 }
 

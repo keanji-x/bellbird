@@ -585,6 +585,7 @@ struct QnnPluginHandle {
     std::string runtime_dir;
     std::string model_path;
     char last_error[kLastErrorCap] = "";
+    mutable std::mutex err_mu;
     uint16_t hexagon_arch = 0;
     std::mutex run_mu;
     // Per-handle non-PII telemetry (protected by `run_mu`).
@@ -623,10 +624,18 @@ inline void clear_lm_pf16_state(QnnPluginHandle* h) {
     h->lm_pf16_session.reset();
 }
 
+inline void clear_handle_error(QnnPluginHandle* h) noexcept {
+    if (h != nullptr) {
+        std::lock_guard<std::mutex> err_lock(h->err_mu);
+        h->last_error[0] = '\0';
+    }
+}
+
 inline int32_t set_handle_error_cstr(QnnPluginHandle* h, int32_t code, const char* msg) noexcept {
     const char* safe = msg ? msg : "";
     VOICE_QNN_LOGW("%s", safe);
     if (h != nullptr) {
+        std::lock_guard<std::mutex> err_lock(h->err_mu);
         std::snprintf(h->last_error, kLastErrorCap, "%s", safe);
     }
     set_global_error_cstr(safe);

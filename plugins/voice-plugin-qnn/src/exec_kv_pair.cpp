@@ -237,7 +237,7 @@ int32_t run_kv_pair_stateful(
             if (!all_finite(h_out->data, h_elems)) {
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair hidden_out");
             }
-            h->last_error[0] = '\0';
+            clear_handle_error(h);
             return VOICE_ACCEL_OK;
         } catch (const std::exception& e) {
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
@@ -317,7 +317,7 @@ int32_t run_kv_pair_stateful(
                 std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
                 std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
             }
-            h->last_error[0] = '\0';
+            clear_handle_error(h);
             return VOICE_ACCEL_OK;
         } catch (const std::exception& e) {
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());

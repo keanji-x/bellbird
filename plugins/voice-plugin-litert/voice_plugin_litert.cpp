@@ -91,7 +91,11 @@ bool is_nul_terminated_nonempty(const char* buf, size_t cap) {
 }
 
 bool try_dlopen_symbol(const char* so_name) {
-    void* h = ::dlopen(so_name, RTLD_LAZY | RTLD_LOCAL);
+    int flags = RTLD_LAZY | RTLD_LOCAL;
+#ifdef RTLD_NODELETE
+    flags |= RTLD_NODELETE;
+#endif
+    void* h = ::dlopen(so_name, flags);
     if (h != nullptr) {
         ::dlclose(h);
         return true;
@@ -225,6 +229,9 @@ struct LiteRtHandle {
     std::vector<uint32_t> out_slot_map;
     std::vector<size_t> in_copy_elems;
     std::vector<size_t> out_copy_elems;
+    // Reusable per-output staging buffers for transactional NaN/error checks before
+    // writing to any caller-provided output buffer (sized once in open_v3).
+    std::vector<std::vector<float>> out_staging;
 
     ~LiteRtHandle() {
         for (auto b : in_buffers) {
@@ -479,6 +486,11 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             set_global_error("open_v3: config.flags and config.reserved must be 0");
             return VOICE_ACCEL_ERR_INVALID;
         }
+        std::string cfg_err;
+        if (!voice_litert::validate_perf_hint(config->initial_perf_hint, &cfg_err)) {
+            set_global_error("open_v3: " + cfg_err);
+            return VOICE_ACCEL_ERR_INVALID;
+        }
         if (!is_nul_terminated_nonempty(config->target_tag, sizeof(config->target_tag))) {
             set_global_error("open_v3: config.target_tag must be non-empty NUL-terminated ASCII");
             return VOICE_ACCEL_ERR_INVALID;
@@ -680,6 +692,10 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->out_slot_map.resize(n_out, 0u);
         h->in_copy_elems.resize(n_in, 0u);
         h->out_copy_elems.resize(n_out, 0u);
+        h->out_staging.resize(n_out);
+        for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
+            h->out_staging[s].resize(h->plan.outputs[s].numel, 0.0f);
+        }
 
         // Compilation, non-CPU acceleration checks, and I/O requirement reflection are complete.
         // Drop clean file-backed page-cache RSS immediately while keeping the mapping alive for
@@ -714,13 +730,10 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
         auto* h = static_cast<LiteRtHandle*>(handle);
         std::lock_guard<std::mutex> lock(h->mutex);
 
-        if (params->flags != 0u ||
-            params->reserved[0] != 0u || params->reserved[1] != 0u ||
-            params->reserved[2] != 0u || params->reserved[3] != 0u) {
-            return h->fail(VOICE_ACCEL_ERR_INVALID, "run_v3: params.flags and params.reserved must be 0");
-        }
-
         std::string err;
+        if (!voice_litert::validate_stateless_run_params(params, &err)) {
+            return h->fail(VOICE_ACCEL_ERR_INVALID, "run_v3: " + err);
+        }
         if (!voice_litert::match_stateless_call(
                 h->plan, params->batch_size, inputs, n_in, outputs, n_out,
                 h->in_slot_map.data(), h->out_slot_map.data(),
@@ -749,8 +762,12 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             }
             void* mapped = nullptr;
             st = LiteRtLockTensorBuffer(h->in_buffers[s], &mapped, kLiteRtTensorBufferLockModeWrite);
-            if (st != kLiteRtStatusOk || mapped == nullptr) {
+            if (st != kLiteRtStatusOk) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(in)", st));
+            }
+            if (mapped == nullptr) {
+                (void)LiteRtUnlockTensorBuffer(h->in_buffers[s]);
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, "LiteRtLockTensorBuffer(in) returned null pointer");
             }
             std::memcpy(mapped, src.data, copy_bytes);
             if (copy_bytes < total_bytes) {
@@ -771,9 +788,9 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtRunCompiledModel", st));
         }
 
-        // Copy outputs back and verify finiteness.
+        // Pass 1: stage ALL outputs into pre-allocated handle buffers and verify size,
+        // lock/unlock status, and finiteness BEFORE mutating any caller output buffer.
         for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
-            auto& dst = outputs[h->out_slot_map[s]];
             const size_t copy_elems = h->out_copy_elems[s];
             const size_t copy_bytes = copy_elems * sizeof(float);
             size_t packed_bytes = 0u;
@@ -785,18 +802,33 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             }
             void* mapped = nullptr;
             st = LiteRtLockTensorBuffer(h->out_buffers[s], &mapped, kLiteRtTensorBufferLockModeRead);
-            if (st != kLiteRtStatusOk || mapped == nullptr) {
+            if (st != kLiteRtStatusOk) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtLockTensorBuffer(out)", st));
             }
-            std::memcpy(dst.data, mapped, copy_bytes);
+            if (mapped == nullptr) {
+                (void)LiteRtUnlockTensorBuffer(h->out_buffers[s]);
+                return h->fail(VOICE_ACCEL_ERR_RUNTIME, "LiteRtLockTensorBuffer(out) returned null pointer");
+            }
+            if (copy_elems > 0u) {
+                std::memcpy(h->out_staging[s].data(), mapped, copy_bytes);
+            }
             st = LiteRtUnlockTensorBuffer(h->out_buffers[s]);
             if (st != kLiteRtStatusOk) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtUnlockTensorBuffer(out)", st));
             }
-            if (!voice_litert::all_finite_f32(dst.data, copy_elems)) {
+            if (!voice_litert::all_finite_f32(h->out_staging[s].data(), copy_elems)) {
                 return h->fail(VOICE_ACCEL_ERR_RUNTIME,
                                "run_v3: non-finite (NaN/Inf) value in output '" +
                                    h->plan.outputs[s].name + "'");
+            }
+        }
+
+        // Pass 2: commit all validated outputs atomically into caller buffers.
+        for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
+            auto& dst = outputs[h->out_slot_map[s]];
+            const size_t copy_elems = h->out_copy_elems[s];
+            if (copy_elems > 0u) {
+                std::memcpy(dst.data, h->out_staging[s].data(), copy_elems * sizeof(float));
             }
         }
 
