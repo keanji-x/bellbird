@@ -1,6 +1,6 @@
 # Bellbird diagnostics v2
 
-Open **Settings → Diagnostics**, reproduce once, then run **Run 5s Self-Check** when playback is idle. Review before copying. The [example](../app/android/app/src/test/resources/diagnostics-v2.md) is a synthetic renderer fixture, not a measured device baseline. For ACE Music models, the benchmark screen triggers `PublicSelfCheck.runMusic(context)` to measure Music RTF/TTFA and PCM health separately from the TTS 5s self-check (`PublicSelfCheck.run`), while `DiagnosticsChannelHandler` queries the engine's `isHtpActive` status separately after completion.
+Open **Settings → Diagnostics**, reproduce once, then run **Run 5s Self-Check** when playback is idle. Review before copying. The [example](../app/android/app/src/test/resources/diagnostics-v2.md) is a synthetic renderer fixture, not a measured device baseline. For ACE Music models, the benchmark screen triggers `PublicSelfCheck.runMusic(context)` to measure Music RTF, TTFA (`firstPcmMs`), elapsed time, and audio duration on a fixed 10 s stereo benchmark separately from the TTS 5s self-check (`PublicSelfCheck.run`), while `DiagnosticsChannelHandler` queries `isHtpActive` separately after completion.
 
 ## What the sample controls
 
