@@ -5,6 +5,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -13,11 +14,12 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "vk_caps.h"
+#include "vk_kernel_plan.h"
 #include "vk_shaders.h"
 
 namespace {
 constexpr int kFrames = static_cast<int>(VK_ACE_DECODER_FRAMES), kFullT = kFrames * 4, kTileT = 272;
-constexpr VkDeviceSize kPeakBytes = 148ull << 20, kScBytes = 74ull << 20, kWinoBytes = 72ull << 20;
+constexpr VkDeviceSize kPeakBytes = 148ull << 20, kScBytes = 74ull << 20;
 constexpr VkDeviceSize kB2Bytes = static_cast<VkDeviceSize>(kFullT) * 32ull * 512ull * 2ull;
 constexpr VkDeviceSize kSideSpecBytes = 2ull * static_cast<VkDeviceSize>(kFullT) * 2048ull * 4ull;
 
@@ -145,6 +147,7 @@ struct VkCtx {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t qf = 0;
     VkPhysicalDeviceMemoryProperties mp{};
+    VkDeviceCapSnapshot selected_caps{};
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool = VK_NULL_HANDLE;
     std::vector<Buf> bufs;
@@ -168,10 +171,15 @@ struct VkCtx {
             for (uint32_t j = 0; j < qn; ++j) if (qp[j].queueFlags & VK_QUEUE_COMPUTE_BIT) { has_q = true; qfam = j; break; }
             VkDeviceCapSnapshot snap;
             snap.api_version = props.apiVersion; snap.has_compute_queue = has_q;
+            snap.vendor_id = props.vendorID; snap.device_id = props.deviceID;
             snap.max_storage_buffer_range = props.limits.maxStorageBufferRange;
             snap.min_storage_buffer_offset_alignment = props.limits.minStorageBufferOffsetAlignment;
             snap.max_compute_work_group_invocations = props.limits.maxComputeWorkGroupInvocations;
-            for (int d = 0; d < 3; ++d) snap.max_compute_work_group_count[d] = props.limits.maxComputeWorkGroupCount[d];
+            snap.max_compute_shared_memory_size = props.limits.maxComputeSharedMemorySize;
+            for (int d = 0; d < 3; ++d) {
+                snap.max_compute_work_group_count[d] = props.limits.maxComputeWorkGroupCount[d];
+                snap.max_compute_work_group_size[d] = props.limits.maxComputeWorkGroupSize[d];
+            }
             snap.max_descriptor_set_storage_buffers = props.limits.maxDescriptorSetStorageBuffers;
             snap.max_per_stage_descriptor_storage_buffers = props.limits.maxPerStageDescriptorStorageBuffers;
             if (props.apiVersion >= kVkDecoderMinApiVersion) {
@@ -181,9 +189,14 @@ struct VkCtx {
                 vkGetPhysicalDeviceFeatures2(pds[i], &f2);
                 snap.shader_float16 = (f12.shaderFloat16 == VK_TRUE);
                 snap.storage_buffer_16bit_access = (f16.storageBuffer16BitAccess == VK_TRUE);
+                VkPhysicalDeviceSubgroupProperties sg_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+                VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+                props2.pNext = &sg_props;
+                vkGetPhysicalDeviceProperties2(pds[i], &props2);
+                snap.subgroup_size = sg_props.subgroupSize;
             }
             std::string reason;
-            if (check_vk_decoder_caps(snap, req_bytes, &reason)) { pd = pds[i]; qf = qfam; ok = true; break; }
+            if (check_vk_decoder_caps(snap, req_bytes, &reason)) { pd = pds[i]; qf = qfam; selected_caps = snap; ok = true; break; }
             rejections += "\n  - GPU[" + std::to_string(i) + "] " + props.deviceName + ": " + reason;
         }
         if (!ok) throw std::runtime_error("No Vulkan physical device meets ACE decoder requirements:" + rejections);
@@ -301,7 +314,7 @@ struct VkAceDecoderHandle {
     std::mutex mu;
     bool poisoned = false;
     VkCtx vk;
-    bool use_wino = false;
+    VkKernelPlan plan{};
     std::unordered_map<std::string, BufSlice> W;
     std::array<BufSlice, 8> W_c1_u{}, W_up_u{}, Act_pair{};
     Pipe p_snake_lin{}, p_conv_fp32{}, p_conv_main{}, p_snake{}, p_ps{}, p_out7{}, p_util{};
@@ -313,8 +326,12 @@ struct VkAceDecoderHandle {
     void init(const uint8_t* blob, size_t blob_bytes, int32_t mode) {
         uint64_t max_tensor = 0; std::vector<AcedecTocEntry> toc; std::string err;
         if (!parse_toc_memory(blob, blob_bytes, &toc, &max_tensor, &err)) throw std::runtime_error("Weight validation failed: " + err);
-        use_wino = (mode == VK_ACE_MODE_FP32);
         vk.init(std::max<uint64_t>(kPeakBytes, max_tensor));
+        plan = select_vk_kernel_plan(vk.selected_caps, mode, std::getenv("BELLBIRD_VK_KERNEL_PROFILE"));
+        std::string plan_err;
+        if (!validate_vk_kernel_plan(plan, vk.selected_caps.max_storage_buffer_range, &plan_err)) {
+            plan = make_portable_direct_plan();
+        }
         Buf w_buf = vk.create_buf(static_cast<VkDeviceSize>(blob_bytes), true);
         std::memcpy(w_buf.mapped, blob, blob_bytes);
         for (const auto& e : toc) W[e.name] = {w_buf.buf, e.offset, e.bytes};
@@ -327,18 +344,18 @@ struct VkAceDecoderHandle {
         p_ps = vk.create_pipe(kSpv_pixel_shuffle, sizeof(kSpv_pixel_shuffle), 4, 40);
         p_out7 = vk.create_pipe(kSpv_out_conv7x7, sizeof(kSpv_out_conv7x7), 4, 24);
         p_util = vk.create_pipe(kSpv_util_misc, sizeof(kSpv_util_misc), 3, 12);
-        if (use_wino) {
+        if (plan.uses_winograd()) {
             p_wino_c1_in = vk.create_pipe(kSpv_wino_c1_in, sizeof(kSpv_wino_c1_in), 2, 24);
             p_wino_c1_gemm = vk.create_pipe(kSpv_wino_c1_gemm, sizeof(kSpv_wino_c1_gemm), 3, 16);
             p_wino_c1_out = vk.create_pipe(kSpv_wino_c1_out_spad, sizeof(kSpv_wino_c1_out_spad), 4, 32);
             p_wino_up_in = vk.create_pipe(kSpv_wino_up_in, sizeof(kSpv_wino_up_in), 2, 24);
             p_wino_up_gemm = vk.create_pipe(kSpv_wino_up_gemm, sizeof(kSpv_wino_up_gemm), 3, 20);
             p_wino_up_out = vk.create_pipe(kSpv_wino_up_out_ps, sizeof(kSpv_wino_up_out_ps), 4, 32);
-            // Compute exact 256B-aligned sizes for Winograd transformed weights (b4..b7) and packed snake params.
-            // b0..b3 stay direct FP32 so full-chain SNR stays >= 58 dB while b4..b7 deliver the bulk of the speedup.
+            // Compute exact 256B-aligned sizes for Winograd transformed weights and packed snake params per plan.
             VkDeviceSize wino_w_bytes = 0, act_bytes = 0;
             std::array<VkDeviceSize, 8> c1_off{}, up_off{}, c1_sz{}, up_sz{}, act_off{}, act_sz{};
-            for (int i = 4; i <= 7; ++i) {
+            for (int i = 0; i < 8; ++i) {
+                if (!plan.block_uses_winograd(i)) continue;
                 const auto& b = kAcedecBlocks[i];
                 const VkDeviceSize c_up = b.c_out * b.st * b.sf;
                 c1_off[i] = wino_w_bytes;
@@ -353,11 +370,12 @@ struct VkAceDecoderHandle {
             }
             b_wino_w = vk.create_buf(wino_w_bytes, true);
             b_act = vk.create_buf(act_bytes, true);
-            b_wino = vk.create_buf(kWinoBytes, false);
+            b_wino = vk.create_buf(static_cast<VkDeviceSize>(plan.wino_scratch_bytes), false);
             auto* w_base = static_cast<const uint8_t*>(blob);
             auto* uw_dst = static_cast<uint8_t*>(b_wino_w.mapped);
             auto* act_dst = static_cast<uint8_t*>(b_act.mapped);
-            for (int i = 4; i <= 7; ++i) {
+            for (int i = 0; i < 8; ++i) {
+                if (!plan.block_uses_winograd(i)) continue;
                 const auto& b = kAcedecBlocks[i];
                 const std::string p = "block." + std::to_string(i);
                 const int c_up = static_cast<int>(b.c_out * b.st * b.sf);
@@ -416,9 +434,8 @@ struct VkAceDecoderHandle {
         int pc[10] = {H_up, W_up, C_up, H, W_dim, H_out, W_out, co, st, sf};
         vk.dispatch(cb, p_ps, {x_tmp, whole(b_sc), W.at(p + ".bias"), x_out}, pc, sizeof(pc), static_cast<uint32_t>((co / 4 + 15) / 16), static_cast<uint32_t>(H_out), static_cast<uint32_t>((W_up + 7) / 8));
     }
-    void run_block_wino(int idx, BufSlice x_in, int H, int W_dim) {
-        static constexpr int kC1StripH[8] = {0, 0, 0, 136, 68, 34, 17, 8};
-        static constexpr int kUpStripH[8] = {0, 0, 0,  68, 68, 34, 17, 17};
+    void run_block_wino(int idx, BufSlice x_in, BufSlice x_out, int H, int W_dim) {
+        const auto& bp = plan.blocks[static_cast<size_t>(idx)];
         const auto& b = kAcedecBlocks[idx];
         const std::string p = "block." + std::to_string(idx);
         const int ci = static_cast<int>(b.c_in), co = static_cast<int>(b.c_out);
@@ -427,6 +444,7 @@ struct VkAceDecoderHandle {
         const int ci4 = ci / 4, co4 = co / 4, cup4 = c_up / 4;
         const int H_pairs = H / 2, W_pairs = W_dim / 2;
         const int W_up = W_dim + 1, V_w = W_up + 1, W_out = W_dim * sf;
+        const BufSlice wino_mid = (x_out.buf == b_a.buf) ? whole(b_b) : whole(b_a);
 
         // 1. Fast 1x1 shortcut GEMM (batch=1): x_in -> b_sc
         {
@@ -435,52 +453,56 @@ struct VkAceDecoderHandle {
             vk.dispatch(cb, p_wino_c1_gemm, {x_in, W.at(p + ".shortcut.weight"), whole(b_sc)}, pc_sc, sizeof(pc_sc),
                         static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((M_sc + 3) / 4 + 3) / 4), 1u);
         }
-        // 2. First snake + zero-pad: x_in -> b_up
+        // 2. First snake + zero-pad: x_in -> b_up (x_in is dead after this barrier)
         run_snake_pad(x_in, W.at(p + ".alpha"), W.at(p + ".inverse_beta"), whole(b_up), H, W_dim, ci, W_pad);
-        // 3. Winograd F(2x2, 3x3) conv1 + fused bias + snake + zero-pad: b_up -> b_a (padded)
-        const int c1_sh = kC1StripH[idx];
+        // 3. Winograd F(2x2, 3x3) conv1 + fused bias + snake + zero-pad: b_up -> wino_mid (padded)
+        const int c1_sh = bp.c1_strip_h;
         for (int th0 = 0; th0 < H_pairs; th0 += c1_sh) {
-            const int T_strip = c1_sh * W_pairs;
+            const int sh = std::min(c1_sh, H_pairs - th0);
+            const int T_strip = sh * W_pairs;
             const VkDeviceSize v_bytes = 16ull * static_cast<VkDeviceSize>(T_strip) * ci * 2ull;
             const VkDeviceSize m_off = align256(v_bytes);
             const VkDeviceSize m_bytes = 16ull * static_cast<VkDeviceSize>(T_strip) * co * 2ull;
             BufSlice v_sl = {b_wino.buf, 0, v_bytes};
             BufSlice m_sl = {b_wino.buf, m_off, m_bytes};
-            int pc_in[6] = {W_pad, ci4, W_pairs, th0, c1_sh, T_strip};
+            int pc_in[6] = {W_pad, ci4, W_pairs, th0, sh, T_strip};
             vk.dispatch(cb, p_wino_c1_in, {whole(b_up), v_sl}, pc_in, sizeof(pc_in),
                         static_cast<uint32_t>((ci4 + 15) / 16), static_cast<uint32_t>((T_strip + 7) / 8), 1u);
-            // Loop p=0..15 with gz=1 so each U[p] (64-512 KB) stays L2-resident on Adreno 830;
-            // emit barrier only after the final p=15 slice since all slices are disjoint.
+            // Loop p=0..15 with gz=1 so each U[p] (64-512 KB) stays L2-resident;
+            // emit trailing barrier only after p=15 when plan.single_trailing_wino_barrier is enabled.
             for (int pi = 0; pi < 16; ++pi) {
+                const bool emit_bar = !plan.single_trailing_wino_barrier || (pi == 15);
                 int pc_gm[4] = {T_strip, co4, ci4, pi};
                 vk.dispatch(cb, p_wino_c1_gemm, {v_sl, W_c1_u[idx], m_sl}, pc_gm, sizeof(pc_gm),
-                            static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((T_strip + 3) / 4 + 3) / 4), 1u, pi == 15);
+                            static_cast<uint32_t>((co4 / 2 + 15) / 16), static_cast<uint32_t>(((T_strip + 3) / 4 + 3) / 4), 1u, emit_bar);
             }
-            int pc_out[8] = {H, W_dim, W_pad, co4, W_pairs, th0, c1_sh, T_strip};
-            vk.dispatch(cb, p_wino_c1_out, {m_sl, W.at(p + ".conv1.bias"), Act_pair[idx], whole(b_a)}, pc_out, sizeof(pc_out),
+            int pc_out[8] = {H, W_dim, W_pad, co4, W_pairs, th0, sh, T_strip};
+            vk.dispatch(cb, p_wino_c1_out, {m_sl, W.at(p + ".conv1.bias"), Act_pair[idx], wino_mid}, pc_out, sizeof(pc_out),
                         static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>((T_strip + 7) / 8), 1u);
         }
-        // 4. 1D Winograd F(2, 3) upsample + fused vectorized pixel_shuffle: b_a + b_sc -> b_b (unpadded)
-        const int up_sh = kUpStripH[idx];
+        // 4. 1D Winograd F(2, 3) upsample + fused vectorized pixel_shuffle: wino_mid + b_sc -> x_out (unpadded)
+        const int up_sh = bp.up_strip_h;
         for (int th0 = 0; th0 < H_pairs; th0 += up_sh) {
-            const int T_v = up_sh * V_w;
-            const int M_up = up_sh * W_up;
+            const int sh = std::min(up_sh, H_pairs - th0);
+            const int T_v = sh * V_w;
+            const int M_up = sh * W_up;
             const VkDeviceSize v_bytes = 4ull * static_cast<VkDeviceSize>(T_v) * co * 2ull;
             const VkDeviceSize m_off = align256(v_bytes);
             const VkDeviceSize m_bytes = 4ull * static_cast<VkDeviceSize>(M_up) * c_up * 2ull;
             BufSlice v_sl = {b_wino.buf, 0, v_bytes};
             BufSlice m_sl = {b_wino.buf, m_off, m_bytes};
-            int pc_in[6] = {W_pad, co4, V_w, th0, up_sh, T_v};
-            vk.dispatch(cb, p_wino_up_in, {whole(b_a), v_sl}, pc_in, sizeof(pc_in),
+            int pc_in[6] = {W_pad, co4, V_w, th0, sh, T_v};
+            vk.dispatch(cb, p_wino_up_in, {wino_mid, v_sl}, pc_in, sizeof(pc_in),
                         static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>((T_v + 7) / 8), 1u);
             for (int pi = 0; pi < 4; ++pi) {
-                int pc_gm[5] = {up_sh, W_up, cup4, co4, pi};
+                const bool emit_bar = !plan.single_trailing_wino_barrier || (pi == 3);
+                int pc_gm[5] = {sh, W_up, cup4, co4, pi};
                 vk.dispatch(cb, p_wino_up_gemm, {v_sl, W_up_u[idx], m_sl}, pc_gm, sizeof(pc_gm),
-                            static_cast<uint32_t>((cup4 / 2 + 15) / 16), static_cast<uint32_t>(((M_up + 3) / 4 + 3) / 4), 1u, pi == 3);
+                            static_cast<uint32_t>((cup4 / 2 + 15) / 16), static_cast<uint32_t>(((M_up + 3) / 4 + 3) / 4), 1u, emit_bar);
             }
-            int pc_out[8] = {up_sh, W_up, cup4, W_dim, W_out, co4, th0, sf};
-            vk.dispatch(cb, p_wino_up_out, {m_sl, whole(b_sc), W.at(p + ".bias"), whole(b_b)}, pc_out, sizeof(pc_out),
-                        static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>(up_sh), static_cast<uint32_t>((W_up + 7) / 8));
+            int pc_out[8] = {sh, W_up, cup4, W_dim, W_out, co4, th0, sf};
+            vk.dispatch(cb, p_wino_up_out, {m_sl, whole(b_sc), W.at(p + ".bias"), x_out}, pc_out, sizeof(pc_out),
+                        static_cast<uint32_t>((co4 + 15) / 16), static_cast<uint32_t>(sh), static_cast<uint32_t>((W_up + 7) / 8));
         }
     }
     void flush_cb() {
@@ -524,21 +546,23 @@ struct VkAceDecoderHandle {
             for (int ti = 0; ti < 2; ++ti) {
                 if (ti > 0) ck(vkBeginCommandBuffer(cb, &bi), "BeginTile");
                 BufSlice b2_slice = {b_b2.buf, static_cast<VkDeviceSize>(starts[ti]) * row_b2_bytes, static_cast<VkDeviceSize>(kTileT) * row_b2_bytes};
-                if (use_wino) {
-                    run_block(3, p_conv_fp32, b2_slice, whole(b_a), whole(b_b), kTileT, 32);
-                    run_block_wino(4, whole(b_b), kTileT, 64);
-                    run_block_wino(5, whole(b_b), kTileT, 128);
-                    run_block_wino(6, whole(b_b), kTileT, 512);
-                    run_block_wino(7, whole(b_b), kTileT, 1024);
+                BufSlice cur = whole(b_b), other = whole(b_a);
+                if (plan.block_uses_winograd(3)) {
+                    run_block_wino(3, b2_slice, cur, kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
                 } else {
-                    run_block(3, p_conv_main, b2_slice, whole(b_a), whole(b_b), kTileT, 32);
-                    run_block(4, p_conv_main, whole(b_b), whole(b_b), whole(b_a), kTileT, 64);
-                    run_block(5, p_conv_main, whole(b_a), whole(b_a), whole(b_b), kTileT, 128);
-                    run_block(6, p_conv_main, whole(b_b), whole(b_b), whole(b_a), kTileT, 512);
-                    run_block(7, p_conv_main, whole(b_a), whole(b_a), whole(b_b), kTileT, 1024);
+                    run_block(3, p_conv_main, b2_slice, other, cur, kTileT, static_cast<int>(kAcedecBlocks[3].f_in));
+                }
+                for (int idx = 4; idx <= 7; ++idx) {
+                    const int w_dim = static_cast<int>(kAcedecBlocks[idx].f_in);
+                    if (plan.block_uses_winograd(idx)) {
+                        run_block_wino(idx, cur, other, kTileT, w_dim);
+                    } else {
+                        run_block(idx, p_conv_main, cur, cur, other, kTileT, w_dim);
+                    }
+                    std::swap(cur, other);
                 }
                 int pc7[6] = {kTileT, 2048, keeps_l[ti], keeps_r[ti], dst_rows[ti], kFullT};
-                vk.dispatch(cb, p_out7, {whole(b_b), W.at("output.weight"), W.at("output.bias"), side_spec}, pc7, sizeof(pc7), 128u, static_cast<uint32_t>((keeps_r[ti] - keeps_l[ti] + 7) / 8), 1);
+                vk.dispatch(cb, p_out7, {cur, W.at("output.weight"), W.at("output.bias"), side_spec}, pc7, sizeof(pc7), 128u, static_cast<uint32_t>((keeps_r[ti] - keeps_l[ti] + 7) / 8), 1);
                 if (side == 1 && ti == 1) {
                     VkMemoryBarrier hm{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; hm.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; hm.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
                     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hm, 0, nullptr, 0, nullptr);

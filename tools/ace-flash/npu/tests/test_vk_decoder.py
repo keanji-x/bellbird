@@ -154,6 +154,14 @@ int main() {{
     {{ auto c = good(); c.max_descriptor_set_storage_buffers = 4; assert(!check_vk_decoder_caps(c, req, &r)); }}
     {{ auto c = good(); c.max_per_stage_descriptor_storage_buffers = 4; assert(!check_vk_decoder_caps(c, req, &r) && r.find("maxPerStageDescriptorStorageBuffers") != std::string::npos); }}
     {{ auto c = good(); c.max_per_stage_descriptor_storage_buffers = 5; assert(check_vk_decoder_caps(c, req, &r)); }}
+    assert(kMinSharedMemoryBytes == 4928u);
+    assert(kMinWorkGroupSizeX == 64u && kMinWorkGroupSizeY == 16u && kMinWorkGroupSizeZ == 8u);
+    {{ auto c = good(); c.max_compute_shared_memory_size = kMinSharedMemoryBytes; assert(check_vk_decoder_caps(c, req, &r)); }}
+    {{ auto c = good(); c.max_compute_shared_memory_size = kMinSharedMemoryBytes - 1u; assert(!check_vk_decoder_caps(c, req, &r) && r.find("maxComputeSharedMemorySize") != std::string::npos); }}
+    {{ auto c = good(); c.max_compute_work_group_size[0] = 64u; c.max_compute_work_group_size[1] = 16u; c.max_compute_work_group_size[2] = 8u; assert(check_vk_decoder_caps(c, req, &r)); }}
+    {{ auto c = good(); c.max_compute_work_group_size[0] = 63u; assert(!check_vk_decoder_caps(c, req, &r) && r.find("maxComputeWorkGroupSize") != std::string::npos); }}
+    {{ auto c = good(); c.max_compute_work_group_size[1] = 15u; assert(!check_vk_decoder_caps(c, req, &r) && r.find("maxComputeWorkGroupSize") != std::string::npos); }}
+    {{ auto c = good(); c.max_compute_work_group_size[2] = 7u; assert(!check_vk_decoder_caps(c, req, &r) && r.find("maxComputeWorkGroupSize") != std::string::npos); }}
     assert(validate_acedec_entry(256, 512, 1024));
     assert(!validate_acedec_entry(256, 0, 1024));
     assert(!validate_acedec_entry(260, 128, 1024));
@@ -360,3 +368,165 @@ int main() {{
     )
     subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{VK_DIR}", str(cpp_src), "-o", str(cpp_exe)], check=True)
     subprocess.run([str(cpp_exe)], check=True)
+
+
+def test_vk_kernel_plan_selection_and_budget(tmp_path):
+    src, exe = tmp_path / "test_vk_kernel_plan.cpp", tmp_path / "test_vk_kernel_plan"
+    src.write_text(
+        """#include <cassert>
+#include <cstdint>
+#include <string>
+#include "vk_kernel_plan.h"
+
+static VkDeviceCapSnapshot make_caps(uint32_t vendor_id, uint32_t subgroup_size, uint64_t max_ssbo = 256ull << 20) {
+    VkDeviceCapSnapshot c;
+    c.api_version = kVkDecoderMinApiVersion;
+    c.has_compute_queue = true;
+    c.shader_float16 = true;
+    c.storage_buffer_16bit_access = true;
+    c.max_storage_buffer_range = max_ssbo;
+    c.min_storage_buffer_offset_alignment = 256;
+    c.max_compute_work_group_invocations = 256;
+    c.max_compute_work_group_count[0] = 65535;
+    c.max_compute_work_group_count[1] = 65535;
+    c.max_compute_work_group_count[2] = 65535;
+    c.max_descriptor_set_storage_buffers = 8;
+    c.max_per_stage_descriptor_storage_buffers = 5;
+    c.vendor_id = vendor_id;
+    c.subgroup_size = subgroup_size;
+    return c;
+}
+
+static void assert_all_direct(const VkKernelPlan& p) {
+    assert(p.profile == VkKernelProfileId::PortableDirect);
+    assert(!p.uses_winograd());
+    assert(p.wino_scratch_bytes == 0u);
+    assert(!p.single_trailing_wino_barrier);
+    for (int i = 0; i < 8; ++i) assert(!p.block_uses_winograd(i));
+}
+
+static void assert_default_wino(const VkKernelPlan& p, VkKernelProfileId expected_profile) {
+    constexpr int exp_c1[8] = {0, 0, 0, 136, 68, 34, 17, 8};
+    constexpr int exp_up[8] = {0, 0, 0,  68, 68, 34, 17, 17};
+    assert(p.profile == expected_profile);
+    assert(p.uses_winograd());
+    assert(p.wino_scratch_bytes == kDefaultWinoScratchBytes);
+    assert(p.single_trailing_wino_barrier);
+    for (int i = 0; i < 4; ++i) assert(!p.block_uses_winograd(i));
+    for (int i = 4; i <= 7; ++i) {
+        assert(p.block_uses_winograd(i));
+        assert(p.blocks[i].c1_strip_h == exp_c1[i]);
+        assert(p.blocks[i].up_strip_h == exp_up[i]);
+    }
+    assert(!p.block_uses_winograd(-1));
+    assert(!p.block_uses_winograd(8));
+}
+
+int main() {
+    std::string reason;
+    // Adreno 830 (0x5143), subgroup=64, FP32 -> AdrenoFastWinograd
+    auto adreno = make_caps(static_cast<uint32_t>(VkGpuVendor::QualcommAdreno), 64u);
+    auto p_adreno = select_vk_kernel_plan(adreno, VK_ACE_MODE_FP32);
+    assert_default_wino(p_adreno, VkKernelProfileId::AdrenoFastWinograd);
+    assert(validate_vk_kernel_plan(p_adreno, adreno.max_storage_buffer_range, &reason) && reason.empty());
+
+    // Adreno with subgroup_size == 0 (unknown) still enables AdrenoFastWinograd
+    auto adreno_sg0 = make_caps(static_cast<uint32_t>(VkGpuVendor::QualcommAdreno), 0u);
+    assert_default_wino(select_vk_kernel_plan(adreno_sg0, VK_ACE_MODE_FP32, nullptr), VkKernelProfileId::AdrenoFastWinograd);
+    assert_default_wino(select_vk_kernel_plan(adreno_sg0, VK_ACE_MODE_FP32, ""), VkKernelProfileId::AdrenoFastWinograd);
+    assert_default_wino(select_vk_kernel_plan(adreno_sg0, VK_ACE_MODE_FP32, "AUTO"), VkKernelProfileId::AdrenoFastWinograd);
+    assert_default_wino(select_vk_kernel_plan(adreno_sg0, VK_ACE_MODE_FP32, "bogus_profile"), VkKernelProfileId::AdrenoFastWinograd);
+
+    // Adreno MIX / FP16 -> PortableDirect
+    assert_all_direct(select_vk_kernel_plan(adreno, VK_ACE_MODE_MIX));
+    assert_all_direct(select_vk_kernel_plan(adreno, VK_ACE_MODE_FP16));
+
+    // ARM Mali / PowerVR / Unknown FP32 -> PortableDirect
+    auto mali = make_caps(static_cast<uint32_t>(VkGpuVendor::ArmMali), 32u);
+    auto pvr = make_caps(static_cast<uint32_t>(VkGpuVendor::ImaginationPowerVR), 32u);
+    auto unk = make_caps(static_cast<uint32_t>(VkGpuVendor::Unknown), 64u);
+    assert_all_direct(select_vk_kernel_plan(mali, VK_ACE_MODE_FP32));
+    assert_all_direct(select_vk_kernel_plan(pvr, VK_ACE_MODE_FP32));
+    assert_all_direct(select_vk_kernel_plan(unk, VK_ACE_MODE_FP32));
+
+    // Adreno low SSBO range or small subgroup -> PortableDirect
+    auto adreno_low_mem = make_caps(static_cast<uint32_t>(VkGpuVendor::QualcommAdreno), 64u, kDefaultWinoScratchBytes - 1u);
+    auto adreno_small_sg = make_caps(static_cast<uint32_t>(VkGpuVendor::QualcommAdreno), 16u);
+    assert_all_direct(select_vk_kernel_plan(adreno_low_mem, VK_ACE_MODE_FP32));
+    assert_all_direct(select_vk_kernel_plan(adreno_small_sg, VK_ACE_MODE_FP32));
+
+    // Explicit overrides (case-insensitive)
+    assert_all_direct(select_vk_kernel_plan(adreno, VK_ACE_MODE_FP32, "direct"));
+    assert_all_direct(select_vk_kernel_plan(adreno, VK_ACE_MODE_FP32, "DIRECT"));
+    assert_default_wino(select_vk_kernel_plan(mali, VK_ACE_MODE_FP32, "winograd"), VkKernelProfileId::ExplicitWinograd);
+    assert_default_wino(select_vk_kernel_plan(mali, VK_ACE_MODE_FP32, "ADRENO_WINO"), VkKernelProfileId::ExplicitWinograd);
+    // Explicit winograd still refuses non-FP32 or insufficient SSBO range
+    assert_all_direct(select_vk_kernel_plan(mali, VK_ACE_MODE_MIX, "winograd"));
+    assert_all_direct(select_vk_kernel_plan(mali, VK_ACE_MODE_FP16, "adreno_wino"));
+    assert_all_direct(select_vk_kernel_plan(adreno_low_mem, VK_ACE_MODE_FP32, "winograd"));
+
+    // Strip byte helpers
+    assert(wino_c1_strip_bytes(-1, 8) == 0u);
+    assert(wino_c1_strip_bytes(8, 8) == 0u);
+    assert(wino_c1_strip_bytes(4, 0) == 0u);
+    assert(wino_up_strip_bytes(4, -1) == 0u);
+    assert(wino_c1_strip_bytes(4, 68) <= kDefaultWinoScratchBytes);
+    assert(wino_up_strip_bytes(7, 17) <= kDefaultWinoScratchBytes);
+
+    // Validation rejections
+    {
+        auto bad = make_default_winograd_plan(VkKernelProfileId::ExplicitWinograd, "bad_blk2");
+        bad.blocks[2] = {VkBlockKernel::WinogradF2x2, 136, 68};
+        assert(!validate_vk_kernel_plan(bad, 256ull << 20, &reason) && reason.find("block.2") != std::string::npos);
+    }
+    {
+        auto bad = make_default_winograd_plan(VkKernelProfileId::ExplicitWinograd, "bad_c1");
+        bad.blocks[4].c1_strip_h = 0;
+        assert(!validate_vk_kernel_plan(bad, 256ull << 20, &reason) && reason.find("c1_strip_h") != std::string::npos);
+    }
+    {
+        auto bad = make_default_winograd_plan(VkKernelProfileId::ExplicitWinograd, "bad_up");
+        bad.blocks[7].up_strip_h = kMaxWinoStripH + 1;
+        assert(!validate_vk_kernel_plan(bad, 256ull << 20, &reason) && reason.find("up_strip_h") != std::string::npos);
+    }
+    {
+        auto bad = make_default_winograd_plan(VkKernelProfileId::ExplicitWinograd, "bad_scratch");
+        bad.wino_scratch_bytes = 16ull << 20;
+        assert(!validate_vk_kernel_plan(bad, 256ull << 20, &reason) && reason.find("scratch") != std::string::npos);
+    }
+    {
+        auto bad = make_default_winograd_plan(VkKernelProfileId::ExplicitWinograd, "bad_range");
+        assert(!validate_vk_kernel_plan(bad, kDefaultWinoScratchBytes - 1u, &reason) && reason.find("maxStorageBufferRange") != std::string::npos);
+    }
+    {
+        auto bad = make_default_winograd_plan(VkKernelProfileId::ExplicitWinograd, "zero_scratch");
+        bad.wino_scratch_bytes = 0u;
+        assert(!validate_vk_kernel_plan(bad, 256ull << 20, &reason) && reason.find("non-zero") != std::string::npos);
+    }
+
+    // Valid custom subset plan (only block.6 and block.7 using WinogradF2x2)
+    {
+        VkKernelPlan custom = make_portable_direct_plan();
+        custom.profile = VkKernelProfileId::ExplicitWinograd;
+        custom.profile_name = "custom_b6_b7";
+        custom.blocks[6] = {VkBlockKernel::WinogradF2x2, 17, 17};
+        custom.blocks[7] = {VkBlockKernel::WinogradF2x2, 8, 17};
+        custom.wino_scratch_bytes = std::max(
+            std::max(wino_c1_strip_bytes(6, 17), wino_up_strip_bytes(6, 17)),
+            std::max(wino_c1_strip_bytes(7, 8), wino_up_strip_bytes(7, 17))
+        );
+        assert(custom.uses_winograd());
+        assert(!custom.block_uses_winograd(4) && !custom.block_uses_winograd(5));
+        assert(custom.block_uses_winograd(6) && custom.block_uses_winograd(7));
+        assert(validate_vk_kernel_plan(custom, 256ull << 20, &reason) && reason.empty());
+    }
+
+    // PortableDirect with zero scratch passes even against max_storage_buffer_range == 0
+    assert(validate_vk_kernel_plan(make_portable_direct_plan(), 0u, &reason));
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{VK_DIR}", str(src), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
