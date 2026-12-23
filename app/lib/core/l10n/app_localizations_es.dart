@@ -1344,14 +1344,14 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => 'Máx';
 
   @override
-  String get radioTuneRenderTurboLabel => 'Turbo';
+  String get radioTuneRenderTurboLabel => 'Turbo 9-NFE';
 
   @override
-  String get radioTuneRenderStudioLabel => 'Estudio';
+  String get radioTuneRenderStudioLabel => 'Estudio 16-NFE';
 
   @override
   String get radioTuneRenderModeHint =>
-      'Máx: rápido · Turbo: equilibrio · Estudio: máxima calidad';
+      'Máx: rápido · Turbo: equilibrio · Estudio: 16';
 
   @override
   String get radioTuneFastStartLabel => 'Inicio rápido (5 s)';
@@ -1483,4 +1483,14 @@ class AppLocalizationsEs extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return 'Genera 1 s de música estéreo en $rtfText s. Orientado a generación sin conexión con pausas de búfer.';
   }
+
+  @override
+  String get crashLoopRecoveryTitle =>
+      'La inicialización anterior se interrumpió. La carga automática está en pausa.';
+
+  @override
+  String get crashLoopCopyReport => 'Abrir diagnóstico';
+
+  @override
+  String get crashLoopRetryInit => 'Reintentar carga';
 }

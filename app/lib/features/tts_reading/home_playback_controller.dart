@@ -254,7 +254,7 @@ class HomePlaybackController extends ChangeNotifier {
   void _subscribeEngineInit() {
     _engineInitSub = bridge.engineInitEvents.listen(
       (progress) {
-        if (_disposed) return;
+        if (_disposed || progress.stage == EngineInitStage.traceUpdated) return;
         _initProgress = progress;
         if (_loading) _notify();
       },
@@ -330,7 +330,11 @@ class HomePlaybackController extends ChangeNotifier {
     if (_disposed) return;
 
     if (!status.ready) {
-      final modelGuide = await bridge.getDeviceModelGuideInfo();
+      // In CRASH_LOOP recovery mode, present the recovery banner immediately without waiting
+      // on multi-GB `.bbpack` SHA-256 verification inside `getDeviceModelGuideInfo()`.
+      final modelGuide = status.isCrashLoopDeferred
+          ? (_modelGuideInfo ?? DeviceModelGuideInfo.fallback())
+          : await bridge.getDeviceModelGuideInfo();
       if (_disposed) return;
       final languageCode = _languageCode();
       final needsCanvasReset = _engineStatus.ready ||
@@ -518,6 +522,15 @@ class HomePlaybackController extends ChangeNotifier {
       });
     }
     if (voicesUnavailable || modelChanged) await reloadVoices();
+  }
+
+  /// Apply an authoritative [EngineStatus] returned from native without triggering another open.
+  void applyEngineStatus(EngineStatus status) {
+    if (_disposed) return;
+    _engineStatus = status;
+    _loading = false;
+    _stopLoadingHintTimer();
+    _notify();
   }
 
   /// Rechecks model availability. Returns `true` when engine is ready after check.

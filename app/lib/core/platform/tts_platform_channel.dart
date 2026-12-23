@@ -82,6 +82,8 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<EngineStatus> getEngineStatus() => _engine.getEngineStatus();
   @override
+  Future<EngineStatus> retryAfterCrashLoop() => _engine.retryAfterCrashLoop();
+  @override
   Stream<EngineInitProgress> get engineInitEvents => _engine.engineInitEvents;
   @override
   Future<bool> openExternalUrl(String url) => _engine.openExternalUrl(url);

@@ -249,6 +249,14 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     return engineStatus;
   }
 
+  int retryAfterCrashLoopCalls = 0;
+
+  @override
+  Future<EngineStatus> retryAfterCrashLoop() async {
+    retryAfterCrashLoopCalls++;
+    return engineStatus;
+  }
+
   @override
   Future<DeviceModelGuideInfo> getDeviceModelGuideInfo() async =>
       deviceModelGuideInfo;

@@ -17,7 +17,7 @@
 
     <application
         android:label="Bellbird"
-        android:name="${applicationName}"
+        android:name=".engine.BellbirdApplication"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
         android:localeConfig="@xml/locales_config"

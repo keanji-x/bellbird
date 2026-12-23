@@ -1277,13 +1277,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => '极限';
 
   @override
-  String get radioTuneRenderTurboLabel => '极速';
+  String get radioTuneRenderTurboLabel => '极速 9 步';
 
   @override
-  String get radioTuneRenderStudioLabel => '无损';
+  String get radioTuneRenderStudioLabel => '无损 16 步';
 
   @override
-  String get radioTuneRenderModeHint => '极限最快 · 极速均衡 · 无损最高音质';
+  String get radioTuneRenderModeHint => '极限最快 · 极速均衡 · 无损完整 16 步 DiT';
 
   @override
   String get radioTuneFastStartLabel => '首段快开（5s）';
@@ -1409,4 +1409,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String benchmarkMusicResultExplainSlow(String rtfText) {
     return '生成 1 秒立体声音乐需 $rtfText 秒，适合离线生成（段间需等待缓冲）。';
   }
+
+  @override
+  String get crashLoopRecoveryTitle => '上次初始化异常中断，已暂停自动加载';
+
+  @override
+  String get crashLoopCopyReport => '查看诊断报告';
+
+  @override
+  String get crashLoopRetryInit => '重新尝试初始化';
 }

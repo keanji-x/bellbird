@@ -77,7 +77,12 @@ internal fun isBenchmarkTargetStillInstalled(
 }
 
 internal fun safeGetEngineStatus(context: Context): Map<String, Any?> = try {
-    EngineBridge.getEngineStatus(context)
+    EngineBridge.installBreadcrumb(context)
+    if (EngineBridge.isCrashLoopDeferred() && !EngineBridge.isInitialized()) {
+        EngineBridge.getCachedEngineStatus()
+    } else {
+        EngineBridge.getEngineStatus(context)
+    }
 } catch (t: Throwable) {
     Diagnostics.recordInitThrowable(t)
     hashMapOf(
@@ -92,6 +97,8 @@ internal fun safeGetEngineStatus(context: Context): Map<String, Any?> = try {
         "supportsBatch4" to false,
         "supportsStyleControl" to false,
         "supportsVoiceCloning" to false,
+        "initState" to Diagnostics.engine.init.name,
+        "recovery" to io.bellbird.tts.diagnostics.CrashLoopGuard.state.name,
     )
 }
 
@@ -188,6 +195,19 @@ internal class DiagnosticsChannelHandler(
                     onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
                 ) {
                     val status = safeGetEngineStatus(appContext)
+                    activity.runOnUiThread { result.success(status) }
+                }
+            }
+            "retryAfterCrashLoop" -> {
+                executor.submitOrCancel(
+                    isDestroyed = activityDestroyed::get,
+                    onRejected = { result.error("CANCELLED", "Activity destroyed", null) },
+                ) {
+                    val status = runCatching { EngineBridge.retryAfterCrashLoop(appContext) }
+                        .getOrElse { t ->
+                            Diagnostics.recordInitThrowable(t)
+                            safeGetEngineStatus(appContext)
+                        }
                     activity.runOnUiThread { result.success(status) }
                 }
             }

@@ -153,6 +153,8 @@ size_t bellbird_observation(const VoiceStreamHandle* handle, double* output, siz
 #if defined(__unix__) || defined(__APPLE__)
 int64_t bellbird_install_breadcrumb(int32_t fd);
 #endif
+uint8_t bellbird_model_family(void);
+size_t bellbird_active_accel_info(int32_t* out, size_t capacity);
 
 /* System 1 prosody control & validation (ffi/prosody.rs) */
 VoiceStatus bellbird_prosody_set_config(uint8_t mode, uint8_t intensity);

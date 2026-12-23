@@ -52,6 +52,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   AppLanguageController? _ownedLanguageController;
   AppLanguageController? _languageController;
   bool _managingRole = false;
+  bool _modelsOpenedDuringDeferral = false;
+  bool _retryingCrashLoop = false;
 
   @override
   void initState() {
@@ -635,12 +637,135 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     );
   }
 
+  Future<void> _openDiagnosticsPage() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => AppLanguageScope(
+          controller: _effectiveLanguageController,
+          child: DiagnosticsPage(
+            bridge: _bridge,
+            palette: _ctrl.currentVoice.palette,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _retryAfterCrashLoop() async {
+    if (_retryingCrashLoop) return;
+    setState(() => _retryingCrashLoop = true);
+    try {
+      final status = await _bridge.retryAfterCrashLoop();
+      if (!mounted) return;
+      if (status.ready) {
+        _modelsOpenedDuringDeferral = false;
+        await _ctrl.recheckModelPack();
+      } else {
+        _ctrl.applyEngineStatus(status);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _retryingCrashLoop = false);
+      } else {
+        _retryingCrashLoop = false;
+      }
+    }
+  }
+
+  Widget _buildCrashLoopBanner(MorandiPalette pal) {
+    final s = AppStrings.of(context);
+    return Container(
+      key: const Key('crash_loop_recovery_banner'),
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: pal.surfaceFlat.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: pal.accent.withValues(alpha: 0.55)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.shield_outlined, size: 18, color: pal.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  s.crashLoopRecoveryTitle,
+                  style: TextStyle(
+                    color: pal.ink,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              FilledButton.icon(
+                key: const Key('crash_loop_open_diagnostics'),
+                onPressed: _openDiagnosticsPage,
+                style: FilledButton.styleFrom(
+                  backgroundColor: pal.accent,
+                  foregroundColor: pal.surfaceBottom,
+                  minimumSize: const Size(0, 36),
+                ),
+                icon: const Icon(Icons.bug_report_outlined, size: 16),
+                label: Text(s.crashLoopCopyReport),
+              ),
+              OutlinedButton.icon(
+                key: const Key('crash_loop_retry_init'),
+                onPressed: _retryingCrashLoop ? null : _retryAfterCrashLoop,
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: pal.ink,
+                  side: BorderSide(color: pal.ink.withValues(alpha: 0.3)),
+                  minimumSize: const Size(0, 36),
+                ),
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: Text(s.crashLoopRetryInit),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   /// Full-screen missing-model onboarding branch (`!loading && !engineStatus.ready`).
   /// Keeps zero `VoiceHeader` and zero dead `PlayerControls` on screen.
   Widget Function(bool compact, double maxHeight) _buildMissingModelBranch(
     MorandiPalette pal,
   ) {
-    return (compact, maxHeight) => ModelSelectionPage(
+    final isDeferred = _ctrl.engineStatus.isCrashLoopDeferred;
+    if (isDeferred && !_modelsOpenedDuringDeferral) {
+      final s = AppStrings.of(context);
+      return (compact, maxHeight) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildCrashLoopBanner(pal),
+          Expanded(
+            child: Center(
+              child: TextButton.icon(
+                key: const Key('crash_loop_open_models'),
+                onPressed: () {
+                  setState(() => _modelsOpenedDuringDeferral = true);
+                },
+                style: TextButton.styleFrom(foregroundColor: pal.ink),
+                icon: const Icon(Icons.folder_open_outlined, size: 18),
+                label: Text(s.modelSelectTitle),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    final page = ModelSelectionPage(
       bridge: _bridge,
       store: _modelStore,
       palette: pal,
@@ -650,6 +775,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       rechecking: _ctrl.recheckingModel,
       onRecheck: _recheckModelPack,
       onOpenSettings: _openSettings,
+    );
+    if (!isDeferred) {
+      return (compact, maxHeight) => page;
+    }
+    return (compact, maxHeight) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _buildCrashLoopBanner(pal),
+        Expanded(child: page),
+      ],
     );
   }
 

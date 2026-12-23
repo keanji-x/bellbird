@@ -672,7 +672,8 @@ class BellbirdEngineService : Service() {
         var taskGeneration = 0L
         try {
             if (task.cancelToken.isCancelled()) return
-            if (!EngineBridge.ensureInitialized(applicationContext)) return
+            EngineBridge.installBreadcrumb(applicationContext)
+            if (EngineBridge.isCrashLoopDeferred() || !EngineBridge.ensureInitialized(applicationContext)) return
             if (task.cancelToken.isCancelled()) return
             val startSnap = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 && !it.isMusic } ?: return
             taskGeneration = startSnap.generation
@@ -721,7 +722,8 @@ class BellbirdEngineService : Service() {
             wakeLock = createWakeLock()
             renewWakeLock(wakeLock)
 
-            if (!EngineBridge.ensureInitialized(applicationContext)) {
+            EngineBridge.installBreadcrumb(applicationContext)
+            if (EngineBridge.isCrashLoopDeferred() || !EngineBridge.ensureInitialized(applicationContext)) {
                 safeCallback {
                     callback.onSessionError(
                         session.sessionId,

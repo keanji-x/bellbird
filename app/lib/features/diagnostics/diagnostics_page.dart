@@ -23,10 +23,18 @@ class DiagnosticsPage extends StatefulWidget {
   State<DiagnosticsPage> createState() => _DiagnosticsPageState();
 }
 
-class _DiagnosticsPageState extends State<DiagnosticsPage> {
+class _DiagnosticsPageState extends State<DiagnosticsPage>
+    with WidgetsBindingObserver {
   // Retain exactly what was previewed, including across language changes.
-  late Future<DiagnosticSnapshot?> _snapshot = widget.bridge
-      .getDiagnosticSnapshot();
+  late Future<DiagnosticSnapshot?> _snapshot = _loadSnapshot(silent: false);
+
+  StreamSubscription<EngineInitProgress>? _initSub;
+  Timer? _fallbackTimer;
+  int _fallbackTicks = 0;
+  static const int _maxFallbackTicks = 6;
+  int _refreshSeq = 0;
+  bool _appVisible = true;
+  DiagnosticInitState _lastInitState = DiagnosticInitState.unknown;
 
   String? _runId;
   bool _running = false;
@@ -34,25 +42,122 @@ class _DiagnosticsPageState extends State<DiagnosticsPage> {
   bool _saving = false;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _initSub = widget.bridge.engineInitEvents.listen(
+      (progress) {
+        if (!mounted || !_appVisible || _running || _saving) return;
+        if (progress.stage == EngineInitStage.ready ||
+            progress.stage == EngineInitStage.missing ||
+            progress.stage == EngineInitStage.failed ||
+            progress.stage == EngineInitStage.deferred ||
+            progress.stage == EngineInitStage.traceUpdated) {
+          _silentRefresh();
+        }
+      },
+      onError: (_) {},
+    );
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appVisible = state == AppLifecycleState.resumed;
+    if (!_appVisible) {
+      _cancelFallbackTimer();
+    } else if (_lastInitState == DiagnosticInitState.loading &&
+        !_running &&
+        !_saving) {
+      _scheduleFallbackIfNeeded();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _initSub?.cancel();
+    _cancelFallbackTimer();
     final id = _runId;
     if (id != null) unawaited(widget.bridge.discardSelfCheck(id));
     super.dispose();
   }
 
+  void _cancelFallbackTimer() {
+    _fallbackTimer?.cancel();
+    _fallbackTimer = null;
+  }
+
+  void _scheduleFallbackIfNeeded() {
+    if (!_appVisible || _running || _saving) return;
+    if (_lastInitState != DiagnosticInitState.loading) {
+      _cancelFallbackTimer();
+      return;
+    }
+    if (_fallbackTimer != null || _fallbackTicks >= _maxFallbackTicks) return;
+    _fallbackTimer = Timer(const Duration(seconds: 3), () {
+      _fallbackTimer = null;
+      if (!mounted || !_appVisible || _running || _saving) return;
+      _fallbackTicks += 1;
+      _silentRefresh();
+    });
+  }
+
+  Future<DiagnosticSnapshot?> _loadSnapshot({required bool silent}) async {
+    final seq = ++_refreshSeq;
+    final snap = await widget.bridge.getDiagnosticSnapshot();
+    if (!mounted || seq != _refreshSeq) return null;
+    if (snap != null) {
+      _lastInitState = snap.initState;
+      if (snap.initState == DiagnosticInitState.loading) {
+        _scheduleFallbackIfNeeded();
+      } else {
+        _cancelFallbackTimer();
+      }
+    }
+    return snap;
+  }
+
+  // Event-driven read-only refresh: NEVER discards `_runId` or clears self-check WAV.
+  void _silentRefresh() {
+    if (_running || _saving || !_appVisible) return;
+    final seq = ++_refreshSeq;
+    unawaited(
+      widget.bridge.getDiagnosticSnapshot().then((snap) {
+        if (!mounted || seq != _refreshSeq || _running || _saving) return;
+        if (snap == null) return;
+        _lastInitState = snap.initState;
+        if (snap.initState == DiagnosticInitState.loading) {
+          _scheduleFallbackIfNeeded();
+        } else {
+          _cancelFallbackTimer();
+        }
+        // Only swap displayed snapshot when no exported self-check clip is pinned.
+        if (_runId == null) {
+          setState(() {
+            _snapshot = Future.value(snap);
+          });
+        }
+      }, onError: (_) {}),
+    );
+  }
+
   void _retrySnapshot() {
     if (_running || _saving) return;
+    _cancelFallbackTimer();
+    _fallbackTicks = 0;
     final id = _runId;
     if (id != null) unawaited(widget.bridge.discardSelfCheck(id));
     setState(() {
       _runId = null;
       _runUnavailable = false;
-      _snapshot = widget.bridge.getDiagnosticSnapshot();
+      _snapshot = _loadSnapshot(silent: false);
     });
   }
 
   Future<void> _run() async {
     if (_running || _saving) return;
+    _cancelFallbackTimer();
+    _refreshSeq += 1;
     final bridge = widget.bridge;
     setState(() {
       _runId = null;
