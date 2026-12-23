@@ -653,6 +653,38 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
                 )
             )
 
+    if not is_bbpack and plan.android_ndk is not None and plan.skip_native:
+        core_sym_dir = (
+            _repo_root() / "app" / "android" / "app" / "src" / "main" / "symbols" / "arm64-v8a"
+        )
+        missing_core_debug = [
+            f"{lib}.debug"
+            for lib in ("libvoice_engine.so", "libvoice_jni.so")
+            if not (core_sym_dir / f"{lib}.debug").is_file()
+        ]
+        if missing_core_debug:
+            checks.append(
+                CheckItem(
+                    "native_symbols",
+                    "fail",
+                    f"--skip-native requested but companion debug symbol(s) missing in {core_sym_dir}: {missing_core_debug}",
+                    {"symbols_dir": str(core_sym_dir), "missing": missing_core_debug},
+                    fix=(
+                        "Remove `--skip-native` (or rebuild native libraries via "
+                        "`app/scripts/build_native.sh`) to generate matching `.debug` files."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                CheckItem(
+                    "native_symbols",
+                    "ok",
+                    f"Companion core debug symbols present in {core_sym_dir}",
+                    {"symbols_dir": str(core_sym_dir)},
+                )
+            )
+
     # 3. Flutter & JDK
     if is_bbpack:
         checks.append(CheckItem("flutter", "ok", "bbpack mode (Flutter not required)"))
@@ -994,9 +1026,31 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
             )
         elif plan.plugin_mode == "prebuilt":
             if plan.prebuilt_plugin_so and plan.prebuilt_plugin_so.is_file():
-                checks.append(
-                    CheckItem("accel_plugin", "ok", f"Prebuilt plugin: {plan.prebuilt_plugin_so}")
+                plugin_debug_so = (
+                    plan.prebuilt_plugin_so.parent
+                    / "symbols"
+                    / f"{plan.prebuilt_plugin_so.name}.debug"
                 )
+                if plan.android_ndk is not None and not plugin_debug_so.is_file():
+                    checks.append(
+                        CheckItem(
+                            "accel_plugin",
+                            "fail",
+                            f"Prebuilt plugin {plan.prebuilt_plugin_so} is missing companion debug symbols: {plugin_debug_so}",
+                            {
+                                "plugin_so": str(plan.prebuilt_plugin_so),
+                                "expected_debug_so": str(plugin_debug_so),
+                            },
+                            fix=(
+                                f"Place matching unstripped symbols at `{plugin_debug_so}`, "
+                                "or rebuild the plugin via `plugin_mode = \"auto\"`."
+                            ),
+                        )
+                    )
+                else:
+                    checks.append(
+                        CheckItem("accel_plugin", "ok", f"Prebuilt plugin: {plan.prebuilt_plugin_so}")
+                    )
             else:
                 checks.append(
                     CheckItem(

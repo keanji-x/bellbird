@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -200,6 +202,224 @@ def _fetch_ort_headers(version: str, cache_dir: Path) -> Path:
     if not (hdr_dir / "onnxruntime_cxx_api.h").is_file():
         raise RuntimeError(f"Extracted AAR missing headers/onnxruntime_cxx_api.h: {aar_path}")
     return hdr_dir
+
+
+_SHA1_BUILD_ID_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _extract_elf_build_id(readelf: Path, elf_path: Path) -> str:
+    if not readelf.is_file() or not elf_path.is_file():
+        return ""
+    proc = subprocess.run(
+        [str(readelf), "-n", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    matches: List[str] = []
+    for line in proc.stdout.splitlines():
+        if "Build ID:" not in line:
+            continue
+        parts = line.split("Build ID:", 1)[1].strip().split()
+        if not parts:
+            return ""
+        candidate = parts[0].lower()
+        if not _SHA1_BUILD_ID_RE.fullmatch(candidate):
+            return ""
+        matches.append(candidate)
+    if len(matches) != 1:
+        return ""
+    return matches[0]
+
+
+def _audit_debug_line_paths(dwarfdump: Path, debug_so: Path) -> None:
+    """Run `llvm-dwarfdump --debug-line` and fail closed on missing tool, error, or leaked local paths."""
+    if not dwarfdump.is_file() or not os.access(dwarfdump, os.X_OK):
+        raise RuntimeError(
+            f"llvm-dwarfdump missing or not executable at {dwarfdump}; cannot audit DWARF paths"
+        )
+    if not debug_so.is_file():
+        raise RuntimeError(f"Debug file missing for DWARF path audit: {debug_so}")
+    proc = subprocess.run(
+        [str(dwarfdump), "--debug-line", str(debug_so)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"llvm-dwarfdump --debug-line failed (rc={proc.returncode}) for {debug_so}: {proc.stderr.strip()}"
+        )
+    lines = proc.stdout.splitlines()
+    if lines and re.search(r":\s+file format ", lines[0]):
+        lines = lines[1:]
+    body = "\n".join(lines)
+    forbidden_tokens = ["/mnt/data2/", "/home/", "/Users/"]
+    try:
+        home_dir = str(Path.home())
+    except RuntimeError:
+        home_dir = ""
+    if home_dir and home_dir != "/":
+        forbidden_tokens.append(home_dir)
+    leaked = [tok for tok in forbidden_tokens if tok in body]
+    if leaked:
+        raise RuntimeError(
+            f"Local filesystem path leaked into DWARF .debug_line of {debug_so} (matched: {leaked})"
+        )
+
+
+def _has_debug_line_section(readelf: Path, elf_path: Path) -> bool:
+    proc = subprocess.run(
+        [str(readelf), "-S", "-W", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        if "]" not in line:
+            continue
+        fields = line.split("]", 1)[1].split()
+        # Columns after "[Nr]": Name Type Address Off Size ...
+        if len(fields) >= 5 and fields[0] == ".debug_line":
+            try:
+                return int(fields[4], 16) > 0
+            except ValueError:
+                return False
+    return False
+
+
+def _try_atomic_dir_exchange(stage_dir: Path, final_dir: Path) -> bool:
+    """Atomically swap two existing directories in a single Linux `renameat2(RENAME_EXCHANGE)` syscall."""
+    if sys.platform != "linux":
+        return False
+    import ctypes
+    import errno
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+    except (OSError, AttributeError):
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    at_fdcwd = -100
+    rename_exchange = 2
+    rc = renameat2(at_fdcwd, os.fsencode(stage_dir), at_fdcwd, os.fsencode(final_dir), rename_exchange)
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+        return False
+    raise OSError(err, os.strerror(err), str(stage_dir), None, str(final_dir))
+
+
+def _publish_symbol_dir(stage_dir: Path, final_dir: Path) -> None:
+    """Publish staged symbol archive into `final_dir` atomically; fail closed if atomic exchange is unavailable."""
+    if not final_dir.exists() and not final_dir.is_symlink():
+        os.rename(stage_dir, final_dir)
+        return
+    if not final_dir.is_dir() or final_dir.is_symlink():
+        raise RuntimeError(f"Refusing to overwrite non-directory or symlink symbol path: {final_dir}")
+    if _try_atomic_dir_exchange(stage_dir, final_dir):
+        # Single atomic swap succeeded; `stage_dir` now holds the previous archive.
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        return
+    raise RuntimeError(
+        f"Atomic directory exchange (renameat2 RENAME_EXCHANGE) unavailable for {final_dir}; "
+        "existing symbol archive left intact — remove it explicitly or use a filesystem supporting atomic exchange"
+    )
+
+
+def _archive_native_symbols(
+    *,
+    apk_path: Path,
+    out_dir: Path,
+    core_code: int,
+    ndk_home: Path,
+    entries: Sequence[Tuple[str, Path, Path]],
+) -> Optional[Path]:
+    """Verify final packaged APK ELFs match unstripped `.debug` Build IDs, contain `.debug_line`,
+    and leak zero local paths, then atomically publish `out_dir/symbols/` (fail-closed)."""
+    if not entries:
+        return None
+
+    bin_dir = ndk_home / "toolchains" / "llvm" / "prebuilt" / "linux-x86_64" / "bin"
+    readelf = bin_dir / "llvm-readelf"
+    dwarfdump = bin_dir / "llvm-dwarfdump"
+    if not readelf.is_file():
+        raise RuntimeError(f"llvm-readelf missing at {readelf}; cannot verify symbol archive")
+    if not dwarfdump.is_file() or not os.access(dwarfdump, os.X_OK):
+        raise RuntimeError(
+            f"llvm-dwarfdump missing or not executable at {dwarfdump}; cannot audit DWARF paths"
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final_dir = out_dir / "symbols"
+    stage_dir = Path(tempfile.mkdtemp(prefix=".symbols.staging-", dir=out_dir))
+    os.chmod(stage_dir, 0o755)
+    stage_arch_dir = stage_dir / "arm64-v8a"
+    manifest_entries: List[Dict[str, Any]] = []
+    swapped = False
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf, tempfile.TemporaryDirectory(prefix="bellbird-apk-elf-") as td:
+            tmp_dir = Path(td)
+            zip_names = set(zf.namelist())
+            for lib_name, _staged_so, debug_so in entries:
+                zip_entry = f"lib/arm64-v8a/{lib_name}"
+                if zip_entry not in zip_names:
+                    raise RuntimeError(f"Final APK {apk_path.name} missing expected native library {zip_entry}")
+                if not debug_so.is_file():
+                    raise RuntimeError(f"Missing unstripped debug symbols for {lib_name}: {debug_so}")
+                if not _has_debug_line_section(readelf, debug_so):
+                    raise RuntimeError(f"Unstripped debug file {debug_so} is missing required .debug_line section")
+                _audit_debug_line_paths(dwarfdump, debug_so)
+                raw_elf = zf.read(zip_entry)
+                apk_elf_sha = hashlib.sha256(raw_elf).hexdigest()
+                apk_elf_path = tmp_dir / lib_name
+                apk_elf_path.write_bytes(raw_elf)
+                apk_bid = _extract_elf_build_id(readelf, apk_elf_path)
+                if not apk_bid:
+                    raise RuntimeError(f"Final APK ELF {zip_entry} is missing GNU Build ID")
+                debug_bid = _extract_elf_build_id(readelf, debug_so)
+                if not debug_bid:
+                    raise RuntimeError(f"Unstripped debug file {debug_so} is missing GNU Build ID")
+                if apk_bid != debug_bid:
+                    raise RuntimeError(
+                        f"Build ID mismatch archiving {lib_name}: apk={apk_bid} debug={debug_bid}"
+                    )
+                stage_arch_dir.mkdir(parents=True, exist_ok=True)
+                dst_debug = stage_arch_dir / f"{lib_name}.debug"
+                shutil.copy2(debug_so, dst_debug)
+                manifest_entries.append(
+                    {
+                        "core_code": core_code,
+                        "abi": "arm64-v8a",
+                        "lib": lib_name,
+                        "build_id": apk_bid,
+                        "apk_elf_sha256": apk_elf_sha,
+                        "debug_file": f"arm64-v8a/{dst_debug.name}",
+                    }
+                )
+        staged_manifest = stage_dir / "symbols-manifest.json"
+        staged_manifest.write_text(
+            json.dumps(
+                {"schema_version": 2, "core_code": core_code, "libraries": manifest_entries},
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        _publish_symbol_dir(stage_dir, final_dir)
+        swapped = True
+        return final_dir / "symbols-manifest.json"
+    finally:
+        if not swapped and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _verify_apk_release_gates(
@@ -431,6 +651,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
 
     assets_dir = _repo_root() / "app" / "android" / "app" / "src" / "main" / "assets"
     jnilibs_dir = _repo_root() / "app" / "android" / "app" / "src" / "main" / "jniLibs" / "arm64-v8a"
+    core_sym_dir = jnilibs_dir.parent / "symbols" / "arm64-v8a"
     built_apk = _repo_root() / "app" / "build" / "app" / "outputs" / "flutter-apk" / "app-release.apk"
 
     staged_files: List[Path] = []
@@ -442,9 +663,11 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
         if is_bbpack:
             print("==> [1/6] Skipping native Rust/JNI build (--mode bbpack)", flush=True)
         elif not plan.skip_native:
+            native_env = base_env.copy()
+            native_env["SYMBOLS_DIR"] = str(core_sym_dir)
             _call_run(
                 [str(_repo_root() / "app" / "scripts" / "build_native.sh")],
-                env=base_env,
+                env=native_env,
                 label=f"[1/6] Building libvoice_engine.so + libvoice_jni.so ({plan.voice_backend})",
             )
         else:
@@ -469,6 +692,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 plugin_env["LITERT_HEADERS_DIR"] = str(plan.litert_headers_dir)
                 plugin_env["LITERT_LIBS_DIR"] = str(plan.runtime_libs_dir)
                 plugin_env["OUT_DIR"] = str(plugin_out_dir)
+                plugin_env["SYMBOLS_DIR"] = str(plugin_out_dir / "symbols")
                 _call_run(
                     [
                         str(_repo_root() / "plugins" / "voice-plugin-litert" / "build.sh"),
@@ -494,6 +718,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 plugin_env["ORT_HEADERS_DIR"] = str(ort_hdrs)
                 plugin_env["ORT_LIBS_DIR"] = str(plan.runtime_libs_dir)
                 plugin_env["OUT_DIR"] = str(plugin_out_dir)
+                plugin_env["SYMBOLS_DIR"] = str(plugin_out_dir / "symbols")
                 _call_run(
                     [str(_repo_root() / "plugins" / f"voice-plugin-{plan.accel_backend}" / "build.sh")],
                     env=plugin_env,
@@ -520,6 +745,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             litert_env["LITERT_HEADERS_DIR"] = str(litert_hdrs)
             litert_env["LITERT_LIBS_DIR"] = str(litert_libs)
             litert_env["OUT_DIR"] = str(litert_out_dir)
+            litert_env["SYMBOLS_DIR"] = str(litert_out_dir / "symbols")
             _call_run(
                 [
                     str(_repo_root() / "plugins" / "voice-plugin-litert" / "build.sh"),
@@ -915,6 +1141,31 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             apk_sha256 = _sha256_file(plan.out_apk)
             apk_size = plan.out_apk.stat().st_size
             bbpack_signed = False
+            sym_entries: List[Tuple[str, Path, Path]] = []
+            for core_lib in ("libvoice_engine.so", "libvoice_jni.so"):
+                sym_entries.append(
+                    (core_lib, jnilibs_dir / core_lib, core_sym_dir / f"{core_lib}.debug")
+                )
+            if plugin_so is not None:
+                sym_entries.append(
+                    (plugin_so.name, plugin_so, plugin_so.parent / "symbols" / f"{plugin_so.name}.debug")
+                )
+            if litert_plugin_so is not None:
+                sym_entries.append(
+                    (
+                        litert_plugin_so.name,
+                        litert_plugin_so,
+                        litert_plugin_so.parent / "symbols" / f"{litert_plugin_so.name}.debug",
+                    )
+                )
+            if plan.android_ndk is not None:
+                _archive_native_symbols(
+                    apk_path=plan.out_apk,
+                    out_dir=plan.out_dir,
+                    core_code=plan.build_number,
+                    ndk_home=plan.android_ndk,
+                    entries=sym_entries,
+                )
 
         (plan.out_dir / "SHA256SUMS.txt").write_text(
             f"{apk_sha256}  {plan.out_apk.name}\n", encoding="utf-8"
