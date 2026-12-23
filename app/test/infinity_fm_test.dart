@@ -70,7 +70,7 @@ void main() {
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
       expect(decoded['loop_depth'], 1);
-      expect(decoded['dit_steps'], 6);
+      expect(decoded['dit_steps'], 5);
       expect(decoded['dit_cache'], 1);
       expect(decoded['bpm'], 98);
       expect(decoded['keyscale'], 'F major');
@@ -3563,7 +3563,7 @@ void main() {
     );
 
     testWidgets(
-      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=6, dit_cache=1) when selected from studio',
+      'RadioTuneSheet applies extreme mode (loop_depth=1, dit_steps=5, dit_cache=1) when selected from studio',
       (tester) async {
         const initialTune = MusicTuneConfig(
           presetId: 'lofi_piano',
@@ -3615,7 +3615,7 @@ void main() {
             jsonDecode(appliedTune!.toRequestJson(seed: 99))
                 as Map<String, dynamic>;
         expect(json['loop_depth'], 1);
-        expect(json['dit_steps'], 6);
+        expect(json['dit_steps'], 5);
         expect(json['dit_cache'], 1);
         expect(tester.takeException(), isNull);
       },
@@ -4396,7 +4396,10 @@ void main() {
   group('Background silent warmup dispatch', () {
     test('activate and idle applyTune/selectPreset dispatch deduped warmup_only requests and skip when active', () async {
       final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
-      final ctrl = MusicRadioController(bridge: fake);
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        channelWarmupDebounce: Duration.zero,
+      );
 
       // Inactive controller never warms.
       expect(fake.musicWarmupCalls, isEmpty);
@@ -4468,7 +4471,10 @@ void main() {
           ..onMusicWarmup = (_, _) {
             throw StateError('sync warmup boom');
           };
-        final syncCtrl = MusicRadioController(bridge: syncFake);
+        final syncCtrl = MusicRadioController(
+          bridge: syncFake,
+          channelWarmupDebounce: Duration.zero,
+        );
         await syncCtrl.activate();
         await syncCtrl.selectPreset('rainy_jazz');
         await pumpEventQueue();
@@ -4477,7 +4483,10 @@ void main() {
 
         final asyncFake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
           ..onMusicWarmup = (_, _) => Future<void>.error(StateError('async warmup boom'));
-        final asyncCtrl = MusicRadioController(bridge: asyncFake);
+        final asyncCtrl = MusicRadioController(
+          bridge: asyncFake,
+          channelWarmupDebounce: Duration.zero,
+        );
         await asyncCtrl.activate();
         await asyncCtrl.applyTune(
           const MusicTuneConfig(
@@ -4493,6 +4502,54 @@ void main() {
       });
       await pumpEventQueue();
       expect(uncaught, isEmpty);
+    });
+
+    test('debounces rapid idle channel switches by 300ms and cancels on play/deactivate/dispose', () async {
+      final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
+      final ctrl = MusicRadioController(bridge: fake);
+      await ctrl.activate();
+      expect(fake.musicWarmupCalls.length, 1);
+      expect(fake.musicWarmupCalls.first.presetId, 'lofi_piano');
+
+      // Rapid switches within 300ms coalesce into only the final preset.
+      await ctrl.selectPreset('rainy_jazz');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await ctrl.selectPreset('morning_folk');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await ctrl.selectPreset('city_pop');
+      expect(fake.musicWarmupCalls.length, 1);
+
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(fake.musicWarmupCalls.length, 2);
+      expect(fake.musicWarmupCalls.last.presetId, 'city_pop');
+      final warmedJson =
+          jsonDecode(fake.musicWarmupCalls.last.requestJson)
+              as Map<String, dynamic>;
+      expect(warmedJson['warmup_only'], isTrue);
+      expect(warmedJson['dit_steps'], 5);
+
+      // Starting playback before 300ms cancels pending debounce warmup.
+      await ctrl.selectPreset('tea_chamber');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await ctrl.togglePlayPause();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(fake.musicWarmupCalls.length, 2);
+
+      // Deactivating before 300ms cancels pending debounce warmup.
+      await ctrl.stop();
+      await ctrl.selectPreset('focus_ambient');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await ctrl.deactivate();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(fake.musicWarmupCalls.length, 2);
+
+      // Disposing before 300ms cancels pending debounce warmup cleanly.
+      await ctrl.activate();
+      expect(fake.musicWarmupCalls.length, 3);
+      await ctrl.selectPreset('indie_vocal');
+      ctrl.dispose();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(fake.musicWarmupCalls.length, 3);
     });
 
     test('engineGeneration bump while active re-warms without deactivation and dedupes same generation', () async {

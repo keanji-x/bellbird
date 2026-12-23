@@ -2,6 +2,7 @@ package io.bellbird.tts
 
 import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
+import io.bellbird.tts.music.isLmActiveProgress
 import io.bellbird.tts.music.parseContinueRolling
 import io.bellbird.tts.music.shouldDispatchSnapshot
 import org.junit.Assert.assertEquals
@@ -719,5 +720,200 @@ class StreamingStartGateTest {
         assertTrue(coord.onNpuReleased(onOpened = { openCount++ }))
         assertTrue(coord.isOpened)
         assertEquals(1, openCount)
+    }
+
+    @Test
+    fun isLmActiveProgressAcceptsOnlyActiveComposingLmStage() {
+        assertFalse(isLmActiveProgress(stageCode = 0L, stageCurrent = 0L))
+        assertFalse(isLmActiveProgress(stageCode = 0L, stageCurrent = 2L))
+        assertFalse(isLmActiveProgress(stageCode = 1L, stageCurrent = 0L))
+        assertTrue(isLmActiveProgress(stageCode = 1L, stageCurrent = 1L))
+        assertTrue(isLmActiveProgress(stageCode = 1L, stageCurrent = 240L))
+        assertFalse(isLmActiveProgress(stageCode = 2L, stageCurrent = 1L))
+        assertFalse(isLmActiveProgress(stageCode = 3L, stageCurrent = 1L))
+        assertFalse(isLmActiveProgress(stageCode = 4L, stageCurrent = 1L))
+    }
+
+    @Test
+    fun rc16ColdStartAndCrossWindowIdleDoNotInflateWindowOrGpuEstimate() {
+        // Real rc.16 timeline (704f = 28,160ms):
+        //   5.5s cold text_enc + 1.3s prefill = 6.8s (must NOT pollute estWindowNpuMs)
+        //   3 x 11.0s NPU windows (ready at 17.8s, 28.8s, 39.8s)
+        //   2.5s/block Vulkan GPU decode (blocks: 20.3, 22.8, 31.3, 33.8, 42.3, 44.8, 47.3s)
+        val totalDurationMs = 28_160L
+        val coldStartMs = 6_800L
+        val winReadyMs = longArrayOf(17_800L, 28_800L, 39_800L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L)
+        val blockDecodeMs = 2_500L
+
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1L)
+        // Only ComposingLm (stage=1, cur>0) invokes onNpuActive after 5.5s text_enc + 1.3s prefill.
+        gate.onNpuActive(coldStartMs)
+
+        var gpuFreeMs = 0L
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openBlock = -1
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val startMs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val endMs = startMs + blockDecodeMs
+            gpuFreeMs = endMs
+            val audioMs = blockAudioAfter[i]
+            val eof = (i == blockAudioAfter.lastIndex)
+            val npuRel = (blockUnlockWin[i] == winReadyMs.lastIndex)
+            arrivals.add(endMs to audioMs)
+            if (gate.onReadResult(startMs, endMs, audioMs, eof = eof, npuReleased = npuRel)) {
+                openCount++
+                openTimeMs = endMs
+                openAudioMs = audioMs
+                openBlock = i
+            }
+        }
+
+        assertEquals(1, openCount)
+        // Must open at blk 2 (31.3s) — NOT blk 1 (would underrun at 30.8s) and NOT blk 4 (42.3s)!
+        assertEquals("Should open at blk 2 once win 1 completes", 2, openBlock)
+        assertEquals(31_300L, openTimeMs)
+
+        // Zero underruns across all remaining discrete arrivals through 28.16s EOF.
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+        assertTrue(arrivals.last().first - openTimeMs < totalDurationMs)
+    }
+
+    @Test
+    fun prewarmedRc16OpensAt25800msWithZeroUnderrun() {
+        // With channel text_enc prewarmed (0ms), only 1.3s prefill + 3x11s windows + 2.5s/blk GPU:
+        //   winReadyMs = [12.3s, 23.3s, 34.3s], blk 2 arrives at 25.8s -> TTFA 25.8s (vs 45.3s!).
+        val totalDurationMs = 28_160L
+        val winReadyMs = longArrayOf(12_300L, 23_300L, 34_300L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L)
+        val blockDecodeMs = 2_500L
+
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1L)
+        gate.onNpuActive(1_300L)
+
+        var gpuFreeMs = 0L
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val startMs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val endMs = startMs + blockDecodeMs
+            gpuFreeMs = endMs
+            val audioMs = blockAudioAfter[i]
+            arrivals.add(endMs to audioMs)
+            if (gate.onReadResult(startMs, endMs, audioMs, eof = i == blockAudioAfter.lastIndex, npuReleased = blockUnlockWin[i] == winReadyMs.lastIndex)) {
+                openTimeMs = endMs
+                openAudioMs = audioMs
+            }
+        }
+
+        assertEquals(25_800L, openTimeMs)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            assertTrue(readyMs - openTimeMs < availableBeforeBlock)
+            availableBeforeBlock = audioMs
+        }
+    }
+
+    @Test
+    fun multiWindowThermalSlowdownExpandsWindowEstimateAndPreventsUnderrun() {
+        // win 0 = 11.0s (12.3s), win 1 slows down to 13.0s (25.3s), win 2 = 13.0s (38.3s),
+        // GPU = 2.5s/blk. Gate must incorporate the observed 13.0s window delta.
+        val totalDurationMs = 28_160L
+        val winReadyMs = longArrayOf(12_300L, 25_300L, 38_300L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L)
+        val blockDecodeMs = 2_500L
+
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1L)
+        gate.onNpuActive(1_300L)
+
+        var gpuFreeMs = 0L
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val startMs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val endMs = startMs + blockDecodeMs
+            gpuFreeMs = endMs
+            val audioMs = blockAudioAfter[i]
+            arrivals.add(endMs to audioMs)
+            if (gate.onReadResult(startMs, endMs, audioMs, eof = i == blockAudioAfter.lastIndex, npuReleased = blockUnlockWin[i] == winReadyMs.lastIndex)) {
+                openTimeMs = endMs
+                openAudioMs = audioMs
+            }
+        }
+
+        assertTrue("Gate must open before EOF under thermal slowdown", openTimeMs > 0L && openTimeMs < arrivals.last().first)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+    }
+
+    @Test
+    fun rc16Warm12sWindowsOpenAtBlk2NotBlk4() {
+        // Warm 12s windows + 5.5s text_enc + 1.3s prefill + 2.5s GPU:
+        // Previously blk 2/3 failed because cross-window NPU wait inflated rawBlockMs from 2.5s to 6.0s/4.83s!
+        val totalDurationMs = 28_160L
+        val winReadyMs = longArrayOf(18_800L, 30_800L, 42_800L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L)
+        val blockDecodeMs = 2_500L
+
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1L)
+        gate.onNpuActive(6_800L)
+
+        var gpuFreeMs = 0L
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openBlock = -1
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val startMs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val endMs = startMs + blockDecodeMs
+            gpuFreeMs = endMs
+            val audioMs = blockAudioAfter[i]
+            arrivals.add(endMs to audioMs)
+            if (gate.onReadResult(startMs, endMs, audioMs, eof = i == blockAudioAfter.lastIndex, npuReleased = blockUnlockWin[i] == winReadyMs.lastIndex)) {
+                openTimeMs = endMs
+                openAudioMs = audioMs
+                openBlock = i
+            }
+        }
+
+        assertEquals(2, openBlock)
+        assertEquals(33_300L, openTimeMs)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            assertTrue(readyMs - openTimeMs < availableBeforeBlock)
+            availableBeforeBlock = audioMs
+        }
     }
 }
