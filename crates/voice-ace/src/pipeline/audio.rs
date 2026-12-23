@@ -65,7 +65,7 @@ impl StereoIstft {
         Self::new_with_steps(ACE_STFT_STEPS_256)
     }
 
-    pub fn new_with_steps(stft_steps: usize) -> Self {
+    fn new_with_steps(stft_steps: usize) -> Self {
         let half = ACE_STFT_N / 2;
         let ola_len = (stft_steps - 1) * ACE_STFT_HOP + ACE_STFT_N;
         let chunk_frames_pcm = stft_steps * ACE_STFT_HOP;

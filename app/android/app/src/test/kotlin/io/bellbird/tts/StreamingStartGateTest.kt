@@ -1058,6 +1058,10 @@ class StreamingStartGateTest {
         blockDecodeMs: Long,
         autoDetect: Boolean,
         sliceMs: Long = 200L,
+        explicitFlag256: Boolean = false,
+        reportWin1Progress: Boolean = true,
+        stallAtAudioMs: Long = -1L,
+        stallDurationMs: Long = 0L,
     ): Triple<Int, Long, List<Pair<Long, Long>>> {
         val blockUnlockWin = intArrayOf(1, 2, 2)
         val blockAudioAfter = longArrayOf(9_280L, 18_240L, totalDurationMs)
@@ -1068,25 +1072,37 @@ class StreamingStartGateTest {
             decoderChunkFrames = if (autoDetect) StreamingStartGate.DECODER_CHUNK_FRAMES else StreamingStartGate.DECODER_CHUNK_FRAMES_256,
             autoDetectChunk256 = autoDetect,
         )
+        if (explicitFlag256) {
+            coord.onDecoderChunkMode(true)
+        }
         coord.onNpuActive(onNpuActiveMs)
 
-        // Merge block arrivals and NPU release in chronological order so tests match real concurrency.
+        // Merge block arrivals, observed window-1 transition, and NPU release chronologically.
         data class Event(val timeMs: Long, val kind: String, val blockIdx: Int = -1)
         val events = ArrayList<Event>()
+        if (reportWin1Progress) {
+            events.add(Event(winReadyMs[1], "win1_done"))
+        }
         var gpuFreeMs = 0L
         val blockStarts = LongArray(blockAudioAfter.size)
-        val blockEnds = LongArray(blockAudioAfter.size)
         for (i in blockAudioAfter.indices) {
             val bs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
             val be = bs + blockDecodeMs
             gpuFreeMs = be
             blockStarts[i] = bs
-            blockEnds[i] = be
             events.add(Event(be, "block", i))
         }
         val npuRelMs = winReadyMs.last()
         events.add(Event(npuRelMs, "npu_rel"))
-        events.sortWith(compareBy<Event> { it.timeMs }.thenBy { if (it.kind == "block") 0 else 1 })
+        events.sortWith(
+            compareBy<Event> { it.timeMs }.thenBy {
+                when (it.kind) {
+                    "win1_done" -> 0
+                    "block" -> 1
+                    else -> 2
+                }
+            },
+        )
 
         var appendedMs = 0L
         var npuReleased = false
@@ -1094,32 +1110,45 @@ class StreamingStartGateTest {
         var openTimeMs = -1L
         var openAudioMs = 0L
         var openCount = 0
+        var stallApplied = false
         val arrivals = ArrayList<Pair<Long, Long>>()
 
         for (ev in events) {
-            if (ev.kind == "npu_rel") {
-                npuReleased = true
-                if (coord.onNpuReleased(npuReleased = true, fallbackReadEndMs = ev.timeMs)) {
-                    openCount++
-                    openTimeMs = ev.timeMs
-                    openAudioMs = appendedMs
-                }
-            } else {
-                val i = ev.blockIdx
-                val blockTarget = blockAudioAfter[i]
-                arrivals.add(ev.timeMs to blockTarget)
-                var firstSlice = true
-                while (appendedMs < blockTarget) {
-                    val readStart = if (firstSlice) blockStarts[i] else ev.timeMs
-                    firstSlice = false
-                    appendedMs = (appendedMs + sliceMs).coerceAtMost(blockTarget)
-                    val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
-                    if (coord.onChunk(readStart, ev.timeMs, appendedMs, eof = eof, npuReleased = npuReleased)) {
+            when (ev.kind) {
+                "win1_done" -> coord.onProgress(stageCode = 1L, stageCurrent = 481L, nowMs = ev.timeMs)
+                "npu_rel" -> {
+                    npuReleased = true
+                    if (coord.onNpuReleased(npuReleased = true, fallbackReadEndMs = ev.timeMs)) {
                         openCount++
-                        openBlock = i
                         openTimeMs = ev.timeMs
                         openAudioMs = appendedMs
                     }
+                }
+                else -> {
+                    val i = ev.blockIdx
+                    val blockTarget = blockAudioAfter[i]
+                    var stallShift = 0L
+                    var firstSlice = true
+                    var lastSliceEnd = ev.timeMs
+                    while (appendedMs < blockTarget) {
+                        val readStart = if (firstSlice) blockStarts[i] else lastSliceEnd
+                        firstSlice = false
+                        val nextAppended = (appendedMs + sliceMs).coerceAtMost(blockTarget)
+                        if (!stallApplied && stallAtAudioMs in (appendedMs + 1)..nextAppended && stallDurationMs > 0L) {
+                            stallApplied = true
+                            stallShift += stallDurationMs
+                        }
+                        appendedMs = nextAppended
+                        lastSliceEnd = ev.timeMs + stallShift
+                        val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                        if (coord.onChunk(readStart, lastSliceEnd, appendedMs, eof = eof, npuReleased = npuReleased)) {
+                            openCount++
+                            openBlock = i
+                            openTimeMs = lastSliceEnd
+                            openAudioMs = appendedMs
+                        }
+                    }
+                    arrivals.add(ev.timeMs to blockTarget)
                 }
             }
         }
@@ -1144,53 +1173,123 @@ class StreamingStartGateTest {
 
     @Test
     fun vocoder256f704fColdAndWarmAceV4OpenAtNpuReleaseWithZeroUnderrun() {
-        // Cold ace-v4: w0=9.7s, w1=18.4s, w2=27.1s, GPU 5.75s/block -> blk0 finishes at 24.15s,
-        // opens immediately when NPU releases at 27.1s (zero underrun!).
+        // Cold ace-v4 with normal windows [9.5, 18.5, 27.5]s and 5.75s/block GPU:
+        // opens immediately at npuReleased = 27.5s (saves 5.75s vs waiting for blk1) with 0 underrun.
         val (_, coldOpenMs, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
-            winReadyMs = longArrayOf(9_700L, 18_400L, 27_100L),
+            winReadyMs = longArrayOf(9_500L, 18_500L, 27_500L),
             blockDecodeMs = 5_750L,
             autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
         )
-        assertEquals(27_100L, coldOpenMs)
+        assertEquals(27_500L, coldOpenMs)
 
-        // Warm ace-v4: w0=11s, w1=21s, w2=31s, GPU 6.5s/block -> opens at 31.0s with zero underrun!
+        // Warm ace-v4: w=[11, 21, 31]s, GPU 6.5s/block -> opens at 31.0s with zero underrun.
         val (_, warmOpenMs, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
             winReadyMs = longArrayOf(11_000L, 21_000L, 31_000L),
             blockDecodeMs = 6_500L,
             autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
         )
         assertEquals(31_000L, warmOpenMs)
     }
 
     @Test
     fun vocoder256f704fSlowGpuWaitsForBlock1WithZeroUnderrun() {
-        // Slow GPU 8.0s/block -> blk0 arrives at 29.0s, NPU releases at 31.0s:
-        // estBlock0Ms=7.55s -> required=10.18s > 9.28s, waits safely for blk1 (39.0s).
+        // Slow GPU 8.0s/block -> blk0 arrives at 29.0s, NPU releases at 31.0s -> waits for blk1 (39.0s).
         val (blk8, open8, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
             winReadyMs = longArrayOf(11_000L, 21_000L, 31_000L),
             blockDecodeMs = 8_000L,
             autoDetect = false,
+            reportWin1Progress = true,
         )
         assertEquals(1, blk8)
         assertEquals(39_000L, open8)
 
-        // Very slow GPU 10.0s/block -> blk0 arrives at 29.0s (after NPU release at 28.0s):
-        // waits safely for blk1 (39.0s) with zero underrun.
+        // Very slow GPU 10.0s/block -> blk0 arrives at 29.0s (after NPU release at 28.0s) -> waits for blk1 (39.0s).
         val (blk10, open10, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
             winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
             blockDecodeMs = 10_000L,
             autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
         )
         assertEquals(1, blk10)
         assertEquals(39_000L, open10)
+    }
+
+    @Test
+    fun vocoder256f201msJitterAt4000msNeverMisclassifiesAs128fOrUnderruns() {
+        // Astra R1 P1 #3 exact counterexample: [10000, 19000, 28000], 10s GPU, 201 ms stall at 4000 ms.
+        // Without explicit flag (auto-detect fallback): must NOT misclassify as 128f or open at 29201 ms.
+        val (blkAuto, openAuto, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = false,
+            reportWin1Progress = false,
+            stallAtAudioMs = 4_200L,
+            stallDurationMs = 201L,
+        )
+        assertEquals(1, blkAuto)
+        assertTrue("Must not open before blk1 (39s), got ${openAuto}ms", openAuto >= 39_000L)
+
+        // With explicit BELLBIRD_MUSIC_FLAG_DECODER_256: even a 3,000 ms OS stall at 4,000 ms cannot misclassify.
+        val (blkExplicit, openExplicit, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+            stallAtAudioMs = 4_200L,
+            stallDurationMs = 3_000L,
+        )
+        assertEquals(1, blkExplicit)
+        assertTrue("Must wait for blk1 (39s), got ${openExplicit}ms", openExplicit >= 39_000L)
+    }
+
+    @Test
+    fun vocoder256fUnevenWindowsSlowGpuNeverUnderruns() {
+        // Astra R1 P1 #4 exact counterexample: [10000, 19000, 34000], 10s GPU.
+        // Previously linear winFrac guessed win1=23500 -> GPU=5500 -> opened at 34000 and starved at 43280!
+        // With observed win1 timestamp (19000): GPU=10000 -> waits safely for blk1 (44000).
+        val (blkObs, openObs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = true,
+        )
+        assertEquals(1, blkObs)
+        assertEquals(44_000L, openObs)
+
+        // Without observed win1 timestamp: refuses linear extrapolation and waits safely for blk1 (44000).
+        val (blkUnobs, openUnobs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            reportWin1Progress = false,
+        )
+        assertEquals(1, blkUnobs)
+        assertEquals(44_000L, openUnobs)
     }
 
     @Test

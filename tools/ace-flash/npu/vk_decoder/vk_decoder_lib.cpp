@@ -723,7 +723,6 @@ static int32_t decode_entry(
     char* err_buf,
     size_t err_cap
 ) {
-    const char* fn_name = is_256 ? "vk_ace_decoder_decode_256" : "vk_ace_decoder_decode_128";
     const size_t exp_lat = is_256 ? VK_ACE_DECODER_LATENT_FLOATS_256 : VK_ACE_DECODER_LATENT_FLOATS;
     const size_t exp_spec = is_256 ? VK_ACE_DECODER_SPEC_FLOATS_256 : VK_ACE_DECODER_SPEC_FLOATS;
     try {
@@ -770,7 +769,9 @@ static int32_t decode_entry(
         set_err(err_buf, err_cap, e.what());
         return VK_ACE_ERR_RUNTIME;
     } catch (...) {
-        set_err(err_buf, err_cap, (std::string("unknown exception in ") + fn_name).c_str());
+        set_err(err_buf, err_cap,
+                is_256 ? "unknown exception in vk_ace_decoder_decode_256"
+                       : "unknown exception in vk_ace_decoder_decode_128");
         return VK_ACE_ERR_RUNTIME;
     }
 }

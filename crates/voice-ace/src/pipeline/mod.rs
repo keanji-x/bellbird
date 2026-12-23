@@ -131,6 +131,7 @@ impl AceMusicPipeline {
 
     pub fn bundle_dir(&self) -> &Path { &self.bundle_dir }
     pub fn config(&self) -> &AceConfig { &self.cfg }
+    pub fn decoder_supports_256(&self) -> bool { self.decoder.supports_256() }
 
     pub fn is_healthy(&self) -> bool {
         if self.backend_override.as_ref().is_some_and(|b| b.health().is_poisoned()) {

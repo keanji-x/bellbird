@@ -11,8 +11,8 @@ use voice_runtime::NpuLeaseGuard;
 use super::{
     f32_stereo_to_pcm16_le, normalized_rolling_session_id, AnchorNodeKind, BellbirdMusicProgress,
     MusicRequestParams, MusicRunner, RollingAnchorStore, RollingLatentAnchor, RollingLatentTail,
-    MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE,
-    ROLLING_LATENT_DIM,
+    MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES,
+    MUSIC_STAGE_DONE, ROLLING_LATENT_DIM,
 };
 
 enum MusicStreamMsg {
@@ -171,7 +171,15 @@ impl MusicStreamHandle {
     ) -> Result<Self, TtsError> {
         let queue = Arc::new(MusicStreamQueue::new(MUSIC_CHANNEL_DEPTH));
         let worker_queue = Arc::clone(&queue);
-        let progress = Arc::new(Mutex::new(BellbirdMusicProgress::default()));
+        let initial_flags = if runner.decoder_supports_256() {
+            MUSIC_FLAG_DECODER_256
+        } else {
+            0
+        };
+        let progress = Arc::new(Mutex::new(BellbirdMusicProgress {
+            flags: initial_flags,
+            ..BellbirdMusicProgress::default()
+        }));
         let worker_progress = Arc::clone(&progress);
         let is_warmup = params.warmup_only;
         let worker_anchor_arc = if is_warmup {
@@ -252,6 +260,9 @@ impl MusicStreamHandle {
                         guard.stage = stage;
                         guard.current = current;
                         guard.total = total;
+                        if !runner.decoder_supports_256() {
+                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                        }
                     }
                 };
                 let mut aborted_send = false;
@@ -273,6 +284,9 @@ impl MusicStreamHandle {
                     if let Ok(mut guard) = worker_progress.lock() {
                         guard.emitted_samples =
                             guard.emitted_samples.saturating_add(added_samples);
+                        if !runner.decoder_supports_256() {
+                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                        }
                     }
                 };
                 let mut on_npu_released = |latents: &[f32]| {

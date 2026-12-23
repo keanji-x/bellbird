@@ -526,6 +526,7 @@ pub const MUSIC_STAGE_DECODING_AUDIO: u8 = 3;
 pub const MUSIC_STAGE_DONE: u8 = 4;
 
 pub const MUSIC_FLAG_NPU_RELEASED: u8 = 1;
+pub const MUSIC_FLAG_DECODER_256: u8 = 2;
 
 /// C-ABI compatible snapshot of background music generation progress (pull-only, zero JNI callbacks).
 #[repr(C)]
@@ -763,6 +764,10 @@ pub(crate) trait MusicRunner: Send + Sync {
     fn window_frames(&self) -> Option<usize> {
         None
     }
+
+    fn decoder_supports_256(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(any(feature = "ace", test))]
@@ -916,6 +921,10 @@ impl MusicRunner for AceRunnerAdapter {
 
     fn window_frames(&self) -> Option<usize> {
         self.0.window_frames()
+    }
+
+    fn decoder_supports_256(&self) -> bool {
+        self.0.decoder_supports_256()
     }
 }
 

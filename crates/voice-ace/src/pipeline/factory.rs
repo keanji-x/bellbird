@@ -82,6 +82,10 @@ pub trait AceMusicRunner: Send + Sync {
     fn window_frames(&self) -> Option<usize> {
         None
     }
+
+    fn decoder_supports_256(&self) -> bool {
+        false
+    }
 }
 
 impl AceMusicRunner for AceMusicPipeline {
@@ -132,6 +136,10 @@ impl AceMusicRunner for AceMusicPipeline {
 
     fn window_frames(&self) -> Option<usize> {
         Some(self.config().frames)
+    }
+
+    fn decoder_supports_256(&self) -> bool {
+        AceMusicPipeline::decoder_supports_256(self)
     }
 }
 

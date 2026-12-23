@@ -288,6 +288,7 @@ object EngineBridge {
     const val MUSIC_CHANNELS = 2
     const val MUSIC_FRAME_BYTES = 4
     const val MUSIC_FLAG_NPU_RELEASED = 1L
+    const val MUSIC_FLAG_DECODER_256 = 2L
 
     @Volatile
     private var thermalRegistered = false
