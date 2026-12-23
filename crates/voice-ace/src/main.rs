@@ -174,6 +174,9 @@ impl Runner {
             mul(add(1, frames)?, DIT_HIDDEN_DIM)?,
         );
         let (state, steps, cache_mode, t_open) = (packed[..latent_size].to_vec(), self.cfg.dit_steps, self.cfg.dit_cache, wall_ms());
+        if cache_mode >= flow::DIT_CACHE_POWER_GRID_NO_CACHE {
+            return Err(format!("CLI flow runner supports dit_cache 0..=2, got {cache_mode}").into());
+        }
         self.group(&graphs, |model| {
             let t_loaded = wall_ms();
             let base = if split_front {

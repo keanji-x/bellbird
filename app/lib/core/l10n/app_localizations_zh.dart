@@ -1277,7 +1277,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioTuneRenderExtremeLabel => '极限';
 
   @override
-  String get radioTuneRenderTurboLabel => '极速 9 步';
+  String get radioTuneRenderTurboLabel => '极速 6 步';
 
   @override
   String get radioTuneRenderStudioLabel => '无损 16 步';

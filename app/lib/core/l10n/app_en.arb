@@ -559,7 +559,7 @@
   "radioTuneRollingHint": "Carry trailing musical motif into the next segment",
   "radioTuneRenderModeLabel": "Render mode",
   "radioTuneRenderExtremeLabel": "Max",
-  "radioTuneRenderTurboLabel": "Turbo 9-NFE",
+  "radioTuneRenderTurboLabel": "Turbo 6-NFE",
   "radioTuneRenderStudioLabel": "Studio 16-NFE",
   "radioTuneRenderModeHint": "Max: fastest · Turbo: balanced · Studio: 16-step",
   "radioTuneFastStartLabel": "Fast start (5s)",

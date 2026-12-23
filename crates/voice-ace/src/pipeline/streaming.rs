@@ -375,12 +375,12 @@ impl AceMusicPipeline {
                         .max(tentative_ref.saturating_mul(2))
                         .min(prepared.target_frames);
                     let est_windows = count_remaining_windows(tentative_ref, prepared.target_frames);
-                    let nfe_per_window = match cfg.dit_steps.checked_add(1) {
-                        Some(v) => v,
-                        None => {
+                    let nfe_per_window = match flow::nfe_per_window(cfg.dit_steps, cfg.dit_cache) {
+                        Ok(v) => v,
+                        Err(err) => {
                             drop(lm_backend);
                             bridge.abort_worker(&mut npu_guard);
-                            return Err(invalid("dit_steps overflow"));
+                            return Err(err);
                         }
                     };
                     let total_nfe_steps = match est_windows.checked_mul(nfe_per_window) {

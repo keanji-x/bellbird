@@ -129,10 +129,163 @@ pub fn fill_time_embed(dst: &mut [f32], t: f32) -> Result<(), TtsError> {
     Ok(())
 }
 
-/// Whether `dit1` residual caching may be reused at solver `step` for `cache_mode`.
+/// DiT cache mode: legacy uniform AB3+RK2 (`0..=2`), low-`t` power grid without RK2 (`3`),
+/// or low-`t` power grid without RK2 plus damped 1st-order TaylorSeer on `(dit0, dit1)` (`4`).
+pub const DIT_CACHE_POWER_GRID_NO_CACHE: u32 = 3;
+pub const DIT_CACHE_POWER_GRID_TAYLOR_SEER: u32 = 4;
+const TAYLOR_DAMP_D0: f32 = 0.75;
+const TAYLOR_DAMP_D1: f32 = 0.65;
+const MIN_TAYLOR_DT: f64 = 1e-7;
+
+/// Exact number of velocity evaluations (NFEs) per DiT flow window for `(dit_steps, dit_cache)`.
+pub fn nfe_per_window(dit_steps: usize, dit_cache: u32) -> Result<usize, TtsError> {
+    if dit_cache >= DIT_CACHE_POWER_GRID_NO_CACHE {
+        Ok(dit_steps)
+    } else {
+        dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))
+    }
+}
+
+/// Power-grid exponent concentrating evaluations near `t -> 0` where flow curvature peaks.
+pub fn power_grid_gamma(steps: usize) -> f64 {
+    if steps >= 6 { 1.5 } else { 1.4 }
+}
+
+/// Build strictly descending time grid `t_0 = 1.0 > ... > t_N = 0.0` of length `steps + 1`.
+pub fn build_time_grid(steps: usize, cache_mode: u32) -> Result<Vec<f32>, TtsError> {
+    if steps == 0 {
+        return Err(invalid("steps must be > 0"));
+    }
+    let cap = steps.checked_add(1).ok_or_else(|| invalid("steps overflow"))?;
+    let mut grid = Vec::with_capacity(cap);
+    let gamma = (cache_mode >= DIT_CACHE_POWER_GRID_NO_CACHE).then(|| power_grid_gamma(steps));
+    for k in 0..=steps {
+        let t = if k == 0 {
+            1.0
+        } else if k == steps {
+            0.0
+        } else {
+            let u = 1.0 - k as f64 / steps as f64;
+            match gamma {
+                Some(g) => u.powf(g) as f32,
+                None => u as f32,
+            }
+        };
+        grid.push(t);
+    }
+    Ok(grid)
+}
+
+/// Whether cached residual reuse is permitted at solver `step` for `cache_mode`.
+/// - `0`: no caching (legacy uniform AB3 + step-0 RK2).
+/// - `1`: legacy 0-order `dit1` caching on odd interior steps.
+/// - `2`: legacy 0-order `dit1` caching on all interior steps `>= 2`.
+/// - `3`: low-`t` power grid without RK2, no caching.
+/// - `4`: low-`t` power grid without RK2, damped 1st-order TaylorSeer skipping `(dit0, dit1)` at `step == 2` when `steps >= 4`.
 pub fn should_reuse_cached_mid(cache_mode: u32, step: usize, steps: usize) -> bool {
-    (cache_mode == 1 && step >= 2 && step % 2 == 1 && step + 1 < steps)
-        || (cache_mode >= 2 && step >= 2 && step + 1 < steps)
+    match cache_mode {
+        1 => step >= 2 && step % 2 == 1 && step + 1 < steps,
+        2 => step >= 2 && step + 1 < steps,
+        DIT_CACHE_POWER_GRID_TAYLOR_SEER => steps >= 4 && step == 2,
+        _ => false,
+    }
+}
+
+struct ResidualSlot {
+    t: f32,
+    data: Vec<f32>,
+}
+
+/// Two-slot residual history `(prev, curr)` for damped 1st-order TaylorSeer extrapolation.
+struct TwoSlotResidualHistory {
+    prev: Option<ResidualSlot>,
+    curr: Option<ResidualSlot>,
+}
+
+impl TwoSlotResidualHistory {
+    fn new() -> Self {
+        Self { prev: None, curr: None }
+    }
+
+    fn record_diff(&mut self, t: f32, out: &[f32], base: &[f32]) {
+        let mut data = match self.prev.take() {
+            Some(mut slot) if slot.data.len() == out.len() => {
+                slot.data.clear();
+                slot.data
+            }
+            _ => Vec::with_capacity(out.len()),
+        };
+        data.extend(out.iter().zip(base).map(|(a, b)| a - b));
+        self.prev = self.curr.take();
+        self.curr = Some(ResidualSlot { t, data });
+    }
+
+    fn extrapolate_ratio(&self, t: f32) -> Option<f32> {
+        let (prev, curr) = (self.prev.as_ref()?, self.curr.as_ref()?);
+        let denom = curr.t as f64 - prev.t as f64;
+        if !denom.is_finite() || denom.abs() < MIN_TAYLOR_DT {
+            return None;
+        }
+        let ratio = ((t as f64 - curr.t as f64) / denom) as f32;
+        ratio.is_finite().then_some(ratio)
+    }
+
+    fn extrapolate_add(&self, base: &[f32], ratio: f32, alpha: f32) -> Option<Vec<f32>> {
+        let (prev, curr) = (self.prev.as_ref()?, self.curr.as_ref()?);
+        if prev.data.len() != base.len() || curr.data.len() != base.len() {
+            return None;
+        }
+        let scale = alpha * ratio;
+        if !scale.is_finite() {
+            return None;
+        }
+        let mut all_finite = true;
+        let out: Vec<f32> = base
+            .iter()
+            .zip(curr.data.iter().zip(&prev.data))
+            .map(|(&b, (&c, &p))| {
+                let v = b + c + scale * (c - p);
+                if !v.is_finite() {
+                    all_finite = false;
+                }
+                v
+            })
+            .collect();
+        all_finite.then_some(out)
+    }
+}
+
+/// Evaluate `(dit0, dit1)` with optional damped 1st-order TaylorSeer extrapolation (`dit_cache == 4`).
+fn eval_dit01_with_taylor(
+    dit_in: &[f32],
+    t: f32,
+    allow_cache: bool,
+    taylor_d0: &mut TwoSlotResidualHistory,
+    taylor_d1: &mut TwoSlotResidualHistory,
+    mut run_dit0: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+    mut run_dit1: impl FnMut(&[f32]) -> Result<Vec<f32>, TtsError>,
+) -> Result<(Vec<f32>, Vec<f32>), TtsError> {
+    if allow_cache {
+        let extrapolated = taylor_d0.extrapolate_ratio(t).and_then(|ratio| {
+            let h0 = taylor_d0.extrapolate_add(dit_in, ratio, TAYLOR_DAMP_D0)?;
+            let h1 = taylor_d1.extrapolate_add(&h0, ratio, TAYLOR_DAMP_D1)?;
+            Some((h0, h1))
+        });
+        if let Some(pair) = extrapolated {
+            return Ok(pair);
+        }
+    }
+    let h0 = run_dit0(dit_in)?;
+    if h0.len() != dit_in.len() {
+        return Err(invalid("dit0 residual shape mismatch"));
+    }
+    let h1 = run_dit1(&h0)?;
+    if h1.len() != h0.len() {
+        return Err(invalid("dit1 residual shape mismatch"));
+    }
+    taylor_d0.record_diff(t, &h0, dit_in);
+    taylor_d1.record_diff(t, &h1, &h0);
+    Ok((h0, h1))
 }
 
 /// Pack varlen audio-only conditioning tensor `[window_frames * 37, 128]` matching `condition.py`.
@@ -217,15 +370,17 @@ pub fn solve_window_ab3(
         dst[valid_elems..].copy_from_slice(&source[valid_elems..]);
         predict(dst, t, allow)
     };
+    let grid = build_time_grid(steps, cache_mode)?;
+    let use_rk2 = cache_mode < DIT_CACHE_POWER_GRID_NO_CACHE;
     for step in 0..steps {
-        let (t, next) = ((1.0 - step as f64 / steps as f64) as f32, (1.0 - (step + 1) as f64 / steps as f64) as f32);
+        let (t, next) = (grid[step], grid[step + 1]);
         for i in 0..n { state[i] = (1.0 - t) * x0[i] + t * eps[i]; }
         let allow = should_reuse_cached_mid(cache_mode, step, steps);
         let v = eval(&x0, &eps, t, allow, &mut buf)?;
         if v.len() != n { return Err(invalid("velocity length mismatch")); }
         history.insert(0, v); nodes.insert(0, t);
         if history.len() > 3 { history.pop(); nodes.pop(); }
-        let slope = if step == 0 {
+        let slope = if step == 0 && use_rk2 {
             for i in 0..n { mid_x0[i] = state[i] - t * history[0][i]; mid_eps[i] = state[i] + (1.0 - t) * history[0][i]; }
             let mv = eval(&mid_x0, &mid_eps, t - (t - next) * 0.5, false, &mut buf)?;
             if mv.len() != n { return Err(invalid("midpoint velocity length mismatch")); }
@@ -371,6 +526,8 @@ pub(crate) fn render_flow_window(
     }
     let null_tok = ctx.assets.dit_null_token();
     let mut cached_mid: Option<Vec<f32>> = None;
+    let mut taylor_d0 = TwoSlotResidualHistory::new();
+    let mut taylor_d1 = TwoSlotResidualHistory::new();
     solve_window_ab3(
         &random,
         &source,
@@ -390,20 +547,38 @@ pub(crate) fn render_flow_window(
                 scratch.dit_in, dit_seq, pad_left, ctx.prompt_proj, ctx.lyrics_proj,
                 null_tok, &delta[..h], &audio_base, &delta[h..], audio_len, frames,
             )?;
-            let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", scratch.dit_in), ("valid_mask", &valid_mask)], cancel)?;
-            let h1 = if ctx.cfg.dit_cache > 0 && allow_cache {
-                match &cached_mid {
-                    Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
-                    _ => {
-                        let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                        cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
-                        y
-                    }
-                }
+            let (_h0, h1) = if ctx.cfg.dit_cache == DIT_CACHE_POWER_GRID_TAYLOR_SEER {
+                eval_dit01_with_taylor(
+                    scratch.dit_in,
+                    t,
+                    allow_cache,
+                    &mut taylor_d0,
+                    &mut taylor_d1,
+                    |inp| ctx.model.run_multi(ctx.shards.dit0(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+                    |inp| ctx.model.run_multi(ctx.shards.dit1(), &[("x", inp), ("valid_mask", &valid_mask)], cancel),
+                )?
             } else {
-                let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
-                if ctx.cfg.dit_cache > 0 { cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect()); }
-                y
+                let h0 = ctx.model.run_multi(ctx.shards.dit0(), &[("x", scratch.dit_in), ("valid_mask", &valid_mask)], cancel)?;
+                let legacy_mid = ctx.cfg.dit_cache == 1 || ctx.cfg.dit_cache == 2;
+                let h1 = if legacy_mid && allow_cache {
+                    match &cached_mid {
+                        Some(d) if d.len() == h0.len() => h0.iter().zip(d).map(|(a, b)| a + b).collect(),
+                        _ => {
+                            let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
+                            if y.len() != h0.len() { return Err(invalid("dit1 residual shape mismatch")); }
+                            cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
+                            y
+                        }
+                    }
+                } else {
+                    let y = ctx.model.run_multi(ctx.shards.dit1(), &[("x", &h0), ("valid_mask", &valid_mask)], cancel)?;
+                    if legacy_mid {
+                        if y.len() != h0.len() { return Err(invalid("dit1 residual shape mismatch")); }
+                        cached_mid = Some(y.iter().zip(&h0).map(|(a, b)| a - b).collect());
+                    }
+                    y
+                };
+                (h0, h1)
             };
             let h2 = ctx.model.run_multi(ctx.shards.dit2(), &[("x", &h1), ("valid_mask", &valid_mask)], cancel)?;
             let v = ctx.model.run_multi(ctx.shards.tail(), &[("x", &h2), ("valid_mask", &valid_mask)], cancel)?;
@@ -461,7 +636,7 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
     let (pad_left, max_overlap) = (eff_text_budget - (p_len + l_len), window_overlap(frames));
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
-    let nfe_per_window = cfg.dit_steps.checked_add(1).ok_or_else(|| invalid("dit_steps overflow"))?;
+    let nfe_per_window = nfe_per_window(cfg.dit_steps, cfg.dit_cache)?;
     let total_nfe_steps = total_windows.checked_mul(nfe_per_window).ok_or_else(|| invalid("total_nfe_steps overflow"))?;
     let mut done_nfe_steps = 0usize;
     if let Some(cb) = callbacks.on_progress.as_deref_mut() { cb(0, total_nfe_steps); }
@@ -576,5 +751,160 @@ mod tests {
         fill_time_embed(&mut buf, 0.75).unwrap();
         assert!((buf[0] - 0.75_f32.cos()).abs() < 1e-6);
         assert!((buf[LATENT_DIM] - 0.75_f32.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn power_grid_monotonicity_and_exact_values() {
+        assert!(build_time_grid(0, 3).is_err());
+        assert_eq!(nfe_per_window(5, 0).unwrap(), 6);
+        assert_eq!(nfe_per_window(5, 1).unwrap(), 6);
+        assert_eq!(nfe_per_window(5, 2).unwrap(), 6);
+        assert_eq!(nfe_per_window(5, 3).unwrap(), 5);
+        assert_eq!(nfe_per_window(5, 4).unwrap(), 5);
+        assert!(nfe_per_window(usize::MAX, 0).is_err());
+        assert_eq!(nfe_per_window(usize::MAX, 3).unwrap(), usize::MAX);
+
+        for (steps, mode, expected_gamma) in [(4, 3, 1.4_f64), (5, 4, 1.4_f64), (6, 3, 1.5_f64)] {
+            assert_eq!(power_grid_gamma(steps), expected_gamma);
+            let grid = build_time_grid(steps, mode).unwrap();
+            assert_eq!(grid.len(), steps + 1);
+            assert_eq!(grid[0], 1.0);
+            assert_eq!(grid[steps], 0.0);
+            for w in grid.windows(2) {
+                assert!(w[0] > w[1], "grid not strictly descending: {grid:?}");
+            }
+            for (k, &t) in grid.iter().enumerate().take(steps).skip(1) {
+                let want = (1.0 - k as f64 / steps as f64).powf(expected_gamma) as f32;
+                assert!((t - want).abs() < 1e-6, "k={k} got={t} want={want}");
+            }
+        }
+        // Spot-check exact (1 - k/N)^gamma nodes.
+        let g4 = build_time_grid(4, 3).unwrap();
+        assert!((g4[1] - 0.668476).abs() < 1e-5 && (g4[2] - 0.378929).abs() < 1e-5 && (g4[3] - 0.143587).abs() < 1e-5);
+        let g5 = build_time_grid(5, 4).unwrap();
+        assert!((g5[1] - 0.731688).abs() < 1e-5 && (g5[2] - 0.489116).abs() < 1e-5 && (g5[3] - 0.277258).abs() < 1e-5 && (g5[4] - 0.105061).abs() < 1e-5);
+        let g6 = build_time_grid(6, 3).unwrap();
+        assert!((g6[1] - 0.760726).abs() < 1e-5 && (g6[2] - 0.544331).abs() < 1e-5 && (g6[3] - 0.353553).abs() < 1e-5 && (g6[4] - 0.192450).abs() < 1e-5 && (g6[5] - 0.068041).abs() < 1e-5);
+    }
+
+    #[test]
+    fn should_reuse_cached_mid_covers_all_modes() {
+        let flags = |mode, steps| (0..steps).map(|s| should_reuse_cached_mid(mode, s, steps)).collect::<Vec<_>>();
+        assert_eq!(flags(0, 6), vec![false; 6]);
+        assert_eq!(flags(1, 6), vec![false, false, false, true, false, false]);
+        assert_eq!(flags(2, 6), vec![false, false, true, true, true, false]);
+        assert_eq!(flags(3, 5), vec![false; 5]);
+        assert_eq!(flags(4, 3), vec![false, false, false]);
+        assert_eq!(flags(4, 4), vec![false, false, true, false]);
+        assert_eq!(flags(4, 5), vec![false, false, true, false, false]);
+        assert_eq!(flags(4, 6), vec![false, false, true, false, false, false]);
+    }
+
+    #[test]
+    fn solve_window_ab3_power_grid_no_rk2_calls_exact_steps_and_integrates() {
+        let (frames, n) = (4, 4 * LATENT_DIM);
+        let (random, source) = (vec![1.0f32; n], vec![0.0f32; n]);
+        // Constant velocity v(t) = 0.25 over [1, 0] -> exact x0 = 1.0 - 0.25 = 0.75.
+        let mut seen = Vec::new();
+        let out_const = solve_window_ab3(&random, &source, &[], frames, frames, 0, 5, DIT_CACHE_POWER_GRID_NO_CACHE, |_, t, allow| {
+            seen.push((t, allow));
+            Ok(vec![0.25f32; n])
+        }).unwrap();
+        assert_eq!(seen.len(), 5, "no RK2 midpoint for dit_cache=3");
+        assert!(seen.iter().all(|&(_, allow)| !allow));
+        assert!(out_const.iter().all(|&v| (v - 0.75).abs() < 1e-4));
+
+        // Linear velocity v(t) = 2.0 * (1.0 - t): exact integral over [0, 1] is 1.0 -> x0 = 0.0.
+        let mut seen_lin = 0usize;
+        let out_lin = solve_window_ab3(&random, &source, &[], frames, frames, 0, 6, DIT_CACHE_POWER_GRID_NO_CACHE, |_, t, _| {
+            seen_lin += 1;
+            Ok(vec![2.0 * (1.0 - t); n])
+        }).unwrap();
+        assert_eq!(seen_lin, 6);
+        assert!(out_lin.iter().all(|&v| v.abs() < 0.08), "max err {}", out_lin[0]);
+
+        // Mode 4 calls predict exactly dit_steps times and marks allow_cache only on step 2 when steps >= 4.
+        let mut flags = Vec::new();
+        solve_window_ab3(&random, &source, &[], frames, frames, 0, 5, DIT_CACHE_POWER_GRID_TAYLOR_SEER, |_, _, allow| {
+            flags.push(allow);
+            Ok(vec![0.1f32; n])
+        }).unwrap();
+        assert_eq!(flags, vec![false, false, true, false, false]);
+    }
+
+    #[test]
+    fn taylorseer_extrapolation_matches_formula_and_safely_falls_back() {
+        let grid = build_time_grid(5, DIT_CACHE_POWER_GRID_TAYLOR_SEER).unwrap();
+        let (mut d0_hist, mut d1_hist) = (TwoSlotResidualHistory::new(), TwoSlotResidualHistory::new());
+        let (mut c0, mut c1) = (0usize, 0usize);
+        // Linear residual drift: d0(t) = a0 + b0 * t, d1(t) = a1 + b1 * t.
+        let (a0, b0, a1, b1) = (1.5f32, -2.0f32, -0.5f32, 3.0f32);
+        let mut seen_step2 = None;
+        for (step, &t) in grid.iter().take(5).enumerate() {
+            let x_in = vec![0.25f32, -0.75f32, 2.0f32, 0.0f32];
+            let allow = should_reuse_cached_mid(DIT_CACHE_POWER_GRID_TAYLOR_SEER, step, 5);
+            let (h0, h1) = eval_dit01_with_taylor(
+                &x_in, t, allow, &mut d0_hist, &mut d1_hist,
+                |inp| { c0 += 1; Ok(inp.iter().map(|&v| v + a0 + b0 * t).collect()) },
+                |inp| { c1 += 1; Ok(inp.iter().map(|&v| v + a1 + b1 * t).collect()) },
+            ).unwrap();
+            if step == 2 {
+                seen_step2 = Some((x_in, h0, h1));
+            }
+        }
+        assert_eq!((c0, c1), (4, 4), "dit0 and dit1 must skip step 2");
+        let (x_in, h0, h1) = seen_step2.unwrap();
+        let (t_prev, t_curr, t_now) = (grid[0], grid[1], grid[2]);
+        let ratio = ((t_now as f64 - t_curr as f64) / (t_curr as f64 - t_prev as f64)) as f32;
+        let d0_prev = a0 + b0 * t_prev;
+        let d0_curr = a0 + b0 * t_curr;
+        let d1_prev = a1 + b1 * t_prev;
+        let d1_curr = a1 + b1 * t_curr;
+        for (i, &xi) in x_in.iter().enumerate() {
+            let want_h0 = xi + d0_curr + 0.75 * ratio * (d0_curr - d0_prev);
+            let want_h1 = want_h0 + d1_curr + 0.65 * ratio * (d1_curr - d1_prev);
+            assert!((h0[i] - want_h0).abs() < 1e-5, "h0[{i}] {} vs {want_h0}", h0[i]);
+            assert!((h1[i] - want_h1).abs() < 1e-5, "h1[{i}] {} vs {want_h1}", h1[i]);
+        }
+
+        // Missing history falls back to fresh evaluation.
+        let (mut empty0, mut empty1) = (TwoSlotResidualHistory::new(), TwoSlotResidualHistory::new());
+        let (mut fc0, mut fc1) = (0usize, 0usize);
+        let (fh0, fh1) = eval_dit01_with_taylor(
+            &[1.0, 2.0], 0.5, true, &mut empty0, &mut empty1,
+            |inp| { fc0 += 1; Ok(inp.iter().map(|&v| v + 1.0).collect()) },
+            |inp| { fc1 += 1; Ok(inp.iter().map(|&v| v + 2.0).collect()) },
+        ).unwrap();
+        assert_eq!((fc0, fc1), (1, 1));
+        assert_eq!((fh0, fh1), (vec![2.0, 3.0], vec![4.0, 5.0]));
+
+        // Tiny dt (< 1e-7) falls back to fresh evaluation (no div-by-zero).
+        let (mut dt0, mut dt1) = (TwoSlotResidualHistory::new(), TwoSlotResidualHistory::new());
+        dt0.record_diff(0.5, &[2.0], &[1.0]);
+        dt1.record_diff(0.5, &[4.0], &[2.0]);
+        dt0.record_diff(0.5 - 1e-8, &[2.0], &[1.0]);
+        dt1.record_diff(0.5 - 1e-8, &[4.0], &[2.0]);
+        let (mut dc0, mut dc1) = (0usize, 0usize);
+        eval_dit01_with_taylor(
+            &[1.0], 0.4, true, &mut dt0, &mut dt1,
+            |inp| { dc0 += 1; Ok(inp.iter().map(|&v| v + 1.0).collect()) },
+            |inp| { dc1 += 1; Ok(inp.iter().map(|&v| v + 2.0).collect()) },
+        ).unwrap();
+        assert_eq!((dc0, dc1), (1, 1));
+
+        // Non-finite extrapolated activation falls back cleanly to fresh evaluation.
+        let (mut nf0, mut nf1) = (TwoSlotResidualHistory::new(), TwoSlotResidualHistory::new());
+        nf0.record_diff(1.0, &[f32::MAX], &[0.0]);
+        nf1.record_diff(1.0, &[1.0], &[0.0]);
+        nf0.record_diff(0.7, &[-f32::MAX], &[0.0]);
+        nf1.record_diff(0.7, &[1.0], &[0.0]);
+        let (mut nc0, mut nc1) = (0usize, 0usize);
+        let (nh0, nh1) = eval_dit01_with_taylor(
+            &[0.0], 0.4, true, &mut nf0, &mut nf1,
+            |inp| { nc0 += 1; Ok(vec![inp[0] + 0.5]) },
+            |inp| { nc1 += 1; Ok(vec![inp[0] + 0.25]) },
+        ).unwrap();
+        assert_eq!((nc0, nc1), (1, 1));
+        assert_eq!((nh0, nh1), (vec![0.5], vec![0.75]));
     }
 }
