@@ -55,8 +55,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool _managingRole = false;
   bool _modelsOpenedDuringDeferral = false;
   bool _retryingCrashLoop = false;
-  String? _lastSavedMusicAppearanceKey;
-  int _lastMusicEngineGeneration = -1;
 
   @override
   void initState() {
@@ -125,24 +123,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _ctrl.engineStatus.ready &&
         _ctrl.capabilities.modality == ModelModality.music;
     if (isMusic && !_musicCtrl.active) {
-      _lastSavedMusicAppearanceKey = null;
-      _lastMusicEngineGeneration = _ctrl.engineStatus.engineGeneration;
       unawaited(
         _musicCtrl.activate(
           engineGeneration: _ctrl.engineStatus.engineGeneration,
         ),
       );
     } else if (isMusic && _musicCtrl.active) {
-      if (_lastMusicEngineGeneration != _ctrl.engineStatus.engineGeneration) {
-        _lastMusicEngineGeneration = _ctrl.engineStatus.engineGeneration;
-        _lastSavedMusicAppearanceKey = null;
-      }
       _musicCtrl.onEngineGenerationChanged(
         _ctrl.engineStatus.engineGeneration,
       );
     } else if (!isMusic && _musicCtrl.active) {
-      _lastSavedMusicAppearanceKey = null;
-      _lastMusicEngineGeneration = -1;
       unawaited(_musicCtrl.deactivate());
     }
     if (isMusic) {
@@ -152,26 +142,18 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   void _syncMusicAppearanceIfActive() {
-    if (!mounted) return;
-    final isMusic =
-        _ctrl.engineStatus.ready &&
-        _ctrl.capabilities.modality == ModelModality.music;
-    if (!isMusic) return;
+    if (!mounted ||
+        !_ctrl.engineStatus.ready ||
+        _ctrl.capabilities.modality != ModelModality.music) {
+      return;
+    }
     final s = AppStrings.of(context);
     final preset = _musicCtrl.preset;
-    final musicTitle = preset.localizedName(s);
-    final musicLabel = safeModelDisplayLabel(_ctrl.engineStatus, s);
-    final appearanceKey =
-        '${_ctrl.engineStatus.engineGeneration}|${preset.id}|${preset.palette.key}|$musicTitle|$musicLabel';
-    if (_lastSavedMusicAppearanceKey == appearanceKey) return;
-    _lastSavedMusicAppearanceKey = appearanceKey;
-    unawaited(
-      _bridge.saveUiAppearance(
-        paletteKey: preset.palette.key,
-        title: musicTitle,
-        modality: 'music',
-        modelLabel: musicLabel,
-      ),
+    _ctrl.recordUiAppearance(
+      paletteKey: preset.palette.key,
+      title: preset.localizedName(s),
+      modality: ModelModality.music,
+      modelLabel: safeModelDisplayLabel(_ctrl.engineStatus, s),
     );
   }
 
@@ -600,8 +582,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       return TerminalBootWorkspace(
         knownModality: _ctrl.startupModality,
         modelLabel: _ctrl.startupModelLabel,
-        titleHint: _ctrl.startupTitle,
-        palette: _ctrl.currentVoice.palette,
+        palette: _ctrl.startupPalette,
         fromPalette: _ctrl.fromPalette,
         paletteEpoch: 'boot_${_ctrl.paletteEpoch}',
         initProgress: _ctrl.initProgress,

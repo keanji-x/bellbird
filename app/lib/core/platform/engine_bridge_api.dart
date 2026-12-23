@@ -117,7 +117,7 @@ abstract class EngineBridgeApi {
   Future<StartupSnapshot> getStartupSnapshot();
   Future<void> saveUiAppearance({
     required String paletteKey,
-    required String title,
+    String? title,
     String? modality,
     String? modelLabel,
   });
@@ -182,14 +182,14 @@ class AndroidEngineBridge implements EngineBridgeApi {
   @override
   Future<void> saveUiAppearance({
     required String paletteKey,
-    required String title,
+    String? title,
     String? modality,
     String? modelLabel,
   }) async {
     try {
       await _channel.invokeMethod<void>('saveUiAppearance', {
         'paletteKey': paletteKey,
-        'title': title,
+        'title': ?title,
         'modality': ?modality,
         'modelLabel': ?modelLabel,
       });

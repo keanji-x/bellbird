@@ -176,16 +176,12 @@ internal class DiagnosticsChannelHandler(
                 )
             }
             "saveUiAppearance" -> {
-                val hasModality = call.hasArgument("modality")
-                val hasModelLabel = call.hasArgument("modelLabel")
                 VoicePreferences.saveLastUiAppearance(
                     appContext,
                     paletteKey = call.argument<String>("paletteKey"),
                     title = call.argument<String>("title"),
-                    modality = if (hasModality) call.argument<String>("modality") else null,
-                    modelLabel = if (hasModelLabel) call.argument<String>("modelLabel") else null,
-                    updateModality = hasModality,
-                    updateModelLabel = hasModelLabel,
+                    modality = call.argument<String>("modality"),
+                    modelLabel = call.argument<String>("modelLabel"),
                 )
                 result.success(null)
             }

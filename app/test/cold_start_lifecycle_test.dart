@@ -56,6 +56,15 @@ class _BlockingRoles extends FakeRoles {
   }
 }
 
+void _setZhLocale(WidgetTester tester) {
+  tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
+  tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
+  addTearDown(() {
+    tester.platformDispatcher.clearLocalesTestValue();
+    tester.platformDispatcher.clearLocaleTestValue();
+  });
+}
+
 void main() {
   for (final resume in [false, true]) {
     testWidgets('empty voice list recovers on ${resume ? "resume" : "retry"}', (
@@ -101,12 +110,7 @@ void main() {
   testWidgets(
     '4-stage lifecycle: fresh cold start stays neutral Slate Mist without NPU, auto-hydrates NPU on ready, tracks playback fallback, and refreshes on resume',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final nativeInit = Completer<void>();
       final bridge = FakeVoicePlatformBridge(
@@ -200,12 +204,7 @@ void main() {
   testWidgets(
     'Stage 1 restores cached palette, localized title, and app language before engine init completes',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final nativeInit = Completer<void>();
       final bridge = FakeVoicePlatformBridge(
@@ -239,10 +238,10 @@ void main() {
       expect(find.text('Calm & Deep'), findsNothing);
       expect(find.text('NPU'), findsNothing);
 
-      // Past 280ms: boot stage fades in with cached title & calibration scale (still zero ReadingWindow).
+      // Past 280ms: boot stage fades in with calibration scale and never flashes stale voice title or ReadingWindow.
       await tester.pump(const Duration(milliseconds: 280));
       await tester.pump(const Duration(milliseconds: 240));
-      expect(find.text('Calm & Deep'), findsOneWidget);
+      expect(find.text('Calm & Deep'), findsNothing);
       expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
       expect(find.byType(ReadingWindow), findsNothing);
 
@@ -262,12 +261,7 @@ void main() {
   testWidgets(
     'Model swap compatibility: switching to a non-style future model routes purely by capabilities and replaces stale appearance cache',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final futureVoices = [
         VoiceItem.fromJson(const {
@@ -316,12 +310,7 @@ void main() {
   testWidgets(
     'Missing model pack stays on neutral Slate Mist with Bellbird header, no Dusty Rose, no fake voices, and reachable settings',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final bridge = FakeVoicePlatformBridge(
         cachedPaletteKey: MorandiPalette.dustyRose.key,
@@ -470,12 +459,7 @@ void main() {
   testWidgets(
     'Fast cold start (<280ms) never flickers calibration scale, loading badge, or ReadingWindow',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final nativeInit = Completer<void>();
       final bridge = FakeVoicePlatformBridge(
@@ -509,12 +493,7 @@ void main() {
   testWidgets(
     'Slow cold start (>=280ms) shows Braun calibration scale, never renders ReadingWindow, advances stages, and clears on ready',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final nativeInit = Completer<void>();
       final bridge = FakeVoicePlatformBridge(
@@ -606,12 +585,7 @@ void main() {
   testWidgets(
     'Music cold start shows music icon and calibration scale with zero ReadingWindow, and persists music appearance on ready',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final nativeInit = Completer<void>();
       final bridge = FakeVoicePlatformBridge(
@@ -639,7 +613,7 @@ void main() {
       expect(find.byKey(const Key('header_modality_icon_music')), findsOneWidget);
       expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
       expect(find.text('ACE Flash'), findsOneWidget);
-      expect(find.text('深夜钢琴 · Lo-Fi'), findsOneWidget);
+      expect(find.text('深夜钢琴 · Lo-Fi'), findsNothing);
       expect(find.byType(ReadingWindow), findsNothing);
       expect(find.byKey(const Key('play_pause_btn')), findsNothing);
 
@@ -658,12 +632,7 @@ void main() {
   testWidgets(
     'Boot footer switch model link meets 48dp touch target, navigates to ModelSelectionPage, and handles disableAnimations',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final nativeInit = Completer<void>();
       final bridge = FakeVoicePlatformBridge(
@@ -708,12 +677,7 @@ void main() {
   testWidgets(
     'Music engine resume and ModelSelectionPage pop never trigger reloadVoices or flash boot stage',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final bridge = FakeVoicePlatformBridge(
         autoPlay: false,
@@ -763,12 +727,7 @@ void main() {
   testWidgets(
     'AnimatedSwitcher ignores pointer, semantics, and focus on exiting stage during 260ms fade-out',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       final roles = FakeRoles()..active = 'natural';
       final bridge = _ReloadGateBridge(
@@ -843,15 +802,12 @@ void main() {
   );
 
   testWidgets(
-    'Cross-modality init event and hot reload never leak stale title or palette onto TerminalBootWorkspace',
+    'Cross-modality mismatch, legacy cache, late snapshot, and hot reload never leak stale palette or label onto boot stage',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
+      // 1. Cached music -> live TTS event clears stale palette & label immediately;
+      //    subsequent hot-reload switching back to music stays neutral.
       final nativeInit = Completer<void>();
       final bridge = _ReloadGateBridge(
         initialization: nativeInit.future,
@@ -875,9 +831,9 @@ void main() {
       await tester.pump(const Duration(milliseconds: 280));
       await tester.pump(const Duration(milliseconds: 240));
       expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
-      expect(find.text('深夜钢琴 · Lo-Fi'), findsOneWidget);
+      expect(find.text('ACE Flash'), findsOneWidget);
+      expect(find.text('深夜钢琴 · Lo-Fi'), findsNothing);
 
-      // Native reports a TTS model during boot: stale music title & palette clear immediately.
       bridge.emitEngineInitProgress(
         EngineInitStage.verifying,
         modelName: 'bellbird-ming-v79',
@@ -885,22 +841,18 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('boot_modality_icon_tts')), findsOneWidget);
-      expect(find.text('深夜钢琴 · Lo-Fi'), findsNothing);
       expect(find.text('ACE Flash'), findsNothing);
       expect(find.text('bellbird-ming-v79'), findsOneWidget);
-      final headerAfterMismatch = tester.widget<VoiceHeader>(
-        find.byType(VoiceHeader),
+      expect(
+        tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
+        MorandiPalette.defaultSurface.key,
       );
-      expect(headerAfterMismatch.palette.key, MorandiPalette.defaultSurface.key);
 
-      // Finish cold start into TTS.
       nativeInit.complete();
       await tester.pumpAndSettle();
       expect(find.byType(ReadingWindow), findsOneWidget);
 
-      // Hot-reload switching to music must NOT re-display stale TTS title/palette from snapshot.
       bridge.cachedModality = 'tts';
-      bridge.cachedTitle = '标准自然';
       bridge.cachedModelLabel = 'Old TTS';
       bridge.cachedPaletteKey = MorandiPalette.lilacSmoke.key;
       final refreshGate = Completer<void>()..complete();
@@ -920,96 +872,29 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 280));
       await tester.pump(const Duration(milliseconds: 240));
-
       expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
-      expect(find.text('标准自然'), findsNothing);
       expect(find.text('Old TTS'), findsNothing);
       expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
-
       reloadGate.complete();
       await tester.pumpAndSettle();
-    },
-  );
 
-  testWidgets(
-    'Legacy cache without modality clears old title and palette when live progress reports modality',
-    (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
-
-      final nativeInit = Completer<void>();
-      final bridge = FakeVoicePlatformBridge(
-        initialization: nativeInit.future,
-        autoPlay: false,
-        cachedModality: null,
-        cachedPaletteKey: MorandiPalette.oatKhaki.key,
-        cachedTitle: '沉稳低声',
-        engineStatus: const EngineStatus(
-          ready: true,
-          modality: 'music',
-          modelName: 'ace_flash.qtts',
-          modelSourceKey: 'bbpack:ace-flash-v79:1',
-          htpActive: true,
-        ),
-        voices: const [],
-      );
-
-      await tester.pumpWidget(BellbirdApp(bridge: bridge));
-      await tester.pump(const Duration(milliseconds: 280));
-      await tester.pump(const Duration(milliseconds: 240));
-      expect(find.text('沉稳低声'), findsOneWidget);
-      expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
-
-      bridge.emitEngineInitProgress(
-        EngineInitStage.verifying,
-        modelName: 'ace-flash',
-        modality: ModelModality.music,
-      );
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
-      expect(find.text('沉稳低声'), findsNothing);
-      expect(find.text('ace-flash'), findsOneWidget);
-      final header = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
-      expect(header.palette.key, MorandiPalette.defaultSurface.key);
-
-      nativeInit.complete();
-      await tester.pumpAndSettle();
-    },
-  );
-
-  testWidgets(
-    'Late mismatched or legacy getStartupSnapshot never overwrites live init progress modality',
-    (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
-
+      // 2. Late mismatched or legacy (null modality) snapshot never overrides live progress.
       for (final staleModality in <String?>['tts', null]) {
         final snapshotGate = Completer<StartupSnapshot>();
-        final nativeInit = Completer<void>();
-        final bridge = _DelayedSnapshotBridge(
+        final initGate = Completer<void>();
+        final delayed = _DelayedSnapshotBridge(
           snapshotFuture: snapshotGate.future,
-          initialization: nativeInit.future,
+          initialization: initGate.future,
         );
 
         await tester.pumpWidget(
           BellbirdApp(
             key: ValueKey('late_snapshot_${staleModality ?? 'legacy'}'),
-            bridge: bridge,
+            bridge: delayed,
           ),
         );
         await tester.pump();
-
-        // Live progress arrives BEFORE getStartupSnapshot() resolves.
-        bridge.emitEngineInitProgress(
+        delayed.emitEngineInitProgress(
           EngineInitStage.verifying,
           modelName: 'ace-flash',
           modality: ModelModality.music,
@@ -1019,7 +904,6 @@ void main() {
         expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
         expect(find.text('ace-flash'), findsOneWidget);
 
-        // Now deliver a stale cross-modality or legacy (null modality) snapshot.
         snapshotGate.complete(
           StartupSnapshot(
             appLanguage: 'zh',
@@ -1030,15 +914,16 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-
         expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
         expect(find.text('沉稳低声'), findsNothing);
         expect(find.text('old-tts-label'), findsNothing);
         expect(find.text('ace-flash'), findsOneWidget);
-        final header = tester.widget<VoiceHeader>(find.byType(VoiceHeader));
-        expect(header.palette.key, MorandiPalette.defaultSurface.key);
+        expect(
+          tester.widget<VoiceHeader>(find.byType(VoiceHeader)).palette.key,
+          MorandiPalette.defaultSurface.key,
+        );
 
-        nativeInit.complete();
+        initGate.complete();
         await tester.pumpAndSettle();
       }
     },
@@ -1047,12 +932,7 @@ void main() {
   testWidgets(
     'Terminal missing, failed, and deferred init events hide stepper and header loading badge',
     (tester) async {
-      tester.platformDispatcher.localesTestValue = const [Locale('zh', 'CN')];
-      tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
-      addTearDown(() {
-        tester.platformDispatcher.clearLocalesTestValue();
-        tester.platformDispatcher.clearLocaleTestValue();
-      });
+      _setZhLocale(tester);
 
       for (final stage in [
         EngineInitStage.missing,

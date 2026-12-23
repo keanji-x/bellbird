@@ -59,11 +59,11 @@ object VoicePreferences {
     private val benchmarkPrefsLock = Any()
     private val uiAppearanceLock = Any()
 
-    data class UiAppearanceSnapshot(
-        val paletteKey: String?,
-        val title: String?,
-        val modality: String?,
-        val modelLabel: String?,
+    data class UiAppearance(
+        val paletteKey: String? = null,
+        val title: String? = null,
+        val modality: String? = null,
+        val modelLabel: String? = null,
     )
 
     private fun prefs(context: Context) =
@@ -204,149 +204,65 @@ object VoicePreferences {
         return truncateCodePoints(trimmed, MAX_DISPLAY_NAME_CHARS).takeIf { it.isNotEmpty() }
     }
 
-    internal fun getLastUiPalette(sharedPrefs: android.content.SharedPreferences): String? =
-        sharedPrefs.getString(KEY_LAST_UI_PALETTE, null)?.trim()?.takeIf { it.isNotEmpty() }
+    private fun android.content.SharedPreferences.Editor.putOrRemove(
+        key: String,
+        value: String?,
+    ): android.content.SharedPreferences.Editor =
+        if (value == null) remove(key) else putString(key, value)
 
-    fun getLastUiPalette(context: Context): String? = getLastUiPalette(prefs(context))
-
-    internal fun getLastUiTitle(sharedPrefs: android.content.SharedPreferences): String? =
-        sharedPrefs.getString(KEY_LAST_UI_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() }
-
-    fun getLastUiTitle(context: Context): String? = getLastUiTitle(prefs(context))
-
-    internal fun getLastUiModality(sharedPrefs: android.content.SharedPreferences): String? =
-        normalizeUiModality(sharedPrefs.getString(KEY_LAST_UI_MODALITY, null))
-
-    fun getLastUiModality(context: Context): String? = getLastUiModality(prefs(context))
-
-    internal fun getLastUiModelLabel(sharedPrefs: android.content.SharedPreferences): String? =
-        sanitizeLastUiModelLabel(sharedPrefs.getString(KEY_LAST_UI_MODEL_LABEL, null))
-
-    fun getLastUiModelLabel(context: Context): String? = getLastUiModelLabel(prefs(context))
-
-    internal fun getLastUiAppearance(sharedPrefs: android.content.SharedPreferences): UiAppearanceSnapshot =
+    internal fun getLastUiAppearance(sharedPrefs: android.content.SharedPreferences): UiAppearance =
         synchronized(uiAppearanceLock) {
-            UiAppearanceSnapshot(
-                paletteKey = getLastUiPalette(sharedPrefs),
-                title = getLastUiTitle(sharedPrefs),
-                modality = getLastUiModality(sharedPrefs),
-                modelLabel = getLastUiModelLabel(sharedPrefs),
+            UiAppearance(
+                paletteKey = sharedPrefs.getString(KEY_LAST_UI_PALETTE, null)?.trim()?.takeIf { it.isNotEmpty() },
+                title = sharedPrefs.getString(KEY_LAST_UI_TITLE, null)?.trim()?.takeIf { it.isNotEmpty() },
+                modality = normalizeUiModality(sharedPrefs.getString(KEY_LAST_UI_MODALITY, null)),
+                modelLabel = sanitizeLastUiModelLabel(sharedPrefs.getString(KEY_LAST_UI_MODEL_LABEL, null)),
             )
         }
 
-    fun getLastUiAppearance(context: Context): UiAppearanceSnapshot =
+    fun getLastUiAppearance(context: Context): UiAppearance =
         getLastUiAppearance(prefs(context))
-
-    fun saveLastUiAppearance(context: Context, paletteKey: String?, title: String?) =
-        saveLastUiAppearance(prefs(context), paletteKey, title)
-
-    internal fun saveLastUiAppearance(
-        sharedPrefs: android.content.SharedPreferences,
-        paletteKey: String?,
-        title: String?,
-    ) = synchronized(uiAppearanceLock) {
-        val cleanKey = paletteKey?.trim().orEmpty()
-        val cleanTitle = truncateCodePoints(title?.trim().orEmpty(), MAX_DISPLAY_NAME_CHARS)
-        val editor = sharedPrefs.edit()
-        if (cleanKey.isEmpty()) {
-            editor.remove(KEY_LAST_UI_PALETTE)
-        } else {
-            editor.putString(KEY_LAST_UI_PALETTE, cleanKey)
-        }
-        if (cleanTitle.isEmpty()) {
-            editor.remove(KEY_LAST_UI_TITLE)
-        } else {
-            editor.putString(KEY_LAST_UI_TITLE, cleanTitle)
-        }
-        editor.apply()
-    }
 
     fun saveLastUiAppearance(
         context: Context,
         paletteKey: String?,
         title: String?,
-        modality: String?,
-        modelLabel: String?,
-        updateModality: Boolean = modality != null,
-        updateModelLabel: Boolean = modelLabel != null,
-    ) = saveLastUiAppearance(
-        sharedPrefs = prefs(context),
-        paletteKey = paletteKey,
-        title = title,
-        modality = modality,
-        modelLabel = modelLabel,
-        updateModality = updateModality,
-        updateModelLabel = updateModelLabel,
-    )
+        modality: String? = null,
+        modelLabel: String? = null,
+    ) = saveLastUiAppearance(prefs(context), paletteKey, title, modality, modelLabel)
 
     internal fun saveLastUiAppearance(
         sharedPrefs: android.content.SharedPreferences,
         paletteKey: String?,
         title: String?,
-        modality: String?,
-        modelLabel: String?,
-        updateModality: Boolean = modality != null,
-        updateModelLabel: Boolean = modelLabel != null,
+        modality: String? = null,
+        modelLabel: String? = null,
     ) = synchronized(uiAppearanceLock) {
-        val cleanKey = paletteKey?.trim().orEmpty()
         val cleanTitle = truncateCodePoints(title?.trim().orEmpty(), MAX_DISPLAY_NAME_CHARS)
-        val editor = sharedPrefs.edit()
-        if (cleanKey.isEmpty()) {
-            editor.remove(KEY_LAST_UI_PALETTE)
-        } else {
-            editor.putString(KEY_LAST_UI_PALETTE, cleanKey)
-        }
-        if (cleanTitle.isEmpty()) {
-            editor.remove(KEY_LAST_UI_TITLE)
-        } else {
-            editor.putString(KEY_LAST_UI_TITLE, cleanTitle)
-        }
-        if (updateModality) {
-            val cleanModality = normalizeUiModality(modality)
-            if (cleanModality == null) {
-                editor.remove(KEY_LAST_UI_MODALITY)
-            } else {
-                editor.putString(KEY_LAST_UI_MODALITY, cleanModality)
-            }
-        }
-        if (updateModelLabel) {
-            val cleanLabel = sanitizeLastUiModelLabel(modelLabel)
-            if (cleanLabel == null) {
-                editor.remove(KEY_LAST_UI_MODEL_LABEL)
-            } else {
-                editor.putString(KEY_LAST_UI_MODEL_LABEL, cleanLabel)
-            }
-        }
-        editor.apply()
+            .takeIf { it.isNotEmpty() }
+        sharedPrefs.edit()
+            .putOrRemove(KEY_LAST_UI_PALETTE, paletteKey?.trim()?.takeIf { it.isNotEmpty() })
+            .putOrRemove(KEY_LAST_UI_TITLE, cleanTitle)
+            .putOrRemove(KEY_LAST_UI_MODALITY, normalizeUiModality(modality))
+            .putOrRemove(KEY_LAST_UI_MODEL_LABEL, sanitizeLastUiModelLabel(modelLabel))
+            .apply()
     }
 
-    fun saveLastUiModality(context: Context, modality: String?, modelLabel: String?) =
-        saveLastUiModality(prefs(context), modality, modelLabel)
+    fun recordReadyModality(context: Context, modality: String?, modelLabel: String?) =
+        recordReadyModality(prefs(context), modality, modelLabel)
 
-    internal fun saveLastUiModality(
+    internal fun recordReadyModality(
         sharedPrefs: android.content.SharedPreferences,
         modality: String?,
         modelLabel: String?,
     ) = synchronized(uiAppearanceLock) {
-        val editor = sharedPrefs.edit()
-        val prevModality = getLastUiModality(sharedPrefs)
+        val prevModality = normalizeUiModality(sharedPrefs.getString(KEY_LAST_UI_MODALITY, null))
         val cleanModality = normalizeUiModality(modality)
-        if (cleanModality == null) {
-            editor.remove(KEY_LAST_UI_MODALITY)
-        } else {
-            editor.putString(KEY_LAST_UI_MODALITY, cleanModality)
-        }
-        // Clear stale title/palette atomically whenever the modality changes so
-        // cross-modality launches never pair a new modality icon with an old title.
+        val editor = sharedPrefs.edit()
+            .putOrRemove(KEY_LAST_UI_MODALITY, cleanModality)
+            .putOrRemove(KEY_LAST_UI_MODEL_LABEL, sanitizeLastUiModelLabel(modelLabel))
         if (prevModality != cleanModality) {
-            editor.remove(KEY_LAST_UI_TITLE)
-            editor.remove(KEY_LAST_UI_PALETTE)
-        }
-        val cleanLabel = sanitizeLastUiModelLabel(modelLabel)
-        if (cleanLabel == null) {
-            editor.remove(KEY_LAST_UI_MODEL_LABEL)
-        } else {
-            editor.putString(KEY_LAST_UI_MODEL_LABEL, cleanLabel)
+            editor.remove(KEY_LAST_UI_PALETTE).remove(KEY_LAST_UI_TITLE)
         }
         editor.apply()
     }

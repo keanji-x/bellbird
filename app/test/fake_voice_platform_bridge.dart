@@ -164,15 +164,15 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> saveUiAppearance({
     required String paletteKey,
-    required String title,
+    String? title,
     String? modality,
     String? modelLabel,
   }) async {
     saveUiAppearanceCalls++;
     cachedPaletteKey = paletteKey;
     cachedTitle = title;
-    if (modality != null) cachedModality = modality;
-    if (modelLabel != null) cachedModelLabel = modelLabel;
+    cachedModality = modality;
+    cachedModelLabel = modelLabel;
   }
 
   @override

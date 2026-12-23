@@ -334,7 +334,7 @@ object EngineBridge {
             if (readyModality.isNotEmpty()) {
                 lastAppContext?.let { ctx ->
                     runCatching {
-                        VoicePreferences.saveLastUiModality(ctx, readyModality, label)
+                        VoicePreferences.recordReadyModality(ctx, readyModality, label)
                     }
                 }
             }

@@ -71,9 +71,8 @@ class HomePlaybackController extends ChangeNotifier {
   bool _showWaitHint = false;
   Timer? _hintTimer;
   EngineInitProgress? _initProgress;
-  ModelModality? _cachedStartupModality;
-  String? _cachedStartupModelLabel;
-  String? _cachedStartupTitle;
+  StartupSnapshot? _startupSnapshot;
+  (String, String?, ModelModality, String?)? _lastRecordedAppearance;
   bool _showLoadingHint = false;
   Timer? _loadingHintTimer;
   VoiceItem? _pendingVoice;
@@ -108,24 +107,22 @@ class HomePlaybackController extends ChangeNotifier {
   bool get loading => _loading;
   bool get showWaitHint => _showWaitHint;
   EngineInitProgress? get initProgress => _initProgress;
-  bool get _hasModalityMismatch =>
-      _initProgress?.modality != null &&
-      _cachedStartupModality != _initProgress!.modality;
+  bool get _snapshotMatchesLive =>
+      _initProgress?.modality == null ||
+      _startupSnapshot?.lastModality == _initProgress!.modality;
 
   ModelModality? get startupModality =>
-      _initProgress?.modality ?? _cachedStartupModality;
+      _initProgress?.modality ?? _startupSnapshot?.lastModality;
   String? get startupModelLabel {
-    final fromProgress = _initProgress?.modelName.trim() ?? '';
-    if (fromProgress.isNotEmpty) return fromProgress;
-    if (_hasModalityMismatch) return null;
-    final fromSnapshot = _cachedStartupModelLabel?.trim() ?? '';
-    return fromSnapshot.isNotEmpty ? fromSnapshot : null;
+    final live = _initProgress?.modelName.trim() ?? '';
+    if (live.isNotEmpty) return live;
+    return _snapshotMatchesLive ? _startupSnapshot?.modelLabel : null;
   }
-  String? get startupTitle {
-    if (_hasModalityMismatch) return null;
-    final fromSnapshot = _cachedStartupTitle?.trim() ?? '';
-    return fromSnapshot.isNotEmpty ? fromSnapshot : null;
-  }
+  MorandiPalette get startupPalette =>
+      (_snapshotMatchesLive
+          ? MorandiPalette.byKey(_startupSnapshot?.paletteKey)
+          : null) ??
+      MorandiPalette.defaultSurface;
   bool get showLoadingHint => _showLoadingHint;
   bool get configuring => _configuring;
   Future<void> get voiceLoad => _voiceLoad;
@@ -208,25 +205,46 @@ class HomePlaybackController extends ChangeNotifier {
     );
   }
 
+  /// Single persistence entry point for both TTS and Music appearance hints.
+  void recordUiAppearance({
+    required String paletteKey,
+    String? title,
+    required ModelModality modality,
+    String? modelLabel,
+  }) {
+    final trimmedTitle = title?.trim();
+    final trimmedLabel = modelLabel?.trim();
+    final next = (
+      paletteKey,
+      (trimmedTitle == null || trimmedTitle.isEmpty) ? null : trimmedTitle,
+      modality,
+      (trimmedLabel == null || trimmedLabel.isEmpty) ? null : trimmedLabel,
+    );
+    if (_lastRecordedAppearance == next) return;
+    _lastRecordedAppearance = next;
+    unawaited(
+      bridge.saveUiAppearance(
+        paletteKey: next.$1,
+        title: next.$2,
+        modality: next.$3.name,
+        modelLabel: next.$4,
+      ),
+    );
+  }
+
   void _saveUiAppearance(VoiceItem voice, {EngineStatus? status}) {
     if (voice.isPlaceholder) return;
     final effectiveStatus = status ?? _engineStatus;
-    if (effectiveStatus.ready &&
+    if (!effectiveStatus.ready ||
         ModelModality.fromRaw(effectiveStatus.modality) == ModelModality.music) {
       return;
     }
     final locale = Locale(_languageCode());
-    final localizedTitle = AppStrings.forLocale(locale).voiceTitle(voice);
-    final modelLabel = effectiveStatus.ready
-        ? _resolveModelLabel?.call(effectiveStatus, locale)
-        : null;
-    unawaited(
-      bridge.saveUiAppearance(
-        paletteKey: voice.palette.key,
-        title: localizedTitle,
-        modality: effectiveStatus.ready ? 'tts' : null,
-        modelLabel: modelLabel,
-      ),
+    recordUiAppearance(
+      paletteKey: voice.palette.key,
+      title: AppStrings.forLocale(locale).voiceTitle(voice),
+      modality: ModelModality.tts,
+      modelLabel: _resolveModelLabel?.call(effectiveStatus, locale),
     );
   }
 
@@ -292,20 +310,13 @@ class HomePlaybackController extends ChangeNotifier {
       (progress) {
         if (_disposed || progress.stage == EngineInitStage.traceUpdated) return;
         _initProgress = progress;
-        if (_loading &&
-            progress.modality != null &&
-            _cachedStartupModality != progress.modality) {
-          _cachedStartupTitle = null;
-          _cachedStartupModelLabel = null;
-          _fromPalette = MorandiPalette.defaultSurface;
-          _paletteEpoch++;
-          playback.value = (
-            voice: VoiceItem.placeholder,
-            phase: phase,
-            amplitude: 0.0,
-          );
+        if (_loading) {
+          if (!_snapshotMatchesLive) {
+            _fromPalette = MorandiPalette.defaultSurface;
+            _paletteEpoch++;
+          }
+          _notify();
         }
-        if (_loading) _notify();
       },
       onError: (_) {},
     );
@@ -358,36 +369,11 @@ class HomePlaybackController extends ChangeNotifier {
       );
     }
     if (!isHotReload) {
-      final liveModality = _initProgress?.modality;
-      final snapshotMatchesLive =
-          liveModality == null || startup.lastModality == liveModality;
-      if (snapshotMatchesLive) {
-        final cachedPalette = MorandiPalette.byKey(startup.paletteKey);
-        _cachedStartupModality = startup.lastModality;
-        _cachedStartupModelLabel = startup.modelLabel;
-        _cachedStartupTitle = startup.title;
-        if (_loading &&
-            (cachedPalette != null ||
-                startup.title != null ||
-                startup.lastModality != null ||
-                startup.modelLabel != null)) {
-          if (cachedPalette != null || startup.title != null) {
-            final shellVoice = VoiceItem.shell(
-              palette: cachedPalette ?? MorandiPalette.defaultSurface,
-              title: startup.title ?? VoiceItem.placeholder.title,
-            );
-            _fromPalette = shellVoice.palette;
-            _paletteEpoch++;
-            playback.value = (voice: shellVoice, phase: phase, amplitude: 0.0);
-            if (!passage.isCustom) {
-              _timeline = PassageTimeline(
-                _defaultPassageFor(shellVoice, _languageCode()),
-              );
-              _recomputeEstimatedSeconds();
-            }
-          }
-          _notify();
-        }
+      _startupSnapshot = startup;
+      if (_loading) {
+        _fromPalette = startupPalette;
+        _paletteEpoch++;
+        _notify();
       }
     }
 
@@ -416,6 +402,7 @@ class HomePlaybackController extends ChangeNotifier {
       }
       _catalog = null;
       _voices = const [];
+      _lastRecordedAppearance = null;
       _voiceActionEpoch++;
       _selectionRevision++;
       _pendingVoice = null;
@@ -513,9 +500,8 @@ class HomePlaybackController extends ChangeNotifier {
     ++_refreshRevision;
     _loading = true;
     _initProgress = null;
-    _cachedStartupModality = null;
-    _cachedStartupModelLabel = null;
-    _cachedStartupTitle = null;
+    _startupSnapshot = null;
+    _lastRecordedAppearance = null;
     _fromPalette = MorandiPalette.defaultSurface;
     _paletteEpoch++;
     playback.value = (
@@ -570,6 +556,7 @@ class HomePlaybackController extends ChangeNotifier {
           _catalog != null;
       _catalog = null;
       _voices = const [];
+      _lastRecordedAppearance = null;
       _voiceActionEpoch++;
       _selectionRevision++;
       _pendingVoice = null;
