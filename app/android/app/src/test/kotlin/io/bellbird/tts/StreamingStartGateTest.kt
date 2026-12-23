@@ -1050,4 +1050,201 @@ class StreamingStartGateTest {
         // Malformed JSON passes through untouched.
         assertEquals("{bad", io.bellbird.tts.music.withIsBackgroundFlag("{bad", isBackground = true))
     }
+
+    private fun runSliced256Simulation(
+        totalDurationMs: Long,
+        onNpuActiveMs: Long,
+        winReadyMs: LongArray,
+        blockDecodeMs: Long,
+        autoDetect: Boolean,
+        sliceMs: Long = 200L,
+    ): Triple<Int, Long, List<Pair<Long, Long>>> {
+        val blockUnlockWin = intArrayOf(1, 2, 2)
+        val blockAudioAfter = longArrayOf(9_280L, 18_240L, totalDurationMs)
+        val coord = StartGateCoordinator(
+            estimatedDurationMs = totalDurationMs,
+            streamStartMs = 1L,
+            nowMs = { 0L },
+            decoderChunkFrames = if (autoDetect) StreamingStartGate.DECODER_CHUNK_FRAMES else StreamingStartGate.DECODER_CHUNK_FRAMES_256,
+            autoDetectChunk256 = autoDetect,
+        )
+        coord.onNpuActive(onNpuActiveMs)
+
+        // Merge block arrivals and NPU release in chronological order so tests match real concurrency.
+        data class Event(val timeMs: Long, val kind: String, val blockIdx: Int = -1)
+        val events = ArrayList<Event>()
+        var gpuFreeMs = 0L
+        val blockStarts = LongArray(blockAudioAfter.size)
+        val blockEnds = LongArray(blockAudioAfter.size)
+        for (i in blockAudioAfter.indices) {
+            val bs = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val be = bs + blockDecodeMs
+            gpuFreeMs = be
+            blockStarts[i] = bs
+            blockEnds[i] = be
+            events.add(Event(be, "block", i))
+        }
+        val npuRelMs = winReadyMs.last()
+        events.add(Event(npuRelMs, "npu_rel"))
+        events.sortWith(compareBy<Event> { it.timeMs }.thenBy { if (it.kind == "block") 0 else 1 })
+
+        var appendedMs = 0L
+        var npuReleased = false
+        var openBlock = -1
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (ev in events) {
+            if (ev.kind == "npu_rel") {
+                npuReleased = true
+                if (coord.onNpuReleased(npuReleased = true, fallbackReadEndMs = ev.timeMs)) {
+                    openCount++
+                    openTimeMs = ev.timeMs
+                    openAudioMs = appendedMs
+                }
+            } else {
+                val i = ev.blockIdx
+                val blockTarget = blockAudioAfter[i]
+                arrivals.add(ev.timeMs to blockTarget)
+                var firstSlice = true
+                while (appendedMs < blockTarget) {
+                    val readStart = if (firstSlice) blockStarts[i] else ev.timeMs
+                    firstSlice = false
+                    appendedMs = (appendedMs + sliceMs).coerceAtMost(blockTarget)
+                    val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                    if (coord.onChunk(readStart, ev.timeMs, appendedMs, eof = eof, npuReleased = npuReleased)) {
+                        openCount++
+                        openBlock = i
+                        openTimeMs = ev.timeMs
+                        openAudioMs = appendedMs
+                    }
+                }
+            }
+        }
+
+        assertEquals("Gate must open strictly once", 1, openCount)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+        assertTrue(
+            "EOF must arrive before playback ends: ${arrivals.last().first - openTimeMs}ms < ${totalDurationMs}ms",
+            arrivals.last().first - openTimeMs < totalDurationMs,
+        )
+        return Triple(openBlock, openTimeMs, arrivals)
+    }
+
+    @Test
+    fun vocoder256f704fColdAndWarmAceV4OpenAtNpuReleaseWithZeroUnderrun() {
+        // Cold ace-v4: w0=9.7s, w1=18.4s, w2=27.1s, GPU 5.75s/block -> blk0 finishes at 24.15s,
+        // opens immediately when NPU releases at 27.1s (zero underrun!).
+        val (_, coldOpenMs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(9_700L, 18_400L, 27_100L),
+            blockDecodeMs = 5_750L,
+            autoDetect = true,
+        )
+        assertEquals(27_100L, coldOpenMs)
+
+        // Warm ace-v4: w0=11s, w1=21s, w2=31s, GPU 6.5s/block -> opens at 31.0s with zero underrun!
+        val (_, warmOpenMs, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(11_000L, 21_000L, 31_000L),
+            blockDecodeMs = 6_500L,
+            autoDetect = true,
+        )
+        assertEquals(31_000L, warmOpenMs)
+    }
+
+    @Test
+    fun vocoder256f704fSlowGpuWaitsForBlock1WithZeroUnderrun() {
+        // Slow GPU 8.0s/block -> blk0 arrives at 29.0s, NPU releases at 31.0s:
+        // estBlock0Ms=7.55s -> required=10.18s > 9.28s, waits safely for blk1 (39.0s).
+        val (blk8, open8, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(11_000L, 21_000L, 31_000L),
+            blockDecodeMs = 8_000L,
+            autoDetect = false,
+        )
+        assertEquals(1, blk8)
+        assertEquals(39_000L, open8)
+
+        // Very slow GPU 10.0s/block -> blk0 arrives at 29.0s (after NPU release at 28.0s):
+        // waits safely for blk1 (39.0s) with zero underrun.
+        val (blk10, open10, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 28_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+        )
+        assertEquals(1, blk10)
+        assertEquals(39_000L, open10)
+    }
+
+    @Test
+    fun autoDetectChunk256FallsBackCleanlyTo128fSchedule() {
+        val totalDurationMs = 28_160L
+        val winReadyMs = longArrayOf(17_800L, 28_800L, 39_800L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2)
+        val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L)
+        val blockDecodeMs = 2_500L
+
+        val gate = StreamingStartGate(
+            estimatedDurationMs = totalDurationMs,
+            streamStartMs = 1L,
+            autoDetectChunk256 = true,
+        )
+        gate.onNpuActive(6_800L)
+
+        var gpuFreeMs = 0L
+        var appendedMs = 0L
+        var openBlock = -1
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val blockStart = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val blockReady = blockStart + blockDecodeMs
+            gpuFreeMs = blockReady
+            val blockTarget = blockAudioAfter[i]
+            val npuRel = (blockUnlockWin[i] == winReadyMs.lastIndex)
+            arrivals.add(blockReady to blockTarget)
+            var firstSlice = true
+            while (appendedMs < blockTarget) {
+                val readStart = if (firstSlice) blockStart else blockReady
+                firstSlice = false
+                appendedMs = (appendedMs + 200L).coerceAtMost(blockTarget)
+                val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                if (gate.onReadResult(readStart, blockReady, appendedMs, eof = eof, npuReleased = npuRel)) {
+                    openCount++
+                    openBlock = i
+                    openTimeMs = blockReady
+                    openAudioMs = appendedMs
+                }
+            }
+        }
+        assertEquals(1, openCount)
+        assertEquals("Legacy 128f stream must fall back to opening at blk 2 (31.3s)", 2, openBlock)
+        assertEquals(31_300L, openTimeMs)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            assertTrue(readyMs - openTimeMs < availableBeforeBlock)
+            availableBeforeBlock = audioMs
+        }
+    }
 }

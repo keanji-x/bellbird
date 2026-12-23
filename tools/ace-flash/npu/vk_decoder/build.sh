@@ -57,6 +57,7 @@ expected_exports = {
     "vk_ace_decoder_abi_version",
     "vk_ace_decoder_open_memory",
     "vk_ace_decoder_decode_128",
+    "vk_ace_decoder_decode_256",
     "vk_ace_decoder_close",
 }
 

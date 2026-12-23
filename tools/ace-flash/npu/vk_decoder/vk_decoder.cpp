@@ -39,9 +39,12 @@ static std::vector<uint8_t> read_file_bytes(const std::string& path) {
     return buf;
 }
 
-static int run_decoder(const std::string& bin_path, const std::string& lat_path, const std::string& out_path, int repeats, int mode) {
+static int run_decoder(const std::string& bin_path, const std::string& lat_path, const std::string& out_path, int repeats, int mode, int frames) {
+    const bool is_256 = (frames == 256);
+    const size_t lat_floats = is_256 ? VK_ACE_DECODER_LATENT_FLOATS_256 : VK_ACE_DECODER_LATENT_FLOATS;
+    const size_t spec_floats = is_256 ? VK_ACE_DECODER_SPEC_FLOATS_256 : VK_ACE_DECODER_SPEC_FLOATS;
     const std::vector<uint8_t> blob = read_file_bytes(bin_path);
-    std::vector<float> latent(VK_ACE_DECODER_LATENT_FLOATS);
+    std::vector<float> latent(lat_floats);
     {
         std::ifstream lf(lat_path, std::ios::binary | std::ios::ate);
         const std::streamoff expected = static_cast<std::streamoff>(latent.size() * sizeof(float));
@@ -65,18 +68,24 @@ static int run_decoder(const std::string& bin_path, const std::string& lat_path,
     }
     const double load_ms = now_ms() - t0;
 
-    std::vector<float> spectrum(VK_ACE_DECODER_SPEC_FLOATS);
+    std::vector<float> spectrum(spec_floats);
     for (int rep = 0; rep < repeats; ++rep) {
         const double ts = now_ms();
-        const int32_t rc = vk_ace_decoder_decode_128(
-            handle.get(), latent.data(), latent.size(), spectrum.data(), spectrum.size(), err, sizeof(err)
-        );
+        const int32_t rc = is_256
+            ? vk_ace_decoder_decode_256(handle.get(), latent.data(), latent.size(), spectrum.data(), spectrum.size(), err, sizeof(err))
+            : vk_ace_decoder_decode_128(handle.get(), latent.data(), latent.size(), spectrum.data(), spectrum.size(), err, sizeof(err));
         if (rc != VK_ACE_OK) {
-            throw std::runtime_error(std::string("vk_ace_decoder_decode_128 failed (") + std::to_string(rc) + "): " + err);
+            throw std::runtime_error(std::string(is_256 ? "vk_ace_decoder_decode_256" : "vk_ace_decoder_decode_128") +
+                                     " failed (" + std::to_string(rc) + "): " + err);
         }
         const double infer_ms = now_ms() - ts;
-        std::printf("vk_decoder mode=%d run=%d load_ms=%.1f infer_ms=%.1f rtf_128f=%.3f rtf_stride96=%.3f\n",
-                    mode, rep, load_ms, infer_ms, (infer_ms / 1000.0) / 5.12, (infer_ms / 1000.0) / 3.84);
+        if (is_256) {
+            std::printf("vk_decoder frames=256 mode=%d run=%d load_ms=%.1f infer_ms=%.1f rtf_256f=%.3f rtf_stride224=%.3f\n",
+                        mode, rep, load_ms, infer_ms, (infer_ms / 1000.0) / 10.24, (infer_ms / 1000.0) / 8.96);
+        } else {
+            std::printf("vk_decoder mode=%d run=%d load_ms=%.1f infer_ms=%.1f rtf_128f=%.3f rtf_stride96=%.3f\n",
+                        mode, rep, load_ms, infer_ms, (infer_ms / 1000.0) / 5.12, (infer_ms / 1000.0) / 3.84);
+        }
         std::fflush(stdout);
     }
     handle.reset();
@@ -89,13 +98,26 @@ static int run_decoder(const std::string& bin_path, const std::string& lat_path,
 }
 
 int main(int argc, char** argv) {
-    if (argc < 4) {
-        std::fprintf(stderr, "Usage: %s <decoder_fp16.bin> <latent.f32> <spectrum.f32> [repeats=3] [mode=0(0:fp32,1:mix,2:fp16)]\n", argv[0]);
+    std::vector<const char*> pos;
+    int frames = 128;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--frames") {
+            if (i + 1 >= argc || !parse_int_arg(argv[i + 1], &frames) || (frames != 128 && frames != 256)) {
+                std::fprintf(stderr, "Invalid --frames value (expected 128 or 256)\n");
+                return 2;
+            }
+            ++i;
+        } else {
+            pos.push_back(argv[i]);
+        }
+    }
+    if (pos.size() < 3) {
+        std::fprintf(stderr, "Usage: %s <decoder_fp16.bin> <latent.f32> <spectrum.f32> [repeats=3] [mode=0(0:fp32,1:mix,2:fp16)] [--frames 128|256]\n", argv[0]);
         return 2;
     }
     int repeats = 3, mode = 0;
-    if (argc >= 5 && (!parse_int_arg(argv[4], &repeats) || repeats < 1)) { std::fprintf(stderr, "Invalid repeats: %s\n", argv[4]); return 2; }
-    if (argc >= 6 && (!parse_int_arg(argv[5], &mode) || mode < 0 || mode > 2)) { std::fprintf(stderr, "Invalid mode: %s\n", argv[5]); return 2; }
-    try { return run_decoder(argv[1], argv[2], argv[3], repeats, mode); }
+    if (pos.size() >= 4 && (!parse_int_arg(pos[3], &repeats) || repeats < 1)) { std::fprintf(stderr, "Invalid repeats: %s\n", pos[3]); return 2; }
+    if (pos.size() >= 5 && (!parse_int_arg(pos[4], &mode) || mode < 0 || mode > 2)) { std::fprintf(stderr, "Invalid mode: %s\n", pos[4]); return 2; }
+    try { return run_decoder(pos[0], pos[1], pos[2], repeats, mode, frames); }
     catch (const std::exception& e) { std::fprintf(stderr, "Error: %s\n", e.what()); return 1; }
 }

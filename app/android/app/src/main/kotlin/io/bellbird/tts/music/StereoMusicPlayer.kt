@@ -1054,6 +1054,7 @@ internal class StereoMusicPlayer(
                 hasRollingReference = handle.segment.hasRollingReference,
                 streamStartMs = SystemClock.elapsedRealtime(),
                 nowMs = SystemClock::elapsedRealtime,
+                autoDetectChunk256 = true,
             )
 
             fun dispatchPromotedOrBackgroundGate(
@@ -1831,6 +1832,8 @@ internal class StereoMusicPlayer(
             estimatedDurationMs = seg.estimatedDurationMs,
             hasRollingReference = seg.hasRollingReference,
             streamStartMs = SystemClock.elapsedRealtime(),
+            nowMs = SystemClock::elapsedRealtime,
+            autoDetectChunk256 = true,
         )
         val startTriggered = AtomicBoolean(false)
         fun maybeTriggerStart(readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) {

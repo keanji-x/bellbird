@@ -19,7 +19,8 @@ constexpr uint32_t kMinWorkGroupSizeY = 16u;
 constexpr uint32_t kMinWorkGroupSizeZ = 8u;
 constexpr uint32_t kMinSharedMemoryBytes = 4928u; // out_conv7x7.comp: 14*22*2*8 bytes LDS
 constexpr uint32_t kMinWorkGroupCountX = 4096u;
-constexpr uint32_t kMinWorkGroupCountY = 35278u; // snake_nhwc on block.7 tile: (274*1030+7)/8
+constexpr uint32_t kMinWorkGroupCountY = 35278u; // snake_nhwc on block.7 tile (272): (274*1030+7)/8
+constexpr uint32_t kMinWorkGroupCountY256 = 37338u; // snake_nhwc on block.7 tile (288): (290*1030+7)/8
 constexpr uint32_t kMinWorkGroupCountZ = 256u;   // pixel_shuffle on block.7 tile: 2048/16 = 128
 constexpr uint32_t kMinDescriptorSetStorageBuffers = 6u;
 constexpr uint32_t kMinPerStageDescriptorStorageBuffers = 5u;

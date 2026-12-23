@@ -11,27 +11,43 @@ pub const ACE_STFT_N: usize = 4096;
 pub const ACE_STFT_BINS: usize = 2048;
 pub const ACE_STFT_HOP: usize = 480;
 pub const ACE_STFT_STEPS: usize = 512;
+pub const ACE_STFT_STEPS_256: usize = 1024;
 pub const ACE_SAMPLES_PER_LATENT: usize = 1920;
 pub const DECODER_CHUNK_FRAMES: usize = 128;
 pub const DECODER_STRIDE_FRAMES: usize = 96;
+pub const DECODER_CHUNK_FRAMES_256: usize = 256;
+pub const DECODER_STRIDE_FRAMES_256: usize = 224;
 pub const DECODER_OVERLAP_FRAMES: usize = 32;
 pub const DECODER_HALO_FRAMES: usize = 8;
 pub const DECODER_BLEND_FRAMES: usize = 16;
 pub const DECODER_SPEC_FLOATS: usize = ACE_CHANNELS * 2 * ACE_STFT_STEPS * ACE_STFT_BINS;
+pub const DECODER_SPEC_FLOATS_256: usize = ACE_CHANNELS * 2 * ACE_STFT_STEPS_256 * ACE_STFT_BINS;
 pub const DECODER_CHUNK_FRAMES_PCM: usize = ACE_STFT_STEPS * ACE_STFT_HOP;
+pub const DECODER_CHUNK_FRAMES_PCM_256: usize = ACE_STFT_STEPS_256 * ACE_STFT_HOP;
 pub const DECODER_CHUNK_INTERLEAVED_FLOATS: usize = DECODER_CHUNK_FRAMES_PCM * ACE_CHANNELS;
+pub const DECODER_CHUNK_INTERLEAVED_FLOATS_256: usize = DECODER_CHUNK_FRAMES_PCM_256 * ACE_CHANNELS;
 const CENTER_CROP_OFFSET: usize = ACE_STFT_N / 2;
-const OLA_LEN: usize = (ACE_STFT_STEPS - 1) * ACE_STFT_HOP + ACE_STFT_N;
 const SAMPLES_PER_LATENT_F32: usize = ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
 
-/// Trait implemented by an ACE 128-frame latent-to-STFT decoder (`libvk_ace_decoder.so` or mock).
+/// Trait implemented by an ACE latent-to-STFT decoder (`libvk_ace_decoder.so` or mock).
 pub trait LatentDecoder: Send + Sync {
     /// Decode `[128, 128]` f32 latents into `[2, 2, 512, 2048]` stereo complex STFT spectrum.
     fn decode_128(&self, latents_128x128: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError>;
+
+    /// Returns `true` when this decoder natively supports 256-frame (`stride=224`) decoding.
+    fn supports_256(&self) -> bool {
+        false
+    }
+
+    /// Decode `[256, 128]` f32 latents into `[2, 2, 1024, 2048]` stereo complex STFT spectrum.
+    fn decode_256(&self, _latents_256x128: &[f32], _spectrum_out: &mut [f32]) -> Result<(), TtsError> {
+        Err(invalid("256-frame latent decoding is not supported by this decoder"))
+    }
 }
 
 /// Center-cropped 48 kHz stereo iSTFT matching upstream `synthesis.h` (`N=4096, hop=480`, Hann).
 pub struct StereoIstft {
+    stft_steps: usize,
     half_fft: Arc<dyn Fft<f32>>,
     twiddles: Vec<Complex<f32>>,
     window: Vec<f32>,
@@ -42,37 +58,56 @@ impl Default for StereoIstft { fn default() -> Self { Self::new() } }
 
 impl StereoIstft {
     pub fn new() -> Self {
+        Self::new_with_steps(ACE_STFT_STEPS)
+    }
+
+    pub fn new_256() -> Self {
+        Self::new_with_steps(ACE_STFT_STEPS_256)
+    }
+
+    pub fn new_with_steps(stft_steps: usize) -> Self {
         let half = ACE_STFT_N / 2;
+        let ola_len = (stft_steps - 1) * ACE_STFT_HOP + ACE_STFT_N;
+        let chunk_frames_pcm = stft_steps * ACE_STFT_HOP;
         let twiddles = (0..half).map(|k| {
             let (s, c) = (TAU * (k as f64) / (ACE_STFT_N as f64)).sin_cos();
             Complex::new(-s as f32, c as f32) // i * exp(+i * 2*pi*k / N)
         }).collect();
         let window: Vec<f32> = (0..ACE_STFT_N)
             .map(|i| (0.5 - 0.5 * (TAU * (i as f64) / (ACE_STFT_N as f64)).cos()) as f32).collect();
-        let mut norm = vec![0.0f64; OLA_LEN];
-        for t in 0..ACE_STFT_STEPS {
+        let mut norm = vec![0.0f64; ola_len];
+        for t in 0..stft_steps {
             for (i, &w) in window.iter().enumerate() { norm[t * ACE_STFT_HOP + i] += (w as f64) * (w as f64); }
         }
-        let inv_n_norm = (0..DECODER_CHUNK_FRAMES_PCM)
+        let inv_n_norm = (0..chunk_frames_pcm)
             .map(|s| (1.0 / ((ACE_STFT_N as f64) * norm[s + CENTER_CROP_OFFSET])) as f32).collect();
-        Self { half_fft: FftPlanner::new().plan_fft_inverse(half), twiddles, window, inv_n_norm }
+        Self { stft_steps, half_fft: FftPlanner::new().plan_fft_inverse(half), twiddles, window, inv_n_norm }
     }
 
-    /// Invert `[2, 2, 512, 2048]` complex STFT into interleaved stereo `[L0, R0, ...]` (`491_520` f32).
+    pub fn stft_steps(&self) -> usize {
+        self.stft_steps
+    }
+
+    /// Invert `[2, 2, stft_steps, 2048]` complex STFT into interleaved stereo `[L0, R0, ...]`.
     pub fn decode_into(&self, spectrum: &[f32], out_interleaved: &mut [f32]) -> Result<(), TtsError> {
-        if spectrum.len() != DECODER_SPEC_FLOATS || out_interleaved.len() != DECODER_CHUNK_INTERLEAVED_FLOATS {
+        let expected_spec = ACE_CHANNELS * 2 * self.stft_steps * ACE_STFT_BINS;
+        let chunk_frames_pcm = self.stft_steps * ACE_STFT_HOP;
+        let expected_out = chunk_frames_pcm * ACE_CHANNELS;
+        if spectrum.len() != expected_spec || out_interleaved.len() != expected_out {
             return Err(invalid("StereoIstft spectrum/output length mismatch"));
         }
         if spectrum.iter().any(|v| !v.is_finite()) { return Err(invalid("non-finite value in STFT spectrum")); }
-        let (half, plane) = (ACE_STFT_N / 2, ACE_STFT_STEPS * ACE_STFT_BINS);
+        let half = ACE_STFT_N / 2;
+        let plane = self.stft_steps * ACE_STFT_BINS;
+        let ola_len = (self.stft_steps - 1) * ACE_STFT_HOP + ACE_STFT_N;
         let mut z = vec![Complex::new(0.0f32, 0.0f32); half];
         let mut scratch = vec![Complex::new(0.0f32, 0.0f32); self.half_fft.get_inplace_scratch_len()];
-        let (mut acc, mut bins) = (vec![0.0f32; OLA_LEN], vec![Complex::new(0.0f32, 0.0f32); half + 1]);
+        let (mut acc, mut bins) = (vec![0.0f32; ola_len], vec![Complex::new(0.0f32, 0.0f32); half + 1]);
         for ch in 0..ACE_CHANNELS {
             acc.fill(0.0);
             let ch_base = ch * 2 * plane;
             let (re_plane, im_plane) = (&spectrum[ch_base..ch_base + plane], &spectrum[ch_base + plane..ch_base + 2 * plane]);
-            for t in 0..ACE_STFT_STEPS {
+            for t in 0..self.stft_steps {
                 let row = t * ACE_STFT_BINS;
                 for k in 0..ACE_STFT_BINS { bins[k] = Complex::new(re_plane[row + k], im_plane[row + k]); }
                 bins[0].im = 0.0;
@@ -89,7 +124,7 @@ impl StereoIstft {
                     acc[out_base + j + 1] += val.im * self.window[j + 1];
                 }
             }
-            for s in 0..DECODER_CHUNK_FRAMES_PCM {
+            for s in 0..chunk_frames_pcm {
                 let sample = acc[s + CENTER_CROP_OFFSET] * self.inv_n_norm[s];
                 if !sample.is_finite() { return Err(invalid("iSTFT produced non-finite sample")); }
                 out_interleaved[s * ACE_CHANNELS + ch] = sample;
@@ -99,14 +134,15 @@ impl StereoIstft {
     }
 
     pub fn decode(&self, spectrum: &[f32]) -> Result<Vec<f32>, TtsError> {
-        let mut out = vec![0.0f32; DECODER_CHUNK_INTERLEAVED_FLOATS];
+        let mut out = vec![0.0f32; self.stft_steps * ACE_STFT_HOP * ACE_CHANNELS];
         self.decode_into(spectrum, &mut out)?;
         Ok(out)
     }
 }
 
-/// Sliding-window 128-frame / stride-96 decoder with 16-frame raised-cosine center crossfade.
-/// Emits exact `total_frames * 1920 * 2` interleaved stereo 48 kHz samples, skipping both 8-frame halos.
+/// Sliding-window decoder with 16-frame raised-cosine center crossfade (skipping both 8-frame halos).
+/// Uses `256f / stride=224` when `decoder.supports_256()` is true and `total_frames > 128`,
+/// otherwise uses `128f / stride=96`. Emits exact `total_frames * 1920 * 2` stereo 48 kHz samples.
 pub struct StreamingLatentDecoder {
     decoder: Arc<dyn LatentDecoder>,
     istft: StereoIstft,
@@ -115,6 +151,8 @@ pub struct StreamingLatentDecoder {
     chunk_latents: Vec<f32>,
     blend_weights: Vec<f32>,
     prev_blend: Vec<f32>,
+    mode_256: Option<bool>,
+    force_128: bool,
     next_start: usize,
     last_seen_frames: usize,
     emitted_samples: usize,
@@ -126,16 +164,34 @@ impl StreamingLatentDecoder {
         let blend_samples = DECODER_BLEND_FRAMES * ACE_SAMPLES_PER_LATENT;
         let blend_weights = (0..blend_samples)
             .map(|i| (0.5 - 0.5 * (PI * (i as f64 + 0.5) / blend_samples as f64).cos()) as f32).collect();
+        let can_256 = decoder.supports_256();
         Self {
-            decoder, istft: StereoIstft::new(), spectrum_buf: vec![0.0f32; DECODER_SPEC_FLOATS],
-            chunk_pcm: vec![0.0f32; DECODER_CHUNK_INTERLEAVED_FLOATS],
-            chunk_latents: vec![0.0f32; DECODER_CHUNK_FRAMES * LATENT_DIM],
-            blend_weights, prev_blend: Vec::new(), next_start: 0, last_seen_frames: 0, emitted_samples: 0, finished: false,
+            decoder, istft: StereoIstft::new(), spectrum_buf: Vec::new(),
+            chunk_pcm: Vec::new(), chunk_latents: Vec::new(),
+            blend_weights, prev_blend: Vec::new(),
+            mode_256: if can_256 { None } else { Some(false) },
+            force_128: !can_256,
+            next_start: 0, last_seen_frames: 0, emitted_samples: 0, finished: false,
         }
     }
     pub fn emitted_samples(&self) -> usize { self.emitted_samples }
 
-    /// Process newly finalized 128-frame windows; pad tail with `silence_fn` when `is_final`.
+    fn ensure_mode_buffers(&mut self, use_256: bool) {
+        let (target_steps, chunk_frames, spec_floats, pcm_floats) = if use_256 {
+            (ACE_STFT_STEPS_256, DECODER_CHUNK_FRAMES_256, DECODER_SPEC_FLOATS_256, DECODER_CHUNK_INTERLEAVED_FLOATS_256)
+        } else {
+            (ACE_STFT_STEPS, DECODER_CHUNK_FRAMES, DECODER_SPEC_FLOATS, DECODER_CHUNK_INTERLEAVED_FLOATS)
+        };
+        if self.istft.stft_steps() != target_steps {
+            self.istft = StereoIstft::new_with_steps(target_steps);
+        }
+        self.spectrum_buf.resize(spec_floats, 0.0);
+        self.chunk_pcm.resize(pcm_floats, 0.0);
+        self.chunk_latents.resize(chunk_frames * LATENT_DIM, 0.0);
+        self.mode_256 = Some(use_256);
+    }
+
+    /// Process newly finalized windows; pad tail with `silence_fn` when `is_final`.
     pub fn push_finalized_latents(
         &mut self, all_finalized_latents: &[f32], is_final: bool,
         mut silence_fn: impl FnMut(usize, &mut [f32]) -> Result<(), TtsError>,
@@ -151,20 +207,58 @@ impl StreamingLatentDecoder {
         }
         if is_final && total_frames == 0 { return Err(invalid("cannot finalize audio decode with 0 latent frames")); }
         self.last_seen_frames = total_frames;
-        let (halo, blend_end) = (DECODER_HALO_FRAMES, DECODER_HALO_FRAMES + DECODER_BLEND_FRAMES);
-        let (stride_end, save_end) = (DECODER_STRIDE_FRAMES + halo, DECODER_STRIDE_FRAMES + halo + DECODER_BLEND_FRAMES);
+
+        let use_256 = match self.mode_256 {
+            Some(v) => v,
+            None => {
+                if self.force_128 || !self.decoder.supports_256() {
+                    false
+                } else if total_frames > DECODER_CHUNK_FRAMES {
+                    true
+                } else if is_final {
+                    false
+                } else {
+                    return Ok(());
+                }
+            }
+        };
+        self.ensure_mode_buffers(use_256);
+
+        let halo = DECODER_HALO_FRAMES;
+        let blend_end = DECODER_HALO_FRAMES + DECODER_BLEND_FRAMES;
         while self.next_start < total_frames {
+            let active_256 = self.mode_256.unwrap_or(false);
+            let (chunk_frames, stride_frames) = if active_256 {
+                (DECODER_CHUNK_FRAMES_256, DECODER_STRIDE_FRAMES_256)
+            } else {
+                (DECODER_CHUNK_FRAMES, DECODER_STRIDE_FRAMES)
+            };
+            let stride_end = stride_frames + halo;
+            let save_end = stride_end + DECODER_BLEND_FRAMES;
+
             let remaining = total_frames - self.next_start;
-            let is_last_chunk = is_final && remaining <= DECODER_CHUNK_FRAMES;
-            if !is_last_chunk && remaining < DECODER_CHUNK_FRAMES { break; }
+            let is_last_chunk = is_final && remaining <= chunk_frames;
+            if !is_last_chunk && remaining < chunk_frames { break; }
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-            let valid_frames = remaining.min(DECODER_CHUNK_FRAMES);
+            let valid_frames = remaining.min(chunk_frames);
             let src_off = self.next_start * LATENT_DIM;
             self.chunk_latents[..valid_frames * LATENT_DIM].copy_from_slice(&all_finalized_latents[src_off..src_off + valid_frames * LATENT_DIM]);
-            for f in valid_frames..DECODER_CHUNK_FRAMES {
+            for f in valid_frames..chunk_frames {
                 silence_fn(self.next_start + f, &mut self.chunk_latents[f * LATENT_DIM..(f + 1) * LATENT_DIM])?;
             }
-            self.decoder.decode_128(&self.chunk_latents, &mut self.spectrum_buf)?;
+            if active_256 {
+                if let Err(err) = self.decoder.decode_256(&self.chunk_latents, &mut self.spectrum_buf) {
+                    if self.next_start == 0 && !self.decoder.supports_256() {
+                        if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                        self.force_128 = true;
+                        self.ensure_mode_buffers(false);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            } else {
+                self.decoder.decode_128(&self.chunk_latents, &mut self.spectrum_buf)?;
+            }
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
             self.istft.decode_into(&self.spectrum_buf, &mut self.chunk_pcm)?;
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
@@ -186,7 +280,7 @@ impl StreamingLatentDecoder {
             self.prev_blend.clear();
             if is_last_chunk { self.finished = true; break; }
             self.prev_blend.extend_from_slice(&self.chunk_pcm[stride_end * SAMPLES_PER_LATENT_F32..save_end * SAMPLES_PER_LATENT_F32]);
-            self.next_start += DECODER_STRIDE_FRAMES;
+            self.next_start += stride_frames;
         }
         Ok(())
     }
@@ -250,7 +344,7 @@ mod tests {
             (re_l[k], im_l[k], re_r[k], im_r[k]) = (re, im, -0.5 * re, 0.7 * im);
         }
         let pcm = istft.decode(&spec).unwrap();
-        let mut norm = vec![0.0f64; OLA_LEN];
+        let mut norm = vec![0.0f64; (ACE_STFT_STEPS - 1) * ACE_STFT_HOP + ACE_STFT_N];
         let win: Vec<f64> = (0..ACE_STFT_N).map(|i| 0.5 - 0.5 * (TAU * i as f64 / ACE_STFT_N as f64).cos()).collect();
         for t in 0..ACE_STFT_STEPS { for i in 0..ACE_STFT_N { norm[t * ACE_STFT_HOP + i] += win[i] * win[i]; } }
         let (xl, xr) = (naive_ifft(&re_l, &im_l), naive_ifft(&re_r, &im_r));
@@ -344,5 +438,146 @@ mod tests {
         assert_eq!((&bytes[..4], &bytes[8..12], bytes.len()), (b"RIFF".as_slice(), b"WAVE".as_slice(), 56));
         assert!((i16::from_le_bytes([bytes[44], bytes[45]]) as f32 / 32767.0 - 0.95).abs() < 0.002);
         assert!(write_stereo_wav_i16(&p, &[]).is_err() && write_stereo_wav_i16(&p, &[0.0; 3]).is_err() && write_stereo_wav_i16(&p, &[f32::NAN, 0.0]).is_err());
+    }
+
+    struct ConstDec256 {
+        dc_l: f32,
+        dc_r: f32,
+        calls_128: AtomicUsize,
+        calls_256: AtomicUsize,
+        unsup_256: std::sync::atomic::AtomicBool,
+    }
+    impl LatentDecoder for ConstDec256 {
+        fn decode_128(&self, lat: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+            assert_eq!((lat.len(), out.len()), (DECODER_CHUNK_FRAMES * LATENT_DIM, DECODER_SPEC_FLOATS));
+            self.calls_128.fetch_add(1, Ordering::SeqCst);
+            out.fill(0.0);
+            let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+            for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (self.dc_l, self.dc_r); }
+            Ok(())
+        }
+        fn supports_256(&self) -> bool {
+            !self.unsup_256.load(Ordering::SeqCst)
+        }
+        fn decode_256(&self, lat: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+            assert_eq!((lat.len(), out.len()), (DECODER_CHUNK_FRAMES_256 * LATENT_DIM, DECODER_SPEC_FLOATS_256));
+            self.calls_256.fetch_add(1, Ordering::SeqCst);
+            if self.unsup_256.load(Ordering::SeqCst) {
+                return Err(invalid("unsupported"));
+            }
+            out.fill(0.0);
+            let plane = ACE_STFT_STEPS_256 * ACE_STFT_BINS;
+            for t in 0..ACE_STFT_STEPS_256 { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (self.dc_l, self.dc_r); }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_decoder_256_exact_counts_3_chunks_704f_and_short_128f_fallback() {
+        // 704f = 3 exact 256f/stride-224 chunks (232 + 224 + 248 = 704f, 0 wasted chunk).
+        let dec = Arc::new(ConstDec256 {
+            dc_l: 4096.0 * 0.25,
+            dc_r: -4096.0 * 0.5,
+            calls_128: AtomicUsize::new(0),
+            calls_256: AtomicUsize::new(0),
+            unsup_256: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut sdec = StreamingLatentDecoder::new(dec.clone());
+        let lat = vec![0.1f32; 704 * LATENT_DIM];
+        let mut chunk_frames = Vec::new();
+        let mut pcm = Vec::new();
+        let cancel = CancelToken::new();
+        // Multi-window 256f pushes: w0=240 (waits!), w1=464 (emits 232f), w2=704 final (emits 224f + 248f).
+        for (end, fin) in [(240usize, false), (464, false), (704, true)] {
+            sdec.push_finalized_latents(&lat[..end * LATENT_DIM], fin, |_, d| { d.fill(0.0); Ok(()) }, &cancel, &mut |c| {
+                chunk_frames.push(c.len() / SAMPLES_PER_LATENT_F32);
+                pcm.extend_from_slice(c);
+            }).unwrap();
+        }
+        assert_eq!(dec.calls_128.load(Ordering::SeqCst), 0);
+        assert_eq!(dec.calls_256.load(Ordering::SeqCst), 3);
+        assert_eq!(chunk_frames, vec![232, 224, 248]);
+        assert_eq!(pcm.len(), 704 * SAMPLES_PER_LATENT_F32);
+        assert_eq!(sdec.emitted_samples(), 704 * SAMPLES_PER_LATENT_F32);
+        for f in 1..703 {
+            let s = f * ACE_SAMPLES_PER_LATENT + ACE_SAMPLES_PER_LATENT / 2;
+            assert!((pcm[s * 2] - 0.25 * (4.0 / 3.0)).abs() < 1e-3 && (pcm[s * 2 + 1] + 0.5 * (4.0 / 3.0)).abs() < 1e-3);
+        }
+
+        // Crossfade continuity across 256f/stride-224 boundary (frames 232..248).
+        struct StepDec256(AtomicUsize);
+        impl LatentDecoder for StepDec256 {
+            fn decode_128(&self, _: &[f32], _: &mut [f32]) -> Result<(), TtsError> { unreachable!() }
+            fn supports_256(&self) -> bool { true }
+            fn decode_256(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                let val = if self.0.fetch_add(1, Ordering::SeqCst) == 0 { 0.0 } else { 4096.0 * 0.375 };
+                out.fill(0.0);
+                for t in 0..ACE_STFT_STEPS_256 { out[t * ACE_STFT_BINS] = val; }
+                Ok(())
+            }
+        }
+        let (mut sdec_s, mut pcm_s) = (StreamingLatentDecoder::new(Arc::new(StepDec256(0.into()))), Vec::new());
+        sdec_s.push_finalized_latents(&vec![0.0; 480 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| pcm_s.extend_from_slice(c)).unwrap();
+        let (bs, bl) = (232 * ACE_SAMPLES_PER_LATENT, DECODER_BLEND_FRAMES * ACE_SAMPLES_PER_LATENT);
+        assert!(pcm_s[bs * 2].abs() < 1e-3 && (pcm_s[(bs + bl / 2) * 2] - 0.25).abs() < 1e-2 && (pcm_s[(bs + bl - 1) * 2] - 0.5).abs() < 1e-2);
+
+        // Short clips (<= 128f) stay on decode_128 even when decoder supports 256f.
+        for total in [10usize, 128] {
+            let dec_s = Arc::new(ConstDec256 {
+                dc_l: 4096.0 * 0.25,
+                dc_r: -4096.0 * 0.5,
+                calls_128: AtomicUsize::new(0),
+                calls_256: AtomicUsize::new(0),
+                unsup_256: std::sync::atomic::AtomicBool::new(false),
+            });
+            let mut sd = StreamingLatentDecoder::new(dec_s.clone());
+            let mut out = Vec::new();
+            sd.push_finalized_latents(&vec![0.0; total * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| out.extend_from_slice(c)).unwrap();
+            assert_eq!(dec_s.calls_128.load(Ordering::SeqCst), 1);
+            assert_eq!(dec_s.calls_256.load(Ordering::SeqCst), 0);
+            assert_eq!(out.len(), total * SAMPLES_PER_LATENT_F32);
+        }
+
+        // Runtime VK_ACE_ERR_UNSUP fallback on chunk 0 transparently retries in 128f/stride-96 mode.
+        struct UnsupAtCallDec {
+            unsup: std::sync::atomic::AtomicBool,
+            calls_128: AtomicUsize,
+        }
+        impl LatentDecoder for UnsupAtCallDec {
+            fn decode_128(&self, _: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+                self.calls_128.fetch_add(1, Ordering::SeqCst);
+                out.fill(0.0);
+                Ok(())
+            }
+            fn supports_256(&self) -> bool {
+                !self.unsup.load(Ordering::SeqCst)
+            }
+            fn decode_256(&self, _: &[f32], _: &mut [f32]) -> Result<(), TtsError> {
+                self.unsup.store(true, Ordering::SeqCst);
+                Err(TtsError::InvalidArgument("unsupported".into()))
+            }
+        }
+        let fb_dec = Arc::new(UnsupAtCallDec { unsup: std::sync::atomic::AtomicBool::new(false), calls_128: AtomicUsize::new(0) });
+        let mut sd_fb = StreamingLatentDecoder::new(fb_dec.clone());
+        let mut out_fb = Vec::new();
+        sd_fb.push_finalized_latents(&vec![0.0; 256 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| out_fb.extend_from_slice(c)).unwrap();
+        assert_eq!(fb_dec.calls_128.load(Ordering::SeqCst), 3); // 128 + 96 + 32 = 256
+        assert_eq!(out_fb.len(), 256 * SAMPLES_PER_LATENT_F32);
+
+        // Non-aligned 300f and 256f exact counts on 256f/stride-224.
+        for (total, exp_chunks) in [(256usize, 1usize), (300, 2), (480, 2)] {
+            let dec_n = Arc::new(ConstDec256 {
+                dc_l: 0.0,
+                dc_r: 0.0,
+                calls_128: AtomicUsize::new(0),
+                calls_256: AtomicUsize::new(0),
+                unsup_256: std::sync::atomic::AtomicBool::new(false),
+            });
+            let mut sd = StreamingLatentDecoder::new(dec_n.clone());
+            let mut out = Vec::new();
+            sd.push_finalized_latents(&vec![0.0; total * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| out.extend_from_slice(c)).unwrap();
+            assert_eq!(dec_n.calls_256.load(Ordering::SeqCst), exp_chunks);
+            assert_eq!(out.len(), total * SAMPLES_PER_LATENT_F32);
+        }
     }
 }

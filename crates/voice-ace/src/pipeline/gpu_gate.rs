@@ -179,6 +179,21 @@ impl LatentDecoder for PrioritizedDecoder {
         }
         Ok(())
     }
+
+    fn supports_256(&self) -> bool {
+        self.inner.supports_256()
+    }
+
+    fn decode_256(&self, latents_256x128: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError> {
+        let _guard = self
+            .gate
+            .acquire(self.ticket, &self.cancel, &self.local_cancel)?;
+        self.inner.decode_256(latents_256x128, spectrum_out)?;
+        if self.cancel.is_cancelled() {
+            return Err(TtsError::Cancelled);
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
