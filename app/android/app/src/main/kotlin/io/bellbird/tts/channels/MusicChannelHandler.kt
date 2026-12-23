@@ -144,16 +144,6 @@ internal class MusicChannelHandler(
                     activity.runOnUiThread { result.success(mapOf("ok" to deleted, "code" to if (deleted) "OK" else "NOT_FOUND")) }
                 }
             }
-            "musicClearFavoriteLyricId" -> {
-                val lyricId = call.argument<String>("lyricId").orEmpty()
-                executor.submitOrCancel(
-                    isDestroyed = activityDestroyed::get,
-                    onRejected = { result.success(mapOf("ok" to false)) },
-                ) {
-                    val ok = musicPlayer.clearFavoriteLyricId(lyricId)
-                    activity.runOnUiThread { result.success(mapOf("ok" to ok)) }
-                }
-            }
             "musicPlayFavorite" -> {
                 val id = call.argument<String>("id").orEmpty()
                 val reservedGen = musicPlayer.reservePlaybackGeneration()

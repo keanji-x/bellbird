@@ -32,8 +32,6 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
 
   Completer<String?>? loadGate;
   bool saveResult = true;
-  bool clearLyricResult = true;
-  int clearLyricCalls = 0;
   Completer<void>? saveFavoriteGate;
   final List<Completer<bool>> saveGates = [];
   final List<String> savedPayloads = [];
@@ -58,13 +56,6 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
     if (!saveResult) return false;
     musicStudioJson = json;
     return true;
-  }
-
-  @override
-  Future<bool> musicClearFavoriteLyricId(String lyricId) async {
-    clearLyricCalls++;
-    if (!clearLyricResult) return false;
-    return super.musicClearFavoriteLyricId(lyricId);
   }
 
   @override
@@ -513,13 +504,17 @@ void main() {
       expect(updated, isNotNull);
       expect(ctrl.tune.customLyrics, '[chorus]\n第二版副歌');
 
-      // Delete draft -> _tune.activeLyricId AND existing saved favorite lyricId clear cleanly.
+      // Delete draft -> single-point atomic studio delete: _tune.activeLyricId clears,
+      // saved favorite keeps immutable weak lyricId (symmetric with presetId),
+      // and live resolution returns null.
       expect(await ctrl.deleteLyricDraft(draft.id), isTrue);
       expect(ctrl.tune.activeLyricId, isNull);
-      expect(ctrl.favorites.firstWhere((f) => f.title == '末班车 · 暮色人声').lyricId, isNull);
+      final favAfterDelete = ctrl.favorites.firstWhere((f) => f.title == '末班车 · 暮色人声');
+      expect(favAfterDelete.lyricId, draft.id);
+      expect(ctrl.lyricForFavorite(favAfterDelete), isNull);
 
       // R2/R3 P1-5: prebuffered segment promoted to foreground preserves custom station origin
-      // after deleting the custom station, and never persists dangling lyricId.
+      // after deleting the custom station, and clears active/prebuffered lyricId.
       final custom = await ctrl.createCustomStation(
         frequencyMhz: 93.6,
         name: '雨夜茶屋',
@@ -572,7 +567,7 @@ void main() {
       ctrl.dispose();
     });
 
-    test('R4 P1: deleteLyricDraft write failure interleaved with in-flight save preserves lyricId on both favorites', () async {
+    test('soft-link: deleteLyricDraft write failure interleaved with in-flight save preserves live draft and both favorites', () async {
       final bridge = _ControllableStudioBridge(engineStatus: _musicReady());
       final ctrl = MusicRadioController(
         bridge: bridge,
@@ -593,6 +588,7 @@ void main() {
       );
       expect(await ctrl.saveCurrentClip(title: '已有收藏'), isTrue);
       expect(ctrl.favorites.single.lyricId, draft.id);
+      expect(ctrl.lyricForFavorite(ctrl.favorites.single)?.id, draft.id);
 
       // Start an in-flight save and fail deleteLyricDraft's studio JSON write mid-flight.
       bridge.saveFavoriteGate = Completer<void>();
@@ -601,8 +597,7 @@ void main() {
       await pumpEventQueue();
       final deleteOk = await ctrl.deleteLyricDraft(draft.id);
       expect(deleteOk, isFalse);
-      // Neither memory nor clearFavoriteLyricId may have been touched.
-      expect(bridge.clearLyricCalls, 0);
+      // Zero memory mutation on write failure.
       expect(ctrl.studio.lyricById(draft.id), isNotNull);
       expect(ctrl.tune.activeLyricId, draft.id);
 
@@ -612,10 +607,12 @@ void main() {
       final inFlight = ctrl.favorites.firstWhere((f) => f.title == '在途收藏');
       expect(existing.lyricId, draft.id);
       expect(inFlight.lyricId, draft.id);
+      expect(ctrl.lyricForFavorite(existing)?.id, draft.id);
+      expect(ctrl.lyricForFavorite(inFlight)?.id, draft.id);
       ctrl.dispose();
     });
 
-    test('R4 P1: deleteLyricDraft returns false and restores studio JSON when musicClearFavoriteLyricId returns false', () async {
+    test('soft-link: deleteLyricDraft succeeding during in-flight save keeps both favorites without dangling resolution across reload', () async {
       final bridge = _ControllableStudioBridge(engineStatus: _musicReady());
       final ctrl = MusicRadioController(
         bridge: bridge,
@@ -628,25 +625,45 @@ void main() {
         rawLyrics: '[verse]\n雨声落',
       );
       expect(draft, isNotNull);
-      final prevJson = bridge.musicStudioJson;
       await ctrl.applyTune(
         ctrl.tune.copyWith(
           customLyrics: draft!.rawLyrics,
           activeLyricId: draft.id,
         ),
       );
-      expect(await ctrl.saveCurrentClip(title: '雨窗曲'), isTrue);
+      expect(await ctrl.saveCurrentClip(title: '雨窗曲 A'), isTrue);
 
-      bridge.clearLyricResult = false;
-      final deleteOk = await ctrl.deleteLyricDraft(draft.id);
-      expect(deleteOk, isFalse);
-      expect(bridge.clearLyricCalls, 1);
-      // Studio JSON was restored to prevJson and memory stayed untouched.
-      expect(bridge.musicStudioJson, prevJson);
-      expect(ctrl.studio.lyricById(draft.id), isNotNull);
-      expect(ctrl.tune.activeLyricId, draft.id);
-      expect(ctrl.favorites.single.lyricId, draft.id);
+      // Interleave successful deleteLyricDraft while a second save is in flight.
+      bridge.saveFavoriteGate = Completer<void>();
+      final inFlightSave = ctrl.saveCurrentClip(title: '雨窗曲 B');
+      await pumpEventQueue();
+      expect(await ctrl.deleteLyricDraft(draft.id), isTrue);
+      expect(ctrl.studio.lyricById(draft.id), isNull);
+      expect(ctrl.tune.activeLyricId, isNull);
+
+      bridge.saveFavoriteGate!.complete();
+      expect(await inFlightSave, isTrue);
+      expect(ctrl.favorites.length, 2);
+      for (final f in ctrl.favorites) {
+        expect(f.lyricId, draft.id);
+        expect(ctrl.lyricForFavorite(f), isNull);
+      }
       ctrl.dispose();
+
+      // Reload fresh controller from persisted studio JSON + favorites.
+      final reloaded = MusicRadioController(
+        bridge: bridge,
+        channelWarmupDebounce: Duration.zero,
+      );
+      await reloaded.activate();
+      expect(reloaded.studio.lyricById(draft.id), isNull);
+      expect(reloaded.lyricsNotebook.any((d) => d.id == draft.id), isFalse);
+      expect(reloaded.favorites.length, 2);
+      for (final f in reloaded.favorites) {
+        expect(f.lyricId, draft.id);
+        expect(reloaded.lyricForFavorite(f), isNull);
+      }
+      reloaded.dispose();
     });
   });
 
@@ -807,6 +824,92 @@ void main() {
       expect(find.textContaining('FM 88.4'), findsNothing);
       expect(find.textContaining('78 BPM'), findsOneWidget);
       expect(find.textContaining('00:28'), findsOneWidget);
+    });
+
+    testWidgets('soft-link: deleted lyricId shows zero dangling badge in Songs and Lyrics tabs', (tester) async {
+      final store = FmStationStore();
+      final liveDraft = store.saveLyricDraft(
+        title: '活着的词',
+        rawLyrics: '[verse]\n微光',
+        nowMs: 1,
+      )!;
+      final deletedDraft = store.saveLyricDraft(
+        title: '已删除的词',
+        rawLyrics: '[verse]\n消散',
+        nowMs: 2,
+      )!;
+      store.deleteLyricDraft(deletedDraft.id);
+
+      await tester.pumpWidget(
+        _appWithMedia(
+          locale: const Locale('zh', 'CN'),
+          width: 360,
+          textScale: 1.0,
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: TextButton(
+                key: const Key('open_softlink_ar'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  stationStore: store,
+                  favorites: [
+                    MusicFavorite(
+                      id: 'fav_deleted_lyric',
+                      title: '孤儿弱引用曲',
+                      presetId: 'indie_vocal',
+                      seed: 1,
+                      bpm: 96,
+                      caption: 'indie',
+                      durationMs: 28000,
+                      sizeBytes: 1024,
+                      createdAtMs: 2,
+                      lyricId: deletedDraft.id,
+                    ),
+                    MusicFavorite(
+                      id: 'fav_live_lyric',
+                      title: '现存关联曲',
+                      presetId: 'lofi_piano',
+                      seed: 2,
+                      bpm: 84,
+                      caption: 'lofi',
+                      durationMs: 30000,
+                      sizeBytes: 1024,
+                      createdAtMs: 1,
+                      lyricId: liveDraft.id,
+                    ),
+                  ],
+                  lyrics: store.allLyrics,
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('open_softlink_ar')));
+      await tester.pumpAndSettle();
+
+      // Songs tab: deleted lyric favorite shows NO dangling lyric title badge,
+      // retains real title + station/FM/duration. Live lyric favorite shows badge.
+      expect(find.text('孤儿弱引用曲'), findsOneWidget);
+      expect(find.textContaining('已删除的词'), findsNothing);
+      expect(find.textContaining('FM 107.4'), findsOneWidget);
+      expect(find.textContaining('00:28'), findsOneWidget);
+      expect(find.textContaining('活着的词'), findsOneWidget);
+
+      // Lyrics tab: only live draft appears with exact count "1 首曲 ›".
+      await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
+      await tester.pumpAndSettle();
+      expect(find.text('已删除的词'), findsNothing);
+      expect(find.text('活着的词'), findsOneWidget);
+      expect(find.byKey(Key('radio_lyric_count_${liveDraft.id}')), findsOneWidget);
+      expect(find.byKey(Key('radio_lyric_count_${deletedDraft.id}')), findsNothing);
     });
 
     testWidgets('P2-4: idle canvas hides hardcoded 00:28 total and workspace header opens Band Directory', (tester) async {

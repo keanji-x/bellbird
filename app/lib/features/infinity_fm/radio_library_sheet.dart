@@ -137,7 +137,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           : widget.stations.where((s) => s.id == id).firstOrNull;
 
   LyricDraft? _lyricFor(String? id) =>
-      (id == null || id.isEmpty) ? null : _lyrics.where((l) => l.id == id).firstOrNull;
+      widget.stationStore != null
+          ? widget.stationStore!.lyricById(id)
+          : (id == null || id.isEmpty
+                ? null
+                : _lyrics.where((l) => l.id == id).firstOrNull);
 
   Future<void> _deleteFavorite(String id) async {
     HapticFeedback.selectionClick();

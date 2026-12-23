@@ -265,9 +265,6 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<bool> musicDeleteFavorite(String id) => _music.musicDeleteFavorite(id);
   @override
-  Future<bool> musicClearFavoriteLyricId(String lyricId) =>
-      _music.musicClearFavoriteLyricId(lyricId);
-  @override
   Future<({bool ok, String code})> musicPlayFavorite(String id) =>
       _music.musicPlayFavorite(id);
   @override
