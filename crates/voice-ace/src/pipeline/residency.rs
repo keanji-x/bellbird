@@ -147,18 +147,16 @@ impl NpuStageGate {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NpuGroupSlot {
     Lm,
     Flow,
+    Dec,
 }
 
 impl NpuGroupSlot {
-    fn other(self) -> Self {
-        match self {
-            Self::Lm => Self::Flow,
-            Self::Flow => Self::Lm,
-        }
+    fn is_lm(self) -> bool {
+        matches!(self, Self::Lm)
     }
 }
 
@@ -179,12 +177,15 @@ impl OpenGroupError {
 
 pub(super) type ResidentSlot = Option<(Vec<String>, Arc<Flash>)>;
 pub(super) type DualFlashPair = (Arc<Flash>, Arc<Flash>);
+pub(super) type TripleFlashGroup = (Arc<Flash>, Arc<Flash>, Arc<Flash>);
 
 pub(super) struct ResidentNpuGroups {
     pub(super) lm: ResidentSlot,
     pub(super) flow: ResidentSlot,
+    pub(super) dec: ResidentSlot,
     pub(super) lm_prefix_cache: Option<(Weak<Flash>, dspark_flash::PrefixPrefillCache)>,
     pub(super) dual_residency_enabled: bool,
+    pub(super) triple_residency_enabled: bool,
 }
 
 impl ResidentNpuGroups {
@@ -192,8 +193,10 @@ impl ResidentNpuGroups {
         Self {
             lm: None,
             flow: None,
+            dec: None,
             lm_prefix_cache: None,
             dual_residency_enabled: true,
+            triple_residency_enabled: true,
         }
     }
 
@@ -207,6 +210,7 @@ impl ResidentNpuGroups {
         self.lm_prefix_cache = None;
         Self::park_and_drop_detached(self.lm.take().map(|(_, f)| f));
         Self::park_and_drop_detached(self.flow.take().map(|(_, f)| f));
+        Self::park_and_drop_detached(self.dec.take().map(|(_, f)| f));
     }
 
     fn ids_match(cur: &[String], ids: &[&str]) -> bool {
@@ -222,17 +226,19 @@ impl ResidentNpuGroups {
         })
     }
 
-    fn slot_pair(&mut self, slot: NpuGroupSlot) -> (&mut ResidentSlot, &mut ResidentSlot) {
+    fn slot_mut(&mut self, slot: NpuGroupSlot) -> &mut ResidentSlot {
         match slot {
-            NpuGroupSlot::Lm => (&mut self.lm, &mut self.flow),
-            NpuGroupSlot::Flow => (&mut self.flow, &mut self.lm),
+            NpuGroupSlot::Lm => &mut self.lm,
+            NpuGroupSlot::Flow => &mut self.flow,
+            NpuGroupSlot::Dec => &mut self.dec,
         }
     }
 
-    fn slot_pair_ref(&self, slot: NpuGroupSlot) -> (&ResidentSlot, &ResidentSlot) {
+    fn slot_ref(&self, slot: NpuGroupSlot) -> &ResidentSlot {
         match slot {
-            NpuGroupSlot::Lm => (&self.lm, &self.flow),
-            NpuGroupSlot::Flow => (&self.flow, &self.lm),
+            NpuGroupSlot::Lm => &self.lm,
+            NpuGroupSlot::Flow => &self.flow,
+            NpuGroupSlot::Dec => &self.dec,
         }
     }
 }
@@ -246,15 +252,26 @@ impl Drop for ResidentNpuGroups {
 impl AceMusicPipeline {
     fn open_group(&self, cfg: &AceConfig, ids: &[&str], initial_perf: PerfHint, cancel: &CancelToken) -> Result<Flash, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        let fallback_specs = cfg
+            .npu_decoder
+            .as_ref()
+            .map(crate::flash::npu_decoder_fallback_specs)
+            .transpose()?;
         #[cfg(test)]
         if let Some(factory) = &self.backend_factory {
             let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-            return Flash::from_backend(factory(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())));
+            return Flash::from_backend_with_specs(
+                factory(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
+                Some((self.assets.model_fp(), self.assets.dims_tuple())), fallback_specs.as_ref(),
+            );
         }
         match &self.backend_override {
             Some(be) => {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-                Flash::from_backend(be.clone(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((self.assets.model_fp(), self.assets.dims_tuple())))
+                Flash::from_backend_with_specs(
+                    be.clone(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
+                    Some((self.assets.model_fp(), self.assets.dims_tuple())), fallback_specs.as_ref(),
+                )
             }
             None => Flash::open_with_dirs_perf(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets, initial_perf),
         }
@@ -288,18 +305,17 @@ impl AceMusicPipeline {
     pub(super) fn evict_slot_if_same(&self, slot: NpuGroupSlot, expected: &Arc<Flash>) {
         let (detached, detached_cache) = {
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
-            let is_same = {
-                let (target, _) = guard.slot_pair(slot);
-                target.as_ref().is_some_and(|(_, f)| Arc::ptr_eq(f, expected))
-            };
+            let is_same = guard
+                .slot_ref(slot)
+                .as_ref()
+                .is_some_and(|(_, f)| Arc::ptr_eq(f, expected));
             if is_same {
-                let dc = if matches!(slot, NpuGroupSlot::Lm) {
+                let dc = if slot.is_lm() {
                     guard.lm_prefix_cache.take()
                 } else {
                     None
                 };
-                let (target, _) = guard.slot_pair(slot);
-                (target.take().map(|(_, f)| f), dc)
+                (guard.slot_mut(slot).take().map(|(_, f)| f), dc)
             } else {
                 (None, None)
             }
@@ -309,52 +325,56 @@ impl AceMusicPipeline {
     }
 
     pub(super) fn evict_unhealthy_slots(&self) {
-        let (lm, flow) = {
+        let (lm, flow, dec) = {
             let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             (
                 guard.lm.as_ref().map(|(_, f)| f.clone()),
                 guard.flow.as_ref().map(|(_, f)| f.clone()),
+                guard.dec.as_ref().map(|(_, f)| f.clone()),
             )
         };
-        if let Some(f) = lm {
-            if !f.is_healthy() {
-                self.evict_slot_if_same(NpuGroupSlot::Lm, &f);
-            }
-        }
-        if let Some(f) = flow {
-            if !f.is_healthy() {
-                self.evict_slot_if_same(NpuGroupSlot::Flow, &f);
+        for (slot, handle) in [
+            (NpuGroupSlot::Lm, lm),
+            (NpuGroupSlot::Flow, flow),
+            (NpuGroupSlot::Dec, dec),
+        ] {
+            if let Some(f) = handle {
+                if !f.is_healthy() {
+                    self.evict_slot_if_same(slot, &f);
+                }
             }
         }
     }
 
     pub(super) fn evict_slot_and_unhealthy_other(&self, slot: NpuGroupSlot, expected: &Arc<Flash>) {
-        let (detached_target, detached_cache, maybe_other) = {
+        let (detached_target, detached_cache, others) = {
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
-            let is_same = {
-                let (target, _) = guard.slot_pair(slot);
-                target.as_ref().is_some_and(|(_, f)| Arc::ptr_eq(f, expected))
-            };
+            let is_same = guard
+                .slot_ref(slot)
+                .as_ref()
+                .is_some_and(|(_, f)| Arc::ptr_eq(f, expected));
             let (dt, dc) = if is_same {
-                let dc = if matches!(slot, NpuGroupSlot::Lm) {
+                let dc = if slot.is_lm() {
                     guard.lm_prefix_cache.take()
                 } else {
                     None
                 };
-                let (target, _) = guard.slot_pair(slot);
-                (target.take().map(|(_, f)| f), dc)
+                (guard.slot_mut(slot).take().map(|(_, f)| f), dc)
             } else {
                 (None, None)
             };
-            let (_, other) = guard.slot_pair(slot);
-            let other_clone = other.as_ref().map(|(_, f)| f.clone());
-            (dt, dc, other_clone)
+            let others = [NpuGroupSlot::Lm, NpuGroupSlot::Flow, NpuGroupSlot::Dec]
+                .into_iter()
+                .filter(|&s| s != slot)
+                .filter_map(|s| guard.slot_ref(s).as_ref().map(|(_, f)| (s, f.clone())))
+                .collect::<Vec<_>>();
+            (dt, dc, others)
         };
         drop(detached_cache);
         ResidentNpuGroups::park_and_drop_detached(detached_target);
-        if let Some(other_flash) = maybe_other {
+        for (other_slot, other_flash) in others {
             if !other_flash.is_healthy() {
-                self.evict_slot_if_same(slot.other(), &other_flash);
+                self.evict_slot_if_same(other_slot, &other_flash);
             }
         }
     }
@@ -429,8 +449,8 @@ impl AceMusicPipeline {
         }
         let existing = {
             let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-            let (target, _) = guard.slot_pair_ref(slot);
-            target
+            guard
+                .slot_ref(slot)
                 .as_ref()
                 .filter(|(cur, _)| ResidentNpuGroups::ids_match(cur, ids))
                 .map(|(_, f)| f.clone())
@@ -441,29 +461,49 @@ impl AceMusicPipeline {
                 return Ok(flash);
             }
         }
-        let (detached_target, detached_other, detached_cache, dual_enabled, other_present) = {
+        let (detached_target, detached_others, detached_cache, dual_enabled, triple_enabled, other_present) = {
             let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
             let dual_enabled = guard.dual_residency_enabled;
-            let d_cache = if matches!(slot, NpuGroupSlot::Lm) || !dual_enabled {
+            let triple_enabled = guard.triple_residency_enabled;
+            let d_cache = if slot.is_lm() || !dual_enabled {
                 guard.lm_prefix_cache.take()
             } else {
                 None
             };
-            let (target, other) = guard.slot_pair(slot);
-            let dt = target.take().map(|(_, f)| f);
-            let d_other = if !dual_enabled {
-                other.take().map(|(_, f)| f)
-            } else {
-                None
-            };
-            let other_present = other.is_some();
-            (dt, d_other, d_cache, dual_enabled, other_present)
+            let dt = guard.slot_mut(slot).take().map(|(_, f)| f);
+            let mut d_others = Vec::new();
+            if !dual_enabled {
+                for other_slot in [NpuGroupSlot::Lm, NpuGroupSlot::Flow, NpuGroupSlot::Dec] {
+                    if other_slot != slot {
+                        if let Some((_, f)) = guard.slot_mut(other_slot).take() {
+                            d_others.push(f);
+                        }
+                    }
+                }
+            } else if !triple_enabled && slot == NpuGroupSlot::Dec {
+                // Keep only Dec resident if triple residency was previously disabled,
+                // freeing Flow first (or both if needed below).
+                if let Some((_, f)) = guard.flow.take() {
+                    d_others.push(f);
+                }
+            } else if !triple_enabled && slot != NpuGroupSlot::Dec {
+                if let Some((_, f)) = guard.dec.take() {
+                    d_others.push(f);
+                }
+            }
+            let other_present = [NpuGroupSlot::Lm, NpuGroupSlot::Flow, NpuGroupSlot::Dec]
+                .into_iter()
+                .any(|s| s != slot && guard.slot_ref(s).is_some());
+            (dt, d_others, d_cache, dual_enabled, triple_enabled, other_present)
         };
         drop(detached_cache);
         ResidentNpuGroups::park_and_drop_detached(detached_target);
-        ResidentNpuGroups::park_and_drop_detached(detached_other);
+        for other in detached_others {
+            ResidentNpuGroups::park_and_drop_detached(Some(other));
+        }
 
-        let flash = match self.open_and_activate_checked(cfg, ids, perf, cancel) {
+        let open_res = self.open_and_activate_checked(cfg, ids, perf, cancel);
+        let flash = match open_res {
             Ok(f) => Arc::new(f),
             Err(OpenGroupError::Cancelled) => return Err(TtsError::Cancelled),
             Err(OpenGroupError::Unhealthy(err)) => {
@@ -471,28 +511,65 @@ impl AceMusicPipeline {
                 return Err(err);
             }
             Err(OpenGroupError::Failed(_))
-                if allow_evict_other && dual_enabled && other_present =>
+                if allow_evict_other && other_present && (dual_enabled || triple_enabled) =>
             {
-                let (evicted_other, evicted_cache) = {
+                // Graceful fallback for lower-RAM devices:
+                // 1) If opening `Dec` alongside `Lm`+`Flow`, park `Flow` first and disable triple residency.
+                // 2) If that still fails (or when opening `Lm`/`Flow`), disable dual residency, park remaining
+                //    siblings, and retry cleanly.
+                let flow_to_park = if slot == NpuGroupSlot::Dec {
                     let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-                    guard.dual_residency_enabled = false;
-                    let ec = if matches!(slot, NpuGroupSlot::Flow) {
-                        guard.lm_prefix_cache.take()
-                    } else {
-                        None
-                    };
-                    let (_, other) = guard.slot_pair(slot);
-                    (other.take().map(|(_, f)| f), ec)
+                    guard.triple_residency_enabled = false;
+                    guard.flow.take().map(|(_, f)| f)
+                } else {
+                    None
                 };
-                drop(evicted_cache);
-                ResidentNpuGroups::park_and_drop_detached(evicted_other);
-                match self.open_and_activate_checked(cfg, ids, perf, cancel) {
-                    Ok(f) => Arc::new(f),
-                    Err(OpenGroupError::Unhealthy(u_err)) => {
-                        self.evict_unhealthy_slots();
-                        return Err(u_err);
+                let retried_after_flow_park = if flow_to_park.is_some() {
+                    ResidentNpuGroups::park_and_drop_detached(flow_to_park);
+                    match self.open_and_activate_checked(cfg, ids, perf, cancel) {
+                        Ok(f) => Some(Ok(Arc::new(f))),
+                        Err(OpenGroupError::Cancelled) => Some(Err(TtsError::Cancelled)),
+                        Err(OpenGroupError::Unhealthy(u_err)) => {
+                            self.evict_unhealthy_slots();
+                            Some(Err(u_err))
+                        }
+                        Err(OpenGroupError::Failed(_)) => None,
                     }
-                    Err(other_err) => return Err(other_err.into_tts_error()),
+                } else {
+                    None
+                };
+                match retried_after_flow_park {
+                    Some(Ok(f)) => f,
+                    Some(Err(e)) => return Err(e),
+                    None => {
+                        let (evicted_others, evicted_cache) = {
+                            let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+                            guard.dual_residency_enabled = false;
+                            guard.triple_residency_enabled = false;
+                            let ec = guard.lm_prefix_cache.take();
+                            let mut list = Vec::new();
+                            for other_slot in [NpuGroupSlot::Lm, NpuGroupSlot::Flow, NpuGroupSlot::Dec] {
+                                if other_slot != slot {
+                                    if let Some((_, f)) = guard.slot_mut(other_slot).take() {
+                                        list.push(f);
+                                    }
+                                }
+                            }
+                            (list, ec)
+                        };
+                        drop(evicted_cache);
+                        for other in evicted_others {
+                            ResidentNpuGroups::park_and_drop_detached(Some(other));
+                        }
+                        match self.open_and_activate_checked(cfg, ids, perf, cancel) {
+                            Ok(f) => Arc::new(f),
+                            Err(OpenGroupError::Unhealthy(u_err)) => {
+                                self.evict_unhealthy_slots();
+                                return Err(u_err);
+                            }
+                            Err(other_err) => return Err(other_err.into_tts_error()),
+                        }
+                    }
                 }
             }
             Err(OpenGroupError::Failed(err)) => return Err(err),
@@ -509,13 +586,12 @@ impl AceMusicPipeline {
         let owned_ids: Vec<String> = ids.iter().map(|&s| s.to_string()).collect();
         let (superseded, superseded_cache) = {
             let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
-            let sc = if matches!(slot, NpuGroupSlot::Lm) {
+            let sc = if slot.is_lm() {
                 guard.lm_prefix_cache.take()
             } else {
                 None
             };
-            let (target, _) = guard.slot_pair(slot);
-            (target.replace((owned_ids, flash.clone())).map(|(_, f)| f), sc)
+            (guard.slot_mut(slot).replace((owned_ids, flash.clone())).map(|(_, f)| f), sc)
         };
         drop(superseded_cache);
         ResidentNpuGroups::park_and_drop_detached(superseded);
@@ -550,26 +626,61 @@ impl AceMusicPipeline {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ensure_triple_resident_unlocked(
+        &self,
+        cfg: &AceConfig,
+        lm_ids: &[&str],
+        flow_ids: &[&str],
+        dec_ids: &[&str],
+        lm_perf: PerfHint,
+        flow_perf: PerfHint,
+        dec_perf: PerfHint,
+        cancel: &CancelToken,
+    ) -> Result<Option<TripleFlashGroup>, TtsError> {
+        let (dual_enabled, triple_enabled) = {
+            let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            (guard.dual_residency_enabled, guard.triple_residency_enabled)
+        };
+        if !dual_enabled || !triple_enabled {
+            return Ok(None);
+        }
+        let _lm = self.ensure_resident_slot(cfg, NpuGroupSlot::Lm, lm_ids, lm_perf, true, cancel)?;
+        let _flow = self.ensure_resident_slot(cfg, NpuGroupSlot::Flow, flow_ids, flow_perf, true, cancel)?;
+        let _dec = self.ensure_resident_slot(cfg, NpuGroupSlot::Dec, dec_ids, dec_perf, true, cancel)?;
+        let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+        if guard.dual_residency_enabled && guard.triple_residency_enabled {
+            if let (Some((_, lm)), Some((_, flow)), Some((_, dec))) =
+                (guard.lm.as_ref(), guard.flow.as_ref(), guard.dec.as_ref())
+            {
+                return Ok(Some((lm.clone(), flow.clone(), dec.clone())));
+            }
+        }
+        Ok(None)
+    }
+
     /// Open a transient Stage 1 text-encoder group. On single-group devices, proactively parks
-    /// resident LM/DiT slots first; on dual-group devices, retries once after parking resident
-    /// slots on non-cancelled open/activate failure WITHOUT disabling `dual_residency_enabled`.
+    /// resident LM/DiT/Dec slots first; on dual/triple-group devices, retries once after parking
+    /// resident slots on non-cancelled open/activate failure WITHOUT disabling residency flags.
     pub(super) fn with_ephemeral_group<T>(&self, cfg: &AceConfig, ids: &[&str], perf: PerfHint, cancel: &CancelToken, f: impl FnOnce(&Flash) -> Result<T, TtsError>) -> Result<T, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let (pre_lm, pre_flow, pre_cache) = {
+        let (pre_lm, pre_flow, pre_dec, pre_cache) = {
             let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
             if !guard.dual_residency_enabled {
                 (
                     guard.lm.take().map(|(_, f)| f),
                     guard.flow.take().map(|(_, f)| f),
+                    guard.dec.take().map(|(_, f)| f),
                     guard.lm_prefix_cache.take(),
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             }
         };
         drop(pre_cache);
         ResidentNpuGroups::park_and_drop_detached(pre_lm);
         ResidentNpuGroups::park_and_drop_detached(pre_flow);
+        ResidentNpuGroups::park_and_drop_detached(pre_dec);
         let flash = match self.open_and_activate_checked(cfg, ids, perf, cancel) {
             Ok(f) => f,
             Err(OpenGroupError::Cancelled) => return Err(TtsError::Cancelled),
@@ -578,18 +689,20 @@ impl AceMusicPipeline {
                 return Err(err);
             }
             Err(OpenGroupError::Failed(err)) => {
-                let (park_lm, park_flow, park_cache) = {
+                let (park_lm, park_flow, park_dec, park_cache) = {
                     let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
                     (
                         guard.lm.take().map(|(_, f)| f),
                         guard.flow.take().map(|(_, f)| f),
+                        guard.dec.take().map(|(_, f)| f),
                         guard.lm_prefix_cache.take(),
                     )
                 };
-                let parked_any = park_lm.is_some() || park_flow.is_some();
+                let parked_any = park_lm.is_some() || park_flow.is_some() || park_dec.is_some();
                 drop(park_cache);
                 ResidentNpuGroups::park_and_drop_detached(park_lm);
                 ResidentNpuGroups::park_and_drop_detached(park_flow);
+                ResidentNpuGroups::park_and_drop_detached(park_dec);
                 if !parked_any {
                     return Err(err);
                 }

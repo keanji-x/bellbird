@@ -150,9 +150,17 @@ impl AceAssets {
         let lm_norm_w = require_f32_vec(&container, "ace.lm.norm.weight", LM_WIDTH)?;
         let loop_decay = require_f32_vec(&container, "ace.lm.loop_decay", LM_WIDTH)?;
         let dit_null_token = require_f32_vec(&container, "ace.dit.null_token", DIT_HIDDEN_DIM)?;
-        let vk = container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing tensor: ace.decoder.vk_blob"))?;
-        if vk.0.ndim != 1 || vk.0.dtype != QuantDType::F16 || vk.0.shape[0] == 0 || vk.0.shape[0] as usize * 2 != vk.1.len() { return Err(invalid("ace.decoder.vk_blob must be non-empty 1D F16")); }
-        verify_vk_blob(vk.1)?;
+        let has_vk_blob = match container.tensor_bytes("ace.decoder.vk_blob") {
+            Some((entry, bytes)) => {
+                if entry.ndim != 1 || entry.dtype != QuantDType::F16 || entry.shape[0] == 0 || entry.shape[0] as usize * 2 != bytes.len() {
+                    return Err(invalid("ace.decoder.vk_blob must be non-empty 1D F16"));
+                }
+                verify_vk_blob(bytes)?;
+                true
+            }
+            None => false,
+        };
+        let _ = has_vk_blob;
         let dspark_markov = match container.tensor_bytes("ace.dspark.markov_blob") {
             Some((entry, bytes)) => {
                 if entry.ndim != 1
@@ -182,6 +190,10 @@ impl AceAssets {
     pub fn loop_decay(&self) -> &[f32] { &self.loop_decay }
     pub fn dit_null_token(&self) -> &[f32] { &self.dit_null_token }
     pub fn dspark_markov(&self) -> Option<&crate::dspark::MarkovHead> { self.dspark_markov.as_ref() }
+
+    pub fn has_vk_decoder_blob(&self) -> bool {
+        self.container.tensor_bytes("ace.decoder.vk_blob").is_some()
+    }
 
     pub fn vk_decoder_blob(&self) -> Result<&[u8], TtsError> {
         let (_, bytes) = self.container.tensor_bytes("ace.decoder.vk_blob").ok_or_else(|| invalid("missing ace.decoder.vk_blob"))?;
@@ -295,17 +307,17 @@ pub(crate) mod tests {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_synth_assets_with_markov(path: &std::path::Path, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, fp: [u8; 16], markov: Option<&[u8]>) -> AceAssets {
         let time_rows = (frames / 5 + 2).max(16);
-        let (s, _) = write_synth_ex_with_time_rows(path, ACE_ARCH, false, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget, markov, time_rows);
+        let (s, _) = write_synth_ex_with_time_rows(path, ACE_ARCH, false, true, fp, [256, 257, 258, 259, 260], 1, 0, capacity, frames, prompt_max, lyrics_max, text_budget, markov, time_rows);
         AceAssets::from_container_with_shapes(Arc::new(QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap()), s, false).unwrap()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn write_synth_ex(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>) -> (ExpectedShapes, Vec<u8>) {
-        write_synth_ex_with_time_rows(path, arch, bad_vk, fp, sp, mus_dt, mask_dt, capacity, frames, prompt_max, lyrics_max, text_budget, markov, 16)
+        write_synth_ex_with_time_rows(path, arch, bad_vk, true, fp, sp, mus_dt, mask_dt, capacity, frames, prompt_max, lyrics_max, text_budget, markov, 16)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write_synth_ex_with_time_rows(path: &std::path::Path, arch: &str, bad_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
+    fn write_synth_ex_with_time_rows(path: &std::path::Path, arch: &str, bad_vk: bool, include_vk: bool, fp: [u8; 16], sp: [u32; 5], mus_dt: u16, mask_dt: u16, capacity: usize, frames: usize, prompt_max: usize, lyrics_max: usize, text_budget: usize, markov: Option<&[u8]>, time_rows: usize) -> (ExpectedShapes, Vec<u8>) {
         let s = ExpectedShapes { text_rows: 268, lm_text_rows: 264, music_rows: 4, time_rows, silence_rows: 8, capacity };
         let meta = serde_json::json!({"model_arch":arch,"model_id":"t","preset":"v1","sample_rate":48000,"frame_rate_hz":25.0,"model_config":{"eos":sp[0],"im_start":sp[1],"im_end":sp[2],"think_start":sp[3],"think_end":sp[4],"music_first":264,"music_count":4,"capacity":capacity,"frames":frames,"prompt_max":prompt_max,"lyrics_max":lyrics_max,"text_budget":text_budget}}).to_string().into_bytes();
         let tok = mini_tokenizer_json();
@@ -332,8 +344,10 @@ pub(crate) mod tests {
             ("ace.dit.time_embed", 1, 0, vec![s.time_rows as u64, DIT_HIDDEN_DIM as u64], f16_b(&vec![0.5; s.time_rows * DIT_HIDDEN_DIM])),
             ("ace.dit.null_token", 0, 0, vec![DIT_HIDDEN_DIM as u64], f32_b(&vec![0.1; DIT_HIDDEN_DIM])),
             ("ace.dit.silence_latents", 0, 0, vec![s.silence_rows as u64, LATENT_DIM as u64], f32_b(&sil)),
-            ("ace.decoder.vk_blob", 1, 0, vec![(vk.len() / 2) as u64], vk.clone()),
         ];
+        if include_vk {
+            tensors.push(("ace.decoder.vk_blob", 1, 0, vec![(vk.len() / 2) as u64], vk.clone()));
+        }
         if let Some(mb) = markov {
             tensors.push(("ace.dspark.markov_blob", 1, 0, vec![(mb.len() / 2) as u64], mb.to_vec()));
         }
@@ -397,5 +411,12 @@ pub(crate) mod tests {
             let (sx, _) = write_synth_ex(&p, arch, bad_vk, [0xAB; 16], sp, mus_dt, mask_dt, 8, 4, 16, 16, 24, None);
             assert!(AceAssets::from_container_with_shapes(open(&p), sx, false).is_err(), "{tag}");
         }
+
+        // Future slim NPU-only .qtts without ace.decoder.vk_blob opens cleanly.
+        let no_vk_p = tmp.0.join("no_vk.qtts");
+        let (sn, _) = write_synth_ex_with_time_rows(&no_vk_p, ACE_ARCH, false, false, [0xCD; 16], [256, 257, 258, 259, 260], 1, 0, 8, 4, 16, 16, 24, None, 16);
+        let a_no_vk = AceAssets::from_container_with_shapes(open(&no_vk_p), sn, false).unwrap();
+        assert!(!a_no_vk.has_vk_decoder_blob());
+        assert!(a_no_vk.vk_decoder_blob().is_err());
     }
 }

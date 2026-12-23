@@ -41,8 +41,8 @@ pub fn validate_subgraph_id(id: &str) -> Result<(), TtsError> {
     Ok(())
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct Spec {
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct Spec {
     source_sha256: String,
     inputs: BTreeMap<String, Vec<u32>>,
     outputs: BTreeMap<String, Vec<u32>>,
@@ -54,6 +54,57 @@ struct Spec {
     #[serde(default)] v8_outputs: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(default)] append_inputs: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(default)] append_outputs: Option<BTreeMap<String, Vec<u32>>>,
+}
+
+/// Build authoritative subgraph I/O `Spec`s for `dec_pre`, `dec_front`, and `dec_tail`
+/// directly from a validated [`config::NpuDecoderMeta`].
+pub(crate) fn npu_decoder_fallback_specs(meta: &config::NpuDecoderMeta) -> Result<BTreeMap<String, Spec>, TtsError> {
+    let to_u32 = |dims: &[usize]| -> Result<Vec<u32>, TtsError> {
+        dims.iter()
+            .map(|&d| u32::try_from(d).map_err(|_| invalid("npu_decoder dim exceeds u32")))
+            .collect()
+    };
+    let make_spec = |inputs: BTreeMap<String, Vec<u32>>, outputs: BTreeMap<String, Vec<u32>>| Spec {
+        source_sha256: String::new(),
+        inputs,
+        outputs,
+        pf_inputs: None,
+        pf_outputs: None,
+        pf8_inputs: None,
+        pf8_outputs: None,
+        v8_inputs: None,
+        v8_outputs: None,
+        append_inputs: None,
+        append_outputs: None,
+    };
+    let mut map = BTreeMap::new();
+    map.insert(
+        meta.pre.subgraph.clone(),
+        make_spec(
+            BTreeMap::from([(meta.pre.input.clone(), to_u32(&meta.pre.input_shape)?)]),
+            BTreeMap::from([(meta.pre.output.clone(), to_u32(&meta.pre.output_shape)?)]),
+        ),
+    );
+    map.insert(
+        meta.front.subgraph.clone(),
+        make_spec(
+            BTreeMap::from([(meta.front.input.clone(), to_u32(&meta.front.input_shape)?)]),
+            BTreeMap::from([(meta.front.output.clone(), to_u32(&meta.front.output_shape)?)]),
+        ),
+    );
+    let b4_c = meta.front.output_shape[1];
+    let mut tail_ins = BTreeMap::new();
+    for s in &meta.tail.strips {
+        tail_ins.insert(s.input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, s.b4_hi - s.b4_lo])?);
+    }
+    map.insert(
+        meta.tail.subgraph.clone(),
+        make_spec(
+            tail_ins,
+            BTreeMap::from([(meta.tail.output.clone(), to_u32(&meta.tail.output_shape)?)]),
+        ),
+    );
+    Ok(map)
 }
 
 #[derive(Debug, Clone)]
@@ -430,6 +481,45 @@ pub fn select_text_perf_hint() -> PerfHint {
     select_text_perf_hint_with_env(env_global.as_deref())
 }
 
+/// Pure env-parameterized `PerfHint` policy for the NPU FP16 vocoder (`dec_pre`/`dec_front`/`dec_tail`).
+///
+/// Honors explicit `env_dec` (`ACE_DEC_PERF_HINT`) first, then `env_global` (`ACE_PERF_HINT`).
+/// Otherwise uses:
+/// - foreground cold (`!is_background && thermal == None`) -> `PerfHint::Burst`
+/// - background prebuffer or warm (`is_background || thermal >= Light`) -> `PerfHint::Balanced`
+pub fn select_decoder_perf_hint_with_env(
+    is_background: bool,
+    thermal: ThermalLevel,
+    env_global: Option<&str>,
+    env_dec: Option<&str>,
+) -> PerfHint {
+    if let Some(raw) = env_dec.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = parse_perf_hint_strict(raw) {
+            return p;
+        }
+    }
+    if let Some(raw) = env_global.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_perf_hint_strict(raw).unwrap_or(PerfHint::Burst);
+    }
+    if !is_background && thermal == ThermalLevel::None {
+        PerfHint::Burst
+    } else {
+        PerfHint::Balanced
+    }
+}
+
+/// Resolve NPU decoder `PerfHint` using live `ACE_PERF_HINT` / `ACE_DEC_PERF_HINT` env vars.
+pub fn select_decoder_perf_hint(is_background: bool, thermal: ThermalLevel) -> PerfHint {
+    let env_global = std::env::var("ACE_PERF_HINT").ok();
+    let env_dec = std::env::var("ACE_DEC_PERF_HINT").ok();
+    select_decoder_perf_hint_with_env(
+        is_background,
+        thermal,
+        env_global.as_deref(),
+        env_dec.as_deref(),
+    )
+}
+
 const fn perf_to_u8(perf: PerfHint) -> u8 {
     match perf {
         PerfHint::Burst => 0,
@@ -496,7 +586,8 @@ impl Flash {
     pub fn open_with_dirs_perf(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets, perf: PerfHint) -> Result<Self, TtsError> {
         cfg.verify_against_assets(assets)?;
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-        Self::open_inner(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())))
+        let fallback = cfg.npu_decoder.as_ref().map(npu_decoder_fallback_specs).transpose()?;
+        Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())), fallback.as_ref())
     }
     pub fn instance_id(&self) -> u64 { self.instance_id }
     pub fn perf_hint(&self) -> PerfHint { perf_from_u8(self.perf.load(Ordering::Acquire)) }
@@ -512,19 +603,55 @@ impl Flash {
     }
     #[allow(clippy::too_many_arguments)]
     fn open_inner(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
+        Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, arch, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner_with_specs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, Spec>>) -> Result<Self, TtsError> {
         let library = AccelPluginLibrary::load_qnn_for_arch(runtime_dir, arch).map_err(TtsError::Internal)?;
         let target = AccelTarget::from_tag(&format!("qnn:v{arch}")).ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
         let backend = PluginAccelBackend::new(Arc::new(library), runtime_dir.to_owned(), target, Arc::new(AccelBackendHealth::new()));
-        Self::from_backend(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound)
+        Self::from_backend_with_specs(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, fallback_specs)
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_backend(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>) -> Result<Self, TtsError> {
+        Self::from_backend_with_specs(backend, bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_backend_with_specs(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, Spec>>) -> Result<Self, TtsError> {
         let mut catalog = BTreeMap::new();
         for &id in ids {
             validate_subgraph_id(id)?;
             let audit_path = if flat_layout { bundle_dir.join(format!("{id}.audit.json")) } else { bundle_dir.join(id).join("audit.json") };
-            let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read {}: {e}", audit_path.display())))?;
-            catalog.insert(id.to_string(), serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse {}: {e}", audit_path.display())))?);
+            let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read audit for subgraph {id}: {e}")))?;
+            let spec = if let Some(fb) = fallback_specs.and_then(|m| m.get(id)) {
+                let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?;
+                if !val.is_object() {
+                    return Err(invalid(format!("audit for subgraph {id} must be a JSON object")));
+                }
+                if let Some(raw_in) = val.get("inputs") {
+                    let parsed: BTreeMap<String, Vec<u32>> = serde_json::from_value(raw_in.clone())
+                        .map_err(|e| invalid(format!("parse field inputs for subgraph {id}: {e}")))?;
+                    if parsed != fb.inputs {
+                        return Err(invalid(format!("field inputs mismatch for subgraph {id} vs manifest npu_decoder")));
+                    }
+                }
+                if let Some(raw_out) = val.get("outputs") {
+                    let parsed: BTreeMap<String, Vec<u32>> = serde_json::from_value(raw_out.clone())
+                        .map_err(|e| invalid(format!("parse field outputs for subgraph {id}: {e}")))?;
+                    if parsed != fb.outputs {
+                        return Err(invalid(format!("field outputs mismatch for subgraph {id} vs manifest npu_decoder")));
+                    }
+                }
+                let mut resolved = fb.clone();
+                if let Some(sha) = val.get("source_sha256").and_then(serde_json::Value::as_str) {
+                    resolved.source_sha256 = sha.to_string();
+                }
+                resolved
+            } else {
+                serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?
+            };
+            catalog.insert(id.to_string(), spec);
         }
         Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf: AtomicU8::new(perf_to_u8(perf)), graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
     }
@@ -919,7 +1046,7 @@ mod tests {
             target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
             dit_seq: 30, include_decoder: false, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
             varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24, dit_masked: true, front_split: true,
-            flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None,
+            flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None,
             render_profiles: RenderProfiles::default(), solver_override: None,
         };
         assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
@@ -1453,5 +1580,71 @@ mod tests {
         t1.join().unwrap().unwrap();
         assert_eq!(flash.residency(), ResidencyState::Active);
         assert_eq!(drops.load(Ordering::SeqCst), 2, "duplicate activation's 2 subgraphs must be dropped");
+    }
+
+    #[test]
+    fn select_decoder_perf_hint_and_fallback_specs_contract() {
+        assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, None, None), PerfHint::Burst);
+        assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::None, None, None), PerfHint::Balanced);
+        assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::Light, None, None), PerfHint::Balanced);
+        assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::Critical, None, None), PerfHint::Balanced);
+        assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, Some("eco"), None), PerfHint::Eco);
+        assert_eq!(select_decoder_perf_hint_with_env(true, ThermalLevel::Critical, Some("eco"), Some("burst")), PerfHint::Burst);
+        assert_eq!(select_decoder_perf_hint_with_env(false, ThermalLevel::None, Some("sustained"), Some("bogus")), PerfHint::Sustained);
+
+        // Verify Flash accepts real ace-v5 metrics-only dec_*.audit.json via fallback_specs
+        // and rejects mismatched inputs/outputs if present.
+        struct NoopSg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo }
+        impl CompiledSubgraph for NoopSg {
+            fn subgraph_id(&self) -> &str { "dec_pre" }
+            fn backend_name(&self) -> &str { "mock" }
+            fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+            fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+                for o in outs { o.data.fill(0.0); }
+                Ok(())
+            }
+        }
+        struct NoopBe(Arc<AccelBackendHealth>);
+        impl AccelBackend for NoopBe {
+            fn backend_id(&self) -> &str { "qnn" }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.0 }
+            fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+                Ok(Arc::new(NoopSg { h: self.0.clone(), info }))
+            }
+        }
+        let meta = config::NpuDecoderMeta {
+            schema_version: 1, sample_rate: 48_000, stft_scale: 4, freq_bins: 2048,
+            pre: config::NpuDecoderPreMeta {
+                subgraph: "dec_pre".into(), input: "latent".into(), output: "pre_out".into(),
+                input_shape: [16, config::LATENT_DIM], output_shape: [2, 2, 16, 4],
+                frames: 16, halo_frames: 2, stride_frames: 12,
+            },
+            front: config::NpuDecoderFrontMeta {
+                subgraph: "dec_front".into(), input: "side_in".into(), output: "b4_out".into(),
+                input_shape: [1, 2, 8, 4], output_shape: [1, 2, 32, 8],
+                frames: 8, halo_frames: 1, stride_frames: 6,
+            },
+            tail: config::NpuDecoderTailMeta {
+                subgraph: "dec_tail".into(), output: "spectrum".into(), output_shape: [1, 2, 16, 2048],
+                stft_frames: 16, halo_stft: 2, stride_stft: 12, num_strips: 1, b4_freq_bins: 8,
+                strips: vec![config::NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 8, out_lo: 0, out_hi: 2048 }],
+            },
+        };
+        let fb = npu_decoder_fallback_specs(&meta).unwrap();
+        let tmp = TempTestDir::new("npu_audit_fb");
+        // Metrics-only audit.json (exact ace-v5 format, no inputs/outputs/source_sha256).
+        std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"subgraph":"dec_pre","vtcm_mb":8,"opt_mode":"3"}"#).unwrap();
+        let be = Arc::new(NoopBe(Arc::new(AccelBackendHealth::new())));
+        let flash = Flash::from_backend_with_specs(be.clone(), &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).unwrap();
+        flash.activate_npu().unwrap();
+        let out = flash.run_multi("dec_pre", &[("latent", &vec![0.0; 16 * config::LATENT_DIM])], &CancelToken::new()).unwrap();
+        assert_eq!(out.len(), 2 * 2 * 16 * 4);
+
+        // Mismatched inputs in audit.json must fail closed.
+        std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"inputs":{"latent":[8,128]}}"#).unwrap();
+        assert!(Flash::from_backend_with_specs(be, &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).is_err());
     }
 }

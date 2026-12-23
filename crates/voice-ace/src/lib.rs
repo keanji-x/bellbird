@@ -15,9 +15,15 @@ pub mod pipeline;
 pub use dspark::flash as dspark_flash;
 pub use flash::{
     assets, config, load_f32, perf_hint_from_env, resolve_prefill_chunk, save_f32,
-    select_stage_perf_hints, select_stage_perf_hints_with_env, select_text_perf_hint,
-    select_text_perf_hint_with_env, validate_subgraph_id, wall_ms, AceConfig, Flash,
-    RecurrentExtArgs, RecurrentVerifyInfo, RenderProfile, RenderProfiles,
+    select_decoder_perf_hint, select_decoder_perf_hint_with_env, select_stage_perf_hints,
+    select_stage_perf_hints_with_env, select_text_perf_hint, select_text_perf_hint_with_env,
+    validate_subgraph_id, wall_ms, AceConfig, Flash, RecurrentExtArgs, RecurrentVerifyInfo,
+    RenderProfile, RenderProfiles,
+};
+pub use flash::config::{
+    resolve_decoder_backend, resolve_decoder_backend_with_env, DecoderBackendChoice,
+    NpuDecoderFrontMeta, NpuDecoderMeta, NpuDecoderPreMeta, NpuDecoderStripMeta,
+    NpuDecoderTailMeta,
 };
 pub use pipeline::{
     audio, factory, flow, music, vk_decoder, AceLoadedModel, AceModelFactory, AceMusicPipeline,
