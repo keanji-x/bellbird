@@ -358,7 +358,7 @@ int32_t voice_accel_prepare_cache_v3(
 
 | 阶段 | 核心交付 | 当前状态与说明 |
 | :--- | :--- | :--- |
-| **Phase A · 最小抽象底座** | 建立 `crates/voice-runtime/src/accel/`（`ExecutionProfile` / `CompiledSubgraph` / `AccelBackend`）、模型侧 Stage Trait、`hal/abi/plugin_abi.rs`（ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（早期草稿 `runtime/subgraph.rs`、`runtime/planner.rs` / `runtime/cache.rs` 已收敛进 `crates/voice-runtime/src/accel/`） |
+| **Phase A · 最小抽象底座** | 建立 `crates/voice-runtime/src/accel/`（`ExecutionProfile` / `CompiledSubgraph` / `AccelBackend`）、模型侧 Stage Trait、`hal/abi/plugin_abi.rs`（ABI v3）+ `NpuCapability`，并合入干净版 `VoxCPM2` | **✅ 已落地主线**（抽象底座统一收口在 `crates/voice-runtime/src/accel/`） |
 | **Phase B · 真权重端到端与 Full-NPU** | 真权重校准导出 `LocDiT` / `LocEnc` / `LM` 分片，完成 K60（`v69` `HybridAccel`）与小米 15（`v79` `FullAccel` + 权重共享 `m=16` Prefill）端到端实听与 SenseVoice 盲测 | **✅ 已落地主线**（最终选定 `W8A16` 守住 `LocDiT` 音质、离线按架构桶预编译 + `accel_bundle_manifest.json` 校验交付） |
 | **Phase C · 去 ORT 纯 QNN C API（远期可选）** | 如需进一步压缩运行库体积与 RSS，可在不改 ABI v3 的前提下将插件内部由 ORT-QNN 切换为纯 QNN C API | **⏳ 留待后续按需评估** |
 

@@ -114,7 +114,7 @@ python3 scripts/build-apk.py \
 > **硬件支持范围与平台规划**：
 > - **正式支持（原生 `W4A16`）**：`v85`（骁龙 8 Elite Gen 6 / Extreme Gen 6）、`v81`（骁龙 8 Elite Gen 5）、`v79`（骁龙 8 至尊版）、`v75`（骁龙 8 Gen 3）、`v73`（骁龙 8 Gen 2；骁龙 8s Gen 3/4 与 7+ Gen 3 为 `detect_only`，待实机验证 `soc_id`）。
 > - **明确不支持**：`v69`（骁龙 8+/8 Gen 1 及更早，缺少原生 `W4A16`）与纯 CPU 通用分发包。
-> - **联发科天玑 / Google Tensor（实验性 LiteRT NPU）**：通过 ABI v3 `libvoice_plugin_litert.so` 插件（`litert:npu`）与 `voxcpm2-core-litert`、`voxcpm2-litert-hybrid`、`ming-litert-npu` 配置提供实验性支持（MediaTek Neuron NPU 分发，见 PR `#231` 与 `plugins/voice-plugin-litert/`）。
+> - **联发科天玑 / Google Tensor（实验性 LiteRT NPU）**：通过 ABI v3 `libvoice_plugin_litert.so` 插件（`litert:npu`）与 `voxcpm2-core-litert`、`voxcpm2-litert-hybrid`、`ming-litert-npu` 配置提供实验性支持（分别由 `libLiteRtDispatch_MediaTek.so` 与 `libLiteRtDispatch_GoogleTensor.so` 承担天玑 Neuron 与 Tensor NPU 分发，见 PR `#231` 与 `plugins/voice-plugin-litert/`）。
 > - **ACE 音乐声码器打包规则（`libvk_ace_decoder.so`）**：仅对通用 Core QNN APK（`--mode core`，如 `voxcpm2-core-qcom`）与 ACE QNN 一体包自动编译并打包，纯 VoxCPM2/Ming 一体包与 `.bbpack` 构建会自动跳过（见 `scripts/build_apk/builders.py` 的 `_should_bundle_vk_ace_decoder`）。当模型包包含 V79 NPU FP16 声码器子图（`dec_pre`/`dec_front`/`dec_tail`）时，ACE 优先走 All-NPU 低功耗电台路径（`#235`/`#240`）配合流式立体声 iSTFT，同时保留 Vulkan 256f 声码器（`#234`）。
 
 ### 轨道 1：构建硬件检测工具 `Bellbird-Detect.apk`

@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
+# Mirrors the CI host `verify` job (Registry, Rust, Python & Plugin ABI v3) plus optional
+# Android native build. Separate CI jobs cover Flutter (`flutter analyze && flutter test`)
+# and Android JVM unit tests (`./gradlew :app:testDebugUnitTest`).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
 echo "=== [1/9] Frozen C-ABI contract guard ==="
-git diff --exit-code -- \
-  crates/voice-contract/ \
-  crates/voice-hal/include/voice_accel_plugin.h \
+FROZEN_ABI_PATHS=(
+  crates/voice-contract/
+  crates/voice-hal/include/voice_accel_plugin.h
   tools/ace-flash/npu/vk_decoder/vk_ace_decoder.h
+)
+BASE_REF="${VERIFY_BASE_REF:-origin/main}"
+if git rev-parse --verify --quiet "${BASE_REF}" >/dev/null; then
+  git diff --exit-code "${BASE_REF}"...HEAD -- "${FROZEN_ABI_PATHS[@]}"
+fi
+git diff --exit-code HEAD -- "${FROZEN_ABI_PATHS[@]}"
 
 echo ""
 echo "=== [2/9] Architecture Constitution invariants ==="
@@ -51,7 +60,9 @@ for s in \
   plugins/voice-plugin-template/build.sh \
   plugins/voice-plugin-qnn/build.sh \
   plugins/voice-plugin-litert/build.sh \
-  tools/ace-flash/npu/vk_decoder/build.sh; do
+  tools/ace-flash/npu/vk_decoder/build.sh \
+  tools/resident/device-cancel.sh \
+  tools/resident/soak-device.sh; do
   bash -n "$s"
 done
 

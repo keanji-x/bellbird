@@ -90,7 +90,7 @@ flowchart LR
 | **F6.4–6.5** | 本地自检诊断 / 多语 / 图标 | 全模态（其中自检 WAV 导出面向 TTS `PublicSelfCheck.run` 链路） | L2 设置 → `DiagnosticsPage` | 100% 本地零隐私泄露；统一 24u / 1.5px 几何图标家族 | **已落地**（#121 / Wave A） |
 
 > [!NOTE]
-> **关于 `Prosody` 能力的架构边界**：未在生产 UI/AIDL 暴露的 `voice-prosody` 导演子系统已于 Wave C-1（PR `#244`）物理移除，遵循“零幽灵接口、零无表现控件”与最低维护成本原则（`app/lib/` 由 CI 强制检查保持 0 引用）。
+> **关于能力边界的减法原则**：任何未在生产 UI/AIDL 暴露的可选韵律导演模块已在 Wave C-1（PR `#244`）物理移除，遵循“零幽灵接口、零无表现控件”与最低维护成本原则（`app/lib/` 由 CI 强制守卫）。
 
 ---
 
@@ -250,7 +250,7 @@ app/lib/
     └── diagnostics/              # F6.3–6.4 双模态跑分与隐私自检
 ```
 
-- 跨模态会话控制器目前暂驻 `features/tts_reading/home_playback_controller.dart`（待接入第 3 模态时再按需上提）；`app/lib/features/system_tts/` 与 `app/lib/core/engine/` 均不再作为独立目录存在。
+- 跨模态会话控制器目前暂驻 `features/tts_reading/home_playback_controller.dart`（待接入第 3 模态时再按需上提），系统 TTS 引导直接收口在设置抽屉与 `features/tts_reading/` 内。
 - 纯 Dart 续写接缝（`music_playback_state.dart`、`music_radio_policy.dart`、`music_continuation_state.dart`）由 CI 强制守卫零 Flutter/`dart:ui` 导入。
 
 > 注：设计评审阶段的 Morandi 视觉示意图保存在本地评审工作区（不入库二进制大图），所有正式视觉规范以上述文字与能力契约为单一真源。
