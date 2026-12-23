@@ -20,12 +20,12 @@ pub use text_cache::resolve_effective_reference;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex,
     },
 };
 use voice_contract::{CancelToken, ThermalLevel, TtsError};
-use voice_runtime::{AccelBackend, LoadedModel};
+use voice_runtime::{AccelBackend, LoadedModel, MemoryFootprint, ResidencyState};
 use crate::{
     assets::AceAssets,
     audio::LatentDecoder,
@@ -76,7 +76,19 @@ pub struct GeneratedSong {
     pub music_tokens: Vec<usize>, pub latents: Vec<f32>, pub timings: StageTimings, pub resolved_language: String,
 }
 
+/// Conservative per-slot memory estimates reported by [`AceMusicPipeline::memory_footprint`]
+/// (O(1) snapshot, no filesystem I/O).
+const EST_LM_NPU_BYTES: u64 = 256 * 1024 * 1024;
+const EST_FLOW_NPU_BYTES: u64 = 512 * 1024 * 1024;
+const EST_DEC_NPU_BYTES: u64 = 256 * 1024 * 1024;
+const EST_VK_DECODER_BYTES: u64 = 650 * 1024 * 1024;
+
 enum AceDecoderBackend {
+    Vulkan {
+        vk_mode: i32,
+        supports_256: AtomicBool,
+        active: Mutex<Option<Arc<VkAceDecoder>>>,
+    },
     External(Arc<dyn LatentDecoder>),
     Npu(Box<NpuDecoderMeta>),
 }
@@ -100,21 +112,52 @@ pub struct AceMusicPipeline {
 
 impl AceMusicPipeline {
     pub fn open(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, vk_mode: i32) -> Result<Self, TtsError> {
+        Self::open_with_backend(assets, Some(runtime_dir.as_path()), bundle_dir, cfg, vk_mode, None)
+    }
+
+    pub fn open_with_backend(
+        assets: Arc<AceAssets>,
+        runtime_dir: Option<&Path>,
+        bundle_dir: PathBuf,
+        cfg: AceConfig,
+        vk_mode: i32,
+        backend_override: Option<Arc<dyn AccelBackend>>,
+    ) -> Result<Self, TtsError> {
         cfg.verify_against_assets(&assets)?;
-        match resolve_decoder_backend(&cfg, &bundle_dir)? {
+        let decoder_backend = match resolve_decoder_backend(&cfg, &bundle_dir)? {
             DecoderBackendChoice::Npu => {
                 let meta = cfg
                     .npu_decoder
                     .clone()
                     .ok_or_else(|| invalid("npu_decoder metadata missing"))?;
-                Ok(Self::with_npu_decoder(assets, runtime_dir, bundle_dir, cfg, meta))
+                AceDecoderBackend::Npu(Box::new(meta))
             }
             DecoderBackendChoice::Vulkan => {
-                let decoder = Arc::new(VkAceDecoder::open_auto(Some(&runtime_dir), assets.vk_decoder_blob()?, vk_mode)?);
+                let decoder = Arc::new(VkAceDecoder::open_auto(runtime_dir, assets.vk_decoder_blob()?, vk_mode)?);
                 let _ = assets.reclaim_vk_decoder_blob_pages();
-                Ok(Self::with_decoder(assets, runtime_dir, bundle_dir, cfg, decoder))
+                let supports_256 = AtomicBool::new(decoder.supports_256());
+                AceDecoderBackend::Vulkan {
+                    vk_mode,
+                    supports_256,
+                    active: Mutex::new(Some(decoder)),
+                }
             }
-        }
+        };
+        Ok(Self {
+            assets,
+            cfg,
+            runtime_dir: runtime_dir.map(Path::to_path_buf).unwrap_or_default(),
+            bundle_dir,
+            decoder_backend,
+            backend_override,
+            #[cfg(test)]
+            backend_factory: None,
+            text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)),
+            resident: Mutex::new(ResidentNpuGroups::new()),
+            npu_gate: NpuStageGate::new(),
+            gpu_gate: Arc::new(GpuDecodeGate::new()),
+            thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)),
+        })
     }
 
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
@@ -162,8 +205,90 @@ impl AceMusicPipeline {
     pub fn config(&self) -> &AceConfig { &self.cfg }
     pub fn decoder_supports_256(&self) -> bool {
         match &self.decoder_backend {
+            AceDecoderBackend::Vulkan { supports_256, .. } => supports_256.load(Ordering::Acquire),
             AceDecoderBackend::External(dec) => dec.supports_256(),
             AceDecoderBackend::Npu(_) => false,
+        }
+    }
+
+    pub(super) fn resolve_external_decoder(&self) -> Result<Arc<dyn LatentDecoder>, TtsError> {
+        match &self.decoder_backend {
+            AceDecoderBackend::External(dec) => Ok(dec.clone()),
+            AceDecoderBackend::Npu(_) => {
+                Err(TtsError::Internal("NPU decoder is not an external decoder".into()))
+            }
+            AceDecoderBackend::Vulkan { vk_mode, supports_256, active } => {
+                if let Some(dec) = active.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned() {
+                    return Ok(dec);
+                }
+                let rt_dir = (!self.runtime_dir.as_os_str().is_empty())
+                    .then_some(self.runtime_dir.as_path());
+                let opened = Arc::new(VkAceDecoder::open_auto(
+                    rt_dir,
+                    self.assets.vk_decoder_blob()?,
+                    *vk_mode,
+                )?);
+                let _ = self.assets.reclaim_vk_decoder_blob_pages();
+                supports_256.store(opened.supports_256(), Ordering::Release);
+                let chosen = {
+                    let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.get_or_insert_with(|| opened.clone()).clone()
+                };
+                drop(opened);
+                Ok(chosen)
+            }
+        }
+    }
+
+    /// Current live residency state derived directly from NPU slots and managed Vulkan decoder.
+    pub fn residency_state(&self) -> ResidencyState {
+        let has_npu = {
+            let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            guard.lm.is_some() || guard.flow.is_some() || guard.dec.is_some()
+        };
+        if has_npu {
+            return ResidencyState::Active;
+        }
+        match &self.decoder_backend {
+            AceDecoderBackend::Vulkan { active, .. } => {
+                if active.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    ResidencyState::Active
+                } else {
+                    ResidencyState::Parked
+                }
+            }
+            AceDecoderBackend::External(_) | AceDecoderBackend::Npu(_) => ResidencyState::Parked,
+        }
+    }
+
+    /// Report live mmap and estimated resident CPU/NPU memory footprint.
+    pub fn memory_footprint(&self) -> MemoryFootprint {
+        let (lm_active, flow_active, dec_active) = {
+            let guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.lm.is_some(), guard.flow.is_some(), guard.dec.is_some())
+        };
+        let mut npu_bytes = 0u64;
+        if lm_active { npu_bytes += EST_LM_NPU_BYTES; }
+        if flow_active { npu_bytes += EST_FLOW_NPU_BYTES; }
+        if dec_active { npu_bytes += EST_DEC_NPU_BYTES; }
+
+        let cpu_ram_bytes = match &self.decoder_backend {
+            AceDecoderBackend::Vulkan { active, .. } => {
+                if active.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+                    EST_VK_DECODER_BYTES
+                } else {
+                    0
+                }
+            }
+            AceDecoderBackend::Npu(meta) if dec_active => {
+                npu_decoder::estimate_npu_decoder_rss_bytes(meta).unwrap_or(0)
+            }
+            AceDecoderBackend::Npu(_) | AceDecoderBackend::External(_) => 0,
+        };
+        MemoryFootprint {
+            mmap_bytes: self.assets.mmap_bytes(),
+            cpu_ram_bytes,
+            npu_bytes,
         }
     }
 
@@ -184,16 +309,20 @@ impl AceMusicPipeline {
             && dec.is_none_or(|f| f.is_healthy())
     }
 
-    /// Park and drop LM, Flow, and Dec resident `Flash` handles so CDSP VA is freed immediately.
+    /// Park and drop LM, Flow, Dec resident `Flash` handles and any managed `VkAceDecoder` so
+    /// CDSP VA and ~650 MiB unified Vulkan memory are freed immediately, while resetting residency
+    /// capability flags so future sessions can re-attempt full dual/triple residency.
     ///
     /// Atomically try-acquires `npu_gate` so direct calls during `warmup()`, `generate_*()`,
     /// or reentrant callbacks fail immediately without racing. Keeps `_gate` alive until all
-    /// detached slots finish `park_npu()`/`Drop`, while keeping `resident` and `npu_gate.state`
-    /// mutexes strictly unlocked during teardown.
+    /// detached slots finish `park_npu()`/`Drop`, while keeping `resident`, `active`, and
+    /// `npu_gate.state` mutexes strictly unlocked during teardown.
     pub fn park_resident_npu(&self) -> Result<(), TtsError> {
         let _gate = self.npu_gate.try_acquire_for_park()?;
         let (lm, flow, dec, lm_cache) = {
             let mut guard = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            guard.dual_residency_enabled = true;
+            guard.triple_residency_enabled = true;
             (
                 guard.lm.take().map(|(_, f)| f),
                 guard.flow.take().map(|(_, f)| f),
@@ -201,10 +330,17 @@ impl AceMusicPipeline {
                 guard.lm_prefix_cache.take(),
             )
         };
+        let vk_dec = match &self.decoder_backend {
+            AceDecoderBackend::Vulkan { active, .. } => {
+                active.lock().unwrap_or_else(|e| e.into_inner()).take()
+            }
+            AceDecoderBackend::External(_) | AceDecoderBackend::Npu(_) => None,
+        };
         drop(lm_cache);
         ResidentNpuGroups::park_and_drop_detached(lm);
         ResidentNpuGroups::park_and_drop_detached(flow);
         ResidentNpuGroups::park_and_drop_detached(dec);
+        drop(vk_dec);
         Ok(())
     }
 

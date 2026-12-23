@@ -515,17 +515,26 @@ impl AceMusicPipeline {
             {
                 // Graceful fallback for lower-RAM devices:
                 // 1) If opening `Dec` alongside `Lm`+`Flow`, park `Flow` first and disable triple residency.
-                // 2) If that still fails (or when opening `Lm`/`Flow`), disable dual residency, park remaining
-                //    siblings, and retry cleanly.
-                let flow_to_park = if slot == NpuGroupSlot::Dec {
+                // 2) If opening `Lm`/`Flow` while `Dec` is resident under triple residency, park `Dec`
+                //    first and disable triple residency while keeping `Lm`/`Flow` dual residency intact.
+                // 3) If that still fails, disable dual residency, park remaining siblings, and retry cleanly.
+                let sibling_to_park = if slot == NpuGroupSlot::Dec {
                     let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
                     guard.triple_residency_enabled = false;
                     guard.flow.take().map(|(_, f)| f)
+                } else if triple_enabled {
+                    let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+                    if guard.dec.is_some() {
+                        guard.triple_residency_enabled = false;
+                        guard.dec.take().map(|(_, f)| f)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
-                let retried_after_flow_park = if flow_to_park.is_some() {
-                    ResidentNpuGroups::park_and_drop_detached(flow_to_park);
+                let retried_after_sibling_park = if sibling_to_park.is_some() {
+                    ResidentNpuGroups::park_and_drop_detached(sibling_to_park);
                     match self.open_and_activate_checked(cfg, ids, perf, cancel) {
                         Ok(f) => Some(Ok(Arc::new(f))),
                         Err(OpenGroupError::Cancelled) => Some(Err(TtsError::Cancelled)),
@@ -538,7 +547,7 @@ impl AceMusicPipeline {
                 } else {
                     None
                 };
-                match retried_after_flow_park {
+                match retried_after_sibling_park {
                     Some(Ok(f)) => f,
                     Some(Err(e)) => return Err(e),
                     None => {
@@ -647,7 +656,29 @@ impl AceMusicPipeline {
         }
         let _lm = self.ensure_resident_slot(cfg, NpuGroupSlot::Lm, lm_ids, lm_perf, true, cancel)?;
         let _flow = self.ensure_resident_slot(cfg, NpuGroupSlot::Flow, flow_ids, flow_perf, true, cancel)?;
-        let _dec = self.ensure_resident_slot(cfg, NpuGroupSlot::Dec, dec_ids, dec_perf, true, cancel)?;
+        let (dual_ok, triple_ok) = {
+            let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+            (guard.dual_residency_enabled, guard.triple_residency_enabled)
+        };
+        if !dual_ok || !triple_ok {
+            return Ok(None);
+        }
+        // Probe the 3rd context group without evicting LM or Flow: if a 2-slot device cannot host
+        // Dec concurrently, disable triple residency cleanly and let the caller fall back without
+        // thrashing Flow/Dec.
+        match self.ensure_resident_slot(cfg, NpuGroupSlot::Dec, dec_ids, dec_perf, false, cancel) {
+            Ok(_) => {}
+            Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+            Err(err) => {
+                if !self.is_healthy() {
+                    self.evict_unhealthy_slots();
+                    return Err(err);
+                }
+                let mut guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
+                guard.triple_residency_enabled = false;
+                return Ok(None);
+            }
+        }
         let guard = self.resident.lock().map_err(|_| invalid("resident NPU lock poisoned"))?;
         if guard.dual_residency_enabled && guard.triple_residency_enabled {
             if let (Some((_, lm)), Some((_, flow)), Some((_, dec))) =

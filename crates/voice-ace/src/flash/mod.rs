@@ -716,8 +716,14 @@ impl Flash {
         )
     }
 
-    /// Execute a multi-input stateless graph (e.g. masked varlen `dit0/1/2` and `tail`).
-    pub fn run_multi(&self, id: &str, inputs: &[(&str, &[f32])], cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
+    /// Execute a multi-input stateless graph into a caller-owned reusable buffer.
+    pub fn run_multi_into(
+        &self,
+        id: &str,
+        inputs: &[(&str, &[f32])],
+        out: &mut Vec<f32>,
+        cancel: &CancelToken,
+    ) -> Result<(), TtsError> {
         let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
         let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         if g.recurrent.is_some() {
@@ -725,11 +731,20 @@ impl Flash {
         }
         let go = g.output.as_ref().ok_or_else(|| invalid("missing output shape"))?;
         let ins = build_multi_tensor_ins(&g.inputs, inputs)?;
-        let mut out = vec![0.0f32; go.len];
+        out.resize(go.len, 0.0);
         g.handle.run_guarded(
-            id, &ins, &mut [TensorOut::new(&go.name, &mut out, go.rank, go.dims)],
-            &AccelRunParams::new(1, self.perf_hint().to_abi()), cancel,
-        )?;
+            id,
+            &ins,
+            &mut [TensorOut::new(&go.name, &mut out[..go.len], go.rank, go.dims)],
+            &AccelRunParams::new(1, self.perf_hint().to_abi()),
+            cancel,
+        )
+    }
+
+    /// Execute a multi-input stateless graph (e.g. masked varlen `dit0/1/2` and `tail`).
+    pub fn run_multi(&self, id: &str, inputs: &[(&str, &[f32])], cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
+        let mut out = Vec::new();
+        self.run_multi_into(id, inputs, &mut out, cancel)?;
         Ok(out)
     }
 

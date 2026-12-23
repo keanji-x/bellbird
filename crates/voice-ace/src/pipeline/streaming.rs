@@ -327,6 +327,7 @@ impl AceMusicPipeline {
         let (npu_meta_opt, ext_decoder_opt) = match &self.decoder_backend {
             AceDecoderBackend::Npu(meta) => (Some(meta.as_ref().clone()), None),
             AceDecoderBackend::External(dec) => (None, Some(dec.clone())),
+            AceDecoderBackend::Vulkan { .. } => (None, Some(self.resolve_external_decoder()?)),
         };
 
         // Fast path: Intra-song multi-window streaming LM <-> DiT when dual (or triple) residency holds.

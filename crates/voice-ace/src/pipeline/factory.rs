@@ -12,9 +12,9 @@ use voice_runtime::{
 };
 
 use crate::assets::{AceAssets, ACE_ARCH};
-use crate::config::{resolve_decoder_backend, AceConfig, DecoderBackendChoice};
+use crate::config::AceConfig;
 use crate::pipeline::{AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest};
-use crate::vk_decoder::{VkAceDecoder, VK_ACE_MODE_FP32};
+use crate::vk_decoder::VK_ACE_MODE_FP32;
 
 /// Lightweight streaming execution trait implemented by [`AceMusicPipeline`] and test mocks.
 pub trait AceMusicRunner: Send + Sync {
@@ -191,7 +191,6 @@ pub struct AceLoadedModel {
     pipeline: Arc<AceMusicPipeline>,
     model_id: String,
     healthy: Arc<AtomicBool>,
-    active: AtomicBool,
 }
 
 impl AceLoadedModel {
@@ -206,7 +205,6 @@ impl AceLoadedModel {
                 model_id
             },
             healthy: Arc::new(AtomicBool::new(initial_health)),
-            active: AtomicBool::new(true),
         }
     }
 
@@ -233,25 +231,18 @@ impl LoadedModel for AceLoadedModel {
     }
 
     fn residency(&self) -> ResidencyState {
-        if self.active.load(Ordering::Acquire) {
-            ResidencyState::Active
-        } else {
-            ResidencyState::Parked
-        }
+        self.pipeline.residency_state()
     }
 
     fn memory_footprint(&self) -> MemoryFootprint {
-        MemoryFootprint::default()
+        self.pipeline.memory_footprint()
     }
 
     fn park_npu(&self) -> Result<(), TtsError> {
-        self.pipeline.park_resident_npu()?;
-        self.active.store(false, Ordering::Release);
-        Ok(())
+        self.pipeline.park_resident_npu()
     }
 
     fn activate_npu(&self) -> Result<(), TtsError> {
-        self.active.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -293,42 +284,17 @@ impl ModelFactory for AceModelFactory {
         let assets = Arc::new(AceAssets::from_container(pkg)?);
         cfg.verify_against_assets(&assets)?;
         let backend_arc: Arc<dyn AccelBackend> = Arc::new(backend);
-        let pipeline = match resolve_decoder_backend(&cfg, &bundle_dir)? {
-            DecoderBackendChoice::Npu => {
-                let meta = cfg
-                    .npu_decoder
-                    .clone()
-                    .ok_or_else(|| crate::invalid("npu_decoder metadata missing"))?;
-                Arc::new(
-                    AceMusicPipeline::with_backend_and_npu_decoder(
-                        assets,
-                        bundle_dir,
-                        cfg,
-                        backend_arc,
-                        meta,
-                    )
-                    .with_thermal(Arc::clone(&req.thermal)),
-                )
-            }
-            DecoderBackendChoice::Vulkan => {
-                let decoder = Arc::new(VkAceDecoder::open_auto(
-                    req.config.accel.plugin_dir.as_deref(),
-                    assets.vk_decoder_blob()?,
-                    VK_ACE_MODE_FP32,
-                )?);
-                let _ = assets.reclaim_vk_decoder_blob_pages();
-                Arc::new(
-                    AceMusicPipeline::with_backend_and_decoder(
-                        assets,
-                        bundle_dir,
-                        cfg,
-                        backend_arc,
-                        decoder,
-                    )
-                    .with_thermal(Arc::clone(&req.thermal)),
-                )
-            }
-        };
+        let pipeline = Arc::new(
+            AceMusicPipeline::open_with_backend(
+                assets,
+                req.config.accel.plugin_dir.as_deref(),
+                bundle_dir,
+                cfg,
+                VK_ACE_MODE_FP32,
+                Some(backend_arc),
+            )?
+            .with_thermal(Arc::clone(&req.thermal)),
+        );
         Ok(Arc::new(AceLoadedModel::new(pipeline, model_id)))
     }
 }
