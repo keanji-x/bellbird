@@ -13,7 +13,7 @@ use std::{
     any::Any,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Mutex,
     },
     time::Instant,
@@ -305,6 +305,7 @@ pub struct MingPipeline {
     thermal: Arc<AtomicU8>,
     hint: PerfHint,
     resident: Mutex<Option<Arc<Resident>>>,
+    residency_epoch: AtomicU64,
     rate: u32,
 }
 
@@ -356,6 +357,7 @@ impl ModelFactory for MingFactory {
             thermal: req.thermal.clone(),
             hint: req.config.accel.initial_perf_hint,
             resident: Mutex::new(None),
+            residency_epoch: AtomicU64::new(0),
             rate: if self.0 == OutputMode::Native {
                 44100
             } else {
@@ -405,26 +407,58 @@ impl LoadedModel for MingPipeline {
         }
     }
     fn park_npu(&self) -> Result<(), TtsError> {
-        let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|r| Arc::strong_count(r) > 1) {
-            return Err(TtsError::InvalidArgument("Ming stream active".into()));
-        }
-        slot.take();
+        let detached = {
+            let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|r| Arc::strong_count(r) > 1) {
+                return Err(TtsError::InvalidArgument("Ming stream active".into()));
+            }
+            let old = slot.take();
+            self.residency_epoch.fetch_add(1, Ordering::AcqRel);
+            old
+        };
+        drop(detached);
         Ok(())
     }
     fn activate_npu(&self) -> Result<(), TtsError> {
-        let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
         if !self.is_healthy() {
             return Err(TtsError::Internal("reload failed Ming backend".into()));
         }
-        if slot.is_none() {
-            let pkg = self.weights.borrow_owner();
-            *slot = Some(Arc::new(Resident::open(
-                pkg,
-                &self.backend,
-                &self.graphs,
-                self.hint,
-            )?));
+        let epoch = {
+            let slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                observation::Catalog::default().publish();
+                return Ok(());
+            }
+            self.residency_epoch.load(Ordering::Acquire)
+        };
+        let pkg = self.weights.borrow_owner();
+        let opened = Arc::new(Resident::open(
+            pkg,
+            &self.backend,
+            &self.graphs,
+            self.hint,
+        )?);
+        let mut rejected: Option<TtsError> = None;
+        let discarded = {
+            let mut slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_healthy() {
+                rejected = Some(TtsError::Internal("reload failed Ming backend".into()));
+                Some(opened)
+            } else if self.residency_epoch.load(Ordering::Acquire) != epoch {
+                rejected = Some(TtsError::Internal(
+                    "engine parked concurrently during activate_npu".into(),
+                ));
+                Some(opened)
+            } else if slot.is_some() {
+                Some(opened)
+            } else {
+                *slot = Some(opened);
+                None
+            }
+        };
+        drop(discarded);
+        if let Some(err) = rejected {
+            return Err(err);
         }
         // Clear any stale VoxCPM2 operator inventory so Ming diagnostics never report foreign subgraphs.
         observation::Catalog::default().publish();

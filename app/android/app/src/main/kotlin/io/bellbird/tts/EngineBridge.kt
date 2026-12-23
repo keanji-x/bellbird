@@ -152,6 +152,8 @@ object EngineBridge {
 
     internal fun currentSnapshot(): EngineSnapshot? = activeSnapshot
 
+    internal inline fun <T> withStreamReadLock(block: () -> T): T = streamResetLock.read(block)
+
     val outputHz: Int
         get() {
             val cached = activeSnapshot?.outputHz ?: 0
@@ -853,7 +855,9 @@ object EngineBridge {
         }
         val stampAfter = computeStamp()
         return if (stampBefore.isEmpty() || stampAfter != stampBefore) {
-            resetNative()
+            streamResetLock.write {
+                resetNative()
+            }
             setNativeOpened(false)
             onStampMismatch()
         } else {
@@ -903,23 +907,23 @@ object EngineBridge {
     }
 
     private fun rollbackOpenedNativeEngine(err: String? = null, emitFailed: Boolean = false) {
-        runCatching {
-            streamResetLock.write {
+        streamResetLock.write {
+            runCatching {
                 if (nativeLoaded) {
                     nativeResetEngine()
                 }
             }
-        }
-        synchronized(presetCacheLock) {
-            cachedBuiltinStylePresets = null
-        }
-        runCatching { cachedVoices.clear() }
-        synchronized(snapshotLock) {
-            activeSnapshot = null
-            pendingReadyLabel = ""
-            pendingReadySourceKey = ""
-            if (err != null) {
-                lastInitError = err
+            synchronized(presetCacheLock) {
+                cachedBuiltinStylePresets = null
+            }
+            runCatching { cachedVoices.clear() }
+            synchronized(snapshotLock) {
+                activeSnapshot = null
+                pendingReadyLabel = ""
+                pendingReadySourceKey = ""
+                if (err != null) {
+                    lastInitError = err
+                }
             }
         }
         if (emitFailed) {

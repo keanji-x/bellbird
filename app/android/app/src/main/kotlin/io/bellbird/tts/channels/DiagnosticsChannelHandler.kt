@@ -211,7 +211,7 @@ internal class DiagnosticsChannelHandler(
                     val status = runCatching { EngineBridge.retryAfterCrashLoop(appContext) }
                         .getOrElse { t ->
                             Diagnostics.recordInitThrowable(t)
-                            safeGetEngineStatus(appContext)
+                            EngineBridge.getCachedEngineStatus()
                         }
                     activity.runOnUiThread { result.success(status) }
                 }

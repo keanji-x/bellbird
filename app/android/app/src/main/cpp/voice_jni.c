@@ -19,6 +19,8 @@ static void write_status(JNIEnv* env, jintArray j_out_status, VoiceStatus st) {
     (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &v);
 }
 
+static int is_buffer_readonly(JNIEnv* env, jobject buf);
+
 // Convert standard RFC 3629 UTF-8 (such as Rust JSON strings containing emoji or CJK Extension B)
 // to a Java UTF-16 jstring via NewString, avoiding Android CheckJNI crashes on 4-byte sequences
 // that NewStringUTF (Modified UTF-8 / CESU-8) rejects.
@@ -429,9 +431,20 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchReadPcmInto(
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
+    if (is_buffer_readonly(env, direct_buffer)) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
     uint8_t* buf_ptr = (uint8_t*)(*env)->GetDirectBufferAddress(env, direct_buffer);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
     jlong buf_cap = (*env)->GetDirectBufferCapacity(env, direct_buffer);
-    if ((*env)->ExceptionCheck(env) || !buf_ptr || buf_cap <= 0 || buf_cap > INT32_MAX) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    if (!buf_ptr || buf_cap <= 0 || buf_cap > INT32_MAX) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
@@ -790,18 +803,30 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     (void)clazz;
     if (!j_voice_id) {
         write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     char* voice_id = jstring_to_utf8(env, j_voice_id);
-    if (!voice_id || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env) || !voice_id) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         free(voice_id);
         write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     uint8_t* tmp = (uint8_t*)malloc(BELLBIRD_MAX_ANCHOR_WAV_BYTES);
     if (!tmp) {
         free(voice_id);
         write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     size_t out_len = 0;
@@ -815,19 +840,39 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     free(voice_id);
 
     write_status(env, j_out_status, status);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        free(tmp);
+        return NULL;
+    }
     if (status != VOICE_OK || out_len == 0 || out_len > BELLBIRD_MAX_ANCHOR_WAV_BYTES) {
         free(tmp);
         return NULL;
     }
     jbyteArray out_arr = (*env)->NewByteArray(env, (jsize)out_len);
-    if (!out_arr || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env) || !out_arr) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        if (out_arr) {
+            (*env)->DeleteLocalRef(env, out_arr);
+        }
         free(tmp);
         write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     (*env)->SetByteArrayRegion(env, out_arr, 0, (jsize)out_len, (const jbyte*)tmp);
     free(tmp);
     if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, out_arr);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     return out_arr;
@@ -1098,9 +1143,20 @@ Java_io_bellbird_tts_EngineBridge_nativeReadPcmInto(
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
+    if (is_buffer_readonly(env, direct_buffer)) {
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
     uint8_t* buf_ptr = (uint8_t*)(*env)->GetDirectBufferAddress(env, direct_buffer);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
     jlong buf_cap = (*env)->GetDirectBufferCapacity(env, direct_buffer);
-    if ((*env)->ExceptionCheck(env) || !buf_ptr || buf_cap <= 0 || buf_cap > INT32_MAX) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    if (!buf_ptr || buf_cap <= 0 || buf_cap > INT32_MAX) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
 
@@ -1311,7 +1367,12 @@ JNIEXPORT jlong JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeInstallBreadcrumb(JNIEnv *env, jclass clazz, jint fd) {
     (void)env;
     (void)clazz;
+#if defined(__unix__) || defined(__APPLE__)
     return bellbird_install_breadcrumb(fd);
+#else
+    (void)fd;
+    return -1;
+#endif
 }
 
 JNIEXPORT jint JNICALL
@@ -1457,8 +1518,16 @@ Java_io_bellbird_tts_EngineBridge_nativeMusicReadPcmInto(
         return (jint)VOICE_ERR_INVALID_ARG;
     }
     uint8_t* buf_ptr = (uint8_t*)(*env)->GetDirectBufferAddress(env, direct_buffer);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
     jlong buf_cap = (*env)->GetDirectBufferCapacity(env, direct_buffer);
-    if ((*env)->ExceptionCheck(env) || !buf_ptr || buf_cap < 4 || buf_cap > INT32_MAX) {
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return (jint)VOICE_ERR_INVALID_ARG;
+    }
+    if (!buf_ptr || buf_cap < 4 || buf_cap > INT32_MAX) {
         return (jint)VOICE_ERR_INVALID_ARG;
     }
     VoiceChunkMeta meta = {0, 0};
@@ -1540,7 +1609,7 @@ Java_io_bellbird_tts_EngineBridge_nativeActiveAccelInfo(
     (void)clazz;
     int32_t values[4] = {0, 0, 0, -1};
     size_t len = bellbird_active_accel_info(values, 4);
-    if (len == 0) {
+    if (len == 0 || len > 4) {
         return NULL;
     }
     if ((*env)->ExceptionCheck(env)) {

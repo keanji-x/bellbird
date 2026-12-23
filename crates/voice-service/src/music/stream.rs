@@ -8,6 +8,8 @@ use std::time::Duration;
 use voice_contract::{CancelToken, ChunkMeta, TtsError};
 use voice_runtime::NpuLeaseGuard;
 
+use crate::ActiveStreamGuard;
+
 use super::{
     f32_stereo_to_pcm16_le, normalized_rolling_session_id, AnchorNodeKind, BellbirdMusicProgress,
     MusicRequestParams, MusicRunner, RollingAnchorStore, RollingLatentAnchor, RollingLatentTail,
@@ -150,15 +152,17 @@ struct MusicReaderState {
 
 /// Opaque Pull-mode 48 kHz stereo music generation stream.
 ///
-/// Field declaration order guarantees `reader` and `worker` drop BEFORE `_lease`, so the worker
-/// thread exits completely before releasing exclusive NPU ownership.
+/// Field declaration order guarantees `reader` and `worker` drop BEFORE `_npu_lease`, and
+/// `_npu_lease` drops BEFORE `_active_guard`, so the worker exits and exclusive NPU ownership
+/// is released strictly BEFORE `active_streams` decrements to zero.
 pub struct MusicStreamHandle {
     queue: Arc<MusicStreamQueue>,
     reader: Mutex<MusicReaderState>,
     cancel: CancelToken,
     progress: Arc<Mutex<BellbirdMusicProgress>>,
     worker: Option<JoinHandle<()>>,
-    _lease: Option<NpuLeaseGuard>,
+    _npu_lease: Option<NpuLeaseGuard>,
+    _active_guard: Option<ActiveStreamGuard>,
 }
 
 impl MusicStreamHandle {
@@ -399,8 +403,13 @@ impl MusicStreamHandle {
             cancel,
             progress,
             worker: Some(worker),
-            _lease: lease,
+            _npu_lease: lease,
+            _active_guard: None,
         })
+    }
+
+    pub(crate) fn set_active_stream_guard(&mut self, guard: ActiveStreamGuard) {
+        self._active_guard = Some(guard);
     }
 
     fn rollback_if_uncommitted(&self, reader: &MusicReaderState) {
@@ -535,5 +544,9 @@ impl Drop for MusicStreamHandle {
         if let Ok(reader) = self.reader.lock() {
             self.rollback_if_uncommitted(&reader);
         }
+        // Release the NPU lease strictly before `_active_guard` drops so a concurrent
+        // `unload_model`/`reset_default_engine` observing `active_streams == 0` never sees
+        // a still-held NPU lease and transiently clears `DEFAULT_MUSIC_SLOT`.
+        drop(self._npu_lease.take());
     }
 }

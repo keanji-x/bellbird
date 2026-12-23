@@ -112,6 +112,7 @@ struct DefaultMusicBinding {
     rolling_anchor: Arc<Mutex<RollingAnchorStore>>,
     thermal: Arc<AtomicU8>,
     source: ModelSourceKey,
+    active_streams: Arc<AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -322,17 +323,32 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                 .as_ref()
                 .is_some_and(|b| b.protected.handle() == handle);
             if is_music {
-                let binding = DEFAULT_MUSIC_SLOT
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
+                let binding = {
+                    let mut slot = DEFAULT_MUSIC_SLOT
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(b) = slot.as_ref() {
+                        if b.protected.handle() == handle {
+                            if b.active_streams.load(Ordering::Acquire) > 0 {
+                                return Err(TtsError::Internal(
+                                    "cannot unload model while music stream is active".into(),
+                                ));
+                            }
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
                 if let Some(b) = binding {
                     match runtime().unload_protected_take(b.protected) {
                         Ok(removed) => {
+                            drop(_init_guard);
                             if let Ok(mut guard) = b.rolling_anchor.lock() {
                                 guard.clear();
                             }
-                            drop(_init_guard);
                             drop((
                                 b.model,
                                 b.runner,
@@ -352,6 +368,7 @@ pub fn unload_model(handle: ModelHandle) -> Result<(), TtsError> {
                                 rolling_anchor: b.rolling_anchor,
                                 thermal: b.thermal,
                                 source: b.source,
+                                active_streams: b.active_streams,
                             });
                             return Err(err);
                         }
@@ -390,6 +407,7 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
         Music {
             model: Arc<dyn LoadedModel>,
             runner: Arc<dyn MusicRunner>,
+            rolling_anchor: Arc<Mutex<RollingAnchorStore>>,
             thermal: Arc<AtomicU8>,
             source: ModelSourceKey,
             removed: Arc<dyn LoadedModel>,
@@ -439,7 +457,16 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                 let mut slot = DEFAULT_MUSIC_SLOT
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                slot.take()
+                if let Some(b) = slot.as_ref() {
+                    if b.active_streams.load(Ordering::Acquire) > 0 {
+                        return Err(TtsError::Internal(
+                            "cannot reset engine while music stream is active".into(),
+                        ));
+                    }
+                    slot.take()
+                } else {
+                    None
+                }
             };
             match music_binding {
                 None => None,
@@ -447,6 +474,7 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                     Ok(removed) => Some(ResetTaken::Music {
                         model: b.model,
                         runner: b.runner,
+                        rolling_anchor: b.rolling_anchor,
                         thermal: b.thermal,
                         source: b.source,
                         removed,
@@ -462,6 +490,7 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
                             rolling_anchor: b.rolling_anchor,
                             thermal: b.thermal,
                             source: b.source,
+                            active_streams: b.active_streams,
                         });
                         return Err(err);
                     }
@@ -469,6 +498,11 @@ pub fn reset_default_engine() -> Result<(), TtsError> {
             }
         }
     };
+    if let Some(ResetTaken::Music { rolling_anchor, .. }) = taken.as_ref() {
+        if let Ok(mut guard) = rolling_anchor.lock() {
+            guard.clear();
+        }
+    }
     if taken.is_some() {
         voice_runtime::observation::Catalog::reset_latest();
     }
@@ -630,6 +664,7 @@ fn init_with_output_and_config(
                     rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
                     thermal,
                     source: key,
+                    active_streams: Arc::new(AtomicUsize::new(0)),
                 });
                 return Ok(());
             }
@@ -717,6 +752,7 @@ fn open_music_stream_internal(
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|b| {
+            let active_stream = ActiveStreamGuard::acquire(&b.active_streams);
             (
                 b.protected.handle(),
                 Arc::clone(&b.runner),
@@ -725,10 +761,11 @@ fn open_music_stream_internal(
                 } else {
                     None
                 },
+                active_stream,
             )
         });
-    let (handle, runner, rolling_anchor) = match music_entry {
-        Some(triple) => triple,
+    let (handle, runner, rolling_anchor, active_stream) = match music_entry {
+        Some(quad) => quad,
         None => {
             let is_tts = DEFAULT_TTS_SLOT
                 .read()
@@ -742,7 +779,10 @@ fn open_music_stream_internal(
         }
     };
     let lease = runtime().acquire_npu_lease(handle)?;
-    MusicStreamHandle::spawn(runner, params, cancel, rolling_anchor, Some(lease))
+    let mut stream =
+        MusicStreamHandle::spawn(runner, params, cancel, rolling_anchor, Some(lease))?;
+    stream.set_active_stream_guard(active_stream);
+    Ok(stream)
 }
 
 fn current_engine() -> Result<DefaultTtsView, TtsError> {
@@ -772,7 +812,7 @@ fn current_engine() -> Result<DefaultTtsView, TtsError> {
 
 pub(crate) fn current_engine_with_stream_guard(
 ) -> Result<(DefaultTtsView, ActiveStreamGuard), TtsError> {
-    DEFAULT_TTS_SLOT
+    if let Some(pair) = DEFAULT_TTS_SLOT
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -785,7 +825,19 @@ pub(crate) fn current_engine_with_stream_guard(
             };
             (view, guard)
         })
-        .ok_or(TtsError::NotInitialized)
+    {
+        return Ok(pair);
+    }
+    if DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return Err(TtsError::InvalidModel(
+            "active model is music, not tts".into(),
+        ));
+    }
+    Err(TtsError::NotInitialized)
 }
 
 /// Inspect discovered hardware profile (used by CLI bench & internal adaptive policy).

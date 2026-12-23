@@ -905,6 +905,7 @@ impl VoxCpm15Pipeline {
                 }
                 let (resident, _reused) = recover_prepared_resident(&ResidentRecoveryCtx {
                     prepared: &self.prepared,
+                    residency_lock: &self.residency_lock,
                     npu_only: self.npu_only,
                     cache_dir: &self.cache_dir,
                     accel_cfg: &self.accel_cfg,
