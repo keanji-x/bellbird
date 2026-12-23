@@ -381,6 +381,14 @@ internal object CustomVoiceBridge {
                         )
                         return@withStreamReadLock null
                     }
+                    if (live.generation != snap.generation) {
+                        earlyError = VoiceOperationResult(
+                            status = EngineBridge.STATUS_ERR_INTERNAL,
+                            errorCode = "BUSY",
+                            errorMessage = "Voice engine changed during operation; please try again",
+                        )
+                        return@withStreamReadLock null
+                    }
                     if (live.htpActive && !requirePermit) {
                         retryForHtp = true
                         return@withStreamReadLock null
