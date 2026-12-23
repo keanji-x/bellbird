@@ -363,7 +363,7 @@ fn neon_and_parallel_helpers_edge_cases_and_exactness() {
     let w2: Vec<f32> = (0..vocab * dim).map(|_| rnd()).collect();
     let mh = MarkovHead::from_bytes(&mk_markov(&w1, &w2, vocab, dim)).unwrap();
     let mut out = vec![0.25f32; vocab];
-    let pool = DsparkWorkerPool::new(3);
+    let pool = OverlappedWorkerPool::new("dspark-cpu", 3);
     mh.add_bias_with_pool(17, &mut out, Some(&pool)).unwrap();
     let w1_ref: Vec<f32> = mh.w1_f16[17 * dim..18 * dim].iter().map(|&h| f16_to_f32(h)).collect();
     for (v, (&got, w2r)) in out.iter().zip(mh.w2_f16.chunks_exact(dim)).enumerate() {
@@ -487,7 +487,7 @@ fn causal_row0_alignment_uses_row0_and_ignores_last_row() {
 #[test]
 fn worker_pool_repeated_dispatch_and_zero_worker_fallback() {
     for extra in [0usize, 3usize] {
-        let pool = DsparkWorkerPool::new(extra);
+        let pool = OverlappedWorkerPool::new("dspark-cpu", extra);
         for iter in 0..200usize {
             let n = (iter % 17) + 1;
             let sums: Vec<std::sync::atomic::AtomicUsize> =
@@ -690,19 +690,20 @@ fn sampling_probs_threshold_prefilter_is_bit_exact_vs_full_sort() {
 
 #[test]
 fn plan_dspark_worker_masks_respects_cluster_safety() {
+    use voice_hal::plan_big_core_worker_masks;
     // SM8750: 2 Prime [6,7] + 6 Perf [0..=5] -> workers 0,1 steer to Prime, worker 2 to Perf.
-    let sm8750_masks = plan_dspark_worker_masks(&[0, 1, 2, 3, 4, 5, 6, 7], &[6, 7], &[0, 1, 2, 3, 4, 5], 3);
+    let sm8750_masks = plan_big_core_worker_masks(&[0, 1, 2, 3, 4, 5, 6, 7], &[6, 7], &[0, 1, 2, 3, 4, 5], 3);
     assert_eq!(sm8750_masks, vec![vec![6, 7], vec![6, 7], vec![0, 1, 2, 3, 4, 5]]);
     assert!(sm8750_masks.iter().all(|m| m.len() >= 2));
 
     // Tri-cluster with single Prime [7]: never pins multiple threads onto one core.
-    let sm8650_masks = plan_dspark_worker_masks(&[2, 3, 4, 5, 6, 7], &[7], &[2, 3, 4, 5, 6], 3);
+    let sm8650_masks = plan_big_core_worker_masks(&[2, 3, 4, 5, 6, 7], &[7], &[2, 3, 4, 5, 6], 3);
     assert_eq!(sm8650_masks, vec![vec![2, 3, 4, 5, 6]; 3]);
 
     // Single-core or empty non_little or 0 workers -> empty masks (no-op).
-    assert!(plan_dspark_worker_masks(&[0], &[0], &[], 3).is_empty());
-    assert!(plan_dspark_worker_masks(&[], &[], &[], 3).is_empty());
-    assert!(plan_dspark_worker_masks(&[0, 1, 2, 3], &[2, 3], &[0, 1], 0).is_empty());
+    assert!(plan_big_core_worker_masks(&[0], &[0], &[], 3).is_empty());
+    assert!(plan_big_core_worker_masks(&[], &[], &[], 3).is_empty());
+    assert!(plan_big_core_worker_masks(&[0, 1, 2, 3], &[2, 3], &[0, 1], 0).is_empty());
 }
 
 #[test]
@@ -711,8 +712,8 @@ fn dispatch_overlapped_runs_concurrently_and_preserves_error_and_panic_safety() 
     use std::time::{Duration, Instant};
 
     // 1. True overlap when workers are active.
-    let pool = DsparkWorkerPool::new(3);
-    if !pool.workers.is_empty() {
+    let pool = OverlappedWorkerPool::new("dspark-cpu", 3);
+    if pool.num_extra_workers() > 0 {
         let worker_started = AtomicBool::new(false);
         let caller_entered = AtomicBool::new(false);
         let overlapped = AtomicBool::new(false);
@@ -774,7 +775,7 @@ fn dispatch_overlapped_runs_concurrently_and_preserves_error_and_panic_safety() 
     }
 
     // 4. Zero-worker fallback enforces strict serial order (skips caller on worker error).
-    let serial_pool = DsparkWorkerPool::new(0);
+    let serial_pool = OverlappedWorkerPool::new("dspark-cpu", 0);
     let err_flag = AtomicBool::new(false);
     let caller_ran = AtomicBool::new(false);
     let skipped: Option<Result<(), TtsError>> = serial_pool.dispatch_overlapped(
@@ -805,7 +806,7 @@ fn dspark_overlapped_matches_serial_oracle_bit_identically_for_all_m() {
     let gdn_out_template: Vec<Vec<f32>> = (0..n_visits)
         .map(|_| (0..GDN_LAYER_ELEMS).map(|_| rnd()).collect())
         .collect();
-    let pool = DsparkWorkerPool::new(3);
+    let pool = OverlappedWorkerPool::new("dspark-cpu", 3);
 
     for m in 1..=DSPARK_BLOCK_SIZE {
         let mut prev_over = init_gdn.clone();

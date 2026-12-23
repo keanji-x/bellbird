@@ -12,6 +12,7 @@ use voice_hal::f16_kernels::{
     gdn_rollback_head_update, markov_add_bias_f16_packed,
     roundtrip_f16_slice as hal_roundtrip_f16_slice,
 };
+use voice_hal::OverlappedWorkerPool;
 use crate::{config::dspark_ctrl_width, invalid, music::SampleParams};
 
 pub const MARKOV_MAGIC: &[u8; 8] = b"ACMK0001";
@@ -45,374 +46,6 @@ pub struct MarkovHead { vocab: usize, dim: usize, w1_f16: Vec<u16>, w2_f16: Vec<
 #[inline]
 fn is_f16_finite(bits: u16) -> bool { (bits & 0x7C00) != 0x7C00 }
 
-struct DispatchState {
-    /// Non-null only during an active `dispatch()` call; cleared under lock before returning.
-    job: Option<(*const (dyn Fn(usize) + Sync + 'static), usize)>,
-    generation: u64,
-    shutdown: bool,
-    active_workers: usize,
-}
-
-// Safety: `job` is only dereferenced by workers that observed it under `PoolInner::state`
-// and incremented `active_workers`. `dispatch()` clears `job` and waits until
-// `active_workers == 0` under the same mutex before returning, so the pointed-to closure
-// (and every reference it captures) always outlives worker execution.
-unsafe impl Send for DispatchState {}
-
-struct PoolInner {
-    state: std::sync::Mutex<DispatchState>,
-    work_cv: std::sync::Condvar,
-    done_cv: std::sync::Condvar,
-    next_idx: std::sync::atomic::AtomicUsize,
-    aborted: std::sync::atomic::AtomicBool,
-    panicked: std::sync::atomic::AtomicBool,
-}
-
-/// Plan fail-safe per-worker CPU affinity masks for `DsparkWorkerPool`.
-///
-/// Never pins threads to a single core: every returned mask contains at least 2 cores.
-/// Returns an empty list when no multi-core cluster mask is safely available.
-#[cfg(any(test, all(target_os = "android", target_arch = "aarch64")))]
-pub(crate) fn plan_dspark_worker_masks(
-    non_little: &[usize],
-    prime: &[usize],
-    perf: &[usize],
-    extra_workers: usize,
-) -> Vec<Vec<usize>> {
-    if extra_workers == 0 || non_little.len() < 2 {
-        return Vec::new();
-    }
-    let use_prime = prime.len() >= 2 && prime.len() < non_little.len();
-    let perf_mask: &[usize] = if perf.len() >= 2 { perf } else { non_little };
-    let mut masks = Vec::with_capacity(extra_workers);
-    for idx in 0..extra_workers {
-        if use_prime && idx < 2 {
-            masks.push(prime.to_vec());
-        } else {
-            masks.push(perf_mask.to_vec());
-        }
-    }
-    masks
-}
-
-#[cfg(all(target_os = "android", target_arch = "aarch64"))]
-fn discover_dspark_worker_masks(extra_workers: usize) -> Vec<Vec<usize>> {
-    if extra_workers == 0 {
-        return Vec::new();
-    }
-    let profile = voice_hal::DeviceProfile::probe();
-    // Require genuine multi-cluster cpufreq discovery before applying any affinity hint.
-    let has_measured_prime = profile
-        .clusters
-        .iter()
-        .any(|c| c.kind == voice_hal::ClusterKind::Prime && c.max_freq_khz > 0);
-    if !has_measured_prime {
-        return Vec::new();
-    }
-    let allowed = voice_hal::DeviceProfile::live_allowed_cpus();
-    let non_little = profile.cooperative_mask_with_allowed(false, &allowed);
-    if non_little.len() < 2 {
-        return Vec::new();
-    }
-    let prime_raw = profile.prime_cores();
-    let prime: Vec<usize> = non_little
-        .iter()
-        .copied()
-        .filter(|c| prime_raw.contains(c))
-        .collect();
-    let perf_raw = profile.steady_perf_cores();
-    let perf: Vec<usize> = non_little
-        .iter()
-        .copied()
-        .filter(|c| perf_raw.contains(c))
-        .collect();
-    plan_dspark_worker_masks(&non_little, &prime, &perf, extra_workers)
-}
-
-#[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
-fn discover_dspark_worker_masks(_extra_workers: usize) -> Vec<Vec<usize>> {
-    Vec::new()
-}
-
-/// Generation-scoped persistent CPU worker pool avoiding per-round `pthread_create` overhead.
-pub(crate) struct DsparkWorkerPool {
-    dispatch_mu: std::sync::Mutex<()>,
-    inner: std::sync::Arc<PoolInner>,
-    workers: Vec<std::thread::JoinHandle<()>>,
-}
-
-impl DsparkWorkerPool {
-    /// Spawn up to `extra_workers` persistent threads named `"dspark-cpu"`.
-    /// Thread creation failures (e.g. `RLIMIT_NPROC`/OOM) degrade gracefully to fewer/0 workers.
-    pub(crate) fn new(extra_workers: usize) -> Self {
-        let inner = std::sync::Arc::new(PoolInner {
-            state: std::sync::Mutex::new(DispatchState {
-                job: None,
-                generation: 0,
-                shutdown: false,
-                active_workers: 0,
-            }),
-            work_cv: std::sync::Condvar::new(),
-            done_cv: std::sync::Condvar::new(),
-            next_idx: std::sync::atomic::AtomicUsize::new(0),
-            aborted: std::sync::atomic::AtomicBool::new(false),
-            panicked: std::sync::atomic::AtomicBool::new(false),
-        });
-        let masks = discover_dspark_worker_masks(extra_workers);
-        let mut workers = Vec::with_capacity(extra_workers);
-        for worker_idx in 0..extra_workers {
-            let shared = std::sync::Arc::clone(&inner);
-            let mask = masks.get(worker_idx).cloned();
-            match std::thread::Builder::new()
-                .name("dspark-cpu".to_string())
-                .spawn(move || {
-                    if let Some(ref core_mask) = mask {
-                        // Fail-safe affinity hint: silently fall back to OS default scheduling.
-                        let _ = voice_hal::pin_current_thread_to_mask(core_mask);
-                    }
-                    Self::worker_loop(shared);
-                })
-            {
-                Ok(handle) => workers.push(handle),
-                Err(_) => break,
-            }
-        }
-        Self {
-            dispatch_mu: std::sync::Mutex::new(()),
-            inner,
-            workers,
-        }
-    }
-
-    fn worker_loop(inner: std::sync::Arc<PoolInner>) {
-        struct ActiveGuard<'a>(&'a PoolInner);
-        impl Drop for ActiveGuard<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_workers -= 1;
-                if st.active_workers == 0 {
-                    self.0.done_cv.notify_all();
-                }
-            }
-        }
-        let mut seen_gen = 0u64;
-        loop {
-            let (job_ptr, total) = {
-                let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if st.shutdown {
-                        return;
-                    }
-                    if st.generation != seen_gen {
-                        if let Some((ptr, total)) = st.job {
-                            seen_gen = st.generation;
-                            st.active_workers += 1;
-                            break (ptr, total);
-                        }
-                    }
-                    st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            let _active_guard = ActiveGuard(&inner);
-            let f_ref: &(dyn Fn(usize) + Sync) = unsafe { &*job_ptr };
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-                if inner.aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                let idx = inner.next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= total {
-                    break;
-                }
-                f_ref(idx);
-            }));
-            if res.is_err() {
-                inner.aborted.store(true, std::sync::atomic::Ordering::Release);
-                inner.panicked.store(true, std::sync::atomic::Ordering::Release);
-            }
-        }
-    }
-
-    /// Execute `f(0..total_items)` across the calling thread and persistent workers.
-    /// Blocks until every participating worker exits `f` before returning (including on panic).
-    pub(crate) fn dispatch(&self, total_items: usize, f: &(dyn Fn(usize) + Sync)) {
-        if total_items == 0 {
-            return;
-        }
-        if self.workers.is_empty() || total_items == 1 {
-            for idx in 0..total_items {
-                f(idx);
-            }
-            return;
-        }
-        let _dispatch_guard = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let f_raw: *const (dyn Fn(usize) + Sync) = f;
-        // Safety: `_join_guard` clears `st.job` and waits for `active_workers == 0`
-        // before `dispatch()` returns (normal or unwinding).
-        let f_static: *const (dyn Fn(usize) + Sync + 'static) =
-            unsafe { std::mem::transmute(f_raw) };
-
-        self.inner.next_idx.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.inner.aborted.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.inner.panicked.store(false, std::sync::atomic::Ordering::Relaxed);
-
-        {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.job = Some((f_static, total_items));
-            st.generation = st.generation.wrapping_add(1);
-            self.inner.work_cv.notify_all();
-        }
-
-        struct JoinGuard<'a>(&'a PoolInner);
-        impl Drop for JoinGuard<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.job = None;
-                while st.active_workers > 0 {
-                    st = self.0.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-        }
-        let _join_guard = JoinGuard(&self.inner);
-
-        let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-            if self.inner.aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-            let idx = self.inner.next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if idx >= total_items {
-                break;
-            }
-            f(idx);
-        }));
-        if caller_res.is_err() {
-            self.inner.aborted.store(true, std::sync::atomic::Ordering::Release);
-            self.inner.panicked.store(true, std::sync::atomic::Ordering::Release);
-        }
-
-        drop(_join_guard);
-
-        if let Err(payload) = caller_res {
-            std::panic::resume_unwind(payload);
-        }
-        if self.inner.panicked.load(std::sync::atomic::Ordering::Acquire) {
-            panic!("DsparkWorkerPool worker panicked during dispatch");
-        }
-    }
-
-    /// Execute `f(0..total_items)` on persistent workers concurrently with `caller_task()` on
-    /// the calling thread (e.g. CPU GDN rollback overlapped with NPU `dspark_append`).
-    ///
-    /// - When no workers are available, runs `f` inline first and skips `caller_task()` if
-    ///   `has_worker_error()` becomes true (matching strict serial order).
-    /// - When workers are active, runs `caller_task()` concurrently; if `caller_task()` returns
-    ///   `Ok`, the caller helps drain remaining items; if it returns `Err` or panics, workers
-    ///   abort early.
-    /// - Always waits for every active worker to exit `f` before returning or unwinding.
-    pub(crate) fn dispatch_overlapped<R, E>(
-        &self,
-        total_items: usize,
-        f: &(dyn Fn(usize) + Sync),
-        has_worker_error: &(dyn Fn() -> bool + Sync),
-        caller_task: impl FnOnce() -> Result<R, E>,
-    ) -> Option<Result<R, E>> {
-        if total_items == 0 {
-            return Some(caller_task());
-        }
-        if self.workers.is_empty() {
-            for idx in 0..total_items {
-                if has_worker_error() {
-                    return None;
-                }
-                f(idx);
-            }
-            if has_worker_error() {
-                return None;
-            }
-            return Some(caller_task());
-        }
-        let _dispatch_guard = self.dispatch_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let f_raw: *const (dyn Fn(usize) + Sync) = f;
-        // Safety: `_join_guard` clears `st.job` and waits for `active_workers == 0`
-        // before `dispatch_overlapped()` returns (normal or unwinding).
-        let f_static: *const (dyn Fn(usize) + Sync + 'static) =
-            unsafe { std::mem::transmute(f_raw) };
-
-        self.inner.next_idx.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.inner.aborted.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.inner.panicked.store(false, std::sync::atomic::Ordering::Relaxed);
-
-        {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.job = Some((f_static, total_items));
-            st.generation = st.generation.wrapping_add(1);
-            self.inner.work_cv.notify_all();
-        }
-
-        struct JoinGuard<'a>(&'a PoolInner);
-        impl Drop for JoinGuard<'_> {
-            fn drop(&mut self) {
-                let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.job = None;
-                while st.active_workers > 0 {
-                    st = self.0.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
-            }
-        }
-        let _join_guard = JoinGuard(&self.inner);
-
-        let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(caller_task));
-        let help_res = match &caller_res {
-            Ok(Ok(_)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-                if self.inner.aborted.load(std::sync::atomic::Ordering::Relaxed) || has_worker_error() {
-                    break;
-                }
-                let idx = self.inner.next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= total_items {
-                    break;
-                }
-                f(idx);
-            })),
-            Ok(Err(_)) | Err(_) => {
-                self.inner.aborted.store(true, std::sync::atomic::Ordering::Release);
-                Ok(())
-            }
-        };
-        if help_res.is_err() {
-            self.inner.aborted.store(true, std::sync::atomic::Ordering::Release);
-            self.inner.panicked.store(true, std::sync::atomic::Ordering::Release);
-        }
-
-        drop(_join_guard);
-
-        match caller_res {
-            Err(payload) => std::panic::resume_unwind(payload),
-            Ok(res) => {
-                if let Err(payload) = help_res {
-                    std::panic::resume_unwind(payload);
-                }
-                if self.inner.panicked.load(std::sync::atomic::Ordering::Acquire) {
-                    panic!("DsparkWorkerPool worker panicked during dispatch");
-                }
-                Some(res)
-            }
-        }
-    }
-}
-
-impl Drop for DsparkWorkerPool {
-    fn drop(&mut self) {
-        {
-            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.job = None;
-            st.shutdown = true;
-            self.inner.work_cv.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
-    }
-}
-
 #[inline]
 fn roundtrip_f16_slice(vals: &mut [f32]) -> Result<(), TtsError> {
     if hal_roundtrip_f16_slice(vals) {
@@ -443,7 +76,7 @@ pub(crate) fn roundtrip_f16_vec(vals: &mut [f32]) -> Result<(), TtsError> {
 pub(crate) fn copy_roundtrip_f16_parallel(
     src: &[Vec<f32>],
     dst: &mut [Vec<f32>],
-    pool: Option<&DsparkWorkerPool>,
+    pool: Option<&OverlappedWorkerPool>,
 ) -> Result<(), TtsError> {
     if src.len() != dst.len() {
         return Err(invalid("copy_roundtrip_f16_parallel count mismatch"));
@@ -477,7 +110,7 @@ pub(crate) fn copy_roundtrip_f16_parallel(
 fn copy_roundtrip_f16_overlapped<R, E>(
     src: &[Vec<f32>],
     dst: &mut [Vec<f32>],
-    pool: &DsparkWorkerPool,
+    pool: &OverlappedWorkerPool,
     caller_task: impl FnOnce() -> Result<R, E>,
 ) -> (Result<(), TtsError>, Option<Result<R, E>>) {
     if src.len() != dst.len() {
@@ -531,7 +164,7 @@ fn ensure_finite(label: &str, vals: &[f32]) -> Result<(), TtsError> {
 fn ensure_all_finite_parallel(
     label: &str,
     slices: &[Vec<f32>],
-    pool: Option<&DsparkWorkerPool>,
+    pool: Option<&OverlappedWorkerPool>,
 ) -> Result<(), TtsError> {
     let Some(pool) = pool.filter(|_| slices.len() > 1 && slices.first().is_some_and(|v| v.len() >= 65_536)) else {
         for s in slices { ensure_finite(label, s)?; }
@@ -598,7 +231,7 @@ impl MarkovHead {
         &self,
         prev_token: usize,
         out: &mut [f32],
-        pool: Option<&DsparkWorkerPool>,
+        pool: Option<&OverlappedWorkerPool>,
     ) -> Result<(), TtsError> {
         if prev_token >= self.vocab || out.len() != self.vocab {
             return Err(invalid(format!("Markov add_bias mismatch: prev_token={prev_token}, out_len={}, vocab={}", out.len(), self.vocab)));
@@ -751,7 +384,7 @@ pub(crate) fn rollback_gdn_states_parallel(
     gdn_layers: usize,
     gdn_scratch: &mut [Vec<f32>],
     validate_inputs: bool,
-    pool: Option<&DsparkWorkerPool>,
+    pool: Option<&OverlappedWorkerPool>,
 ) -> Result<(), TtsError> {
     let n = prev_gdn.len();
     if n != gdn_traces.len() || n != gdn_scratch.len() {
@@ -797,7 +430,7 @@ fn rollback_gdn_states_overlapped<R, E>(
     gdn_layers: usize,
     gdn_scratch: &mut [Vec<f32>],
     validate_inputs: bool,
-    pool: &DsparkWorkerPool,
+    pool: &OverlappedWorkerPool,
     caller_task: impl FnOnce() -> Result<R, E>,
 ) -> (Result<(), TtsError>, Option<Result<R, E>>) {
     let n = prev_gdn.len();
@@ -1045,7 +678,7 @@ pub struct DsparkSession {
     order_scratch: Vec<usize>,
     block_toks: Vec<usize>,
     draft_hist: Vec<usize>,
-    pool: DsparkWorkerPool,
+    pool: OverlappedWorkerPool,
 }
 
 impl DsparkSession {
@@ -1111,7 +744,7 @@ impl DsparkSession {
             order_scratch: Vec::with_capacity(v + 2),
             block_toks: Vec::with_capacity(b),
             draft_hist: Vec::with_capacity(max_tokens + b),
-            pool: DsparkWorkerPool::new(3),
+            pool: OverlappedWorkerPool::new("dspark-cpu", 3),
         })
     }
 
@@ -1357,6 +990,7 @@ pub fn generate_dspark_in_memory_with_override(
 }
 
 pub mod flash;
+pub mod prefix_cache;
 
 #[cfg(test)]
 mod tests;
