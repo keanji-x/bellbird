@@ -819,6 +819,92 @@ class ObservabilityPr1Test {
         }
     }
 
+    @Test fun traceCachePublishesTimeoutOverEarlierInvalidAndAllowsImmediateRescheduleInListener() {
+        NativeCrashTraceCache.resetForTest()
+        val unblock = CountDownLatch(1)
+        val secondDone = CountDownLatch(1)
+        var unsub: (() -> Unit)? = null
+        try {
+            val invalidCand = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11, match = ExitMatch.EXACT),
+                pid = 910,
+                uid = 10001,
+                processName = "io.bellbird.tts",
+                timestampMs = 92_000L,
+                summaryBytes = null,
+                openTrace = { ByteArrayInputStream(byteArrayOf(0xFF.toByte(), 0xFF.toByte())) },
+            )
+            val blockingStream = object : InputStream() {
+                override fun read(): Int {
+                    unblock.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    unblock.await(5, TimeUnit.SECONDS)
+                    return -1
+                }
+            }
+            val hungCand = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11, match = ExitMatch.SAME_VERSION),
+                pid = 911,
+                uid = 10001,
+                processName = "io.bellbird.tts",
+                timestampMs = 91_500L,
+                summaryBytes = null,
+                openTrace = { blockingStream },
+            )
+            val firstList = listOf(invalidCand, hungCand)
+            val firstKey = NativeCrashTraceCache.computeCacheKey(firstList, expectedBootId = 70L)
+
+            val validTombstone = buildSyntheticTombstone(
+                tid = 9L,
+                signal = 11,
+                siCode = 1,
+                hasFaultAddr = true,
+                faultAddr = 0x20L,
+                abortMsg = null,
+                threads = listOf(9L to listOf(frameBytes(0x200L, "/vendor/lib64/libLiteRtCompilerPlugin_MediaTek.so"))),
+            )
+            val followUpCand = RawExitCandidate(
+                entry = ExitHistoryEntry(Exit.CRASH_NATIVE, 5, 11, match = ExitMatch.EXACT),
+                pid = 912,
+                uid = 10001,
+                processName = "io.bellbird.tts",
+                timestampMs = 93_000L,
+                summaryBytes = null,
+                openTrace = { ByteArrayInputStream(validTombstone) },
+            )
+            val followUpKey = NativeCrashTraceCache.computeCacheKey(listOf(followUpCand), expectedBootId = 71L)
+
+            val rescheduled = AtomicBoolean(false)
+            unsub = NativeCrashTraceCache.addListener {
+                if (NativeCrashTraceCache.current(firstKey)?.state == NativeTraceState.TIMEOUT &&
+                    rescheduled.compareAndSet(false, true)
+                ) {
+                    // Immediate reschedule inside listener MUST NOT be dropped by inFlight.
+                    NativeCrashTraceCache.scheduleParseIfNeeded(
+                        listOf(followUpCand),
+                        expectedBootId = 71L,
+                        totalBudgetMs = 500L,
+                    )
+                } else if (NativeCrashTraceCache.current(followUpKey)?.state == NativeTraceState.AVAILABLE) {
+                    secondDone.countDown()
+                }
+            }
+            NativeCrashTraceCache.scheduleParseIfNeeded(
+                firstList,
+                expectedBootId = 70L,
+                totalBudgetMs = 80L,
+            )
+            assertTrue("immediate listener reschedule must complete after TIMEOUT", secondDone.await(2, TimeUnit.SECONDS))
+            assertEquals(NativeTraceState.AVAILABLE, NativeCrashTraceCache.current(followUpKey)?.state)
+        } finally {
+            unsub?.invoke()
+            unblock.countDown()
+            NativeCrashTraceCache.resetForTest()
+        }
+    }
+
     @Test fun resolveNativeTraceStateChecksSdkBeforeCachedNoTrace() {
         assertEquals(NativeTraceState.UNSUPPORTED, resolveNativeTraceState(30, null))
         assertEquals(

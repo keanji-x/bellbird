@@ -428,6 +428,7 @@ internal object NativeCrashTraceCache {
         lastCacheKey = key
         val deadlineNanos = System.nanoTime() + totalBudgetMs * 1_000_000L
         coordinator.execute {
+            var published = false
             try {
                 var best: NativeCrashSummary? = null
                 var openedCount = 0
@@ -435,7 +436,7 @@ internal object NativeCrashTraceCache {
                     if (openedCount >= maxTracesWithStream) break
                     val remainingBeforeOpen = (deadlineNanos - System.nanoTime()) / 1_000_000L
                     if (remainingBeforeOpen <= 0L) {
-                        if (best == null) {
+                        if (best == null || best.state != NativeTraceState.AVAILABLE) {
                             best = NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
                         }
                         break
@@ -448,7 +449,7 @@ internal object NativeCrashTraceCache {
                     // Include blocking open, read(), parse(), and close() under one independent deadline.
                     val outcome = runCandidateBounded(cand, deadlineNanos)
                     if (outcome.timedOut) {
-                        if (best == null) {
+                        if (best == null || best.state != NativeTraceState.AVAILABLE) {
                             best = outcome.summary
                                 ?: NativeCrashSummary(NativeTraceState.TIMEOUT, match = cand.entry.match)
                         }
@@ -471,9 +472,12 @@ internal object NativeCrashTraceCache {
                     }
                 }
                 cachedSummary.set(key to (best ?: NativeCrashSummary(NativeTraceState.NO_TRACE)))
-                notifyListeners()
+                published = true
             } finally {
                 inFlight.set(false)
+            }
+            if (published) {
+                notifyListeners()
             }
         }
     }
