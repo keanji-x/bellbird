@@ -68,40 +68,17 @@ internal object CustomVoiceBridge {
         }
         val cleanLang = languageTag?.trim()?.takeIf { it.isNotEmpty() }
         val outStatus = IntArray(1)
-        var unsupported = false
-        var notLoaded = false
-        val rawJson = runAdmittedVoiceOp {
-            EngineBridge.withStreamReadLock {
-                if (!EngineBridge.nativeLoaded) {
-                    notLoaded = true
-                    null
-                } else if (!EngineBridge.nativeSupportsVoiceCloning()) {
-                    unsupported = true
-                    null
-                } else {
-                    EngineBridge.nativeCreateVoiceFromPcm(
-                        displayName = cleanName,
-                        pcm = pcm,
-                        sampleRate = sampleRate,
-                        languageTag = cleanLang,
-                        cancelTokenPtr = cancelTokenPtr,
-                        outStatus = outStatus,
-                    )
-                }
-            }
-        }
-        if (notLoaded) {
-            return VoiceOperationResult(
-                status = EngineBridge.STATUS_ERR_NOT_INIT,
-                errorCode = "NOT_INITIALIZED",
-                errorMessage = EngineBridge.currentInitError() ?: "Voice engine is not initialized",
-            )
-        }
-        if (unsupported) {
-            return VoiceOperationResult(
-                status = EngineBridge.STATUS_ERR_INVALID_MODEL,
-                errorCode = "UNSUPPORTED",
-                errorMessage = "Active model does not include the voice-cloning audio encoder",
+        val rawJson = withCustomVoiceNativeAdmission(
+            capability = CapabilityRequirement.VOICE_CLONING,
+            unsupportedMessage = "Active model does not include the voice-cloning audio encoder",
+        ) {
+            EngineBridge.nativeCreateVoiceFromPcm(
+                displayName = cleanName,
+                pcm = pcm,
+                sampleRate = sampleRate,
+                languageTag = cleanLang,
+                cancelTokenPtr = cancelTokenPtr,
+                outStatus = outStatus,
             )
         }
         return rawJson.fold(
@@ -149,39 +126,16 @@ internal object CustomVoiceBridge {
         }
         val cleanLang = languageTag?.trim()?.takeIf { it.isNotEmpty() }
         val outStatus = IntArray(1)
-        var unsupported = false
-        var notLoaded = false
-        val rawJson = runAdmittedVoiceOp {
-            EngineBridge.withStreamReadLock {
-                if (!EngineBridge.nativeLoaded) {
-                    notLoaded = true
-                    null
-                } else if (!EngineBridge.nativeSupportsStyleControl() || !EngineBridge.nativeSupportsVoiceCloning()) {
-                    unsupported = true
-                    null
-                } else {
-                    EngineBridge.nativeCreateVoiceFromStyle(
-                        displayName = cleanName,
-                        controlPrompt = cleanPrompt,
-                        languageTag = cleanLang,
-                        cancelTokenPtr = cancelTokenPtr,
-                        outStatus = outStatus,
-                    )
-                }
-            }
-        }
-        if (notLoaded) {
-            return VoiceOperationResult(
-                status = EngineBridge.STATUS_ERR_NOT_INIT,
-                errorCode = "NOT_INITIALIZED",
-                errorMessage = EngineBridge.currentInitError() ?: "Voice engine is not initialized",
-            )
-        }
-        if (unsupported) {
-            return VoiceOperationResult(
-                status = EngineBridge.STATUS_ERR_INVALID_MODEL,
-                errorCode = "UNSUPPORTED",
-                errorMessage = "Active model does not support voice design anchors",
+        val rawJson = withCustomVoiceNativeAdmission(
+            capability = CapabilityRequirement.STYLE_AND_VOICE_CLONING,
+            unsupportedMessage = "Active model does not support voice design anchors",
+        ) {
+            EngineBridge.nativeCreateVoiceFromStyle(
+                displayName = cleanName,
+                controlPrompt = cleanPrompt,
+                languageTag = cleanLang,
+                cancelTokenPtr = cancelTokenPtr,
+                outStatus = outStatus,
             )
         }
         return rawJson.fold(
@@ -333,38 +287,15 @@ internal object CustomVoiceBridge {
         }
         val cleanName = displayNameOverride?.trim()?.takeIf { it.isNotEmpty() }
         val outStatus = IntArray(1)
-        var unsupported = false
-        var notLoaded = false
-        val rawJson = runAdmittedVoiceOp {
-            EngineBridge.withStreamReadLock {
-                if (!EngineBridge.nativeLoaded) {
-                    notLoaded = true
-                    null
-                } else if (!EngineBridge.nativeSupportsVoiceCloning()) {
-                    unsupported = true
-                    null
-                } else {
-                    EngineBridge.nativeImportAnchorWav(
-                        wavBytes = wavBytes,
-                        displayName = cleanName,
-                        cancelTokenPtr = cancelTokenPtr,
-                        outStatus = outStatus,
-                    )
-                }
-            }
-        }
-        if (notLoaded) {
-            return VoiceOperationResult(
-                status = EngineBridge.STATUS_ERR_NOT_INIT,
-                errorCode = "NOT_INITIALIZED",
-                errorMessage = EngineBridge.currentInitError() ?: "Voice engine is not initialized",
-            )
-        }
-        if (unsupported) {
-            return VoiceOperationResult(
-                status = EngineBridge.STATUS_ERR_INVALID_MODEL,
-                errorCode = "UNSUPPORTED",
-                errorMessage = "Active model does not support external voice anchors",
+        val rawJson = withCustomVoiceNativeAdmission(
+            capability = CapabilityRequirement.VOICE_CLONING,
+            unsupportedMessage = "Active model does not support external voice anchors",
+        ) {
+            EngineBridge.nativeImportAnchorWav(
+                wavBytes = wavBytes,
+                displayName = cleanName,
+                cancelTokenPtr = cancelTokenPtr,
+                outStatus = outStatus,
             )
         }
         return rawJson.fold(
@@ -407,36 +338,114 @@ internal object CustomVoiceBridge {
         ): VoiceOperationResult = if (error != null) onFailure(error) else onSuccess(value)
     }
 
-    private fun runAdmittedVoiceOp(block: () -> String?): AdmittedResult {
-        var timedOut = false
-        var executed = false
-        val value = PlaybackAdmission.npu.withPermit(
-            enabled = EngineBridge.isHtpActiveIfInitialized(),
-            cancelled = { Thread.currentThread().isInterrupted },
-            onTimeout = { timedOut = true },
-        ) {
-            executed = true
-            block()
+    private const val MAX_ADMISSION_ATTEMPTS = 3
+
+    private enum class CapabilityRequirement {
+        VOICE_CLONING,
+        STYLE_AND_VOICE_CLONING,
+    }
+
+    private fun withCustomVoiceNativeAdmission(
+        capability: CapabilityRequirement,
+        unsupportedMessage: String,
+        nativeCall: () -> String?,
+    ): AdmittedResult {
+        repeat(MAX_ADMISSION_ATTEMPTS) {
+            val snap = EngineBridge.currentSnapshot()
+                ?: return AdmittedResult(
+                    error = VoiceOperationResult(
+                        status = EngineBridge.STATUS_ERR_NOT_INIT,
+                        errorCode = "NOT_INITIALIZED",
+                        errorMessage = EngineBridge.currentInitError() ?: "Voice engine is not initialized",
+                    ),
+                    value = null,
+                )
+            val requirePermit = snap.htpActive
+            var timedOut = false
+            var executed = false
+            var retryForHtp = false
+            var earlyError: VoiceOperationResult? = null
+            val value = PlaybackAdmission.npu.withPermit(
+                enabled = requirePermit,
+                cancelled = { Thread.currentThread().isInterrupted },
+                onTimeout = { timedOut = true },
+            ) {
+                executed = true
+                EngineBridge.withStreamReadLock {
+                    val live = EngineBridge.currentSnapshot()
+                    if (!EngineBridge.nativeLoaded || live == null) {
+                        earlyError = VoiceOperationResult(
+                            status = EngineBridge.STATUS_ERR_NOT_INIT,
+                            errorCode = "NOT_INITIALIZED",
+                            errorMessage = EngineBridge.currentInitError() ?: "Voice engine is not initialized",
+                        )
+                        return@withStreamReadLock null
+                    }
+                    if (live.htpActive && !requirePermit) {
+                        retryForHtp = true
+                        return@withStreamReadLock null
+                    }
+                    val hasCap = when (capability) {
+                        CapabilityRequirement.VOICE_CLONING ->
+                            !live.isMusic &&
+                                live.supportsVoiceCloning &&
+                                EngineBridge.nativeSupportsVoiceCloning()
+                        CapabilityRequirement.STYLE_AND_VOICE_CLONING ->
+                            !live.isMusic &&
+                                live.supportsStyleControl &&
+                                live.supportsVoiceCloning &&
+                                EngineBridge.nativeSupportsStyleControl() &&
+                                EngineBridge.nativeSupportsVoiceCloning()
+                    }
+                    if (!hasCap) {
+                        earlyError = VoiceOperationResult(
+                            status = EngineBridge.STATUS_ERR_INVALID_MODEL,
+                            errorCode = "UNSUPPORTED",
+                            errorMessage = unsupportedMessage,
+                        )
+                        return@withStreamReadLock null
+                    }
+                    nativeCall()
+                }
+            }
+            if (retryForHtp) {
+                return@repeat
+            }
+            if (!executed) {
+                return if (timedOut) {
+                    AdmittedResult(
+                        error = VoiceOperationResult(
+                            status = EngineBridge.STATUS_ERR_INTERNAL,
+                            errorCode = "BUSY",
+                            errorMessage = "Voice engine is busy; please try again",
+                        ),
+                        value = null,
+                    )
+                } else {
+                    AdmittedResult(
+                        error = VoiceOperationResult(
+                            status = EngineBridge.STATUS_ERR_CANCELLED,
+                            errorCode = "CANCELLED",
+                            errorMessage = "Operation cancelled",
+                        ),
+                        value = null,
+                    )
+                }
+            }
+            val err = earlyError
+            if (err != null) {
+                return AdmittedResult(error = err, value = null)
+            }
+            return AdmittedResult(error = null, value = value)
         }
-        return when {
-            executed -> AdmittedResult(error = null, value = value)
-            timedOut -> AdmittedResult(
-                error = VoiceOperationResult(
-                    status = EngineBridge.STATUS_ERR_INTERNAL,
-                    errorCode = "BUSY",
-                    errorMessage = "Voice engine is busy; please try again",
-                ),
-                value = null,
-            )
-            else -> AdmittedResult(
-                error = VoiceOperationResult(
-                    status = EngineBridge.STATUS_ERR_CANCELLED,
-                    errorCode = "CANCELLED",
-                    errorMessage = "Operation cancelled",
-                ),
-                value = null,
-            )
-        }
+        return AdmittedResult(
+            error = VoiceOperationResult(
+                status = EngineBridge.STATUS_ERR_INTERNAL,
+                errorCode = "BUSY",
+                errorMessage = "Voice engine changed during operation; please try again",
+            ),
+            value = null,
+        )
     }
 
     private fun finishJsonOperation(

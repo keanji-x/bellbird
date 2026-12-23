@@ -803,18 +803,30 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     (void)clazz;
     if (!j_voice_id) {
         write_status(env, j_out_status, VOICE_ERR_INVALID_ARG);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     char* voice_id = jstring_to_utf8(env, j_voice_id);
-    if (!voice_id || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env) || !voice_id) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         free(voice_id);
         write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     uint8_t* tmp = (uint8_t*)malloc(BELLBIRD_MAX_ANCHOR_WAV_BYTES);
     if (!tmp) {
         free(voice_id);
         write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     size_t out_len = 0;
@@ -838,14 +850,29 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
         return NULL;
     }
     jbyteArray out_arr = (*env)->NewByteArray(env, (jsize)out_len);
-    if (!out_arr || (*env)->ExceptionCheck(env)) {
+    if ((*env)->ExceptionCheck(env) || !out_arr) {
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        if (out_arr) {
+            (*env)->DeleteLocalRef(env, out_arr);
+        }
         free(tmp);
         write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     (*env)->SetByteArrayRegion(env, out_arr, 0, (jsize)out_len, (const jbyte*)tmp);
     free(tmp);
     if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        (*env)->DeleteLocalRef(env, out_arr);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
         return NULL;
     }
     return out_arr;

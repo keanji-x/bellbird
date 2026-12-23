@@ -397,7 +397,9 @@ impl LoadedModel for VoxCpm15Pipeline {
     fn park_npu(&self) -> Result<(), TtsError> {
         let old = {
             let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
-            take_resident_if_idle(&self.prepared, &self.residency)?
+            let old = take_resident_if_idle(&self.prepared, &self.residency)?;
+            self.residency_epoch.fetch_add(1, Ordering::AcqRel);
+            old
         };
         // Drop `PreparedVox` strictly outside `residency_lock` and the `prepared` write lock so
         // all ABI v3 `AccelSubgraphHandle`s close (`voice_accel_close_v3`) and release HTP VTCM/ION/KV
@@ -407,7 +409,7 @@ impl LoadedModel for VoxCpm15Pipeline {
     }
 
     fn activate_npu(&self) -> Result<(), TtsError> {
-        {
+        let epoch = {
             let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
             let slot = self.prepared.read().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {
@@ -415,7 +417,8 @@ impl LoadedModel for VoxCpm15Pipeline {
                     .store(ResidencyState::Active as u8, Ordering::Release);
                 return Ok(());
             }
-        }
+            self.residency_epoch.load(Ordering::Acquire)
+        };
         let fresh_bundle = if self.load_stats.dims.is_v2 {
             resolve_voxcpm_accel_bundle_with_publish(
                 &self.profile,
@@ -444,10 +447,14 @@ impl LoadedModel for VoxCpm15Pipeline {
                 )
             },
         )?;
+        let mut parked_during_activate = false;
         let discarded = {
             let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
-            if slot.is_some() {
+            if self.residency_epoch.load(Ordering::Acquire) != epoch {
+                parked_during_activate = true;
+                Some(fresh)
+            } else if slot.is_some() {
                 self.residency
                     .store(ResidencyState::Active as u8, Ordering::Release);
                 Some(fresh)
@@ -460,6 +467,11 @@ impl LoadedModel for VoxCpm15Pipeline {
         };
         // Drop any losing `PreparedVox` strictly outside `residency_lock` and the `prepared` lock.
         drop(discarded);
+        if parked_during_activate {
+            return Err(TtsError::Internal(
+                "engine parked concurrently during activate_npu".into(),
+            ));
+        }
         Ok(())
     }
 

@@ -14,7 +14,7 @@ mod vocoder_worker;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -81,6 +81,7 @@ pub struct VoxCpm15Pipeline {
     repack_bytes: u64,
     prepared: Arc<std::sync::RwLock<Option<Arc<PreparedVox>>>>,
     residency: AtomicU8,
+    residency_epoch: AtomicU64,
     residency_lock: Arc<std::sync::Mutex<()>>,
     npu_only: bool,
     cache_dir: PathBuf,
@@ -262,6 +263,7 @@ impl VoxCpm15Pipeline {
             repack_bytes,
             prepared: Arc::new(std::sync::RwLock::new(Some(Arc::new(prepared)))),
             residency: AtomicU8::new(ResidencyState::Active as u8),
+            residency_epoch: AtomicU64::new(0),
             residency_lock: Arc::new(std::sync::Mutex::new(())),
             npu_only,
             cache_dir: cache_dir.to_path_buf(),
