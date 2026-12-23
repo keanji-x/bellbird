@@ -37,22 +37,41 @@ String? _loadedFontFamily;
 
 Future<void> _ensureProportionalFont() async {
   if (_loadedFontFamily != null) return;
-  final regularFile = File(
-    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-  );
-  final boldFile = File('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc');
-  if (regularFile.existsSync()) {
-    final loader = FontLoader('NotoSansCJK');
+  const candidates = <(String, String, String?)>[
+    (
+      'NotoSansCJK',
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+      '/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc',
+    ),
+    (
+      'DejaVuSans',
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    ),
+    (
+      'LiberationSans',
+      '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+      '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
+    ),
+  ];
+  for (final (family, regularPath, boldPath) in candidates) {
+    final regularFile = File(regularPath);
+    if (!regularFile.existsSync()) continue;
+    final loader = FontLoader(family);
     loader.addFont(
       Future.value(ByteData.sublistView(regularFile.readAsBytesSync())),
     );
-    if (boldFile.existsSync()) {
-      loader.addFont(
-        Future.value(ByteData.sublistView(boldFile.readAsBytesSync())),
-      );
+    if (boldPath != null) {
+      final boldFile = File(boldPath);
+      if (boldFile.existsSync()) {
+        loader.addFont(
+          Future.value(ByteData.sublistView(boldFile.readAsBytesSync())),
+        );
+      }
     }
     await loader.load();
-    _loadedFontFamily = 'NotoSansCJK';
+    _loadedFontFamily = family;
+    return;
   }
 }
 

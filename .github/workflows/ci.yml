@@ -33,14 +33,32 @@ jobs:
 
       - name: Enforce Architecture Constitution invariants
         run: |
-          ! grep -rn 'core::arch\|std::arch' crates/ --exclude-dir=voice-hal
-          ! grep -rn -i 'prosody' app/lib/
-          ! grep -rn 'import android\.' \
+          check_zero_matches() {
+            local label="$1"
+            shift
+            local rc=0
+            grep "$@" && rc=0 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::${label}: forbidden match found"
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::${label}: grep failed with exit code ${rc} (missing or renamed path?)"
+              exit "$rc"
+            fi
+          }
+
+          check_zero_matches "R2 (no core::arch/std::arch outside voice-hal)" \
+            -rn 'core::arch\|std::arch' crates/ --exclude-dir=voice-hal
+          check_zero_matches "R5 (no prosody UI ghost in app/lib)" \
+            -rn -i 'prosody' app/lib/
+          check_zero_matches "Pure-JVM music seam (no android.* imports)" \
+            -rn 'import android\.' \
             app/android/app/src/main/kotlin/io/bellbird/tts/music/DualSlotPlaybackCoordinator.kt \
             app/android/app/src/main/kotlin/io/bellbird/tts/music/StreamingStartGate.kt \
             app/android/app/src/main/kotlin/io/bellbird/tts/music/MusicSegmentPlaybackLoop.kt \
             app/android/app/src/main/kotlin/io/bellbird/tts/music/MusicStreamingEngine.kt
-          ! grep -rnE 'package:flutter|dart:ui|music_radio_models' \
+          check_zero_matches "Pure-Dart continuation seam (no direct or transitive Flutter imports)" \
+            -rnE 'package:flutter|dart:ui|music_radio_models' \
             app/lib/features/infinity_fm/music_playback_state.dart \
             app/lib/features/infinity_fm/music_radio_policy.dart \
             app/lib/features/infinity_fm/music_continuation_state.dart
@@ -143,6 +161,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install proportional CJK/Latin fonts for layout overflow tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2

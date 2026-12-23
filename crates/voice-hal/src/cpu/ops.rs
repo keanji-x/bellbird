@@ -1057,9 +1057,10 @@ pub fn ortho_inject_rows(
     width: usize,
     rows: usize,
 ) {
-    if rows == 0 || width == 0 {
-        return;
-    }
+    assert!(
+        decay.len() >= width,
+        "ortho_inject_rows decay shorter than width"
+    );
     let total = elements(rows, width);
     assert!(
         state.len() >= total,
@@ -1069,10 +1070,9 @@ pub fn ortho_inject_rows(
         update.len() >= total,
         "ortho_inject_rows update shorter than rows * width"
     );
-    assert!(
-        decay.len() >= width,
-        "ortho_inject_rows decay shorter than width"
-    );
+    if rows == 0 || width == 0 {
+        return;
+    }
 
     #[cfg(target_arch = "aarch64")]
     // SAFETY: baseline ARMv8.0-A NEON unconditionally provides float32x4_t / float64x2_t,
@@ -1720,9 +1720,9 @@ mod tests {
             (((seed >> 40) as f32 / 16_777_216.0) - 0.5) * 4.0
         };
 
-        // Early return for zero rows / zero width.
+        // Early return for zero rows (with valid decay) / zero width.
         let mut untouched = [42.0f32; 4];
-        ortho_inject_rows(&mut untouched, &[], &[], 4, 0);
+        ortho_inject_rows(&mut untouched, &[], &[1.0; 4], 4, 0);
         ortho_inject_rows(&mut untouched, &[], &[], 0, 3);
         assert_eq!(untouched, [42.0f32; 4]);
 
@@ -1759,15 +1759,12 @@ mod tests {
                         s[i] = (s[i] - u[i] * inv * factor) + u[i];
                     }
                 }
-                let max_diff = got
-                    .iter()
-                    .zip(&expected)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0f32, f32::max);
-                assert!(
-                    max_diff <= 1e-6,
-                    "ortho_inject_rows width={width} rows={rows} max_diff={max_diff}"
-                );
+                for (idx, (&g, &e)) in got.iter().zip(&expected).enumerate() {
+                    assert!(
+                        g.is_finite() && (g - e).abs() <= 1e-6,
+                        "ortho_inject_rows width={width} rows={rows} idx={idx} got={g} exp={e}"
+                    );
+                }
             }
         }
 
@@ -1781,7 +1778,10 @@ mod tests {
             .collect();
         ortho_inject_rows(&mut s_zero, &[0.0f32; 7], &s_zero_decay, 7, 1);
         for (i, (&g, &e)) in s_zero.iter().zip(&s_zero_expected).enumerate() {
-            assert!((g - e).abs() <= 1e-6, "zero update i={i} got={g} exp={e}");
+            assert!(
+                g.is_finite() && (g - e).abs() <= 1e-6,
+                "zero update i={i} got={g} exp={e}"
+            );
         }
 
         // Very small update triggers the 0.01 floor in max_abs.
@@ -1801,7 +1801,12 @@ mod tests {
         let factor = (num / (den + eps * eps)) as f32;
         for i in 0..3 {
             s_tiny_ref[i] = (s_tiny_ref[i] - u_tiny[i] * inv * factor) + u_tiny[i];
-            assert!((s_tiny[i] - s_tiny_ref[i]).abs() <= 1e-6);
+            assert!(
+                s_tiny[i].is_finite() && (s_tiny[i] - s_tiny_ref[i]).abs() <= 1e-6,
+                "tiny update i={i} got={} exp={}",
+                s_tiny[i],
+                s_tiny_ref[i]
+            );
         }
 
         // Strict bounds checks.
@@ -1815,6 +1820,10 @@ mod tests {
         .is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| {
             ortho_inject_rows(&mut [0.0; 4], &[0.0; 4], &[1.0; 3], 4, 1);
+        }))
+        .is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            ortho_inject_rows(&mut [], &[], &[1.0; 3], 4, 0);
         }))
         .is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| {
