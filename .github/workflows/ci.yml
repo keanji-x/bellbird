@@ -25,15 +25,35 @@ jobs:
       - name: Guard frozen C-ABI contract on PRs
         if: github.event_name == 'pull_request'
         run: |
-          if ! git diff --quiet "${{ github.event.pull_request.base.sha }}" HEAD -- crates/voice-contract/; then
-            echo "::error::crates/voice-contract/ is frozen (6-API / 11 voice_* symbols). Please revert changes to crates/voice-contract/ unless explicitly coordinating a breaking contract revision."
-            git diff --stat "${{ github.event.pull_request.base.sha }}" HEAD -- crates/voice-contract/
+          if ! git diff --quiet "${{ github.event.pull_request.base.sha }}" HEAD -- crates/voice-contract/ crates/voice-hal/include/voice_accel_plugin.h tools/ace-flash/npu/vk_decoder/vk_ace_decoder.h; then
+            echo "::error::Frozen ABI contracts (crates/voice-contract/, voice_accel_plugin.h, vk_ace_decoder.h) must not be modified without explicitly coordinating a breaking contract revision."
+            git diff --stat "${{ github.event.pull_request.base.sha }}" HEAD -- crates/voice-contract/ crates/voice-hal/include/voice_accel_plugin.h tools/ace-flash/npu/vk_decoder/vk_ace_decoder.h
             exit 1
           fi
 
+      - name: Enforce Architecture Constitution invariants
+        run: |
+          ! grep -rn 'core::arch\|std::arch' crates/ --exclude-dir=voice-hal
+          ! grep -rn -i 'prosody' app/lib/
+          ! grep -rn 'import android\.' \
+            app/android/app/src/main/kotlin/io/bellbird/tts/music/DualSlotPlaybackCoordinator.kt \
+            app/android/app/src/main/kotlin/io/bellbird/tts/music/StreamingStartGate.kt \
+            app/android/app/src/main/kotlin/io/bellbird/tts/music/MusicSegmentPlaybackLoop.kt \
+            app/android/app/src/main/kotlin/io/bellbird/tts/music/MusicStreamingEngine.kt
+          ! grep -rnE 'package:flutter|dart:ui|music_radio_models' \
+            app/lib/features/infinity_fm/music_playback_state.dart \
+            app/lib/features/infinity_fm/music_radio_policy.dart \
+            app/lib/features/infinity_fm/music_continuation_state.dart
+
       - name: Shell script syntax check
         run: |
-          for s in scripts/*.sh tools/detect-app/build.sh plugins/voice-plugin-template/build.sh; do
+          for s in \
+            scripts/*.sh \
+            tools/detect-app/build.sh \
+            plugins/voice-plugin-template/build.sh \
+            plugins/voice-plugin-qnn/build.sh \
+            plugins/voice-plugin-litert/build.sh \
+            tools/ace-flash/npu/vk_decoder/build.sh; do
             bash -n "$s"
           done
 
@@ -81,6 +101,10 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p voice-hal --features device-probe --all-targets -- -D warnings
           cargo clippy -p voice-service --no-default-features --features kleidiai-backend --all-targets -- -D warnings
+          cargo check -p voice-service --no-default-features
+          cargo check -p voice-service --no-default-features --features voxcpm
+          cargo check -p voice-service --no-default-features --features ming
+          cargo check -p voice-service --no-default-features --features ace
           cargo check --manifest-path tools/detect-app/native/Cargo.toml
 
       - name: Rust workspace & device-probe tests
@@ -89,12 +113,77 @@ jobs:
           cargo test -p voice-hal --features device-probe -- --test-threads=2
           cargo test -p voice-service --no-default-features --features kleidiai-backend -- --test-threads=2
 
-      - name: C++ cache_identity & ABI v3 template plugin verification
+      - name: C++ QNN/LiteRT unit tests & ABI v3 template plugin verification
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror \
+          OUT_DIR="${RUNNER_TEMP:-/tmp}"
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
             -Icrates/voice-hal/include \
+            -Iplugins/voice-plugin-qnn \
             plugins/voice-plugin-qnn/test_cache_identity.cpp \
-            -o /tmp/test_cache_identity
-          /tmp/test_cache_identity
+            -o "${OUT_DIR}/test_cache_identity"
+          "${OUT_DIR}/test_cache_identity"
+          g++ -std=c++17 -O0 -fno-elide-constructors -Wall -Wextra -Werror -pthread \
+            -Icrates/voice-hal/include \
+            -Iplugins/voice-plugin-qnn \
+            plugins/voice-plugin-qnn/test_cache_identity.cpp \
+            -o "${OUT_DIR}/test_cache_identity_no_nrvo"
+          "${OUT_DIR}/test_cache_identity_no_nrvo"
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
+            -Icrates/voice-hal/include \
+            -Iplugins/voice-plugin-litert \
+            plugins/voice-plugin-litert/test_litert_plugin.cpp \
+            -o "${OUT_DIR}/test_litert_plugin"
+          "${OUT_DIR}/test_litert_plugin"
           ./plugins/voice-plugin-template/build.sh --target host
           cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute --json
+
+  flutter-tests:
+    name: Flutter Analyze & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Analyze and test Flutter app
+        working-directory: app
+        run: flutter pub get && flutter analyze && flutter test
+
+  android-unit-tests:
+    name: Android JVM Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.5.0"
+
+      - name: Fetch Flutter packages and run Android unit tests
+        run: |
+          cd app && flutter pub get
+          cd ..
+          cat > app/android/local.properties <<EOF
+          sdk.dir=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          flutter.sdk=${FLUTTER_ROOT}
+          EOF
+          cd app/android && gradle :app:testDebugUnitTest --no-daemon
