@@ -38,6 +38,54 @@ int main() {
     assert(!voice_litert::is_litert_cpu_allowed(false, "0"));
     assert(voice_litert::is_litert_cpu_allowed(false, "1"));
 
+    // 1a. MediaTek Neuron adapter candidates preserve existing priority and append generic name
+    {
+        const char* expected[] = {
+            "libneuronusdk_adapter.mtk.so",
+            "libneuron_adapter_mgvi.so",
+            "libneuronusdk_adapter.10.mtk.so",
+            "libneuronusdk_adapter.9.mtk.so",
+            "libneuronusdk_adapter.8.mtk.so",
+            "libneuron_adapter.so",
+            "libneuronusdk_adapter.so",
+        };
+        constexpr size_t kExpectedCount = sizeof(expected) / sizeof(expected[0]);
+        constexpr size_t kActualCount =
+            sizeof(voice_litert::kMtkNeuronAdapterCandidates) /
+            sizeof(voice_litert::kMtkNeuronAdapterCandidates[0]);
+        static_assert(kActualCount == kExpectedCount);
+        for (size_t i = 0; i < kExpectedCount; ++i) {
+            assert(std::string(voice_litert::kMtkNeuronAdapterCandidates[i]) == expected[i]);
+        }
+    }
+
+    // 1b. Auto-register accelerator mask isolates each requested target strictly
+    {
+        constexpr uint32_t kCpu = 1u << 0;
+        constexpr uint32_t kGpu = 1u << 1;
+        constexpr uint32_t kNpu = 1u << 2;
+        static_assert(voice_litert::auto_register_accelerators_mask(
+                          voice_litert::TargetKind::Npu, kNpu, kGpu, kCpu) == kNpu);
+        static_assert(voice_litert::auto_register_accelerators_mask(
+                          voice_litert::TargetKind::Gpu, kNpu, kGpu, kCpu) == kGpu);
+        static_assert(voice_litert::auto_register_accelerators_mask(
+                          voice_litert::TargetKind::Cpu, kNpu, kGpu, kCpu) == kCpu);
+        static_assert(voice_litert::auto_register_accelerators_mask(
+                          voice_litert::TargetKind::AutoSelfProbe, kNpu, kGpu, kCpu) == 0u);
+        static_assert(voice_litert::auto_register_accelerators_mask(
+                          voice_litert::TargetKind::Unsupported, kNpu, kGpu, kCpu) == 0u);
+        assert(voice_litert::auto_register_accelerators_mask(
+                   voice_litert::TargetKind::Npu, kNpu, kGpu, kCpu) == kNpu);
+        assert(voice_litert::auto_register_accelerators_mask(
+                   voice_litert::TargetKind::Gpu, kNpu, kGpu, kCpu) == kGpu);
+        assert(voice_litert::auto_register_accelerators_mask(
+                   voice_litert::TargetKind::Cpu, kNpu, kGpu, kCpu) == kCpu);
+        assert(voice_litert::auto_register_accelerators_mask(
+                   voice_litert::TargetKind::AutoSelfProbe, kNpu, kGpu, kCpu) == 0u);
+        assert(voice_litert::auto_register_accelerators_mask(
+                   voice_litert::TargetKind::Unsupported, kNpu, kGpu, kCpu) == 0u);
+    }
+
     // 2. Finiteness checks
     {
         const float ok[3] = {0.0f, -1.5f, 42.25f};
