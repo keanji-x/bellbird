@@ -36,6 +36,7 @@ inline constexpr const char* kMtkNeuronAdapterCandidates[] = {
     "libneuronusdk_adapter.9.mtk.so",
     "libneuronusdk_adapter.8.mtk.so",
     "libneuron_adapter.so",
+    "libneuronusdk_adapter.so",
 };
 
 inline constexpr const char* kGoogleTensorLibCandidates[] = {
@@ -73,6 +74,28 @@ inline TargetKind classify_litert_target_tag(const char* raw_tag) {
 // Unconditionally forbidden on Android.
 inline bool is_litert_cpu_allowed(bool is_android, const char* env_allow_cpu) {
     return !is_android && env_allow_cpu != nullptr && std::strcmp(env_allow_cpu, "1") == 0;
+}
+
+// Compute the `kLiteRtEnvOptionTagAutoRegisterAccelerators` bitmask for an explicit target so
+// `litert:npu` does not auto-register GPU/OpenCL or CPU accelerators (and vice versa).
+inline constexpr uint32_t auto_register_accelerators_mask(
+    TargetKind kind,
+    uint32_t   npu_bit,
+    uint32_t   gpu_bit,
+    uint32_t   cpu_bit
+) noexcept {
+    switch (kind) {
+        case TargetKind::Npu:
+            return npu_bit;
+        case TargetKind::Gpu:
+            return gpu_bit;
+        case TargetKind::Cpu:
+            return cpu_bit;
+        case TargetKind::AutoSelfProbe:
+        case TargetKind::Unsupported:
+            return 0u;
+    }
+    return 0u;
 }
 
 inline bool is_safe_subgraph_id(const std::string& id) {

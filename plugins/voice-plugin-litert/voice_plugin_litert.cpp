@@ -285,6 +285,7 @@ bool reflect_tensor_desc(
     const char* name,
     LiteRtTensor tensor,
     voice_litert::TensorDesc* out_desc,
+    LiteRtRankedTensorType* out_rtype,
     std::string* err_out
 ) {
     if (name == nullptr || name[0] == '\0' || tensor == nullptr) {
@@ -303,6 +304,9 @@ bool reflect_tensor_desc(
         if (err_out) *err_out = litert_err("LiteRtGetRankedTensorType", st);
         return false;
     }
+    if (out_rtype != nullptr) {
+        *out_rtype = rtype;
+    }
     out_desc->name = name;
     out_desc->is_float32 = (rtype.element_type == kLiteRtElementTypeFloat32);
     out_desc->shape.clear();
@@ -315,18 +319,13 @@ bool reflect_tensor_desc(
 
 bool create_io_buffer(
     LiteRtEnvironment env,
-    LiteRtTensor tensor,
+    const LiteRtRankedTensorType& rtype,
     LiteRtTensorBufferRequirements reqs,
     LiteRtTensorBuffer* out_buf,
     std::string* err_out
 ) {
-    LiteRtRankedTensorType rtype{};
-    LiteRtStatus st = LiteRtGetRankedTensorType(tensor, &rtype);
-    if (st != kLiteRtStatusOk) {
-        if (err_out) *err_out = litert_err("LiteRtGetRankedTensorType", st);
-        return false;
-    }
-    st = LiteRtCreateManagedTensorBufferFromRequirements(env, &rtype, reqs, out_buf);
+    const LiteRtStatus st =
+        LiteRtCreateManagedTensorBufferFromRequirements(env, &rtype, reqs, out_buf);
     if (st != kLiteRtStatusOk || *out_buf == nullptr) {
         if (err_out) *err_out = litert_err("LiteRtCreateManagedTensorBufferFromRequirements", st);
         return false;
@@ -339,6 +338,14 @@ LiteRtEnvOption make_str_option(LiteRtEnvOptionTag tag, const char* value) {
     opt.tag = tag;
     opt.value.type = kLiteRtAnyTypeString;
     opt.value.str_value = value;
+    return opt;
+}
+
+LiteRtEnvOption make_int_option(LiteRtEnvOptionTag tag, int64_t value) {
+    LiteRtEnvOption opt{};
+    opt.tag = tag;
+    opt.value.type = kLiteRtAnyTypeInt;
+    opt.value.int_value = value;
     return opt;
 }
 
@@ -520,6 +527,14 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         env_opts.push_back(make_str_option(kLiteRtEnvOptionTagDispatchLibraryDir, rdir.c_str()));
         env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerPluginLibraryDir, rdir.c_str()));
         env_opts.push_back(make_str_option(kLiteRtEnvOptionTagRuntimeLibraryDir, rdir.c_str()));
+        const uint32_t auto_reg_mask = voice_litert::auto_register_accelerators_mask(
+            kind,
+            static_cast<uint32_t>(kLiteRtHwAcceleratorNpu),
+            static_cast<uint32_t>(kLiteRtHwAcceleratorGpu),
+            static_cast<uint32_t>(kLiteRtHwAcceleratorCpu));
+        env_opts.push_back(make_int_option(
+            kLiteRtEnvOptionTagAutoRegisterAccelerators,
+            static_cast<int64_t>(auto_reg_mask)));
         if (ensure_writable_compile_cache_dir(cdir, &compiler_cache_dir)) {
             env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerCacheDir,
                                                compiler_cache_dir.c_str()));
@@ -555,25 +570,27 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, "open_v3: failed to query signature I/O counts");
         }
 
-        std::vector<LiteRtTensor> in_tensors(n_in, nullptr);
-        std::vector<LiteRtTensor> out_tensors(n_out, nullptr);
+        std::vector<LiteRtRankedTensorType> in_rtypes(n_in);
+        std::vector<LiteRtRankedTensorType> out_rtypes(n_out);
         std::vector<voice_litert::TensorDesc> in_descs(n_in);
         std::vector<voice_litert::TensorDesc> out_descs(n_out);
 
         for (LiteRtParamIndex i = 0; i < n_in; ++i) {
             const char* name = nullptr;
+            LiteRtTensor tensor = nullptr;
             if (LiteRtGetSignatureInputName(sig, i, &name) != kLiteRtStatusOk ||
-                LiteRtGetSignatureInputTensorByIndex(sig, i, &in_tensors[i]) != kLiteRtStatusOk ||
-                !reflect_tensor_desc(name, in_tensors[i], &in_descs[i], &err)) {
+                LiteRtGetSignatureInputTensorByIndex(sig, i, &tensor) != kLiteRtStatusOk ||
+                !reflect_tensor_desc(name, tensor, &in_descs[i], &in_rtypes[i], &err)) {
                 return h->fail(VOICE_ACCEL_ERR_UNSUP,
                                err.empty() ? "open_v3: failed to reflect input tensor" : err);
             }
         }
         for (LiteRtParamIndex i = 0; i < n_out; ++i) {
             const char* name = nullptr;
+            LiteRtTensor tensor = nullptr;
             if (LiteRtGetSignatureOutputName(sig, i, &name) != kLiteRtStatusOk ||
-                LiteRtGetSignatureOutputTensorByIndex(sig, i, &out_tensors[i]) != kLiteRtStatusOk ||
-                !reflect_tensor_desc(name, out_tensors[i], &out_descs[i], &err)) {
+                LiteRtGetSignatureOutputTensorByIndex(sig, i, &tensor) != kLiteRtStatusOk ||
+                !reflect_tensor_desc(name, tensor, &out_descs[i], &out_rtypes[i], &err)) {
                 return h->fail(VOICE_ACCEL_ERR_UNSUP,
                                err.empty() ? "open_v3: failed to reflect output tensor" : err);
             }
@@ -634,13 +651,14 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         }
         opts.reset();
 
-        // 7. Allocate managed I/O tensor buffers matching compiled model requirements.
+        // 7. Allocate managed I/O tensor buffers matching compiled model requirements using the
+        //    value-copied ranked tensor types captured prior to compilation.
         h->in_buffers.resize(n_in, nullptr);
         for (LiteRtParamIndex i = 0; i < n_in; ++i) {
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelInputBufferRequirements(h->compiled, 0, i, &reqs);
             if (st != kLiteRtStatusOk || reqs == nullptr ||
-                !create_io_buffer(h->env, in_tensors[i], reqs, &h->in_buffers[i], &err)) {
+                !create_io_buffer(h->env, in_rtypes[i], reqs, &h->in_buffers[i], &err)) {
                 return h->fail(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelInputBufferRequirements", st) : err);
@@ -651,7 +669,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
             LiteRtTensorBufferRequirements reqs = nullptr;
             st = LiteRtGetCompiledModelOutputBufferRequirements(h->compiled, 0, i, &reqs);
             if (st != kLiteRtStatusOk || reqs == nullptr ||
-                !create_io_buffer(h->env, out_tensors[i], reqs, &h->out_buffers[i], &err)) {
+                !create_io_buffer(h->env, out_rtypes[i], reqs, &h->out_buffers[i], &err)) {
                 return h->fail(
                     VOICE_ACCEL_ERR_RUNTIME,
                     err.empty() ? litert_err("LiteRtGetCompiledModelOutputBufferRequirements", st) : err);

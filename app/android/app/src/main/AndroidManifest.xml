@@ -58,6 +58,9 @@
             android:name="libneuron_adapter.so"
             android:required="false" />
         <uses-native-library
+            android:name="libneuronusdk_adapter.so"
+            android:required="false" />
+        <uses-native-library
             android:name="libneuron_runtime.8.so"
             android:required="false" />
         <uses-native-library
