@@ -2,7 +2,10 @@
 
 use std::{
     cell::{Cell, RefCell},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        mpsc, Arc,
+    },
     thread::{Scope, ScopedJoinHandle},
     time::Duration,
 };
@@ -34,6 +37,9 @@ struct GpuDrainBridge<'scope, 'a> {
     lat_tx: Option<mpsc::SyncSender<LatentStreamMsg>>,
     gpu_handle: Option<ScopedJoinHandle<'scope, f64>>,
     emitted: Cell<usize>,
+    mode_flag: Arc<AtomicU8>,
+    last_mode: Cell<u8>,
+    on_decoder_mode_256: RefCell<&'a mut dyn FnMut(bool)>,
     cancel: &'a CancelToken,
 }
 
@@ -45,9 +51,12 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
         gpu_ticket: u64,
         assets: Arc<AceAssets>,
         cancel: &'a CancelToken,
+        on_decoder_mode_256: &'a mut dyn FnMut(bool),
     ) -> Self {
         let (lat_tx, lat_rx) = mpsc::sync_channel::<LatentStreamMsg>(2);
         let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Result<Vec<f32>, TtsError>>(4);
+        let mode_flag = Arc::new(AtomicU8::new(0));
+        let worker_mode_flag = Arc::clone(&mode_flag);
         let worker_cancel = cancel.clone();
         let local_cancel = CancelToken::new();
         let gpu_handle = scope.spawn(move || -> f64 {
@@ -59,6 +68,7 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
                 gpu_ticket,
                 worker_cancel,
                 local_cancel,
+                Some(worker_mode_flag),
                 |f, dst| assets.silence_latent_row(f, dst),
             )
         });
@@ -67,7 +77,18 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
             pcm_rx: Some(pcm_rx),
             gpu_handle: Some(gpu_handle),
             emitted: Cell::new(0usize),
+            mode_flag,
+            last_mode: Cell::new(0u8),
+            on_decoder_mode_256: RefCell::new(on_decoder_mode_256),
             cancel,
+        }
+    }
+
+    fn sync_decoder_mode(&self) {
+        let cur = self.mode_flag.load(Ordering::Acquire);
+        if cur != 0 && cur != self.last_mode.get() {
+            self.last_mode.set(cur);
+            (self.on_decoder_mode_256.borrow_mut())(cur == 2);
         }
     }
 
@@ -80,6 +101,7 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
     ) -> Result<(), TtsError> {
         let chunk = item?;
         if self.cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+        self.sync_decoder_mode();
         on_pcm(&chunk);
         let next_emitted = self.emitted.get() + chunk.len();
         self.emitted.set(next_emitted);
@@ -94,11 +116,13 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
         on_prog: &mut dyn FnMut(MusicProgress),
         on_pcm: &mut dyn FnMut(&[f32]),
     ) -> Result<(), TtsError> {
+        self.sync_decoder_mode();
         if let Some(rx) = self.pcm_rx.as_ref() {
             while let Ok(item) = rx.try_recv() {
                 self.emit_item(item, total_samples, on_prog, on_pcm)?;
             }
         }
+        self.sync_decoder_mode();
         Ok(())
     }
 
@@ -195,6 +219,7 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
             .ok_or_else(|| TtsError::Internal("GPU decoder thread handle missing".into()))?
             .join()
             .map_err(|_| TtsError::Internal("GPU decoder thread panicked".into()))?;
+        self.sync_decoder_mode();
         if let Some(err) = drain_err {
             return Err(err);
         }
@@ -254,12 +279,14 @@ impl AceMusicPipeline {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn generate_streaming_inner(
         &self, req: &MusicRequest, cancel: &CancelToken,
         resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
         on_progress: &mut dyn FnMut(MusicProgress),
         on_pcm_chunk: &mut dyn FnMut(&[f32]),
         on_npu_released: &mut dyn FnMut(&[f32]),
+        on_decoder_mode_256: &mut dyn FnMut(bool),
     ) -> Result<GeneratedSongInfo, TtsError> {
         let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
@@ -322,7 +349,7 @@ impl AceMusicPipeline {
                 }
                 let stream_res = std::thread::scope(|scope| -> Result<IntraStreamOut, TtsError> {
                     let bridge = GpuDrainBridge::spawn(
-                        scope, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel,
+                        scope, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel, on_decoder_mode_256,
                     );
                     let target_samples_cell = Cell::new(prepared.target_frames.saturating_mul(samples_per_latent_f32));
 
@@ -686,7 +713,7 @@ impl AceMusicPipeline {
 
         let (latents, emitted_samples, flow_ms, decode_ms) = std::thread::scope(|scope| -> Result<(Vec<f32>, usize, f64, f64), TtsError> {
             let mut bridge = GpuDrainBridge::spawn(
-                scope, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel,
+                scope, self.decoder.clone(), self.gpu_gate.clone(), gpu_ticket, self.assets.clone(), cancel, on_decoder_mode_256,
             );
             let initial_skip_sent = Cell::new(false);
 

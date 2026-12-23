@@ -152,6 +152,7 @@ pub struct StreamingLatentDecoder {
     blend_weights: Vec<f32>,
     prev_blend: Vec<f32>,
     mode_256: Option<bool>,
+    mode_observer: Option<Arc<std::sync::atomic::AtomicU8>>,
     force_128: bool,
     next_start: usize,
     last_seen_frames: usize,
@@ -170,11 +171,19 @@ impl StreamingLatentDecoder {
             chunk_pcm: Vec::new(), chunk_latents: Vec::new(),
             blend_weights, prev_blend: Vec::new(),
             mode_256: if can_256 { None } else { Some(false) },
+            mode_observer: None,
             force_128: !can_256,
             next_start: 0, last_seen_frames: 0, emitted_samples: 0, finished: false,
         }
     }
     pub fn emitted_samples(&self) -> usize { self.emitted_samples }
+    pub fn active_mode_256(&self) -> Option<bool> { self.mode_256 }
+    pub fn set_mode_observer(&mut self, observer: Arc<std::sync::atomic::AtomicU8>) {
+        if let Some(m) = self.mode_256 {
+            observer.store(if m { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+        }
+        self.mode_observer = Some(observer);
+    }
 
     fn ensure_mode_buffers(&mut self, use_256: bool) {
         let (target_steps, chunk_frames, spec_floats, pcm_floats) = if use_256 {
@@ -188,7 +197,12 @@ impl StreamingLatentDecoder {
         self.spectrum_buf.resize(spec_floats, 0.0);
         self.chunk_pcm.resize(pcm_floats, 0.0);
         self.chunk_latents.resize(chunk_frames * LATENT_DIM, 0.0);
-        self.mode_256 = Some(use_256);
+        if self.mode_256 != Some(use_256) {
+            self.mode_256 = Some(use_256);
+            if let Some(obs) = self.mode_observer.as_ref() {
+                obs.store(if use_256 { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// Process newly finalized windows; pad tail with `silence_fn` when `is_final`.
@@ -483,6 +497,9 @@ mod tests {
             unsup_256: std::sync::atomic::AtomicBool::new(false),
         });
         let mut sdec = StreamingLatentDecoder::new(dec.clone());
+        let mode_obs = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        sdec.set_mode_observer(Arc::clone(&mode_obs));
+        assert_eq!(mode_obs.load(Ordering::Acquire), 0);
         let lat = vec![0.1f32; 704 * LATENT_DIM];
         let mut chunk_frames = Vec::new();
         let mut pcm = Vec::new();
@@ -490,10 +507,13 @@ mod tests {
         // Multi-window 256f pushes: w0=240 (waits!), w1=464 (emits 232f), w2=704 final (emits 224f + 248f).
         for (end, fin) in [(240usize, false), (464, false), (704, true)] {
             sdec.push_finalized_latents(&lat[..end * LATENT_DIM], fin, |_, d| { d.fill(0.0); Ok(()) }, &cancel, &mut |c| {
+                assert_eq!(mode_obs.load(Ordering::Acquire), 2);
                 chunk_frames.push(c.len() / SAMPLES_PER_LATENT_F32);
                 pcm.extend_from_slice(c);
             }).unwrap();
         }
+        assert_eq!(sdec.active_mode_256(), Some(true));
+        assert_eq!(mode_obs.load(Ordering::Acquire), 2);
         assert_eq!(dec.calls_128.load(Ordering::SeqCst), 0);
         assert_eq!(dec.calls_256.load(Ordering::SeqCst), 3);
         assert_eq!(chunk_frames, vec![232, 224, 248]);
@@ -531,8 +551,15 @@ mod tests {
                 unsup_256: std::sync::atomic::AtomicBool::new(false),
             });
             let mut sd = StreamingLatentDecoder::new(dec_s.clone());
+            let short_obs = Arc::new(std::sync::atomic::AtomicU8::new(0));
+            sd.set_mode_observer(Arc::clone(&short_obs));
             let mut out = Vec::new();
-            sd.push_finalized_latents(&vec![0.0; total * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| out.extend_from_slice(c)).unwrap();
+            sd.push_finalized_latents(&vec![0.0; total * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| {
+                assert_eq!(short_obs.load(Ordering::Acquire), 1);
+                out.extend_from_slice(c);
+            }).unwrap();
+            assert_eq!(sd.active_mode_256(), Some(false));
+            assert_eq!(short_obs.load(Ordering::Acquire), 1);
             assert_eq!(dec_s.calls_128.load(Ordering::SeqCst), 1);
             assert_eq!(dec_s.calls_256.load(Ordering::SeqCst), 0);
             assert_eq!(out.len(), total * SAMPLES_PER_LATENT_F32);
@@ -559,8 +586,15 @@ mod tests {
         }
         let fb_dec = Arc::new(UnsupAtCallDec { unsup: std::sync::atomic::AtomicBool::new(false), calls_128: AtomicUsize::new(0) });
         let mut sd_fb = StreamingLatentDecoder::new(fb_dec.clone());
+        let fb_obs = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        sd_fb.set_mode_observer(Arc::clone(&fb_obs));
         let mut out_fb = Vec::new();
-        sd_fb.push_finalized_latents(&vec![0.0; 256 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| out_fb.extend_from_slice(c)).unwrap();
+        sd_fb.push_finalized_latents(&vec![0.0; 256 * LATENT_DIM], true, |_, d| { d.fill(0.0); Ok(()) }, &CancelToken::new(), &mut |c| {
+            assert_eq!(fb_obs.load(Ordering::Acquire), 1);
+            out_fb.extend_from_slice(c);
+        }).unwrap();
+        assert_eq!(sd_fb.active_mode_256(), Some(false));
+        assert_eq!(fb_obs.load(Ordering::Acquire), 1);
         assert_eq!(fb_dec.calls_128.load(Ordering::SeqCst), 3); // 128 + 96 + 32 = 256
         assert_eq!(out_fb.len(), 256 * SAMPLES_PER_LATENT_F32);
 

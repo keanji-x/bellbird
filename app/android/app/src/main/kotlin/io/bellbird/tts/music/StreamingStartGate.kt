@@ -269,6 +269,8 @@ internal class StreamingStartGate(
     private var probeAudioMs: Long = 0L
     private var npuReleasedAtMs: Long = 0L
     private var chunk0StartMs: Long = 0L
+    private var lastPreUnlockObservedMs: Long = 0L
+    private var sawPostUnlockProgress: Boolean = false
 
     private var opened = false
     private var firstBlockLatched = false
@@ -337,20 +339,32 @@ internal class StreamingStartGate(
 
     /**
      * Observes native progress snapshots to latch active LM start and, for 256f multi-window
-     * streams, the real transition into window `firstWinIdx + 1` (exact moment chunk 0 unlocked
-     * for GPU decode). Avoids linear `winFrac` extrapolation when windows are uneven.
+     * streams, record the latest confirmed pre-unlock poll timestamp (`lastPreUnlockObservedMs`)
+     * strictly BEFORE window `firstWinIdx` completes so `lastPreUnlockObservedMs <= trueGpuStart`
+     * is a guaranteed conservative lower bound even under delayed polling.
      */
-    fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long) {
+    fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long = 0L) {
         if (isLmActiveProgress(stageCode, stageCurrent)) {
             onNpuActive(nowMs)
         }
-        if (is256Mode && chunk0StartMs <= 0L && nowMs > 0L && estimatedDurationMs > 0L) {
+        if (is256Mode && !sawPostUnlockProgress && nowMs > 0L && estimatedDurationMs > 0L) {
             val sched = ensureSchedule() ?: return
             val firstWinIdx = sched.blockUnlockWin.firstOrNull() ?: return
             if (firstWinIdx < sched.windowEnds.lastIndex) {
                 val triggerFrames = sched.windowEnds[firstWinIdx]
-                if (stageCode == 1L && stageCurrent > triggerFrames) {
-                    chunk0StartMs = nowMs
+                val isPostUnlock = (stageCode == 1L && stageCurrent > triggerFrames) ||
+                    (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
+                        stageCurrent * sched.windowCount >= stageTotal * (firstWinIdx + 1)) ||
+                    stageCode >= 3L
+                if (isPostUnlock) {
+                    sawPostUnlockProgress = true
+                } else {
+                    val isConfirmedPreUnlock = (stageCode == 1L && stageCurrent <= triggerFrames) ||
+                        (stageCode == 2L && stageTotal > 0L && stageCurrent >= 0L &&
+                            stageCurrent * sched.windowCount < stageTotal * (firstWinIdx + 1))
+                    if (isConfirmedPreUnlock && nowMs > lastPreUnlockObservedMs) {
+                        lastPreUnlockObservedMs = nowMs
+                    }
                 }
             }
         }
@@ -685,6 +699,7 @@ internal class StreamingStartGate(
         val firstWinIdx = sched.blockUnlockWin.firstOrNull() ?: return false
         val observedStartMs = when {
             chunk0StartMs > 0L -> chunk0StartMs
+            lastPreUnlockObservedMs > 0L -> lastPreUnlockObservedMs
             firstWinIdx == sched.windowEnds.lastIndex -> releasedAt
             else -> return false
         }
@@ -785,8 +800,8 @@ internal class StartGateCoordinator(
         synchronized(lock) { gate.onChunk0DecodeStarted(startedAtMs) }
     }
 
-    fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long) {
-        synchronized(lock) { gate.onProgress(stageCode, stageCurrent, nowMs) }
+    fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long = 0L) {
+        synchronized(lock) { gate.onProgress(stageCode, stageCurrent, nowMs, stageTotal) }
     }
 
     /** Records read timing/duration atomically without evaluating the gate. */

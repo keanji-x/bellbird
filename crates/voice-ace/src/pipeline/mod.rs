@@ -259,6 +259,7 @@ impl AceMusicPipeline {
             on_progress,
             on_pcm_chunk,
             on_npu_released,
+            &mut |_| {},
         )
     }
 
@@ -279,6 +280,29 @@ impl AceMusicPipeline {
             on_progress,
             on_pcm_chunk,
             on_npu_released,
+            &mut |_| {},
+        )
+    }
+
+    /// Streaming variant that also reports the actual per-stream decoder chunk mode
+    /// (`true` when `StreamingLatentDecoder` enters 256f mode, `false` for 128f or fallback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming_with_mode(
+        &self, req: &MusicRequest, cancel: &CancelToken,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<GeneratedSongInfo, TtsError> {
+        self.generate_streaming_inner(
+            req,
+            cancel,
+            resolve_reference,
+            on_progress,
+            on_pcm_chunk,
+            on_npu_released,
+            on_decoder_mode_256,
         )
     }
 

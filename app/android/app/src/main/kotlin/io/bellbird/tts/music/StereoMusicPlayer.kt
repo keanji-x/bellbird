@@ -1585,7 +1585,7 @@ internal class StereoMusicPlayer(
         isStale: () -> Boolean,
         onNpuActive: ((Long) -> Unit)? = null,
         onDecoderChunkMode: ((Boolean) -> Unit)? = null,
-        onProgressSample: ((stageCode: Long, stageCurrent: Long, nowMs: Long) -> Unit)? = null,
+        onProgressSample: ((stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long) -> Unit)? = null,
         onNpuReleased: ((stopPoller: () -> Unit) -> Unit)? = null,
         onChunk: (tmp: ByteArray, length: Int, readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) -> Unit,
         onEof: (readStartMs: Long, readEndMs: Long, stopPoller: () -> Unit) -> Unit = { _, _, _ -> },
@@ -1704,9 +1704,12 @@ internal class StereoMusicPlayer(
                                         var pollCur = 0L
                                         var pollTot = 0L
                                         var pollFlags = 0L
+                                        var pollSampleMs = 0L
                                         streamSlot.poll { ptr ->
+                                            val beforeMs = SystemClock.elapsedRealtime()
                                             if (EngineBridge.nativeMusicGetProgress(ptr, pollProg) == EngineBridge.STATUS_OK) {
                                                 pollOk = true
+                                                pollSampleMs = beforeMs
                                                 pollStage = stageName(pollProg[0])
                                                 pollCur = pollProg[1]
                                                 pollTot = pollProg[2]
@@ -1722,11 +1725,10 @@ internal class StereoMusicPlayer(
                                                     "stage=$pollStage role=$streamRole elapsed_ms=$elapsed cur=$pollCur tot=$pollTot",
                                                 )
                                             }
-                                            val sampleNowMs = SystemClock.elapsedRealtime()
                                             onDecoderChunkMode?.invoke((pollFlags and EngineBridge.MUSIC_FLAG_DECODER_256) != 0L)
-                                            onProgressSample?.invoke(pollProg[0], pollProg[1], sampleNowMs)
+                                            onProgressSample?.invoke(pollProg[0], pollProg[1], pollSampleMs, pollProg[2])
                                             if (isLmActiveProgress(pollProg[0], pollProg[1])) {
-                                                onNpuActive?.invoke(sampleNowMs)
+                                                onNpuActive?.invoke(pollSampleMs)
                                             }
                                             if (!npuReleaseSignal.isSignaled) {
                                                 npuReleaseSignal.checkFlags(pollFlags, handleNpuReleasedWithLog)
@@ -1783,15 +1785,15 @@ internal class StereoMusicPlayer(
                         )
                     },
                     pollProgress = { prog ->
+                        val sampleBeforeMs = SystemClock.elapsedRealtime()
                         val st = EngineBridge.nativeMusicGetProgress(streamPtr, prog)
                         if (st == EngineBridge.STATUS_OK) {
-                            val sampleNowMs = SystemClock.elapsedRealtime()
                             if (prog.size >= 5) {
                                 onDecoderChunkMode?.invoke((prog[4] and EngineBridge.MUSIC_FLAG_DECODER_256) != 0L)
                             }
-                            onProgressSample?.invoke(prog[0], prog[1], sampleNowMs)
+                            onProgressSample?.invoke(prog[0], prog[1], sampleBeforeMs, prog[2])
                             if (isLmActiveProgress(prog[0], prog[1])) {
-                                onNpuActive?.invoke(sampleNowMs)
+                                onNpuActive?.invoke(sampleBeforeMs)
                             }
                         }
                         st

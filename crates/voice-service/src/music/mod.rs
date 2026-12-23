@@ -750,6 +750,27 @@ pub(crate) trait MusicRunner: Send + Sync {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_streaming_with_mode(
+        &self,
+        params: &MusicRequestParams,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        _on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
+        self.run_streaming_with_deferred_ref(
+            params,
+            resolve_reference,
+            cancel,
+            on_progress,
+            on_pcm_f32,
+            on_npu_released,
+        )
+    }
+
     fn warmup(
         &self,
         _params: &MusicRequestParams,
@@ -864,6 +885,27 @@ impl MusicRunner for AceRunnerAdapter {
         on_pcm_f32: &mut dyn FnMut(&[f32]),
         on_npu_released: &mut dyn FnMut(&[f32]),
     ) -> Result<Option<RollingLatentTail>, TtsError> {
+        self.run_streaming_with_mode(
+            params,
+            resolve_reference,
+            cancel,
+            on_progress,
+            on_pcm_f32,
+            on_npu_released,
+            &mut |_| {},
+        )
+    }
+
+    fn run_streaming_with_mode(
+        &self,
+        params: &MusicRequestParams,
+        resolve_reference: &mut dyn FnMut() -> Option<Vec<f32>>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u8, u32, u32),
+        on_pcm_f32: &mut dyn FnMut(&[f32]),
+        on_npu_released: &mut dyn FnMut(&[f32]),
+        on_decoder_mode_256: &mut dyn FnMut(bool),
+    ) -> Result<Option<RollingLatentTail>, TtsError> {
         let window_frames = self.0.window_frames();
         let mut validate_ref = || -> Option<Vec<f32>> {
             let ref_lat = resolve_reference()?;
@@ -890,13 +932,14 @@ impl MusicRunner for AceRunnerAdapter {
                 u32::try_from(p.total).unwrap_or(u32::MAX),
             );
         };
-        let info = self.0.generate_streaming_with_deferred_ref(
+        let info = self.0.generate_streaming_with_mode(
             &req,
             cancel,
             &mut validate_ref,
             &mut prog_cb,
             on_pcm_f32,
             on_npu_released,
+            on_decoder_mode_256,
         )?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);

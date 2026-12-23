@@ -171,15 +171,7 @@ impl MusicStreamHandle {
     ) -> Result<Self, TtsError> {
         let queue = Arc::new(MusicStreamQueue::new(MUSIC_CHANNEL_DEPTH));
         let worker_queue = Arc::clone(&queue);
-        let initial_flags = if runner.decoder_supports_256() {
-            MUSIC_FLAG_DECODER_256
-        } else {
-            0
-        };
-        let progress = Arc::new(Mutex::new(BellbirdMusicProgress {
-            flags: initial_flags,
-            ..BellbirdMusicProgress::default()
-        }));
+        let progress = Arc::new(Mutex::new(BellbirdMusicProgress::default()));
         let worker_progress = Arc::clone(&progress);
         let is_warmup = params.warmup_only;
         let worker_anchor_arc = if is_warmup {
@@ -324,13 +316,23 @@ impl MusicStreamHandle {
                         worker_queue.mark_npu_released();
                     }
                 };
-                let res = runner.run_streaming_with_deferred_ref(
+                let mut on_decoder_mode_256 = |is_256: bool| {
+                    if let Ok(mut guard) = worker_progress.lock() {
+                        if is_256 {
+                            guard.flags |= MUSIC_FLAG_DECODER_256;
+                        } else {
+                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                        }
+                    }
+                };
+                let res = runner.run_streaming_with_mode(
                     &params,
                     &mut resolve_reference,
                     &worker_cancel,
                     &mut on_progress,
                     &mut on_pcm_f32,
                     &mut on_npu_released,
+                    &mut on_decoder_mode_256,
                 );
                 match res {
                     Ok(tail_opt) if !worker_cancel.is_cancelled() => {

@@ -1051,6 +1051,13 @@ class StreamingStartGateTest {
         assertEquals("{bad", io.bellbird.tts.music.withIsBackgroundFlag("{bad", isBackground = true))
     }
 
+    private data class ProgressPoll(
+        val timeMs: Long,
+        val stageCode: Long,
+        val stageCurrent: Long,
+        val stageTotal: Long = 0L,
+    )
+
     private fun runSliced256Simulation(
         totalDurationMs: Long,
         onNpuActiveMs: Long,
@@ -1060,6 +1067,7 @@ class StreamingStartGateTest {
         sliceMs: Long = 200L,
         explicitFlag256: Boolean = false,
         reportWin1Progress: Boolean = true,
+        customPolls: List<ProgressPoll>? = null,
         stallAtAudioMs: Long = -1L,
         stallDurationMs: Long = 0L,
     ): Triple<Int, Long, List<Pair<Long, Long>>> {
@@ -1077,11 +1085,15 @@ class StreamingStartGateTest {
         }
         coord.onNpuActive(onNpuActiveMs)
 
-        // Merge block arrivals, observed window-1 transition, and NPU release chronologically.
-        data class Event(val timeMs: Long, val kind: String, val blockIdx: Int = -1)
+        // Merge block arrivals, progress polls, and NPU release chronologically.
+        data class Event(val timeMs: Long, val kind: String, val blockIdx: Int = -1, val poll: ProgressPoll? = null)
         val events = ArrayList<Event>()
-        if (reportWin1Progress) {
-            events.add(Event(winReadyMs[1], "win1_done"))
+        if (customPolls != null) {
+            for (p in customPolls) {
+                events.add(Event(p.timeMs, "poll", poll = p))
+            }
+        } else if (reportWin1Progress) {
+            events.add(Event(winReadyMs[1], "poll", poll = ProgressPoll(winReadyMs[1], stageCode = 1L, stageCurrent = 480L)))
         }
         var gpuFreeMs = 0L
         val blockStarts = LongArray(blockAudioAfter.size)
@@ -1097,7 +1109,7 @@ class StreamingStartGateTest {
         events.sortWith(
             compareBy<Event> { it.timeMs }.thenBy {
                 when (it.kind) {
-                    "win1_done" -> 0
+                    "poll" -> 0
                     "block" -> 1
                     else -> 2
                 }
@@ -1115,7 +1127,10 @@ class StreamingStartGateTest {
 
         for (ev in events) {
             when (ev.kind) {
-                "win1_done" -> coord.onProgress(stageCode = 1L, stageCurrent = 481L, nowMs = ev.timeMs)
+                "poll" -> {
+                    val p = ev.poll!!
+                    coord.onProgress(p.stageCode, p.stageCurrent, p.timeMs, p.stageTotal)
+                }
                 "npu_rel" -> {
                     npuReleased = true
                     if (coord.onNpuReleased(npuReleased = true, fallbackReadEndMs = ev.timeMs)) {
@@ -1290,6 +1305,63 @@ class StreamingStartGateTest {
         )
         assertEquals(1, blkUnobs)
         assertEquals(44_000L, openUnobs)
+    }
+
+    @Test
+    fun vocoder256fDelayedPollCounterexampleNeverUnderruns() {
+        // Astra R2 P1 exact counterexample: [10000, 19000, 34000], 10s/blk, explicit 256,
+        // delayed poller sees LM current=570 at 23000ms.
+        // Previously using 23000ms as GPU start estimated 6000ms instead of 10000ms -> 720ms underrun!
+
+        // Case 1: With prior pre-unlock LM poll at 18000ms (current=450 <= 480) -> lower bound 18000ms
+        // estimates 11000ms GPU (>= true 10000ms) -> waits safely for blk1 (44000ms) with 0 underrun.
+        val (blkWithPre, openWithPre, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            customPolls = listOf(
+                ProgressPoll(18_000L, stageCode = 1L, stageCurrent = 450L),
+                ProgressPoll(23_000L, stageCode = 1L, stageCurrent = 570L),
+            ),
+        )
+        assertEquals(1, blkWithPre)
+        assertEquals(44_000L, openWithPre)
+
+        // Case 2: With prior pre-unlock RenderingFlow poll at 18500ms (10/18 < 2/3) -> lower bound 18500ms
+        // estimates 10500ms GPU (>= true 10000ms) -> waits safely for blk1 (44000ms) with 0 underrun.
+        val (blkFlowPre, openFlowPre, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            customPolls = listOf(
+                ProgressPoll(18_500L, stageCode = 2L, stageCurrent = 10L, stageTotal = 18L),
+                ProgressPoll(23_000L, stageCode = 1L, stageCurrent = 570L),
+            ),
+        )
+        assertEquals(1, blkFlowPre)
+        assertEquals(44_000L, openFlowPre)
+
+        // Case 3: Without ANY prior pre-unlock poll (only delayed LM current=570 at 23000ms):
+        // refuses to guess from 23000ms -> waits safely for blk1 (44000ms) with 0 underrun.
+        val (blkNoPre, openNoPre, _) = runSliced256Simulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1_000L,
+            winReadyMs = longArrayOf(10_000L, 19_000L, 34_000L),
+            blockDecodeMs = 10_000L,
+            autoDetect = true,
+            explicitFlag256 = true,
+            customPolls = listOf(
+                ProgressPoll(23_000L, stageCode = 1L, stageCurrent = 570L),
+            ),
+        )
+        assertEquals(1, blkNoPre)
+        assertEquals(44_000L, openNoPre)
     }
 
     @Test

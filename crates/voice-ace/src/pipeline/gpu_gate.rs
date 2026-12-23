@@ -205,6 +205,7 @@ pub(super) fn run_gpu_decode_worker<F>(
     worker_ticket: u64,
     worker_cancel: CancelToken,
     local_cancel: CancelToken,
+    mode_256_flag: Option<Arc<std::sync::atomic::AtomicU8>>,
     mut silence_fn: F,
 ) -> f64
 where
@@ -218,6 +219,9 @@ where
         local_cancel: local_cancel.clone(),
     });
     let mut stream_dec = StreamingLatentDecoder::new(prioritized_dec);
+    if let Some(flag) = mode_256_flag {
+        stream_dec.set_mode_observer(flag);
+    }
     let mut remaining_skip = 0usize;
     let mut worker_decode_ms = 0.0f64;
     let mut ready_res: Option<GpuReadyReservation<'_>> = None;
