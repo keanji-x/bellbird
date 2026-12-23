@@ -235,6 +235,9 @@ internal class StreamingStartGate(
 
         val postFirstAudioMs = appendedTotalMs - firstBlockAudioMs
         if (postFirstAudioMs < POST_FIRST_MEASURE_MIN_MS) {
+            // Observe any block boundaries crossed by tail slices (e.g. the 160 ms tail
+            // completing the 4,160 ms first block) so same-window GPU deltas stay exact.
+            observeMultiWindowBlocks(readEndMs, appendedTotalMs)
             return false
         }
 

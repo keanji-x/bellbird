@@ -916,4 +916,102 @@ class StreamingStartGateTest {
             availableBeforeBlock = audioMs
         }
     }
+
+    private fun runSlicedMultiWindowSimulation(
+        totalDurationMs: Long,
+        onNpuActiveMs: Long,
+        winReadyMs: LongArray,
+        blockUnlockWin: IntArray,
+        blockAudioAfter: LongArray,
+        blockDecodeMs: Long,
+        sliceMs: Long = 200L,
+    ): Triple<Int, Long, List<Pair<Long, Long>>> {
+        val gate = StreamingStartGate(estimatedDurationMs = totalDurationMs, streamStartMs = 1L)
+        gate.onNpuActive(onNpuActiveMs)
+
+        var gpuFreeMs = 0L
+        var appendedMs = 0L
+        var openBlock = -1
+        var openTimeMs = -1L
+        var openAudioMs = 0L
+        var openCount = 0
+        val arrivals = ArrayList<Pair<Long, Long>>()
+
+        for (i in blockAudioAfter.indices) {
+            val blockStart = maxOf(gpuFreeMs, winReadyMs[blockUnlockWin[i]])
+            val blockReady = blockStart + blockDecodeMs
+            gpuFreeMs = blockReady
+            val blockTarget = blockAudioAfter[i]
+            val npuRel = (blockUnlockWin[i] == winReadyMs.lastIndex)
+            arrivals.add(blockReady to blockTarget)
+
+            // Match real JNI 200 ms max reads: blocking first slice carries (blockStart, blockReady),
+            // subsequent buffered slices (including the 160 ms block-0 tail and 40 ms stride tails)
+            // drain immediately at blockReady.
+            var firstSlice = true
+            while (appendedMs < blockTarget) {
+                val readStart = if (firstSlice) blockStart else blockReady
+                firstSlice = false
+                appendedMs = (appendedMs + sliceMs).coerceAtMost(blockTarget)
+                val eof = (i == blockAudioAfter.lastIndex && appendedMs >= blockTarget)
+                if (gate.onReadResult(readStart, blockReady, appendedMs, eof = eof, npuReleased = npuRel)) {
+                    openCount++
+                    openBlock = i
+                    openTimeMs = blockReady
+                    openAudioMs = appendedMs
+                }
+            }
+        }
+
+        assertEquals("Gate must open strictly once", 1, openCount)
+        var availableBeforeBlock = openAudioMs
+        for ((readyMs, audioMs) in arrivals) {
+            if (readyMs <= openTimeMs) continue
+            val consumedMs = readyMs - openTimeMs
+            assertTrue(
+                "Underrun at t=${readyMs}ms: consumed=${consumedMs}ms >= available=${availableBeforeBlock}ms",
+                consumedMs < availableBeforeBlock,
+            )
+            availableBeforeBlock = audioMs
+        }
+        assertTrue(
+            "EOF must arrive before playback ends: ${arrivals.last().first - openTimeMs}ms < ${totalDurationMs}ms",
+            arrivals.last().first - openTimeMs < totalDurationMs,
+        )
+        return Triple(openBlock, openTimeMs, arrivals)
+    }
+
+    @Test
+    fun slice200msWith160msTailFastGpuMeasuresExactBlockAndOpensAtBlk2() {
+        // Real 704f (28,160 ms) rc.16 timeline with 200 ms JNI reads + 160 ms tail on block 0
+        // and 40 ms tails on stride blocks 1..5. Fast GPU = 2.5 s/block.
+        val (openBlock, openTimeMs, _) = runSlicedMultiWindowSimulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 6_800L,
+            winReadyMs = longArrayOf(17_800L, 28_800L, 39_800L),
+            blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2),
+            blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L),
+            blockDecodeMs = 2_500L,
+        )
+        assertEquals("Must open at blk 2 (31.3s) under 200 ms slicing", 2, openBlock)
+        assertEquals(31_300L, openTimeMs)
+    }
+
+    @Test
+    fun slice200msWith160msTailSlowGpu704f11sWindowDoesNotOpenAt23sOrUnderrun() {
+        // Regression for Astra R1 P1: 704f / 11s NPU windows / 6s slow GPU with 200 ms JNI slices
+        // + 160 ms tail on block 0. Previously 4,160 ms was skipped during the early return after
+        // latching at 4,000 ms, corrupting maxSameWindowBlockMs to 0 ms and falsely opening at 23s
+        // (underrunning at blk 3 at 35s).
+        val (openBlock, openTimeMs, _) = runSlicedMultiWindowSimulation(
+            totalDurationMs = 28_160L,
+            onNpuActiveMs = 1L,
+            winReadyMs = longArrayOf(11_000L, 22_000L, 33_000L),
+            blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2),
+            blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 28_160L),
+            blockDecodeMs = 6_000L,
+        )
+        assertTrue("Must NOT falsely open at 23s (blk 1), got blk=$openBlock t=${openTimeMs}ms", openTimeMs > 23_000L)
+        assertTrue("Must open after blk 2+, got blk=$openBlock", openBlock >= 2)
+    }
 }
