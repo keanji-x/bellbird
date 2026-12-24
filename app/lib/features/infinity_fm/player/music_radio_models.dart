@@ -1,11 +1,11 @@
-import 'dart:convert';
-
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
 import '../../../core/platform/models/music_platform_models.dart';
 import 'endless_radio_scheduler.dart';
+import 'music_prompt_compiler.dart';
 
 export '../../../core/platform/models/music_platform_models.dart';
+export 'music_prompt_compiler.dart';
 
 /// UI step mapping for the 3-step generation indicator (`Arrange -> Render -> Decode`).
 extension MusicGenStageUi on MusicGenStage {
@@ -125,6 +125,8 @@ class FmStation {
     this.language = 'auto',
     this.isBuiltIn = true,
     this.customName,
+    this.allowsRandomVocals = true,
+    this.stationRevision = 1,
   });
 
   final String id;
@@ -138,6 +140,8 @@ class FmStation {
   final String language;
   final bool isBuiltIn;
   final String? customName;
+  final bool allowsRandomVocals;
+  final int stationRevision;
 
   String get formattedFrequency => frequencyMhz.toStringAsFixed(1);
 
@@ -159,12 +163,14 @@ class FmStation {
   }
 
   /// 7 curated official frequencies spanning 88.4–107.4 MHz.
+  /// Captions are polarity-neutral acoustic style descriptions; instrumental
+  /// vs vocal directives are injected exclusively by [MusicPromptCompiler].
   static const List<FmStation> defaultStations = [
     FmStation(
       id: 'lofi_piano',
       frequencyMhz: 88.4,
       caption:
-          'warm mellow lofi felt piano, soft vinyl crackle, dusty brushed drums, cozy late night study ambience, gentle tape saturation, instrumental',
+          'warm mellow lofi felt piano, soft vinyl crackle, dusty brushed drums, cozy late night study ambience, gentle tape saturation',
       bpm: 84,
       keyscale: 'C minor',
       timesignature: '4',
@@ -174,7 +180,7 @@ class FmStation {
       id: 'rainy_jazz',
       frequencyMhz: 91.8,
       caption:
-          'intimate rainy night jazz trio, smoky Rhodes electric piano, warm upright bass, delicate ride cymbal brush groove, relaxed nocturnal lounge mood, instrumental',
+          'intimate rainy night jazz trio, smoky Rhodes electric piano, warm upright bass, delicate ride cymbal brush groove, relaxed nocturnal lounge mood',
       bpm: 92,
       keyscale: 'F major',
       timesignature: '4',
@@ -184,7 +190,7 @@ class FmStation {
       id: 'morning_folk',
       frequencyMhz: 95.2,
       caption:
-          'sunlit acoustic fingerstyle folk guitar, soft shaker percussion, warm mellow cello pad, peaceful morning coffee breeze, organic studio recording, instrumental',
+          'sunlit acoustic fingerstyle folk guitar, soft shaker percussion, warm mellow cello pad, peaceful morning coffee breeze, organic studio recording',
       bpm: 102,
       keyscale: 'G major',
       timesignature: '4',
@@ -194,17 +200,18 @@ class FmStation {
       id: 'focus_ambient',
       frequencyMhz: 98.6,
       caption:
-          'minimalist warm analog ambient drone, soft evolving glass synthesizer chords, subtle distant rain texture, deep calm concentration atmosphere, slow breathing rhythm, instrumental',
+          'minimalist warm analog ambient drone, soft evolving glass synthesizer chords, subtle distant rain texture, deep calm concentration atmosphere, slow breathing rhythm',
       bpm: 72,
       keyscale: 'D minor',
       timesignature: '4',
       paletteIndex: 6, // celadonPorcelain (light ceramic)
+      allowsRandomVocals: false,
     ),
     FmStation(
       id: 'city_pop',
       frequencyMhz: 102.0,
       caption:
-          'nostalgic sunset city pop groove, silky FM synth chords, funky slap bassline, crisp vintage drum machine, shimmering electric guitar rhythm, breezy Tokyo evening vibe, instrumental',
+          'nostalgic sunset city pop groove, silky FM synth chords, funky slap bassline, crisp vintage drum machine, shimmering electric guitar rhythm, breezy Tokyo evening vibe',
       bpm: 112,
       keyscale: 'A minor',
       timesignature: '4',
@@ -214,22 +221,21 @@ class FmStation {
       id: 'tea_chamber',
       frequencyMhz: 104.8,
       caption:
-          'serene minimalist chamber ensemble, delicate pizzicato strings, lyrical solo cello and warm viola harmony, quiet wooden tea room acoustics, refined contemplative waltz feel, instrumental',
+          'serene minimalist chamber ensemble, delicate pizzicato strings, lyrical solo cello and warm viola harmony, quiet wooden tea room acoustics, refined contemplative waltz feel',
       bpm: 78,
       keyscale: 'E minor',
       timesignature: '3',
       paletteIndex: 2, // sageAsh
+      allowsRandomVocals: false,
     ),
     FmStation(
       id: 'indie_vocal',
       frequencyMhz: 107.4,
       caption:
-          'soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere',
+          'soft indie acoustic ballad, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere',
       bpm: 96,
       keyscale: 'D major',
       timesignature: '4',
-      defaultLyrics:
-          '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door',
       paletteIndex: 5, // terracotta
     ),
   ];
@@ -255,6 +261,8 @@ class FmStation {
     bool? isBuiltIn,
     String? customName,
     bool clearCustomName = false,
+    bool? allowsRandomVocals,
+    int? stationRevision,
   }) => FmStation(
     id: id ?? this.id,
     frequencyMhz: frequencyMhz ?? this.frequencyMhz,
@@ -267,6 +275,8 @@ class FmStation {
     language: language ?? this.language,
     isBuiltIn: isBuiltIn ?? this.isBuiltIn,
     customName: clearCustomName ? null : (customName ?? this.customName),
+    allowsRandomVocals: allowsRandomVocals ?? this.allowsRandomVocals,
+    stationRevision: stationRevision ?? this.stationRevision,
   );
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -278,9 +288,20 @@ class FmStation {
     'timesignature': timesignature,
     'defaultLyrics': defaultLyrics,
     'paletteIndex': paletteIndex,
+    'allowsRandomVocals': allowsRandomVocals,
+    'stationRevision': stationRevision,
     if (customName != null && customName!.trim().isNotEmpty)
       'customName': customName!.trim(),
   };
+
+  static final RegExp _legacyTrailingInstrumentalRe = RegExp(
+    r',\s*instrumental$',
+    caseSensitive: false,
+  );
+  static const String _legacyIndieVocalCaption =
+      'soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere';
+  static const String _legacyIndieVocalDefaultLyrics =
+      '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door';
 
   static FmStation? fromJson(
     Map<dynamic, dynamic> map, {
@@ -311,9 +332,48 @@ class FmStation {
     if (!isBuiltIn && (customName == null || customName.isEmpty)) return null;
     final rawCaption = (map['caption'] as String?)?.trim() ?? '';
     if (!isBuiltIn && rawCaption.isEmpty) return null;
-    final caption = rawCaption.isNotEmpty
+    final isLegacySchema =
+        !map.containsKey('stationRevision') &&
+        !map.containsKey('allowsRandomVocals');
+    String caption = rawCaption.isNotEmpty
         ? rawCaption
         : (fallback?.caption ?? '');
+    if (isBuiltIn &&
+        isLegacySchema &&
+        fallback != null &&
+        _legacyTrailingInstrumentalRe.hasMatch(caption)) {
+      final stripped = caption.replaceFirst(_legacyTrailingInstrumentalRe, '').trim();
+      if (stripped == fallback.caption) {
+        caption = fallback.caption;
+      }
+    }
+    if (isBuiltIn &&
+        isLegacySchema &&
+        fallback != null &&
+        fallback.id == 'indie_vocal' &&
+        caption == _legacyIndieVocalCaption) {
+      caption = fallback.caption;
+    }
+    final rawAllowsVocals = map['allowsRandomVocals'];
+    final allowsRandomVocals = rawAllowsVocals is bool
+        ? rawAllowsVocals
+        : (isBuiltIn && fallback != null ? fallback.allowsRandomVocals : true);
+    final rawRevision = map['stationRevision'];
+    final stationRevision =
+        rawRevision is num && rawRevision.isFinite && rawRevision.toInt() >= 1
+            ? rawRevision.toInt()
+            : 1;
+    var defaultLyrics =
+        (map['defaultLyrics'] as String?)?.trim() ??
+        fallback?.defaultLyrics ??
+        '';
+    if (isBuiltIn &&
+        isLegacySchema &&
+        fallback != null &&
+        fallback.id == 'indie_vocal' &&
+        defaultLyrics == _legacyIndieVocalDefaultLyrics) {
+      defaultLyrics = '';
+    }
     return FmStation(
       id: id,
       frequencyMhz: isBuiltIn && fallback != null
@@ -329,15 +389,14 @@ class FmStation {
           ((map['timesignature'] as String?)?.trim().isNotEmpty == true)
               ? (map['timesignature'] as String).trim()
               : (fallback?.timesignature ?? '4'),
-      defaultLyrics:
-          (map['defaultLyrics'] as String?)?.trim() ??
-          fallback?.defaultLyrics ??
-          '',
+      defaultLyrics: defaultLyrics,
       paletteIndex: paletteIndex,
       language: 'auto',
       isBuiltIn: isBuiltIn,
       customName:
           (customName != null && customName.isNotEmpty) ? customName : null,
+      allowsRandomVocals: allowsRandomVocals,
+      stationRevision: stationRevision,
     );
   }
 
@@ -355,7 +414,9 @@ class FmStation {
           other.paletteIndex == paletteIndex &&
           other.language == language &&
           other.isBuiltIn == isBuiltIn &&
-          other.customName == customName;
+          other.customName == customName &&
+          other.allowsRandomVocals == allowsRandomVocals &&
+          other.stationRevision == stationRevision;
 
   @override
   int get hashCode => Object.hash(
@@ -370,6 +431,8 @@ class FmStation {
     language,
     isBuiltIn,
     customName,
+    allowsRandomVocals,
+    stationRevision,
   );
 }
 
@@ -449,7 +512,8 @@ class MusicTuneConfig {
   bool get hasCustomBpm => bpm != null;
 
   /// Serializes parameters matching Rust `MusicRequestParams` in `voice-service/src/music.rs`.
-  /// Always sends `'language': 'auto'` so Chinese/English lyrics auto-detect properly.
+  /// Delegates polarity stripping/injection to [MusicPromptCompiler.compile] while
+  /// preserving [effectiveDurationSecs] unless [durationSecsOverride] is passed.
   String toRequestJson({
     required int seed,
     String? rollingSessionId,
@@ -457,28 +521,27 @@ class MusicTuneConfig {
     double? durationSecsOverride,
     bool warmupOnly = false,
   }) {
-    final sid = rollingSessionId?.trim() ?? '';
-    final shouldContinue =
-        (continueRolling ?? rollingContinuation) && sid.isNotEmpty;
-    final reqDuration = (durationSecsOverride ?? effectiveDurationSecs).clamp(
-      2.0,
-      120.0,
+    final activeStation = station;
+    final plan = MusicPromptCompiler.compile(
+      stationId: activeStation.id,
+      stationRevision: activeStation.stationRevision,
+      baseCaption: effectiveCaption,
+      bpm: effectiveBpm,
+      keyscale: effectiveKeyscale,
+      timesignature: activeStation.timesignature,
+      seed: seed,
+      renderMode: renderMode,
+      mode: MusicPlaybackMode.radio,
+      rollingRequested: continueRolling ?? rollingContinuation,
+      lyrics: effectiveLyrics,
+      lyricId: activeLyricId,
+      durationSecsOverride: durationSecsOverride ?? effectiveDurationSecs,
     );
-    final payload = <String, Object?>{
-      'caption': effectiveCaption,
-      'lyrics': effectiveLyrics,
-      'duration_secs': reqDuration,
-      'quality_profile': renderMode.qualityProfile,
-      'bpm': effectiveBpm,
-      'keyscale': effectiveKeyscale,
-      'timesignature': station.timesignature,
-      'language': 'auto',
-      'seed': seed < 0 ? 0 : seed,
-      'continue_rolling': shouldContinue,
-      if (sid.isNotEmpty) 'rolling_session_id': sid,
-      if (warmupOnly) 'warmup_only': true,
-    };
-    return jsonEncode(payload);
+    return plan.toRequestJson(
+      rollingSessionId: rollingSessionId,
+      continueRolling: continueRolling,
+      warmupOnly: warmupOnly,
+    );
   }
 
   MusicTuneConfig copyWith({

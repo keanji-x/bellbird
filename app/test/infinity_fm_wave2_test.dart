@@ -77,6 +77,7 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    bool fullSegment = false,
   }) async {
     final gate = saveFavoriteGate;
     if (gate != null) {
@@ -90,6 +91,7 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
       caption: caption,
       seconds: seconds,
       lyricId: lyricId,
+      fullSegment: fullSegment,
     );
   }
 }

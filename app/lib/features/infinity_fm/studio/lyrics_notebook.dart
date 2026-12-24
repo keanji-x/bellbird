@@ -165,6 +165,8 @@ class LyricDraft {
     required this.rawLyrics,
     this.isBuiltIn = false,
     this.updatedAtMs = 0,
+    this.inRadioPool = false,
+    this.revision = 1,
   });
 
   final String id;
@@ -172,6 +174,15 @@ class LyricDraft {
   final String rawLyrics;
   final bool isBuiltIn;
   final int updatedAtMs;
+
+  /// Explicit privacy-preserving opt-in controlling whether the radio sampler
+  /// may randomly pick this lyric draft for background vocal generation.
+  /// Always defaults to `false`; decoupled from pinning and favorites.
+  final bool inRadioPool;
+
+  /// Monotonic lyric text revision (`>= 1`). Incremented when [rawLyrics]
+  /// changes substantively.
+  final int revision;
 
   String get previewLine => stripLyricStructureTags(rawLyrics);
 
@@ -181,12 +192,16 @@ class LyricDraft {
     String? rawLyrics,
     bool? isBuiltIn,
     int? updatedAtMs,
+    bool? inRadioPool,
+    int? revision,
   }) => LyricDraft(
     id: id ?? this.id,
     title: title ?? this.title,
     rawLyrics: rawLyrics ?? this.rawLyrics,
     isBuiltIn: isBuiltIn ?? this.isBuiltIn,
     updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+    inRadioPool: inRadioPool ?? this.inRadioPool,
+    revision: revision ?? this.revision,
   );
 
   Map<String, Object?> toJson() => <String, Object?>{
@@ -194,6 +209,8 @@ class LyricDraft {
     'title': title,
     'rawLyrics': rawLyrics,
     'updatedAtMs': updatedAtMs,
+    'inRadioPool': inRadioPool,
+    'revision': revision,
   };
 
   static LyricDraft? fromJson(Map<dynamic, dynamic> map) {
@@ -205,12 +222,20 @@ class LyricDraft {
     final updatedAtMs = rawUpdated is num && rawUpdated.isFinite
         ? rawUpdated.toInt()
         : 0;
+    final inRadioPool = map['inRadioPool'] == true;
+    final rawRevision = map['revision'];
+    final revision =
+        rawRevision is num && rawRevision.isFinite && rawRevision.toInt() >= 1
+            ? rawRevision.toInt()
+            : 1;
     return LyricDraft(
       id: id,
       title: title,
       rawLyrics: raw,
       isBuiltIn: false,
       updatedAtMs: updatedAtMs,
+      inRadioPool: inRadioPool,
+      revision: revision,
     );
   }
 
@@ -250,8 +275,18 @@ class LyricDraft {
           other.title == title &&
           other.rawLyrics == rawLyrics &&
           other.isBuiltIn == isBuiltIn &&
-          other.updatedAtMs == updatedAtMs;
+          other.updatedAtMs == updatedAtMs &&
+          other.inRadioPool == inRadioPool &&
+          other.revision == revision;
 
   @override
-  int get hashCode => Object.hash(id, title, rawLyrics, isBuiltIn, updatedAtMs);
+  int get hashCode => Object.hash(
+    id,
+    title,
+    rawLyrics,
+    isBuiltIn,
+    updatedAtMs,
+    inRadioPool,
+    revision,
+  );
 }

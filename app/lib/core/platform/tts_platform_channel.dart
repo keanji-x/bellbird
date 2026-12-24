@@ -267,6 +267,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<MusicPlaybackEvent?> musicGetState() => _music.musicGetState();
   @override
+  Future<MusicCapabilities?> musicGetCapabilities() =>
+      _music.musicGetCapabilities();
+  @override
   Future<bool> musicSeek(int positionMs) => _music.musicSeek(positionMs);
   @override
   Future<MusicSessionHistory> musicGetSessionHistory() =>
@@ -295,6 +298,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    bool fullSegment = false,
   }) => _music.musicSaveFavoriteWav(
     title: title,
     presetId: presetId,
@@ -303,6 +307,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     caption: caption,
     seconds: seconds,
     lyricId: lyricId,
+    fullSegment: fullSegment,
   );
   @override
   Future<List<MusicFavorite>> musicListFavorites() =>

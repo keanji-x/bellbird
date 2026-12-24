@@ -11,6 +11,166 @@ import 'music_playback_state.dart';
 
 export 'music_playback_state.dart';
 
+/// Read-only capability snapshot reported by the active native music model
+/// (`musicGetCapabilities`). Mirrors Android `MusicCapabilities.kt`.
+class MusicCapabilities {
+  const MusicCapabilities({
+    required this.capacity,
+    required this.windowFrames,
+    required this.windowOverlapFrames,
+    required this.windowStrideFrames,
+    required this.recommendedSegmentMs,
+    required this.maxDurationMs,
+    required this.promptMaxTokens,
+    required this.lyricsMaxTokens,
+    required this.textBudgetTokens,
+    this.shortDitTextBudgetTokens,
+    required this.usesNpuDecoder,
+    required this.supportsIntraSongStreaming,
+  });
+
+  final int capacity;
+  final int windowFrames;
+  final int windowOverlapFrames;
+  final int windowStrideFrames;
+  final int recommendedSegmentMs;
+  final int maxDurationMs;
+  final int promptMaxTokens;
+  final int lyricsMaxTokens;
+  final int textBudgetTokens;
+  final int? shortDitTextBudgetTokens;
+  final bool usesNpuDecoder;
+  final bool supportsIntraSongStreaming;
+
+  static const int _maxInt32 = 0x7FFFFFFF;
+
+  /// Parses a wire map returned by `musicGetCapabilities`.
+  ///
+  /// Returns `null` when any required field is missing, has an unexpected type,
+  /// is non-finite, negative, or exceeds its wire integer bounds.
+  static MusicCapabilities? fromMap(Map<dynamic, dynamic>? map) {
+    if (map == null) return null;
+
+    int? readNonNegInt32(String key) {
+      final raw = map[key];
+      if (raw is! int || raw < 0 || raw > _maxInt32) return null;
+      return raw;
+    }
+
+    int? readNonNegLong(String key) {
+      final raw = map[key];
+      if (raw is! int || raw < 0) return null;
+      return raw;
+    }
+
+    bool? readBool(String key) {
+      final raw = map[key];
+      return raw is bool ? raw : null;
+    }
+
+    final shortDitRaw = map['shortDitTextBudgetTokens'];
+    final int? shortDitTextBudgetTokens;
+    if (shortDitRaw == null) {
+      shortDitTextBudgetTokens = null;
+    } else if (shortDitRaw is int &&
+        shortDitRaw >= 0 &&
+        shortDitRaw <= _maxInt32) {
+      shortDitTextBudgetTokens = shortDitRaw;
+    } else {
+      return null;
+    }
+
+    final capacity = readNonNegInt32('capacity');
+    final windowFrames = readNonNegInt32('windowFrames');
+    final windowOverlapFrames = readNonNegInt32('windowOverlapFrames');
+    final windowStrideFrames = readNonNegInt32('windowStrideFrames');
+    final recommendedSegmentMs = readNonNegLong('recommendedSegmentMs');
+    final maxDurationMs = readNonNegLong('maxDurationMs');
+    final promptMaxTokens = readNonNegInt32('promptMaxTokens');
+    final lyricsMaxTokens = readNonNegInt32('lyricsMaxTokens');
+    final textBudgetTokens = readNonNegInt32('textBudgetTokens');
+    final usesNpuDecoder = readBool('usesNpuDecoder');
+    final supportsIntraSongStreaming = readBool('supportsIntraSongStreaming');
+
+    if (capacity == null ||
+        windowFrames == null ||
+        windowOverlapFrames == null ||
+        windowStrideFrames == null ||
+        recommendedSegmentMs == null ||
+        maxDurationMs == null ||
+        promptMaxTokens == null ||
+        lyricsMaxTokens == null ||
+        textBudgetTokens == null ||
+        usesNpuDecoder == null ||
+        supportsIntraSongStreaming == null) {
+      return null;
+    }
+
+    return MusicCapabilities(
+      capacity: capacity,
+      windowFrames: windowFrames,
+      windowOverlapFrames: windowOverlapFrames,
+      windowStrideFrames: windowStrideFrames,
+      recommendedSegmentMs: recommendedSegmentMs,
+      maxDurationMs: maxDurationMs,
+      promptMaxTokens: promptMaxTokens,
+      lyricsMaxTokens: lyricsMaxTokens,
+      textBudgetTokens: textBudgetTokens,
+      shortDitTextBudgetTokens: shortDitTextBudgetTokens,
+      usesNpuDecoder: usesNpuDecoder,
+      supportsIntraSongStreaming: supportsIntraSongStreaming,
+    );
+  }
+
+  Map<String, Object?> toMap() => <String, Object?>{
+    'capacity': capacity,
+    'windowFrames': windowFrames,
+    'windowOverlapFrames': windowOverlapFrames,
+    'windowStrideFrames': windowStrideFrames,
+    'recommendedSegmentMs': recommendedSegmentMs,
+    'maxDurationMs': maxDurationMs,
+    'promptMaxTokens': promptMaxTokens,
+    'lyricsMaxTokens': lyricsMaxTokens,
+    'textBudgetTokens': textBudgetTokens,
+    'shortDitTextBudgetTokens': shortDitTextBudgetTokens,
+    'usesNpuDecoder': usesNpuDecoder,
+    'supportsIntraSongStreaming': supportsIntraSongStreaming,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MusicCapabilities &&
+          other.capacity == capacity &&
+          other.windowFrames == windowFrames &&
+          other.windowOverlapFrames == windowOverlapFrames &&
+          other.windowStrideFrames == windowStrideFrames &&
+          other.recommendedSegmentMs == recommendedSegmentMs &&
+          other.maxDurationMs == maxDurationMs &&
+          other.promptMaxTokens == promptMaxTokens &&
+          other.lyricsMaxTokens == lyricsMaxTokens &&
+          other.textBudgetTokens == textBudgetTokens &&
+          other.shortDitTextBudgetTokens == shortDitTextBudgetTokens &&
+          other.usesNpuDecoder == usesNpuDecoder &&
+          other.supportsIntraSongStreaming == supportsIntraSongStreaming;
+
+  @override
+  int get hashCode => Object.hash(
+    capacity,
+    windowFrames,
+    windowOverlapFrames,
+    windowStrideFrames,
+    recommendedSegmentMs,
+    maxDurationMs,
+    promptMaxTokens,
+    lyricsMaxTokens,
+    textBudgetTokens,
+    shortDitTextBudgetTokens,
+    usesNpuDecoder,
+    supportsIntraSongStreaming,
+  );
+}
+
 /// Semantic quality profile forwarded to `MusicRequestParams` (`quality_profile`).
 /// Model-specific solver & caching hyperparameters live in the bundle manifest.
 enum MusicRenderMode {
