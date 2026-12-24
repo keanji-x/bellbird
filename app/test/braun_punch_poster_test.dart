@@ -1264,5 +1264,50 @@ void main() {
         expect(trackMeta.data, contains('SEED #4275878552'));
       },
     );
+
+    test(
+      'parseEncodedPunchMatrixResult rejects non-finite tierId and wrong-typed reason/fieldName without throwing',
+      () {
+        for (final bad in <Map<String, dynamic>>[
+          {
+            'ok': true,
+            'tierId': double.nan,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': 10,
+          },
+          {
+            'ok': true,
+            'tierId': double.infinity,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': 10,
+          },
+          {
+            'ok': true,
+            'tierId': 0.5,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': 10,
+          },
+          {
+            'ok': true,
+            'tierId': 0,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': -1,
+          },
+          {'ok': false, 'reason': 123},
+          {
+            'ok': false,
+            'reason': 'fieldTooLong',
+            'fieldName': 42,
+            'requiredBytes': 100,
+            'maxBytes': 80,
+          },
+        ]) {
+          final parsed = parseEncodedPunchMatrixResult(bad);
+          expect(parsed.matrix, isNull);
+          expect(parsed.overflow, isNull);
+          expect(parsed.errorReason, 'invalid_response');
+        }
+      },
+    );
   });
 }

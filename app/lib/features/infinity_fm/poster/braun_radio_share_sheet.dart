@@ -289,7 +289,12 @@ class _BraunRadioShareSheetContentState
   Future<void> _encodeCurrentPayload() async {
     final seq = ++_encodeSeq;
     final payload = _effectivePayload;
-    final raw = await widget.bridge.musicEncodePunchPoster(payload.toMap());
+    Map<String, dynamic>? raw;
+    try {
+      raw = await widget.bridge.musicEncodePunchPoster(payload.toMap());
+    } on Object {
+      raw = null;
+    }
     if (!mounted || seq != _encodeSeq) return;
     setState(() {
       _encoding = false;

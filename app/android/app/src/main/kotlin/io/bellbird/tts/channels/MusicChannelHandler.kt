@@ -297,12 +297,25 @@ internal class MusicChannelHandler(
                 if (args == null) {
                     result.success(mapOf("ok" to false, "reason" to "invalidPayload"))
                 } else {
+                    val cancelled = mapOf("ok" to false, "reason" to "cancelled")
+                    val replied = AtomicBoolean(false)
+                    fun replyOnce(payload: Map<String, Any?>) {
+                        if (replied.compareAndSet(false, true)) {
+                            result.success(payload)
+                        }
+                    }
                     executor.submitOrCancel(
                         isDestroyed = activityDestroyed::get,
-                        onRejected = { result.success(mapOf("ok" to false, "reason" to "cancelled")) },
+                        onRejected = { replyOnce(cancelled) },
                     ) {
+                        if (activityDestroyed.get()) {
+                            activity.runOnUiThread { replyOnce(cancelled) }
+                            return@submitOrCancel
+                        }
                         val encoded = BraunPunchCodec.encodePayloadMap(args)
-                        activity.runOnUiThread { result.success(encoded) }
+                        activity.runOnUiThread {
+                            replyOnce(if (activityDestroyed.get()) cancelled else encoded)
+                        }
                     }
                 }
             }

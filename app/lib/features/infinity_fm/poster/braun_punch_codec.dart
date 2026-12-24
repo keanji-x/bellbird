@@ -272,7 +272,12 @@ EncodedPunchMatrixResult parseEncodedPunchMatrixResult(
     final tierRaw = raw['tierId'];
     final bitsRaw = raw['bits'];
     final payloadBytesRaw = raw['payloadBytes'];
-    final tier = tierRaw is num ? PunchTier.byId(tierRaw.toInt()) : null;
+    final tier =
+        tierRaw is num &&
+            tierRaw.isFinite &&
+            tierRaw == tierRaw.truncateToDouble()
+        ? PunchTier.byId(tierRaw.toInt())
+        : null;
     final bits = bitsRaw is Uint8List
         ? bitsRaw
         : (bitsRaw is List<int> ? Uint8List.fromList(bitsRaw) : null);
@@ -280,7 +285,9 @@ EncodedPunchMatrixResult parseEncodedPunchMatrixResult(
         bits == null ||
         bits.length != tier.cols * tier.rows ||
         payloadBytesRaw is! num ||
-        !payloadBytesRaw.isFinite) {
+        !payloadBytesRaw.isFinite ||
+        payloadBytesRaw != payloadBytesRaw.truncateToDouble() ||
+        payloadBytesRaw.toInt() < 0) {
       return const EncodedPunchMatrixResult.error('invalid_response');
     }
     return EncodedPunchMatrixResult.ok(
@@ -292,11 +299,19 @@ EncodedPunchMatrixResult parseEncodedPunchMatrixResult(
       ),
     );
   }
-  final reason = raw['reason'] as String?;
+  final reasonRaw = raw['reason'];
+  if (reasonRaw != null && reasonRaw is! String) {
+    return const EncodedPunchMatrixResult.error('invalid_response');
+  }
+  final reason = reasonRaw as String?;
   if (reason == 'fieldTooLong' || reason == 'compressedTooLarge') {
     final requiredRaw = raw['requiredBytes'];
     final maxRaw = raw['maxBytes'];
-    final fieldName = raw['fieldName'] as String?;
+    final fieldNameRaw = raw['fieldName'];
+    if (fieldNameRaw != null && fieldNameRaw is! String) {
+      return const EncodedPunchMatrixResult.error('invalid_response');
+    }
+    final fieldName = fieldNameRaw as String?;
     final requiredBytes = requiredRaw is num && requiredRaw.isFinite
         ? requiredRaw.toInt()
         : 0;
