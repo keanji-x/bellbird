@@ -562,11 +562,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     rotationDeg: null,
     payload: null,
   );
-  ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?
-  musicPendingImportedPoster;
-  final List<
-    ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})
-  > musicPendingImportedQueue = [];
 
   void emitMusicEvent(MusicPlaybackEvent event) {
     musicState = event;
@@ -819,10 +814,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     return (ok: true, code: 'OK');
   }
 
-  @override
-  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
-  musicPickAndDecodePoster() async => musicPickPosterResult;
-
   Future<
     ({
       bool ok,
@@ -830,21 +821,16 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       int? tier,
       int? rotationDeg,
       Map<String, Object?>? payload,
-    })?
+    })
   >
   Function()?
-  onConsumePendingImportedPoster;
+  onPickAndDecodePoster;
 
   @override
-  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
-  musicConsumePendingImportedPoster() async {
-    final hook = onConsumePendingImportedPoster;
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
+  musicPickAndDecodePoster() async {
+    final hook = onPickAndDecodePoster;
     if (hook != null) return hook();
-    if (musicPendingImportedQueue.isNotEmpty) {
-      return musicPendingImportedQueue.removeAt(0);
-    }
-    final out = musicPendingImportedPoster;
-    musicPendingImportedPoster = null;
-    return out;
+    return musicPickPosterResult;
   }
 }

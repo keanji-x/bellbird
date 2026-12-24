@@ -12,8 +12,8 @@ enum BraunPosterImportAction {
   saveOnly,
 }
 
-/// Parses a decoded platform map from `musicPickAndDecodePoster` or
-/// `musicConsumePendingImportedPoster` into a validated [PunchPayload].
+/// Parses a decoded platform map from `musicPickAndDecodePoster` into a
+/// validated [PunchPayload].
 PunchPayload? parseDecodedPunchPayload(Map<String, Object?>? map) {
   if (map == null) return null;
   int parseInt(Object? raw, int fallback) =>

@@ -92,7 +92,6 @@ class MainActivity : FlutterActivity() {
     private lateinit var voiceRecorder: VoiceRecorder
     private lateinit var musicPlayer: StereoMusicPlayer
     private lateinit var musicPosterBridge: MusicPosterBridge
-    private var mainMethodChannel: MethodChannel? = null
     private val activityDestroyed = AtomicBoolean(false)
     private val workerSeq = AtomicInteger(1)
     private val workerExecutor: ExecutorService = Executors.newCachedThreadPool { task ->
@@ -131,12 +130,6 @@ class MainActivity : FlutterActivity() {
             activity = this,
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
-            onPendingImported = {
-                mainMethodChannel?.invokeMethod("musicPosterImported", null)
-            },
-            onImportQueueBusy = {
-                mainMethodChannel?.invokeMethod("musicPosterImportBusy", null)
-            },
         )
         val musicHandler = MusicChannelHandler(
             activity = this,
@@ -285,22 +278,11 @@ class MainActivity : FlutterActivity() {
             })
 
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
-        mainMethodChannel = channel
         channel.setMethodCallHandler { call, result ->
             for (handler in methodHandlers) {
                 if (handler.handle(call, result)) return@setMethodCallHandler
             }
             result.notImplemented()
-        }
-        // Handle cold-start ACTION_SEND image/* share intent once the bridge is ready.
-        musicPosterBridge.handleIncomingSendIntent(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (::musicPosterBridge.isInitialized) {
-            musicPosterBridge.handleIncomingSendIntent(intent)
         }
     }
 

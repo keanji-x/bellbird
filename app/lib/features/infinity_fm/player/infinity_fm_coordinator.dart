@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/l10n/app_strings.dart';
@@ -23,8 +22,8 @@ typedef _PosterImportResult = ({
   Map<String, Object?>? payload,
 });
 
-/// Coordinates Infinity FM modal sheets, poster share/import queues, and
-/// incoming native poster MethodCalls outside the top-level shell.
+/// Coordinates Infinity FM modal sheets and in-app poster share/import flows
+/// outside the top-level shell.
 class InfinityFmFlowCoordinator {
   InfinityFmFlowCoordinator({
     required this.controller,
@@ -43,26 +42,12 @@ class InfinityFmFlowCoordinator {
   final void Function(String message) showSnack;
 
   bool _disposed = false;
-  bool _drainingImportQueue = false;
-  bool _importRecheckRequested = false;
   bool _pickingPoster = false;
-  final List<_PosterImportResult> _localPosterImportQueue = [];
 
   bool get _alive => !_disposed && isMounted();
 
   void dispose() {
     _disposed = true;
-    _localPosterImportQueue.clear();
-  }
-
-  Future<dynamic> handleNativeCall(MethodCall call) async {
-    if (!_alive) return null;
-    if (call.method == 'musicPosterImported') {
-      unawaited(drainPendingImportedPosters());
-    } else if (call.method == 'musicPosterImportBusy') {
-      showSnack(AppStrings.of(getContext()).radioImportQueueBusySnack);
-    }
-    return null;
   }
 
   Future<void> openTuneSheet() async {
@@ -384,46 +369,10 @@ class InfinityFmFlowCoordinator {
     _pickingPoster = true;
     try {
       final res = await bridge.musicPickAndDecodePoster();
-      if (!_alive) return;
-      if (res.code == 'CANCELLED') {
-        unawaited(drainPendingImportedPosters());
-        return;
-      }
-      _localPosterImportQueue.add(res);
-      await drainPendingImportedPosters();
+      if (!_alive || res.code == 'CANCELLED') return;
+      await _presentDecodedPosterResult(res);
     } finally {
       _pickingPoster = false;
-    }
-  }
-
-  Future<void> drainPendingImportedPosters() async {
-    if (!_alive) return;
-    if (_drainingImportQueue) {
-      _importRecheckRequested = true;
-      return;
-    }
-    // Acquire the single-consumer lock synchronously BEFORE the very first await.
-    _drainingImportQueue = true;
-    try {
-      while (_alive) {
-        _importRecheckRequested = false;
-        _PosterImportResult? next;
-        if (_localPosterImportQueue.isNotEmpty) {
-          next = _localPosterImportQueue.removeAt(0);
-        } else {
-          next = await bridge.musicConsumePendingImportedPoster();
-        }
-        if (!_alive) break;
-        if (next == null) {
-          if (_importRecheckRequested || _localPosterImportQueue.isNotEmpty) {
-            continue;
-          }
-          break;
-        }
-        await _presentDecodedPosterResult(next);
-      }
-    } finally {
-      _drainingImportQueue = false;
     }
   }
 

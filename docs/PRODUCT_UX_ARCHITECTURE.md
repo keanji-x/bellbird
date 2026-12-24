@@ -154,7 +154,7 @@ flowchart LR
      - **NPU‖GPU 并发与双声码器后端**：通过 `npuReleased` 提前释放 NPU 许可触发下一段预生成；声码器同时支持 V79 **All-NPU FP16 声码器**（`dec_pre`/`dec_front`/`dec_tail` 配合流式立体声 iSTFT，`#235`/`#240`）与 **Vulkan 256f 声码器**（`libvk_ace_decoder.so`，`#234`）。
      - **锁屏随身听与温控退让**：Android `MediaSession` 前台服务（`MusicPlaybackService`）承接锁屏/蓝牙线控切歌，高热温控降档由 `StereoMusicPlayer` / `MusicThermalPolicy` 结合系统与电池温度策略统一管理。
   6. **Braun 手提袖珍收音机实体分享海报（Wave 5, `#254`）**：
-     - **零二维码光学乐谱**：将电台频点/风格/歌词/Seed 编码进收音机穿孔网罩点阵（`BraunPunchCodec`），导出实体海报 PNG；另一台设备通过系统选图或 `ACTION_SEND` 分享即可**离线光学识图还原**（零新增敏感权限）。
+     - **零二维码光学乐谱**：将电台频点/风格/歌词/Seed 编码进收音机穿孔网罩点阵（`BraunPunchCodec`），导出实体海报 PNG；在 App 内通过零权限系统选图即可**离线光学识图还原**（不挂全域 `ACTION_SEND image/*`，零新增敏感权限）。
 
 ### 第六幕：跑分与排障（信任闭环）
 - **不服跑个分（`BenchmarkPage`）**：`ModelCapabilities.benchmarkKind`（`none` / `ttsRtf` / `musicRtf`）用于描述当前活跃模型的跑分能力与模态（设置页/模型管理页的跑分入口本身不以 `benchmarkKind` 做显隐门控）；TTS（`BenchmarkKind.ttsRtf`，`PublicSelfCheck.run`）与 Music（`BenchmarkKind.musicRtf`，`PublicSelfCheck.runMusic`）均已实现真实自检、RTF / TTFA 汇报及真实后端（`NPU`/`CPU`）标识；当前通道层（`DiagnosticsChannelHandler.runModelBenchmark`）统一返回状态码 `OK`、`BUSY`、`CANCELLED`、`ENGINE_NOT_READY` 或 `FAILED`。

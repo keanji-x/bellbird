@@ -737,7 +737,7 @@ void main() {
     });
 
     testWidgets(
-      'BraunVoiceHome drains queued imports sequentially, avoids double start, forwards seed, and reports full notebook honestly',
+      'BraunVoiceHome imports posters via in-app picker, avoids double start, forwards seed, and reports full notebook honestly',
       (tester) async {
         tester.view.physicalSize = const Size(1080, 2400);
         tester.view.devicePixelRatio = 2.0;
@@ -764,48 +764,26 @@ void main() {
         }
         bridge.musicStudioJson = fullStore.toJsonString();
 
-        bridge.musicPendingImportedQueue.addAll([
-          (
-            ok: true,
-            code: 'OK',
-            tier: 0,
-            rotationDeg: 0,
-            payload: <String, Object?>{
-              'isTrack': true,
-              'isRolling': false,
-              'usesBuiltinCaption': false,
-              'paletteIndex': 3,
-              'frequencyMhz': 93.6,
-              'bpm': 92,
-              'builtinStationIdx': 255,
-              'seed': 7777,
-              'title': '第一台',
-              'stationName': '第一台',
-              'caption': 'warm piano',
-              'lyrics': '应该触发词稿本已满提示',
-            },
-          ),
-          (
-            ok: true,
-            code: 'OK',
-            tier: 0,
-            rotationDeg: 0,
-            payload: <String, Object?>{
-              'isTrack': false,
-              'isRolling': false,
-              'usesBuiltinCaption': false,
-              'paletteIndex': 1,
-              'frequencyMhz': 97.4,
-              'bpm': 100,
-              'builtinStationIdx': 255,
-              'seed': 0,
-              'title': '第二台',
-              'stationName': '第二台',
-              'caption': 'ambient synth',
-              'lyrics': '',
-            },
-          ),
-        ]);
+        bridge.musicPickPosterResult = (
+          ok: true,
+          code: 'OK',
+          tier: 0,
+          rotationDeg: 0,
+          payload: <String, Object?>{
+            'isTrack': true,
+            'isRolling': false,
+            'usesBuiltinCaption': false,
+            'paletteIndex': 3,
+            'frequencyMhz': 93.6,
+            'bpm': 92,
+            'builtinStationIdx': 255,
+            'seed': 7777,
+            'title': '第一台',
+            'stationName': '第一台',
+            'caption': 'warm piano',
+            'lyrics': '应该触发词稿本已满提示',
+          },
+        );
 
         await tester.pumpWidget(
           _wrapApp(
@@ -815,7 +793,14 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // First queued import sheet opens automatically.
+        // Open library sheet and trigger in-app Photo Picker import.
+        await tester.tap(find.byKey(const Key('music_library_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('radio_library_import_poster_btn')),
+        );
+        await tester.pumpAndSettle();
+
         expect(find.text('第一台'), findsOneWidget);
         await tester.tap(find.byKey(const Key('radio_import_play_now_btn')));
         for (var i = 0; i < 6; i++) {
@@ -835,7 +820,31 @@ void main() {
           findsOneWidget,
         );
 
-        // Second queued import sheet opens immediately after first closes!
+        // Second in-app import with saveOnly must not trigger another playback start.
+        bridge.musicPickPosterResult = (
+          ok: true,
+          code: 'OK',
+          tier: 0,
+          rotationDeg: 0,
+          payload: <String, Object?>{
+            'isTrack': false,
+            'isRolling': false,
+            'usesBuiltinCaption': false,
+            'paletteIndex': 1,
+            'frequencyMhz': 97.4,
+            'bpm': 100,
+            'builtinStationIdx': 255,
+            'seed': 0,
+            'title': '第二台',
+            'stationName': '第二台',
+            'caption': 'ambient synth',
+            'lyrics': '',
+          },
+        );
+        await tester.tap(
+          find.byKey(const Key('radio_library_import_poster_btn')),
+        );
+        await tester.pumpAndSettle();
         expect(find.text('第二台'), findsOneWidget);
         await tester.tap(find.byKey(const Key('radio_import_save_only_btn')));
         for (var i = 0; i < 6; i++) {
@@ -1020,7 +1029,7 @@ void main() {
     );
 
     testWidgets(
-      '[P1-7] concurrent post-frame and resumed drains serialize via single-consumer lock and deliver both A and B with zero loss',
+      'in-app poster picker guards re-entrancy, ignores CANCELLED, and surfaces QUEUE_BUSY',
       (tester) async {
         tester.view.physicalSize = const Size(1080, 2400);
         tester.view.devicePixelRatio = 2.0;
@@ -1036,7 +1045,7 @@ void main() {
             modality: 'music',
           ),
         );
-        final firstCompleter =
+        final pickCompleter =
             Completer<
               ({
                 bool ok,
@@ -1044,63 +1053,28 @@ void main() {
                 int? tier,
                 int? rotationDeg,
                 Map<String, Object?>? payload,
-              })?
+              })
             >();
-        var consumeCalls = 0;
-        final posterA = (
-          ok: true,
-          code: 'OK',
-          tier: 0,
-          rotationDeg: 0,
-          payload: <String, Object?>{
-            'isTrack': true,
-            'isRolling': false,
-            'usesBuiltinCaption': false,
-            'paletteIndex': 1,
-            'frequencyMhz': 93.6,
-            'bpm': 90,
-            'builtinStationIdx': 255,
-            'seed': 111,
-            'title': '并发海报A',
-            'stationName': '并发台A',
-            'caption': 'piano A',
-            'lyrics': '',
-          },
-        );
-        final posterB = (
-          ok: true,
-          code: 'OK',
-          tier: 0,
-          rotationDeg: 0,
-          payload: <String, Object?>{
-            'isTrack': false,
-            'isRolling': false,
-            'usesBuiltinCaption': false,
-            'paletteIndex': 3,
-            'frequencyMhz': 97.2,
-            'bpm': 102,
-            'builtinStationIdx': 255,
-            'seed': 0,
-            'title': '并发海报B',
-            'stationName': '并发台B',
-            'caption': 'synth B',
-            'lyrics': '',
-          },
-        );
-        bridge.onConsumePendingImportedPoster = () {
-          consumeCalls++;
-          if (consumeCalls == 1) return firstCompleter.future;
-          if (consumeCalls == 2) return Future.value(posterB);
-          if (consumeCalls == 3) {
+        var pickCalls = 0;
+        bridge.onPickAndDecodePoster = () {
+          pickCalls++;
+          if (pickCalls == 1) return pickCompleter.future;
+          if (pickCalls == 2) {
             return Future.value((
               ok: false,
-              code: 'QUEUE_BUSY',
+              code: 'CANCELLED',
               tier: null,
               rotationDeg: null,
               payload: null,
             ));
           }
-          return Future.value(null);
+          return Future.value((
+            ok: false,
+            code: 'QUEUE_BUSY',
+            tier: null,
+            rotationDeg: null,
+            payload: null,
+          ));
         };
 
         await tester.pumpWidget(
@@ -1109,30 +1083,70 @@ void main() {
             lang: AppLanguageController(AppLanguage.zh),
           ),
         );
-        await tester.pump();
-        // Fire lifecycle resumed concurrently while the very first consume call is still pending!
-        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        await tester.pump();
-        expect(consumeCalls, 1);
-
-        // Complete A — A must appear first.
-        firstCompleter.complete(posterA);
         await tester.pumpAndSettle();
-        expect(find.text('并发海报A'), findsOneWidget);
 
-        // Close A — B must appear next with zero loss.
+        await tester.tap(find.byKey(const Key('music_library_btn')));
+        await tester.pumpAndSettle();
+
+        // Rapid double-tap while picker is pending must not re-enter.
+        await tester.tap(
+          find.byKey(const Key('radio_library_import_poster_btn')),
+        );
+        await tester.tap(
+          find.byKey(const Key('radio_library_import_poster_btn')),
+        );
+        await tester.pump();
+        expect(pickCalls, 1);
+
+        // Complete first pick with valid poster; sheet opens cleanly.
+        pickCompleter.complete((
+          ok: true,
+          code: 'OK',
+          tier: 0,
+          rotationDeg: 0,
+          payload: <String, Object?>{
+            'isTrack': false,
+            'isRolling': false,
+            'usesBuiltinCaption': false,
+            'paletteIndex': 1,
+            'frequencyMhz': 97.2,
+            'bpm': 102,
+            'builtinStationIdx': 255,
+            'seed': 0,
+            'title': '选图海报',
+            'stationName': '选图台',
+            'caption': 'synth B',
+            'lyrics': '',
+          },
+        ));
+        await tester.pumpAndSettle();
+        expect(find.text('选图海报'), findsOneWidget);
         await tester.tap(find.byKey(const Key('radio_import_save_only_btn')));
         for (var i = 0; i < 6; i++) {
           await tester.pump(const Duration(milliseconds: 120));
         }
-        expect(find.text('并发海报B'), findsOneWidget);
+        expect(find.byKey(const Key('braun_radio_import_sheet')), findsNothing);
 
-        // Close B — QUEUE_BUSY feedback snackbar surfaces cleanly.
-        await tester.tap(find.byKey(const Key('radio_import_save_only_btn')));
+        // CANCELLED is a quiet no-op.
+        await tester.tap(
+          find.byKey(const Key('radio_library_import_poster_btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(pickCalls, 2);
+        expect(find.byKey(const Key('braun_radio_import_sheet')), findsNothing);
+        expect(
+          find.text(AppStrings.zh.radioImportQueueBusySnack),
+          findsNothing,
+        );
+
+        // QUEUE_BUSY feedback snackbar surfaces cleanly.
+        await tester.tap(
+          find.byKey(const Key('radio_library_import_poster_btn')),
+        );
         for (var i = 0; i < 12; i++) {
           await tester.pump(const Duration(milliseconds: 120));
         }
-        expect(consumeCalls, greaterThanOrEqualTo(3));
+        expect(pickCalls, 3);
         expect(
           find.text(AppStrings.zh.radioImportQueueBusySnack),
           findsOneWidget,

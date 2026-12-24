@@ -71,8 +71,6 @@ abstract class MusicBridgeApi {
   });
   Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
   musicPickAndDecodePoster();
-  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
-  musicConsumePendingImportedPoster();
 }
 
 /// Android [MethodChannel]/[EventChannel] implementation of [MusicBridgeApi].
@@ -502,20 +500,6 @@ class AndroidMusicBridge implements MusicBridgeApi {
       return _parseDecodeResult(raw);
     } on Exception {
       return (ok: false, code: 'CHANNEL_ERROR', tier: null, rotationDeg: null, payload: null);
-    }
-  }
-
-  @override
-  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
-  musicConsumePendingImportedPoster() async {
-    try {
-      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-        'musicConsumePendingImportedPoster',
-      );
-      if (raw == null) return null;
-      return _parseDecodeResult(raw);
-    } on Exception {
-      return null;
     }
   }
 }
