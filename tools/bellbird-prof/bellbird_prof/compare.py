@@ -42,6 +42,7 @@ def compare_summaries(base: Dict[str, Any], cand: Dict[str, Any]) -> Dict[str, A
     """Compute structured A/B diff across KPIs, rules, stages, and `(sg, role)` QNN subgraphs."""
     kpi_keys = [
         "ttfa_ms",
+        "first_chunk_ms",
         "rtf",
         "total_wall_ms",
         "avg_w",
@@ -162,6 +163,7 @@ def render_compare_markdown(diff: Dict[str, Any]) -> str:
     ]
     units = {
         "ttfa_ms": (" ms", 0),
+        "first_chunk_ms": (" ms", 0),
         "rtf": ("", 3),
         "total_wall_ms": (" ms", 0),
         "avg_w": (" W", 2),

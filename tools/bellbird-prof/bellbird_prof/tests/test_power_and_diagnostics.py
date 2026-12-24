@@ -222,6 +222,35 @@ def test_rule_precision_regressions() -> None:
         )
     }
 
+    # 7. QNN_FEATURE_DEGRADED ignores standalone graphs with share_ctx=0 (e.g. dit0_s256, dec_front, lyrics0)
+    #    even alongside a healthy shared-context sibling group (music0..1 with share_ctx=1),
+    #    but DOES flag when a sibling within that shared-context family drops to share_ctx=0.
+    standalone_qnn_evs = [
+        _ev("qnn_open", 100.0, sg="music0", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="ok", share_ctx=1, vtcm_mb=0),
+        _ev("qnn_open", 110.0, sg="music1", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="ok", share_ctx=1, vtcm_mb=0),
+        _ev("qnn_open", 120.0, sg="dspark_draft", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="ok", share_ctx=0, vtcm_mb=0),
+        _ev("qnn_open", 130.0, sg="dit0_s256", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="off", share_ctx=0, vtcm_mb=0),
+        _ev("qnn_open", 140.0, sg="dec_front", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="off", share_ctx=0, vtcm_mb=0),
+        _ev("qnn_open", 150.0, sg="lyrics0", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="off", share_ctx=0, vtcm_mb=0),
+    ]
+    assert "QNN_FEATURE_DEGRADED" not in {
+        f.id
+        for f in evaluate_all_rules(
+            events=standalone_qnn_evs, samples=[], power_points=[], power_cal=cal, alerts=[], device_meta={"soc": "SM8750"}, alignment=_align()
+        )
+    }
+    broken_sibling_evs = standalone_qnn_evs + [
+        _ev("qnn_open", 160.0, sg="music2", target="qnn:htp-v79", rpc_lat_ok=1, htp_shared="ok", share_ctx=0, vtcm_mb=0),
+    ]
+    broken_findings = {
+        f.id: f
+        for f in evaluate_all_rules(
+            events=broken_sibling_evs, samples=[], power_points=[], power_cal=cal, alerts=[], device_meta={"soc": "SM8750"}, alignment=_align()
+        )
+    }
+    assert "QNN_FEATURE_DEGRADED" in broken_findings
+    assert broken_findings["QNN_FEATURE_DEGRADED"].evidence == "music2:share_ctx=0"
+
 
 def test_all_15_diagnostic_rules_fire_with_zero_pii_evidence() -> None:
     events = [

@@ -54,7 +54,10 @@ ALL_RULE_IDS = (
 )
 
 _FLAGSHIP_SOC_TOKENS = ("sm8650", "sm8750", "sm8850", "sm8950", "v75", "v79", "v81", "v85", "mt6991", "mt6993")
-_SHARED_CTX_MODELS = ("voxcpm", "voxcpm2", "dspark")
+_SG_FAMILY_SUFFIX_RE = re.compile(
+    r"(?:[._]b\d+|[._]s\d+|_pf16|_prefill|_decode|_step\d*|\d+)$",
+    re.IGNORECASE,
+)
 
 
 def _ev_al(ev: Any, alignment: Any) -> Optional[float]:
@@ -83,14 +86,15 @@ def _is_flagship(device_meta: Dict[str, Any], events: Sequence[Any]) -> bool:
     return False
 
 
-def _has_multi_sg_shared_ctx_model(device_meta: Dict[str, Any], events: Sequence[Any]) -> bool:
-    mf = str(device_meta.get("model_family", "")).lower()
-    if any(tok in mf for tok in _SHARED_CTX_MODELS):
-        return True
-    sgs = {str(ev.fields.get("sg", "")).lower() for ev in events if ev.ev in ("qnn_open", "qnn_stat")}
-    if any("dspark" in sg or "locdit" in sg or "base_lm" in sg for sg in sgs):
-        return True
-    return False
+def _shared_ctx_family(sg: str) -> str:
+    """Normalize a subgraph name to its sibling family key (e.g. `music3` -> `music`, `voxcpm2.locdit.b4` -> `voxcpm2.locdit`)."""
+    fam = sg.strip().lower()
+    while True:
+        nxt = _SG_FAMILY_SUFFIX_RE.sub("", fam)
+        if not nxt or nxt == fam:
+            break
+        fam = nxt
+    return fam
 
 
 def count_playback_gaps_and_underruns(
@@ -383,7 +387,15 @@ def _rule_qnn_feature_degraded(
     events: Sequence[Any], device_meta: Dict[str, Any], alignment: Any
 ) -> Optional[Finding]:
     flagship = _is_flagship(device_meta, events)
-    shared_ctx_expected = _has_multi_sg_shared_ctx_model(device_meta, events)
+    # Identify sibling families that actually use QNN shared EP context (`share_ctx=1`).
+    # Standalone graphs without weight-sharing siblings legitimately open with `share_ctx=0`.
+    shared_ctx_families: Set[str] = set()
+    for ev in events:
+        if ev.ev == "qnn_open" and ev.fields.get("share_ctx") == 1:
+            fam = _shared_ctx_family(str(ev.fields.get("sg", "")))
+            if fam:
+                shared_ctx_families.add(fam)
+
     issues: List[str] = []
     first_t: Optional[float] = None
     for ev in events:
@@ -400,8 +412,9 @@ def _rule_qnn_feature_degraded(
         low_vtcm = bool(flagship and vtcm is not None and 0 < vtcm <= 4)
         if low_vtcm:
             sg_issues.append(f"{sg}:vtcm_mb={int(vtcm)}")
-        # Only flag share_ctx=0 when degradation is indicated (co-occurring issue or multi-subgraph shared-ctx model).
-        if f.get("share_ctx") == 0 and (sg_issues or shared_ctx_expected):
+        # Only flag share_ctx=0 when co-occurring degradation exists OR a sibling in the same family has share_ctx=1.
+        sibling_shared = _shared_ctx_family(sg) in shared_ctx_families
+        if f.get("share_ctx") == 0 and (sg_issues or sibling_shared):
             sg_issues.append(f"{sg}:share_ctx=0")
         if sg_issues:
             issues.extend(sg_issues)
