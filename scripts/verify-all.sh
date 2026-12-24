@@ -84,7 +84,8 @@ PYTHONPATH=tools/qtts-packer pytest -q \
   tools/ming-export/test_ming_export.py \
   tools/litert-export/test_export_ming_litert.py \
   tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
-  tools/ace-flash/npu/tests/test_vk_decoder.py
+  tools/ace-flash/npu/tests/test_vk_decoder.py \
+  tools/bellbird-prof/bellbird_prof/tests
 
 echo ""
 echo "=== [6/9] Rust clippy (-D warnings) ==="
