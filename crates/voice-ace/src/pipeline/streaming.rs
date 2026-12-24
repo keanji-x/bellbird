@@ -28,7 +28,7 @@ use super::{
     residency::{NpuGroupSlot, NpuStageGuard, PipelineReentrantGuard},
     text_cache::{choose_flow_group, resolve_effective_reference},
     AceDecoderBackend, AceMusicPipeline, AceStreamHooks, ActiveNpuDecoderBytesGuard,
-    GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings, ROLLING_REDO_FRAMES,
+    GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings,
 };
 use crate::select_decoder_perf_hint;
 
@@ -423,7 +423,7 @@ impl AceMusicPipeline {
             if let Some((lm_flash, flow_flash, dec_flash_opt)) = resident_group {
                 let pad_left = eff_text_budget - (p_len + l_len);
                 let max_overlap = flow::window_overlap(flow_frames);
-                let redo_cap = max_overlap.min(ROLLING_REDO_FRAMES);
+                let redo_cap = max_overlap.min(flow::window_redo(flow_frames));
                 struct IntraStreamOut {
                     music_tokens: Vec<usize>,
                     latents: Vec<f32>,
@@ -825,7 +825,7 @@ impl AceMusicPipeline {
                         let overlap = rendered.min(max_overlap);
                         let start = rendered - overlap;
                         let end = (start + flow_frames).min(lm_tokens.len());
-                        let redo = overlap.min(16);
+                        let redo = overlap.min(redo_cap);
                         let (_, step_flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
                         flow_flash.set_perf_hint(step_flow_perf);
                         let t_f = Instant::now();
@@ -870,7 +870,7 @@ impl AceMusicPipeline {
                         rendered = end;
                         first_window = false;
                         let is_final = lm_done && end == lm_tokens.len();
-                        let finalized_frames = if is_final { lm_tokens.len() } else { end.saturating_sub(16) };
+                        let finalized_frames = if is_final { lm_tokens.len() } else { end.saturating_sub(redo_cap) };
                         if is_final || finalized_frames > 0 {
                             let skip_opt = if !initial_skip_sent {
                                 initial_skip_sent = true;
@@ -1025,7 +1025,7 @@ impl AceMusicPipeline {
         let (use_short_dit, flow_shards, flow_frames, _dit_seq, _eff_text_budget) =
             choose_flow_group(&cfg, p_len, l_len, Some(music_tokens.len()), resolved_reference.as_deref());
         let flow_shard_refs = flow_shards.as_refs();
-        let redo_frames = flow::window_overlap(flow_frames).min(ROLLING_REDO_FRAMES);
+        let redo_frames = flow::window_overlap(flow_frames).min(flow::window_redo(flow_frames));
         let (effective_ref, skip_frames) = match resolve_effective_reference(
             resolved_reference.as_deref(),
             music_tokens.len(),

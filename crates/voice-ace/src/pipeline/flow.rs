@@ -50,12 +50,21 @@ impl FlowShards {
     fn tail(&self) -> &str { &self.names[5] }
 }
 
-/// Multi-window latent overlap in frames (`32` for `frames <= 256` -> 16 locked + 16 redo blend).
+/// Multi-window latent overlap in frames (`16` for `frames <= 256` -> 8 locked + 8 redo blend).
 pub(crate) fn window_overlap(frames: usize) -> usize {
     if frames <= 256 {
-        32.min(frames / 2)
+        16.min(frames / 2)
     } else {
         (frames / 2).min(256)
+    }
+}
+
+/// Maximum cross-window redo blend frames (`8` for `frames <= 256`, `16` for `frames > 256`).
+pub(crate) fn window_redo(frames: usize) -> usize {
+    if frames <= 256 {
+        8.min(window_overlap(frames))
+    } else {
+        16.min(window_overlap(frames))
     }
 }
 const THREEFRY_ROTS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
@@ -776,8 +785,8 @@ pub type WindowFinalizedCallback<'a> = &'a mut dyn FnMut(&[f32], usize, bool) ->
 /// Streaming variant of [`render_multi_window_latents`] with optional `initial_reference`
 /// (for Rolling Latent continuation) and per-window finalized latent callback.
 ///
-/// After each non-final window ending at `end`, frames `[0 .. end - 16)` are immutable and
-/// passed to `on_window_finalized`; the final window commits all `total_frames`.
+/// After each non-final window ending at `end`, frames `[0 .. end - window_redo(frames))` are
+/// immutable and passed to `on_window_finalized`; the final window commits all `total_frames`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_multi_window_latents_streaming(
     model: &Flash, assets: &AceAssets, cfg: &AceConfig, prompt_proj: &[f32], lyrics_proj: &[f32],
@@ -1010,7 +1019,7 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         }
         None => (Vec::with_capacity(checked_buf(total_frames, LATENT_DIM)?), 0usize),
     };
-    let (pad_left, max_overlap) = (eff_text_budget - (p_len + l_len), window_overlap(frames));
+    let (pad_left, max_overlap, redo_cap) = (eff_text_budget - (p_len + l_len), window_overlap(frames), window_redo(frames));
     let (mut r, mut total_windows) = (rendered, 0usize);
     while r < total_frames { r = (r - r.min(max_overlap) + frames).min(total_frames); total_windows += 1; }
     let nfe_per_window = cfg.effective_solver()?.nfe_per_window()?;
@@ -1029,7 +1038,7 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
         let overlap = rendered.min(max_overlap);
         let (start, end) = (rendered - overlap, (rendered - overlap + frames).min(total_frames));
-        let redo = overlap.min(16);
+        let redo = overlap.min(redo_cap);
         dit_perf_buf.reset();
         let mut scratch = FlowScratch {
             step_in: &mut step_in,
@@ -1053,7 +1062,7 @@ pub(crate) fn render_multi_window_latents_streaming_with_shards(
         retained.truncate(start * LATENT_DIM); retained.extend_from_slice(&win_latents);
         rendered = end;
         let is_final = end == total_frames;
-        let finalized_frames = if is_final { total_frames } else { end.saturating_sub(16) };
+        let finalized_frames = if is_final { total_frames } else { end.saturating_sub(redo_cap) };
         if is_final || finalized_frames > 0 {
             on_window_finalized(&retained[..finalized_frames * LATENT_DIM], finalized_frames, is_final)?;
         }

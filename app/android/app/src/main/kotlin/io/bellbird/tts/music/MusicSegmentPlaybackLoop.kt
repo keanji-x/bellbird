@@ -14,9 +14,19 @@ internal class StreamingMusicSegment(
     val segmentId: String,
     val presetId: String,
     val seed: Long,
-    val estimatedDurationMs: Long = 0L,
+    estimatedDurationMs: Long = 0L,
     val hasRollingReference: Boolean = false,
 ) {
+    @Volatile
+    var estimatedDurationMs: Long = estimatedDurationMs
+        private set
+
+    fun updateEstimatedDurationMs(durationMs: Long) {
+        if (durationMs <= 0L) return
+        lock.withLock {
+            estimatedDurationMs = durationMs
+        }
+    }
     sealed class PollResult {
         data class Data(val bytes: Int) : PollResult()
         object EmptyActive : PollResult()

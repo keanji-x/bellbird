@@ -1,6 +1,8 @@
 package io.bellbird.tts.music
 
 import io.bellbird.tts.engine.StrictJsonParser
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
 
 private fun parseRequestObject(requestJson: String): Map<String, Any?>? = runCatching {
@@ -23,6 +25,67 @@ internal fun parseEstimatedDurationMs(requestJson: String): Long {
     } ?: return 0L
     if (!secs.isFinite() || secs <= 0.0) return 0L
     return (secs * 1000.0).toLong().coerceIn(1_000L, 600_000L)
+}
+
+private const val DEFAULT_RADIO_SEGMENT_SECS = 28.16
+private const val DEFAULT_RADIO_DURATION_EPS = 1e-6
+private const val ALIGNED_NPU_SEGMENT_MS = 29_440L
+
+private fun formatDurationSecs(durationMs: Long): String {
+    val secs = durationMs / 1000L
+    val ms = durationMs % 1000L
+    if (ms == 0L) return "$secs.0"
+    val frac = String.format(Locale.US, "%03d", ms).trimEnd('0')
+    return "$secs.$frac"
+}
+
+/**
+ * Strictly aligns default radio segment requests (`duration_secs` equal to `28.16` within `1e-6`)
+ * to `29_440L` ms (`"29.44"`) when the native resolver approves [resolvedDurationMs] `== 29_440L`,
+ * preserving all other raw JSON lexemes byte-for-byte via [TopLevelObjectSpanScanner].
+ *
+ * Fails closed (returns `requestJson to parseEstimatedDurationMs(requestJson)` untouched) if the
+ * JSON is malformed, contains duplicate keys (so `serde_json` rejects them consistently), has 0 or
+ * >1 top-level `"duration_secs"` keys, has a non-numeric value (e.g. quoted `"28.16"`, boolean, or
+ * null), or has any value other than `28.16` (including `28.15`, `28.17`, `10.0`, `5.12`).
+ */
+internal fun resolveAlignedRequestDuration(
+    requestJson: String,
+    resolvedDurationMs: Long,
+): Pair<String, Long> {
+    val parsedMs = parseEstimatedDurationMs(requestJson)
+    if (resolvedDurationMs != ALIGNED_NPU_SEGMENT_MS || parsedMs <= 0L) {
+        return requestJson to parsedMs
+    }
+    val strictObj = runCatching {
+        StrictJsonParser(
+            requestJson,
+            allowDuplicateKeys = false,
+            maxDepth = 32,
+            overflowIntToDouble = true,
+            countContainerDepthOnly = true,
+        ).parseRootObject()
+    }.getOrNull() ?: return requestJson to parsedMs
+    val raw = strictObj["duration_secs"]
+    if (raw !is Number) {
+        return requestJson to parsedMs
+    }
+    val dur = raw.toDouble()
+    if (!dur.isFinite() || abs(dur - DEFAULT_RADIO_SEGMENT_SECS) > DEFAULT_RADIO_DURATION_EPS) {
+        return requestJson to parsedMs
+    }
+    val scanner = TopLevelObjectSpanScanner(requestJson)
+    val matches = scanner.findTopLevelValueSpans("duration_secs")
+    if (matches.size != 1) {
+        return requestJson to parsedMs
+    }
+    val span = matches[0]
+    val targetLiteral = formatDurationSecs(ALIGNED_NPU_SEGMENT_MS)
+    val sb = StringBuilder(requestJson.length + targetLiteral.length)
+    sb.append(requestJson, 0, span.first)
+    sb.append(targetLiteral)
+    sb.append(requestJson, span.last + 1, requestJson.length)
+    return sb.toString() to ALIGNED_NPU_SEGMENT_MS
 }
 
 internal fun parseContinueRolling(requestJson: String): Boolean {
@@ -374,9 +437,9 @@ internal class StreamingStartGate(
         val totalFrames = ceil(estimatedDurationMs.toDouble() / FRAME_MS).toInt()
         if (totalFrames <= 0) return null
 
-        // Exact discrete 256f multi-window schedule:
-        // end_1 = min(256, totalFrames), end_w = min(end_{w-1} - 32 + 256, totalFrames),
-        // finalized_w = if (isFinal) totalFrames else end_w - 16.
+        // Exact discrete 256f multi-window schedule (ov16/redo8):
+        // end_0 = min(256, totalFrames), end_w = min(end_{w-1} - 16 + 256, totalFrames),
+        // finalized_w = if (isFinal) totalFrames else end_w - 8.
         val windowFinalized = ArrayList<Int>()
         val windowEnds = ArrayList<Int>()
         var end = 0
@@ -733,8 +796,8 @@ internal class StreamingStartGate(
         const val MIN_CONFIRM_128_GAP_MS = 1_500L
         const val FRAME_MS = 40.0
         const val WINDOW_FRAMES = 256
-        const val WINDOW_OVERLAP = 32
-        const val WINDOW_LOCK_MARGIN = 16
+        const val WINDOW_OVERLAP = 16
+        const val WINDOW_LOCK_MARGIN = 8
         const val DECODER_CHUNK_FRAMES = 128
         const val DECODER_STRIDE_FRAMES = 96
         const val DECODER_CHUNK_FRAMES_256 = 256

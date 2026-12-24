@@ -1,14 +1,29 @@
 package io.bellbird.tts
 
 import io.bellbird.tts.engine.PlaybackAdmission
+import io.bellbird.tts.music.ActiveStreamSlot
+import io.bellbird.tts.music.DualSlotPlaybackCoordinator
 import io.bellbird.tts.music.InFlightStreamTracker
+import io.bellbird.tts.music.MusicGenerationGuard
+import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicWarmupCoordinator
+import io.bellbird.tts.music.NativeCancelTokenSlot
+import io.bellbird.tts.music.PauseCrossfadeSignal
+import io.bellbird.tts.music.StartGateCoordinator
+import io.bellbird.tts.music.StreamProducerHandle
+import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.WarmupRunnable
+import io.bellbird.tts.music.ensureInitializedAndResolveMusicRequest
+import io.bellbird.tts.music.refreshHandleEstimatedDurationLocked
+import io.bellbird.tts.music.resolveAlignedRequestDuration
+import io.bellbird.tts.music.withIsBackgroundFlag
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -855,5 +870,279 @@ class MusicWarmupCoordinatorTest {
             pollMs = 5L,
         )
         assertEquals(MusicWarmupCoordinator.WarmupJoinResult.READY, r3)
+    }
+
+    @Test
+    fun warmupAndPlaybackTicketAndPayloadAlignFor29440Vs28160() {
+        val rawReq = """{"caption":"warm lofi","duration_secs":28.16,"seed":42}"""
+
+        // Case 1: NPU resolver approves 29,440 ms (736f) -> warmup & playback both send 29.44.
+        val lock1 = Any()
+        val coord1 = MusicWarmupCoordinator(lock1)
+        val (warmAligned29, warmMs29) = resolveAlignedRequestDuration(rawReq, 29_440L)
+        val (playAligned29, playMs29) = resolveAlignedRequestDuration(rawReq, 29_440L)
+        assertEquals(29_440L, warmMs29)
+        assertEquals(warmAligned29, playAligned29)
+        val t29 = coord1.tryBegin(
+            requestJson = warmAligned29,
+            presetId = "lofi_piano",
+            modelGeneration = 1L,
+            canStart = { true },
+            cancelFn = {},
+        )!!
+        assertEquals(
+            withIsBackgroundFlag(playAligned29, isBackground = true),
+            withIsBackgroundFlag(t29.key, isBackground = true),
+        )
+        assertTrue(t29.key.contains("\"duration_secs\":29.44"))
+        coord1.finish(t29, succeeded = true, currentModelGeneration = 1L)
+        assertEquals(warmAligned29, coord1.currentWarmedKey())
+        // Second warmup with the same raw request resolves to 29.44 and deduplicates cleanly.
+        assertNull(
+            coord1.tryBegin(
+                requestJson = resolveAlignedRequestDuration(rawReq, 29_440L).first,
+                presetId = "lofi_piano",
+                modelGeneration = 1L,
+                canStart = { true },
+                cancelFn = {},
+            ),
+        )
+
+        // Case 2: Resolver keeps 28,160 ms (long lyrics / Vulkan / cfg.frames=768) -> both keep 28.16.
+        val lock2 = Any()
+        val coord2 = MusicWarmupCoordinator(lock2)
+        val (warmAligned28, warmMs28) = resolveAlignedRequestDuration(rawReq, 28_160L)
+        val (playAligned28, playMs28) = resolveAlignedRequestDuration(rawReq, 28_160L)
+        assertEquals(28_160L, warmMs28)
+        assertEquals(rawReq, warmAligned28)
+        assertEquals(warmAligned28, playAligned28)
+        assertEquals(28_160L, playMs28)
+        val t28 = coord2.tryBegin(
+            requestJson = warmAligned28,
+            presetId = "lofi_piano",
+            modelGeneration = 1L,
+            canStart = { true },
+            cancelFn = {},
+        )!!
+        assertEquals(
+            withIsBackgroundFlag(playAligned28, isBackground = true),
+            withIsBackgroundFlag(t28.key, isBackground = true),
+        )
+        assertTrue(t28.key.contains("\"duration_secs\":28.16"))
+        coord2.finish(t28, succeeded = true, currentModelGeneration = 1L)
+        assertEquals(rawReq, coord2.currentWarmedKey())
+
+        // Case 3: Cold start where initial resolution is 0 ms (before ensureInitialized) and
+        // post-init resolution returns 29,440 ms -> resolveAlignedKey updates ticket before finish.
+        val lock3 = Any()
+        val coord3 = MusicWarmupCoordinator(lock3)
+        val (preInitJson, _) = resolveAlignedRequestDuration(rawReq, 0L)
+        assertEquals(rawReq, preInitJson)
+        val tCold = coord3.tryBegin(
+            requestJson = preInitJson,
+            presetId = "lofi_piano",
+            modelGeneration = 0L,
+            canStart = { true },
+            cancelFn = {},
+        )!!
+        coord3.resolveModelGeneration(tCold, 2L)
+        val (postInitJson, _) = resolveAlignedRequestDuration(rawReq, 29_440L)
+        coord3.resolveAlignedKey(tCold, postInitJson)
+        coord3.finish(tCold, succeeded = true, currentModelGeneration = 2L)
+        assertEquals(postInitJson, coord3.currentWarmedKey())
+        assertTrue(coord3.currentWarmedKey()!!.contains("\"duration_secs\":29.44"))
+        assertNull(
+            coord3.tryBegin(
+                requestJson = resolveAlignedRequestDuration(rawReq, 29_440L).first,
+                presetId = "lofi_piano",
+                modelGeneration = 2L,
+                canStart = { true },
+                cancelFn = {},
+            ),
+        )
+    }
+
+    @Test
+    fun startSegmentMidColdWarmupResolves29440AfterJoinAndMatchesWarmupPayload() {
+        val rawReq = """{"caption":"lofi","duration_secs":28.16,"seed":42,"continue_rolling":false}"""
+        val lock = Any()
+        val warmupCoord = MusicWarmupCoordinator(lock)
+        val genGuard = MusicGenerationGuard()
+        val producerGen = AtomicLong(0L)
+        val livenessSeq = AtomicLong(0L)
+        val pauseSignal = PauseCrossfadeSignal()
+        val thermalGate = MusicPrebufferThermalGate()
+        val destroyed = AtomicBoolean(false)
+        val slotCoord = DualSlotPlaybackCoordinator(
+            stateLock = lock,
+            genGuard = genGuard,
+            producerGen = producerGen,
+            livenessTransitionSeq = livenessSeq,
+            pauseSignal = pauseSignal,
+            thermalGate = thermalGate,
+            destroyed = destroyed,
+            nowMs = { 1_000L },
+        )
+
+        val initialized = AtomicBoolean(false)
+        val resolveDurationMs: (String) -> Long = {
+            if (initialized.get()) 29_440L else 0L
+        }
+
+        val warmupBeforeInit = CountDownLatch(1)
+        val allowWarmupInit = CountDownLatch(1)
+        val startWaiting = CountDownLatch(1)
+        val warmupPayloadRef = AtomicReference<String?>(null)
+        val playbackPayloadRef = AtomicReference<String?>(null)
+        val playbackGateEstRef = AtomicLong(0L)
+        val pushGenRef = AtomicLong(-1L)
+        val gateOpenedRef = AtomicBoolean(false)
+
+        val (warmupPreInitJson, _) = resolveAlignedRequestDuration(rawReq, resolveDurationMs(rawReq))
+        assertTrue(warmupPreInitJson.contains("\"duration_secs\":28.16"))
+        val ticket = warmupCoord.tryBegin(
+            requestJson = warmupPreInitJson,
+            presetId = "lofi_piano",
+            modelGeneration = 0L,
+            canStart = { true },
+            cancelFn = {},
+        )!!
+
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val warmupFuture = pool.submit {
+                assertTrue(ticket.markStartedIfNotCancelled())
+                warmupBeforeInit.countDown()
+                assertTrue(allowWarmupInit.await(2, TimeUnit.SECONDS))
+                val (resolved, snapshotGen) = ensureInitializedAndResolveMusicRequest(
+                    rawRequestJson = rawReq,
+                    ensureInitialized = {
+                        initialized.set(true)
+                        true
+                    },
+                    isMusicActive = { true },
+                    currentModelGeneration = { 1L },
+                    resolveDurationMs = resolveDurationMs,
+                )!!
+                warmupCoord.resolveModelGeneration(ticket, snapshotGen)
+                warmupCoord.resolveAlignedKey(ticket, resolved.requestJson)
+                warmupPayloadRef.set(withIsBackgroundFlag(resolved.requestJson, isBackground = true))
+                warmupCoord.finish(ticket, succeeded = true, currentModelGeneration = snapshotGen)
+            }
+
+            assertTrue(warmupBeforeInit.await(2, TimeUnit.SECONDS))
+
+            // Start playback while warmup is still paused before ensureInitialized().
+            val initialEstimatedMs = resolveAlignedRequestDuration(rawReq, resolveDurationMs(rawReq)).second
+            assertEquals(28_160L, initialEstimatedMs)
+            val seg = StreamingMusicSegment(
+                segmentId = "seg_1",
+                presetId = "lofi_piano",
+                seed = 42L,
+                estimatedDurationMs = initialEstimatedMs,
+            )
+            val myPlayGen = genGuard.nextPlayback()
+            val myProdGen = producerGen.incrementAndGet()
+            val fgHandle = StreamProducerHandle(
+                segment = seg,
+                tokenSlot = NativeCancelTokenSlot({}, {}),
+                streamSlot = ActiveStreamSlot {},
+                initialPlayGen = myPlayGen,
+                initialProducerGen = myProdGen,
+                isBackgroundInitial = false,
+            )
+            synchronized(lock) {
+                slotCoord.activeForegroundHandle = fgHandle
+                slotCoord.state = "generating"
+                slotCoord.durationMs = 0L
+            }
+
+            val startFuture = pool.submit {
+                startWaiting.countDown()
+                val join = warmupCoord.awaitOrCancelForStartResult(
+                    presetId = "lofi_piano",
+                    shouldAbort = { false },
+                    pollMs = 5L,
+                )
+                assertEquals(MusicWarmupCoordinator.WarmupJoinResult.READY, join)
+                val (resolved, _) = ensureInitializedAndResolveMusicRequest(
+                    rawRequestJson = rawReq,
+                    ensureInitialized = { initialized.get() },
+                    isMusicActive = { true },
+                    currentModelGeneration = { 1L },
+                    resolveDurationMs = resolveDurationMs,
+                )!!
+                val pushGen = synchronized(lock) {
+                    refreshHandleEstimatedDurationLocked(
+                        handle = fgHandle,
+                        resolvedDurationMs = resolved.estimatedDurationMs,
+                        destroyed = destroyed.get(),
+                        genGuard = genGuard,
+                        currentProducerGen = producerGen.get(),
+                        slotCoord = slotCoord,
+                    )
+                }
+                pushGenRef.set(pushGen ?: -1L)
+                playbackGateEstRef.set(resolved.estimatedDurationMs)
+                val gate = StartGateCoordinator(
+                    estimatedDurationMs = resolved.estimatedDurationMs,
+                    hasRollingReference = false,
+                    streamStartMs = 1_000L,
+                    nowMs = { 1_000L },
+                    autoDetectChunk256 = true,
+                )
+                // EOF at 29,440 ms confirms StartGateCoordinator runs cleanly with the post-init duration.
+                gateOpenedRef.set(
+                    gate.onChunk(
+                        readStartMs = 1_000L,
+                        readEndMs = 2_000L,
+                        appendedTotalMs = 29_440L,
+                        eof = true,
+                        npuReleased = true,
+                        onOpened = {},
+                    ),
+                )
+                playbackPayloadRef.set(withIsBackgroundFlag(resolved.requestJson, isBackground = false))
+            }
+
+            assertTrue(startWaiting.await(2, TimeUnit.SECONDS))
+            Thread.sleep(25L)
+            assertFalse("startSegment must wait for cold warmup init", startFuture.isDone)
+
+            allowWarmupInit.countDown()
+            warmupFuture.get(2, TimeUnit.SECONDS)
+            startFuture.get(2, TimeUnit.SECONDS)
+
+            val warmPayload = warmupPayloadRef.get()!!
+            val playPayload = playbackPayloadRef.get()!!
+            assertTrue(warmPayload.contains("\"duration_secs\":29.44"))
+            assertTrue(playPayload.contains("\"duration_secs\":29.44"))
+            assertEquals(warmPayload, withIsBackgroundFlag(playPayload, isBackground = true))
+            assertEquals(29_440L, playbackGateEstRef.get())
+            assertEquals(29_440L, seg.estimatedDurationMs)
+            assertEquals(29_440L, slotCoord.durationMs)
+            assertEquals(myPlayGen, pushGenRef.get())
+            assertTrue(gateOpenedRef.get())
+
+            // Stale generation must never clobber slotCoord.durationMs or the old segment estimate.
+            synchronized(lock) {
+                val nextGen = genGuard.nextPlayback()
+                assertTrue(nextGen > myPlayGen)
+                slotCoord.durationMs = 10_000L
+                val stalePush = refreshHandleEstimatedDurationLocked(
+                    handle = fgHandle,
+                    resolvedDurationMs = 28_160L,
+                    destroyed = destroyed.get(),
+                    genGuard = genGuard,
+                    currentProducerGen = producerGen.get(),
+                    slotCoord = slotCoord,
+                )
+                assertNull(stalePush)
+                assertEquals(10_000L, slotCoord.durationMs)
+                assertEquals(29_440L, seg.estimatedDurationMs)
+            }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 }

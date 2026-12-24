@@ -783,6 +783,14 @@ pub(crate) trait MusicRunner: Send + Sync {
     fn decoder_supports_256(&self) -> bool {
         false
     }
+
+    fn recommended_duration_ms(&self) -> u32 {
+        0
+    }
+
+    fn resolve_duration_ms(&self, _params: &MusicRequestParams) -> u32 {
+        0
+    }
 }
 
 #[cfg(any(feature = "ace", test))]
@@ -904,6 +912,17 @@ impl MusicRunner for AceRunnerAdapter {
 
     fn decoder_supports_256(&self) -> bool {
         self.0.decoder_supports_256()
+    }
+
+    fn recommended_duration_ms(&self) -> u32 {
+        self.0.recommended_segment_duration_ms()
+    }
+
+    fn resolve_duration_ms(&self, params: &MusicRequestParams) -> u32 {
+        let Ok(req) = params_to_ace_request(params) else {
+            return 0;
+        };
+        self.0.resolve_segment_duration_ms(&req.prompt)
     }
 }
 

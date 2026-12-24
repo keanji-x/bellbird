@@ -73,6 +73,61 @@ internal inline fun startCrossfadeTrackIfAllowed(
     }
 }
 
+internal data class ResolvedMusicRequest(
+    val requestJson: String,
+    val estimatedDurationMs: Long,
+)
+
+/**
+ * Ensures the engine is initialized and music modality is active before resolving
+ * the authoritative aligned music request payload and estimated duration.
+ */
+internal fun ensureInitializedAndResolveMusicRequest(
+    rawRequestJson: String,
+    ensureInitialized: () -> Boolean,
+    isMusicActive: () -> Boolean,
+    currentModelGeneration: () -> Long,
+    resolveDurationMs: (String) -> Long,
+): Pair<ResolvedMusicRequest, Long>? {
+    if (!ensureInitialized()) return null
+    val snapshotGen = currentModelGeneration()
+    if (!isMusicActive() || snapshotGen <= 0L) return null
+    val (alignedJson, alignedMs) = resolveAlignedRequestDuration(
+        requestJson = rawRequestJson,
+        resolvedDurationMs = resolveDurationMs(rawRequestJson),
+    )
+    return ResolvedMusicRequest(alignedJson, alignedMs) to snapshotGen
+}
+
+/**
+ * Caller must hold the lock guarding [slotCoord] and generation state.
+ * Refreshes [handle]'s segment duration estimate and (when [handle] is the active
+ * foreground handle) [slotCoord]'s duration. Returns `null` if [handle] is stale
+ * (caller must abort), `0L` if updated without needing a foreground metadata push,
+ * or the active foreground playback generation if `slotCoord.durationMs` changed.
+ */
+internal fun refreshHandleEstimatedDurationLocked(
+    handle: StreamProducerHandle,
+    resolvedDurationMs: Long,
+    destroyed: Boolean,
+    genGuard: MusicGenerationGuard,
+    currentProducerGen: Long,
+    slotCoord: DualSlotPlaybackCoordinator,
+): Long? {
+    if (handle.isStaleLocked(destroyed, genGuard, currentProducerGen)) return null
+    var pushGen = 0L
+    if (resolvedDurationMs > 0L) {
+        handle.segment.updateEstimatedDurationMs(resolvedDurationMs)
+        if (slotCoord.activeForegroundHandle === handle &&
+            slotCoord.durationMs != resolvedDurationMs
+        ) {
+            slotCoord.durationMs = resolvedDurationMs
+            pushGen = handle.activePlayGen
+        }
+    }
+    return pushGen
+}
+
 /**
  * P1-4 / R2 P1-2: Runs foreground streaming producer guaranteeing terminal `markError()`,
  * paused-consumer wakeup, and error-state emission on any thrown exception or error

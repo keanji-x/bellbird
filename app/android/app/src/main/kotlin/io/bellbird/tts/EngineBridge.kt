@@ -710,6 +710,12 @@ object EngineBridge {
     external fun nativeModelModality(): Int
 
     @JvmStatic
+    external fun nativeMusicRecommendedDurationMs(): Long
+
+    @JvmStatic
+    external fun nativeMusicResolveDurationMs(requestJson: String): Long
+
+    @JvmStatic
     external fun nativeMusicOpenStream(
         requestJson: String,
         cancelTokenPtr: Long,
@@ -741,6 +747,18 @@ object EngineBridge {
     fun isMusicModalityActive(): Boolean {
         val snap = activeSnapshot
         return initGate.initialized && snap != null && snap.isMusic
+    }
+
+    fun musicRecommendedDurationMs(): Long {
+        val snap = activeSnapshot
+        if (!nativeLoaded || !initGate.initialized || snap == null || !snap.isMusic) return 0L
+        return runCatching { nativeMusicRecommendedDurationMs() }.getOrDefault(0L)
+    }
+
+    fun musicResolveDurationMs(requestJson: String): Long {
+        val snap = activeSnapshot
+        if (!nativeLoaded || !initGate.initialized || snap == null || !snap.isMusic) return 0L
+        return runCatching { nativeMusicResolveDurationMs(requestJson) }.getOrDefault(0L)
     }
 
     fun activeModalityString(): String {

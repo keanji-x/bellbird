@@ -211,6 +211,59 @@ impl AceMusicPipeline {
         matches!(self.decoder_backend, AceDecoderBackend::Npu(_))
     }
 
+    /// Recommended default radio segment duration in milliseconds aligned to window/vocoder boundaries.
+    ///
+    /// Returns `29_440` (`736f = 256 + 240 + 240` under `ov16_redo8`) only when the NPU vocoder backend
+    /// is active and the primary multi-window DiT frame size is `256` (so unequal-width
+    /// `cfg.frames != 256` + `short_dit.frames == 256` configurations never get upgraded);
+    /// returns `28_160` (`704f = 3x256f/224s` Vulkan blocks) otherwise.
+    pub fn recommended_segment_duration_ms(&self) -> u32 {
+        if self.uses_npu_decoder() && self.cfg.frames == 256 {
+            29_440
+        } else {
+            28_160
+        }
+    }
+
+    /// Resolve the aligned segment duration in ms for a specific [`SongPrompt`].
+    ///
+    /// - Returns `0` when `prompt.duration_secs` is not the exact default `28.16` (within `1e-4`),
+    ///   so explicit caller durations (`28.15`, `28.17`, `10.0`, `5.12`, etc.) remain unchanged.
+    /// - Returns `29_440` (`736f`) only when `self.uses_npu_decoder() && self.cfg.frames == 256` AND
+    ///   `prepare_song` succeeds for `29.44s` with `target_frames == 736` and
+    ///   `lm_prefix_ids.len() + 736 <= cfg.capacity`.
+    /// - Returns `28_160` (`704f`) otherwise (e.g. long lyrics exceeding capacity at `736f`,
+    ///   `cfg.frames != 256`, or Vulkan/external decoder backend).
+    pub fn resolve_segment_duration_ms(&self, prompt: &SongPrompt) -> u32 {
+        if !prompt.duration_secs.is_finite() || (prompt.duration_secs - 28.16f32).abs() > 1e-4 {
+            return 0;
+        }
+        if !self.uses_npu_decoder() || self.cfg.frames != 256 {
+            return 28_160;
+        }
+        let mut candidate = prompt.clone();
+        candidate.duration_secs = 29.44;
+        let max_frames = self.cfg.capacity.min(self.cfg.frames.saturating_mul(16)).max(self.cfg.frames);
+        match prepare_song(
+            &candidate,
+            self.assets.tokenizer(),
+            self.assets.special_tokens(),
+            &self.cfg,
+            max_frames,
+        ) {
+            Ok(p)
+                if p.target_frames == 736
+                    && p.lm_prefix_ids
+                        .len()
+                        .checked_add(736)
+                        .is_some_and(|n| n <= self.cfg.capacity) =>
+            {
+                29_440
+            }
+            _ => 28_160,
+        }
+    }
+
     /// Attach a shared OS/battery thermal source updated by `EngineRuntime`.
     pub fn with_thermal(mut self, thermal: Arc<AtomicU8>) -> Self {
         self.thermal = thermal;
