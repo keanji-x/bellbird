@@ -5,9 +5,9 @@ import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_localizations.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
-import 'package:bellbird/features/infinity_fm/infinity_fm_canvas.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_controller.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 

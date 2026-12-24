@@ -1,6 +1,6 @@
-import 'package:bellbird/features/infinity_fm/music_prebuffer_state.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_policy.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/player/music_prebuffer_state.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_policy.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

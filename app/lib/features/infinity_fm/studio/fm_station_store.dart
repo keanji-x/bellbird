@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'lyrics_notebook.dart';
-import 'music_radio_models.dart';
+import '../player/music_radio_models.dart';
 
 /// Persisted real-device speed measurement for one [MusicRenderMode] using the
 /// exact `256f (10.24s)` single-window probe (`1 DiT window + 1 Vulkan block`).

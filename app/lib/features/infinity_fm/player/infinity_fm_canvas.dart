@@ -1,13 +1,13 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/player_symbol.dart';
-import '../../core/l10n/app_strings.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/player_symbol.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'braun_dot_matrix_wave.dart';
-import 'braun_tactile_controls.dart';
+import '../studio/braun_tactile_controls.dart';
 import 'infinity_fm_view_state.dart';
-import 'lyrics_notebook.dart';
+import '../studio/lyrics_notebook.dart';
 import 'music_radio_models.dart';
 
 export 'infinity_fm_controls.dart';

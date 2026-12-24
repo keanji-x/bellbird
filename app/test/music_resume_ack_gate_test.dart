@@ -1,5 +1,5 @@
-import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
-import 'package:bellbird/features/infinity_fm/music_resume_ack_gate.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/player/music_resume_ack_gate.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 MusicPlaybackEvent _event({

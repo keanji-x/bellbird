@@ -2,10 +2,10 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/capabilities/model_capabilities.dart';
-import '../../core/capabilities/terminal_workspace.dart';
-import '../../core/design/morandi_palettes.dart';
-import '../../core/l10n/app_strings.dart';
+import '../../../core/capabilities/model_capabilities.dart';
+import '../../../core/capabilities/terminal_workspace.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'infinity_fm_canvas.dart';
 import 'music_radio_controller.dart';
 

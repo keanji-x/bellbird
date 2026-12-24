@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import '../../core/design/morandi_palettes.dart';
-import '../../core/l10n/app_strings.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'music_playback_state.dart';
 
 export 'music_playback_state.dart';
