@@ -132,20 +132,23 @@ class TtsReadingFlowCoordinator {
         if (deleting) {
           await api.delete(voice!.voiceId);
         } else {
-          final saved = await Navigator.push<bool>(
-            getContext(),
-            MaterialPageRoute(
-              builder: (_) => AppLanguageScope(
-                controller: langController,
-                child: RoleEditor(
-                  api: api,
-                  bridge: bridge,
-                  palette: voice?.palette ?? controller.currentVoice.palette,
-                  catalog: catalog,
-                  initial: voice,
-                  copy: action == RoleAction.duplicate,
-                  sentence: controller.passage.lines[controller.activeLineIndex()],
-                ),
+          final saved = await showModalBottomSheet<bool>(
+            context: getContext(),
+            backgroundColor: Colors.transparent,
+            isScrollControlled: true,
+            useSafeArea: true,
+            isDismissible: false,
+            enableDrag: false,
+            builder: (_) => AppLanguageScope(
+              controller: langController,
+              child: RoleEditor(
+                api: api,
+                bridge: bridge,
+                palette: voice?.palette ?? controller.currentVoice.palette,
+                catalog: catalog,
+                initial: voice,
+                copy: action == RoleAction.duplicate,
+                sentence: controller.passage.lines[controller.activeLineIndex()],
               ),
             ),
           );

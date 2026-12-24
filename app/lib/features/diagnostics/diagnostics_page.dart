@@ -3,12 +3,14 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/design/braun_primitives.dart';
+import '../../core/design/morandi_palettes.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/platform/models/diagnostic_snapshot.dart';
 import '../../core/platform/tts_platform_channel.dart';
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/sheet_container.dart';
 
+/// Unified cardless hardware diagnostics page (`06 硬件诊断`).
+/// Adapts seamlessly to dark anodized-aluminum and light Braun-ceramic shells.
 class DiagnosticsPage extends StatefulWidget {
   const DiagnosticsPage({
     super.key,
@@ -25,7 +27,6 @@ class DiagnosticsPage extends StatefulWidget {
 
 class _DiagnosticsPageState extends State<DiagnosticsPage>
     with WidgetsBindingObserver {
-  // Retain exactly what was previewed, including across language changes.
   late Future<DiagnosticSnapshot?> _snapshot = _loadSnapshot(silent: false);
 
   StreamSubscription<EngineInitProgress>? _initSub;
@@ -117,7 +118,6 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
     return snap;
   }
 
-  // Event-driven read-only refresh: NEVER discards `_runId` or clears self-check WAV.
   void _silentRefresh() {
     if (_running || _saving || !_appVisible) return;
     final seq = ++_refreshSeq;
@@ -131,7 +131,6 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
         } else {
           _cancelFallbackTimer();
         }
-        // Only swap displayed snapshot when no exported self-check clip is pinned.
         if (_runId == null) {
           setState(() {
             _snapshot = Future.value(snap);
@@ -194,7 +193,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
     }
     if (!mounted) return;
     setState(() => _saving = false);
-    if (saved == null) return; // Picker cancelled.
+    if (saved == null) return;
     final s = AppStrings.of(context);
     _notify(saved ? s.selfCheckSaved : s.selfCheckSaveFailed);
   }
@@ -224,186 +223,221 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final palette = widget.palette;
-    final background = Color.lerp(sheetBg, palette.surfaceFlat, .5);
-    return Scaffold(
-      backgroundColor: background,
-      appBar: AppBar(
-        backgroundColor: background,
-        foregroundColor: sheetInk,
-        surfaceTintColor: Colors.transparent,
-        title: Text(s.diagnostics),
-        actions: [
-          IconButton(
-            key: const Key('diagnostics_refresh'),
-            tooltip: s.retry,
-            onPressed: _running || _saving ? null : _retrySnapshot,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
+    final pal = widget.palette;
+    final overlayBrightness = pal.isLight ? Brightness.dark : Brightness.light;
+
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: overlayBrightness,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarIconBrightness: overlayBrightness,
       ),
-      body: SafeArea(
-        top: false,
-        child: FutureBuilder<DiagnosticSnapshot?>(
-          future: _snapshot,
-          builder: (context, state) {
-            if (state.connectionState != ConnectionState.done) {
-              return const Center(child: CircularProgressIndicator());
-            }
-            final snapshot = state.data;
-            if (snapshot == null) {
-              final retry = _runUnavailable ? _run : _retrySnapshot;
-              return Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _runUnavailable ? s.selfCheckFailed : s.reportFailed,
-                      style: const TextStyle(color: sheetInk),
-                    ),
-                    TextButton(
-                      onPressed: _running ? null : retry,
-                      child: Text(
-                        _running ? s.selfCheckRunning : s.retry,
-                        style: TextStyle(color: palette.accent),
-                      ),
-                    ),
-                  ],
-                ),
-              );
-            }
-            final report = snapshot.report;
-            final summary = switch (snapshot.verdict) {
-              final verdict? => s.selfCheckSummary(verdict),
-              null => null,
-            };
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Expanded(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+      child: Scaffold(
+        backgroundColor: pal.surfaceBottom,
+        appBar: AppBar(
+          backgroundColor: pal.surfaceTop,
+          foregroundColor: pal.ink,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          title: Text(
+            s.diagnostics,
+            style: TextStyle(
+              color: pal.ink,
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          actions: [
+            IconButton(
+              key: const Key('diagnostics_refresh'),
+              tooltip: s.retry,
+              onPressed: _running || _saving ? null : _retrySnapshot,
+              icon: Icon(Icons.refresh_rounded, color: pal.iconMuted),
+            ),
+          ],
+        ),
+        body: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: const Alignment(-0.3, -1),
+              end: const Alignment(0.1, 1),
+              colors: [pal.surfaceTop, pal.surfaceBottom],
+            ),
+          ),
+          child: SafeArea(
+            top: false,
+            child: FutureBuilder<DiagnosticSnapshot?>(
+              future: _snapshot,
+              builder: (context, state) {
+                if (state.connectionState != ConnectionState.done) {
+                  return Center(
+                    child: CircularProgressIndicator(color: pal.accent),
+                  );
+                }
+                final snapshot = state.data;
+                if (snapshot == null) {
+                  final retry = _runUnavailable ? _run : _retrySnapshot;
+                  return Center(
                     child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        Row(
-                          children: [
-                            Icon(
-                              Icons.lock_outline_rounded,
-                              size: 18,
-                              color: palette.accent,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                s.localOnly,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: palette.accent,
-                                ),
-                              ),
-                            ),
-                          ],
+                        Text(
+                          _runUnavailable ? s.selfCheckFailed : s.reportFailed,
+                          style: TextStyle(color: pal.ink),
                         ),
                         const SizedBox(height: 8),
-                        Text(
-                          s.selfCheckHint,
-                          style: const TextStyle(color: sheetInk, height: 1.35),
-                        ),
-                        const SizedBox(height: 10),
-                        OutlinedButton(
-                          onPressed: _running || _saving ? null : _run,
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: palette.accent,
-                            side: BorderSide(color: palette.accent),
-                            minimumSize: const Size(0, 48),
-                          ),
+                        TextButton(
+                          onPressed: _running ? null : retry,
                           child: Text(
-                            _running ? s.selfCheckRunning : s.runSelfCheck,
-                          ),
-                        ),
-                        if (!_running && summary != null)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 12),
-                            child: Semantics(
-                              liveRegion: true,
-                              child: Text(
-                                summary,
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: sheetInk,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ),
-                        if (_runId != null)
-                          TextButton.icon(
-                            onPressed: _saving ? null : _save,
-                            style: TextButton.styleFrom(
-                              foregroundColor: palette.accent,
-                            ),
-                            icon: const Icon(Icons.save_alt_rounded, size: 18),
-                            label: Text(s.exportSelfCheck),
-                          ),
-                        const SizedBox(height: 14),
-                        Text(
-                          s.diagnosticsPrivacy,
-                          style: const TextStyle(color: sheetInk, height: 1.45),
-                        ),
-                        const SizedBox(height: 12),
-                        Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: sheetBg.withValues(alpha: .6),
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          child: Text(
-                            report,
-                            style: const TextStyle(
-                              fontFamily: 'monospace',
-                              color: sheetInk,
-                              fontSize: 12.5,
-                              height: 1.55,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          s.diagnosticsClipboard,
-                          style: const TextStyle(
-                            color: sheetMuted,
-                            fontSize: 13,
-                            height: 1.45,
+                            _running ? s.selfCheckRunning : s.retry,
+                            style: TextStyle(color: pal.iconMuted),
                           ),
                         ),
                       ],
                     ),
-                  ),
-                ),
-                Divider(height: 1, color: sheetInk.withValues(alpha: .08)),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                  child: FilledButton.icon(
-                    onPressed: _running ? null : () => _copy(report),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: palette.accent,
-                      foregroundColor: sheetBg,
-                      minimumSize: const Size(0, 48),
+                  );
+                }
+                final report = snapshot.report;
+                final summary = switch (snapshot.verdict) {
+                  final verdict? => s.selfCheckSummary(verdict),
+                  null => null,
+                };
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.fromLTRB(22, 8, 22, 20),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            BraunEtchedRow(
+                              palette: pal,
+                              showTopBorder: true,
+                              leading: Icon(
+                                Icons.lock_outline_rounded,
+                                size: 17,
+                                color: pal.accent,
+                              ),
+                              title: s.localOnly,
+                              subtitle: s.selfCheckHint,
+                            ),
+                            if (!_running && summary != null)
+                              Semantics(
+                                liveRegion: true,
+                                child: BraunEtchedRow(
+                                  palette: pal,
+                                  title: summary,
+                                  isActiveState: true,
+                                ),
+                              ),
+                            if (_runId != null)
+                              BraunEtchedRow(
+                                palette: pal,
+                                leading: Icon(
+                                  Icons.save_alt_rounded,
+                                  size: 17,
+                                  color: pal.iconMuted,
+                                ),
+                                title: s.exportSelfCheck,
+                                showChevron: true,
+                                onTap: _saving ? null : _save,
+                              ),
+                            const SizedBox(height: 12),
+                            Text(
+                              s.diagnosticsPrivacy,
+                              style: TextStyle(
+                                color: pal.iconMuted,
+                                fontSize: 13,
+                                height: 1.48,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            BraunEtchedField(
+                              palette: pal,
+                              readOnly: true,
+                              monospace: true,
+                              readOnlyText: report,
+                              maxLines: null,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              s.diagnosticsClipboard,
+                              style: TextStyle(
+                                color: pal.iconMuted,
+                                fontSize: 12.5,
+                                height: 1.45,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                    icon: const Icon(Icons.copy_rounded, size: 18),
-                    label: Text(s.copyReport),
-                  ),
-                ),
-                TextButton.icon(
-                  onPressed: _openIssue,
-                  style: TextButton.styleFrom(foregroundColor: sheetMuted),
-                  icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                  label: Text(s.openIssue),
-                ),
-              ],
-            );
-          },
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(22, 12, 22, 10),
+                      decoration: BoxDecoration(
+                        border: Border(
+                          top: BorderSide(color: pal.hairline, width: 0.8),
+                        ),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          BraunPrimaryButton(
+                            palette: pal,
+                            label: s.copyReport,
+                            enabled: !_running,
+                            onPressed: _running ? null : () => _copy(report),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Flexible(
+                                child: TextButton(
+                                  onPressed: _running || _saving ? null : _run,
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: pal.iconMuted,
+                                  ),
+                                  child: Text(
+                                    _running
+                                        ? s.selfCheckRunning
+                                        : s.runSelfCheck,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                width: 0.8,
+                                height: 14,
+                                color: pal.hairline,
+                              ),
+                              Flexible(
+                                child: TextButton(
+                                  onPressed: _openIssue,
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: pal.iconMuted,
+                                  ),
+                                  child: Text(
+                                    s.openIssue,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
         ),
       ),
     );

@@ -1,10 +1,10 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/design/braun_primitives.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/design/sheet_container.dart';
 import '../../../core/l10n/app_strings.dart';
-import 'braun_tactile_controls.dart';
 import 'lyrics_notebook.dart';
 
 class LyricStationeryResult {
@@ -21,9 +21,9 @@ class LyricStationeryResult {
   final String? existingDraftId;
 }
 
-/// Bracket-free lyric stationery editor (`纯净信纸写词`).
-/// Parses pasted multi-paragraph lyrics & structure tags into left-margin
-/// visual lines (`主歌 / 副歌 / 桥段 / 尾声`) and dotted `间奏` dividers.
+/// Bracket-free lyric stationery editor (`20 写词`), unified structurally
+/// with `08 朗读文本`: etched title field → margin-lined stanza editor →
+/// bottom `BraunPrimaryButton` (`保存并演唱`) + secondary link (`仅存词稿 ›`).
 Future<LyricStationeryResult?> showLyricStationerySheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -79,7 +79,8 @@ class _LyricStationeryContent extends StatefulWidget {
   final String? existingDraftId;
 
   @override
-  State<_LyricStationeryContent> createState() => _LyricStationeryContentState();
+  State<_LyricStationeryContent> createState() =>
+      _LyricStationeryContentState();
 }
 
 class _LyricStationeryContentState extends State<_LyricStationeryContent> {
@@ -108,7 +109,8 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
 
   void _finish({required bool saveAndSing}) {
     final compiled = compileBlocksToLyrics([
-      for (final b in _blocks) LyricBlock(kind: b.kind, text: b.controller.text),
+      for (final b in _blocks)
+        LyricBlock(kind: b.kind, text: b.controller.text),
     ]);
     if (compiled.isEmpty && !saveAndSing) {
       Navigator.of(context).pop();
@@ -117,7 +119,10 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     HapticFeedback.lightImpact();
     final firstLine = compiled
         .split('\n')
-        .firstWhere((l) => l.trim().isNotEmpty && !l.trim().startsWith('['), orElse: () => 'Untitled')
+        .firstWhere(
+          (l) => l.trim().isNotEmpty && !l.trim().startsWith('['),
+          orElse: () => 'Untitled',
+        )
         .trim();
     final rawTitle = _titleCtrl.text.trim();
     final title = rawTitle.isNotEmpty
@@ -139,8 +144,6 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     final hasBlankSplit = _paragraphSplitRe.hasMatch(normalized);
     if (!hasTags && !hasBlankSplit) return;
 
-    // Standalone structure tag (e.g. `[chorus]` / `[instrumental]`) with no body:
-    // switch this stanza's margin marker or interlude divider and clear brackets!
     final trimmedTagOnly = RegExp(
       r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
       caseSensitive: false,
@@ -176,14 +179,16 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
       final old = _blocks.removeAt(index);
       old.dispose();
       final replacements = [
-        for (int i = 0; i < parsed.length; i++)
+        for (var i = 0; i < parsed.length; i++)
           _EditableBlock(
             kind: i == 0 && !hasTags ? old.kind : parsed[i].kind,
             text: parsed[i].text,
           ),
       ];
       if (normalized.endsWith('\n\n')) {
-        replacements.add(_EditableBlock(kind: LyricSectionKind.verse, text: ''));
+        replacements.add(
+          _EditableBlock(kind: LyricSectionKind.verse, text: ''),
+        );
       }
       _blocks.insertAll(index, replacements);
       _openMenuIndex = null;
@@ -219,63 +224,48 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
 
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-      child: SheetContainer(
+      child: BraunSheetScaffold(
         key: const Key('lyric_stationery_sheet'),
-        tint: pal.surfaceFlat,
+        palette: pal,
         title: s.radioWriteLyricsEntry,
-        action: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 136),
-          child: TextButton(
-            key: const Key('stationery_save_sing_btn'),
-            onPressed: () => _finish(saveAndSing: true),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                s.radioStationerySaveAndSing,
-                maxLines: 1,
-                style: TextStyle(color: pal.accent, fontSize: 14, fontWeight: FontWeight.w600),
-              ),
-            ),
-          ),
-        ),
+        primaryButtonLabel: s.radioStationerySaveAndSing,
+        primaryButtonKey: const Key('stationery_save_sing_btn'),
+        onPrimaryPressed: () => _finish(saveAndSing: true),
+        secondaryLinkLabel: '${s.radioStationerySaveOnly} ›',
+        secondaryLinkKey: const Key('stationery_save_only_btn'),
+        onSecondaryLink: () => _finish(saveAndSing: false),
         child: Material(
           type: MaterialType.transparency,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
-                key: const Key('stationery_title_field'),
+              BraunEtchedField(
+                palette: pal,
+                fieldKey: const Key('stationery_title_field'),
                 controller: _titleCtrl,
-                textAlign: TextAlign.center,
                 maxLength: 32,
-                style: const TextStyle(color: sheetInk, fontSize: 17, fontWeight: FontWeight.w600, letterSpacing: 0.4),
-                decoration: InputDecoration(
-                  counterText: '',
-                  hintText: s.radioStationeryTitleHint,
-                  hintStyle: TextStyle(color: sheetMuted.withValues(alpha: 0.5), fontWeight: FontWeight.w400),
-                  enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: braunHairline(0.12), width: 0.8)),
-                  focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: pal.accent, width: 1.0)),
-                  contentPadding: const EdgeInsets.symmetric(vertical: 8),
-                ),
+                hintText: s.radioStationeryTitleHint,
               ),
               const SizedBox(height: 16),
-              for (int i = 0; i < _blocks.length; i++) ...[
+              for (var i = 0; i < _blocks.length; i++) ...[
                 if (_blocks[i].kind == LyricSectionKind.instrumental)
                   _InterludeRow(
                     key: Key('stationery_interlude_$i'),
+                    palette: pal,
                     label: s.radioSectionInterlude,
-                    accent: pal.accent,
                     onRemove: () => _removeAt(i),
                   )
                 else
                   _StanzaRow(
                     index: i,
+                    palette: pal,
                     block: _blocks[i],
-                    accent: pal.accent,
                     kindLabel: _kindLabel(s, _blocks[i].kind),
                     menuOpen: _openMenuIndex == i,
-                    onToggleMenu: () => setState(() => _openMenuIndex = _openMenuIndex == i ? null : i),
+                    onToggleMenu: () => setState(
+                      () => _openMenuIndex = _openMenuIndex == i ? null : i,
+                    ),
                     onChanged: (v) => _handleTextChanged(i, v),
                     onSelectKind: (k) {
                       HapticFeedback.selectionClick();
@@ -287,8 +277,21 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                     onAddInterlude: () {
                       HapticFeedback.selectionClick();
                       setState(() {
-                        _blocks.insert(i + 1, _EditableBlock(kind: LyricSectionKind.instrumental, text: ''));
-                        if (i + 2 >= _blocks.length) _blocks.add(_EditableBlock(kind: LyricSectionKind.verse, text: ''));
+                        _blocks.insert(
+                          i + 1,
+                          _EditableBlock(
+                            kind: LyricSectionKind.instrumental,
+                            text: '',
+                          ),
+                        );
+                        if (i + 2 >= _blocks.length) {
+                          _blocks.add(
+                            _EditableBlock(
+                              kind: LyricSectionKind.verse,
+                              text: '',
+                            ),
+                          );
+                        }
                         _openMenuIndex = null;
                       });
                     },
@@ -297,24 +300,15 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                 const SizedBox(height: 10),
               ],
               const SizedBox(height: 6),
-              Divider(height: 1, thickness: 0.8, color: braunHairline(0.12)),
-              const SizedBox(height: 6),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      s.radioStationeryHint,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: sheetMuted.withValues(alpha: 0.78), fontSize: 11.5),
-                    ),
-                  ),
-                  TextButton(
-                    key: const Key('stationery_save_only_btn'),
-                    onPressed: () => _finish(saveAndSing: false),
-                    child: Text(s.radioStationerySaveOnly, style: const TextStyle(color: sheetInk, fontSize: 13)),
-                  ),
-                ],
+              Text(
+                s.radioStationeryHint,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: pal.iconMuted,
+                  fontSize: 11.5,
+                  height: 1.4,
+                ),
               ),
             ],
           ),
@@ -327,8 +321,8 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
 class _StanzaRow extends StatelessWidget {
   const _StanzaRow({
     required this.index,
+    required this.palette,
     required this.block,
-    required this.accent,
     required this.kindLabel,
     required this.menuOpen,
     required this.onToggleMenu,
@@ -339,8 +333,8 @@ class _StanzaRow extends StatelessWidget {
   });
 
   final int index;
+  final MorandiPalette palette;
   final _EditableBlock block;
-  final Color accent;
   final String kindLabel;
   final bool menuOpen;
   final VoidCallback onToggleMenu;
@@ -352,8 +346,10 @@ class _StanzaRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
+    final accent = palette.accent;
     final showBadge = block.kind != LyricSectionKind.verse;
     final verticalBadge = showBadge && kindLabel.characters.length <= 2;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -363,9 +359,9 @@ class _StanzaRow extends StatelessWidget {
             key: Key('stationery_popover_$index'),
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
             decoration: BoxDecoration(
-              color: sheetBg.withValues(alpha: 0.9),
+              color: palette.sheetBackground,
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: braunHairline(0.16), width: 0.8),
+              border: Border.all(color: palette.hairline, width: 0.8),
             ),
             child: Wrap(
               spacing: 2,
@@ -383,17 +379,26 @@ class _StanzaRow extends StatelessWidget {
                     borderRadius: BorderRadius.circular(7),
                     onTap: () => onSelectKind(kind),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
                       decoration: BoxDecoration(
-                        color: block.kind == kind ? accent.withValues(alpha: 0.22) : Colors.transparent,
+                        color: block.kind == kind
+                            ? palette.ink.withValues(alpha: 0.13)
+                            : Colors.transparent,
                         borderRadius: BorderRadius.circular(7),
                       ),
                       child: Text(
                         label,
                         style: TextStyle(
-                          color: block.kind == kind ? accent : sheetInk,
+                          color: block.kind == kind
+                              ? palette.ink
+                              : palette.iconMuted,
                           fontSize: 12.5,
-                          fontWeight: block.kind == kind ? FontWeight.w600 : FontWeight.w400,
+                          fontWeight: block.kind == kind
+                              ? FontWeight.w600
+                              : FontWeight.w400,
                         ),
                       ),
                     ),
@@ -403,8 +408,17 @@ class _StanzaRow extends StatelessWidget {
                   borderRadius: BorderRadius.circular(7),
                   onTap: onAddInterlude,
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                    child: Text('+ ${s.radioAddInterlude}', style: const TextStyle(color: sheetMuted, fontSize: 12.5)),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
+                    child: Text(
+                      '+ ${s.radioAddInterlude}',
+                      style: TextStyle(
+                        color: palette.iconMuted,
+                        fontSize: 12.5,
+                      ),
+                    ),
                   ),
                 ),
                 if (onRemove != null)
@@ -413,8 +427,15 @@ class _StanzaRow extends StatelessWidget {
                     tooltip: s.radioRemoveBlock,
                     onPressed: onRemove,
                     padding: EdgeInsets.zero,
-                    constraints: const BoxConstraints.tightFor(width: 32, height: 32),
-                    icon: Icon(Icons.close_rounded, size: 16, color: sheetMuted.withValues(alpha: 0.8)),
+                    constraints: const BoxConstraints.tightFor(
+                      width: 32,
+                      height: 32,
+                    ),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: palette.iconMuted,
+                    ),
                   ),
               ],
             ),
@@ -447,14 +468,24 @@ class _StanzaRow extends StatelessWidget {
                               child: Text(
                                 kindLabel,
                                 textAlign: TextAlign.center,
-                                style: TextStyle(color: accent, fontSize: 9.5, height: 1.15, fontWeight: FontWeight.w600),
+                                style: TextStyle(
+                                  color: accent,
+                                  fontSize: 9.5,
+                                  height: 1.15,
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
                           ),
                         ),
                       SizedBox(
                         width: 3,
-                        child: CustomPaint(painter: _SectionLinePainter(kind: block.kind, accent: accent)),
+                        child: CustomPaint(
+                          painter: _SectionLinePainter(
+                            palette: palette,
+                            kind: block.kind,
+                          ),
+                        ),
                       ),
                     ],
                   ),
@@ -474,7 +505,12 @@ class _StanzaRow extends StatelessWidget {
                         kindLabel,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: accent, fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.4),
+                        style: TextStyle(
+                          color: accent,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.4,
+                        ),
                       ),
                     ),
                   TextField(
@@ -483,13 +519,21 @@ class _StanzaRow extends StatelessWidget {
                     onChanged: onChanged,
                     maxLines: null,
                     minLines: 2,
-                    style: const TextStyle(color: sheetInk, fontSize: 15, height: 1.65),
+                    cursorColor: accent,
+                    style: TextStyle(
+                      color: palette.ink,
+                      fontSize: 15,
+                      height: 1.65,
+                    ),
                     decoration: InputDecoration(
                       border: InputBorder.none,
                       isDense: true,
                       contentPadding: const EdgeInsets.symmetric(vertical: 4),
                       hintText: s.radioStationeryPlaceholder,
-                      hintStyle: TextStyle(color: sheetMuted.withValues(alpha: 0.42), fontSize: 14),
+                      hintStyle: TextStyle(
+                        color: palette.iconMuted,
+                        fontSize: 14,
+                      ),
                     ),
                   ),
                 ],
@@ -503,23 +547,42 @@ class _StanzaRow extends StatelessWidget {
 }
 
 class _SectionLinePainter extends CustomPainter {
-  const _SectionLinePainter({required this.kind, required this.accent});
+  const _SectionLinePainter({required this.palette, required this.kind});
+  final MorandiPalette palette;
   final LyricSectionKind kind;
-  final Color accent;
 
   @override
   void paint(Canvas canvas, Size size) {
     final x = size.width / 2;
     final p = Paint()..strokeCap = StrokeCap.round;
+    final accent = palette.accent;
     switch (kind) {
       case LyricSectionKind.verse:
-        canvas.drawLine(Offset(x, 0), Offset(x, size.height), p..color = sheetInk.withValues(alpha: 0.22)..strokeWidth = 1.4);
+        canvas.drawLine(
+          Offset(x, 0),
+          Offset(x, size.height),
+          p
+            ..color = palette.ink.withValues(alpha: 0.24)
+            ..strokeWidth = 1.4,
+        );
       case LyricSectionKind.chorus:
-        canvas.drawLine(Offset(x, 0), Offset(x, size.height), p..color = accent..strokeWidth = 2.2);
+        canvas.drawLine(
+          Offset(x, 0),
+          Offset(x, size.height),
+          p
+            ..color = accent
+            ..strokeWidth = 2.2,
+        );
       case LyricSectionKind.bridge:
-        p..color = accent.withValues(alpha: 0.92)..strokeWidth = 1.8;
-        for (double y = 0; y < size.height; y += 11) {
-          canvas.drawLine(Offset(x, y), Offset(x, (y + 6).clamp(0.0, size.height)), p);
+        p
+          ..color = accent.withValues(alpha: 0.92)
+          ..strokeWidth = 1.8;
+        for (var y = 0.0; y < size.height; y += 11) {
+          canvas.drawLine(
+            Offset(x, y),
+            Offset(x, (y + 6).clamp(0.0, size.height)),
+            p,
+          );
         }
       case LyricSectionKind.outro:
         p
@@ -536,19 +599,29 @@ class _SectionLinePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_SectionLinePainter old) => old.kind != kind || old.accent != accent;
+  bool shouldRepaint(_SectionLinePainter old) =>
+      old.kind != kind || old.palette != palette;
 }
 
 class _InterludeRow extends StatelessWidget {
-  const _InterludeRow({super.key, required this.label, required this.accent, required this.onRemove});
+  const _InterludeRow({
+    super.key,
+    required this.palette,
+    required this.label,
+    required this.onRemove,
+  });
+
+  final MorandiPalette palette;
   final String label;
-  final Color accent;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final dots = Expanded(
-      child: CustomPaint(size: const Size(double.infinity, 2), painter: _DotsPainter(color: accent.withValues(alpha: 0.35))),
+      child: CustomPaint(
+        size: const Size(double.infinity, 2),
+        painter: _DotsPainter(color: palette.accent.withValues(alpha: 0.35)),
+      ),
     );
     return InkWell(
       onTap: onRemove,
@@ -560,7 +633,14 @@ class _InterludeRow extends StatelessWidget {
             dots,
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Text(label, style: TextStyle(color: sheetMuted.withValues(alpha: 0.85), fontSize: 11.5, letterSpacing: 1.2)),
+              child: Text(
+                label,
+                style: TextStyle(
+                  color: palette.iconMuted,
+                  fontSize: 11.5,
+                  letterSpacing: 1.2,
+                ),
+              ),
             ),
             dots,
           ],
@@ -577,7 +657,7 @@ class _DotsPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final p = Paint()..color = color;
-    for (double x = 0; x < size.width; x += 5) {
+    for (var x = 0.0; x < size.width; x += 5) {
       canvas.drawCircle(Offset(x, size.height / 2), 0.9, p);
     }
   }

@@ -65,7 +65,9 @@ class BraunPrimaryButton extends StatelessWidget {
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Text(
-                      busy ? '$label…' : label,
+                      busy && !label.endsWith('…') && !label.endsWith('...')
+                          ? '$label…'
+                          : label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -94,22 +96,29 @@ class BraunPrimaryButton extends StatelessWidget {
                 borderRadius: BorderRadius.circular(8),
                 splashColor: palette.ink.withValues(alpha: 0.08),
                 highlightColor: palette.ink.withValues(alpha: 0.05),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 8,
-                  ),
-                  child: Text(
-                    secondaryLinkLabel!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: onSecondaryLink != null
-                          ? palette.iconMuted
-                          : palette.iconMuted.withValues(alpha: 0.55),
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      decoration: TextDecoration.none,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 44),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 8,
+                    ),
+                    child: Center(
+                      widthFactor: 1.0,
+                      heightFactor: 1.0,
+                      child: Text(
+                        secondaryLinkLabel!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: onSecondaryLink != null
+                              ? palette.iconMuted
+                              : palette.iconMuted.withValues(alpha: 0.55),
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          decoration: TextDecoration.none,
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -162,36 +171,41 @@ class BraunSectionLabel extends StatelessWidget {
               ),
             ),
           ),
-          if (hasTrailing)
-            Semantics(
-              button: onTrailingAction != null,
-              enabled: onTrailingAction != null,
-              label: trailingActionLabel,
-              child: InkWell(
-                key: trailingKey,
-                onTap: onTrailingAction,
-                borderRadius: BorderRadius.circular(6),
-                splashColor: palette.ink.withValues(alpha: 0.08),
-                highlightColor: palette.ink.withValues(alpha: 0.05),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    trailingActionLabel!,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: palette.iconMuted,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      decoration: TextDecoration.none,
+          if (hasTrailing) ...[
+            const SizedBox(width: 8),
+            Flexible(
+              child: Semantics(
+                button: onTrailingAction != null,
+                enabled: onTrailingAction != null,
+                label: trailingActionLabel,
+                child: InkWell(
+                  key: trailingKey,
+                  onTap: onTrailingAction,
+                  borderRadius: BorderRadius.circular(6),
+                  splashColor: palette.ink.withValues(alpha: 0.08),
+                  highlightColor: palette.ink.withValues(alpha: 0.05),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 4,
+                    ),
+                    child: Text(
+                      trailingActionLabel!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        color: palette.iconMuted,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        decoration: TextDecoration.none,
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
+          ],
         ],
       ),
     );
@@ -603,41 +617,49 @@ class BraunDetentBar<T> extends StatelessWidget {
     required this.options,
     required this.selected,
     required this.onChanged,
+    this.enabled = true,
     this.height = 40.0,
   }) : assert(options.length >= 2);
 
   final MorandiPalette palette;
   final List<BraunDetentOption<T>> options;
   final T selected;
-  final ValueChanged<T> onChanged;
+  final ValueChanged<T>? onChanged;
+  final bool enabled;
   final double height;
 
   @override
   Widget build(BuildContext context) {
     final effectiveHeight = height < 40.0 ? 40.0 : height;
+    final interactive = enabled && onChanged != null;
+    final borderColor = interactive
+        ? palette.hairline
+        : palette.hairline.withValues(alpha: 0.45);
     return Container(
       height: effectiveHeight,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: palette.hairline, width: 0.8),
+        border: Border.all(color: borderColor, width: 0.8),
       ),
       clipBehavior: Clip.antiAlias,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           for (var i = 0; i < options.length; i++) ...[
-            if (i > 0)
-              Container(width: 0.8, color: palette.hairline),
+            if (i > 0) Container(width: 0.8, color: borderColor),
             Expanded(
               child: _DetentSegment<T>(
                 palette: palette,
                 option: options[i],
                 isSelected: options[i].value == selected,
-                onTap: () {
-                  if (options[i].value != selected) {
-                    onChanged(options[i].value);
-                  }
-                },
+                enabled: interactive,
+                onTap: interactive
+                    ? () {
+                        if (options[i].value != selected) {
+                          onChanged!(options[i].value);
+                        }
+                      }
+                    : null,
               ),
             ),
           ],
@@ -652,25 +674,32 @@ class _DetentSegment<T> extends StatelessWidget {
     required this.palette,
     required this.option,
     required this.isSelected,
+    required this.enabled,
     required this.onTap,
   });
 
   final MorandiPalette palette;
   final BraunDetentOption<T> option;
   final bool isSelected;
-  final VoidCallback onTap;
+  final bool enabled;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
+    final activeFill = enabled
+        ? palette.ink.withValues(alpha: 0.13)
+        : palette.ink.withValues(alpha: 0.06);
+    final fg = enabled
+        ? (isSelected ? palette.ink : palette.iconMuted)
+        : palette.iconMuted.withValues(alpha: 0.52);
     return Semantics(
       button: true,
+      enabled: enabled,
       selected: isSelected,
       label: option.label,
       child: Material(
         key: option.key,
-        color: isSelected
-            ? palette.ink.withValues(alpha: 0.13)
-            : Colors.transparent,
+        color: isSelected ? activeFill : Colors.transparent,
         child: InkWell(
           onTap: onTap,
           splashColor: palette.ink.withValues(alpha: 0.08),
@@ -683,7 +712,7 @@ class _DetentSegment<T> extends StatelessWidget {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: isSelected ? palette.ink : palette.iconMuted,
+                  color: fg,
                   fontSize: 13,
                   fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
                 ),

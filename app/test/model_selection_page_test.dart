@@ -146,8 +146,13 @@ void main() {
 
       // Unpublished .bbpack target shows honest notice and disables CTA (no dead browser link).
       expect(find.byKey(const Key('model_source_unpublished_notice')), findsOneWidget);
-      final ctaButton = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
-      expect(ctaButton.onPressed, isNull);
+      final ctaInkWell = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('model_primary_cta')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(ctaInkWell.onTap, isNull);
       expect(bridge.openedExternalUrls, isEmpty);
 
       // Switch to Local File (primary single-file SAF + secondary folder import).
@@ -776,8 +781,13 @@ void main() {
 
       expect(find.byKey(const Key('model_update_required_notice')), findsOneWidget);
       expect(find.text('需更新 Bellbird 主程序后使用'), findsOneWidget);
-      final btn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
-      expect(btn.onPressed, isNull);
+      final btn = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('model_primary_cta')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(btn.onTap, isNull);
       expect(bridge.downloadModelCalls, 0);
     },
   );
@@ -999,16 +1009,26 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('model_version_unknown_notice')), findsOneWidget);
-      final blockedBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
-      expect(blockedBtn.onPressed, isNull);
+      final blockedBtn = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('model_primary_cta')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(blockedBtn.onTap, isNull);
       expect(bridge.downloadModelCalls, 0);
 
       // Recheck refreshes guide -> appVersionCode: 400 -> unblocks download.
       await tester.tap(find.byKey(const Key('model_version_recheck_btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('model_version_unknown_notice')), findsNothing);
-      final unblockedBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
-      expect(unblockedBtn.onPressed, isNotNull);
+      final unblockedBtn = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('model_primary_cta')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(unblockedBtn.onTap, isNotNull);
     },
   );
 
@@ -1675,15 +1695,25 @@ void main() {
       // Opening acquire UI keeps online download disabled for unsupported chip.
       await tester.tap(find.byKey(const Key('model_row_voxcpm2')));
       await tester.pumpAndSettle();
-      final onlineBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
-      expect(onlineBtn.onPressed, isNull);
+      final onlineBtn = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('model_primary_cta')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(onlineBtn.onTap, isNull);
 
       // Local folder import remains enabled for developer sideloading.
       await tester.ensureVisible(find.byKey(const Key('model_source_local')));
       await tester.tap(find.byKey(const Key('model_source_local')));
       await tester.pumpAndSettle();
-      final localBtn = tester.widget<FilledButton>(find.byKey(const Key('model_primary_cta')));
-      expect(localBtn.onPressed, isNotNull);
+      final localBtn = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('model_primary_cta')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(localBtn.onTap, isNotNull);
     },
   );
 

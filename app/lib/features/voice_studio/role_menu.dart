@@ -1,10 +1,15 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/design/braun_primitives.dart';
+import '../../core/design/morandi_palettes.dart';
+import '../../core/design/sheet_container.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/platform/voice_models.dart';
-import '../../core/design/sheet_container.dart';
 
 enum RoleAction { edit, duplicate, exportAnchor, delete }
+
+Color _destructiveColor(MorandiPalette palette) =>
+    palette.isLight ? const Color(0xFFB33A2E) : const Color(0xFFF5B9AD);
 
 Future<RoleAction?> showRoleMenu(
   BuildContext context,
@@ -13,12 +18,15 @@ Future<RoleAction?> showRoleMenu(
 }) => showModalBottomSheet<RoleAction>(
   context: context,
   isScrollControlled: true,
+  useSafeArea: true,
   backgroundColor: Colors.transparent,
   builder: (ctx) {
     Widget buildBody(BuildContext bodyCtx) {
       final s = AppStrings.of(bodyCtx);
-      return SheetContainer(
-        tint: voice.palette.surfaceFlat,
+      final pal = voice.palette;
+      final danger = _destructiveColor(pal);
+      return BraunSheetScaffold(
+        palette: pal,
         title: s.voiceTitle(voice),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -29,8 +37,8 @@ Future<RoleAction?> showRoleMenu(
                 children: [
                   Icon(
                     Icons.graphic_eq_rounded,
-                    size: 17,
-                    color: voice.palette.accent,
+                    size: 16,
+                    color: pal.accent,
                   ),
                   const SizedBox(width: 6),
                   Expanded(
@@ -39,7 +47,7 @@ Future<RoleAction?> showRoleMenu(
                           ? s.roleLockedTimbre
                           : s.roleLinkedReference,
                       style: TextStyle(
-                        color: voice.palette.accent,
+                        color: pal.accent,
                         fontSize: 13,
                       ),
                     ),
@@ -52,9 +60,14 @@ Future<RoleAction?> showRoleMenu(
               voice.style!.prompt.isEmpty
                   ? s.roleOriginalVoice
                   : voice.style!.prompt,
-              style: const TextStyle(color: sheetMuted),
+              style: TextStyle(
+                color: pal.iconMuted,
+                fontSize: 13.5,
+                height: 1.45,
+              ),
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 14),
+            Divider(height: 1, thickness: 0.8, color: pal.hairline),
             for (final (action, label, icon) in [
               (RoleAction.edit, s.roleActionEdit, Icons.edit_outlined),
               (
@@ -73,24 +86,18 @@ Future<RoleAction?> showRoleMenu(
                 s.roleActionDelete,
                 Icons.delete_outline_rounded,
               ),
-            ]) ...[
-              Divider(height: 1, color: sheetInk.withValues(alpha: .1)),
-              Material(
-                color: Colors.transparent,
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(icon, size: 20),
-                  textColor: action == RoleAction.delete
-                      ? const Color(0xfff5b9ad)
-                      : sheetInk,
-                  iconColor: action == RoleAction.delete
-                      ? const Color(0xfff5b9ad)
-                      : sheetInk,
-                  title: Text(label),
-                  onTap: () => Navigator.pop(bodyCtx, action),
+            ])
+              BraunEtchedRow(
+                palette: pal,
+                title: label,
+                leading: Icon(
+                  icon,
+                  size: 19,
+                  color: action == RoleAction.delete ? danger : pal.ink,
                 ),
+                showChevron: true,
+                onTap: () => Navigator.pop(bodyCtx, action),
               ),
-            ],
           ],
         ),
       );
@@ -113,7 +120,7 @@ Future<bool> confirmRoleDeletion(
   final s = AppStrings.of(context);
   return confirmRoleChange(
     context,
-    item.palette.surfaceFlat,
+    item.palette,
     s.deleteRoleConfirmTitle(s.voiceTitle(item)),
     s.deleteRoleConfirmDetail(active),
     s.deleteAction,
@@ -123,7 +130,7 @@ Future<bool> confirmRoleDeletion(
 
 Future<bool> confirmRoleChange(
   BuildContext context,
-  Color tint,
+  MorandiPalette palette,
   String title,
   String detail,
   String action, {
@@ -137,34 +144,20 @@ Future<bool> confirmRoleChange(
       builder: (ctx) {
         Widget buildBody(BuildContext bodyCtx) {
           final s = AppStrings.of(bodyCtx);
-          return SheetContainer(
-            tint: tint,
+          return BraunSheetScaffold(
+            palette: palette,
             title: title,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(detail, style: const TextStyle(color: sheetMuted)),
-                const SizedBox(height: 22),
-                FilledButton(
-                  onPressed: () => Navigator.pop(bodyCtx, true),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: const Color(0xfff5b9ad),
-                    foregroundColor: const Color(0xff43221f),
-                    minimumSize: const Size.fromHeight(48),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(16),
-                    ),
-                  ),
-                  child: Text(action),
-                ),
-                const SizedBox(height: 6),
-                TextButton(
-                  onPressed: () => Navigator.pop(bodyCtx, false),
-                  style: TextButton.styleFrom(foregroundColor: sheetInk),
-                  child: Text(s.cancelAction),
-                ),
-              ],
+            primaryButtonLabel: action,
+            onPrimaryPressed: () => Navigator.pop(bodyCtx, true),
+            secondaryLinkLabel: s.cancelAction,
+            onSecondaryLink: () => Navigator.pop(bodyCtx, false),
+            child: Text(
+              detail,
+              style: TextStyle(
+                color: palette.iconMuted,
+                fontSize: 14,
+                height: 1.48,
+              ),
             ),
           );
         }

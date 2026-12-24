@@ -3223,6 +3223,10 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(find.byKey(const Key('fm_band_directory_sheet')), findsOneWidget);
+        await tester.ensureVisible(
+          find.byKey(const Key('fm_band_station_indie_vocal')),
+        );
+        await tester.pump();
         await tester.tap(find.byKey(const Key('fm_band_station_indie_vocal')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));

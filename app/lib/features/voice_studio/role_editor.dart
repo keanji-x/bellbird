@@ -8,6 +8,7 @@ import '../../core/l10n/app_strings.dart';
 import '../../core/platform/voice_models.dart';
 import 'role_api.dart';
 import '../../core/platform/tts_platform_channel.dart';
+import '../../core/design/braun_primitives.dart';
 import '../../core/design/morandi_palettes.dart';
 import 'inline_voice_recorder.dart';
 import 'role_menu.dart';
@@ -120,7 +121,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
   Future<bool> _confirm(String title, String detail, String action) =>
       confirmRoleChange(
         context,
-        widget.palette.surfaceFlat,
+        widget.palette,
         title,
         detail,
         action,
@@ -177,38 +178,28 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       useSafeArea: true,
       builder: (ctx) => _wrapLanguageScope(ctx, (sheetCtx) {
         final s = AppStrings.of(sheetCtx);
+        final pal = widget.palette;
         return Padding(
           padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom),
-          child: SheetContainer(
-            tint: widget.palette.surfaceFlat,
+          child: BraunSheetScaffold(
+            palette: pal,
             title: s.editLineTitle,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _selectionTheme(
-                  TextFormField(
-                    key: const Key('role_sentence_field'),
-                    initialValue: text,
-                    autofocus: true,
-                    maxLines: 3,
-                    onChanged: (v) => text = v,
-                    decoration: InputDecoration(
-                      hintText: s.editLineHint,
-                      border: InputBorder.none,
-                    ),
-                  ),
-                ),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: TextButton(
-                    style: TextButton.styleFrom(foregroundColor: widget.palette.accent),
-                    onPressed: () {
-                      if (text.trim().isNotEmpty) Navigator.pop(sheetCtx, text.trim());
-                    },
-                    child: Text(s.doneAction),
-                  ),
-                ),
-              ],
+            primaryButtonLabel: s.doneAction,
+            onPrimaryPressed: () {
+              if (text.trim().isNotEmpty) {
+                Navigator.pop(sheetCtx, text.trim());
+              }
+            },
+            child: _selectionTheme(
+              BraunEtchedField(
+                palette: pal,
+                fieldKey: const Key('role_sentence_field'),
+                initialValue: text,
+                hintText: s.editLineHint,
+                maxLines: 3,
+                minLines: 2,
+                onChanged: (v) => text = v,
+              ),
             ),
           ),
         );
@@ -240,18 +231,21 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
           (s.replaceFileAction, Icons.folder_open_rounded, _AttachmentAction.replaceFile),
           (s.importAnchorAction, Icons.audio_file_outlined, _AttachmentAction.importAnchor),
         ];
-        return SheetContainer(
+        return BraunSheetScaffold(
+          palette: widget.palette,
           title: s.referenceAudioTitle,
-          tint: widget.palette.surfaceFlat,
           child: Material(
-            color: Colors.transparent,
+            type: MaterialType.transparency,
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 for (final (label, icon, act) in options)
-                  ListTile(
-                    leading: Icon(icon, color: widget.palette.accent),
-                    title: Text(label, style: const TextStyle(color: sheetInk)),
+                  BraunEtchedRow(
+                    palette: widget.palette,
+                    title: label,
+                    leading: Icon(icon, size: 19, color: widget.palette.accent),
+                    showChevron: true,
                     onTap: () => Navigator.pop(sheetCtx, act),
                   ),
               ],
@@ -359,7 +353,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         children: [
           Text(
             hasSource ? s.roleGuideCloneFormula : s.roleGuideDesignFormula,
-            style: TextStyle(fontSize: 12.5, height: 1.4, color: palette.ink.withValues(alpha: .52)),
+            style: TextStyle(fontSize: 12.5, height: 1.4, color: palette.inkSecondary),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -534,66 +528,18 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     );
   }
 
-  Widget _header(AppStrings s, MorandiPalette palette, bool canSave) {
+  Widget _previewFooter(AppStrings s, MorandiPalette palette) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 68,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: IconButton(
-                tooltip: s.backTooltip,
-                onPressed: _close,
-                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 19),
-              ),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              _ctrl.editing ? s.editRoleTitle : s.newRoleTitle,
-              textAlign: TextAlign.center,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 15, color: palette.ink.withValues(alpha: .86), letterSpacing: .5),
-            ),
-          ),
-          SizedBox(
-            width: 68,
-            child: TextButton(
-              key: const Key('role_save'),
-              onPressed: canSave ? _save : null,
-              style: TextButton.styleFrom(padding: EdgeInsets.zero, foregroundColor: palette.accent),
-              child: _ctrl.saving
-                  ? SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(
-                        color: palette.accent,
-                        strokeWidth: 2,
-                        semanticsLabel: s.savingSemantics,
-                      ),
-                    )
-                  : FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(s.saveAction, style: const TextStyle(fontSize: 16)),
-                    ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _previewFooter(AppStrings s, MorandiPalette palette, Color hint, BoxConstraints bounds) {
-    return Padding(
-      padding: EdgeInsets.only(top: 32, bottom: bounds.maxHeight > 500 ? 70 : 16),
+      padding: const EdgeInsets.only(top: 18, bottom: 4),
       child: Column(
         children: [
           TextButton(
             key: const Key('role_sentence'),
             onPressed: _ctrl.busyMedia || _ctrl.saving ? null : _editSentence,
-            style: TextButton.styleFrom(foregroundColor: palette.ink, padding: EdgeInsets.zero),
+            style: TextButton.styleFrom(
+              foregroundColor: palette.ink,
+              padding: EdgeInsets.zero,
+            ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -603,11 +549,16 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w400, letterSpacing: .4),
+                    style: TextStyle(
+                      color: palette.ink,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w400,
+                      letterSpacing: .3,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 7),
-                Icon(Icons.edit_outlined, size: 14, color: hint),
+                Icon(Icons.edit_outlined, size: 14, color: palette.iconMuted),
               ],
             ),
           ),
@@ -618,7 +569,10 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
             onTap: _ctrl.canPreview ? _listen : null,
           ),
           if (_ctrl.phase == PreviewPhase.failed)
-            Text(s.rolePreviewFailedHint, style: TextStyle(color: palette.inkSecondary)),
+            Text(
+              s.rolePreviewFailedHint,
+              style: TextStyle(color: palette.iconMuted, fontSize: 12.5),
+            ),
         ],
       ),
     );
@@ -633,124 +587,108 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     final err = _ctrl.errorMessage(s);
     final message = validationError ?? err ?? _ctrl.recorder.errorMessage(s);
     final showOpenSettings =
-        validationError == null && err == null && _ctrl.recorder.permissionPermanentlyDenied;
+        validationError == null &&
+        err == null &&
+        _ctrl.recorder.permissionPermanentlyDenied;
     final canSave = _ctrl.canSave(s);
     final readOnly = _ctrl.saving || _ctrl.recorder.active;
-    final hint = palette.ink.withValues(alpha: .59);
+    final errorColor = palette.isLight
+        ? const Color(0xFFB3261E)
+        : const Color(0xFFFFBCAA);
+
     return PopScope<bool>(
       canPop: !_ctrl.dirty && !_ctrl.saving && !_ctrl.recorder.active,
       onPopInvokedWithResult: (popped, _) {
         if (!popped) unawaited(_close());
       },
       child: _selectionTheme(
-        Scaffold(
-          backgroundColor: palette.surfaceBottom,
-          body: DecoratedBox(
-            decoration: BoxDecoration(gradient: palette.editorGradient),
-            child: SafeArea(
+        Padding(
+          padding: EdgeInsets.only(
+            bottom: MediaQuery.viewInsetsOf(context).bottom,
+          ),
+          child: BraunSheetScaffold(
+            palette: palette,
+            title: _ctrl.editing ? s.editRoleTitle : s.newRoleTitle,
+            onClose: _close,
+            primaryButtonLabel: _ctrl.saving ? s.savingSemantics : s.saveAction,
+            primaryButtonKey: const Key('role_save'),
+            primaryEnabled: canSave,
+            primaryBusy: _ctrl.saving,
+            onPrimaryPressed: canSave ? _save : null,
+            maxHeightFactor: 0.92,
+            child: Material(
+              type: MaterialType.transparency,
               child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _header(s, palette, canSave),
-                  Expanded(
-                    child: LayoutBuilder(
-                      builder: (ctx, bounds) => SingleChildScrollView(
-                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.symmetric(horizontal: 29),
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(minHeight: bounds.maxHeight),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  SizedBox(height: bounds.maxHeight > 500 ? 54 : 20),
-                                  TextField(
-                                    key: const Key('role_name'),
-                                    controller: _name,
-                                    onChanged: (v) => _ctrl.markChanged(name: v),
-                                    readOnly: readOnly,
-                                    textInputAction: TextInputAction.next,
-                                    cursorColor: palette.accent,
-                                    style: TextStyle(fontSize: 28, fontWeight: FontWeight.w500, color: palette.ink),
-                                    decoration: InputDecoration(
-                                      hintText: s.roleNameHint,
-                                      hintStyle: TextStyle(color: hint),
-                                      border: InputBorder.none,
-                                      contentPadding: EdgeInsets.zero,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 15),
-                                  TextField(
-                                    key: const Key('role_prompt'),
-                                    controller: _prompt,
-                                    onChanged: (v) => _ctrl.markChanged(prompt: v),
-                                    readOnly: readOnly,
-                                    maxLines: null,
-                                    minLines: 1,
-                                    cursorColor: palette.accent,
-                                    style: TextStyle(fontSize: 18, height: 1.9, color: palette.ink, letterSpacing: .5),
-                                    decoration: InputDecoration(
-                                      hintText: !_ctrl.hasReferenceMedia
-                                          ? s.rolePromptDesignHint
-                                          : s.rolePromptCloneHint,
-                                      hintStyle: TextStyle(color: hint),
-                                      border: InputBorder.none,
-                                      contentPadding: EdgeInsets.zero,
-                                    ),
-                                  ),
-                                  if (_prompt.text.trim().isEmpty && !_ctrl.recorder.visible)
-                                    _promptGuide(palette, s),
-                                  if (length >= 25)
-                                    Align(
-                                      alignment: Alignment.centerRight,
-                                      child: Text(
-                                        '$length / ${RoleLimits.maxPromptChars}',
-                                        style: TextStyle(fontSize: 12, color: hint),
-                                      ),
-                                    ),
-                                  const SizedBox(height: 16),
-                                  _attachment(s),
-                                  if (message != null)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 10),
-                                      child: Wrap(
-                                        spacing: 8,
-                                        runSpacing: 4,
-                                        crossAxisAlignment: WrapCrossAlignment.center,
-                                        children: [
-                                          Text(message, style: const TextStyle(fontSize: 13, color: Color(0xffffbcaa))),
-                                          if (showOpenSettings)
-                                            TextButton(
-                                              key: const Key('record_open_settings'),
-                                              onPressed: widget.api.openAppSettings,
-                                              style: TextButton.styleFrom(
-                                                padding: EdgeInsets.zero,
-                                                minimumSize: const Size(0, 28),
-                                                foregroundColor: palette.accent,
-                                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                              ),
-                                              child: Text(
-                                                s.openSettingsAction,
-                                                style: const TextStyle(
-                                                  fontSize: 13,
-                                                  decoration: TextDecoration.underline,
-                                                ),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              _previewFooter(s, palette, hint, bounds),
-                            ],
+                  BraunEtchedField(
+                    palette: palette,
+                    fieldKey: const Key('role_name'),
+                    label: s.roleNameHint,
+                    controller: _name,
+                    readOnly: readOnly,
+                    hintText: s.roleNameHint,
+                    textInputAction: TextInputAction.next,
+                    onChanged: (v) => _ctrl.markChanged(name: v),
+                  ),
+                  const SizedBox(height: 12),
+                  BraunEtchedField(
+                    palette: palette,
+                    fieldKey: const Key('role_prompt'),
+                    label: !_ctrl.hasReferenceMedia
+                        ? s.rolePromptDesignHint
+                        : s.rolePromptCloneHint,
+                    trailingActionLabel: length >= 25
+                        ? '$length / ${RoleLimits.maxPromptChars}'
+                        : null,
+                    controller: _prompt,
+                    readOnly: readOnly,
+                    maxLines: null,
+                    minLines: 2,
+                    hintText: !_ctrl.hasReferenceMedia
+                        ? s.rolePromptDesignHint
+                        : s.rolePromptCloneHint,
+                    onChanged: (v) => _ctrl.markChanged(prompt: v),
+                  ),
+                  if (_prompt.text.trim().isEmpty && !_ctrl.recorder.visible)
+                    _promptGuide(palette, s),
+                  const SizedBox(height: 14),
+                  _attachment(s),
+                  if (message != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            message,
+                            style: TextStyle(fontSize: 13, color: errorColor),
                           ),
-                        ),
+                          if (showOpenSettings)
+                            TextButton(
+                              key: const Key('record_open_settings'),
+                              onPressed: widget.api.openAppSettings,
+                              style: TextButton.styleFrom(
+                                padding: EdgeInsets.zero,
+                                minimumSize: const Size(0, 28),
+                                foregroundColor: palette.iconMuted,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: Text(
+                                '${s.openSettingsAction} ›',
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  decoration: TextDecoration.none,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
-                  ),
+                  _previewFooter(s, palette),
                 ],
               ),
             ),

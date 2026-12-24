@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/design/braun_primitives.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/design/player_symbol.dart';
 import '../../../core/design/sheet_container.dart';
@@ -412,18 +413,39 @@ class _BraunRadioShareSheetContentState
         ? payload.title.trim()
         : 'bellbird_fm_${payload.frequencyMhz.toStringAsFixed(1)}';
 
-    return SheetContainer(
+    return BraunSheetScaffold(
       key: const Key('braun_radio_share_sheet'),
-      tint: pal.surfaceFlat,
+      palette: pal,
       title: title,
-      action: TextButton(
-        key: const Key('radio_share_close_btn'),
-        onPressed: () => Navigator.of(context).pop(),
-        child: Text(
-          s.radioShareCloseAction,
-          style: const TextStyle(color: sheetMuted, fontSize: 14),
-        ),
-      ),
+      closeButtonKey: const Key('radio_share_close_btn'),
+      primaryButtonLabel: s.radioShareActionPoster,
+      primaryButtonKey: const Key('radio_share_poster_btn'),
+      primaryEnabled: matrix != null && !_busy,
+      primaryBusy: _busy,
+      onPrimaryPressed: matrix != null && !_busy
+          ? () => _exportAndRun(
+              (png) => widget.bridge.musicSharePosterPng(
+                png,
+                fileNameHint: fileStem,
+              ),
+              failureSnack: s.radioShareFailedSnack,
+            )
+          : null,
+      secondaryLinkLabel: !_hasWavExport ? '${s.radioShareActionSaveGallery} ›' : null,
+      secondaryLinkKey: !_hasWavExport
+          ? const Key('radio_share_save_gallery_btn')
+          : null,
+      onSecondaryLink: (!_hasWavExport && matrix != null && !_busy)
+          ? () => _exportAndRun(
+              (png) => widget.bridge.musicSavePosterToGallery(
+                png,
+                displayName: fileStem,
+              ),
+              successSnack: s.radioShareSavedGallerySnack,
+              fallbackSnack: s.radioShareSavedFallbackSnack,
+              failureSnack: s.radioShareFailedSnack,
+            )
+          : null,
       child: Material(
         type: MaterialType.transparency,
         child: Column(
@@ -439,8 +461,9 @@ class _BraunRadioShareSheetContentState
                     child: Container(
                       key: const Key('radio_share_encoding_placeholder'),
                       decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.14),
+                        color: pal.ink.withValues(alpha: 0.06),
                         borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: pal.hairline, width: 0.8),
                       ),
                       alignment: Alignment.center,
                       child: SizedBox(
@@ -461,11 +484,11 @@ class _BraunRadioShareSheetContentState
                 key: const Key('radio_share_over_capacity_banner'),
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.24),
-                  borderRadius: BorderRadius.circular(14),
+                  color: pal.ink.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: pal.accent.withValues(alpha: 0.55),
-                    width: 0.9,
+                    width: 0.8,
                   ),
                 ),
                 child: Column(
@@ -473,8 +496,8 @@ class _BraunRadioShareSheetContentState
                   children: [
                     Text(
                       overflowTitle,
-                      style: const TextStyle(
-                        color: sheetInk,
+                      style: TextStyle(
+                        color: pal.ink,
                         fontSize: 14.5,
                         fontWeight: FontWeight.w600,
                       ),
@@ -482,28 +505,19 @@ class _BraunRadioShareSheetContentState
                     const SizedBox(height: 6),
                     Text(
                       overflowDetail,
-                      style: const TextStyle(
-                        color: sheetMuted,
+                      style: TextStyle(
+                        color: pal.iconMuted,
                         fontSize: 12.5,
                         height: 1.45,
                       ),
                     ),
                     if (canFitWithoutLyrics) ...[
                       const SizedBox(height: 12),
-                      SizedBox(
-                        width: double.infinity,
-                        child: OutlinedButton(
-                          key: const Key('radio_share_strip_lyrics_btn'),
-                          onPressed: () => _setStripLyrics(true),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: pal.accent,
-                            side: BorderSide(
-                              color: pal.accent.withValues(alpha: 0.72),
-                            ),
-                            minimumSize: const Size.fromHeight(44),
-                          ),
-                          child: Text(s.radioShareWithoutLyricsAction),
-                        ),
+                      BraunPrimaryButton(
+                        palette: pal,
+                        buttonKey: const Key('radio_share_strip_lyrics_btn'),
+                        label: s.radioShareWithoutLyricsAction,
+                        onPressed: () => _setStripLyrics(true),
                       ),
                     ],
                   ],
@@ -515,17 +529,17 @@ class _BraunRadioShareSheetContentState
                 key: const Key('radio_share_encode_error_banner'),
                 padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.24),
-                  borderRadius: BorderRadius.circular(14),
+                  color: pal.ink.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(12),
                   border: Border.all(
                     color: pal.accent.withValues(alpha: 0.55),
-                    width: 0.9,
+                    width: 0.8,
                   ),
                 ),
                 child: Text(
                   s.radioShareFailedSnack,
-                  style: const TextStyle(
-                    color: sheetInk,
+                  style: TextStyle(
+                    color: pal.ink,
                     fontSize: 13.5,
                     fontWeight: FontWeight.w500,
                   ),
@@ -557,7 +571,7 @@ class _BraunRadioShareSheetContentState
                     onPressed: () => _setStripLyrics(false),
                     child: Text(
                       s.radioShareRestoreLyricsAction,
-                      style: TextStyle(color: pal.accent, fontSize: 12.5),
+                      style: TextStyle(color: pal.iconMuted, fontSize: 12.5),
                     ),
                   ),
                 ),
@@ -580,7 +594,7 @@ class _BraunRadioShareSheetContentState
                         s.radioShareDecoderHint,
                         textAlign: TextAlign.center,
                         style: TextStyle(
-                          color: sheetMuted.withValues(alpha: 0.9),
+                          color: pal.iconMuted,
                           fontSize: 12,
                           height: 1.4,
                         ),
@@ -599,7 +613,7 @@ class _BraunRadioShareSheetContentState
                 key: const Key('radio_share_tier_badge'),
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  color: sheetMuted.withValues(alpha: 0.65),
+                  color: pal.iconMuted,
                   fontSize: 11,
                   fontFeatures: const [FontFeature.tabularFigures()],
                 ),
@@ -614,35 +628,23 @@ class _BraunRadioShareSheetContentState
                 style: TextStyle(color: pal.accent, fontSize: 12.5),
               ),
             ],
-            const SizedBox(height: 14),
-            Divider(height: 1, thickness: 0.7, color: Colors.white.withValues(alpha: 0.12)),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: _PosterActionButton(
-                    key: const Key('radio_share_poster_btn'),
-                    icon: PlayerSymbol.share,
-                    label: s.radioShareActionPoster,
-                    enabled: matrix != null && !_busy,
-                    accent: pal.accent,
-                    onTap: () => _exportAndRun(
-                      (png) => widget.bridge.musicSharePosterPng(
-                        png,
-                        fileNameHint: fileStem,
-                      ),
-                      failureSnack: s.radioShareFailedSnack,
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: _PosterActionButton(
+            if (_hasWavExport) ...[
+              const SizedBox(height: 10),
+              Divider(height: 1, thickness: 0.8, color: pal.hairline),
+              const SizedBox(height: 4),
+              Wrap(
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 14,
+                runSpacing: 4,
+                children: [
+                  _ShareSecondaryLink(
                     key: const Key('radio_share_save_gallery_btn'),
+                    palette: pal,
                     icon: PlayerSymbol.back,
                     rotateDown: true,
                     label: s.radioShareActionSaveGallery,
                     enabled: matrix != null && !_busy,
-                    accent: pal.accent,
                     onTap: () => _exportAndRun(
                       (png) => widget.bridge.musicSavePosterToGallery(
                         png,
@@ -653,20 +655,17 @@ class _BraunRadioShareSheetContentState
                       failureSnack: s.radioShareFailedSnack,
                     ),
                   ),
-                ),
-                if (_hasWavExport)
-                  Expanded(
-                    child: _PosterActionButton(
-                      key: const Key('radio_share_wav_btn'),
-                      icon: PlayerSymbol.waveform,
-                      label: s.radioShareActionWav,
-                      enabled: !_busy,
-                      accent: pal.accent,
-                      onTap: () => _shareWav(s),
-                    ),
+                  _ShareSecondaryLink(
+                    key: const Key('radio_share_wav_btn'),
+                    palette: pal,
+                    icon: PlayerSymbol.waveform,
+                    label: s.radioShareActionWav,
+                    enabled: !_busy,
+                    onTap: () => _shareWav(s),
                   ),
-              ],
-            ),
+                ],
+              ),
+            ],
           ],
         ),
       ),
@@ -674,61 +673,59 @@ class _BraunRadioShareSheetContentState
   }
 }
 
-class _PosterActionButton extends StatelessWidget {
-  const _PosterActionButton({
+class _ShareSecondaryLink extends StatelessWidget {
+  const _ShareSecondaryLink({
     super.key,
+    required this.palette,
     required this.icon,
     required this.label,
     required this.enabled,
-    required this.accent,
     required this.onTap,
     this.rotateDown = false,
   });
 
+  final MorandiPalette palette;
   final PlayerSymbol icon;
   final String label;
   final bool enabled;
-  final Color accent;
   final VoidCallback onTap;
   final bool rotateDown;
 
   @override
   Widget build(BuildContext context) {
-    final fg = enabled ? sheetInk : sheetMuted.withValues(alpha: 0.4);
-    final ring = enabled
-        ? Colors.white.withValues(alpha: 0.16)
-        : Colors.white.withValues(alpha: 0.06);
-    Widget glyph = PlayerIcon(icon, size: 20, color: fg);
+    final fg = enabled
+        ? palette.iconMuted
+        : palette.iconMuted.withValues(alpha: 0.45);
+    Widget glyph = PlayerIcon(icon, size: 15, color: fg);
     if (rotateDown) {
       glyph = Transform.rotate(angle: -1.5707963, child: glyph);
     }
     return InkWell(
       onTap: enabled ? onTap : null,
-      borderRadius: BorderRadius.circular(14),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 44,
-              height: 44,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: ring, width: 0.9),
+      borderRadius: BorderRadius.circular(8),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              glyph,
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
-              alignment: Alignment.center,
-              child: glyph,
-            ),
-            const SizedBox(height: 6),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style: TextStyle(color: fg, fontSize: 12, fontWeight: FontWeight.w500),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

@@ -11,7 +11,6 @@ import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/braun_play_button.dart';
 import 'package:bellbird/core/design/player_symbol.dart';
 import 'package:bellbird/shell/reading_settings_sheet.dart';
-import 'package:bellbird/core/design/sheet_container.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -169,9 +168,9 @@ void main() {
         expect(find.byIcon(Icons.power_settings_new_rounded), findsNothing);
         expect(find.byIcon(Icons.monitor_heart_outlined), findsNothing);
 
-        // No legacy sheetCardBg rounded card boxes remain inside the sheet.
+        // No legacy translucent rounded card boxes remain inside the sheet.
         final legacyCards = find.byWidgetPredicate(
-          (w) => w is Material && w.color == sheetCardBg,
+          (w) => w is Material && w.color == const Color(0x16FFFFFF),
         );
         expect(legacyCards, findsNothing);
 
@@ -553,10 +552,10 @@ void main() {
           expect(find.byIcon(Icons.arrow_back_ios_new_rounded), findsNothing);
           expect(find.byIcon(Icons.delete_outline_rounded), findsNothing);
 
-          // Lightweight TextButton import entry >= 44dp, zero overflow in idle & busy states.
+          // Lightweight secondary import link >= 44dp, zero overflow in idle & busy states.
           final importFinder = find.byKey(const Key('model_manage_import_btn'));
           expect(importFinder, findsOneWidget);
-          expect(tester.widget(importFinder), isA<TextButton>());
+          expect(tester.widget(importFinder), isA<InkWell>());
           expect(
             tester.getSize(importFinder).height,
             greaterThanOrEqualTo(44.0),
@@ -579,8 +578,8 @@ void main() {
           );
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
-          final restoredBtn = tester.widget<TextButton>(importFinder);
-          expect(restoredBtn.onPressed, isNotNull);
+          final restoredBtn = tester.widget<InkWell>(importFinder);
+          expect(restoredBtn.onTap, isNotNull);
           expect(find.text('${strings.modelImportFolderBtn} ›'), findsOneWidget);
           expect(tester.takeException(), isNull);
         }
