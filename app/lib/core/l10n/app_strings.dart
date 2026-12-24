@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../features/diagnostics/diagnostic_snapshot.dart';
+import '../platform/models/diagnostic_snapshot.dart';
 import '../platform/voice_models.dart';
 import 'app_localizations.dart';
 import 'app_localizations_en.dart';

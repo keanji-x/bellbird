@@ -2,9 +2,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/l10n/app_strings.dart';
-import '../../core/platform/voice_models.dart';
-import '../../core/design/morandi_palettes.dart';
+import '../l10n/app_strings.dart';
+import '../platform/voice_models.dart';
+import 'morandi_palettes.dart';
 
 /// One hit target: the icon and the dots always perform the same action.
 class VoiceRibbon extends StatelessWidget {

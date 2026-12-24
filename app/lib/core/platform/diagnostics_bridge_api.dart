@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
-import '../../features/diagnostics/diagnostic_snapshot.dart';
-import '../../features/diagnostics/model_benchmark.dart';
+import 'models/diagnostic_snapshot.dart';
+import 'models/model_benchmark.dart';
 import 'bellbird_channels.dart';
 
 /// Diagnostics report, self-check, and model benchmark bridge.

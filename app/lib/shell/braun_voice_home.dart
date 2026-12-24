@@ -12,13 +12,15 @@ import '../core/l10n/app_strings.dart';
 import '../core/capabilities/model_capabilities.dart';
 import '../core/capabilities/terminal_workspace.dart';
 import '../features/models/model_catalog.dart';
-import '../features/models/model_guide_info.dart';
-import '../features/tts_reading/reading_setup.dart';
+import '../core/platform/models/model_benchmark.dart';
+import '../core/platform/models/model_guide_info.dart';
+import '../core/platform/models/reading_setup.dart';
 import '../features/voice_studio/role_api.dart';
 import '../core/platform/bellbird_channels.dart';
 import '../core/platform/tts_platform_channel.dart';
+import '../core/platform/voice_models.dart';
 import '../core/design/morandi_palettes.dart';
-import '../features/models/model_info_sheet.dart';
+import '../features/models/model_display_label.dart';
 import 'reading_settings_sheet.dart';
 import 'terminal_boot_workspace.dart';
 import '../features/tts_reading/tts_reading_coordinator.dart';
@@ -98,6 +100,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       isMounted: () => mounted,
       getContext: () => context,
       getLanguageController: () => _effectiveLanguageController,
+      onSwitchModel: _openModelSelectionPage,
     );
     _incomingChannel.setMethodCallHandler(_handleNativeCall);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -309,6 +312,36 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
   }
 
+  Future<void> _openBenchmarkFromModels({
+    required String modelName,
+    required String modelSourceKey,
+    required EngineStatus engineStatus,
+    required DeviceModelGuideInfo guide,
+    ModelBenchmarkRecord? initialRecord,
+    String? initialTargetLocalFileStamp,
+    Future<void> Function()? onModelChanged,
+  }) async {
+    if (!mounted) return;
+    await Navigator.of(context).push<ModelBenchmarkRecord?>(
+      MaterialPageRoute(
+        builder: (_) => AppLanguageScope(
+          controller: _effectiveLanguageController,
+          child: BenchmarkPage(
+            bridge: _bridge,
+            palette: _ctrl.currentVoice.palette,
+            engineStatus: engineStatus,
+            guide: guide,
+            initialModelName: modelName,
+            initialModelSourceKey: modelSourceKey,
+            initialRecord: initialRecord,
+            initialTargetLocalFileStamp: initialTargetLocalFileStamp,
+            onModelChanged: onModelChanged,
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openModelSelectionPage() async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
@@ -321,28 +354,13 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             guide: _ctrl.modelGuideInfo ?? DeviceModelGuideInfo.fallback(),
             engineStatus: _ctrl.engineStatus,
             onboarding: false,
+            onOpenBenchmark: _openBenchmarkFromModels,
           ),
         ),
       ),
     );
     if (mounted) {
       await _ctrl.recheckModelPack();
-    }
-  }
-
-  Future<void> _openModelInfoSheet() async {
-    await _ctrl.voiceLoad;
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    final switchModel = await showModelInfoSheet(
-      context: context,
-      palette: _ctrl.currentVoice.palette,
-      voice: _ctrl.currentVoice,
-      engineStatus: _ctrl.engineStatus,
-      capabilities: _ctrl.capabilities,
-      languageController: _effectiveLanguageController,
-    );
-    if (switchModel == true && mounted) {
-      await _openModelSelectionPage();
     }
   }
 
@@ -442,7 +460,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       onEnableReading: _enableReading,
       onSwitchVoiceByDelta: (delta) =>
           unawaited(_ttsCoordinator.switchVoiceByDelta(delta)),
-      onOpenModelInfoSheet: _openModelInfoSheet,
+      onOpenModelInfoSheet: _ttsCoordinator.openModelInfoSheet,
       onJumpToLine: _jumpToLine,
     );
   }
@@ -640,6 +658,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       rechecking: _ctrl.recheckingModel,
       onRecheck: _recheckModelPack,
       onOpenSettings: _openSettings,
+      onOpenBenchmark: _openBenchmarkFromModels,
     );
     if (!isDeferred) {
       return (compact, maxHeight) => page;

@@ -1,7 +1,7 @@
 # Bellbird 产品架构与功能主导 UI/UX 设计文档
 
 > **视角**：用户（User）+ 导演（Director）
-> **基线版本**：`v0.5.0` 架构演进期（已同步至 `origin/main` `cc2b854`）
+> **基线版本**：`v0.5.0` 架构演进期（已同步至 `origin/main` `fe5f288` 及 Flutter R1–R3 分层重构波次）
 > **核心准则**：功能主导 UI/UX（Function-Driven UI/UX）——先定义用户目标、完整功能树与运行时能力契约，再决定每一幕画面的主注意力分配与组件形态；绝不为旧界面硬塞按钮，也绝不在前端写死模型 ID 分支。
 > **适用范围**：Bellbird Android App（Flutter 表现层 + Kotlin 7 子包桥接层 + Rust 端侧推理引擎），覆盖 TTS 家族（VoxCPM2、Ming 3.0）与端侧无尽音乐电台（ACE Flash / Infinity FM）。
 
@@ -45,7 +45,7 @@ flowchart LR
     F1 --> F1a["F1.1 芯片探测与准入分流<br/>(支持 / 不支持防白下 / 待适配上报)"]
     F1 --> F1b["F1.2 模型获取与本地导入<br/>(在线源 / 单文件 SAF / ZIP64 >4 GiB)"]
     F1 --> F1c["F1.3 三段式安装透明反馈<br/>(下载/导入 → 解压校验 → 装载 NPU)"]
-    F1 --> F1d["F1.4 冷启动分阶段唤醒<br/>(300ms 防闪烁 · 扫包 → 验签缓存 → 唤醒 NPU)"]
+    F1 --> F1d["F1.4 冷启动校准唤醒<br/>(280ms 防闪烁 · RT 20 线性刻度表 · UiAppearance 模态直达)"]
 
     F2 --> F2a["F2.1 流式试听与跟读<br/>(无外圈裸 48px 主键 / 跳行 / 玻璃游标)"]
     F2 --> F2b["F2.2 试听文本管理<br/>(v4 细线抽屉 · 多语范文 / 自定义文本)"]
@@ -59,38 +59,38 @@ flowchart LR
     F4 --> F4b["F4.2 息屏与后台保活引导<br/>(电池无限制 / HyperOS 自启)"]
     F4 --> F4c["F4.3 零 Flutter 纯原生后台合成"]
 
-    F5 --> F5a["F5.1 零 Prompt 频率预设与调频<br/>(隐藏英文 caption + BPM/调性 / 可选歌词)"]
-    F5 --> F5b["F5.2 NPU‖GPU 并发与双缓冲续写<br/>(流式起播 / 预生成下一段 / Rolling Latent)"]
-    F5 --> F5c["F5.3 收藏库与锁屏随身听<br/>(30s 立体声 WAV 收藏 / MediaSession / 温控退让)"]
+    F5 --> F5a["F5.1 零 Prompt 频率预设与拟物创作台<br/>(可编辑官方 7 台 + 自建 FM · 256f/10.24s 试测 · 零括号信纸写词)"]
+    F5 --> F5b["F5.2 NPU‖GPU 并发、双过渡与续播<br/>(MusicSessionHost · 5 首 LRU · ALBUM_BREATHING_GAP / ROLLING_SHORT_SPLICE · ∞ 时间码)"]
+    F5 --> F5c["F5.3 收藏库、随身听与穿孔分享海报<br/>(歌曲|词稿双页收藏 · MediaSession · 温控退让 · 零二维码光学还原)"]
 
     F6 --> F6a["F6.1 本地模型仓库与 1C 眉标<br/>(已安装/可获取互斥 / 双层防溢出 / 一键热切)"]
     F6 --> F6b["F6.2 算力真相徽标<br/>(单闪电 NPU / 芯片 CPU · 未知不伪装)"]
     F6 --> F6c["F6.3 双模态性能跑分<br/>(TTS RTF & Music RTF · 分享)"]
     F6 --> F6d["F6.4 本地自检与隐私诊断<br/>(WAV 自检导出 / 脱敏报告)"]
-    F6 --> F6e["F6.5 应用语言与无障碍<br/>(系统/中/英/西 · 统一 1.5px 图标 · 触觉)"]
+    F6 --> F6e["F6.5 应用语言与无障碍<br/>(系统/中/英/西/泰 · 统一 1.5px 图标 · 触觉)"]
 ```
 
-### 2.1 功能节点到交互落点详表（对齐 `origin/main` `290d61c`）
+### 2.1 功能节点到交互落点详表（对齐 `origin/main` `fe5f288` + R1–R3）
 
 | 编号 | 功能模块 | 能力前置条件 | 落点层级 | 主注意力定位 | 当前落地状态 |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | **F1.1** | 芯片准入分流 | 启动即探测（`soc_registry.toml` 单一真源生成 Kotlin/Dart 表） | L1 全屏引导 | 阻止不支持芯片白耗流量 | **已落地** |
 | **F1.2** | 模型获取与导入 | 在线镜像 / 本地单文件 SAF / ZIP64（支持 >4 GiB `.bbpack`，跳过回收站/隐藏 SAF 文档） | L1 / L3 页面 | 一条龙单飞安装管线（`ModelStoreController`） | **已落地** |
 | **F1.3** | 三段式安装进度 | 在线下载或本地 SAF 导入 | L1 / L3 页脚 | 消除 100% 假卡死焦虑（下载/导入 → 解压校验 → 装载） | **已落地**（#108 / #165 / #168） |
-| **F1.4** | 冷启动分阶段唤醒 | 机内已有模型 | L1 主舞台 | 300ms 防闪烁三步微指示器 + 眉标「装载中」 | **已落地**（#109） |
+| **F1.4** | 冷启动校准唤醒 | 机内已有模型 | L1 主舞台 | `TerminalBootWorkspace` + `BraunCalibrationScale`（280ms 防闪烁、`UiAppearance`/`sourceKey` 模态直达，消除冷启闪 TTS 朗读窗） | **已落地**（Wave 1 / #236） |
 | **F2.1** | 朗读窗与游标 | `modality == tts` | L1 主舞台中心 | 绝对主角（60%+ 视觉权重） | **已落地** |
 | **F2.2** | 试听文本抽屉 | `modality == tts` | L2 抽屉 | v4 无卡片 0.8px 细线输入区与范文列表 + 1.5px 几何对勾 | **已落地**（Wave A） |
 | **F2.3** | 音色切换与进程内热切 | `modality == tts` | L1 顶栏 + 底栏 + L2 抽屉 | 支持跨采样率进程内热重载切换（保留必要时的重启兜底路径）；单只读音色（`!hasVoiceListAction`）右下角改「模型/音色信息」抽屉；v4 细线音色行 + 左侧激活条 | **已落地**（#110 / Wave A） |
 | **F3.\*** | 声音工坊 | `canCreateRole`（`roleCatalogAvailable && (voiceCloning \|\| styleControl)`） | L1 顶栏 `+` → 二级页 | 仅支持模型显露，零噪音 | **已落地**（VoxCPM2 启用，Ming 自动隐藏） |
 | **F4.\*** | 系统 TTS 与保活 | `systemTtsEligible` | L1 胶囊 + L2 设置分组 | 音乐模型下自动彻底隐藏；v4 无卡片细线设置页 | **已落地**（#110 / #121） |
-| **F5.\*** | Infinity FM 无尽电台 | `modality == music`（需通过远端目录或本地导入安装兼容音乐包，如 ACE Flash `.bbpack`；APK 内置默认 `app/assets/models.json` 仍标 `music_gen` 为 `coming_soon`） | L1 主舞台 + L2 调频/电台库 | 零 Prompt 一键开播；NPU‖GPU 并发与双缓冲；Rolling Latent 续写；30s 立体声 WAV 收藏；`MediaSession` 锁屏随身听与高热温控退让 | **已落地**（#145–#177） |
+| **F5.\*** | Infinity FM 无尽电台 | `modality == music`（需通过远端目录或本地导入安装兼容音乐包，如 ACE Flash `.bbpack`；APK 内置默认 `app/assets/models.json` 仍标 `music_gen` 为 `coming_soon`） | L1 主舞台 + L2 创作/电台库/海报抽屉 | 零 Prompt 一键开播；拟物创作台（`256f/10.24s` 试测、零括号信纸写词、可编辑官方 7 台 + 自建 FM、`歌曲 \| 词稿` 双页收藏）；进程级 `MusicSessionHost` 续播、5 首 LRU `MusicSessionCache`、`34ms` 穿孔点阵波拖拽、FM 刻度尺与对称 5 键；`ALBUM_BREATHING_GAP` / `ROLLING_SHORT_SPLICE` 双过渡分离、`02:14 ∞` 连续时间码与可轻触 `Up Next` 预热条；零二维码手提收音机光学分享海报 | **已落地**（#145–#177 + Wave 1–5） |
 | **F6.1** | 模型仓库与 1C 眉标 | 全模态 | L1 顶栏眉标 + L3 页面 | 方案 1C 一步切模型；已安装/可获取严格互斥；双层防溢出；轻量化底部导入链 | **已落地**（#114 / #115 / #121 / #161） |
 | **F6.2** | NPU/CPU 徽标 | 全模态 | L1 模型眉标尾缀 | 单闪电 `⚡`（NPU）/ 芯片图标（CPU）；`null` 时不伪装 | **已落地**（#106 / #115） |
 | **F6.3** | 双模态性能跑分 | 由 `ModelCapabilities.benchmarkKind`（`none` / `ttsRtf` / `musicRtf`）描述当前活跃模型跑分能力与模态（设置页/模型管理页入口本身不以该字段做显隐门控） | L2 设置 / L3 模型行 → `BenchmarkPage` | 实测 RTF / TTFA 大字结论（已跑分直接作行尾 `RTF x.xxx ›`），支持 TTS RTF 与 Music RTF | **已落地**（#106 / #146 / #161） |
 | **F6.4–6.5** | 本地自检诊断 / 多语 / 图标 | 全模态（其中自检 WAV 导出面向 TTS `PublicSelfCheck.run` 链路） | L2 设置 → `DiagnosticsPage` | 100% 本地零隐私泄露；统一 24u / 1.5px 几何图标家族 | **已落地**（#121 / Wave A） |
 
 > [!NOTE]
-> **关于能力边界的减法原则**：任何未在生产 UI/AIDL 暴露的可选韵律导演模块已在 Wave C-1（PR `#244`）物理移除，遵循“零幽灵接口、零无表现控件”与最低维护成本原则（`app/lib/` 由 CI 强制守卫）。
+> **关于 `Prosody` 的移除边界**：`PR #185`（`ef560eb`）移除了 Flutter `prosody_models.dart` 与 Android `ProsodyChannelHandler.kt` 死路径；`PR #244`（`35af394`）进一步移除了未使用的 `voice-prosody` 导演 crate、相关 `voice-service` 韵律模块及 `ProsodyModelManager.kt`（`-6.8k LOC`）；同时按兼容性约束保留了冻结 C-ABI `bellbird_stream_enable_audiobook`、`crates/voice-models/src/text_frontend/prosody.rs` 文本韵律标点处理、`crates/voice-contract/` 既有类型注释，以及 `BbpackInstaller` 对旧包路径 `prosody/*` 的兼容逻辑与备份规则对 `prosody_models/` 目录的排除声明。Flutter UI 层（`app/lib/`）零 `prosody` 残留，由 `app/test/architecture_boundaries_test.dart`（Layer 4）与 CI 门禁共同守卫。
 
 ---
 
@@ -112,14 +112,13 @@ flowchart LR
   - **阶段 3（`initializing`）**：原子落盘后切换为不定长装载 NPU 进度条并禁用取消，避免半初始化状态。
   - 后台切回前台后自动重附着活跃下载/导入进度，保留 `ModelSelectionPage` 不丢失上下文。
 
-### 第三幕：日常冷启动与热切换（等待 3–10 秒唤醒 NPU）
-- **注意力规则（柔和过渡、真实播报）**：
-  - 0–300ms（热启动或极快返回）：受 300ms 防闪烁门控抑制，不弹额外提示，保持无闪烁极简体验。
-  - >300ms（冷启动加载，或热切换返回首页后首页状态刷新本身耗时 >300ms 的场景；原生热重载发生在返回首页前，并不保证每次热切都会展示冷启动三步动画，且不具备热切条件时仍走重启兜底）：
-    - 顶栏模型眉标右侧呈现柔和胶囊 `装载中`（就绪后原地平滑切换为单闪电 `⚡` 或 CPU 芯片图标）。
-    - 中心舞台降低不透明度，明确“舞台正在点亮、尚未就绪”。
-    - 底部操控台上方浮现轻盈的三步微指示器：`校验模型 → 装载 NPU → 就绪` + 单行说明。
-    - 加载期提前点击播放键（`PreviewPhase.queued`）时提示「引擎就绪后将自动开始朗读…」。
+### 第三幕：日常冷启动与热切换（Braun RT 20 校准刻度表舞台）
+- **注意力规则（柔和过渡、模态直达、零闪烁错觉）**：
+  - **0–280ms**（热启动或极快返回）：`TerminalBootWorkspace` 受 280ms 防闪烁门控抑制（`showLoadingHint == false`），保持安静背景不弹多余文字。
+  - **>280ms**（冷启动加载，或热切换返回首页后状态刷新耗时 >280ms）：
+    - 基于持久化原子 `UiAppearance`（`modality` / `sourceKey` / 调色板）直达对应模态的冷启动校准舞台，**彻底消除冷启时先闪 TTS 朗读窗再跳音乐的视觉割裂**。
+    - 中央呈现致敬 **Braun RT 20 的线性校准刻度表（`BraunCalibrationScale`）** 与对称模态图标，实时播报初始化阶段（扫包 → 验签缓存 → 装载 NPU），**冷启动校准阶段不渲染播放键**（`showControls == false`）。
+    - 顶栏眉标同步呈现柔和胶囊 `校准中`（`engineCalibrationBadge`，就绪后原地平滑切换为单闪电 `⚡` 或 CPU 芯片图标），底部提供 `切换模型 ›` 兜底入口。
 
 ### 第四幕：语音主舞台（TTS 就绪态 — VoxCPM2 / Ming 3.0）
 - **顶栏方案 1C 精修（安静底座眉标 + 主角体验标题）**：
@@ -133,16 +132,29 @@ flowchart LR
   - `ReadingSettingsSheet`、`ExcerptEditorSheet`、`VoiceListSheet` 统一采用 `0.8px` 细线分割行、无厚重圆角卡片、`>= 44dp` 热区（行 `>= 48dp` / `56dp`）与 24u / 1.5px Braun 几何细线图标。
   - 音色列表选中行使用左侧 `2.5px × 20px` 圆头激活条 + 极淡 `accent` 底色 + `accent` 标题色；试听范文选中行保持同一视觉语法并配 1.5px 几何对勾，清晰区分「当前激活项」与「点击切换/试听」。
 
-### 第五幕：Infinity FM 音乐主舞台（ACE Flash · 已落地）
-- **核心隐喻**：同一台 Braun 离线终端从「朗读机」变形为**「口袋里的无限电台 + 本地随身听」**——零 Prompt 打开即听，绝不让用户对着空白输入框发呆。
+### 第五幕：Infinity FM 音乐主舞台（ACE Flash · Wave 1–5 已落地）
+- **核心隐喻**：同一台 Braun 离线终端从「朗读机」变形为**「口袋里的无限电台 + 本地随身听 + 便携光学分享收音机」**——零 Prompt 打开即听，绝不让用户对着空白输入框发呆。
 - **四段式插槽与用户锁定审美铁律**：
-  1. **Header Slot**：上行 `🎵 ACE Flash ⚡ ›`（一步切回朗读模型）；下行大字当前频率名（如 `深夜微醺 · Lo-Fi ▾`，点击直达电台频道列表）。自动隐藏 `+` 角色创建。
-  2. **Canvas Slot（`InfinityFmCanvas`）**：极简几何声场/频谱与等宽时间码 + 轻量双缓冲状态行（例如预缓冲秒数或 `LM 编曲 → DiT 渲染 → Vulkan 解码` 阶段反馈）。**严格遵守已锁定红线：主屏不放冗余 `[纯器乐 | 人声]` 二选一开关，也不放无语义小圆点。**
+  1. **Header Slot**：上行 `🎵 ACE Flash ⚡ ›`（一步切回朗读模型）；下行大字当前频率名（如 `深夜微醺 · Lo-Fi ▾`，点击直达可编辑官方 7 台 + 自建 FM 频点目录）。自动隐藏 `+` 角色创建。
+  2. **Canvas Slot（`InfinityFmCanvas`）**：
+     - **`34ms` 低功耗 Braun 穿孔点阵波（`BraunDotMatrixWave`）**，支持直接拖拽 Seek（节流 `<= 30 fps`）。
+     - **FM 刻度尺 + 等宽时间码**：Rolling 连续会话显示累积时间码（如 `02:14 ∞`）；收藏心形按钮 **`♡`** 移至时间码旁，释放底部五键对称空间。
+     - **可轻触 `Up Next` 预热条**：实时展示预缓冲状态与 `LM 编曲 → DiT 渲染 → 解码` 阶段反馈。
+     - **严格遵守已锁定红线**：主屏不放冗余 `[纯器乐 | 人声]` 二选一开关，也不放无语义小圆点。
   3. **Bottom Control Deck（`InfinityFmControls`）**：
      - 中央严守**无外圈裸 48px `▶ / ⏸` 主播放键**。
-     - 五键语义：`[调频（风格描述/BPM/可选歌词/Rolling 续写）]` `[换一段 / 重抽]` `[▶ / ⏸ 无尽流]` `[收藏当前 30s WAV]` `[电台与收藏库]`。
-  4. **Settings & System Integration**：`systemTtsEligible == false` 时自动彻底隐藏「设为系统默认 TTS」与息屏朗读保活组；后台播放由 Android `MediaSession` 前台服务（`MusicPlaybackService`）承接锁屏/蓝牙线控切歌，并在高热时执行温控退让。
-  5. **双缓冲、Rolling Latent 与双声码器后端**：通过 NPU‖GPU 并发管线（`npuReleased` 提前释放 NPU 许可触发下一段预生成），段间执行等功率交叉淡化；开启 Rolling Continuation 时复用尾部 Latent 锚点连绵续写同一段旋律。声码器同时支持 V79 **All-NPU FP16 声码器**（`dec_pre`/`dec_front`/`dec_tail` 配合流式立体声 iSTFT，`#235`/`#240`）与 **Vulkan 256f 声码器**（`libvk_ace_decoder.so`，`#234`）。
+     - **对称 5 键语义**：`[调频 / 拟物创作台]` `[⏮ 回听上一首]` `[▶ / ⏸ 无尽流]` `[⏭ 换一段 / 切下一首]` `[电台与收藏库]`（`♡` 收藏已收至时间码旁）。
+  4. **拟物创作台与纯档案双页收藏（Wave 2）**：
+     - **统一 FM 频点模型（`FmStation`）**：可编辑官方 7 台 + `[+]` 自建 FM 频点（`language: 'auto'` 自动识别中文/英文歌词）。
+     - **`256f / 10.24s` 单窗口试测**：创作台内实测本机各档位速度，避免短窗失真。
+     - **零括号信纸写词（`LyricStationerySheet`）** + **`歌曲 | 词稿` 双页收藏（`RadioLibrarySheet`）**，维护 `1 词稿 → N 首作品` 溯源关系。
+  5. **会话续播、双过渡分离与双声码器后端（Wave 3–4）**：
+     - **进程级 `MusicSessionHost` + 5 首 LRU `MusicSessionCache`**：退出页面或切回前台无缝续播并支持回听最近 5 首。
+     - **双过渡模式严格分离**：不同曲目/非 Rolling 切换走 `ALBUM_BREATHING_GAP`（1.2s 淡出 + 0.6s 呼吸静默 + 0.15s 柔入）；同 Rolling 会话内衔接走 `ROLLING_SHORT_SPLICE`（0.2s 短相位衔接）并持续累加 `02:14 ∞` 时间码；**手动切歌走 0.25s 短交叉淡化（`MANUAL_SKIP_FADE_FRAMES`）**。
+     - **NPU‖GPU 并发与双声码器后端**：通过 `npuReleased` 提前释放 NPU 许可触发下一段预生成；声码器同时支持 V79 **All-NPU FP16 声码器**（`dec_pre`/`dec_front`/`dec_tail` 配合流式立体声 iSTFT，`#235`/`#240`）与 **Vulkan 256f 声码器**（`libvk_ace_decoder.so`，`#234`）。
+     - **锁屏随身听与温控退让**：Android `MediaSession` 前台服务（`MusicPlaybackService`）承接锁屏/蓝牙线控切歌，高热温控降档由 `StereoMusicPlayer` / `MusicThermalPolicy` 结合系统与电池温度策略统一管理。
+  6. **Braun 手提袖珍收音机实体分享海报（Wave 5, `#254`）**：
+     - **零二维码光学乐谱**：将电台频点/风格/歌词/Seed 编码进收音机穿孔网罩点阵（`BraunPunchCodec`），导出实体海报 PNG；另一台设备通过系统选图或 `ACTION_SEND` 分享即可**离线光学识图还原**（零新增敏感权限）。
 
 ### 第六幕：跑分与排障（信任闭环）
 - **不服跑个分（`BenchmarkPage`）**：`ModelCapabilities.benchmarkKind`（`none` / `ttsRtf` / `musicRtf`）用于描述当前活跃模型的跑分能力与模态（设置页/模型管理页的跑分入口本身不以 `benchmarkKind` 做显隐门控）；TTS（`BenchmarkKind.ttsRtf`，`PublicSelfCheck.run`）与 Music（`BenchmarkKind.musicRtf`，`PublicSelfCheck.runMusic`）均已实现真实自检、RTF / TTFA 汇报及真实后端（`NPU`/`CPU`）标识；当前通道层（`DiagnosticsChannelHandler.runModelBenchmark`）统一返回状态码 `OK`、`BUSY`、`CANCELLED`、`ENGINE_NOT_READY` 或 `FAILED`。
@@ -215,42 +227,54 @@ class ModelCapabilities {
 
 ## 6. 已落地里程碑与「架构即功能」演进蓝图
 
-### 6.1 已落地里程碑（`origin/main` `290d61c`）
+### 6.1 已落地里程碑（`origin/main` `fe5f288` + Flutter R1–R3）
 
 | 里程碑 | 代表 PR / 提交 | 核心交付 |
 | :--- | :--- | :--- |
-| **UX 基础与能力契约** | `#106` / `#108` / `#109` / `#110` | Ming `PipelineDiagnostics` 修复、三段式下载进度、300ms 防闪烁冷启动反馈、`ModelCapabilities` 四段式插槽与单音色信息抽屉 |
+| **UX 基础与能力契约** | `#106` / `#108` / `#109` / `#110` | Ming `PipelineDiagnostics` 修复、三段式下载进度、防闪烁冷启动反馈、`ModelCapabilities` 四段式插槽与单音色信息抽屉 |
 | **去冗余与 1C 顶栏精修** | `#114` / `#115` / `#121` | 模型互斥列表 + 播音/音乐双模态图标、方案 1C 眉标直切 + 双层防溢出、v4 无卡片细线设置页 + 1.5px 统一图标家族 + 无外圈裸 48px 触感 |
-| **Infinity FM 端侧无尽音乐全栈** | `#145`–`#148` / `#152`–`#155` / `#164` / `#170` / `#172` / `#177` | 16 KB 对齐进程内 Vulkan 解码、`bellbird_music_*` C-ABI/JNI（零改动冻结 ABI）、48 kHz 立体声 Crossfade、NPU‖GPU 并发流、DSpark v8 投机加速、Rolling Latent 续写、锁屏 `MediaSession` 与温控退让 |
-| **单飞安装管线与工程分层** | `#150` / `#156` / `#161` / `#165` / `#168` / `#176` / `#178` / `#179` | `soc_registry.toml` 生成 Kotlin/Dart 表、单文件 SAF 与 ZIP64（>4 GiB `.bbpack`）、`ModelStoreController` 上提、Android `io.bellbird.tts` 拆分为 7 个领域子包（`channels`/`diagnostics`/`engine`/`music`/`packaging`/`roles`/`speech`） |
-| **Wave A 表现层收口（本分支）** | `feat/ux-wave-a-sheets-v4-and-spec` | `ExcerptEditorSheet` 与 `VoiceListSheet` 全面收口至 v4 无卡片 `0.8px` 细线 + 1.5px 统一几何图标 + 左侧激活指示条，并同步本文档至 `290d61c` |
+| **Infinity FM 端侧无尽音乐全栈** | `#145`–`#148` / `#152`–`#155` / `#164` / `#170` / `#172` / `#177` / `#234` / `#235` / `#240` | 16 KB 对齐进程内 Vulkan / V79 All-NPU FP16 双声码器、`bellbird_music_*` C-ABI/JNI（零改动冻结 ABI）、48 kHz 立体声、NPU‖GPU 并发流、Rolling Latent 续写、锁屏 `MediaSession` 与温控退让 |
+| **单飞安装管线、工程分层与去幽灵** | `#150` / `#156` / `#161` / `#165` / `#168` / `#176` / `#178` / `#179` / `#244` | `soc_registry.toml` 生成 Kotlin/Dart 表、单文件 SAF 与 ZIP64、`ModelStoreController` 上提、Android 7 子包治理、物理移除 `voice-prosody`（`-6.8k LOC`） |
+| **Wave A 表现层收口** | `#182` | `ExcerptEditorSheet` 与 `VoiceListSheet` 全面收口至 v4 无卡片 `0.8px` 细线 + 1.5px 统一几何图标 + 左侧激活指示条 |
+| **音乐体验 Wave 1–5** | `#236` / `#242` / `#247` / `#248` / `#254` | RT 20 线性校准刻度表冷启、拟物创作台与信纸写词、`MusicSessionHost` 5 首 LRU + `34ms` 穿孔点阵波拖拽、双过渡分离与 `02:14 ∞` 时间码、Braun 手提收音机零二维码光学分享海报 |
+| **Flutter 架构重构 R1–R3** | `76f151a` / `2627e75` / 本分支 | 抽出模态流程 Coordinator 瘦身主壳、`infinity_fm/` 拆 4 子包、拆出 `MusicStudioController` 与 `MusicBenchmarkTracker`、清零全部 11 处 `core -> features` 倒挂与全部 Feature 循环依赖（严格 DAG）、落地 `app/test/architecture_boundaries_test.dart` 自动守卫 |
 
-### 6.2 已落地的「架构即功能」Flutter 目录结构（`app/lib/`）
+### 6.2 已落地的「架构即功能」Flutter 严格 DAG 目录结构（`app/lib/`）
 
-在 Android 侧完成 7 子包治理（`#179`）后，Flutter 侧的 `app/lib/{core,shell,features}` 纵切结构**已全面落地主线**，目录树直接映射产品功能树：
+在 Android 侧完成 7 子包治理（`#179`）与 Flutter **R1–R3** 分层收口后，`app/lib/` 目录树直接镜像产品功能树，且由 `app/test/architecture_boundaries_test.dart` 随每次 `flutter test` 自动强制守卫：
 
 ```text
 app/lib/
 ├── main.dart                     # 薄入口（启动与主题装配）
-├── core/                         # 跨模态中性底座（零 TTS/Music 假设）
+├── core/                         # 跨模态中性底座（严格禁止 import shell/ 或 features/）
 │   ├── capabilities/             # ModelCapabilities + TerminalWorkspace 四插槽接口
-│   ├── platform/                 # 按域拆分 Bridge（engine / model_store / tts / music / diagnostics + channel/models）
-│   ├── design/                   # Braun/Morandi 视觉原语（braun_calibration_scale / play_button / speaker_grille / sheet_container / player_symbol）
+│   ├── platform/                 # 按域拆分 Bridge（engine / model_store / tts / music / diagnostics）
+│   │   └── models/               # 纯平台传输 DTO（diagnostic_snapshot / model_benchmark / model_guide_info / soc_arches_gen / reading_setup / music_playback_state / music_platform_models）
+│   ├── design/                   # Braun/Morandi 视觉原语（braun_calibration_scale / braun_play_button / braun_speaker_grille / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
 │   └── l10n/                     # 多语种文案（en / zh / es / th）
-├── shell/                        # Braun 四段式中性外壳（消费 TerminalWorkspace）
-│   ├── braun_voice_home.dart     # 主壳
+├── shell/                        # Braun 四段式薄外壳（禁止直接 import 二级抽屉/编解码器）
+│   ├── braun_voice_home.dart     # 主壳（通过 Coordinator 编排弹窗，经 onOpenBenchmark 注入跑分导航）
 │   ├── voice_header.dart         # 方案 1C 双层顶栏
 │   ├── reading_settings_sheet.dart # 设置抽屉（受 systemTtsEligible 门控）
-│   └── terminal_boot_workspace.dart # 模态中性启动校准页（Wave 1, #236）
-└── features/                     # 1:1 镜像功能树（系统 TTS 引导收口在 settings / tts_reading，无独立目录）
-    ├── models/                   # F1 + F6.1 模型探测、三段式下载/导入与本地仓库（含生成文件 soc_arches_gen.dart）
-    ├── tts_reading/              # F2 朗读窗、游标、试听文本抽屉、音色列表、HomePlaybackController
-    ├── voice_studio/             # F3 声音工坊（RoleEditor / Trim / InlineRecorder / RoleApi）
-    ├── infinity_fm/              # F5 无尽电台（Controller / Canvas / Controls / TuneSheet / LibrarySheet / ViewState / ResumeAckGate）
+│   └── terminal_boot_workspace.dart # 模态中性 RT 20 启动校准页（Wave 1, #236）
+└── features/                     # 1:1 镜像功能树的严格无环 DAG（0 循环依赖）
+    ├── models/                   # F1 + F6.1 模型探测、三段式下载/导入与本地仓库（零依赖 diagnostics/）
+    ├── tts_reading/              # F2 朗读窗、游标、试听文本抽屉、音色列表、TtsReadingCoordinator、HomePlaybackController
+    ├── voice_studio/             # F3 声音工坊（RoleEditor / Trim / InlineRecorder / RoleApi，零依赖 tts_reading/）
+    ├── infinity_fm/              # F5 无尽电台（已细分为 4 个清晰子包）
+    │   ├── player/               # 主舞台画布、34ms 穿孔点阵波、对称 5 键、Coordinator、播放/续播/预缓冲/Rolling 状态机
+    │   ├── studio/               # 拟物创作台、触觉控件、FM 频点存储、零括号信纸写词、256f 试测与 MusicStudioController
+    │   ├── library/              # 歌曲|词稿双页收藏抽屉与收藏控制器
+    │   └── poster/               # Braun 手提收音机海报绘制、穿孔编解码与离线光学导入抽屉
     └── diagnostics/              # F6.3–6.4 双模态跑分与隐私自检
 ```
 
-- 跨模态会话控制器目前暂驻 `features/tts_reading/home_playback_controller.dart`（待接入第 3 模态时再按需上提），系统 TTS 引导直接收口在设置抽屉与 `features/tts_reading/` 内。
-- 纯 Dart 续写接缝（`music_playback_state.dart`、`music_radio_policy.dart`、`music_continuation_state.dart`）由 CI 强制守卫零 Flutter/`dart:ui` 导入。
+- **自动化架构边界守卫**（`app/test/architecture_boundaries_test.dart`）：
+  1. **Layer 1**：`core/` 严禁 import/export `shell/` 或 `features/`；
+  2. **Layer 2**：`features/` 域间依赖 DFS 检测 **0 个循环依赖**，且显式禁止 `models -> diagnostics`、`voice_studio -> tts_reading`；
+  3. **Layer 3**：`shell/braun_voice_home.dart` 严禁直接 import 二级抽屉或编解码实现；
+  4. **Layer 4**：`app/lib/` 全文件零 `prosody` 幽灵残留；
+  5. **纯 Dart 接缝**：`music_playback_state.dart`、`music_radio_policy.dart`、`music_continuation_state.dart` 零 `package:flutter`、`dart:ui`、`music_radio_models` 导入。
+- **远期演进备注**：`HomePlaybackController` 目前暂留 `features/tts_reading/` 兼管引擎冷启动、语言偏好与崩溃恢复会话，待未来接入第 3 模态（如实时对话/ASR）时再抽出中性 `core/engine/engine_session_controller.dart`。
 
 > 注：设计评审阶段的 Morandi 视觉示意图保存在本地评审工作区（不入库二进制大图），所有正式视觉规范以上述文字与能力契约为单一真源。

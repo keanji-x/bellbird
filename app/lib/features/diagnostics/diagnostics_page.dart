@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/l10n/app_strings.dart';
-import 'diagnostic_snapshot.dart';
+import '../../core/platform/models/diagnostic_snapshot.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/sheet_container.dart';

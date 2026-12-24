@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
-import '../../features/infinity_fm/player/music_radio_models.dart';
+import 'models/music_platform_models.dart';
 import 'bellbird_channels.dart';
 
 /// Infinity FM music playback, prebuffering, crossfade, and favorites bridge.

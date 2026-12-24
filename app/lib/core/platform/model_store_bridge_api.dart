@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
-import '../../features/models/model_guide_info.dart';
+import 'models/model_guide_info.dart';
 import 'bellbird_channels.dart';
 import 'voice_models.dart';
 

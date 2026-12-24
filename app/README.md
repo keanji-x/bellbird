@@ -47,7 +47,7 @@ flutter build apk --debug --target-platform android-arm64
 
 ## 系统朗读启用
 
-[ReadingSetupState](lib/features/tts_reading/reading_setup.dart) 区分系统默认引擎、上次设置跳转与短暂的成功提示。Android 仅在实际打开设置时记住引导已完成。正常恢复前台会刷新状态，只有主动配置后复查到 Bellbird 且模型可用才显示成功。阅读应用是否使用系统朗读仍需真机验证。
+[ReadingSetupState](lib/core/platform/models/reading_setup.dart) 区分系统默认引擎、上次设置跳转与短暂的成功提示。Android 仅在实际打开设置时记住引导已完成。正常恢复前台会刷新状态，只有主动配置后复查到 Bellbird 且模型可用才显示成功。阅读应用是否使用系统朗读仍需真机验证。
 
 [流程测试](test/reading_setup_test.dart) 模拟系统设置直达、手动搜索、跳转失败、读取异常及外部切换。设备验证时还要确认 ROM 的页面名称、后台设置入口和第三方应用的实际发声。
 

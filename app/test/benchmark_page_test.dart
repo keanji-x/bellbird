@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
-import 'package:bellbird/features/diagnostics/model_benchmark.dart';
-import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/models/model_benchmark.dart';
+import 'package:bellbird/core/platform/models/model_guide_info.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/diagnostics/benchmark_page.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
@@ -254,24 +254,49 @@ void main() {
 
         await tester.pumpWidget(
           _wrapZh(
-            ModelSelectionPage(
-              bridge: bridge,
-              palette: MorandiPalette.defaultSurface,
-              guide: const DeviceModelGuideInfo(
-                socModel: 'SM8750',
-                hardware: 'qcom',
-                board: 'sun',
-                displaySocCode: 'SM8750',
-                chipNameZh: '骁龙 8 至尊版',
-                chipNameEn: 'Snapdragon 8 Elite',
-                targetTag: 'qnn:v79',
-                hexagonArch: 'v79',
-                supportTier: 'verified',
-                recommendedPackFilename: '',
-                downloadUrl: 'https://keanji-x.github.io/bellbird/download.html',
+            Builder(
+              builder: (ctx) => ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.defaultSurface,
+                guide: const DeviceModelGuideInfo(
+                  socModel: 'SM8750',
+                  hardware: 'qcom',
+                  board: 'sun',
+                  displaySocCode: 'SM8750',
+                  chipNameZh: '骁龙 8 至尊版',
+                  chipNameEn: 'Snapdragon 8 Elite',
+                  targetTag: 'qnn:v79',
+                  hexagonArch: 'v79',
+                  supportTier: 'verified',
+                  recommendedPackFilename: '',
+                  downloadUrl: 'https://keanji-x.github.io/bellbird/download.html',
+                ),
+                engineStatus: bridge.engineStatus,
+                onboarding: false,
+                onOpenBenchmark: ({
+                  required modelName,
+                  required modelSourceKey,
+                  required engineStatus,
+                  required guide,
+                  initialRecord,
+                  initialTargetLocalFileStamp,
+                  onModelChanged,
+                }) => Navigator.of(ctx).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => BenchmarkPage(
+                      bridge: bridge,
+                      palette: MorandiPalette.defaultSurface,
+                      engineStatus: engineStatus,
+                      guide: guide,
+                      initialModelName: modelName,
+                      initialModelSourceKey: modelSourceKey,
+                      initialRecord: initialRecord,
+                      initialTargetLocalFileStamp: initialTargetLocalFileStamp,
+                      onModelChanged: onModelChanged,
+                    ),
+                  ),
+                ),
               ),
-              engineStatus: bridge.engineStatus,
-              onboarding: false,
             ),
           ),
         );
@@ -379,12 +404,37 @@ void main() {
 
         await tester.pumpWidget(
           _wrapZh(
-            ModelSelectionPage(
-              bridge: bridge,
-              palette: MorandiPalette.defaultSurface,
-              guide: bridge.deviceModelGuideInfo,
-              engineStatus: bridge.engineStatus,
-              onboarding: false,
+            Builder(
+              builder: (ctx) => ModelSelectionPage(
+                bridge: bridge,
+                palette: MorandiPalette.defaultSurface,
+                guide: bridge.deviceModelGuideInfo,
+                engineStatus: bridge.engineStatus,
+                onboarding: false,
+                onOpenBenchmark: ({
+                  required modelName,
+                  required modelSourceKey,
+                  required engineStatus,
+                  required guide,
+                  initialRecord,
+                  initialTargetLocalFileStamp,
+                  onModelChanged,
+                }) => Navigator.of(ctx).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => BenchmarkPage(
+                      bridge: bridge,
+                      palette: MorandiPalette.defaultSurface,
+                      engineStatus: engineStatus,
+                      guide: guide,
+                      initialModelName: modelName,
+                      initialModelSourceKey: modelSourceKey,
+                      initialRecord: initialRecord,
+                      initialTargetLocalFileStamp: initialTargetLocalFileStamp,
+                      onModelChanged: onModelChanged,
+                    ),
+                  ),
+                ),
+              ),
             ),
           ),
         );

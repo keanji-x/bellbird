@@ -3,9 +3,9 @@ import 'dart:convert';
 
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
-import 'package:bellbird/features/diagnostics/model_benchmark.dart';
+import 'package:bellbird/core/platform/models/model_benchmark.dart';
 import 'package:bellbird/features/models/model_catalog.dart';
-import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/models/model_guide_info.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
@@ -1067,6 +1067,15 @@ void main() {
               ),
               engineStatus: bridge.engineStatus,
               onboarding: false,
+              onOpenBenchmark: ({
+                required modelName,
+                required modelSourceKey,
+                required engineStatus,
+                required guide,
+                initialRecord,
+                initialTargetLocalFileStamp,
+                onModelChanged,
+              }) async {},
             ),
           ),
         ),
@@ -1138,6 +1147,15 @@ void main() {
               ),
               engineStatus: bridge.engineStatus,
               onboarding: false,
+              onOpenBenchmark: ({
+                required modelName,
+                required modelSourceKey,
+                required engineStatus,
+                required guide,
+                initialRecord,
+                initialTargetLocalFileStamp,
+                onModelChanged,
+              }) async {},
             ),
           ),
         ),
@@ -1180,6 +1198,15 @@ void main() {
               ),
               engineStatus: bridge.engineStatus,
               onboarding: false,
+              onOpenBenchmark: ({
+                required modelName,
+                required modelSourceKey,
+                required engineStatus,
+                required guide,
+                initialRecord,
+                initialTargetLocalFileStamp,
+                onModelChanged,
+              }) async {},
             ),
           ),
         ),
@@ -3017,6 +3044,72 @@ void main() {
   );
 
   testWidgets(
+    'Hides benchmark triggers when onOpenBenchmark is null (no dead controls)',
+    (tester) async {
+      final bridge = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          modelName: 'model.qtts',
+          modelSourceKey: 'bbpack:vox_v79:hash_v1',
+          htpActive: true,
+        ),
+      )..installedLocalModels = const [
+        InstalledLocalModel(
+          fileName: 'vox_v79',
+          sizeBytes: 1681376732,
+          sourceKey: 'bbpack:vox_v79:hash_v2',
+          packId: 'vox_v79',
+          modelId: 'voxcpm2',
+          modelFile: 'model.qtts',
+          version: 'model-v5',
+          targetArch: 'v79',
+          hasAccel: true,
+          minAppVersionCode: 10,
+          compatible: true,
+          format: 'bbpack',
+        ),
+        InstalledLocalModel(fileName: 'custom.qtts', sizeBytes: 1200000000),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: ModelSelectionPage(
+              bridge: bridge,
+              palette: MorandiPalette.slateMist,
+              guide: const DeviceModelGuideInfo(
+                displaySocCode: 'SM8750',
+                hexagonArch: 'v79',
+                supportTier: 'verified',
+                appVersionCode: 400,
+              ),
+              engineStatus: bridge.engineStatus,
+              onboarding: false,
+              onOpenBenchmark: null,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('installed_active_pack_row')), findsOneWidget);
+      expect(find.byKey(const Key('installed_model_row_vox_v79')), findsOneWidget);
+      expect(
+        find.byKey(const Key('installed_model_row_custom.qtts')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('model_bench_trigger')), findsNothing);
+      expect(find.byKey(const Key('model_bench_trigger_vox_v79')), findsNothing);
+      expect(
+        find.byKey(const Key('model_bench_trigger_custom.qtts')),
+        findsNothing,
+      );
+      expect(find.textContaining('跑分'), findsNothing);
+    },
+  );
+
+  testWidgets(
     '2-tier long-name layout has zero overflow in EN/ZH/ES at 320dp @ 1.35x and deduplicates RTF action',
     (tester) async {
       const longName = 'ACE-Step Flash Music Generator 2.0B Turbo';
@@ -3113,6 +3206,15 @@ void main() {
                   guide: guide,
                   engineStatus: bridge.engineStatus,
                   onboarding: false,
+                  onOpenBenchmark: ({
+                    required modelName,
+                    required modelSourceKey,
+                    required engineStatus,
+                    required guide,
+                    initialRecord,
+                    initialTargetLocalFileStamp,
+                    onModelChanged,
+                  }) async {},
                 ),
               ),
             ),

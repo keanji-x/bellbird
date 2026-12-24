@@ -2,10 +2,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/l10n/app_strings.dart';
-import '../features/tts_reading/reading_setup.dart';
+import '../core/platform/models/reading_setup.dart';
 import '../core/platform/voice_models.dart';
 import '../core/design/morandi_palettes.dart';
-import '../features/models/model_info_sheet.dart';
+import '../features/models/model_display_label.dart';
 import '../core/design/player_symbol.dart';
 import '../core/design/sheet_container.dart';
 

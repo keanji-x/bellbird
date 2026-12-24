@@ -4,12 +4,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
-import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
+import 'package:bellbird/core/platform/models/diagnostic_snapshot.dart';
 import 'package:bellbird/features/diagnostics/diagnostics_page.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
-import 'package:bellbird/features/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/models/model_guide_info.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 

@@ -3,7 +3,7 @@ import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/services.dart';
 
-import '../../features/tts_reading/reading_setup.dart';
+import 'models/reading_setup.dart';
 import '../capabilities/model_capabilities.dart';
 import '../l10n/app_strings.dart';
 import 'bellbird_channels.dart';

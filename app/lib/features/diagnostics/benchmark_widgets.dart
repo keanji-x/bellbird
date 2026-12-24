@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'benchmark_controller.dart';
 import '../../core/l10n/app_strings.dart';
-import 'model_benchmark.dart';
+import '../../core/platform/models/model_benchmark.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/player_symbol.dart';
 import '../../core/design/sheet_container.dart';
