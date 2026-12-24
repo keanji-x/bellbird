@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:bellbird/core/design/braun_play_button.dart';
+import 'package:bellbird/core/design/braun_speaker_grille.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_localizations.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
@@ -11,6 +12,7 @@ import 'package:bellbird/features/infinity_fm/lyrics_notebook.dart';
 import 'package:bellbird/features/infinity_fm/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
 import 'package:bellbird/features/infinity_fm/radio_library_sheet.dart';
+import 'package:bellbird/shell/voice_header.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1182,11 +1184,11 @@ void main() {
     });
   });
 
-  group('Wave 3 BraunDotMatrixWave power laws & scrubbing', () {
-    testWidgets('stops ticker on idle/paused/background/disableAnimations and throttles to <=30fps', (tester) async {
-      Widget buildWave(MusicPlaybackState state, {bool disableAnims = false}) =>
+  group('Wave 3 BraunDotMatrixWave static power laws & scrubbing', () {
+    testWidgets('animation-free across all states: zero active tickers, zero scheduled frames, and music header unmounts top grille', (tester) async {
+      for (final state in MusicPlaybackState.values) {
+        await tester.pumpWidget(
           _wrap(
-            disableAnimations: disableAnims,
             child: BraunDotMatrixWave(
               palette: MorandiPalette.slateMist,
               state: state,
@@ -1197,47 +1199,55 @@ void main() {
               seekableMs: 28000,
               durationMs: 28000,
             ),
-          );
-
-      // Idle: ticker 100% stopped.
-      await tester.pumpWidget(buildWave(MusicPlaybackState.idle));
-      expect(find.byKey(const Key('music_dot_matrix_boundary')), findsOneWidget);
-      final stateObj = tester.state<BraunDotMatrixWaveState>(find.byType(BraunDotMatrixWave));
-      expect(stateObj.isTickerActive, isFalse);
-
-      // Paused: ticker 100% stopped.
-      await tester.pumpWidget(buildWave(MusicPlaybackState.paused));
-      expect(stateObj.isTickerActive, isFalse);
-
-      // Playing with animations disabled: ticker 100% stopped.
-      await tester.pumpWidget(buildWave(MusicPlaybackState.playing, disableAnims: true));
-      expect(stateObj.isTickerActive, isFalse);
-
-      // Playing normally: ticker active, throttled to exact 30 fps across 60/90/120Hz.
-      await tester.pumpWidget(buildWave(MusicPlaybackState.playing));
-      expect(stateObj.isTickerActive, isTrue);
-      for (final refreshHz in const [60, 90, 120]) {
-        final stepUs = (1_000_000 / refreshHz).round();
-        final before = stateObj.paintedFrameCount;
-        for (int i = 0; i < refreshHz; i++) {
-          await tester.pump(Duration(microseconds: stepUs));
-        }
-        final painted = stateObj.paintedFrameCount - before;
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('music_dot_matrix_boundary')), findsOneWidget);
         expect(
-          painted,
-          inInclusiveRange(24, 30),
-          reason: 'Expected 24-30fps (34ms gate) at ${refreshHz}Hz, got $painted',
+          tester.binding.hasScheduledFrame,
+          isFalse,
+          reason: 'Expected zero scheduled animation frames in $state',
         );
       }
 
-      // Backgrounding app stops ticker immediately.
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      await tester.pump();
-      expect(stateObj.isTickerActive, isFalse);
+      // Music mode VoiceHeader never mounts BraunTopSpeakerGrille; TTS keeps static grille.
+      await tester.pumpWidget(
+        _wrap(
+          child: VoiceHeader(
+            palette: MorandiPalette.slateMist,
+            voice: VoiceItem.placeholder,
+            htpActive: true,
+            compact: false,
+            playing: true,
+            amplitude: 0.8,
+            isMusic: true,
+            onSelect: null,
+            onSettings: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(BraunTopSpeakerGrille), findsNothing);
+      expect(tester.binding.hasScheduledFrame, isFalse);
 
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await tester.pump();
-      expect(stateObj.isTickerActive, isTrue);
+      await tester.pumpWidget(
+        _wrap(
+          child: VoiceHeader(
+            palette: MorandiPalette.slateMist,
+            voice: VoiceItem.placeholder,
+            htpActive: true,
+            compact: false,
+            playing: true,
+            amplitude: 0.8,
+            isMusic: false,
+            onSelect: null,
+            onSettings: () {},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(BraunTopSpeakerGrille), findsOneWidget);
+      expect(tester.binding.hasScheduledFrame, isFalse);
     });
 
     testWidgets('disables scrubbing while generating even if seekableMs > 0', (tester) async {
@@ -1340,102 +1350,94 @@ void main() {
       await gesture.up();
     });
 
-    testWidgets('R2 P2-4: high-frequency native amplitude and progress updates stay <=30fps', (tester) async {
-      late StateSetter updateHost;
-      double amp = 0.1;
+    testWidgets('amplitude jitter causes zero repaints and continuous drag preview stays responsive', (tester) async {
+      int previewCount = 0;
+      double amp = 0.2;
       double prog = 0.1;
+      late StateSetter updateHost;
 
       await tester.pumpWidget(
         _wrap(
-          disableAnimations: true, // isolate pure native event repaint rate
           child: StatefulBuilder(
             builder: (ctx, setState) {
               updateHost = setState;
-              return Center(
-                child: BraunDotMatrixWave(
-                  palette: MorandiPalette.slateMist,
-                  state: MusicPlaybackState.playing,
-                  progress: prog,
-                  bufferedProgress: 0.9,
-                  amplitude: amp,
-                  peaks: List.filled(48, 0.6),
-                  seekableMs: 25000,
-                  durationMs: 28000,
-                ),
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  BraunTopSpeakerGrille(
+                    palette: MorandiPalette.slateMist,
+                    isPlaying: true,
+                    amplitude: amp,
+                  ),
+                  BraunDotMatrixWave(
+                    palette: MorandiPalette.slateMist,
+                    state: MusicPlaybackState.paused,
+                    progress: prog,
+                    bufferedProgress: 0.9,
+                    amplitude: amp,
+                    peaks: List.filled(48, 0.6),
+                    seekableMs: 28000,
+                    durationMs: 28000,
+                    onScrubPreviewMs: (_) => previewCount++,
+                    onSeekMs: (_) {},
+                  ),
+                ],
               );
             },
           ),
         ),
       );
+      await tester.pumpAndSettle();
 
-      final stateObj = tester.state<BraunDotMatrixWaveState>(find.byType(BraunDotMatrixWave));
-      expect(stateObj.isTickerActive, isFalse);
-      final before = stateObj.paintedFrameCount;
-      // Push 120 updates in 1 second (120Hz native push rate).
-      for (int i = 0; i < 120; i++) {
-        updateHost(() {
-          amp = (i % 10) / 10.0;
-          prog = 0.1 + (i / 120.0) * 0.5;
-        });
-        await tester.pump(const Duration(microseconds: 8333));
-      }
-      final painted = stateObj.paintedFrameCount - before;
-      expect(
-        painted,
-        lessThanOrEqualTo(30),
-        reason: 'Expected <=30fps (34ms gate) for 120Hz native updates, got $painted',
-      );
-    });
-
-    testWidgets('R3 P2-2: continuous drag scrubbing is throttled to <=30fps while preview stays responsive', (tester) async {
-      int previewCount = 0;
-      await tester.pumpWidget(
-        _wrap(
-          disableAnimations: true,
-          child: Center(
-            child: BraunDotMatrixWave(
-              palette: MorandiPalette.slateMist,
-              state: MusicPlaybackState.paused,
-              progress: 0.1,
-              bufferedProgress: 0.9,
-              amplitude: 0.3,
-              peaks: List.filled(48, 0.6),
-              seekableMs: 28000,
-              durationMs: 28000,
-              onScrubPreviewMs: (_) => previewCount++,
-              onSeekMs: (_) {},
+      CustomPainter wavePainter() => tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byType(BraunDotMatrixWave),
+              matching: find.byType(CustomPaint),
             ),
-          ),
-        ),
-      );
-      final stateObj = tester.state<BraunDotMatrixWaveState>(find.byType(BraunDotMatrixWave));
+          )
+          .painter!;
+      CustomPainter grillePainter() => tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byType(BraunTopSpeakerGrille),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+
+      final waveBefore = wavePainter();
+      final grilleBefore = grillePainter();
+      // Amplitude jitter + fresh equal-content peaks list -> zero repaint.
+      updateHost(() => amp = 0.95);
+      await tester.pump();
+      expect(wavePainter().shouldRepaint(waveBefore), isFalse);
+      expect(grillePainter().shouldRepaint(grilleBefore), isFalse);
+
+      // Discrete progress change -> repaints dot-matrix wave cleanly.
+      final wavePreProg = wavePainter();
+      updateHost(() => prog = 0.35);
+      await tester.pump();
+      expect(wavePainter().shouldRepaint(wavePreProg), isTrue);
+
       final rect = tester.getRect(find.byKey(const Key('music_dot_matrix_wave')));
       final gesture = await tester.startGesture(rect.centerLeft + const Offset(8, 0));
-      // Cross horizontal touch slop so all 60 timed updates are active drag moves.
       await gesture.moveBy(const Offset(24, 0));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 40));
-      final beforeFrames = stateObj.paintedFrameCount;
       previewCount = 0;
 
-      // 60 continuous move events across 1 second (~16.67ms apart).
       final startX = 32.0;
       final endX = rect.width - 8;
-      for (int i = 1; i <= 60; i++) {
+      for (int i = 1; i <= 10; i++) {
         await gesture.moveTo(
-          rect.centerLeft + Offset(startX + (endX - startX) * (i / 60.0), 0),
+          rect.centerLeft + Offset(startX + (endX - startX) * (i / 10.0), 0),
         );
-        await tester.pump(const Duration(microseconds: 16667));
+        await tester.pump(const Duration(milliseconds: 20));
       }
-      final painted = stateObj.paintedFrameCount - beforeFrames;
-      expect(previewCount, 60);
-      expect(
-        painted,
-        lessThanOrEqualTo(30),
-        reason: 'Expected <=30fps (34ms gate) during continuous drag, got $painted',
-      );
+      expect(previewCount, 10);
       await gesture.up();
       await tester.pump();
+      expect(tester.binding.hasScheduledFrame, isFalse);
     });
   });
 

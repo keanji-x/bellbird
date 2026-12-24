@@ -4,8 +4,11 @@ import 'package:material_ui/material_ui.dart';
 
 import 'morandi_palettes.dart';
 
-/// The left side fades behind the voice name. The exposed edge reacts to audio.
-class BraunTopSpeakerGrille extends StatefulWidget {
+/// Static Braun perforated top speaker grille.
+///
+/// Kept animation-free (zero Ticker / AnimationController / Timer) to avoid
+/// waking the raster thread during audio playback.
+class BraunTopSpeakerGrille extends StatelessWidget {
   const BraunTopSpeakerGrille({
     super.key,
     required this.palette,
@@ -23,57 +26,14 @@ class BraunTopSpeakerGrille extends StatefulWidget {
   final Rect? controlBounds;
 
   @override
-  State<BraunTopSpeakerGrille> createState() => _BraunTopSpeakerGrilleState();
-}
-
-class _BraunTopSpeakerGrilleState extends State<BraunTopSpeakerGrille>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1450),
-    );
-    if (widget.isPlaying) {
-      _controller.repeat();
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant BraunTopSpeakerGrille oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.isPlaying && !_controller.isAnimating) {
-      _controller.repeat();
-    } else if (!widget.isPlaying && _controller.isAnimating) {
-      _controller.stop();
-      _controller.value = 0.0;
-    }
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: widget.height,
+      height: height,
       width: double.infinity,
-      child: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) => CustomPaint(
-          painter: _FullWidthWaveGrillePainter(
-            palette: widget.palette,
-            controlBounds: widget.controlBounds,
-            phase: widget.isPlaying ? _controller.value : 0.0,
-            isPlaying: widget.isPlaying,
-            amplitude: widget.amplitude.clamp(0.0, 1.0),
-          ),
+      child: CustomPaint(
+        painter: _FullWidthWaveGrillePainter(
+          palette: palette,
+          controlBounds: controlBounds,
         ),
       ),
     );
@@ -81,19 +41,13 @@ class _BraunTopSpeakerGrilleState extends State<BraunTopSpeakerGrille>
 }
 
 class _FullWidthWaveGrillePainter extends CustomPainter {
-  _FullWidthWaveGrillePainter({
+  const _FullWidthWaveGrillePainter({
     required this.palette,
-    required this.phase,
     required this.controlBounds,
-    required this.isPlaying,
-    required this.amplitude,
   });
 
   final MorandiPalette palette;
-  final double phase;
   final Rect? controlBounds;
-  final bool isPlaying;
-  final double amplitude;
 
   double _smoothstep(double edge0, double edge1, double x) {
     final t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -101,50 +55,21 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
   }
 
   double _waveHeight(double nx) {
-    final double t = phase * math.pi * 2.0;
-
     double peak(double center, double width, double height) {
       final d = (nx - center) / width;
       return height * math.exp(-d * d);
     }
 
-    if (!isPlaying) {
-      // Poised full-width 7-peak negative-space acoustic wave across the entire top mesh
-      return (0.04 +
-              peak(0.10, 0.044, 0.22) +
-              peak(0.23, 0.048, 0.42) +
-              peak(0.36, 0.046, 0.30) +
-              peak(0.50, 0.054, 0.56) +
-              peak(0.64, 0.046, 0.34) +
-              peak(0.77, 0.048, 0.44) +
-              peak(0.90, 0.044, 0.20))
-          .clamp(0.0, 0.68);
-    }
-
-    // Live audio-reactive 7-peak negative-space soundwave driven by real PCM RMS amplitude
-    final double energy = 0.44 + amplitude * 0.56;
-    final double p1 = (0.14 + 0.16 * (0.5 + 0.5 * math.sin(t + 0.0))) * energy;
-    final double p2 =
-        (0.24 + 0.28 * (0.5 + 0.5 * math.sin(t * 1.2 + 0.9))) * energy;
-    final double p3 =
-        (0.20 + 0.24 * (0.5 + 0.5 * math.sin(t * 1.4 + 1.8))) * energy;
-    final double p4 =
-        (0.34 + 0.36 * (0.5 + 0.5 * math.sin(t * 1.1 + 2.7))) * energy;
-    final double p5 =
-        (0.22 + 0.24 * (0.5 + 0.5 * math.sin(t * 1.3 + 3.6))) * energy;
-    final double p6 =
-        (0.26 + 0.28 * (0.5 + 0.5 * math.sin(t * 1.2 + 4.5))) * energy;
-    final double p7 =
-        (0.14 + 0.16 * (0.5 + 0.5 * math.sin(t * 1.5 + 5.4))) * energy;
+    // Poised full-width 7-peak negative-space acoustic wave across the top mesh.
     return (0.04 +
-            peak(0.10, 0.044, p1) +
-            peak(0.23, 0.048, p2) +
-            peak(0.36, 0.046, p3) +
-            peak(0.50, 0.054, p4) +
-            peak(0.64, 0.046, p5) +
-            peak(0.77, 0.048, p6) +
-            peak(0.90, 0.044, p7))
-        .clamp(0.0, 0.74);
+            peak(0.10, 0.044, 0.22) +
+            peak(0.23, 0.048, 0.42) +
+            peak(0.36, 0.046, 0.30) +
+            peak(0.50, 0.054, 0.56) +
+            peak(0.64, 0.046, 0.34) +
+            peak(0.77, 0.048, 0.44) +
+            peak(0.90, 0.044, 0.20))
+        .clamp(0.0, 0.68);
   }
 
   @override
@@ -214,9 +139,6 @@ class _FullWidthWaveGrillePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _FullWidthWaveGrillePainter oldDelegate) {
     return oldDelegate.controlBounds != controlBounds ||
-        oldDelegate.palette != palette ||
-        oldDelegate.phase != phase ||
-        oldDelegate.isPlaying != isPlaying ||
-        (oldDelegate.amplitude - amplitude).abs() > 0.01;
+        oldDelegate.palette != palette;
   }
 }

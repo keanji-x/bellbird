@@ -1,21 +1,19 @@
-import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/scheduler.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/design/morandi_palettes.dart';
 import 'music_radio_models.dart';
 
-/// Braun SK 4 / T3 perforated speaker dot-matrix waveform (48 cols × 9 rows)
+/// Static Braun SK 4 / T3 perforated speaker dot-matrix waveform (48 cols × 9 rows)
 /// supporting direct horizontal drag/tap scrubbing.
 ///
-/// Built to satisfy Xiaomi 15 real-device power constraints:
-/// 1. Wrapped in its own [RepaintBoundary] so dot updates never repaint parents.
-/// 2. Frame-throttled to <=30 fps (`minFrameIntervalMs = 34`, max 29.4 fps) on 60/90/120 Hz.
-/// 3. Observes [WidgetsBindingObserver] + [MediaQuery.disableAnimationsOf] so
-///    the [Ticker] is 100% stopped while backgrounded, inactive, paused, or idle.
+/// Animation-free by design (zero Ticker / Timer / amplitude jitter) so
+/// `[1.raster]` stays idle while NPU music generation and playback run.
+/// Only repaints inside its [RepaintBoundary] on discrete progress, scrub,
+/// peaks, state, or palette updates.
 class BraunDotMatrixWave extends StatefulWidget {
   const BraunDotMatrixWave({
     super.key,
@@ -35,10 +33,6 @@ class BraunDotMatrixWave extends StatefulWidget {
   static const int columns = 48;
   static const int rows = 9;
 
-  /// Minimum interval between dot-matrix repaints (`34ms` yields at most
-  /// `29.4 fps`, strictly `<=30 fps` across 60/90/120 Hz displays).
-  static const int minFrameIntervalMs = 34;
-
   final MorandiPalette palette;
   final MusicPlaybackState state;
   final double progress;
@@ -55,219 +49,10 @@ class BraunDotMatrixWave extends StatefulWidget {
   State<BraunDotMatrixWave> createState() => BraunDotMatrixWaveState();
 }
 
-class _DotMatrixRenderState {
-  const _DotMatrixRenderState({
-    required this.palette,
-    required this.phase,
-    required this.amplitude,
-    required this.progress,
-    required this.bufferedProgress,
-    required this.state,
-    required this.peaks,
-    required this.isScrubbing,
-  });
-
-  final MorandiPalette palette;
-  final double phase;
-  final double amplitude;
-  final double progress;
-  final double bufferedProgress;
-  final MusicPlaybackState state;
-  final List<double> peaks;
-  final bool isScrubbing;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is _DotMatrixRenderState &&
-          other.palette == palette &&
-          other.phase == phase &&
-          other.amplitude == amplitude &&
-          other.progress == progress &&
-          other.bufferedProgress == bufferedProgress &&
-          other.state == state &&
-          other.isScrubbing == isScrubbing &&
-          identical(other.peaks, peaks);
-
-  @override
-  int get hashCode => Object.hash(
-    palette,
-    phase,
-    amplitude,
-    progress,
-    bufferedProgress,
-    state,
-    isScrubbing,
-    identityHashCode(peaks),
-  );
-}
-
 @visibleForTesting
-class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  late final Ticker _ticker;
-  late final ValueNotifier<_DotMatrixRenderState> _renderState;
-  Timer? _throttleTimer;
-  _DotMatrixRenderState? _pendingRenderState;
-  double _phaseValue = 0.0;
-  int _paintedFrames = 0;
-  bool _appResumed = true;
-  bool _animationsDisabled = false;
+class BraunDotMatrixWaveState extends State<BraunDotMatrixWave> {
   double? _scrubProgress;
   int _lastHapticCol = -1;
-
-  /// Exposed for unit tests asserting zero idle/background ticker activity.
-  @visibleForTesting
-  bool get isTickerActive => _ticker.isActive;
-
-  /// Exposed for unit tests asserting unified `<=30 fps` repaint throttling
-  /// across both ticker ticks and high-frequency native amplitude/position updates.
-  @visibleForTesting
-  int get paintedFrameCount => _paintedFrames;
-
-  bool get _canAnimate =>
-      _appResumed &&
-      !_animationsDisabled &&
-      (widget.state == MusicPlaybackState.playing ||
-          widget.state == MusicPlaybackState.generating);
-
-  _DotMatrixRenderState _buildRenderState({double? phaseOverride}) =>
-      _DotMatrixRenderState(
-        palette: widget.palette,
-        phase: phaseOverride ?? _phaseValue,
-        amplitude: widget.amplitude,
-        progress: (_scrubProgress ?? widget.progress).clamp(0.0, 1.0),
-        bufferedProgress: widget.bufferedProgress.clamp(0.0, 1.0),
-        state: widget.state,
-        peaks: widget.peaks,
-        isScrubbing: _scrubProgress != null,
-      );
-
-  void _cancelThrottle() {
-    _throttleTimer?.cancel();
-    _throttleTimer = null;
-    _pendingRenderState = null;
-  }
-
-  void _commitRenderState(_DotMatrixRenderState next) {
-    if (_renderState.value == next) return;
-    _renderState.value = next;
-    _paintedFrames++;
-  }
-
-  void _scheduleRender(_DotMatrixRenderState next, {bool immediate = false}) {
-    if (immediate) {
-      _cancelThrottle();
-      _commitRenderState(next);
-      return;
-    }
-    if (_throttleTimer != null) {
-      _pendingRenderState = next;
-      return;
-    }
-    if (_renderState.value == next) return;
-    _commitRenderState(next);
-    _throttleTimer = Timer(
-      const Duration(milliseconds: BraunDotMatrixWave.minFrameIntervalMs),
-      _flushThrottledRender,
-    );
-  }
-
-  void _flushThrottledRender() {
-    _throttleTimer = null;
-    final pending = _pendingRenderState;
-    _pendingRenderState = null;
-    if (pending == null || !mounted) return;
-    if (_renderState.value == pending) return;
-    _commitRenderState(pending);
-    _throttleTimer = Timer(
-      const Duration(milliseconds: BraunDotMatrixWave.minFrameIntervalMs),
-      _flushThrottledRender,
-    );
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    final lifecycle = WidgetsBinding.instance.lifecycleState;
-    _appResumed = lifecycle == null || lifecycle == AppLifecycleState.resumed;
-    _renderState = ValueNotifier<_DotMatrixRenderState>(_buildRenderState());
-    _ticker = createTicker(_onTick);
-  }
-
-  void _onTick(Duration elapsed) {
-    _phaseValue = (elapsed.inMilliseconds % 2400) / 2400.0;
-    _scheduleRender(_buildRenderState(phaseOverride: _phaseValue));
-  }
-
-  void _syncTicker() {
-    if (_canAnimate) {
-      if (!_ticker.isActive) {
-        _ticker.start();
-      }
-    } else {
-      if (_ticker.isActive) {
-        _ticker.stop();
-      }
-      _pendingRenderState = null;
-      if (!_appResumed) {
-        _cancelThrottle();
-      }
-    }
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final resumed = state == AppLifecycleState.resumed;
-    if (resumed != _appResumed) {
-      _appResumed = resumed;
-      _syncTicker();
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _animationsDisabled = MediaQuery.disableAnimationsOf(context);
-    _syncTicker();
-  }
-
-  @override
-  void didUpdateWidget(BraunDotMatrixWave oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    final scrubCancelled = !_canScrub && _scrubProgress != null;
-    if (scrubCancelled) {
-      // Never invoke parent setState callbacks synchronously during build/update.
-      _lastHapticCol = -1;
-      _scrubProgress = null;
-      final previewCb = widget.onScrubPreviewMs;
-      if (previewCb != null) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _scrubProgress == null) {
-            previewCb(null);
-          }
-        });
-      }
-    }
-    _syncTicker();
-    final discreteChange =
-        scrubCancelled ||
-        oldWidget.palette != widget.palette ||
-        (oldWidget.state != widget.state &&
-            widget.state != MusicPlaybackState.playing &&
-            widget.state != MusicPlaybackState.generating);
-    _scheduleRender(_buildRenderState(), immediate: discreteChange);
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _cancelThrottle();
-    _ticker.dispose();
-    _renderState.dispose();
-    super.dispose();
-  }
 
   int get _effectiveTotalMs =>
       widget.durationMs > 0 ? widget.durationMs : widget.seekableMs;
@@ -282,6 +67,24 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
       widget.onSeekMs != null &&
       widget.seekableMs > 0 &&
       widget.state != MusicPlaybackState.generating;
+
+  @override
+  void didUpdateWidget(BraunDotMatrixWave oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_canScrub && _scrubProgress != null) {
+      // Never invoke parent setState callbacks synchronously during build/update.
+      _lastHapticCol = -1;
+      _scrubProgress = null;
+      final previewCb = widget.onScrubPreviewMs;
+      if (previewCb != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _scrubProgress == null) {
+            previewCb(null);
+          }
+        });
+      }
+    }
+  }
 
   double _normForDx(double dx, double width) {
     if (width <= 0) return 0.0;
@@ -304,10 +107,7 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
       _lastHapticCol = col;
       HapticFeedback.selectionClick();
     }
-    _scrubProgress = next;
-    // Continuous drag shares the exact same 34ms repaint throttle gate (<=30fps)
-    // while keeping the timecode preview callback immediately responsive.
-    _scheduleRender(_buildRenderState());
+    setState(() => _scrubProgress = next);
     widget.onScrubPreviewMs?.call(_msForNorm(next));
   }
 
@@ -316,7 +116,6 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
     final target = _scrubProgress;
     _lastHapticCol = -1;
     setState(() => _scrubProgress = null);
-    _scheduleRender(_buildRenderState(), immediate: true);
     widget.onScrubPreviewMs?.call(null);
     if (target != null) {
       widget.onSeekMs?.call(_msForNorm(target));
@@ -327,13 +126,13 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
     if (_scrubProgress == null) return;
     _lastHapticCol = -1;
     setState(() => _scrubProgress = null);
-    _scheduleRender(_buildRenderState(), immediate: true);
     widget.onScrubPreviewMs?.call(null);
   }
 
   @override
   Widget build(BuildContext context) {
     final displayProgress = (_scrubProgress ?? widget.progress).clamp(0.0, 1.0);
+    final buffered = widget.bufferedProgress.clamp(0.0, 1.0);
 
     return RepaintBoundary(
       key: const Key('music_dot_matrix_boundary'),
@@ -366,10 +165,14 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
               child: SizedBox(
                 width: width,
                 height: widget.height,
-                child: ValueListenableBuilder<_DotMatrixRenderState>(
-                  valueListenable: _renderState,
-                  builder: (context, rs, _) => CustomPaint(
-                    painter: _DotMatrixPainter(renderState: rs),
+                child: CustomPaint(
+                  painter: _DotMatrixPainter(
+                    palette: widget.palette,
+                    progress: displayProgress,
+                    bufferedProgress: buffered,
+                    state: widget.state,
+                    peaks: widget.peaks,
+                    isScrubbing: _scrubProgress != null,
                   ),
                 ),
               ),
@@ -382,20 +185,24 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave>
 }
 
 class _DotMatrixPainter extends CustomPainter {
-  const _DotMatrixPainter({required this.renderState});
+  const _DotMatrixPainter({
+    required this.palette,
+    required this.progress,
+    required this.bufferedProgress,
+    required this.state,
+    required this.peaks,
+    required this.isScrubbing,
+  });
 
-  final _DotMatrixRenderState renderState;
+  final MorandiPalette palette;
+  final double progress;
+  final double bufferedProgress;
+  final MusicPlaybackState state;
+  final List<double> peaks;
+  final bool isScrubbing;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final palette = renderState.palette;
-    final phase = renderState.phase;
-    final amplitude = renderState.amplitude;
-    final progress = renderState.progress;
-    final bufferedProgress = renderState.bufferedProgress;
-    final state = renderState.state;
-    final peaks = renderState.peaks;
-    final isScrubbing = renderState.isScrubbing;
     const cols = BraunDotMatrixWave.columns;
     const rows = BraunDotMatrixWave.rows;
     const midRow = (rows - 1) / 2.0;
@@ -407,11 +214,10 @@ class _DotMatrixPainter extends CustomPainter {
     final colStep = usableW / (cols - 1);
     final rowStep = usableH / (rows - 1);
     final maxDotR = math.min(colStep * 0.34, rowStep * 0.32).clamp(1.4, 2.8);
-    final theta = phase * math.pi * 2;
     final hasPeaks = peaks.length >= 8;
 
     final activeScale = switch (state) {
-      MusicPlaybackState.playing => 0.74 + amplitude.clamp(0.0, 1.0) * 0.26,
+      MusicPlaybackState.playing => 0.86,
       MusicPlaybackState.generating => 0.62,
       MusicPlaybackState.paused => 0.80,
       MusicPlaybackState.error => 0.42,
@@ -428,28 +234,18 @@ class _DotMatrixPainter extends CustomPainter {
       final dist = (norm - 0.5).abs() * 2.0;
       final bell = math.pow(1.0 - dist * 0.72, 0.9).toDouble();
 
-      double energy;
+      final double energy;
       if (hasPeaks) {
-        final idx = (norm * (peaks.length - 1)).round().clamp(0, peaks.length - 1);
-        final peak = peaks[idx].clamp(0.10, 1.0);
-        final breath = state == MusicPlaybackState.playing
-            ? (0.90 + 0.10 * math.sin(norm * 14.0 - theta * 2.0))
-            : 1.0;
-        energy = (peak * activeScale * breath).clamp(0.12, 1.0);
+        final idx = (norm * (peaks.length - 1)).round().clamp(
+          0,
+          peaks.length - 1,
+        );
+        energy = (peaks[idx].clamp(0.10, 1.0) * activeScale).clamp(0.12, 1.0);
       } else {
-        final harmonic = switch (state) {
-          MusicPlaybackState.playing =>
-            0.54 +
-                0.28 * math.sin(norm * 15.0 - theta * 2.0) +
-                0.18 * math.cos(norm * 25.0 + theta),
-          MusicPlaybackState.generating =>
-            0.34 +
-                0.48 * math.pow(math.sin(norm * math.pi * 2.0 - theta), 2.0),
-          _ =>
+        final harmonic =
             0.46 +
-                0.28 * math.sin(norm * 12.0 + 0.5) +
-                0.16 * math.cos(norm * 21.0 - 0.4),
-        };
+            0.28 * math.sin(norm * 12.0 + 0.5) +
+            0.16 * math.cos(norm * 21.0 - 0.4);
         energy = (bell * activeScale * harmonic).clamp(0.12, 1.0);
       }
 
@@ -463,10 +259,10 @@ class _DotMatrixPainter extends CustomPainter {
         final lit = rowDist <= activeHalfRows + 0.15;
 
         if (lit) {
-          final radius = maxDotR * (0.78 + 0.22 * (1.0 - rowDist / (midRow + 0.5)));
+          final radius =
+              maxDotR * (0.78 + 0.22 * (1.0 - rowDist / (midRow + 0.5)));
           if (state == MusicPlaybackState.generating) {
-            final shimmer = 0.28 + 0.52 * (1.0 - (norm - phase).abs().clamp(0.0, 1.0));
-            playedPaint.color = palette.accent.withValues(alpha: shimmer);
+            playedPaint.color = palette.accent.withValues(alpha: 0.42);
             canvas.drawCircle(Offset(x, y), radius, playedPaint);
           } else if (isPlayed) {
             playedPaint.color = palette.accent.withValues(alpha: 0.94);
@@ -505,5 +301,11 @@ class _DotMatrixPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_DotMatrixPainter old) => old.renderState != renderState;
+  bool shouldRepaint(_DotMatrixPainter old) =>
+      old.palette != palette ||
+      old.progress != progress ||
+      old.bufferedProgress != bufferedProgress ||
+      old.state != state ||
+      old.isScrubbing != isScrubbing ||
+      !listEquals(old.peaks, peaks);
 }
