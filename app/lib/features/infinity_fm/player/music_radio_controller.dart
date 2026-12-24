@@ -939,9 +939,10 @@ class MusicRadioController extends ChangeNotifier {
     required String caption,
     required int bpm,
     required int paletteIndex,
-    String keyscale = 'C minor',
-    String timesignature = '4',
+    String? keyscale,
+    String? timesignature,
     String defaultLyrics = '',
+    bool? allowsRandomVocals,
     bool select = false,
   }) => _finalizeCustomStation(
     _studioController.saveCustomStation(
@@ -954,6 +955,7 @@ class MusicRadioController extends ChangeNotifier {
       keyscale: keyscale,
       timesignature: timesignature,
       defaultLyrics: defaultLyrics,
+      allowsRandomVocals: allowsRandomVocals,
     ),
     select: select,
     notifyIfNotSelected: false,
@@ -965,16 +967,22 @@ class MusicRadioController extends ChangeNotifier {
     String? customName,
     String? caption,
     int? bpm,
+    String? keyscale,
+    String? timesignature,
     int? paletteIndex,
     String? defaultLyrics,
+    bool? allowsRandomVocals,
   }) => _studioController.saveStationEdit(
     id: id,
     frequencyMhz: frequencyMhz,
     customName: customName,
     caption: caption,
     bpm: bpm,
+    keyscale: keyscale,
+    timesignature: timesignature,
     paletteIndex: paletteIndex,
     defaultLyrics: defaultLyrics,
+    allowsRandomVocals: allowsRandomVocals,
   );
 
   Future<bool> restoreBuiltInStation(String id) =>

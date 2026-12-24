@@ -334,10 +334,14 @@ class FmStation {
     if (!isBuiltIn && (customName == null || customName.isEmpty)) return null;
     final rawCaption = (map['caption'] as String?)?.trim() ?? '';
     if (!isBuiltIn && rawCaption.isEmpty) return null;
+    final isLegacySchema =
+        !map.containsKey('stationRevision') &&
+        !map.containsKey('allowsRandomVocals');
     String caption = rawCaption.isNotEmpty
         ? rawCaption
         : (fallback?.caption ?? '');
     if (isBuiltIn &&
+        isLegacySchema &&
         fallback != null &&
         _legacyTrailingInstrumentalRe.hasMatch(caption)) {
       final stripped = caption.replaceFirst(_legacyTrailingInstrumentalRe, '').trim();
@@ -346,6 +350,7 @@ class FmStation {
       }
     }
     if (isBuiltIn &&
+        isLegacySchema &&
         fallback != null &&
         fallback.id == 'indie_vocal' &&
         _legacyIndieVocalHumRe.hasMatch(caption)) {
@@ -373,7 +378,10 @@ class FmStation {
         (map['defaultLyrics'] as String?)?.trim() ??
         fallback?.defaultLyrics ??
         '';
-    if (isBuiltIn && fallback != null && fallback.id == 'indie_vocal') {
+    if (isBuiltIn &&
+        isLegacySchema &&
+        fallback != null &&
+        fallback.id == 'indie_vocal') {
       final normalizedDefault = defaultLyrics
           .replaceAll('\r\n', '\n')
           .replaceAll('\r', '\n')

@@ -2,11 +2,16 @@ import 'dart:convert';
 
 import 'package:bellbird/core/platform/bellbird_channels.dart';
 import 'package:bellbird/core/platform/music_bridge_api.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/features/infinity_fm/studio/fm_station_store.dart';
 import 'package:bellbird/features/infinity_fm/studio/lyrics_notebook.dart';
+import 'package:bellbird/features/infinity_fm/studio/music_studio_controller.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../../fake_voice_platform_bridge.dart';
 
 const MusicCapabilities _aceV7Caps = MusicCapabilities(
   capacity: 3072,
@@ -792,6 +797,153 @@ void main() {
           reason: 'payload=$badPayload must return null safely',
         );
       }
+    });
+
+    test('R3: v2 indie_vocal preserves user hum/lyrics; controllers preserve/update keyscale & timesignature; full-clause polarity; monotonic stationRevision', () async {
+      // 1. New-schema indie_vocal override (has stationRevision/allowsRandomVocals) preserves exact user content.
+      const userHumCaption =
+          'soft indie acoustic ballad with breathy intimate vocal hum, candlelit room';
+      const userLyrics =
+          '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door';
+      final v2Store = FmStationStore()
+        ..updateStation(
+          id: 'indie_vocal',
+          caption: userHumCaption,
+          defaultLyrics: userLyrics,
+        );
+      final v2Reloaded = FmStationStore()
+        ..loadFromJsonString(v2Store.toJsonString());
+      expect(v2Reloaded.stationById('indie_vocal').caption, userHumCaption);
+      expect(v2Reloaded.stationById('indie_vocal').defaultLyrics, userLyrics);
+
+      // 2. MusicStudioController & MusicRadioController saveCustomStation preserve omitted keyscale/timesignature.
+      final fake = FakeVoicePlatformBridge(
+        engineStatus: const EngineStatus(
+          ready: true,
+          htpActive: true,
+          modality: 'music',
+        ),
+      );
+      final studioCtrl = MusicStudioController(bridge: fake);
+      final created = (await studioCtrl.createCustomStation(
+        frequencyMhz: 96.4,
+        name: 'Amber FM',
+        caption: 'warm analog pad',
+        bpm: 88,
+        paletteIndex: 1,
+        keyscale: 'F# minor',
+        timesignature: '3',
+      ))!;
+      expect(created.keyscale, 'F# minor');
+      expect(created.timesignature, '3');
+      expect(created.stationRevision, 1);
+
+      final studioKept = (await studioCtrl.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 96.4,
+        name: 'Amber FM II',
+        caption: 'warm analog pad',
+        bpm: 88,
+        paletteIndex: 1,
+      ))!;
+      expect(studioKept.keyscale, 'F# minor');
+      expect(studioKept.timesignature, '3');
+      expect(studioKept.stationRevision, 1);
+
+      final studioUpdated = (await studioCtrl.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 96.4,
+        name: 'Amber FM II',
+        caption: 'warm analog pad',
+        bpm: 88,
+        paletteIndex: 1,
+        keyscale: 'G minor',
+      ))!;
+      expect(studioUpdated.keyscale, 'G minor');
+      expect(studioUpdated.timesignature, '3');
+      expect(studioUpdated.stationRevision, 2);
+      studioCtrl.dispose();
+
+      final radioCtrl = MusicRadioController(bridge: fake);
+      await radioCtrl.activate();
+      final radioKept = (await radioCtrl.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 96.4,
+        name: 'Amber FM III',
+        caption: 'warm analog pad',
+        bpm: 88,
+        paletteIndex: 1,
+      ))!;
+      expect(radioKept.keyscale, 'G minor');
+      expect(radioKept.timesignature, '3');
+      expect(radioKept.stationRevision, 2);
+
+      final radioUpdated = (await radioCtrl.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 96.4,
+        name: 'Amber FM III',
+        caption: 'warm analog pad',
+        bpm: 88,
+        paletteIndex: 1,
+        timesignature: '6',
+      ))!;
+      expect(radioUpdated.keyscale, 'G minor');
+      expect(radioUpdated.timesignature, '6');
+      expect(radioUpdated.stationRevision, 3);
+      radioCtrl.dispose();
+
+      // 3. Full-clause polarity stripping preserves multi-word arrangement phrases verbatim.
+      final multiWordCaption = MusicPromptCompiler.compileCaption(
+        baseCaption:
+            'dreamy rock (no vocals), purely instrumental guitar solo, warm instrumental acoustic bridge, purely instrumental, no vocals',
+        isVocal: true,
+      );
+      expect(multiWordCaption, contains('purely instrumental guitar solo'));
+      expect(multiWordCaption, contains('warm instrumental acoustic bridge'));
+      expect(multiWordCaption.toLowerCase(), isNot(contains('no vocals')));
+      expect(multiWordCaption, isNot(contains('purely instrumental,')));
+      expect(
+        multiWordCaption,
+        'dreamy rock, purely instrumental guitar solo, warm instrumental acoustic bridge, expressive lead vocal, clear singing',
+      );
+
+      final strictPolarity = MusicPromptCompiler.compileCaption(
+        baseCaption:
+            'warm jazz, strictly instrumental, 100% instrumental, vocal-free, (entirely instrumental)',
+        isVocal: true,
+      );
+      expect(
+        strictPolarity,
+        'warm jazz, expressive lead vocal, clear singing',
+      );
+
+      // 4. Built-in station revision monotonically advances across edit -> restoreDefault -> edit & JSON round-trip.
+      final revStore = FmStationStore();
+      expect(revStore.hasBuiltInOverride('lofi_piano'), isFalse);
+      final rev1 = revStore.stationById('lofi_piano').stationRevision;
+      expect(rev1, 1);
+
+      final rev2 = revStore
+          .updateStation(id: 'lofi_piano', caption: 'edit A')!
+          .stationRevision;
+      expect(rev2, 2);
+      expect(revStore.hasBuiltInOverride('lofi_piano'), isTrue);
+
+      expect(revStore.restoreDefault('lofi_piano'), isTrue);
+      expect(revStore.hasBuiltInOverride('lofi_piano'), isFalse);
+      final revAfterRestore = revStore.stationById('lofi_piano').stationRevision;
+      expect(revAfterRestore, greaterThan(rev2));
+
+      final revReloaded = FmStationStore()
+        ..loadFromJsonString(revStore.toJsonString());
+      expect(revReloaded.hasBuiltInOverride('lofi_piano'), isFalse);
+      expect(revReloaded.stationById('lofi_piano').stationRevision, revAfterRestore);
+
+      final revReEdited = revReloaded
+          .updateStation(id: 'lofi_piano', caption: 'edit B')!
+          .stationRevision;
+      expect(revReEdited, greaterThan(revAfterRestore));
+      expect(revReloaded.hasBuiltInOverride('lofi_piano'), isTrue);
     });
   });
 }

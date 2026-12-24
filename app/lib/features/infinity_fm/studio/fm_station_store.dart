@@ -68,11 +68,15 @@ class MusicQualityProbeRecord {
 class FmStationStore {
   FmStationStore({
     Map<String, FmStation>? builtInOverrides,
+    Map<String, int>? builtInRevisionFloors,
     List<FmStation>? customStations,
     List<LyricDraft>? userLyrics,
     Set<String>? builtInLyricsInRadioPool,
     Map<MusicRenderMode, MusicQualityProbeRecord>? probeRecords,
   }) : _builtInOverrides = Map<String, FmStation>.of(builtInOverrides ?? {}),
+       _builtInRevisionFloors = Map<String, int>.of(
+         builtInRevisionFloors ?? {},
+       ),
        _customStations = List<FmStation>.of(customStations ?? const []),
        _userLyrics = List<LyricDraft>.of(userLyrics ?? const []),
        _builtInLyricsInRadioPool = Set<String>.of(
@@ -91,10 +95,25 @@ class FmStationStore {
   static final RegExp _safeIdRe = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
 
   final Map<String, FmStation> _builtInOverrides;
+  final Map<String, int> _builtInRevisionFloors;
   final List<FmStation> _customStations;
   final List<LyricDraft> _userLyrics;
   final Set<String> _builtInLyricsInRadioPool;
   final Map<MusicRenderMode, MusicQualityProbeRecord> _probeRecords;
+
+  FmStation _withRevisionFloor(FmStation station) {
+    final floor = _builtInRevisionFloors[station.id] ?? 0;
+    return floor > station.stationRevision
+        ? station.copyWith(stationRevision: floor)
+        : station;
+  }
+
+  int _bumpBuiltInRevisionFloor(String id, int currentRev) {
+    final floor = _builtInRevisionFloors[id] ?? 0;
+    final next = (currentRev > floor ? currentRev : floor) + 1;
+    _builtInRevisionFloors[id] = next;
+    return next;
+  }
 
   static bool _stationAudioChanged(FmStation before, FmStation after) =>
       before.caption != after.caption ||
@@ -142,7 +161,7 @@ class FmStationStore {
   List<FmStation> get stations {
     final merged = <FmStation>[
       for (final def in FmStation.defaultStations)
-        _builtInOverrides[def.id] ?? def,
+        _withRevisionFloor(_builtInOverrides[def.id] ?? def),
       ..._customStations,
     ];
     merged.sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
@@ -178,12 +197,12 @@ class FmStationStore {
   FmStation? findById(String? id) {
     if (id == null || id.isEmpty) return null;
     final builtIn = _builtInOverrides[id];
-    if (builtIn != null) return builtIn;
+    if (builtIn != null) return _withRevisionFloor(builtIn);
     for (final custom in _customStations) {
       if (custom.id == id) return custom;
     }
     for (final def in FmStation.defaultStations) {
-      if (def.id == id) return def;
+      if (def.id == id) return _withRevisionFloor(def);
     }
     return null;
   }
@@ -400,8 +419,13 @@ class FmStationStore {
         allowsRandomVocals: allowsRandomVocals ?? base.allowsRandomVocals,
       );
       final updated = _stationAudioChanged(base, candidate)
-          ? candidate.copyWith(stationRevision: base.stationRevision + 1)
-          : candidate;
+          ? candidate.copyWith(
+              stationRevision: _bumpBuiltInRevisionFloor(
+                id,
+                base.stationRevision,
+              ),
+            )
+          : _withRevisionFloor(candidate);
       _builtInOverrides[id] = updated;
       return updated;
     }
@@ -454,8 +478,15 @@ class FmStationStore {
     return updated;
   }
 
-  /// Restores an edited built-in station back to its official default values.
-  bool restoreDefault(String id) => _builtInOverrides.remove(id) != null;
+  /// Restores an edited built-in station back to its official default values
+  /// while advancing its monotonic revision floor so future plans never reuse
+  /// an earlier `stationRevision` or `planId`.
+  bool restoreDefault(String id) {
+    final removed = _builtInOverrides.remove(id);
+    if (removed == null) return false;
+    _bumpBuiltInRevisionFloor(id, removed.stationRevision);
+    return true;
+  }
 
   /// Deletes a user-created custom station. Built-in stations cannot be deleted.
   bool deleteCustomStation(String id) {
@@ -548,6 +579,10 @@ class FmStationStore {
       'builtInOverrides': <String, Object?>{
         for (final e in _builtInOverrides.entries) e.key: e.value.toJson(),
       },
+      if (_builtInRevisionFloors.isNotEmpty)
+        'builtInRevisionFloors': <String, Object?>{
+          for (final e in _builtInRevisionFloors.entries) e.key: e.value,
+        },
       'customStations': [for (final s in _customStations) s.toJson()],
       'lyrics': [
         for (final d in _userLyrics)
@@ -579,10 +614,31 @@ class FmStationStore {
       final decoded = jsonDecode(raw);
       if (decoded is! Map) return;
       _builtInOverrides.clear();
+      _builtInRevisionFloors.clear();
       _customStations.clear();
       _userLyrics.clear();
       _builtInLyricsInRadioPool.clear();
       _probeRecords.clear();
+
+      final builtInIds = <String>{
+        for (final d in FmStation.defaultStations) d.id,
+      };
+      final rawFloors = decoded['builtInRevisionFloors'];
+      if (rawFloors is Map) {
+        for (final entry in rawFloors.entries) {
+          final id = entry.key?.toString().trim() ?? '';
+          final val = entry.value;
+          if (builtInIds.contains(id) &&
+              val is num &&
+              val.isFinite &&
+              val.toInt() >= 1) {
+            final currentFloor = _builtInRevisionFloors[id] ?? 0;
+            if (val.toInt() > currentFloor) {
+              _builtInRevisionFloors[id] = val.toInt();
+            }
+          }
+        }
+      }
 
       final rawOverrides = decoded['builtInOverrides'];
       if (rawOverrides is Map) {
@@ -608,6 +664,10 @@ class FmStationStore {
             );
             if (parsed != null && parsed.id == id) {
               _builtInOverrides[id] = parsed;
+              final currentFloor = _builtInRevisionFloors[id] ?? 0;
+              if (parsed.stationRevision > currentFloor) {
+                _builtInRevisionFloors[id] = parsed.stationRevision;
+              }
             }
           } catch (_) {
             // Skip malformed single override without dropping others.

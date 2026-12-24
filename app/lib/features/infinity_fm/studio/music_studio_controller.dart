@@ -149,6 +149,8 @@ class MusicStudioController {
   /// Saves a user custom FM station inside the serialized write queue.
   /// Only updates in place if [id] currently exists as a live custom station;
   /// deleted/unknown/built-in IDs always receive a brand-new secure ID.
+  /// Omitted [keyscale], [timesignature], or [allowsRandomVocals] preserve
+  /// the existing station's values on update.
   Future<FmStation?> saveCustomStation({
     String? id,
     required double frequencyMhz,
@@ -156,9 +158,10 @@ class MusicStudioController {
     required String caption,
     required int bpm,
     required int paletteIndex,
-    String keyscale = 'C minor',
-    String timesignature = '4',
+    String? keyscale,
+    String? timesignature,
     String defaultLyrics = '',
+    bool? allowsRandomVocals,
   }) {
     return _enqueueMutation<FmStation?>(() async {
       if (_disposed) return null;
@@ -173,6 +176,7 @@ class MusicStudioController {
         keyscale: keyscale,
         timesignature: timesignature,
         defaultLyrics: defaultLyrics,
+        allowsRandomVocals: allowsRandomVocals,
         nowMs: _nowMs(),
       );
       if (station == null) return null;
@@ -189,8 +193,11 @@ class MusicStudioController {
     String? customName,
     String? caption,
     int? bpm,
+    String? keyscale,
+    String? timesignature,
     int? paletteIndex,
     String? defaultLyrics,
+    bool? allowsRandomVocals,
   }) {
     return _enqueueMutation<FmStation?>(() async {
       if (_disposed) return null;
@@ -201,8 +208,11 @@ class MusicStudioController {
         customName: customName,
         caption: caption,
         bpm: bpm,
+        keyscale: keyscale,
+        timesignature: timesignature,
         paletteIndex: paletteIndex,
         defaultLyrics: defaultLyrics,
+        allowsRandomVocals: allowsRandomVocals,
       );
       if (updated == null) return null;
       if (!await _persistOrRollback(prevJson)) return null;

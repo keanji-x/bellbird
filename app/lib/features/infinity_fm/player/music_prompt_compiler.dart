@@ -156,27 +156,18 @@ class MusicPromptCompiler {
   static const int defaultLyricsMaxTokens = 384;
 
   static final RegExp _clauseSplitRe = RegExp(r'[,;]+');
+  static final RegExp _parenClauseRe = RegExp(r'\(([^()]*)\)');
   static final RegExp _multiSpaceRe = RegExp(r'\s+');
   static final RegExp _trailingClausePunctRe = RegExp(r'[,;\s]+$');
-  static const String _arrangementNouns =
-      r'bridge|solo|intro|outro|break|interlude|section|passage|riff|motif|hook|part|theme|melody|chorus|verse|fill|groove|bed|backing|opening|ending';
-
-  static final RegExp _trailingInstrumentalPolarityRe = RegExp(
-    '(?:^|[,;]\\s*)(?:purely\\s+instrumental(?!\\s+(?:$_arrangementNouns)\\b)|'
-    'instrumental\\s+only(?!\\s+(?:$_arrangementNouns)\\b)|'
-    'instrumental\\s+track|instrumental\\s+version|'
-    'instrumental(?!\\s+(?:$_arrangementNouns)\\b)|'
-    'no\\s+vocals?|without\\s+vocals?|vocal[\\s-]?free|no\\s+singing)[.\\s]*\$',
-    caseSensitive: false,
-  );
   static final RegExp _standaloneInstrumentalClauseRe = RegExp(
-    r'^(?:purely\s+instrumental|instrumental\s+only|instrumental\s+track|instrumental\s+version|instrumental|no\s+vocals?|without\s+vocals?|vocal[\s-]?free|no\s+singing)\.?$',
+    r'^(?:(?:purely|strictly|entirely|fully|100%|all)\s+)?instrumental(?:\s+(?:only|track|version))?\.?$|'
+    r'^(?:no|without)\s+vocals?\.?$|'
+    r'^vocal[\s-]?free\.?$|'
+    r'^no\s+singing\.?$',
     caseSensitive: false,
   );
-  static final RegExp _inlineInstrumentalModifierRe = RegExp(
-    '\\b(?:with\\s+)?(?:purely\\s+instrumental(?!\\s+(?:$_arrangementNouns)\\b)|'
-    'instrumental\\s+only(?!\\s+(?:$_arrangementNouns)\\b)|'
-    'no\\s+vocals?|without\\s+vocals?|vocal[\\s-]?free|no\\s+singing)\\b',
+  static final RegExp _trailingInstrumentalPolarityRe = RegExp(
+    r'(?:^|[,;(]\s*)(?:(?:(?:purely|strictly|entirely|fully|100%|all)\s+)?instrumental(?:\s+(?:only|track|version))?|(?:no|without)\s+vocals?|vocal[\s-]?free|no\s+singing)[.)\s]*$',
     caseSensitive: false,
   );
   static final RegExp _hasVocalCueRe = RegExp(
@@ -223,9 +214,10 @@ class MusicPromptCompiler {
     unicode: true,
   );
 
-  /// Strips standalone instrumental polarity directives while preserving
-  /// musical arrangement phrases such as `instrumental bridge`,
-  /// `instrumental solo`, or `instrumental intro`.
+  /// Strips only standalone instrumental polarity clauses (delimited by `,`,
+  /// `;`, or parentheses). Any clause containing additional arrangement words
+  /// such as `purely instrumental guitar solo`, `warm instrumental acoustic
+  /// bridge`, or `instrumental intro` is preserved verbatim.
   static String stripInstrumentalPolarity(String rawCaption) {
     final trimmed = rawCaption.trim();
     if (trimmed.isEmpty) return '';
@@ -234,14 +226,24 @@ class MusicPromptCompiler {
       var clause = rawClause.replaceAll(_multiSpaceRe, ' ').trim();
       if (clause.isEmpty) continue;
       if (_standaloneInstrumentalClauseRe.hasMatch(clause)) continue;
-      clause = clause
-          .replaceAll(_inlineInstrumentalModifierRe, ' ')
-          .replaceAll(_multiSpaceRe, ' ')
-          .trim();
-      clause = clause
-          .replaceAll(RegExp(r'^(?:and|with)\s+', caseSensitive: false), '')
-          .replaceAll(RegExp(r'\s+(?:and|with)$', caseSensitive: false), '')
-          .trim();
+      if (_parenClauseRe.hasMatch(clause)) {
+        clause = clause
+            .replaceAllMapped(_parenClauseRe, (match) {
+              final inner = match.group(1) ?? '';
+              final innerKept = <String>[];
+              for (final part in inner.split(_clauseSplitRe)) {
+                final cleanPart = part.replaceAll(_multiSpaceRe, ' ').trim();
+                if (cleanPart.isEmpty) continue;
+                if (_standaloneInstrumentalClauseRe.hasMatch(cleanPart)) {
+                  continue;
+                }
+                innerKept.add(cleanPart);
+              }
+              return innerKept.isEmpty ? '' : '(${innerKept.join(', ')})';
+            })
+            .replaceAll(_multiSpaceRe, ' ')
+            .trim();
+      }
       if (clause.isEmpty || _standaloneInstrumentalClauseRe.hasMatch(clause)) {
         continue;
       }
