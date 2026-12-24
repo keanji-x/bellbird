@@ -1833,4 +1833,19 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioThermalSwitchCached => 'Cambiar a emisora en caché';
+
+  @override
+  String radioLyricEstimateDuration(String duration) {
+    return '~$duration';
+  }
+
+  @override
+  String radioLyricEstimateOverCapacity(String duration) {
+    return '~$duration · letra larga';
+  }
+
+  @override
+  String radioLyricLiveAudioPlayingHint(String station) {
+    return '$station sonando · sigue escribiendo';
+  }
 }

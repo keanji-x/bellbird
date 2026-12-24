@@ -20,6 +20,12 @@ class RadioComposerHooks {
   const RadioComposerHooks({
     this.stations = FmStation.defaultStations,
     this.stationReadiness,
+    this.readinessListenable,
+    this.liveStationReadiness,
+    this.estimateDurationLabel,
+    this.isDurationOverCapacity,
+    this.liveAudioListenable,
+    this.liveAudioHintBuilder,
     this.hasBuiltInOverride,
     this.lyricsNotebook = LyricDraft.builtInSamples,
     this.probeRecords = const {},
@@ -35,6 +41,14 @@ class RadioComposerHooks {
 
   final List<FmStation> stations;
   final Map<String, FmStationReadiness>? stationReadiness;
+  final Listenable? readinessListenable;
+  final Map<String, FmStationReadiness> Function()? liveStationReadiness;
+  final String? Function(String rawLyrics, FmStation station, int bpm)?
+  estimateDurationLabel;
+  final bool Function(String rawLyrics, FmStation station, int bpm)?
+  isDurationOverCapacity;
+  final Listenable? liveAudioListenable;
+  final String? Function(BuildContext context)? liveAudioHintBuilder;
   final bool Function(String id)? hasBuiltInOverride;
   final List<LyricDraft> lyricsNotebook;
   final Map<MusicRenderMode, MusicQualityProbeRecord> probeRecords;
@@ -325,6 +339,7 @@ class _RadioComposerSheetContentState
 
   Future<void> _openStationery() async {
     final active = _activeStation;
+    final activeBpm = (_bpm ?? active.bpm).clamp(60, 160);
     LyricDraft? persistedDraft;
     final res = await showLyricStationerySheet(
       context: context,
@@ -332,6 +347,15 @@ class _RadioComposerSheetContentState
       initialTitle: _activeLyricTitle ?? '',
       initialRawLyrics: _customLyrics ?? active.defaultLyrics,
       existingDraftId: _activeLyricId,
+      liveAudioListenable: widget.hooks.liveAudioListenable,
+      liveAudioHintBuilder: widget.hooks.liveAudioHintBuilder,
+      estimateDurationLabel: widget.hooks.estimateDurationLabel == null
+          ? null
+          : (raw) => widget.hooks.estimateDurationLabel!(raw, active, activeBpm),
+      isDurationOverCapacity: widget.hooks.isDurationOverCapacity == null
+          ? null
+          : (raw) =>
+                widget.hooks.isDurationOverCapacity!(raw, active, activeBpm),
       languageController: widget.languageController,
       onSaveDraft: widget.hooks.onSaveLyricDraft == null
           ? null
@@ -482,16 +506,33 @@ class _RadioComposerSheetContentState
                 ),
               ),
               const SizedBox(height: 2),
-              BraunFmRuler(
-                key: const Key('radio_fm_ruler'),
-                palette: pal,
-                frequencyMhz: active.frequencyMhz,
-                stations: _stations,
-                activeStationId: _presetId,
-                stationReadiness: widget.hooks.stationReadiness,
-                onSelectStation: _selectStation,
-                onLongPressStation: (st) => _openStationEditor(existing: st),
-              ),
+              if (widget.hooks.readinessListenable != null &&
+                  widget.hooks.liveStationReadiness != null)
+                ListenableBuilder(
+                  listenable: widget.hooks.readinessListenable!,
+                  builder: (_, _) => BraunFmRuler(
+                    key: const Key('radio_fm_ruler'),
+                    palette: pal,
+                    frequencyMhz: active.frequencyMhz,
+                    stations: _stations,
+                    activeStationId: _presetId,
+                    stationReadiness: widget.hooks.liveStationReadiness!(),
+                    onSelectStation: _selectStation,
+                    onLongPressStation: (st) =>
+                        _openStationEditor(existing: st),
+                  ),
+                )
+              else
+                BraunFmRuler(
+                  key: const Key('radio_fm_ruler'),
+                  palette: pal,
+                  frequencyMhz: active.frequencyMhz,
+                  stations: _stations,
+                  activeStationId: _presetId,
+                  stationReadiness: widget.hooks.stationReadiness,
+                  onSelectStation: _selectStation,
+                  onLongPressStation: (st) => _openStationEditor(existing: st),
+                ),
               const SizedBox(height: 8),
               Row(
                 children: [

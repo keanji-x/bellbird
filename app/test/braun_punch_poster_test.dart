@@ -676,6 +676,19 @@ void main() {
           );
         }
         bridge.musicStudioJson = fullStore.toJsonString();
+        bridge.musicFavorites = const [
+          MusicFavorite(
+            id: 'fav_warm_import_1',
+            title: 'Warm Track',
+            presetId: 'rainy_jazz',
+            seed: 201,
+            bpm: 92,
+            caption: 'warm jazz',
+            durationMs: 30000,
+            sizeBytes: 5760044,
+            createdAtMs: 1700000000000,
+          ),
+        ];
 
         bridge.musicPickPosterResult = (
           ok: true,
@@ -971,6 +984,19 @@ void main() {
               })
             >();
         var pickCalls = 0;
+        bridge.musicFavorites = const [
+          MusicFavorite(
+            id: 'fav_warm_import_2',
+            title: 'Warm Track',
+            presetId: 'rainy_jazz',
+            seed: 202,
+            bpm: 92,
+            caption: 'warm jazz',
+            durationMs: 30000,
+            sizeBytes: 5760044,
+            createdAtMs: 1700000000000,
+          ),
+        ];
         bridge.onPickAndDecodePoster = () {
           pickCalls++;
           if (pickCalls == 1) return pickCompleter.future;

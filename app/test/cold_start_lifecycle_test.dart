@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bellbird/main.dart';
 import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/core/platform/models/model_guide_info.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/features/voice_studio/role_api.dart';
@@ -701,7 +702,19 @@ void main() {
           htpActive: true,
         ),
         voices: const [],
-      );
+      )..musicFavorites = const [
+        MusicFavorite(
+          id: 'fav_warm_resume',
+          title: 'Warm Track',
+          presetId: 'rainy_jazz',
+          seed: 101,
+          bpm: 92,
+          caption: 'warm jazz',
+          durationMs: 30000,
+          sizeBytes: 5760044,
+          createdAtMs: 1700000000000,
+        ),
+      ];
 
       await tester.pumpWidget(BellbirdApp(bridge: bridge));
       await tester.pumpAndSettle();
@@ -752,7 +765,19 @@ void main() {
           htpActive: true,
         ),
         voices: const [],
-      );
+      )..musicFavorites = const [
+        MusicFavorite(
+          id: 'fav_warm_switcher',
+          title: 'Warm Track',
+          presetId: 'rainy_jazz',
+          seed: 102,
+          bpm: 92,
+          caption: 'warm jazz',
+          durationMs: 30000,
+          sizeBytes: 5760044,
+          createdAtMs: 1700000000000,
+        ),
+      ];
 
       await tester.pumpWidget(BellbirdApp(bridge: bridge, roleApi: roles));
       await tester.pumpAndSettle();

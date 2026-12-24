@@ -809,5 +809,29 @@
   "radioTuningWriteSongAction": "Try writing a song",
   "radioTuningSkipAction": "Skip",
   "radioThermalCooldownBlocked": "Device warm · Cooling down",
-  "radioThermalSwitchCached": "Switch to cached station"
+  "radioThermalSwitchCached": "Switch to cached station",
+  "radioLyricEstimateDuration": "~{duration}",
+  "@radioLyricEstimateDuration": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      }
+    }
+  },
+  "radioLyricEstimateOverCapacity": "~{duration} · lyrics too long",
+  "@radioLyricEstimateOverCapacity": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      }
+    }
+  },
+  "radioLyricLiveAudioPlayingHint": "{station} playing · keep writing",
+  "@radioLyricLiveAudioPlayingHint": {
+    "placeholders": {
+      "station": {
+        "type": "String"
+      }
+    }
+  }
 }

@@ -8,6 +8,7 @@ import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
 import 'infinity_fm_canvas.dart';
 import 'music_radio_controller.dart';
+import 'music_radio_models.dart';
 
 /// Infinity FM music radio adapter implementing the 4-slot [TerminalWorkspace] contract.
 class InfinityFmWorkspace extends TerminalWorkspace {
@@ -77,23 +78,63 @@ class InfinityFmWorkspace extends TerminalWorkspace {
 
   @override
   Widget buildCanvas(BuildContext context, MorandiPalette palette) {
+    final resolvedPrevFreq =
+        previousFrequencyMhz ??
+        _resolveStationFrequency(controller, controller.previousStationId);
+    final resolvedPinnedTitle =
+        pinnedLyricTitle ?? _resolvePinnedLyricTitle(controller);
+    final resolvedOnUnpin =
+        onUnpinLyric ??
+        (resolvedPinnedTitle != null
+            ? () => unawaited(
+                controller.unlockLyricToRadio(startImmediately: false),
+              )
+            : null);
     return InfinityFmCanvas(
       palette: palette,
       viewState: viewState,
       onOpenTune: onOpenTune,
       onFavorite: onSaveFavorite,
       onSeekMs: (ms) => unawaited(controller.seekToMs(ms)),
-      onSelectStation: (station) => unawaited(controller.selectPreset(station.id)),
+      onSelectStation: (station) =>
+          unawaited(controller.selectStation(station.id)),
       onSkip: () => unawaited(controller.handoffPrebufferedNext()),
-      previousFrequencyMhz: previousFrequencyMhz,
+      previousFrequencyMhz: resolvedPrevFreq,
       onWriteSong: onWriteSong,
       isFirstTimeTuning: isFirstTimeTuning,
       onSkipTuningPrompt: onSkipTuningPrompt,
-      pinnedLyricTitle: pinnedLyricTitle,
-      onUnpinLyric: onUnpinLyric,
+      pinnedLyricTitle: resolvedPinnedTitle,
+      onUnpinLyric: resolvedOnUnpin,
       thermalCooldownBlocked: thermalCooldownBlocked,
       onSwitchToCachedStation: onSwitchToCachedStation,
     );
+  }
+
+  static double? _resolveStationFrequency(
+    MusicRadioController controller,
+    String? stationId,
+  ) {
+    final id = stationId?.trim() ?? '';
+    if (id.isEmpty) return null;
+    for (final st in controller.stations) {
+      if (st.id == id) return st.frequencyMhz;
+    }
+    return null;
+  }
+
+  static String? _resolvePinnedLyricTitle(MusicRadioController controller) {
+    if (controller.playbackMode != MusicPlaybackMode.lockedOneShot) {
+      return null;
+    }
+    final pinned = controller.pinnedLyric;
+    if (pinned == null) return null;
+    final trimmedTitle = pinned.title.trim();
+    if (trimmedTitle.isNotEmpty) return trimmedTitle;
+    for (final line in pinned.rawLyrics.split('\n')) {
+      final clean = line.trim();
+      if (clean.isNotEmpty && !clean.startsWith('[')) return clean;
+    }
+    return null;
   }
 
   @override

@@ -3,6 +3,7 @@ import 'package:bellbird/main.dart';
 import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/features/models/model_catalog.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/features/models/model_info_sheet.dart';
 import 'package:bellbird/features/tts_reading/player_controls.dart';
@@ -598,7 +599,19 @@ void main() {
             htpActive: true,
             modality: 'music',
           ),
-        );
+        )..musicFavorites = const [
+          MusicFavorite(
+            id: 'fav_cap_gate',
+            title: 'Warm Track',
+            presetId: 'rainy_jazz',
+            seed: 401,
+            bpm: 92,
+            caption: 'warm jazz',
+            durationMs: 30000,
+            sizeBytes: 5760044,
+            createdAtMs: 1700000000000,
+          ),
+        ];
 
         await tester.pumpWidget(BellbirdApp(bridge: fake));
         await tester.pumpAndSettle();
@@ -788,7 +801,19 @@ void main() {
               htpActive: true,
               modality: 'music',
             ),
-          );
+          )..musicFavorites = const [
+            MusicFavorite(
+              id: 'fav_cap_overflow',
+              title: 'Warm Track',
+              presetId: 'rainy_jazz',
+              seed: 402,
+              bpm: 92,
+              caption: 'warm jazz',
+              durationMs: 30000,
+              sizeBytes: 5760044,
+              createdAtMs: 1700000000000,
+            ),
+          ];
 
           await tester.pumpWidget(
             MediaQuery(
@@ -946,7 +971,21 @@ void main() {
           systemDefaultTts: false,
           voices: const [],
           engineStatus: status,
-        )..remoteCatalogJson = '''
+        )
+          ..musicFavorites = const [
+            MusicFavorite(
+              id: 'fav_cap_catalog',
+              title: 'Warm Track',
+              presetId: 'rainy_jazz',
+              seed: 403,
+              bpm: 92,
+              caption: 'warm jazz',
+              durationMs: 30000,
+              sizeBytes: 5760044,
+              createdAtMs: 1700000000000,
+            ),
+          ]
+          ..remoteCatalogJson = '''
 {
   "schemaVersion": 1,
   "updatedAt": "2026-12-26",

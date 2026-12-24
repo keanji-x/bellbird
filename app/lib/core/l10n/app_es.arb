@@ -549,5 +549,8 @@
   "radioTuningWriteSongAction": "Escribir una canción",
   "radioTuningSkipAction": "Omitir",
   "radioThermalCooldownBlocked": "Equipo caliente · Enfriando",
-  "radioThermalSwitchCached": "Cambiar a emisora en caché"
+  "radioThermalSwitchCached": "Cambiar a emisora en caché",
+  "radioLyricEstimateDuration": "~{duration}",
+  "radioLyricEstimateOverCapacity": "~{duration} · letra larga",
+  "radioLyricLiveAudioPlayingHint": "{station} sonando · sigue escribiendo"
 }

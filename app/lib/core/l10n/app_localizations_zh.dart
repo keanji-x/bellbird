@@ -1748,4 +1748,19 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioThermalSwitchCached => '切换到本地有曲频段';
+
+  @override
+  String radioLyricEstimateDuration(String duration) {
+    return '约 $duration';
+  }
+
+  @override
+  String radioLyricEstimateOverCapacity(String duration) {
+    return '约 $duration · 词量偏长';
+  }
+
+  @override
+  String radioLyricLiveAudioPlayingHint(String station) {
+    return '$station 已出声 · 继续写词不打断';
+  }
 }

@@ -748,6 +748,12 @@ class AppStrings {
   String get radioTuningSkipAction => _l10n.radioTuningSkipAction;
   String get radioThermalCooldownBlocked => _l10n.radioThermalCooldownBlocked;
   String get radioThermalSwitchCached => _l10n.radioThermalSwitchCached;
+  String radioLyricEstimateDuration(String duration) =>
+      _l10n.radioLyricEstimateDuration(duration);
+  String radioLyricEstimateOverCapacity(String duration) =>
+      _l10n.radioLyricEstimateOverCapacity(duration);
+  String radioLyricLiveAudioPlayingHint(String station) =>
+      _l10n.radioLyricLiveAudioPlayingHint(station);
   String get radioStationeryTitleHint => _l10n.radioStationeryTitleHint;
   String get radioStationeryPlaceholder => _l10n.radioStationeryPlaceholder;
   String get radioStationeryHint => _l10n.radioStationeryHint;
