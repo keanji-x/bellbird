@@ -96,6 +96,36 @@ pub(crate) fn bundle_fallback_specs(cfg: &AceConfig) -> Result<BTreeMap<String, 
     Ok(map)
 }
 
+/// Build per-subgraph initial `PerfHint` overrides derived from `cfg` and live env vars.
+pub(crate) fn bundle_init_perf_overrides(cfg: &AceConfig) -> BTreeMap<String, PerfHint> {
+    let env_global = std::env::var("ACE_PERF_HINT").ok();
+    let env_dec = std::env::var("ACE_DEC_PERF_HINT").ok();
+    bundle_init_perf_overrides_with_env(cfg, env_global.as_deref(), env_dec.as_deref())
+}
+
+/// Pure env-parameterized per-subgraph initial `PerfHint` overrides.
+///
+/// When `cfg.npu_decoder` configures an `ace-v6` micro-kernel tail (`tail.micro_kernel = Some(mk)`),
+/// maps `lo_subgraph`, `mid_subgraph`, and `hi_subgraph` to
+/// `select_decoder_tail_perf_hint_with_env(true, 0, env_global, env_dec)` (defaults to
+/// `PerfHint::Burst`, honoring `ACE_DEC_PERF_HINT` / `ACE_PERF_HINT`) so steady-state tail calls
+/// avoid per-call `RunOptions` overrides while `dec_pre` / `dec_front` stay at `PerfHint::Balanced`.
+/// Returns an empty map for `ace-v5` (no `micro_kernel`) and non-NPU-decoder configs.
+pub(crate) fn bundle_init_perf_overrides_with_env(
+    cfg: &AceConfig,
+    env_global: Option<&str>,
+    env_dec: Option<&str>,
+) -> BTreeMap<String, PerfHint> {
+    let mut map = BTreeMap::new();
+    if let Some(mk) = cfg.npu_decoder.as_ref().and_then(|d| d.tail.micro_kernel.as_ref()) {
+        let tail_init = select_decoder_tail_perf_hint_with_env(true, 0, env_global, env_dec);
+        map.insert(mk.lo_subgraph.clone(), tail_init);
+        map.insert(mk.mid_subgraph.clone(), tail_init);
+        map.insert(mk.hi_subgraph.clone(), tail_init);
+    }
+    map
+}
+
 /// Build authoritative subgraph I/O `Spec`s for `dec_pre`, `dec_front`, and `dec_tail`
 /// directly from a validated [`config::NpuDecoderMeta`].
 pub(crate) fn npu_decoder_fallback_specs(meta: &config::NpuDecoderMeta) -> Result<BTreeMap<String, Spec>, TtsError> {
@@ -483,10 +513,11 @@ fn parse_perf_hint(raw: Option<&str>) -> PerfHint {
 /// DiT `Eco` cuts ~31-46% energy for <0.5 s latency):
 /// - `thermal >= Severe` -> `(Balanced, Eco)`
 /// - `thermal == Moderate` -> `(Sustained, Eco)`
-/// - `is_background || thermal == Light` -> `(Burst, Eco)`
-/// - foreground cold (`!is_background && thermal == None`) -> `(Burst, Balanced)`
+/// - otherwise (`None` / `Light`, foreground or background) -> `(Burst, Eco)` (aligned with
+///   resident `warmup` `init_perf = Eco`; real-device `v6-prof-run-1` showed `DiT Eco` matches or
+///   beats `Balanced` latency while saving ~31% energy and eliminating foreground `RunOptions` overrides)
 pub fn select_stage_perf_hints_with_env(
-    is_background: bool,
+    _is_background: bool,
     thermal: ThermalLevel,
     env_global: Option<&str>,
     env_flow: Option<&str>,
@@ -501,10 +532,8 @@ pub fn select_stage_perf_hints_with_env(
                 (PerfHint::Balanced, PerfHint::Eco)
             } else if thermal == ThermalLevel::Moderate {
                 (PerfHint::Sustained, PerfHint::Eco)
-            } else if is_background || thermal == ThermalLevel::Light {
-                (PerfHint::Burst, PerfHint::Eco)
             } else {
-                (PerfHint::Burst, PerfHint::Balanced)
+                (PerfHint::Burst, PerfHint::Eco)
             }
         }
     };
@@ -668,6 +697,7 @@ pub struct Flash {
     catalog: BTreeMap<String, Spec>,
     expected_recurrent: Option<ExpectedRecurrent>,
     perf: AtomicU8,
+    subgraph_init_perf: BTreeMap<String, PerfHint>,
     graphs: Mutex<GraphsState>,
 }
 
@@ -685,7 +715,14 @@ impl Flash {
         cfg.verify_against_assets(assets)?;
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
         let fallback = bundle_fallback_specs(cfg)?;
-        Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())), Some(&fallback))
+        let init_perf = bundle_init_perf_overrides(cfg);
+        Ok(Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())), Some(&fallback))?
+            .with_subgraph_init_perf(init_perf))
+    }
+    /// Attach per-subgraph initial `PerfHint` overrides consumed during `activate_npu()`.
+    pub(crate) fn with_subgraph_init_perf(mut self, overrides: BTreeMap<String, PerfHint>) -> Self {
+        self.subgraph_init_perf = overrides;
+        self
     }
     pub fn instance_id(&self) -> u64 { self.instance_id }
     pub fn perf_hint(&self) -> PerfHint { perf_from_u8(self.perf.load(Ordering::Acquire)) }
@@ -776,7 +813,7 @@ impl Flash {
             };
             catalog.insert(id.to_string(), spec);
         }
-        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf: AtomicU8::new(perf_to_u8(perf)), graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
+        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf: AtomicU8::new(perf_to_u8(perf)), subgraph_init_perf: BTreeMap::new(), graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
     }
 
     fn active_graphs(&self) -> Result<Option<Arc<BTreeMap<String, Graph>>>, TtsError> {
@@ -1132,7 +1169,8 @@ impl LoadedModel for Flash {
                 let pfs = if parsed_in.len() == 1 { parse_stateless_pfs(s, has_pf16, has_v8)? } else { Vec::new() };
                 (parsed_in, Some(parsed_out), pfs, None, None, eff_pf)
             };
-            let handle = self.backend.open_subgraph(name, &dir, fp, self.perf_hint())?;
+            let init_perf = self.subgraph_init_perf.get(name).copied().unwrap_or_else(|| self.perf_hint());
+            let handle = self.backend.open_subgraph(name, &dir, fp, init_perf)?;
             graphs.insert(name.clone(), Graph { inputs, output, pfs, recurrent, kv_pair, effective_prefill, handle });
         }
         let built = Arc::new(graphs);
