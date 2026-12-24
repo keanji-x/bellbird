@@ -1,10 +1,11 @@
-import 'dart:math' as math;
-
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/design/morandi_palettes.dart';
+import '../../core/design/player_symbol.dart';
 import '../../core/l10n/app_strings.dart';
+import 'braun_dot_matrix_wave.dart';
+import 'braun_tactile_controls.dart';
 import 'infinity_fm_view_state.dart';
 import 'lyrics_notebook.dart';
 import 'music_radio_models.dart';
@@ -12,174 +13,180 @@ import 'music_radio_models.dart';
 export 'infinity_fm_controls.dart';
 export 'infinity_fm_view_state.dart';
 
-/// Main Infinity FM stage: geometric Braun fine-line waveform, tabular timecode,
-/// concise music theory line, optional lyric preview, and clean single-line
-/// playback / 3-step generation status (zero clutter dots, zero mode toggles).
+/// Main Infinity FM stage (Wave 3):
+/// - Low-power Braun SK 4 / T3 perforated dot-matrix waveform (30 fps, scrubbable)
+/// - Tabular timecode readout with adjacent `♡ / ♥` favorite button (`48×48dp`)
+/// - Main-stage linear FM tuning dial (`88.0 — 108.0 MHz`, haptic snap)
+/// - Quiet resume prompt, lyric preview, and clean 3-step generation status.
 class InfinityFmCanvas extends StatefulWidget {
   const InfinityFmCanvas({
     super.key,
     required this.palette,
     required this.viewState,
     required this.onOpenTune,
+    required this.onFavorite,
+    this.onSeekMs,
+    this.onSelectStation,
   });
 
   final MorandiPalette palette;
   final InfinityFmViewState viewState;
   final VoidCallback onOpenTune;
+  final VoidCallback onFavorite;
+  final ValueChanged<int>? onSeekMs;
+  final ValueChanged<FmStation>? onSelectStation;
 
   @override
   State<InfinityFmCanvas> createState() => _InfinityFmCanvasState();
 }
 
-class _InfinityFmCanvasState extends State<InfinityFmCanvas>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _phaseCtrl;
+class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
+  int? _scrubPreviewMs;
 
   InfinityFmViewState get _vs => widget.viewState;
-
-  @override
-  void initState() {
-    super.initState();
-    _phaseCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 2400),
-    );
-  }
-
-  bool get _shouldAnimate =>
-      _vs.state == MusicPlaybackState.playing ||
-      _vs.state == MusicPlaybackState.generating;
-
-  void _syncTicker(bool animationsDisabled) {
-    if (_shouldAnimate && !animationsDisabled) {
-      if (!_phaseCtrl.isAnimating) {
-        _phaseCtrl.repeat();
-      }
-    } else if (_phaseCtrl.isAnimating) {
-      _phaseCtrl.stop();
-    }
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncTicker(MediaQuery.disableAnimationsOf(context));
-  }
-
-  @override
-  void didUpdateWidget(InfinityFmCanvas oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    _syncTicker(MediaQuery.disableAnimationsOf(context));
-  }
-
-  @override
-  void dispose() {
-    _phaseCtrl.dispose();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
-    final hasRealDuration = _vs.playingFavoriteId != null && _vs.durationMs > 0;
-    final totalMs = hasRealDuration ? _vs.durationMs : 0;
+    final hasResume =
+        _vs.state == MusicPlaybackState.idle && _vs.resumeCandidate != null;
+    final hasRealDuration =
+        (_vs.playingFavoriteId != null || hasResume) && _vs.durationMs > 0;
     final waveTotalMs = _vs.durationMs > 0
         ? _vs.durationMs
-        : (_vs.tune.effectiveDurationSecs * 1000).round();
-    final posMs = waveTotalMs > 0 ? _vs.positionMs.clamp(0, waveTotalMs) : 0;
+        : (_vs.seekableMs > 0
+              ? _vs.seekableMs
+              : (_vs.tune.effectiveDurationSecs * 1000).round());
+    final displayPosMs = _scrubPreviewMs ?? _vs.positionMs;
+    final posMs = waveTotalMs > 0 ? displayPosMs.clamp(0, waveTotalMs) : 0;
     final progress = waveTotalMs > 0
         ? (posMs / waveTotalMs).clamp(0.0, 1.0)
         : 0.0;
+    final bufferedProgress = waveTotalMs > 0
+        ? (_vs.seekableMs / waveTotalMs).clamp(0.0, 1.0)
+        : 0.0;
+    final isRollingActive =
+        _vs.rollingContinuation &&
+        _vs.playingFavoriteId == null &&
+        !hasResume &&
+        (_vs.state == MusicPlaybackState.playing ||
+            _vs.state == MusicPlaybackState.paused);
     final timecodeLabel = hasRealDuration
-        ? '${formatRadioTimecode(posMs)} / ${formatRadioTimecode(totalMs)}'
-        : formatRadioTimecode(posMs);
+        ? '${formatRadioTimecode(posMs)} / ${formatRadioTimecode(_vs.durationMs)}'
+        : (isRollingActive
+              ? '${formatRadioTimecode(posMs)} ∞'
+              : formatRadioTimecode(posMs));
     final effectiveLyrics = _vs.tune.effectiveLyrics;
-    final showLyrics = effectiveLyrics.isNotEmpty;
-    final metaText =
-        '${_vs.tune.effectiveBpm} BPM · ${_vs.tune.effectiveKeyscale}'
-        '${_vs.segmentsPlayed > 0 && _vs.playingFavoriteId == null ? ' · ${s.radioTotalSegments(_vs.segmentsPlayed)}' : ''}';
+    final showLyrics = effectiveLyrics.isNotEmpty && !hasResume;
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = constraints.maxHeight < 260;
-        final waveHeight = compact ? 84.0 : 124.0;
+        final compact = constraints.maxHeight < 290;
+        final waveHeight = compact ? 84.0 : 120.0;
         return Center(
           key: const Key('music_canvas_slot'),
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                // Geometric Braun fine-line waveform
-                RepaintBoundary(
-                  child: AnimatedBuilder(
-                    animation: _phaseCtrl,
-                    builder: (context, _) => SizedBox(
-                      width: double.infinity,
-                      height: waveHeight,
-                      child: CustomPaint(
-                        painter: _BraunWaveformPainter(
-                          palette: pal,
-                          phase: _phaseCtrl.value,
-                          amplitude: _vs.amplitude,
-                          progress: progress,
-                          state: _vs.state,
-                          bufferedNext: _vs.bufferedNext,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                SizedBox(height: compact ? 14 : 22),
-                // Tabular timecode readout (never exposes hardcoded 00:28 total on live radio)
-                Text(
-                  timecodeLabel,
-                  key: const Key('music_timecode_text'),
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: pal.ink,
-                    fontSize: compact ? 22 : 28,
-                    fontWeight: FontWeight.w400,
-                    letterSpacing: 1.2,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                ),
-                const SizedBox(height: 6),
-                // Concise musical metadata (tappable to tune, >=48dp target)
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    widget.onOpenTune();
+                BraunDotMatrixWave(
+                  palette: pal,
+                  state: _vs.state,
+                  progress: progress,
+                  bufferedProgress: bufferedProgress,
+                  amplitude: _vs.amplitude,
+                  peaks: _vs.waveformPeaks,
+                  seekableMs: _vs.seekableMs,
+                  durationMs: waveTotalMs,
+                  height: waveHeight,
+                  onScrubPreviewMs: (ms) {
+                    if (mounted && _scrubPreviewMs != ms) {
+                      setState(() => _scrubPreviewMs = ms);
+                    }
                   },
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(
-                      minWidth: 48,
-                      minHeight: 48,
-                    ),
-                    child: Center(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                  onSeekMs: widget.onSeekMs,
+                ),
+                SizedBox(height: compact ? 10 : 18),
+                // Tabular timecode + adjacent 48×48dp favorite heart
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    // Optical balance spacer matching the heart button width
+                    const SizedBox(width: 48),
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
                         child: Text(
-                          metaText,
-                          key: const Key('music_meta_text'),
+                          timecodeLabel,
+                          key: const Key('music_timecode_text'),
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
                           style: TextStyle(
-                            color: pal.inkSecondary.withValues(alpha: 0.86),
-                            fontSize: 12.5,
-                            letterSpacing: 0.35,
+                            color: _scrubPreviewMs != null
+                                ? pal.accent
+                                : pal.ink,
+                            fontSize: compact ? 22 : 28,
+                            fontWeight: FontWeight.w400,
+                            letterSpacing: 1.2,
                             fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                         ),
                       ),
                     ),
+                    Semantics(
+                      button: true,
+                      enabled: !_vs.savingFavorite,
+                      label: s.radioFavoriteTooltip,
+                      child: Tooltip(
+                        message: s.radioFavoriteTooltip,
+                        child: InkWell(
+                          key: const Key('music_favorite_btn'),
+                          borderRadius: BorderRadius.circular(24),
+                          onTap: _vs.savingFavorite
+                              ? null
+                              : () {
+                                  HapticFeedback.heavyImpact();
+                                  widget.onFavorite();
+                                },
+                          child: SizedBox(
+                            width: 48,
+                            height: 48,
+                            child: Center(
+                              child: PlayerIcon(
+                                _vs.isFavorited
+                                    ? PlayerSymbol.heartFilled
+                                    : PlayerSymbol.heart,
+                                size: 21,
+                                color: _vs.isFavorited
+                                    ? pal.accent
+                                    : pal.ink.withValues(alpha: 0.72),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                SizedBox(height: compact ? 6 : 12),
+                // Main-stage Braun FM linear tuning dial (88.0 — 108.0 MHz)
+                ConstrainedBox(
+                  key: const Key('music_main_fm_dial'),
+                  constraints: const BoxConstraints(maxWidth: 312),
+                  child: BraunFmRuler(
+                    accent: pal.accent,
+                    frequencyMhz: _vs.station.frequencyMhz,
+                    stations: _vs.stations,
+                    activeStationId: _vs.station.id,
+                    onSelectStation: widget.onSelectStation,
+                    height: 46,
                   ),
                 ),
                 if (showLyrics && !compact) ...[
+                  const SizedBox(height: 6),
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
@@ -189,7 +196,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(
                         minWidth: 48,
-                        minHeight: 48,
+                        minHeight: 44,
                         maxWidth: 280,
                       ),
                       child: Center(
@@ -200,7 +207,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                           overflow: TextOverflow.ellipsis,
                           textAlign: TextAlign.center,
                           style: TextStyle(
-                            color: pal.inkSecondary.withValues(alpha: 0.68),
+                            color: pal.inkSecondary.withValues(alpha: 0.72),
                             fontSize: 12.5,
                             height: 1.5,
                             fontStyle: FontStyle.italic,
@@ -210,18 +217,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                     ),
                   ),
                 ],
-                SizedBox(height: compact ? 14 : 22),
-                // Thin architectural hairline above status band
-                SizedBox(
-                  width: 44,
-                  child: Divider(
-                    height: 1,
-                    thickness: 0.8,
-                    color: pal.ink.withValues(alpha: 0.16),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                _buildStatusBand(s, pal),
+                SizedBox(height: compact ? 8 : 14),
+                _buildStatusBand(s, pal, hasResume: hasResume),
               ],
             ),
           ),
@@ -230,7 +227,11 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
     );
   }
 
-  Widget _buildStatusBand(AppStrings s, MorandiPalette pal) {
+  Widget _buildStatusBand(
+    AppStrings s,
+    MorandiPalette pal, {
+    required bool hasResume,
+  }) {
     if (_vs.savedBannerActive) {
       return Semantics(
         liveRegion: true,
@@ -297,7 +298,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
             : _vs.thermalLevel == 'severe'
             ? s.radioThermalSevereHint
             : null;
-        final isThermalDegraded = thermalHint != null && _vs.playingFavoriteId == null;
+        final isThermalDegraded =
+            thermalHint != null && _vs.playingFavoriteId == null;
         final bufferedSecs = (_vs.bufferedMs > 0
                 ? _vs.bufferedMs / 1000
                 : _vs.tune.effectiveDurationSecs)
@@ -309,9 +311,9 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
             : _vs.bufferedNext
             ? (_vs.rollingContinuation
                   ? s.radioStatusRollingBuffered(bufferedSecs)
-                  : s.radioStatusPlayingBuffered(bufferedSecs))
+                  : s.radioUpNextReady)
             : (_vs.rollingContinuation
-                  ? s.radioStatusRollingPreparing
+                  ? s.radioRollingActiveHint
                   : s.radioStatusPlayingPreparing);
         return Semantics(
           liveRegion: true,
@@ -328,7 +330,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                   ? const Color(0xFFF3C99F)
                   : _vs.bufferedNext
                   ? pal.accent.withValues(alpha: 0.94)
-                  : pal.inkSecondary.withValues(alpha: 0.90),
+                  : pal.inkSecondary.withValues(alpha: 0.88),
               fontSize: 12.5,
               fontWeight: _vs.bufferedNext && !isThermalDegraded
                   ? FontWeight.w500
@@ -357,13 +359,45 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
           textAlign: TextAlign.center,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: const Color(0xFFF3B6A5),
+          style: const TextStyle(
+            color: Color(0xFFF3B6A5),
             fontSize: 12.5,
             letterSpacing: 0.2,
           ),
         );
       case MusicPlaybackState.idle:
+        if (hasResume) {
+          return Column(
+            key: const Key('music_resume_hint'),
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                s.radioResumeLastHint,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: pal.ink.withValues(alpha: 0.90),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              if (_vs.recentTrackCount > 0) ...[
+                const SizedBox(height: 3),
+                Text(
+                  s.radioResumeCacheSubhint(_vs.recentTrackCount),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: pal.inkSecondary.withValues(alpha: 0.72),
+                    fontSize: 11.5,
+                  ),
+                ),
+              ],
+            ],
+          );
+        }
         return Text(
           s.radioStatusIdle,
           key: const Key('music_status_text'),
@@ -443,111 +477,4 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
       ),
     );
   }
-}
-
-class _BraunWaveformPainter extends CustomPainter {
-  const _BraunWaveformPainter({
-    required this.palette,
-    required this.phase,
-    required this.amplitude,
-    required this.progress,
-    required this.state,
-    required this.bufferedNext,
-  });
-
-  final MorandiPalette palette;
-  final double phase;
-  final double amplitude;
-  final double progress;
-  final MusicPlaybackState state;
-  final bool bufferedNext;
-
-  static const int _barCount = 31;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final centerY = size.height / 2;
-    final usableWidth = math.min(size.width, 300.0);
-    final startX = (size.width - usableWidth) / 2;
-    final step = usableWidth / (_barCount - 1);
-    final maxHalfH = size.height * 0.42;
-    final minHalfH = 2.6;
-
-    // Subtle baseline ruler
-    canvas.drawLine(
-      Offset(startX, centerY),
-      Offset(startX + usableWidth, centerY),
-      Paint()
-        ..color = palette.ink.withValues(alpha: 0.10)
-        ..strokeWidth = 0.9,
-    );
-
-    final activeAmp = switch (state) {
-      MusicPlaybackState.playing => 0.38 + amplitude.clamp(0.0, 1.0) * 0.62,
-      MusicPlaybackState.generating => 0.30,
-      MusicPlaybackState.paused => 0.22,
-      MusicPlaybackState.error => 0.14,
-      MusicPlaybackState.idle => 0.20,
-    };
-
-    final theta = phase * math.pi * 2;
-    final paint = Paint()
-      ..strokeWidth = 2.3
-      ..strokeCap = StrokeCap.round;
-
-    for (int i = 0; i < _barCount; i++) {
-      final norm = i / (_barCount - 1);
-      final x = startX + i * step;
-      // Bell envelope tapering cleanly at outer edges.
-      final distFromCenter = (norm - 0.5).abs() * 2.0;
-      final envelope = math.pow(1.0 - distFromCenter * 0.86, 1.35).toDouble();
-
-      // Deterministic multi-harmonic contour inspired by Dieter Rams acoustic grilles.
-      final harmonic = switch (state) {
-        MusicPlaybackState.playing =>
-          0.52 +
-              0.28 * math.sin(norm * 13.0 - theta * 2.0) +
-              0.20 * math.cos(norm * 23.0 + theta * 1.0),
-        MusicPlaybackState.generating =>
-          0.35 +
-              0.45 * math.pow(math.sin(norm * math.pi * 2.0 - theta), 2.0),
-        _ =>
-          0.42 +
-              0.26 * math.sin(norm * 11.0 + 0.6) +
-              0.14 * math.cos(norm * 19.0 - 0.4),
-      };
-
-      final halfH =
-          (minHalfH + (maxHalfH - minHalfH) * envelope * activeAmp * harmonic)
-              .clamp(minHalfH, maxHalfH);
-
-      final isPlayed =
-          state == MusicPlaybackState.playing ||
-              state == MusicPlaybackState.paused
-          ? norm <= progress
-          : false;
-      paint.color = isPlayed
-          ? palette.accent.withValues(alpha: 0.94)
-          : state == MusicPlaybackState.generating
-          ? palette.accent.withValues(alpha: 0.30 + 0.45 * harmonic)
-          : palette.ink.withValues(
-              alpha: bufferedNext ? 0.30 : 0.24,
-            );
-
-      canvas.drawLine(
-        Offset(x, centerY - halfH),
-        Offset(x, centerY + halfH),
-        paint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_BraunWaveformPainter oldDelegate) =>
-      oldDelegate.palette != palette ||
-      oldDelegate.phase != phase ||
-      oldDelegate.amplitude != amplitude ||
-      oldDelegate.progress != progress ||
-      oldDelegate.state != state ||
-      oldDelegate.bufferedNext != bufferedNext;
 }

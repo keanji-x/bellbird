@@ -51,6 +51,7 @@ internal class StreamingMusicSegment(
     private var error = false
     private var errorCode: String? = null
     private var cancelled = false
+    private var signalVersion = 0L
 
     val hasFirstChunk: Boolean
         get() = lock.withLock { totalAppended >= StereoCrossfadeMixer.FRAME_BYTES }
@@ -90,6 +91,7 @@ internal class StreamingMusicSegment(
             chunks.addLast(copy)
             available += aligned
             totalAppended += aligned.toLong()
+            signalVersion++
             notEmpty.signalAll()
             wasEmpty
         }
@@ -98,6 +100,7 @@ internal class StreamingMusicSegment(
     fun markEof() = lock.withLock {
         if (!eof && !cancelled && !error) {
             eof = true
+            signalVersion++
             notEmpty.signalAll()
         }
     }
@@ -106,6 +109,7 @@ internal class StreamingMusicSegment(
         if (!error && !cancelled) {
             error = true
             errorCode = code
+            signalVersion++
             notEmpty.signalAll()
         }
     }
@@ -115,7 +119,58 @@ internal class StreamingMusicSegment(
         chunks.clear()
         headOffset = 0
         available = 0
+        signalVersion++
         notEmpty.signalAll()
+    }
+
+    /** Wakes any playback thread waiting for new PCM (e.g. when a seek request or replay append arrives). */
+    fun wake() = lock.withLock {
+        signalVersion++
+        notEmpty.signalAll()
+    }
+
+    /** Monotonic version incremented on every append, EOF, error, cancel, or explicit [wake]. */
+    fun signalVersion(): Long = lock.withLock { signalVersion }
+
+    /**
+     * Blocks on the condition variable until [signalVersion] advances past [observedVersion],
+     * a terminal state (`cancelled`/`eof`/`error`) is reached, [shouldWake] becomes true,
+     * or [timeoutMs] elapses. Unlike [awaitSignal], ignores pre-existing queued bytes in
+     * [chunks] so replay loops reading from an external seek buffer never spin when caught up.
+     */
+    fun awaitVersionChange(
+        observedVersion: Long,
+        timeoutMs: Long,
+        shouldWake: () -> Boolean = { false },
+    ): Boolean {
+        if (timeoutMs <= 0L) return shouldWake()
+        return lock.withLock {
+            if (cancelled || eof || error || shouldWake() || signalVersion != observedVersion) {
+                return@withLock true
+            }
+            try {
+                notEmpty.await(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            cancelled || eof || error || shouldWake() || signalVersion != observedVersion
+        }
+    }
+
+    /** Waits up to [timeoutMs] for new PCM, EOF, error, cancel, or [shouldWake]. */
+    fun awaitSignal(timeoutMs: Long, shouldWake: () -> Boolean = { false }): Boolean {
+        if (timeoutMs <= 0L) return shouldWake()
+        return lock.withLock {
+            if (cancelled || eof || error || shouldWake() || available >= StereoCrossfadeMixer.FRAME_BYTES) {
+                return@withLock true
+            }
+            try {
+                notEmpty.await(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            cancelled || eof || error || shouldWake() || available >= StereoCrossfadeMixer.FRAME_BYTES
+        }
     }
 
     fun isEof(): Boolean = lock.withLock { eof }
@@ -219,6 +274,27 @@ internal data class BufferedLoopOutcome(
     val completedNaturally: Boolean = false,
 )
 
+/**
+ * Pure-JVM Android `AudioTrack.flush()` contract guard.
+ * Android explicitly documents `flush()` as a no-op unless paused or stopped, so
+ * flushing while playing must transition `pause -> flush -> play` to discard stale PCM.
+ */
+internal fun flushAudioTrackSafely(
+    isPlaying: () -> Boolean,
+    pause: () -> Unit,
+    flush: () -> Unit,
+    play: () -> Unit,
+) {
+    val wasPlaying = isPlaying()
+    if (wasPlaying) {
+        pause()
+    }
+    flush()
+    if (wasPlaying) {
+        play()
+    }
+}
+
 internal fun writeAllStreaming(
     data: ByteArray,
     start: Int,
@@ -256,6 +332,10 @@ internal fun runStreamingSegmentLoop(
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
     onProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onStartCrossfade: () -> Unit = {},
+    consumeSeekOffset: () -> Int? = { null },
+    hasPendingSeek: () -> Boolean = { false },
+    readSeekedAt: ((offset: Int, dst: ByteArray, maxLen: Int) -> Int)? = null,
+    onSeekFlush: () -> Unit = {},
 ): StreamingLoopOutcome {
     val alignedStep = (stepBytes / StereoCrossfadeMixer.FRAME_BYTES).coerceAtLeast(1) *
         StereoCrossfadeMixer.FRAME_BYTES
@@ -267,6 +347,7 @@ internal fun runStreamingSegmentLoop(
     var playedBytes = 0L
     var eofReached = false
     var streamErr: String? = null
+    var replayOffset = -1
 
     fun flushTailFront(maxBytes: Int): Boolean {
         val take = minOf(maxBytes, tailLen)
@@ -343,6 +424,62 @@ internal fun runStreamingSegmentLoop(
             }
         }
 
+        val seekTarget = consumeSeekOffset()
+        if (seekTarget != null && readSeekedAt != null) {
+            val aligned = (seekTarget.coerceAtLeast(0) / StereoCrossfadeMixer.FRAME_BYTES) *
+                StereoCrossfadeMixer.FRAME_BYTES
+            replayOffset = aligned
+            tailLen = 0
+            playedBytes = aligned.toLong()
+            onSeekFlush()
+            onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+            continue
+        }
+
+        if (replayOffset >= 0 && readSeekedAt != null) {
+            // Capture version BEFORE reading so any concurrent append/EOF/seek/cancel
+            // landing after a 0-byte read advances signalVersion and wakes immediately.
+            val observedVer = seg.signalVersion()
+            val n = readSeekedAt(replayOffset, readBuf, alignedStep)
+            if (n > 0) {
+                if (!writeAllStreaming(readBuf, 0, n, alignedStep, isCurrent, writeChunk)) {
+                    return StreamingLoopOutcome(null, 0, true, null)
+                }
+                replayOffset += n
+                playedBytes = replayOffset.toLong()
+                onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+                continue
+            }
+            // Read returned empty (caught up to buffer tail). On EOF, perform one final
+            // drain check so a tail chunk arriving simultaneously with markEof() is never dropped.
+            if (seg.isEof() || eofReached) {
+                val tailN = readSeekedAt(replayOffset, readBuf, alignedStep)
+                if (tailN > 0) {
+                    if (!writeAllStreaming(readBuf, 0, tailN, alignedStep, isCurrent, writeChunk)) {
+                        return StreamingLoopOutcome(null, 0, true, null)
+                    }
+                    replayOffset += tailN
+                    playedBytes = replayOffset.toLong()
+                    onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+                    continue
+                }
+                // Guaranteed drained up to buffer tail at EOF — exit replay cleanly.
+                eofReached = true
+                tailLen = 0
+                replayOffset = -1
+            } else if (seg.isCancelled()) {
+                break
+            } else if (seg.isError()) {
+                streamErr = seg.errorCode() ?: "MUSIC_READ_FAILED"
+                break
+            } else {
+                // Block on condition variable until new PCM, EOF, error, cancel, or seek
+                // advances signalVersion — never busy-spin even when seg still holds old chunks.
+                seg.awaitVersionChange(observedVer, 100L) { !isCurrent() || hasPendingSeek() }
+                continue
+            }
+        }
+
         if (!eofReached && alignedFade > 0 && tailLen < alignedFade) {
             when (val r = seg.pollOrStatus(tail, tailLen, alignedFade - tailLen)) {
                 is StreamingMusicSegment.PollResult.Data -> tailLen += r.bytes
@@ -375,7 +512,7 @@ internal fun runStreamingSegmentLoop(
                             return StreamingLoopOutcome(null, 0, true, null)
                         }
                     } else {
-                        val n = seg.readFrame(readBuf, 0, alignedStep) { !isCurrent() }
+                        val n = seg.readFrame(readBuf, 0, alignedStep) { !isCurrent() || hasPendingSeek() }
                         when {
                             n > 0 -> if (!appendToTail(readBuf, n)) {
                                 return StreamingLoopOutcome(null, 0, true, null)
@@ -385,7 +522,12 @@ internal fun runStreamingSegmentLoop(
                                 streamErr = seg.errorCode() ?: "MUSIC_READ_FAILED"
                                 break
                             }
-                            else -> break
+                            else -> {
+                                if (isCurrent() && hasPendingSeek()) {
+                                    continue
+                                }
+                                break
+                            }
                         }
                     }
                 }
@@ -435,6 +577,8 @@ internal fun runBufferedSegmentLoop(
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
     onProgress: (positionMs: Long) -> Unit,
     onStartCrossfade: () -> Unit = {},
+    consumeSeekOffset: () -> Int? = { null },
+    onSeekFlush: () -> Unit = {},
 ): BufferedLoopOutcome {
     var offset = startOffset
     val pcm = activeSeg.pcm
@@ -443,6 +587,17 @@ internal fun runBufferedSegmentLoop(
     while (offset < pcm.size && isCurrent()) {
         awaitIfPaused()
         if (!isCurrent()) break
+
+        val seekTarget = consumeSeekOffset()
+        if (seekTarget != null) {
+            val maxOffset = (pcm.size / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
+            val clamped = seekTarget.coerceIn(0, maxOffset)
+            offset = (clamped / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
+            onSeekFlush()
+            onProgress(bytesToDurationMs(offset.toLong()))
+            if (offset >= pcm.size) break
+            continue
+        }
 
         if (consumeCrossfade() || (pcm.size - offset <= fadeBytes && hasBufferedNext())) {
             val (candidate, pendingHandoff) = takeCrossfadeCandidate()

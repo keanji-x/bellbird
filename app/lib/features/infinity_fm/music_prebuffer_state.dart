@@ -125,6 +125,39 @@ class MusicPrebufferState {
     }
   }
 
+  /// Restores prebuffer identity, ready/in-flight state, and progress when
+  /// rebinding a rebuilt controller to a live `MusicSessionHost`.
+  void restoreFromSnapshot({
+    required String segmentId,
+    required bool bufferedNext,
+    required int bufferedMs,
+    required MusicGenStage stage,
+    required int current,
+    required int total,
+    String? forSegmentId,
+  }) {
+    final trimmed = segmentId.trim();
+    if (trimmed.isNotEmpty) {
+      _prebufferedSegmentId = trimmed;
+    }
+    if (forSegmentId != null && forSegmentId.isNotEmpty) {
+      _prebufferedForSegments.add(forSegmentId);
+    }
+    _bufferedNext = bufferedNext;
+    _bufferedMs = bufferedMs;
+    if (bufferedNext) {
+      _prebuffering = false;
+      resetPrebufferProgress();
+    } else if (trimmed.isNotEmpty) {
+      _prebuffering = true;
+      recordPrebufferProgress(
+        stage: stage,
+        current: current,
+        total: total,
+      );
+    }
+  }
+
   /// Records a ready prebuffer snapshot while paused during late-prebuffer wait.
   void absorbBufferedNext(int bufferedMs) {
     _bufferedNext = true;

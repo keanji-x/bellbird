@@ -3062,6 +3062,48 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Retry loading'**
   String get crashLoopRetryInit;
+
+  /// No description provided for @radioPrevTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Previous'**
+  String get radioPrevTooltip;
+
+  /// No description provided for @radioResumeLastHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Last heard · Tap to resume instantly'**
+  String get radioResumeLastHint;
+
+  /// No description provided for @radioResumeCacheSubhint.
+  ///
+  /// In en, this message translates to:
+  /// **'Cached {count} recent · Drag dot matrix to seek'**
+  String radioResumeCacheSubhint(int count);
+
+  /// No description provided for @radioRecentCacheEntry.
+  ///
+  /// In en, this message translates to:
+  /// **'Recent cache ({count} · tap to favorite)'**
+  String radioRecentCacheEntry(int count);
+
+  /// No description provided for @radioPromoteFavoriteTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Save to favorites'**
+  String get radioPromoteFavoriteTooltip;
+
+  /// No description provided for @radioRollingActiveHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Rolling motif · Extending session'**
+  String get radioRollingActiveHint;
+
+  /// No description provided for @radioUpNextReady.
+  ///
+  /// In en, this message translates to:
+  /// **'Next track ready'**
+  String get radioUpNextReady;
 }
 
 class _AppLocalizationsDelegate

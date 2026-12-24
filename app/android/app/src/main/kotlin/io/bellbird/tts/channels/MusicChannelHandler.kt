@@ -38,10 +38,11 @@ internal class MusicChannelHandler(
                 val segmentId = call.argument<String>("segmentId").orEmpty()
                 val presetId = call.argument<String>("presetId").orEmpty()
                 val seed = (call.argument<Number>("seed")?.toLong() ?: 0L)
+                val lyricId = call.argument<String>("lyricId")?.trim()?.takeIf { it.isNotEmpty() }
                 if (requestJson.isBlank()) {
                     result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
                 } else {
-                    when (musicPlayer.startSegment(requestJson, segmentId, presetId, seed)) {
+                    when (musicPlayer.startSegment(requestJson, segmentId, presetId, seed, lyricId = lyricId)) {
                         StartSegmentOutcome.STARTED -> result.success(mapOf("ok" to true, "code" to "OK"))
                         StartSegmentOutcome.RELOADING -> result.success(mapOf("ok" to false, "code" to "ENGINE_RELOADING"))
                         StartSegmentOutcome.FAILED -> result.success(mapOf("ok" to false, "code" to "START_FAILED"))
@@ -53,10 +54,11 @@ internal class MusicChannelHandler(
                 val segmentId = call.argument<String>("segmentId").orEmpty()
                 val presetId = call.argument<String>("presetId").orEmpty()
                 val seed = (call.argument<Number>("seed")?.toLong() ?: 0L)
+                val lyricId = call.argument<String>("lyricId")?.trim()?.takeIf { it.isNotEmpty() }
                 if (requestJson.isBlank()) {
                     result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
                 } else {
-                    musicPlayer.prebufferNext(requestJson, segmentId, presetId, seed)
+                    musicPlayer.prebufferNext(requestJson, segmentId, presetId, seed, lyricId = lyricId)
                     result.success(mapOf("ok" to true, "code" to "OK"))
                 }
             }
@@ -83,6 +85,69 @@ internal class MusicChannelHandler(
                 result.success(mapOf("ok" to true, "code" to "OK"))
             }
             "musicGetState" -> result.success(musicPlayer.getState())
+            "musicSeek" -> {
+                val positionMs = (call.argument<Number>("positionMs")?.toLong() ?: 0L).coerceAtLeast(0L)
+                val ok = musicPlayer.seekToMs(positionMs)
+                result.success(mapOf("ok" to ok, "code" to if (ok) "OK" else "UNAVAILABLE"))
+            }
+            "musicGetSessionHistory" -> {
+                executor.submitOrCancel(
+                    isDestroyed = activityDestroyed::get,
+                    onRejected = { result.success(emptyMap<String, Any?>()) },
+                ) {
+                    val history = musicPlayer.getSessionHistory()
+                    activity.runOnUiThread { result.success(history) }
+                }
+            }
+            "musicPlayCachedTrack" -> {
+                val id = call.argument<String>("id").orEmpty()
+                val startPositionMs = (call.argument<Number>("startPositionMs")?.toLong() ?: 0L).coerceAtLeast(0L)
+                val reservedGen = musicPlayer.reservePlaybackGeneration()
+                if (reservedGen <= 0L) {
+                    result.success(mapOf("ok" to false, "code" to "DESTROYED"))
+                } else {
+                    executor.submitOrCancel(
+                        isDestroyed = activityDestroyed::get,
+                        onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
+                    ) {
+                        val loaded = musicPlayer.loadCachedTrackPcm(id)
+                        val ok = loaded != null && musicPlayer.playPcmForGeneration(
+                            reservedGen = reservedGen,
+                            segmentId = loaded.first.id,
+                            pcm = loaded.second,
+                            presetId = loaded.first.presetId,
+                            seed = loaded.first.seed,
+                            startPositionMs = startPositionMs,
+                        )
+                        if (ok) {
+                            musicPlayer.touchCachedTrack(loaded.first.id)
+                        }
+                        activity.runOnUiThread {
+                            val code = when {
+                                loaded == null -> "NOT_FOUND"
+                                ok -> "OK"
+                                else -> "SUPERSEDED"
+                            }
+                            result.success(mapOf("ok" to ok, "code" to code))
+                        }
+                    }
+                }
+            }
+            "musicPromoteCachedToFavorite" -> {
+                val id = call.argument<String>("id").orEmpty()
+                executor.submitOrCancel(
+                    isDestroyed = activityDestroyed::get,
+                    onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
+                ) {
+                    val saved = musicPlayer.promoteCachedToFavorite(id)
+                    val payload = if (saved != null) {
+                        mapOf("ok" to true, "code" to "OK", "favorite" to saved.toMap())
+                    } else {
+                        mapOf("ok" to false, "code" to "NOT_FOUND")
+                    }
+                    activity.runOnUiThread { result.success(payload) }
+                }
+            }
             "musicSaveFavoriteWav" -> {
                 val title = call.argument<String>("title").orEmpty()
                 val presetId = call.argument<String>("presetId").orEmpty()
@@ -173,6 +238,7 @@ internal class MusicChannelHandler(
     }
 
     override fun onDestroy() {
-        musicPlayer.destroy()
+        // MusicSessionHost owns StereoMusicPlayer across Activity recreation.
+        // Only explicit model reload (ModelsChannelHandler) or TTS switch stops playback.
     }
 }

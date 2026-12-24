@@ -1621,4 +1621,29 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get crashLoopRetryInit => 'ลองเริ่มต้นใหม่';
+
+  @override
+  String get radioPrevTooltip => 'ก่อนหน้า';
+
+  @override
+  String get radioResumeLastHint => 'ฟังล่าสุด · แตะเพื่อเล่นต่อทันที';
+
+  @override
+  String radioResumeCacheSubhint(int count) {
+    return 'แคชล่าสุด $count เพลง · ลากจุดเพื่อเลื่อน';
+  }
+
+  @override
+  String radioRecentCacheEntry(int count) {
+    return 'แคชล่าสุด ($count เพลง · บันทึกเพิ่ม)';
+  }
+
+  @override
+  String get radioPromoteFavoriteTooltip => 'บันทึกเป็นรายการโปรด';
+
+  @override
+  String get radioRollingActiveHint => 'ทำนองต่อเนื่อง · กำลังต่อช่วงถัดไป';
+
+  @override
+  String get radioUpNextReady => 'เพลงถัดไปพร้อมแล้ว';
 }

@@ -167,8 +167,19 @@ class MusicContinuationState {
   }
 
   void onBeginContinuousPlay() {
+    _explicitlyStopped = false;
     _bufferingPaused = false;
     _continuousRadioActive = true;
+  }
+
+  /// Restores continuous radio state when a recreated controller rebinds to an
+  /// active (playing/paused/generating) process-level session host.
+  void onRestoreContinuousSession(String segmentId) {
+    _explicitlyStopped = false;
+    _continuousRadioActive = true;
+    if (segmentId.isNotEmpty) {
+      recordSegmentPlayed(segmentId);
+    }
   }
 
   void onPauseActivePlayback() {

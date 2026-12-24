@@ -14,7 +14,8 @@ import 'music_radio_models.dart';
 Future<void> showRadioStationLibrarySheet({
   required BuildContext context,
   required MorandiPalette palette,
-  required List<MusicFavorite> favorites,
+  List<MusicFavorite> favorites = const [],
+  List<MusicCachedTrack> recentTracks = const [],
   required List<LyricDraft> lyrics,
   List<FmStation> stations = FmStation.defaultStations,
   FmStationStore? stationStore,
@@ -22,12 +23,15 @@ Future<void> showRadioStationLibrarySheet({
   MusicPlaybackState playbackState = MusicPlaybackState.idle,
   Listenable? listenable,
   List<MusicFavorite> Function()? liveFavorites,
+  List<MusicCachedTrack> Function()? liveRecentTracks,
   List<LyricDraft> Function()? liveLyrics,
   List<FmStation> Function()? liveStations,
   String? Function()? livePlayingFavoriteId,
   MusicPlaybackState Function()? livePlaybackState,
   required ValueChanged<String> onPlayFavorite,
   required Future<bool> Function(String id) onDeleteFavorite,
+  ValueChanged<String>? onPlayCachedTrack,
+  Future<bool> Function(String id)? onPromoteCachedToFavorite,
   required ValueChanged<LyricDraft> onSelectLyric,
   required VoidCallback onSwitchToInstrumental,
   VoidCallback? onCreateLyric,
@@ -45,6 +49,7 @@ Future<void> showRadioStationLibrarySheet({
       final sheet = _RadioArchiveSheetContent(
         palette: palette,
         favorites: favorites,
+        recentTracks: recentTracks,
         lyrics: lyrics,
         stations: stations,
         stationStore: stationStore,
@@ -52,6 +57,7 @@ Future<void> showRadioStationLibrarySheet({
         playbackState: playbackState,
         listenable: listenable,
         liveFavorites: liveFavorites,
+        liveRecentTracks: liveRecentTracks,
         liveLyrics: liveLyrics,
         liveStations: liveStations,
         livePlayingFavoriteId: livePlayingFavoriteId,
@@ -60,6 +66,8 @@ Future<void> showRadioStationLibrarySheet({
         initialLyricFilterId: initialLyricFilterId,
         onPlayFavorite: onPlayFavorite,
         onDeleteFavorite: onDeleteFavorite,
+        onPlayCachedTrack: onPlayCachedTrack,
+        onPromoteCachedToFavorite: onPromoteCachedToFavorite,
         onSelectLyric: (d) {
           Navigator.of(ctx).pop();
           onSelectLyric(d);
@@ -87,6 +95,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   const _RadioArchiveSheetContent({
     required this.palette,
     required this.favorites,
+    this.recentTracks = const [],
     required this.lyrics,
     required this.stations,
     this.stationStore,
@@ -94,6 +103,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     required this.playbackState,
     this.listenable,
     this.liveFavorites,
+    this.liveRecentTracks,
     this.liveLyrics,
     this.liveStations,
     this.livePlayingFavoriteId,
@@ -102,6 +112,8 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     required this.initialLyricFilterId,
     required this.onPlayFavorite,
     required this.onDeleteFavorite,
+    this.onPlayCachedTrack,
+    this.onPromoteCachedToFavorite,
     required this.onSelectLyric,
     required this.onSwitchToInstrumental,
     this.onCreateLyric,
@@ -110,6 +122,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
 
   final MorandiPalette palette;
   final List<MusicFavorite> favorites;
+  final List<MusicCachedTrack> recentTracks;
   final List<LyricDraft> lyrics;
   final List<FmStation> stations;
   final FmStationStore? stationStore;
@@ -117,6 +130,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final MusicPlaybackState playbackState;
   final Listenable? listenable;
   final List<MusicFavorite> Function()? liveFavorites;
+  final List<MusicCachedTrack> Function()? liveRecentTracks;
   final List<LyricDraft> Function()? liveLyrics;
   final List<FmStation> Function()? liveStations;
   final String? Function()? livePlayingFavoriteId;
@@ -125,6 +139,8 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final String? initialLyricFilterId;
   final ValueChanged<String> onPlayFavorite;
   final Future<bool> Function(String id) onDeleteFavorite;
+  final ValueChanged<String>? onPlayCachedTrack;
+  final Future<bool> Function(String id)? onPromoteCachedToFavorite;
   final ValueChanged<LyricDraft> onSelectLyric;
   final VoidCallback onSwitchToInstrumental;
   final VoidCallback? onCreateLyric;
@@ -142,6 +158,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
   late String? _activeFavId;
   late MusicPlaybackState _favState;
   late String? _lyricFilterId;
+  bool _recentExpanded = false;
   String? _actionError;
 
   bool get _isLive => widget.listenable != null;
@@ -159,6 +176,9 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
 
   List<MusicFavorite> get _effectiveFavorites =>
       _isLive ? (widget.liveFavorites?.call() ?? widget.favorites) : _favorites;
+
+  List<MusicCachedTrack> get _effectiveRecentTracks =>
+      _isLive ? (widget.liveRecentTracks?.call() ?? widget.recentTracks) : widget.recentTracks;
 
   List<LyricDraft> get _effectiveLyrics => _isLive
       ? (widget.liveLyrics?.call() ?? widget.stationStore?.allLyrics ?? widget.lyrics)
@@ -396,6 +416,112 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             if (i > 0) Divider(height: 1, thickness: 0.7, color: hairline),
             _songRow(s, pal, visible[i], lyrics, stations, activeFavId, favState),
           ],
+        if (filter == null && _effectiveRecentTracks.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          Divider(height: 1, thickness: 0.8, color: hairline),
+          InkWell(
+            key: const Key('radio_recent_cache_toggle'),
+            onTap: () {
+              HapticFeedback.selectionClick();
+              setState(() => _recentExpanded = !_recentExpanded);
+            },
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        s.radioRecentCacheEntry(_effectiveRecentTracks.length),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(color: sheetMuted.withValues(alpha: 0.88), fontSize: 12.5),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Icon(
+                      _recentExpanded ? Icons.keyboard_arrow_down_rounded : Icons.chevron_right_rounded,
+                      size: 18,
+                      color: sheetMuted.withValues(alpha: 0.78),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (_recentExpanded)
+            for (final cached in _effectiveRecentTracks) ...[
+              Divider(height: 1, thickness: 0.6, color: hairline),
+              _recentTrackRow(s, pal, cached, stations),
+            ],
+        ],
+      ],
+    );
+  }
+
+  Widget _recentTrackRow(
+    AppStrings s,
+    MorandiPalette pal,
+    MusicCachedTrack track,
+    List<FmStation> stations,
+  ) {
+    final st = _stationFor(track.presetId, stations);
+    final sanitized = sanitizeFavoriteTitle(track.title);
+    final title = sanitized.isNotEmpty ? sanitized : (st?.displayName(s) ?? track.formattedDuration);
+    final meta = [
+      if (st != null) 'FM ${st.formattedFrequency}',
+      if (track.bpm != null && track.bpm! > 0) '${track.bpm} BPM',
+      track.formattedDuration,
+    ].join(' · ');
+    return Row(
+      children: [
+        Expanded(
+          child: InkWell(
+            key: Key('radio_recent_play_${track.id}'),
+            onTap: widget.onPlayCachedTrack == null
+                ? null
+                : () {
+                    HapticFeedback.selectionClick();
+                    widget.onPlayCachedTrack!(track.id);
+                  },
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 50),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+                child: Row(
+                  children: [
+                    Icon(Icons.play_arrow_rounded, size: 20, color: sheetMuted.withValues(alpha: 0.9)),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: sheetInk.withValues(alpha: 0.88), fontSize: 13.5)),
+                          Text(meta, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: sheetMuted.withValues(alpha: 0.78), fontSize: 11.5, fontFeatures: kTabularNums)),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        if (widget.onPromoteCachedToFavorite != null)
+          IconButton(
+            key: Key('radio_recent_promote_${track.id}'),
+            tooltip: s.radioPromoteFavoriteTooltip,
+            onPressed: () async {
+              HapticFeedback.heavyImpact();
+              final ok = await widget.onPromoteCachedToFavorite!(track.id);
+              if (!ok && mounted) {
+                setState(() => _actionError = s.radioStudioSaveFailed);
+              }
+            },
+            constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+            icon: PlayerIcon(PlayerSymbol.heart, size: 18, color: pal.accent),
+          ),
       ],
     );
   }

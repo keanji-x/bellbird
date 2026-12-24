@@ -493,5 +493,12 @@
   "benchmarkMusicResultExplainSlow": "สร้างเสียงเพลงสเตอริโอ 1 วินาทีใน {rtfText} วินาที เหมาะที่สุดสำหรับการสร้างแบบออฟไลน์ที่มีช่วงพักบัฟเฟอร์",
   "crashLoopRecoveryTitle": "การเริ่มต้นครั้งก่อนหยุดกะทันหัน ระบบหยุดการโหลดอัตโนมัติชั่วคราว",
   "crashLoopCopyReport": "เปิดรายงานวินิจฉัย",
-  "crashLoopRetryInit": "ลองเริ่มต้นใหม่"
+  "crashLoopRetryInit": "ลองเริ่มต้นใหม่",
+  "radioPrevTooltip": "ก่อนหน้า",
+  "radioResumeLastHint": "ฟังล่าสุด · แตะเพื่อเล่นต่อทันที",
+  "radioResumeCacheSubhint": "แคชล่าสุด {count} เพลง · ลากจุดเพื่อเลื่อน",
+  "radioRecentCacheEntry": "แคชล่าสุด ({count} เพลง · บันทึกเพิ่ม)",
+  "radioPromoteFavoriteTooltip": "บันทึกเป็นรายการโปรด",
+  "radioRollingActiveHint": "ทำนองต่อเนื่อง · กำลังต่อช่วงถัดไป",
+  "radioUpNextReady": "เพลงถัดไปพร้อมแล้ว"
 }

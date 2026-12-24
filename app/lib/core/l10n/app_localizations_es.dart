@@ -1637,4 +1637,29 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get crashLoopRetryInit => 'Reintentar carga';
+
+  @override
+  String get radioPrevTooltip => 'Anterior';
+
+  @override
+  String get radioResumeLastHint => 'Última escucha · Toca para reanudar';
+
+  @override
+  String radioResumeCacheSubhint(int count) {
+    return '$count recientes en caché · Arrastra para saltar';
+  }
+
+  @override
+  String radioRecentCacheEntry(int count) {
+    return 'Caché reciente ($count · guardar)';
+  }
+
+  @override
+  String get radioPromoteFavoriteTooltip => 'Guardar en favoritos';
+
+  @override
+  String get radioRollingActiveHint => 'Motivo continuo · Extendiendo sesión';
+
+  @override
+  String get radioUpNextReady => 'Siguiente lista';
 }

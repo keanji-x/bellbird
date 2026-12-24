@@ -781,4 +781,11 @@ class AppStrings {
   String get benchmarkMusicTierSmoothDesc => _l10n.benchmarkMusicTierSmoothDesc;
   String get benchmarkMusicTierMarginalDesc => _l10n.benchmarkMusicTierMarginalDesc;
   String get benchmarkMusicTierSlowDesc => _l10n.benchmarkMusicTierSlowDesc;
+  String get radioPrevTooltip => _l10n.radioPrevTooltip;
+  String get radioResumeLastHint => _l10n.radioResumeLastHint;
+  String radioResumeCacheSubhint(int count) => _l10n.radioResumeCacheSubhint(count);
+  String radioRecentCacheEntry(int count) => _l10n.radioRecentCacheEntry(count);
+  String get radioPromoteFavoriteTooltip => _l10n.radioPromoteFavoriteTooltip;
+  String get radioRollingActiveHint => _l10n.radioRollingActiveHint;
+  String get radioUpNextReady => _l10n.radioUpNextReady;
 }

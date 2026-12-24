@@ -166,6 +166,7 @@ internal class StreamProducerHandle(
     val initialPrebufferGen: Long? = null,
     val prebufferTask: PrebufferTaskState? = null,
     val isBackgroundInitial: Boolean = false,
+    val seekBuffer: SeekablePcmBuffer = SeekablePcmBuffer(),
 ) {
     private val livenessRef = AtomicReference(
         HandleLiveness(
