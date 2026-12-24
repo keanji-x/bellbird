@@ -511,10 +511,15 @@ class MusicPlaybackEvent {
     this.prebufferCancelled = false,
     this.prebufferSegmentId = '',
     this.bufferingPaused = false,
+    this.promotedBuffering = false,
     this.npuReleased = false,
     this.renderComplete = false,
     this.seekableMs = 0,
     this.waveformPeaks = const [],
+    this.rollingSessionId = '',
+    this.rollingAccumulatedMs = 0,
+    this.rollingSegmentIndex = 0,
+    this.hasRollingSnapshot = false,
     this.reason,
     this.error,
   });
@@ -542,10 +547,24 @@ class MusicPlaybackEvent {
   final bool prebufferCancelled;
   final String prebufferSegmentId;
   final bool bufferingPaused;
+  final bool promotedBuffering;
   final bool npuReleased;
   final bool renderComplete;
   final int seekableMs;
   final List<double> waveformPeaks;
+  final String rollingSessionId;
+  final int rollingAccumulatedMs;
+  final int rollingSegmentIndex;
+
+  /// True when the snapshot carried authoritative native rolling state
+  /// (`rollingSessionId` / `rollingAccumulatedMs` / `rollingSegmentIndex`).
+  final bool hasRollingSnapshot;
+
+  bool get hasAuthoritativeRolling =>
+      hasRollingSnapshot ||
+      rollingSessionId.isNotEmpty ||
+      rollingAccumulatedMs > 0 ||
+      rollingSegmentIndex > 0;
   final String? reason;
   final String? error;
 
@@ -611,6 +630,7 @@ class MusicPlaybackEvent {
       prebufferCancelled: map['prebufferCancelled'] == true,
       prebufferSegmentId: (map['prebufferSegmentId'] as String?)?.trim() ?? '',
       bufferingPaused: map['bufferingPaused'] == true,
+      promotedBuffering: map['promotedBuffering'] == true,
       npuReleased: map['npuReleased'] == true,
       renderComplete: map['renderComplete'] == true,
       seekableMs: parseInt(map['seekableMs']),
@@ -620,6 +640,13 @@ class MusicPlaybackEvent {
               .map((v) => v.isFinite ? v.toDouble().clamp(0.0, 1.0) : 0.0)
               .toList(growable: false)
           : const [],
+      rollingSessionId: (map['rollingSessionId'] as String?)?.trim() ?? '',
+      rollingAccumulatedMs: parseInt(map['rollingAccumulatedMs']),
+      rollingSegmentIndex: parseInt(map['rollingSegmentIndex']),
+      hasRollingSnapshot:
+          map.containsKey('rollingSessionId') ||
+          map.containsKey('rollingAccumulatedMs') ||
+          map.containsKey('rollingSegmentIndex'),
       reason: (map['reason'] as String?)?.trim(),
       error: error,
     );

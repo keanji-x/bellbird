@@ -27,6 +27,7 @@ class InfinityFmCanvas extends StatefulWidget {
     required this.onFavorite,
     this.onSeekMs,
     this.onSelectStation,
+    this.onSkip,
   });
 
   final MorandiPalette palette;
@@ -35,6 +36,7 @@ class InfinityFmCanvas extends StatefulWidget {
   final VoidCallback onFavorite;
   final ValueChanged<int>? onSeekMs;
   final ValueChanged<FmStation>? onSelectStation;
+  final VoidCallback? onSkip;
 
   @override
   State<InfinityFmCanvas> createState() => _InfinityFmCanvasState();
@@ -50,33 +52,52 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final hasResume =
-        _vs.state == MusicPlaybackState.idle && _vs.resumeCandidate != null;
+        _vs.state == MusicPlaybackState.idle &&
+        _vs.resumeCandidate != null &&
+        !_vs.waitingForLatePrebuffer;
     final hasRealDuration =
-        (_vs.playingFavoriteId != null || hasResume) && _vs.durationMs > 0;
+        (_vs.playingFavoriteId != null ||
+            _vs.playingCachedId != null ||
+            hasResume) &&
+        _vs.durationMs > 0;
     final waveTotalMs = _vs.durationMs > 0
         ? _vs.durationMs
         : (_vs.seekableMs > 0
               ? _vs.seekableMs
               : (_vs.tune.effectiveDurationSecs * 1000).round());
-    final displayPosMs = _scrubPreviewMs ?? _vs.positionMs;
-    final posMs = waveTotalMs > 0 ? displayPosMs.clamp(0, waveTotalMs) : 0;
+    final wavePosMs = _scrubPreviewMs ?? _vs.positionMs;
+    final posMs = waveTotalMs > 0 ? wavePosMs.clamp(0, waveTotalMs) : 0;
     final progress = waveTotalMs > 0
         ? (posMs / waveTotalMs).clamp(0.0, 1.0)
         : 0.0;
     final bufferedProgress = waveTotalMs > 0
         ? (_vs.seekableMs / waveTotalMs).clamp(0.0, 1.0)
         : 0.0;
+    final isRollingWaiting =
+        _vs.rollingContinuation &&
+        _vs.playingFavoriteId == null &&
+        _vs.playingCachedId == null &&
+        !hasResume &&
+        (_vs.waitingForLatePrebuffer || _vs.isPromotedBuffering);
     final isRollingActive =
         _vs.rollingContinuation &&
         _vs.playingFavoriteId == null &&
+        _vs.playingCachedId == null &&
         !hasResume &&
         (_vs.state == MusicPlaybackState.playing ||
-            _vs.state == MusicPlaybackState.paused);
-    final timecodeLabel = hasRealDuration
+            _vs.state == MusicPlaybackState.paused ||
+            isRollingWaiting);
+    final rollingTotalMs =
+        (_vs.rollingAccumulatedMs + _vs.positionMs).clamp(0, 35999000);
+    final timecodeLabel = _scrubPreviewMs != null
+        ? formatRadioTimecode(posMs)
+        : hasRealDuration
         ? '${formatRadioTimecode(posMs)} / ${formatRadioTimecode(_vs.durationMs)}'
         : (isRollingActive
-              ? '${formatRadioTimecode(posMs)} ∞'
+              ? '${formatRadioTimecode(rollingTotalMs)} ∞'
               : formatRadioTimecode(posMs));
+    final showRollingExtended =
+        isRollingActive && _vs.rollingSegmentCount > 1 && !hasResume;
     final effectiveLyrics = _vs.tune.effectiveLyrics;
     final showLyrics = effectiveLyrics.isNotEmpty && !hasResume;
 
@@ -218,7 +239,12 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                   ),
                 ],
                 SizedBox(height: compact ? 8 : 14),
-                _buildStatusBand(s, pal, hasResume: hasResume),
+                _buildStatusBand(
+                  s,
+                  pal,
+                  hasResume: hasResume,
+                  showRollingExtended: showRollingExtended,
+                ),
               ],
             ),
           ),
@@ -231,6 +257,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     AppStrings s,
     MorandiPalette pal, {
     required bool hasResume,
+    bool showRollingExtended = false,
   }) {
     if (_vs.savedBannerActive) {
       return Semantics(
@@ -300,47 +327,176 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             : null;
         final isThermalDegraded =
             thermalHint != null && _vs.playingFavoriteId == null;
+        final isRadioPlaying =
+            _vs.playingFavoriteId == null && _vs.playingCachedId == null;
         final bufferedSecs = (_vs.bufferedMs > 0
                 ? _vs.bufferedMs / 1000
                 : _vs.tune.effectiveDurationSecs)
             .round();
-        final text = _vs.playingFavoriteId != null
-            ? s.radioStatusPlayingFavorite
-            : isThermalDegraded
-            ? thermalHint
-            : _vs.bufferedNext
-            ? (_vs.rollingContinuation
-                  ? s.radioStatusRollingBuffered(bufferedSecs)
-                  : s.radioUpNextReady)
-            : (_vs.rollingContinuation
-                  ? s.radioRollingActiveHint
-                  : s.radioStatusPlayingPreparing);
-        return Semantics(
-          liveRegion: true,
-          child: Text(
-            text,
-            key: Key(
-              isThermalDegraded ? 'music_thermal_hint' : 'music_status_text',
+
+        Widget statusWidget;
+        if (_vs.playingFavoriteId != null) {
+          statusWidget = Semantics(
+            liveRegion: true,
+            child: Text(
+              s.radioStatusPlayingFavorite,
+              key: const Key('music_status_text'),
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary.withValues(alpha: 0.88),
+                fontSize: 12.5,
+                letterSpacing: 0.25,
+              ),
             ),
-            textAlign: TextAlign.center,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: isThermalDegraded
-                  ? const Color(0xFFF3C99F)
-                  : _vs.bufferedNext
-                  ? pal.accent.withValues(alpha: 0.94)
-                  : pal.inkSecondary.withValues(alpha: 0.88),
-              fontSize: 12.5,
-              fontWeight: _vs.bufferedNext && !isThermalDegraded
-                  ? FontWeight.w500
-                  : FontWeight.w400,
-              letterSpacing: 0.25,
+          );
+        } else if (isThermalDegraded) {
+          statusWidget = Semantics(
+            liveRegion: true,
+            child: Text(
+              thermalHint,
+              key: const Key('music_thermal_hint'),
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Color(0xFFF3C99F),
+                fontSize: 12.5,
+                letterSpacing: 0.25,
+              ),
             ),
-          ),
+          );
+        } else if (isRadioPlaying && _vs.bufferedNext) {
+          final readyLabel = _vs.rollingContinuation
+              ? s.radioRollingUpNextReadyTap(bufferedSecs)
+              : s.radioUpNextReadyTap;
+          statusWidget = Semantics(
+            button: true,
+            liveRegion: true,
+            label: readyLabel,
+            child: Material(
+              color: const Color(0x00000000),
+              child: InkWell(
+                key: const Key('music_up_next_ready_btn'),
+                borderRadius: BorderRadius.circular(24),
+                onTap: widget.onSkip == null
+                    ? null
+                    : () {
+                        HapticFeedback.selectionClick();
+                        widget.onSkip!();
+                      },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minHeight: 48,
+                    minWidth: 48,
+                    maxWidth: 300,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Center(
+                      widthFactor: 1.0,
+                      child: Text(
+                        readyLabel,
+                        key: const Key('music_status_text'),
+                        textAlign: TextAlign.center,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: pal.accent.withValues(alpha: 0.94),
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 0.25,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        } else if (isRadioPlaying && _vs.prebuffering) {
+          final pct = _vs.prebufferStageTotal > 0
+              ? ((_vs.prebufferStageCurrent * 100) ~/ _vs.prebufferStageTotal)
+                    .clamp(1, 99)
+              : null;
+          final stageText = switch (_vs.prebufferStage) {
+            MusicGenStage.encodingText ||
+            MusicGenStage.composingLm => s.radioStageArrange,
+            MusicGenStage.renderingFlow => s.radioStageRender,
+            MusicGenStage.decodingAudio => s.radioStageDecode,
+            MusicGenStage.none || MusicGenStage.done => null,
+          };
+          final label = pct != null
+              ? s.radioUpNextPreparingPct(pct)
+              : stageText != null
+              ? s.radioUpNextPreparingStage(stageText)
+              : (_vs.rollingContinuation
+                    ? s.radioRollingActiveHint
+                    : s.radioStatusPlayingPreparing);
+          statusWidget = Semantics(
+            liveRegion: true,
+            child: Text(
+              label,
+              key: const Key('music_up_next_preparing_text'),
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary.withValues(alpha: 0.88),
+                fontSize: 12.5,
+                letterSpacing: 0.25,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          );
+        } else {
+          final text = _vs.rollingContinuation
+              ? s.radioRollingActiveHint
+              : s.radioStatusPlayingPreparing;
+          statusWidget = Semantics(
+            liveRegion: true,
+            child: Text(
+              text,
+              key: const Key('music_status_text'),
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary.withValues(alpha: 0.88),
+                fontSize: 12.5,
+                letterSpacing: 0.25,
+              ),
+            ),
+          );
+        }
+
+        if (!showRollingExtended) return statusWidget;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              s.radioRollingExtendedCount(_vs.rollingSegmentCount),
+              key: const Key('music_rolling_extended_text'),
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary.withValues(alpha: 0.72),
+                fontSize: 11.5,
+                letterSpacing: 0.2,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            const SizedBox(height: 2),
+            statusWidget,
+          ],
         );
       case MusicPlaybackState.paused:
-        return Text(
+        final pausedWidget = Text(
           s.radioStatusPaused,
           key: const Key('music_status_text'),
           textAlign: TextAlign.center,
@@ -351,6 +507,27 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             fontSize: 12.5,
             letterSpacing: 0.25,
           ),
+        );
+        if (!showRollingExtended) return pausedWidget;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              s.radioRollingExtendedCount(_vs.rollingSegmentCount),
+              key: const Key('music_rolling_extended_text'),
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary.withValues(alpha: 0.70),
+                fontSize: 11.5,
+                letterSpacing: 0.2,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+            const SizedBox(height: 2),
+            pausedWidget,
+          ],
         );
       case MusicPlaybackState.error:
         return Text(

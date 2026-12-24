@@ -1584,4 +1584,27 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioUpNextReady => '下一首已就绪';
+
+  @override
+  String radioRollingExtendedCount(int count) {
+    return '已无缝延展 $count 段';
+  }
+
+  @override
+  String radioUpNextPreparingPct(int pct) {
+    return '正在编曲下一首 · $pct%';
+  }
+
+  @override
+  String radioUpNextPreparingStage(String stage) {
+    return '正在编曲下一首 · $stage';
+  }
+
+  @override
+  String get radioUpNextReadyTap => '下一首已就绪 · 轻触切入 ›';
+
+  @override
+  String radioRollingUpNextReadyTap(int bufferedSecs) {
+    return '下一段已就绪 +${bufferedSecs}s · 轻触切入 ›';
+  }
 }

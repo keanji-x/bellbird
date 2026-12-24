@@ -8,13 +8,33 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** Pure JVM DSP: 2-second equal-power crossfade for 48 kHz stereo PCM16 LE. */
+/** Pure JVM DSP: transition curves, silence gaps, and equal-power crossfade for 48 kHz stereo PCM16 LE. */
 internal object StereoCrossfadeMixer {
     const val SAMPLE_RATE = 48_000
     const val CHANNELS = 2
     const val FRAME_BYTES = 4
     const val DEFAULT_CROSSFADE_FRAMES = SAMPLE_RATE * 2
     const val DEFAULT_CROSSFADE_BYTES = DEFAULT_CROSSFADE_FRAMES * FRAME_BYTES
+
+    /** 1.2 s gentle cosine tail fade-out for album-style track endings. */
+    const val ALBUM_TAIL_FADE_FRAMES = (SAMPLE_RATE * 1.2).toInt()
+    const val ALBUM_TAIL_FADE_BYTES = ALBUM_TAIL_FADE_FRAMES * FRAME_BYTES
+
+    /** 0.6 s silent breathing gap between distinct radio tracks. */
+    const val ALBUM_GAP_FRAMES = (SAMPLE_RATE * 0.6).toInt()
+    const val ALBUM_GAP_BYTES = ALBUM_GAP_FRAMES * FRAME_BYTES
+
+    /** 0.15 s gentle cosine head fade-in for incoming radio tracks. */
+    const val ALBUM_HEAD_FADE_FRAMES = (SAMPLE_RATE * 0.15).toInt()
+    const val ALBUM_HEAD_FADE_BYTES = ALBUM_HEAD_FADE_FRAMES * FRAME_BYTES
+
+    /** 0.2 s short equal-power phase splice between rolling continuation segments. */
+    const val ROLLING_SPLICE_FRAMES = (SAMPLE_RATE * 0.2).toInt()
+    const val ROLLING_SPLICE_BYTES = ROLLING_SPLICE_FRAMES * FRAME_BYTES
+
+    /** 0.25 s crisp short crossfade for manual skip next actions. */
+    const val MANUAL_SKIP_FADE_FRAMES = (SAMPLE_RATE * 0.25).toInt()
+    const val MANUAL_SKIP_FADE_BYTES = MANUAL_SKIP_FADE_FRAMES * FRAME_BYTES
 
     /**
      * Blend the tail of [tailA] with the head of [headB] using equal-power `cos/sin` curves.
@@ -47,6 +67,82 @@ internal object StereoCrossfadeMixer {
         }
         return out
     }
+
+    /**
+     * Returns a frame-aligned copy of [pcm] with a quarter-wave cosine fade-out
+     * (`1.0 -> 0.0`) applied over the last [fadeFrames] frames (clamped if shorter).
+     * Never mutates [pcm].
+     */
+    fun applyCosineFadeOut(
+        pcm: ByteArray,
+        fadeFrames: Int = ALBUM_TAIL_FADE_FRAMES,
+    ): ByteArray {
+        val totalFrames = pcm.size / FRAME_BYTES
+        if (totalFrames <= 0) return ByteArray(0)
+        val out = pcm.copyOf(totalFrames * FRAME_BYTES)
+        val actualFade = fadeFrames.coerceIn(0, totalFrames)
+        if (actualFade <= 0) return out
+        val startFrame = totalFrames - actualFade
+        val denom = if (actualFade > 1) (actualFade - 1).toDouble() else 1.0
+        for (i in 0 until actualFade) {
+            val t = if (actualFade > 1) i.toDouble() / denom else 1.0
+            val gain = cos(t * (PI * 0.5))
+            val frameOff = (startFrame + i) * FRAME_BYTES
+            for (ch in 0 until CHANNELS) {
+                val off = frameOff + ch * 2
+                val sample = readLeShort(out, off).toDouble()
+                val scaled = Math.round(sample * gain).coerceIn(-32768L, 32767L).toInt()
+                writeLeShort(out, off, scaled)
+            }
+        }
+        return out
+    }
+
+    /**
+     * Returns a frame-aligned copy of [pcm] with a quarter-wave cosine fade-in
+     * (`0.0 -> 1.0`) applied over the first [fadeFrames] frames (clamped if shorter).
+     * Never mutates [pcm].
+     */
+    fun applyCosineFadeIn(
+        pcm: ByteArray,
+        fadeFrames: Int = ALBUM_HEAD_FADE_FRAMES,
+    ): ByteArray = applyCosineFadeInSlice(pcm, startFrame = 0, totalFadeFrames = fadeFrames)
+
+    /**
+     * Returns a frame-aligned copy of [pcm] with a continuous quarter-wave sine fade-in
+     * (`0.0 -> 1.0`) applied starting at global frame index [startFrame] out of
+     * [totalFadeFrames]. Never mutates [pcm] and never resets gain across chunk boundaries.
+     */
+    fun applyCosineFadeInSlice(
+        pcm: ByteArray,
+        startFrame: Int,
+        totalFadeFrames: Int = ALBUM_HEAD_FADE_FRAMES,
+    ): ByteArray {
+        val totalFrames = pcm.size / FRAME_BYTES
+        if (totalFrames <= 0) return ByteArray(0)
+        val out = pcm.copyOf(totalFrames * FRAME_BYTES)
+        if (totalFadeFrames <= 0 || startFrame >= totalFadeFrames) return out
+        val denom = if (totalFadeFrames > 1) (totalFadeFrames - 1).toDouble() else 1.0
+        val safeStart = startFrame.coerceAtLeast(0)
+        for (i in 0 until totalFrames) {
+            val globalFrame = safeStart + i
+            if (globalFrame >= totalFadeFrames) break
+            val t = if (totalFadeFrames > 1) globalFrame.toDouble() / denom else 0.0
+            val gain = sin(t * (PI * 0.5))
+            val frameOff = i * FRAME_BYTES
+            for (ch in 0 until CHANNELS) {
+                val off = frameOff + ch * 2
+                val sample = readLeShort(out, off).toDouble()
+                val scaled = Math.round(sample * gain).coerceIn(-32768L, 32767L).toInt()
+                writeLeShort(out, off, scaled)
+            }
+        }
+        return out
+    }
+
+    /** Returns [frames] of 48 kHz stereo PCM16 LE silence (strictly 4-byte frame aligned). */
+    fun silenceBytes(frames: Int = ALBUM_GAP_FRAMES): ByteArray =
+        ByteArray(frames.coerceAtLeast(0) * FRAME_BYTES)
 
     fun rmsAmplitude(pcm: ByteArray, offset: Int = 0, length: Int = pcm.size - offset): Double {
         val safeOff = offset.coerceIn(0, pcm.size)

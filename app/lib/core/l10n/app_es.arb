@@ -500,5 +500,10 @@
   "radioRecentCacheEntry": "Caché reciente ({count} · guardar)",
   "radioPromoteFavoriteTooltip": "Guardar en favoritos",
   "radioRollingActiveHint": "Motivo continuo · Extendiendo sesión",
-  "radioUpNextReady": "Siguiente lista"
+  "radioUpNextReady": "Siguiente lista",
+  "radioRollingExtendedCount": "Extendida · {count} segmentos",
+  "radioUpNextPreparingPct": "Preparando siguiente · {pct}%",
+  "radioUpNextPreparingStage": "Preparando siguiente · {stage}",
+  "radioUpNextReadyTap": "Siguiente lista · Toca para pasar ›",
+  "radioRollingUpNextReadyTap": "Siguiente parte +{bufferedSecs}s · Toca ›"
 }

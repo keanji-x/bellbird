@@ -122,6 +122,8 @@ class MusicRadioController extends ChangeNotifier {
   String? _errorMessage;
   String? _rollingSessionId;
   int _rollingSeq = 0;
+  int _rollingAccumulatedMs = 0;
+  int _rollingSegmentCount = 0;
   String _thermalLevel = 'normal';
   String? _lastWarmupKey;
   Timer? _warmupDebounceTimer;
@@ -185,6 +187,8 @@ class MusicRadioController extends ChangeNotifier {
   List<double> get waveformPeaks => _waveformPeaks;
   String? get errorMessage => _errorMessage;
   String? get rollingSessionId => _rollingSessionId;
+  int get rollingAccumulatedMs => _rollingAccumulatedMs;
+  int get rollingSegmentCount => _rollingSegmentCount;
   String get thermalLevel => _thermalLevel;
   double get prebufferTriggerRatio =>
       prebufferTriggerRatioForThermal(_thermalLevel);
@@ -337,17 +341,40 @@ class MusicRadioController extends ChangeNotifier {
     if (isFavorite) {
       _playingFavoriteId = activeSegId;
       _favoriteHasStartedPlaying = _state == MusicPlaybackState.playing;
+      _resetRollingCounters();
       _continuation.disableContinuousRadio();
       return;
     }
     if (isProbe) {
       _benchmarkSegmentId = activeSegId;
       _benchmarkRecorded = true;
+      _resetRollingCounters();
       _continuation.disableContinuousRadio();
       return;
     }
     if (activeSegId.isNotEmpty) {
-      _continuation.onRestoreContinuousSession(activeSegId);
+      final isPromotedWait =
+          snapshot.promotedBuffering &&
+          _state == MusicPlaybackState.generating;
+      _continuation.onRestoreContinuousSession(
+        activeSegId,
+        promotedBuffering: isPromotedWait,
+      );
+      if (snapshot.hasAuthoritativeRolling) {
+        if (snapshot.rollingSessionId.isNotEmpty) {
+          _rollingSessionId = snapshot.rollingSessionId;
+          _rollingAccumulatedMs = snapshot.rollingAccumulatedMs;
+          _rollingSegmentCount = snapshot.rollingSegmentIndex;
+          if (!_tune.rollingContinuation) {
+            _tune = _tune.copyWith(rollingContinuation: true);
+          }
+        } else {
+          _rollingSessionId = null;
+          _resetRollingCounters();
+        }
+      } else if (_tune.rollingContinuation && _rollingSegmentCount <= 0) {
+        _rollingSegmentCount = 1;
+      }
     }
   }
 
@@ -876,6 +903,7 @@ class MusicRadioController extends ChangeNotifier {
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     _playingCachedId = id;
+    _resetRollingCounters();
     _errorMessage = null;
     _continuation.clearExplicitlyStopped();
     if (resumeRadioAfter) {
@@ -958,10 +986,98 @@ class MusicRadioController extends ChangeNotifier {
     }
   }
 
-  /// Skips immediately via 2 s crossfade if prebuffered (non-rolling), else starts a fresh seed.
-  /// Always resets [_rollingSessionId] so a manual skip begins a new musical motif.
+  /// Dedicated handoff handler for the `Up Next` light chip (in BOTH radio
+  /// and Rolling continuation modes). Calls `musicCrossfadeToNext(automatic: false)`
+  /// and NEVER falls back to `_startNewSegment()` on `OK`, `ALREADY_TRANSITIONING`,
+  /// `NO_BUFFERED_NEXT`, or `NO_BUFFERED_SEGMENT` so tapping during an automatic
+  /// handoff window can never trigger a redundant NPU regeneration.
+  Future<void> handoffPrebufferedNext() =>
+      _performPrebufferHandoff(fallbackOnMissing: false);
+
+  Future<void> _performPrebufferHandoff({
+    required bool fallbackOnMissing,
+  }) async {
+    if (_disposed) return;
+    if (!_prebuffer.bufferedNext || _playingFavoriteId != null) {
+      return;
+    }
+    final targetPrebufId = _prebuffer.prebufferedSegmentId;
+    final gen = fallbackOnMissing ? _bumpOpGen() : _opGen;
+    if (fallbackOnMissing) {
+      _recordPreviousTrack(
+        _playingCachedId ?? (_segmentId.isNotEmpty ? _segmentId : null),
+      );
+      _clearBenchmarkTracking();
+      _resumeCandidate = null;
+      _resumePositionMs = 0;
+      _playingCachedId = null;
+      _loadingCachedTrackOpGen = null;
+      _continuation.onSkipNext();
+      _clearResumeAck();
+      _prebuffer.clearErrorRetries();
+      _prebuffer.cancelWait();
+      _prebuffer.setAwaitingStartSegmentId(targetPrebufId);
+      unawaited(loadSessionHistory(expectedGen: gen));
+    }
+    final res = await bridge.musicCrossfadeToNext(automatic: false);
+    if (_disposed ||
+        gen != _opGen ||
+        _prebuffer.prebufferedSegmentId != targetPrebufId) {
+      return;
+    }
+    if (res.ok || res.code == 'ALREADY_TRANSITIONING') {
+      if (!fallbackOnMissing) {
+        _recordPreviousTrack(
+          _playingCachedId ?? (_segmentId.isNotEmpty ? _segmentId : null),
+        );
+        _clearBenchmarkTracking();
+        _resumeCandidate = null;
+        _resumePositionMs = 0;
+        _playingCachedId = null;
+        _loadingCachedTrackOpGen = null;
+        _continuation.onSkipNext();
+        _clearResumeAck();
+        _prebuffer.clearErrorRetries();
+        _prebuffer.cancelWait();
+        _prebuffer.setAwaitingStartSegmentId(targetPrebufId);
+        unawaited(loadSessionHistory(expectedGen: _bumpOpGen()));
+      }
+      if (res.ok &&
+          _prebufferedSegmentMeta != null &&
+          _prebufferedSegmentMeta!.segmentId == targetPrebufId) {
+        _activeSegmentMeta = _prebufferedSegmentMeta;
+        _prebufferedSegmentMeta = null;
+      }
+      // Keep _prebuffer.prebufferedSegmentId until the native `playing` event arrives.
+      _prebuffer.markCrossfadeStarted();
+      _notify();
+      return;
+    }
+    if (!fallbackOnMissing) {
+      // Native already consumed/cleared the prebuffer (e.g. automatic transition
+      // window or cancellation): clear the stale chip and wait silently for
+      // native events without calling _startNewSegment() or rotating rolling ID.
+      _prebuffer.setAwaitingStartSegmentId(null);
+      _prebuffer.syncBufferedSnapshot(bufferedNext: false, bufferedMs: 0);
+      _notify();
+      return;
+    }
+    _prebuffer.setAwaitingStartSegmentId(null);
+    await _startNewSegment(gen, continueRolling: false);
+  }
+
+  /// Skips immediately via crossfade when prebuffered in non-rolling radio mode,
+  /// else resets rolling session and starts a fresh motif on NPU.
+  /// (Never restarts on `ALREADY_TRANSITIONING`; `Up Next` ready chip binds to
+  /// [handoffPrebufferedNext] so it never falls back to `_startNewSegment()`.)
   Future<void> skipNext() async {
     if (_disposed) return;
+    if (_prebuffer.bufferedNext &&
+        _playingFavoriteId == null &&
+        !_tune.rollingContinuation) {
+      await _performPrebufferHandoff(fallbackOnMissing: true);
+      return;
+    }
     _recordPreviousTrack(
       _playingCachedId ?? (_segmentId.isNotEmpty ? _segmentId : null),
     );
@@ -977,18 +1093,6 @@ class MusicRadioController extends ChangeNotifier {
     _prebuffer.cancelWait();
     _resetRollingSession();
     unawaited(loadSessionHistory(expectedGen: gen));
-    if (_prebuffer.bufferedNext &&
-        _playingFavoriteId == null &&
-        !_tune.rollingContinuation) {
-      final res = await bridge.musicCrossfadeToNext();
-      if (_disposed || gen != _opGen) return;
-      if (res.ok) {
-        // Keep _prebuffer.prebufferedSegmentId until the native `playing` event arrives.
-        _prebuffer.markCrossfadeStarted();
-        _notify();
-        return;
-      }
-    }
     await _startNewSegment(gen, continueRolling: false);
   }
 
@@ -1465,6 +1569,7 @@ class MusicRadioController extends ChangeNotifier {
     _continuation.onFavoriteStart();
     _playingFavoriteId = id;
     _playingCachedId = null;
+    _resetRollingCounters();
     _resumeCandidate = null;
     _resumePositionMs = 0;
     _favoriteHasStartedPlaying = false;
@@ -1538,14 +1643,37 @@ class MusicRadioController extends ChangeNotifier {
     _stageTotal = 0;
     _positionMs = 0;
     _lastObservedPosMs = 0;
+    _rollingSessionId = null;
+    _resetRollingCounters();
     _amplitude = 0.0;
     if (clearError) _errorMessage = null;
+  }
+
+  void _resetRollingCounters() {
+    _rollingAccumulatedMs = 0;
+    _rollingSegmentCount = 0;
   }
 
   void _resetRollingSession() {
     _rollingSessionId = _tune.rollingContinuation
         ? 'roll_${++_rollingSeq}'
         : null;
+    _resetRollingCounters();
+  }
+
+  bool get _isRollingRadioSession =>
+      _tune.rollingContinuation &&
+      _playingFavoriteId == null &&
+      _playingCachedId == null &&
+      _benchmarkSegmentId == null;
+
+  void _accumulateRollingSegment() {
+    if (!_isRollingRadioSession) return;
+    final prevSegMs = _lastObservedPosMs > 0 ? _lastObservedPosMs : _durationMs;
+    if (prevSegMs > 0) {
+      _rollingAccumulatedMs += prevSegMs;
+    }
+    _rollingSegmentCount = (_rollingSegmentCount <= 0 ? 1 : _rollingSegmentCount) + 1;
   }
 
   Future<void> _startNewSegment(
@@ -1557,9 +1685,24 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || gen != _opGen) return;
     final seed = _nextSeed++;
     final segId = generateSecureStudioId(isProbe ? 'probe_' : 'seg_');
-    if (!continueRolling || _rollingSessionId == null) _resetRollingSession();
-    final activeSid = _tune.rollingContinuation ? _rollingSessionId : null;
-    final shouldContinue = continueRolling && activeSid != null;
+    final continuingSameSession =
+        !isProbe &&
+        continueRolling &&
+        _tune.rollingContinuation &&
+        _rollingSessionId != null &&
+        _rollingSessionId!.isNotEmpty;
+    if (!continuingSameSession) {
+      _resetRollingSession();
+      if (!isProbe && _tune.rollingContinuation) {
+        _rollingSegmentCount = 1;
+      }
+    } else {
+      _accumulateRollingSegment();
+    }
+    final activeSid = (!isProbe && _tune.rollingContinuation)
+        ? _rollingSessionId
+        : null;
+    final shouldContinue = continuingSameSession && activeSid != null;
     final reqDuration = durationSecsOverride ?? _tune.effectiveDurationSecs;
     if (isProbe) {
       _benchmarkSegmentId = segId;
@@ -1592,6 +1735,7 @@ class MusicRadioController extends ChangeNotifier {
       bpm: _tune.effectiveBpm,
       lyricId:
           _tune.effectiveLyrics.trim().isNotEmpty ? _tune.activeLyricId : null,
+      rollingSessionId: activeSid,
     );
     _segmentId = segId;
     _prebuffer.setAwaitingStartSegmentId(segId);
@@ -1662,9 +1806,11 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     final isOneShot = event.remoteAction != null || event.prebufferCancelled;
+    var isStrictlyNewerEventSeq = false;
     if (!isOneShot && event.eventSeq > 0) {
       if (event.eventSeq <= _lastStateEventSeq) return;
       _lastStateEventSeq = event.eventSeq;
+      isStrictlyNewerEventSeq = true;
     }
     final forSession = isMusicEventForCurrentSession(
       incomingSegmentId: event.segmentId,
@@ -1675,6 +1821,9 @@ class MusicRadioController extends ChangeNotifier {
       currentSegmentId: _segmentId,
       prebufferedSegmentId: _prebuffer.prebufferedSegmentId,
       playingFavoriteId: _playingFavoriteId,
+      incomingRollingSessionId: event.rollingSessionId,
+      currentRollingSessionId: _rollingSessionId ?? '',
+      isStrictlyNewerEventSeq: isStrictlyNewerEventSeq,
     );
     if (!forSession) return;
     if (!isOneShot) {
@@ -2071,6 +2220,7 @@ class MusicRadioController extends ChangeNotifier {
 
     if (segmentChanged) {
       _recordPreviousTrack(_playingCachedId ?? _segmentId, nextId: event.segmentId);
+      final prevRollingSid = _activeSegmentMeta?.rollingSessionId;
       if (_playingCachedId != null && event.segmentId != _playingCachedId) {
         _playingCachedId = null;
       }
@@ -2079,9 +2229,62 @@ class MusicRadioController extends ChangeNotifier {
         _activeSegmentMeta = _prebufferedSegmentMeta;
         _prebufferedSegmentMeta = null;
       }
+      if (event.hasAuthoritativeRolling) {
+        // Native StereoMusicPlayer is the single source of truth — never double-count.
+        if (event.rollingSessionId.isNotEmpty) {
+          _rollingSessionId = event.rollingSessionId;
+          _rollingAccumulatedMs = event.rollingAccumulatedMs;
+          _rollingSegmentCount = event.rollingSegmentIndex;
+          if (!_tune.rollingContinuation &&
+              (event.rollingAccumulatedMs > 0 ||
+                  event.rollingSegmentIndex > 1)) {
+            _tune = _tune.copyWith(rollingContinuation: true);
+          }
+        } else {
+          _rollingSessionId = null;
+          _resetRollingCounters();
+        }
+      } else {
+        final nextRollingSid = _activeSegmentMeta?.rollingSessionId;
+        if (_isRollingRadioSession &&
+            prevRollingSid != null &&
+            prevRollingSid.isNotEmpty &&
+            prevRollingSid == nextRollingSid) {
+          _accumulateRollingSegment();
+        } else if (!_isRollingRadioSession ||
+            (prevRollingSid != nextRollingSid)) {
+          _resetRollingCounters();
+          if (_isRollingRadioSession &&
+              nextRollingSid != null &&
+              nextRollingSid.isNotEmpty) {
+            _rollingSegmentCount = 1;
+          }
+        }
+      }
       _prebuffer.onSegmentChanged(event.segmentId);
       _lastObservedPosMs = 0;
       unawaited(loadSessionHistory(expectedGen: _opGen));
+    } else if (event.hasAuthoritativeRolling &&
+        _playingFavoriteId == null &&
+        _playingCachedId == null &&
+        _benchmarkSegmentId == null) {
+      if (event.rollingSessionId.isNotEmpty) {
+        _rollingSessionId = event.rollingSessionId;
+        _rollingAccumulatedMs = event.rollingAccumulatedMs;
+        _rollingSegmentCount = event.rollingSegmentIndex;
+        if (!_tune.rollingContinuation &&
+            (event.rollingAccumulatedMs > 0 ||
+                event.rollingSegmentIndex > 1)) {
+          _tune = _tune.copyWith(rollingContinuation: true);
+        }
+      } else if ((event.state == MusicPlaybackState.idle &&
+              !_prebuffer.prebuffering &&
+              !_prebuffer.waitingForLatePrebuffer &&
+              !_continuation.isPromotedBuffering) ||
+          event.state == MusicPlaybackState.error) {
+        _rollingSessionId = null;
+        _resetRollingCounters();
+      }
     }
     if (confirmedStart) _prebuffer.cancelWait();
 
@@ -2090,6 +2293,7 @@ class MusicRadioController extends ChangeNotifier {
       incomingSegmentId: event.segmentId,
       segmentChanged: segmentChanged,
       eventBufferingPaused: event.bufferingPaused,
+      eventPromotedBuffering: event.promotedBuffering,
       eventNpuReleased: event.npuReleased,
       isPlayingFavorite: _playingFavoriteId != null,
     );
@@ -2239,6 +2443,7 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (res.code == 'ALREADY_PLAYING' ||
+        res.code == 'ALREADY_TRANSITIONING' ||
         _state == MusicPlaybackState.playing ||
         _state == MusicPlaybackState.generating ||
         !_prebuffer.waitingForLatePrebuffer) {
@@ -2271,6 +2476,10 @@ class MusicRadioController extends ChangeNotifier {
       nextSegmentId: nextSegId,
     );
     final prebufStation = _studio.stationById(_tune.presetId);
+    if (_tune.rollingContinuation && _rollingSessionId == null) {
+      _resetRollingSession();
+    }
+    final activeSid = _tune.rollingContinuation ? _rollingSessionId : null;
     _prebufferedSegmentMeta = _SegmentMetaSnapshot(
       segmentId: nextSegId,
       presetId: prebufStation.id,
@@ -2279,11 +2488,8 @@ class MusicRadioController extends ChangeNotifier {
       bpm: _tune.effectiveBpm,
       lyricId:
           _tune.effectiveLyrics.trim().isNotEmpty ? _tune.activeLyricId : null,
+      rollingSessionId: activeSid,
     );
-    if (_tune.rollingContinuation && _rollingSessionId == null) {
-      _resetRollingSession();
-    }
-    final activeSid = _tune.rollingContinuation ? _rollingSessionId : null;
     unawaited(
       bridge
           .musicPrebufferNext(
@@ -2348,6 +2554,7 @@ class _SegmentMetaSnapshot {
     required this.caption,
     required this.bpm,
     required this.lyricId,
+    this.rollingSessionId,
   });
 
   final String segmentId;
@@ -2356,6 +2563,7 @@ class _SegmentMetaSnapshot {
   final String caption;
   final int bpm;
   final String? lyricId;
+  final String? rollingSessionId;
 
   _SegmentMetaSnapshot clearLyricId() => _SegmentMetaSnapshot(
     segmentId: segmentId,
@@ -2364,5 +2572,6 @@ class _SegmentMetaSnapshot {
     caption: caption,
     bpm: bpm,
     lyricId: null,
+    rollingSessionId: rollingSessionId,
   );
 }

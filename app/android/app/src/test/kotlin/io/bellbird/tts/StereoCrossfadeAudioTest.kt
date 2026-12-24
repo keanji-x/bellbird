@@ -466,10 +466,23 @@ class StereoCrossfadeAudioTest {
         assertNull(outcome?.streamErrorCode)
         assertFalse(outcome?.writeFailed ?: true)
 
-        // End-of-stream crossfade into bufferedNext blends tail of A with head of B.
-        val segCf = StreamingMusicSegment("s2", "lofi", 2L, estimatedDurationMs = 2_000L)
+        // End-of-stream rolling splice into bufferedNext blends tail of A with head of B.
+        val segCf = StreamingMusicSegment(
+            "s2",
+            "lofi",
+            2L,
+            estimatedDurationMs = 2_000L,
+            rollingSessionId = "roll_test_1",
+        )
         val tailSrc = constantStereoPcm(20_000, 10_000, 10_000)
-        val nextSeg = BufferedMusicSegment("s3", "lofi", 3L, constantStereoPcm(20_000, -10_000, -10_000))
+        val nextSeg = BufferedMusicSegment(
+            "s3",
+            "lofi",
+            3L,
+            constantStereoPcm(20_000, -10_000, -10_000),
+            hasRollingReference = true,
+            rollingSessionId = "roll_test_1",
+        )
         segCf.append(tailSrc)
         segCf.markEof()
         val cfOut = ByteArrayOutputStream()
@@ -478,6 +491,7 @@ class StereoCrossfadeAudioTest {
             seg = segCf,
             stepBytes = 3_840,
             crossfadeBytes = 10_000 * 4,
+            rollingSpliceFrames = 10_000,
             isCurrent = { true },
             awaitIfPaused = {},
             consumeCrossfade = { false },

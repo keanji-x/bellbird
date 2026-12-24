@@ -22,8 +22,10 @@ class InfinityFmViewState {
     this.waveformPeaks = const [],
     this.bufferedNext = false,
     this.bufferedMs = 0,
+    this.prebuffering = false,
     this.amplitude = 0.0,
     this.playingFavoriteId,
+    this.playingCachedId,
     this.resumeCandidate,
     this.recentTrackCount = 0,
     this.savedBannerActive = false,
@@ -32,6 +34,8 @@ class InfinityFmViewState {
     this.errorMessage,
     this.thermalLevel = 'normal',
     this.rollingContinuation = false,
+    this.rollingAccumulatedMs = 0,
+    this.rollingSegmentCount = 0,
     this.isFavorited = false,
     this.savingFavorite = false,
   });
@@ -57,8 +61,10 @@ class InfinityFmViewState {
       waveformPeaks: controller.waveformPeaks,
       bufferedNext: controller.bufferedNext,
       bufferedMs: controller.bufferedMs,
+      prebuffering: controller.prebuffering,
       amplitude: controller.amplitude,
       playingFavoriteId: controller.playingFavoriteId,
+      playingCachedId: controller.playingCachedId,
       resumeCandidate: controller.resumeCandidate,
       recentTrackCount: controller.recentTracks.length,
       savedBannerActive: controller.savedBannerActive,
@@ -67,6 +73,8 @@ class InfinityFmViewState {
       errorMessage: controller.errorMessage,
       thermalLevel: controller.thermalLevel,
       rollingContinuation: controller.tune.rollingContinuation,
+      rollingAccumulatedMs: controller.rollingAccumulatedMs,
+      rollingSegmentCount: controller.rollingSegmentCount,
       isFavorited: controller.isCurrentSegmentFavorited,
       savingFavorite: controller.savingFavorite,
     );
@@ -90,8 +98,10 @@ class InfinityFmViewState {
   final List<double> waveformPeaks;
   final bool bufferedNext;
   final int bufferedMs;
+  final bool prebuffering;
   final double amplitude;
   final String? playingFavoriteId;
+  final String? playingCachedId;
   final MusicCachedTrack? resumeCandidate;
   final int recentTrackCount;
   final bool savedBannerActive;
@@ -100,6 +110,8 @@ class InfinityFmViewState {
   final String? errorMessage;
   final String thermalLevel;
   final bool rollingContinuation;
+  final int rollingAccumulatedMs;
+  final int rollingSegmentCount;
   final bool isFavorited;
   final bool savingFavorite;
 }

@@ -180,7 +180,9 @@ internal class StereoMusicPlayer(
         pushState(expectedPlaybackGen = handle.activePlayGen, forceServiceSync = true)
         if (!submitSafe(playExecutor) { launchTrackLoop(ActivePlayItem.Streaming(handle), handle.activePlayGen) }) {
             synchronized(stateLock) {
-                if (slotCoord.activeForegroundHandle === handle) {
+                if (genGuard.isPlaybackCurrent(handle.activePlayGen) &&
+                    slotCoord.activeForegroundHandle === handle
+                ) {
                     slotCoord.activeForegroundHandle = null
                 }
             }
@@ -334,7 +336,8 @@ internal class StereoMusicPlayer(
     ) {
         if (!task.claimCancellationEmit()) return
         val syncIdle = synchronized(stateLock) {
-            if (slotCoord.activePrebufferTask === task) {
+            val expectedGen = expectedGenOverride ?: task.playGen
+            if (genGuard.isPlaybackCurrent(expectedGen) && slotCoord.activePrebufferTask === task) {
                 slotCoord.activePrebufferHandle?.takeIf { !it.promotedToForeground }?.let {
                     it.seekBuffer.release()
                     it.cancel()
@@ -943,6 +946,7 @@ internal class StereoMusicPlayer(
             resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
         ).second
         val hasRollingRef = parseContinueRolling(requestJson)
+        val rollingSessionId = parseRollingSessionId(requestJson)
         val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
         val meta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
         val streamingSeg = StreamingMusicSegment(
@@ -951,6 +955,7 @@ internal class StereoMusicPlayer(
             seed = seed,
             estimatedDurationMs = initialEstimatedMs,
             hasRollingReference = hasRollingRef,
+            rollingSessionId = rollingSessionId,
         )
         val fgHandle: StreamProducerHandle
         synchronized(stateLock) {
@@ -969,9 +974,12 @@ internal class StereoMusicPlayer(
             cancelAllHandlesLocked()
             slotCoord.clearPrebufferLocked()
             slotCoord.bufferingPaused = false
+            slotCoord.promotedBuffering = false
             slotCoord.launchingBufferedNext = false
             slotCoord.npuReleased = false
             slotCoord.renderComplete = false
+            slotCoord.transitionInProgress = false
+            slotCoord.lastHandoffCompletedAtMs = 0L
             slotCoord.lastForegroundEofMs = 0L
             rolling.clear()
             resetSeekBufferLocked(pg, segmentId)
@@ -981,6 +989,7 @@ internal class StereoMusicPlayer(
             slotCoord.activePresetId = presetId
             slotCoord.activeSeed = seed
             slotCoord.lastError = null
+            slotCoord.beginRollingOrResetLocked(rollingSessionId)
             slotCoord.state = "generating"
             slotCoord.stage = "encoding_text"
             slotCoord.stageCurrent = 0L
@@ -1066,6 +1075,7 @@ internal class StereoMusicPlayer(
                                     false
                                 } else {
                                     slotCoord.durationMs = streamingSeg.estimatedDurationMs
+                                    slotCoord.promotedBuffering = false
                                     slotCoord.state = if (pauseSignal.paused) "paused" else "playing"
                                     slotCoord.stage = "done"
                                     slotCoord.stageCurrent = slotCoord.stageTotal
@@ -1081,6 +1091,7 @@ internal class StereoMusicPlayer(
                 },
                 onEof = {
                     var completedSnapshot: Triple<String, ByteArray, TrackMetaSnapshot>? = null
+                    var completedCursor = StreamEofCacheCursor(positionMs = 0L, updateCursor = false)
                     val updateDur = synchronized(stateLock) {
                         if (isProducerCurrent()) {
                             slotCoord.durationMs = streamingSeg.exactDurationMs
@@ -1091,6 +1102,11 @@ internal class StereoMusicPlayer(
                                 val snapBytes = activeSeekBuffer.snapshotBytesForSegment(streamingSeg.segmentId)
                                 if (snapBytes.size >= StereoCrossfadeMixer.FRAME_BYTES) {
                                     completedSnapshot = Triple(streamingSeg.segmentId, snapBytes, snapMeta)
+                                    completedCursor = resolveStreamEofCacheCursor(
+                                        activeSegmentId = slotCoord.activeSegmentId,
+                                        streamSegmentId = streamingSeg.segmentId,
+                                        currentPositionMs = slotCoord.positionMs,
+                                    )
                                 }
                             }
                             true
@@ -1099,7 +1115,13 @@ internal class StereoMusicPlayer(
                         }
                     }
                     completedSnapshot?.let { (id, pcm, m) ->
-                        recordActiveTrackToCacheAsync(id, pcm, m, positionMs = slotCoord.positionMs, updateCursor = true)
+                        recordActiveTrackToCacheAsync(
+                            id,
+                            pcm,
+                            m,
+                            positionMs = completedCursor.positionMs,
+                            updateCursor = completedCursor.updateCursor,
+                        )
                     }
                     if (updateDur) pushState(expectedPlaybackGen = myPlayGen)
                 },
@@ -1142,6 +1164,7 @@ internal class StereoMusicPlayer(
             resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
         ).second
         val hasRollingRef = parseContinueRolling(requestJson)
+        val rollingSessionId = parseRollingSessionId(requestJson)
         val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
         val prebufMeta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
         val quad = synchronized(stateLock) {
@@ -1201,6 +1224,7 @@ internal class StereoMusicPlayer(
                         seed = seed,
                         estimatedDurationMs = initialEstimatedMs,
                         hasRollingReference = hasRollingRef,
+                        rollingSessionId = rollingSessionId,
                     )
                     val h = StreamProducerHandle(
                         segment = seg,
@@ -1565,12 +1589,15 @@ internal class StereoMusicPlayer(
                     var blockedByCritical = false
                     var emptyBuffered = false
                     var promotedCompletedSnap: Triple<String, ByteArray, TrackMetaSnapshot>? = null
+                    var promotedCompletedCursor = StreamEofCacheCursor(positionMs = 0L, updateCursor = false)
                     synchronized(stateLock) {
                         if (handle.promotedToForeground) {
                             // Promoted stream reached EOF: wake consumer via markEof(), never commit into bufferedNext.
                             handle.segment.markEof()
                             if (!handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get())) {
-                                slotCoord.durationMs = handle.segment.exactDurationMs
+                                if (slotCoord.activeSegmentId == handle.segment.segmentId) {
+                                    slotCoord.durationMs = handle.segment.exactDurationMs
+                                }
                                 refreshPeaksLocked(handle.activePlayGen, handle.segment.segmentId)
                                 val snapMeta = segmentMetaById[handle.segment.segmentId]
                                 if (snapMeta != null) {
@@ -1581,6 +1608,11 @@ internal class StereoMusicPlayer(
                                     }
                                     if (snapBytes.size >= StereoCrossfadeMixer.FRAME_BYTES) {
                                         promotedCompletedSnap = Triple(handle.segment.segmentId, snapBytes, snapMeta)
+                                        promotedCompletedCursor = resolveStreamEofCacheCursor(
+                                            activeSegmentId = slotCoord.activeSegmentId,
+                                            streamSegmentId = handle.segment.segmentId,
+                                            currentPositionMs = slotCoord.positionMs,
+                                        )
                                     }
                                 }
                                 if (handle.awaitingForegroundStart) {
@@ -1611,13 +1643,20 @@ internal class StereoMusicPlayer(
                                 slotCoord.clearPrebufferLocked()
                                 blockedByCritical = true
                             } else {
-                                // Fast path: drain full PCM into BufferedMusicSegment for 2 s equal-power crossfade.
+                                // Fast path: drain full PCM into BufferedMusicSegment for Wave 4 transitions.
                                 val pcm = handle.segment.drainAllBytes()
                                 handle.seekBuffer.release()
                                 slotCoord.clearPrebufferLocked(clearBufferedNext = false)
                                 handle.segment.cancel()
                                 if (pcm.size >= StereoCrossfadeMixer.FRAME_BYTES) {
-                                    slotCoord.bufferedNext = BufferedMusicSegment(segmentId, presetId, seed, pcm)
+                                    slotCoord.bufferedNext = BufferedMusicSegment(
+                                        segmentId = segmentId,
+                                        presetId = presetId,
+                                        seed = seed,
+                                        pcm = pcm,
+                                        hasRollingReference = hasRollingRef,
+                                        rollingSessionId = rollingSessionId,
+                                    )
                                     committedBuffered = true
                                 } else {
                                     emptyBuffered = true
@@ -1629,7 +1668,13 @@ internal class StereoMusicPlayer(
                         }
                     }
                     promotedCompletedSnap?.let { (id, pcm, m) ->
-                        recordActiveTrackToCacheAsync(id, pcm, m, positionMs = slotCoord.positionMs, updateCursor = true)
+                        recordActiveTrackToCacheAsync(
+                            id,
+                            pcm,
+                            m,
+                            positionMs = promotedCompletedCursor.positionMs,
+                            updateCursor = promotedCompletedCursor.updateCursor,
+                        )
                     }
                     when {
                         launchPromotedOnEof -> launchEagerPromotedForeground(handle, stopPoller = {})
@@ -1753,9 +1798,12 @@ internal class StereoMusicPlayer(
             cancelAllHandlesLocked()
             slotCoord.clearPrebufferLocked()
             slotCoord.bufferingPaused = false
+            slotCoord.promotedBuffering = false
             slotCoord.launchingBufferedNext = false
             slotCoord.npuReleased = false
             slotCoord.renderComplete = false
+            slotCoord.transitionInProgress = false
+            slotCoord.lastHandoffCompletedAtMs = 0L
             slotCoord.lastForegroundEofMs = 0L
             rolling.clear()
             // Keep seek buffer cursor clean only when explicitly stopping foreground.
@@ -1766,6 +1814,7 @@ internal class StereoMusicPlayer(
             slotCoord.amplitude = 0.0
             slotCoord.positionMs = 0L
             slotCoord.durationMs = 0L
+            slotCoord.resetRollingStateLocked()
         }
         cursorPair?.let { persistCursorAsync(it.first, it.second) }
         MusicPlaybackService.stopService(appContext)
@@ -1909,8 +1958,11 @@ internal class StereoMusicPlayer(
         cancelAllHandlesLocked()
         slotCoord.clearPrebufferLocked()
         slotCoord.bufferingPaused = false
+        slotCoord.promotedBuffering = false
         slotCoord.npuReleased = false
         slotCoord.renderComplete = false
+        slotCoord.transitionInProgress = false
+        slotCoord.lastHandoffCompletedAtMs = 0L
         slotCoord.lastForegroundEofMs = 0L
         rolling.clear()
         pendingSeekOffset.set(-1)
@@ -1922,6 +1974,7 @@ internal class StereoMusicPlayer(
         slotCoord.amplitude = 0.0
         slotCoord.positionMs = 0L
         slotCoord.durationMs = 0L
+        slotCoord.resetRollingStateLocked()
         myPlayGen
     }
 
@@ -1993,16 +2046,20 @@ internal class StereoMusicPlayer(
             cancelAllHandlesLocked()
             slotCoord.clearPrebufferLocked()
             slotCoord.bufferingPaused = false
+            slotCoord.promotedBuffering = false
             rolling.clear()
             // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }
             slotCoord.npuReleased = false
             slotCoord.renderComplete = false
+            slotCoord.transitionInProgress = false
+            slotCoord.lastHandoffCompletedAtMs = 0L
             slotCoord.lastForegroundEofMs = 0L
             slotCoord.state = "idle"
             slotCoord.amplitude = 0.0
             slotCoord.positionMs = 0L
             slotCoord.durationMs = 0L
+            slotCoord.resetRollingStateLocked()
             pollExecutor.shutdownNow()
             val drainedGen = genExecutor.shutdownNow()
             val drainedWarmup = warmupExecutor.shutdownNow()
@@ -2456,14 +2513,28 @@ internal class StereoMusicPlayer(
             .build()
     }
 
+    private data class RollingHandoffCommit(
+        val fromRollingSessionId: String,
+        val toRollingSessionId: String,
+        val toHasRollingReference: Boolean,
+        val fromDurationMs: Long,
+        val overlapMs: Long,
+    )
+
     private sealed class ActivePlayItem {
         data class Buffered(
             val seg: BufferedMusicSegment,
             val offset: Int,
             val isPrebuffered: Boolean,
+            val pendingRolling: RollingHandoffCommit? = null,
         ) : ActivePlayItem()
 
-        data class Streaming(val handle: StreamProducerHandle) : ActivePlayItem()
+        data class Streaming(
+            val handle: StreamProducerHandle,
+            val applyHeadFadeIn: Boolean = false,
+            val initialPlayedBytes: Long = 0L,
+            val pendingRolling: RollingHandoffCommit? = null,
+        ) : ActivePlayItem()
     }
 
     private fun launchTrackLoop(initialItem: ActivePlayItem, myPlayGen: Long) {
@@ -2544,6 +2615,8 @@ internal class StereoMusicPlayer(
         myPlayGen: Long,
         nextSeg: BufferedMusicSegment,
         nextOffset: Int,
+        fromDurationMs: Long = handle.segment.exactDurationMs,
+        overlapMs: Long = 0L,
     ): ActivePlayItem? {
         val stillLive = synchronized(stateLock) {
             if (!genGuard.isPlaybackCurrent(myPlayGen)) {
@@ -2555,7 +2628,18 @@ internal class StereoMusicPlayer(
         }
         return if (stillLive) {
             handle.segment.cancel()
-            ActivePlayItem.Buffered(nextSeg, nextOffset, isPrebuffered = true)
+            ActivePlayItem.Buffered(
+                nextSeg,
+                nextOffset,
+                isPrebuffered = true,
+                pendingRolling = RollingHandoffCommit(
+                    fromRollingSessionId = handle.segment.rollingSessionId,
+                    toRollingSessionId = nextSeg.rollingSessionId,
+                    toHasRollingReference = nextSeg.hasRollingReference,
+                    fromDurationMs = fromDurationMs,
+                    overlapMs = overlapMs,
+                ),
+            )
         } else {
             null
         }
@@ -2563,18 +2647,40 @@ internal class StereoMusicPlayer(
 
     private fun handOffToStreaming(
         oldHandle: StreamProducerHandle,
+        myPlayGen: Long,
         newHandle: StreamProducerHandle,
-    ): ActivePlayItem {
-        synchronized(stateLock) {
-            if (slotCoord.activeForegroundHandle === oldHandle) {
-                slotCoord.activeForegroundHandle = null
+        applyHeadFadeIn: Boolean = false,
+        initialPlayedBytes: Long = 0L,
+        fromDurationMs: Long = oldHandle.segment.exactDurationMs,
+        overlapMs: Long = 0L,
+    ): ActivePlayItem? {
+        val stillLive = synchronized(stateLock) {
+            if (!genGuard.isPlaybackCurrent(myPlayGen)) {
+                false
+            } else {
+                if (slotCoord.activeForegroundHandle === oldHandle) {
+                    slotCoord.activeForegroundHandle = null
+                }
+                true
             }
         }
+        if (!stillLive) return null
         if (newHandle !== oldHandle) {
             oldHandle.retire()
             oldHandle.segment.cancel()
         }
-        return ActivePlayItem.Streaming(newHandle)
+        return ActivePlayItem.Streaming(
+            newHandle,
+            applyHeadFadeIn = applyHeadFadeIn,
+            initialPlayedBytes = initialPlayedBytes,
+            pendingRolling = RollingHandoffCommit(
+                fromRollingSessionId = oldHandle.segment.rollingSessionId,
+                toRollingSessionId = newHandle.segment.rollingSessionId,
+                toHasRollingReference = newHandle.segment.hasRollingReference,
+                fromDurationMs = fromDurationMs,
+                overlapMs = overlapMs,
+            ),
+        )
     }
 
     private fun startCrossfadeIfAllowed(track: AudioTrack, myPlayGen: Long) {
@@ -2582,6 +2688,9 @@ internal class StereoMusicPlayer(
         startCrossfadeTrackIfAllowed(
             lock = stateLock,
             canStart = {
+                if (genGuard.isPlaybackCurrent(myPlayGen)) {
+                    slotCoord.transitionInProgress = true
+                }
                 canTransitionCrossfadeToPlaying(
                     isPlaybackCurrent = genGuard.isPlaybackCurrent(myPlayGen),
                     isSameTrack = currentTrack === track,
@@ -2626,13 +2735,28 @@ internal class StereoMusicPlayer(
                                 }
                             }
                             attachTrackItemLocked(track, myPlayGen, shouldStartTrack) { nextState ->
+                                item.pendingRolling?.let { commit ->
+                                    slotCoord.commitRollingHandoffIfCurrentLocked(
+                                        expectedPlayGen = myPlayGen,
+                                        fromRollingSessionId = commit.fromRollingSessionId,
+                                        toRollingSessionId = commit.toRollingSessionId,
+                                        toHasRollingReference = commit.toHasRollingReference,
+                                        fromDurationMs = commit.fromDurationMs,
+                                        overlapMs = commit.overlapMs,
+                                    )
+                                }
+                                slotCoord.transitionInProgress = false
+                                if (!shouldStartTrack) {
+                                    slotCoord.lastHandoffCompletedAtMs = SystemClock.elapsedRealtime()
+                                }
                                 slotCoord.launchingBufferedNext = false
+                                slotCoord.promotedBuffering = false
                                 slotCoord.npuReleased = handle.npuReleased
                                 slotCoord.activeSegmentId = streaming.segmentId
                                 slotCoord.activePresetId = streaming.presetId
                                 slotCoord.activeSeed = streaming.seed
                                 slotCoord.durationMs = streaming.exactDurationMs
-                                slotCoord.positionMs = 0L
+                                slotCoord.positionMs = bytesToDurationMs(item.initialPlayedBytes)
                                 slotCoord.state = nextState
                                 slotCoord.stage = "done"
                             }
@@ -2656,10 +2780,35 @@ internal class StereoMusicPlayer(
                     } else {
                         -1
                     }
+                    val recordRawInRolling: (ByteArray, Int, Int) -> Unit = { data, off, len ->
+                        synchronized(stateLock) {
+                            if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
+                                rolling.append(data, off, len)
+                            }
+                        }
+                    }
+                    val headFadeIn = StatefulHeadFadeIn(
+                        totalFadeFrames = StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
+                        initialCursor = if (item.applyHeadFadeIn) 0 else StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
+                    )
+                    val writeTransitionChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
+                        writeChunkExact(track, data, off, len, myPlayGen, recordInRolling = false)
+                    }
+                    val writeStreamingChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
+                        headFadeIn.write(
+                            data = data,
+                            off = off,
+                            len = len,
+                            writeFaded = writeTransitionChunk,
+                            writeRaw = { d, o, l -> writeChunkExact(track, d, o, l, myPlayGen) },
+                            onRawWrittenForFaded = recordRawInRolling,
+                        )
+                    }
                     val outcome = runStreamingSegmentLoop(
                         seg = streaming,
                         stepBytes = stepBytes,
-                        crossfadeBytes = StereoCrossfadeMixer.DEFAULT_CROSSFADE_BYTES,
+                        crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+                        initialPlayedBytes = item.initialPlayedBytes,
                         isCurrent = { genGuard.isPlaybackCurrent(myPlayGen) },
                         awaitIfPaused = {
                             pauseSignal.awaitIfPaused {
@@ -2671,6 +2820,7 @@ internal class StereoMusicPlayer(
                             }
                         },
                         consumeCrossfade = { pauseSignal.consumeCrossfade() },
+                        consumeCrossfadeTrigger = { pauseSignal.consumeCrossfadeRequest() },
                         consumeSeekOffset = {
                             val v = pendingSeekOffset.getAndSet(-1)
                             if (v >= 0) v else null
@@ -2684,6 +2834,9 @@ internal class StereoMusicPlayer(
                         },
                         takeBufferedNext = {
                             synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized null
+                                }
                                 val b = slotCoord.bufferedNext
                                 slotCoord.bufferedNext = null
                                 b
@@ -2691,13 +2844,42 @@ internal class StereoMusicPlayer(
                         },
                         takeStreamingHandoff = {
                             synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized null
+                                }
                                 slotCoord.takeOrPromoteStreamingHandoffLocked(
                                     myPlayGen = myPlayGen,
                                     allowPromoteFromPrebuffer = true,
+                                    fromRollingSessionId = streaming.rollingSessionId,
+                                    allowRollingUnEofSplice = true,
                                 )
                             }
                         },
-                        writeChunk = { data, off, len -> writeChunkExact(track, data, off, len, myPlayGen) },
+                        restoreBufferedNext = { candidate ->
+                            synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized
+                                }
+                                slotCoord.transitionInProgress = false
+                                if (slotCoord.bufferedNext == null) {
+                                    slotCoord.bufferedNext = candidate
+                                }
+                            }
+                        },
+                        restoreStreamingHandoff = { promoted ->
+                            synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized
+                                }
+                                slotCoord.transitionInProgress = false
+                                if (!promoted.isCancelled && slotCoord.pendingStreamingHandoff == null) {
+                                    slotCoord.pendingStreamingHandoff = promoted
+                                }
+                            }
+                        },
+                        writeChunk = writeStreamingChunk,
+                        writeTransitionChunk = writeTransitionChunk,
+                        onRawRollingChunk = recordRawInRolling,
                         onProgress = { posMs, durMs ->
                             val updated = synchronized(stateLock) {
                                 if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
@@ -2744,17 +2926,41 @@ internal class StereoMusicPlayer(
                     val handoffStream = outcome.handoffStreaming
                     val nextSeg = outcome.nextSegment
                     if (handoffStream != null && !writeFailed) {
-                        current = handOffToStreaming(handle, handoffStream)
+                        current = handOffToStreaming(
+                            oldHandle = handle,
+                            myPlayGen = myPlayGen,
+                            newHandle = handoffStream,
+                            applyHeadFadeIn = outcome.handoffApplyHeadFadeIn,
+                            initialPlayedBytes = outcome.handoffOverlapBytes.toLong(),
+                            fromDurationMs = if (outcome.handoffFromPlayedMs > 0L) {
+                                outcome.handoffFromPlayedMs
+                            } else {
+                                streaming.exactDurationMs
+                            },
+                            overlapMs = outcome.handoffOverlapMs,
+                        ) ?: return
                         continue
                     }
                     if (nextSeg != null && !writeFailed) {
-                        current = handOffToBuffered(handle, myPlayGen, nextSeg, outcome.nextOffset) ?: return
+                        current = handOffToBuffered(
+                            handle = handle,
+                            myPlayGen = myPlayGen,
+                            nextSeg = nextSeg,
+                            nextOffset = outcome.nextOffset,
+                            fromDurationMs = if (outcome.handoffFromPlayedMs > 0L) {
+                                outcome.handoffFromPlayedMs
+                            } else {
+                                streaming.exactDurationMs
+                            },
+                            overlapMs = outcome.handoffOverlapMs,
+                        ) ?: return
                         continue
                     }
                     if (writeFailed) {
                         val err = synchronized(stateLock) {
                             if (genGuard.isPlaybackCurrent(myPlayGen)) {
                                 slotCoord.playLoopExiting = true
+                                slotCoord.transitionInProgress = false
                             }
                             slotCoord.lastError ?: "AUDIO_WRITE_FAILED"
                         }
@@ -2775,27 +2981,45 @@ internal class StereoMusicPlayer(
                             streamErrorCode = outcome.streamErrorCode,
                             pauseSignal = pauseSignal,
                             takeBufferedNext = {
-                                val b = slotCoord.bufferedNext
-                                slotCoord.bufferedNext = null
-                                b
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    null
+                                } else {
+                                    val b = slotCoord.bufferedNext
+                                    slotCoord.bufferedNext = null
+                                    b
+                                }
                             },
                             takeStreamingHandoff = {
-                                slotCoord.takeOrPromoteStreamingHandoffLocked(
-                                    myPlayGen = myPlayGen,
-                                    allowPromoteFromPrebuffer = true,
-                                )
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    null
+                                } else {
+                                    slotCoord.takeOrPromoteStreamingHandoffLocked(
+                                        myPlayGen = myPlayGen,
+                                        allowPromoteFromPrebuffer = true,
+                                        fromRollingSessionId = streaming.rollingSessionId,
+                                        allowRollingUnEofSplice = true,
+                                    )
+                                }
                             },
                             tryEagerPromoteToBuffering = {
-                                slotCoord.tryEagerPromoteToBufferingLocked()
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    null
+                                } else {
+                                    slotCoord.tryEagerPromoteToBufferingLocked()
+                                }
                             },
                             onMarkExiting = {
                                 slotCoord.playLoopExiting = true
+                                slotCoord.transitionInProgress = false
                             },
                             onEmitIdle = {
                                 if (slotCoord.activeForegroundHandle === handle) {
                                     slotCoord.activeForegroundHandle = null
                                 }
                                 slotCoord.npuReleased = false
+                                slotCoord.transitionInProgress = false
+                                slotCoord.lastHandoffCompletedAtMs = 0L
+                                slotCoord.resetRollingIfNoPendingContinuationLocked()
                                 slotCoord.state = "idle"
                                 slotCoord.amplitude = 0.0
                             },
@@ -2806,10 +3030,22 @@ internal class StereoMusicPlayer(
                             continue
                         }
                         is StreamingExitAction.HandOffToStreaming -> {
-                            current = handOffToStreaming(handle, exit.handle)
+                            val hStyle = resolveTrackTransitionStyle(
+                                manualSkip = false,
+                                fromRollingSessionId = streaming.rollingSessionId,
+                                toHasRollingReference = exit.handle.segment.hasRollingReference,
+                                toRollingSessionId = exit.handle.segment.rollingSessionId,
+                            )
+                            current = handOffToStreaming(
+                                oldHandle = handle,
+                                myPlayGen = myPlayGen,
+                                newHandle = exit.handle,
+                                applyHeadFadeIn = hStyle == TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                            ) ?: return
                             continue
                         }
                         is StreamingExitAction.PromotedToBuffering -> {
+                            synchronized(stateLock) { slotCoord.transitionInProgress = false }
                             handleEagerPromotedExit(track, exit.handle)
                             return
                         }
@@ -2817,7 +3053,7 @@ internal class StereoMusicPlayer(
                             abortPlaybackFailure(myPlayGen, exit.errorCode, streaming, requireStreamingMatch = true)
                             return
                         }
-                        StreamingExitAction.EmitIdle -> {
+                        is StreamingExitAction.EmitIdle -> {
                             runCatching { track.stop() }
                             pushState(expectedPlaybackGen = myPlayGen, forceServiceSync = true)
                             return
@@ -2837,13 +3073,28 @@ internal class StereoMusicPlayer(
                                 prebufMetaToCache = segmentMetaById[activeSeg.segmentId]
                             }
                             attachTrackItemLocked(track, myPlayGen, shouldStartTrack) { nextState ->
+                                item.pendingRolling?.let { commit ->
+                                    slotCoord.commitRollingHandoffIfCurrentLocked(
+                                        expectedPlayGen = myPlayGen,
+                                        fromRollingSessionId = commit.fromRollingSessionId,
+                                        toRollingSessionId = commit.toRollingSessionId,
+                                        toHasRollingReference = commit.toHasRollingReference,
+                                        fromDurationMs = commit.fromDurationMs,
+                                        overlapMs = commit.overlapMs,
+                                    )
+                                }
+                                slotCoord.transitionInProgress = false
+                                if (!shouldStartTrack) {
+                                    slotCoord.lastHandoffCompletedAtMs = SystemClock.elapsedRealtime()
+                                }
                                 slotCoord.launchingBufferedNext = false
+                                slotCoord.promotedBuffering = false
                                 slotCoord.npuReleased = item.isPrebuffered
                                 slotCoord.activeSegmentId = activeSeg.segmentId
                                 slotCoord.activePresetId = activeSeg.presetId
                                 slotCoord.activeSeed = activeSeg.seed
                                 slotCoord.durationMs = activeSeg.durationMs
-                                if (item.offset == 0) slotCoord.positionMs = 0L
+                                slotCoord.positionMs = bytesToDurationMs(item.offset.toLong())
                                 slotCoord.state = nextState
                                 slotCoord.stage = "done"
                             }
@@ -2851,7 +3102,13 @@ internal class StereoMusicPlayer(
                     }
                     if (!stillCurrent) return
                     prebufMetaToCache?.let { m ->
-                        recordActiveTrackToCacheAsync(activeSeg.segmentId, activeSeg.pcm, m, positionMs = 0L, updateCursor = true)
+                        recordActiveTrackToCacheAsync(
+                            activeSeg.segmentId,
+                            activeSeg.pcm,
+                            m,
+                            positionMs = bytesToDurationMs(item.offset.toLong()),
+                            updateCursor = true,
+                        )
                     }
                     pushState(expectedPlaybackGen = myPlayGen)
                     BellbirdPerfLog.emit {
@@ -2859,11 +3116,21 @@ internal class StereoMusicPlayer(
                     }
 
                     var lastEmitMs = 0L
+                    val recordRawInRolling: (ByteArray, Int, Int) -> Unit = { data, off, len ->
+                        synchronized(stateLock) {
+                            if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
+                                rolling.append(data, off, len)
+                            }
+                        }
+                    }
+                    val writeTransitionChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
+                        writeChunkExact(track, data, off, len, myPlayGen, recordInRolling = false)
+                    }
                     val outcome = runBufferedSegmentLoop(
                         activeSeg = activeSeg,
                         startOffset = item.offset,
                         stepBytes = stepBytes,
-                        crossfadeBytes = StereoCrossfadeMixer.DEFAULT_CROSSFADE_BYTES,
+                        crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
                         isCurrent = { genGuard.isPlaybackCurrent(myPlayGen) },
                         awaitIfPaused = {
                             pauseSignal.awaitIfPaused {
@@ -2873,16 +3140,32 @@ internal class StereoMusicPlayer(
                             }
                         },
                         consumeCrossfade = { pauseSignal.consumeCrossfade() },
+                        consumeCrossfadeTrigger = { pauseSignal.consumeCrossfadeRequest() },
                         consumeSeekOffset = {
                             val v = pendingSeekOffset.getAndSet(-1)
                             if (v >= 0) v else null
                         },
+                        hasPendingSeek = { pendingSeekOffset.get() >= 0 },
                         onSeekFlush = {
                             flushSeekTrack(track, myPlayGen)
                         },
-                        hasBufferedNext = { slotCoord.bufferedNext != null },
+                        hasBufferedNext = {
+                            synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    false
+                                } else {
+                                    slotCoord.bufferedNext != null ||
+                                        slotCoord.pendingStreamingHandoff != null ||
+                                        slotCoord.isPrebufferReadyForStreamingHandoffLocked() ||
+                                        slotCoord.canPromoteRollingUnEofForSpliceLocked(activeSeg.rollingSessionId)
+                                }
+                            }
+                        },
                         takeCrossfadeCandidate = {
                             synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized (null to null)
+                                }
                                 val b = slotCoord.bufferedNext
                                 if (b != null) {
                                     slotCoord.bufferedNext = null
@@ -2890,12 +3173,33 @@ internal class StereoMusicPlayer(
                                 } else {
                                     null to slotCoord.takeOrPromoteStreamingHandoffLocked(
                                         myPlayGen = myPlayGen,
-                                        allowPromoteFromPrebuffer = false,
+                                        allowPromoteFromPrebuffer = true,
+                                        fromRollingSessionId = activeSeg.rollingSessionId,
+                                        allowRollingUnEofSplice = true,
                                     )
                                 }
                             }
                         },
+                        restoreCandidate = { candidate, pendingHandoff ->
+                            synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized
+                                }
+                                slotCoord.transitionInProgress = false
+                                if (candidate != null && slotCoord.bufferedNext == null) {
+                                    slotCoord.bufferedNext = candidate
+                                }
+                                if (pendingHandoff != null &&
+                                    !pendingHandoff.isCancelled &&
+                                    slotCoord.pendingStreamingHandoff == null
+                                ) {
+                                    slotCoord.pendingStreamingHandoff = pendingHandoff
+                                }
+                            }
+                        },
                         writeChunk = { data, off, len -> writeChunkExact(track, data, off, len, myPlayGen) },
+                        writeTransitionChunk = writeTransitionChunk,
+                        onRawRollingChunk = recordRawInRolling,
                         onProgress = { posMs ->
                             val posUpdated = synchronized(stateLock) {
                                 if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
@@ -2925,29 +3229,90 @@ internal class StereoMusicPlayer(
                             "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=eof role=buf${segField(activeSeg.segmentId)} gap_ms=-1 buf_ms=${activeSeg.durationMs}"
                         }
                     }
+                    val streamingNext = outcome.nextStreaming
+                    val bufferedNextOut = outcome.nextBuffered
                     var nextItem: ActivePlayItem? = when {
-                        outcome.nextBuffered != null ->
-                            ActivePlayItem.Buffered(outcome.nextBuffered, outcome.nextOffset, isPrebuffered = true)
-                        outcome.nextStreaming != null ->
-                            ActivePlayItem.Streaming(outcome.nextStreaming)
+                        bufferedNextOut != null ->
+                            ActivePlayItem.Buffered(
+                                bufferedNextOut,
+                                outcome.nextOffset,
+                                isPrebuffered = true,
+                                pendingRolling = RollingHandoffCommit(
+                                    fromRollingSessionId = activeSeg.rollingSessionId,
+                                    toRollingSessionId = bufferedNextOut.rollingSessionId,
+                                    toHasRollingReference = bufferedNextOut.hasRollingReference,
+                                    fromDurationMs = if (outcome.handoffFromPlayedMs > 0L) {
+                                        outcome.handoffFromPlayedMs
+                                    } else {
+                                        activeSeg.durationMs
+                                    },
+                                    overlapMs = outcome.handoffOverlapMs,
+                                ),
+                            )
+                        streamingNext != null ->
+                            ActivePlayItem.Streaming(
+                                streamingNext,
+                                applyHeadFadeIn = outcome.handoffApplyHeadFadeIn,
+                                initialPlayedBytes = outcome.handoffOverlapBytes.toLong(),
+                                pendingRolling = RollingHandoffCommit(
+                                    fromRollingSessionId = activeSeg.rollingSessionId,
+                                    toRollingSessionId = streamingNext.segment.rollingSessionId,
+                                    toHasRollingReference = streamingNext.segment.hasRollingReference,
+                                    fromDurationMs = if (outcome.handoffFromPlayedMs > 0L) {
+                                        outcome.handoffFromPlayedMs
+                                    } else {
+                                        activeSeg.durationMs
+                                    },
+                                    overlapMs = outcome.handoffOverlapMs,
+                                ),
+                            )
                         else -> null
                     }
                     var eagerPromoted: StreamProducerHandle? = null
                     if (nextItem == null && !writeFailed && genGuard.isPlaybackCurrent(myPlayGen)) {
                         synchronized(stateLock) {
-                            if (genGuard.isPlaybackCurrent(myPlayGen)) {
+                            if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
                                 val crossed = pauseSignal.consumeCrossfade()
                                 val b = slotCoord.bufferedNext
                                 if ((crossed || !pauseSignal.paused) && b != null) {
                                     slotCoord.bufferedNext = null
-                                    nextItem = ActivePlayItem.Buffered(b, 0, isPrebuffered = true)
+                                    nextItem = ActivePlayItem.Buffered(
+                                        b,
+                                        0,
+                                        isPrebuffered = true,
+                                        pendingRolling = RollingHandoffCommit(
+                                            fromRollingSessionId = activeSeg.rollingSessionId,
+                                            toRollingSessionId = b.rollingSessionId,
+                                            toHasRollingReference = b.hasRollingReference,
+                                            fromDurationMs = activeSeg.durationMs,
+                                            overlapMs = 0L,
+                                        ),
+                                    )
                                 } else {
                                     val promoted = slotCoord.takeOrPromoteStreamingHandoffLocked(
                                         myPlayGen = myPlayGen,
                                         allowPromoteFromPrebuffer = crossed || !pauseSignal.paused,
+                                        fromRollingSessionId = activeSeg.rollingSessionId,
+                                        allowRollingUnEofSplice = true,
                                     )
                                     if (promoted != null) {
-                                        nextItem = ActivePlayItem.Streaming(promoted)
+                                        val hStyle = resolveTrackTransitionStyle(
+                                            manualSkip = false,
+                                            fromRollingSessionId = activeSeg.rollingSessionId,
+                                            toHasRollingReference = promoted.segment.hasRollingReference,
+                                            toRollingSessionId = promoted.segment.rollingSessionId,
+                                        )
+                                        nextItem = ActivePlayItem.Streaming(
+                                            promoted,
+                                            applyHeadFadeIn = hStyle == TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                                            pendingRolling = RollingHandoffCommit(
+                                                fromRollingSessionId = activeSeg.rollingSessionId,
+                                                toRollingSessionId = promoted.segment.rollingSessionId,
+                                                toHasRollingReference = promoted.segment.hasRollingReference,
+                                                fromDurationMs = activeSeg.durationMs,
+                                                overlapMs = 0L,
+                                            ),
+                                        )
                                     } else {
                                         val eager = if (!crossed && !pauseSignal.paused) {
                                             slotCoord.tryEagerPromoteToBufferingLocked()
@@ -2955,9 +3320,11 @@ internal class StereoMusicPlayer(
                                             null
                                         }
                                         if (eager != null) {
+                                            slotCoord.transitionInProgress = false
                                             eagerPromoted = eager
                                         } else {
                                             slotCoord.playLoopExiting = true
+                                            slotCoord.transitionInProgress = false
                                         }
                                     }
                                 }
@@ -2974,7 +3341,12 @@ internal class StereoMusicPlayer(
             }
         }
         if (writeFailed) {
-            val err = synchronized(stateLock) { slotCoord.lastError ?: "AUDIO_WRITE_FAILED" }
+            val err = synchronized(stateLock) {
+                if (genGuard.isPlaybackCurrent(myPlayGen)) {
+                    slotCoord.transitionInProgress = false
+                }
+                slotCoord.lastError ?: "AUDIO_WRITE_FAILED"
+            }
             abortPlaybackFailure(myPlayGen, err, null)
             return
         }
@@ -2984,8 +3356,11 @@ internal class StereoMusicPlayer(
             synchronized(stateLock) {
                 if (genGuard.isPlaybackCurrent(myPlayGen)) {
                     slotCoord.npuReleased = false
+                    slotCoord.transitionInProgress = false
+                    slotCoord.lastHandoffCompletedAtMs = 0L
                     slotCoord.state = "idle"
                     slotCoord.amplitude = 0.0
+                    slotCoord.resetRollingIfNoPendingContinuationLocked()
                     shouldEmit = true
                 }
             }
@@ -3001,6 +3376,7 @@ internal class StereoMusicPlayer(
         start: Int,
         length: Int,
         myPlayGen: Long,
+        recordInRolling: Boolean = true,
     ): Int {
         var done = 0
         var zeroRetries = 0
@@ -3044,7 +3420,9 @@ internal class StereoMusicPlayer(
                     val rms = StereoCrossfadeMixer.rmsAmplitude(data, start + done, written)
                     synchronized(stateLock) {
                         if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
-                            rolling.append(data, start + done, written)
+                            if (recordInRolling) {
+                                rolling.append(data, start + done, written)
+                            }
                             slotCoord.amplitude = rms
                         }
                     }

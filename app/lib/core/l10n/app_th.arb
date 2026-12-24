@@ -500,5 +500,10 @@
   "radioRecentCacheEntry": "แคชล่าสุด ({count} เพลง · บันทึกเพิ่ม)",
   "radioPromoteFavoriteTooltip": "บันทึกเป็นรายการโปรด",
   "radioRollingActiveHint": "ทำนองต่อเนื่อง · กำลังต่อช่วงถัดไป",
-  "radioUpNextReady": "เพลงถัดไปพร้อมแล้ว"
+  "radioUpNextReady": "เพลงถัดไปพร้อมแล้ว",
+  "radioRollingExtendedCount": "ต่อทำนองไร้รอยต่อ {count} ช่วง",
+  "radioUpNextPreparingPct": "กำลังเรียบเรียงเพลงถัดไป · {pct}%",
+  "radioUpNextPreparingStage": "กำลังเรียบเรียงเพลงถัดไป · {stage}",
+  "radioUpNextReadyTap": "เพลงถัดไปพร้อมแล้ว · แตะเพื่อเล่น ›",
+  "radioRollingUpNextReadyTap": "ช่วงถัดไปพร้อม +{bufferedSecs} วิ · แตะ ›"
 }

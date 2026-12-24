@@ -97,6 +97,11 @@ internal fun parseContinueRolling(requestJson: String): Boolean {
     }
 }
 
+internal fun parseRollingSessionId(requestJson: String): String {
+    val obj = parseRequestObject(requestJson) ?: return ""
+    return (obj["rolling_session_id"] as? String)?.trim().orEmpty()
+}
+
 /**
  * Pure JVM helper ensuring the top-level JSON object sets `"is_background": <isBackground>`.
  * Splices only the target top-level value span (or inserts before the closing `}`) so all

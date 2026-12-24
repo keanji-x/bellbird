@@ -1662,4 +1662,27 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioUpNextReady => 'Siguiente lista';
+
+  @override
+  String radioRollingExtendedCount(int count) {
+    return 'Extendida · $count segmentos';
+  }
+
+  @override
+  String radioUpNextPreparingPct(int pct) {
+    return 'Preparando siguiente · $pct%';
+  }
+
+  @override
+  String radioUpNextPreparingStage(String stage) {
+    return 'Preparando siguiente · $stage';
+  }
+
+  @override
+  String get radioUpNextReadyTap => 'Siguiente lista · Toca para pasar ›';
+
+  @override
+  String radioRollingUpNextReadyTap(int bufferedSecs) {
+    return 'Siguiente parte +${bufferedSecs}s · Toca ›';
+  }
 }

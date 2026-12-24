@@ -10,12 +10,438 @@ import kotlin.concurrent.withLock
  * P1-3: [pollOrStatus] checks available bytes and EOF/error/cancelled atomically under
  * the same lock so a final tail chunk appended before `markEof()` can never be skipped.
  */
+internal enum class TrackTransitionStyle {
+    ALBUM_BREATHING_GAP,
+    ROLLING_SHORT_SPLICE,
+    MANUAL_SKIP_CROSSFADE,
+}
+
+internal fun resolveTrackTransitionStyle(
+    manualSkip: Boolean,
+    fromRollingSessionId: String,
+    toHasRollingReference: Boolean,
+    toRollingSessionId: String,
+): TrackTransitionStyle = when {
+    manualSkip -> TrackTransitionStyle.MANUAL_SKIP_CROSSFADE
+    toHasRollingReference &&
+        fromRollingSessionId.isNotEmpty() &&
+        fromRollingSessionId == toRollingSessionId -> TrackTransitionStyle.ROLLING_SHORT_SPLICE
+    else -> TrackTransitionStyle.ALBUM_BREATHING_GAP
+}
+
+private enum class ChunkWriteStatus {
+    COMPLETED,
+    SEEK_INTERRUPTED,
+    SKIP_INTERRUPTED,
+    ABORTED,
+    FAILED,
+}
+
+/**
+ * Pure-JVM stateful cosine head fade-in writer.
+ * Maintains a monotonic global [frameCursor] across consecutive 20 ms chunks so gain
+ * rises smoothly from `0.0 -> 1.0` without resetting per chunk, while forwarding the
+ * untouched raw PCM slice via [onRawWrittenForFaded] so caches/favorites stay unpolluted.
+ */
+internal class StatefulHeadFadeIn(
+    val totalFadeFrames: Int = StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
+    initialCursor: Int = 0,
+) {
+    var frameCursor: Int = initialCursor.coerceIn(0, totalFadeFrames.coerceAtLeast(0))
+        private set
+
+    val isActive: Boolean
+        get() = frameCursor < totalFadeFrames
+
+    fun write(
+        data: ByteArray,
+        off: Int,
+        len: Int,
+        writeFaded: (data: ByteArray, offset: Int, len: Int) -> Int,
+        writeRaw: (data: ByteArray, offset: Int, len: Int) -> Int,
+        onRawWrittenForFaded: (data: ByteArray, offset: Int, len: Int) -> Unit = { _, _, _ -> },
+    ): Int {
+        if (!isActive || len < StereoCrossfadeMixer.FRAME_BYTES) {
+            return writeRaw(data, off, len)
+        }
+        val remFrames = totalFadeFrames - frameCursor
+        val fadeBytes = minOf(
+            (len / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES,
+            remFrames * StereoCrossfadeMixer.FRAME_BYTES,
+        )
+        if (fadeBytes <= 0) return writeRaw(data, off, len)
+        val rawSlice = data.copyOfRange(off, off + fadeBytes)
+        val faded = StereoCrossfadeMixer.applyCosineFadeInSlice(
+            pcm = rawSlice,
+            startFrame = frameCursor,
+            totalFadeFrames = totalFadeFrames,
+        )
+        val w1 = writeFaded(faded, 0, faded.size)
+        if (w1 < 0) return -1
+        if (w1 > 0) {
+            val alignedW1 = (w1 / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
+            if (alignedW1 > 0) {
+                onRawWrittenForFaded(data, off, alignedW1)
+                frameCursor += alignedW1 / StereoCrossfadeMixer.FRAME_BYTES
+            }
+        }
+        if (w1 < fadeBytes || fadeBytes >= len) return w1
+        val w2 = writeRaw(data, off + fadeBytes, len - fadeBytes)
+        return if (w2 < 0) -1 else w1 + w2
+    }
+}
+
+internal fun writeTransitionChunksInterruptible(
+    data: ByteArray,
+    stepBytes: Int,
+    isCurrent: () -> Boolean,
+    awaitIfPaused: () -> Unit = {},
+    isInterrupted: () -> Boolean = { false },
+    writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+): Boolean {
+    var off = 0
+    while (off < data.size && isCurrent() && !isInterrupted()) {
+        awaitIfPaused()
+        if (!isCurrent() || isInterrupted()) break
+        val n = minOf(stepBytes, data.size - off)
+        val written = writeChunk(data, off, n)
+        if (written < 0) return false
+        if (written == 0) break
+        off += written
+    }
+    return true
+}
+
+private fun writeTransitionDataStatus(
+    data: ByteArray,
+    start: Int,
+    length: Int,
+    stepBytes: Int,
+    isCurrent: () -> Boolean,
+    awaitIfPaused: () -> Unit,
+    isSeekInterrupted: () -> Boolean,
+    isSkipInterrupted: () -> Boolean,
+    writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+    onChunkWritten: (offset: Int, written: Int) -> Unit = { _, _ -> },
+): ChunkWriteStatus {
+    var off = start
+    val end = (start + length).coerceAtMost(data.size)
+    while (off < end) {
+        if (!isCurrent()) return ChunkWriteStatus.ABORTED
+        awaitIfPaused()
+        if (!isCurrent()) return ChunkWriteStatus.ABORTED
+        if (isSeekInterrupted()) return ChunkWriteStatus.SEEK_INTERRUPTED
+        if (isSkipInterrupted()) return ChunkWriteStatus.SKIP_INTERRUPTED
+        val n = minOf(stepBytes, end - off)
+        val written = writeChunk(data, off, n)
+        if (written < 0) return ChunkWriteStatus.FAILED
+        if (written == 0) return ChunkWriteStatus.ABORTED
+        onChunkWritten(off, written)
+        off += written
+    }
+    if (isSeekInterrupted()) return ChunkWriteStatus.SEEK_INTERRUPTED
+    return ChunkWriteStatus.COMPLETED
+}
+
+private data class TransitionResult(
+    val nextOffset: Int,
+    val writeFailed: Boolean,
+    val aborted: Boolean,
+    val style: TrackTransitionStyle,
+    val seekInterrupted: Boolean = false,
+    val skipInterrupted: Boolean = false,
+    val overlapBytes: Int = 0,
+    val applyHeadFadeIn: Boolean = false,
+)
+
+/**
+ * Shared pure-JVM track transition executor used by both streaming and buffered loops.
+ * Never mutates [tailA] or [candidatePcm] so cached/saved raw audio remains unpolluted,
+ * forwards untouched raw slices to [onRawRollingChunk], and advances [onTailProgress]
+ * only for A's audio bytes (never silence gaps or B's head fade).
+ */
+private fun executeTrackTransition(
+    style: TrackTransitionStyle,
+    tailA: ByteArray,
+    tailLen: Int,
+    fromTailFrontOnManual: Boolean,
+    candidatePcm: ByteArray,
+    deferHeadFadeToNext: Boolean = false,
+    stepBytes: Int,
+    tailFadeFrames: Int,
+    gapFrames: Int,
+    headFadeFrames: Int,
+    rollingSpliceFrames: Int,
+    manualSkipFadeFrames: Int,
+    isCurrent: () -> Boolean,
+    awaitIfPaused: () -> Unit,
+    isSeekInterrupted: () -> Boolean,
+    isSkipInterrupted: () -> Boolean,
+    writeRawChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+    writeTransitionChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+    onRawRollingChunk: (data: ByteArray, offset: Int, len: Int) -> Unit = { _, _, _ -> },
+    onTailProgress: (bytesWritten: Int) -> Unit = {},
+    onStartCrossfade: () -> Unit,
+): TransitionResult {
+    onStartCrossfade()
+    val safeTailLen = (tailLen.coerceIn(0, tailA.size) / StereoCrossfadeMixer.FRAME_BYTES) *
+        StereoCrossfadeMixer.FRAME_BYTES
+    val safeCandLen = (candidatePcm.size / StereoCrossfadeMixer.FRAME_BYTES) *
+        StereoCrossfadeMixer.FRAME_BYTES
+
+    when (style) {
+        TrackTransitionStyle.ALBUM_BREATHING_GAP -> {
+            if (safeTailLen > 0) {
+                val tailSlice = tailA.copyOfRange(0, safeTailLen)
+                val fadedTail = StereoCrossfadeMixer.applyCosineFadeOut(tailSlice, tailFadeFrames)
+                when (writeTransitionDataStatus(
+                    fadedTail,
+                    0,
+                    fadedTail.size,
+                    stepBytes,
+                    isCurrent,
+                    awaitIfPaused,
+                    isSeekInterrupted,
+                    isSkipInterrupted,
+                    writeTransitionChunk,
+                    onChunkWritten = { off, written ->
+                        onRawRollingChunk(tailA, off, written)
+                        onTailProgress(written)
+                    },
+                )) {
+                    ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                    ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                    ChunkWriteStatus.SEEK_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, seekInterrupted = true)
+                    ChunkWriteStatus.SKIP_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, skipInterrupted = true)
+                    ChunkWriteStatus.COMPLETED -> Unit
+                }
+            }
+            if (gapFrames > 0) {
+                val silence = StereoCrossfadeMixer.silenceBytes(gapFrames)
+                when (writeTransitionDataStatus(
+                    silence,
+                    0,
+                    silence.size,
+                    stepBytes,
+                    isCurrent,
+                    awaitIfPaused,
+                    isSeekInterrupted,
+                    isSkipInterrupted,
+                    writeTransitionChunk,
+                )) {
+                    ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                    ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                    ChunkWriteStatus.SEEK_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, seekInterrupted = true)
+                    ChunkWriteStatus.SKIP_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, skipInterrupted = true)
+                    ChunkWriteStatus.COMPLETED -> Unit
+                }
+            }
+            if (isSeekInterrupted()) {
+                return TransitionResult(0, false, false, style, seekInterrupted = true)
+            }
+            if (deferHeadFadeToNext) {
+                return TransitionResult(
+                    nextOffset = 0,
+                    writeFailed = false,
+                    aborted = false,
+                    style = style,
+                    applyHeadFadeIn = true,
+                )
+            }
+            val headBytes = minOf(headFadeFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES, safeCandLen)
+            if (headBytes > 0) {
+                val headSlice = candidatePcm.copyOfRange(0, headBytes)
+                val fadedHead = StereoCrossfadeMixer.applyCosineFadeIn(headSlice, headFadeFrames)
+                when (writeTransitionDataStatus(
+                    fadedHead,
+                    0,
+                    fadedHead.size,
+                    stepBytes,
+                    isCurrent,
+                    awaitIfPaused,
+                    isSeekInterrupted,
+                    isSkipInterrupted,
+                    writeTransitionChunk,
+                    onChunkWritten = { off, written ->
+                        onRawRollingChunk(candidatePcm, off, written)
+                    },
+                )) {
+                    ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                    ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                    ChunkWriteStatus.SEEK_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, seekInterrupted = true)
+                    ChunkWriteStatus.SKIP_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, skipInterrupted = true)
+                    ChunkWriteStatus.COMPLETED ->
+                        return TransitionResult(fadedHead.size, false, false, style)
+                }
+            }
+            return TransitionResult(0, false, false, style)
+        }
+        TrackTransitionStyle.ROLLING_SHORT_SPLICE -> {
+            val maxSpliceBytes = rollingSpliceFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+            val blendLen = minOf(safeTailLen, safeCandLen, maxSpliceBytes)
+            val prefixLen = safeTailLen - blendLen
+            if (prefixLen > 0) {
+                when (writeTransitionDataStatus(
+                    tailA,
+                    0,
+                    prefixLen,
+                    stepBytes,
+                    isCurrent,
+                    awaitIfPaused,
+                    isSeekInterrupted,
+                    { false },
+                    writeRawChunk,
+                    onChunkWritten = { _, written ->
+                        onTailProgress(written)
+                    },
+                )) {
+                    ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                    ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                    ChunkWriteStatus.SEEK_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, seekInterrupted = true)
+                    ChunkWriteStatus.SKIP_INTERRUPTED,
+                    ChunkWriteStatus.COMPLETED,
+                    -> Unit
+                }
+            }
+            if (blendLen > 0) {
+                val srcTail = tailA.copyOfRange(prefixLen, safeTailLen)
+                val headB = candidatePcm.copyOfRange(0, blendLen)
+                val blended = StereoCrossfadeMixer.crossfadeBytes(srcTail, headB, maxFrames = rollingSpliceFrames)
+                if (blended.isNotEmpty()) {
+                    when (writeTransitionDataStatus(
+                        blended,
+                        0,
+                        blended.size,
+                        stepBytes,
+                        isCurrent,
+                        awaitIfPaused,
+                        isSeekInterrupted,
+                        { false },
+                        writeTransitionChunk,
+                        onChunkWritten = { off, written ->
+                            onRawRollingChunk(srcTail, off, written)
+                            onTailProgress(written)
+                        },
+                    )) {
+                        ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                        ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                        ChunkWriteStatus.SEEK_INTERRUPTED ->
+                            return TransitionResult(0, false, false, style, seekInterrupted = true)
+                        ChunkWriteStatus.SKIP_INTERRUPTED ->
+                            return TransitionResult(0, false, false, style, skipInterrupted = true)
+                        ChunkWriteStatus.COMPLETED -> {
+                            onRawRollingChunk(headB, 0, blended.size)
+                            return TransitionResult(blended.size, false, false, style, overlapBytes = blended.size)
+                        }
+                    }
+                }
+            }
+            return TransitionResult(0, false, false, style)
+        }
+        TrackTransitionStyle.MANUAL_SKIP_CROSSFADE -> {
+            val maxSkipBytes = manualSkipFadeFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+            val blendLen = minOf(safeTailLen, safeCandLen, maxSkipBytes)
+            if (blendLen > 0) {
+                val startA = if (fromTailFrontOnManual) 0 else safeTailLen - blendLen
+                val srcTail = tailA.copyOfRange(startA, startA + blendLen)
+                val headB = candidatePcm.copyOfRange(0, blendLen)
+                val blended = StereoCrossfadeMixer.crossfadeBytes(srcTail, headB, maxFrames = manualSkipFadeFrames)
+                if (blended.isNotEmpty()) {
+                    when (writeTransitionDataStatus(
+                        blended,
+                        0,
+                        blended.size,
+                        stepBytes,
+                        isCurrent,
+                        awaitIfPaused,
+                        isSeekInterrupted,
+                        { false },
+                        writeTransitionChunk,
+                        onChunkWritten = { off, written ->
+                            onRawRollingChunk(srcTail, off, written)
+                            onTailProgress(written)
+                        },
+                    )) {
+                        ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                        ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                        ChunkWriteStatus.SEEK_INTERRUPTED ->
+                            return TransitionResult(0, false, false, style, seekInterrupted = true)
+                        ChunkWriteStatus.SKIP_INTERRUPTED,
+                        ChunkWriteStatus.COMPLETED,
+                        -> {
+                            onRawRollingChunk(headB, 0, blended.size)
+                            return TransitionResult(blended.size, false, false, style, overlapBytes = blended.size)
+                        }
+                    }
+                }
+            }
+            return TransitionResult(0, false, false, style)
+        }
+    }
+}
+
+private data class StreamingHeadReadResult(
+    val bytes: ByteArray,
+    val seekInterrupted: Boolean,
+    val aborted: Boolean,
+)
+
+/**
+ * Reads up to [targetBytes] frame-aligned head bytes from a streaming candidate [stream]
+ * for rolling splice / manual skip crossfade. Preserves already-read bytes back at the
+ * front of [stream] if interrupted by seek before the transition commits.
+ */
+private fun readStreamingHeadBytes(
+    stream: StreamingMusicSegment,
+    targetBytes: Int,
+    isCurrent: () -> Boolean,
+    isSeekInterrupted: () -> Boolean,
+): StreamingHeadReadResult {
+    val alignedTarget = (targetBytes.coerceAtLeast(0) / StereoCrossfadeMixer.FRAME_BYTES) *
+        StereoCrossfadeMixer.FRAME_BYTES
+    if (alignedTarget <= 0) return StreamingHeadReadResult(ByteArray(0), false, false)
+    val buf = ByteArray(alignedTarget)
+    var got = 0
+    while (got < alignedTarget) {
+        if (!isCurrent()) {
+            if (got > 0) stream.pushBackFront(buf, 0, got)
+            return StreamingHeadReadResult(ByteArray(0), false, true)
+        }
+        if (isSeekInterrupted()) {
+            if (got > 0) stream.pushBackFront(buf, 0, got)
+            return StreamingHeadReadResult(ByteArray(0), true, false)
+        }
+        val n = stream.readFrame(buf, got, alignedTarget - got) { !isCurrent() || isSeekInterrupted() }
+        when {
+            n > 0 -> got += n
+            n == StreamingMusicSegment.READ_EOF || n == StreamingMusicSegment.READ_ERROR -> break
+            else -> {
+                if (got > 0) stream.pushBackFront(buf, 0, got)
+                return if (isCurrent() && isSeekInterrupted()) {
+                    StreamingHeadReadResult(ByteArray(0), true, false)
+                } else {
+                    StreamingHeadReadResult(ByteArray(0), false, true)
+                }
+            }
+        }
+    }
+    return StreamingHeadReadResult(if (got == buf.size) buf else buf.copyOf(got), false, false)
+}
+
 internal class StreamingMusicSegment(
     val segmentId: String,
     val presetId: String,
     val seed: Long,
     estimatedDurationMs: Long = 0L,
     val hasRollingReference: Boolean = false,
+    val rollingSessionId: String = "",
 ) {
     @Volatile
     var estimatedDurationMs: Long = estimatedDurationMs
@@ -76,6 +502,31 @@ internal class StreamingMusicSegment(
         val out = ByteArray(aligned)
         drainLocked(out, 0, aligned)
         out
+    }
+
+    /**
+     * Pushes previously drained frame-aligned PCM bytes back to the front of the queue
+     * (without double-counting `totalAppended`) so seek interruption before a streaming
+     * handoff commits loses zero audio frames.
+     */
+    fun pushBackFront(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
+        val safeOff = offset.coerceIn(0, data.size)
+        val avail = (data.size - safeOff).coerceAtMost(length.coerceAtLeast(0))
+        val aligned = (avail / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
+        if (aligned <= 0) return
+        val copy = data.copyOfRange(safeOff, safeOff + aligned)
+        lock.withLock {
+            if (cancelled) return@withLock
+            if (headOffset > 0) {
+                val head = chunks.removeFirst()
+                chunks.addFirst(head.copyOfRange(headOffset, head.size))
+                headOffset = 0
+            }
+            chunks.addFirst(copy)
+            available += aligned
+            signalVersion++
+            notEmpty.signalAll()
+        }
     }
 
     /** Append frame-aligned PCM bytes. Returns `true` if this was the very first non-empty chunk. */
@@ -264,6 +715,11 @@ internal data class StreamingLoopOutcome(
     val streamErrorCode: String?,
     val handoffStreaming: StreamProducerHandle? = null,
     val completedNaturally: Boolean = false,
+    val handoffTransitionStyle: TrackTransitionStyle? = null,
+    val handoffApplyHeadFadeIn: Boolean = false,
+    val handoffOverlapBytes: Int = 0,
+    val handoffOverlapMs: Long = 0L,
+    val handoffFromPlayedMs: Long = 0L,
 )
 
 internal data class BufferedLoopOutcome(
@@ -272,6 +728,11 @@ internal data class BufferedLoopOutcome(
     val nextStreaming: StreamProducerHandle? = null,
     val writeFailed: Boolean = false,
     val completedNaturally: Boolean = false,
+    val handoffTransitionStyle: TrackTransitionStyle? = null,
+    val handoffApplyHeadFadeIn: Boolean = false,
+    val handoffOverlapBytes: Int = 0,
+    val handoffOverlapMs: Long = 0L,
+    val handoffFromPlayedMs: Long = 0L,
 )
 
 /**
@@ -302,10 +763,11 @@ internal fun writeAllStreaming(
     stepBytes: Int,
     isCurrent: () -> Boolean,
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+    isInterrupted: () -> Boolean = { false },
 ): Boolean {
     var off = start
     val end = (start + length).coerceAtMost(data.size)
-    while (off < end && isCurrent()) {
+    while (off < end && isCurrent() && !isInterrupted()) {
         val n = minOf(stepBytes, end - off)
         val written = writeChunk(data, off, n)
         if (written < 0) return false
@@ -323,13 +785,24 @@ internal fun writeAllStreaming(
 internal fun runStreamingSegmentLoop(
     seg: StreamingMusicSegment,
     stepBytes: Int,
-    crossfadeBytes: Int = StereoCrossfadeMixer.DEFAULT_CROSSFADE_BYTES,
+    crossfadeBytes: Int = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+    tailFadeFrames: Int = StereoCrossfadeMixer.ALBUM_TAIL_FADE_FRAMES,
+    gapFrames: Int = StereoCrossfadeMixer.ALBUM_GAP_FRAMES,
+    headFadeFrames: Int = StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
+    rollingSpliceFrames: Int = StereoCrossfadeMixer.ROLLING_SPLICE_FRAMES,
+    manualSkipFadeFrames: Int = StereoCrossfadeMixer.MANUAL_SKIP_FADE_FRAMES,
+    initialPlayedBytes: Long = 0L,
     isCurrent: () -> Boolean,
     awaitIfPaused: () -> Unit,
     consumeCrossfade: () -> Boolean,
+    consumeCrossfadeTrigger: (() -> CrossfadeTrigger)? = null,
     takeBufferedNext: () -> BufferedMusicSegment?,
     takeStreamingHandoff: () -> StreamProducerHandle? = { null },
+    restoreBufferedNext: (BufferedMusicSegment) -> Unit = {},
+    restoreStreamingHandoff: (StreamProducerHandle) -> Unit = {},
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+    writeTransitionChunk: ((data: ByteArray, offset: Int, len: Int) -> Int)? = null,
+    onRawRollingChunk: (data: ByteArray, offset: Int, len: Int) -> Unit = { _, _, _ -> },
     onProgress: (positionMs: Long, durationMs: Long) -> Unit,
     onStartCrossfade: () -> Unit = {},
     consumeSeekOffset: () -> Int? = { null },
@@ -344,14 +817,20 @@ internal fun runStreamingSegmentLoop(
     val tail = ByteArray(alignedFade)
     var tailLen = 0
     val readBuf = ByteArray(alignedStep)
-    var playedBytes = 0L
+    var playedBytes = initialPlayedBytes.coerceAtLeast(0L)
     var eofReached = false
     var streamErr: String? = null
     var replayOffset = -1
+    val txWriter = writeTransitionChunk ?: writeChunk
+    val readTrigger: () -> CrossfadeTrigger = {
+        consumeCrossfadeTrigger?.invoke()
+            ?: if (consumeCrossfade()) CrossfadeTrigger.MANUAL else CrossfadeTrigger.NONE
+    }
 
     fun flushTailFront(maxBytes: Int): Boolean {
         val take = minOf(maxBytes, tailLen)
         if (take <= 0) return true
+        if (hasPendingSeek()) return true
         val written = writeChunk(tail, 0, take)
         if (written < 0) return false
         if (written == 0) return true
@@ -367,7 +846,8 @@ internal fun runStreamingSegmentLoop(
 
     fun appendToTail(src: ByteArray, len: Int): Boolean {
         if (alignedFade == 0) {
-            if (!writeAllStreaming(src, 0, len, alignedStep, isCurrent, writeChunk)) return false
+            if (!writeAllStreaming(src, 0, len, alignedStep, isCurrent, writeChunk, hasPendingSeek)) return false
+            if (hasPendingSeek()) return true
             playedBytes += len.toLong()
             onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
             return true
@@ -376,9 +856,11 @@ internal fun runStreamingSegmentLoop(
         if (overflow > 0) {
             val fromTail = minOf(overflow, tailLen)
             if (fromTail > 0 && !flushTailFront(fromTail)) return false
+            if (hasPendingSeek()) return true
             val stillOverflow = (tailLen + len) - alignedFade
             if (stillOverflow > 0) {
-                if (!writeAllStreaming(src, 0, stillOverflow, alignedStep, isCurrent, writeChunk)) return false
+                if (!writeAllStreaming(src, 0, stillOverflow, alignedStep, isCurrent, writeChunk, hasPendingSeek)) return false
+                if (hasPendingSeek()) return true
                 playedBytes += stillOverflow.toLong()
                 val keep = len - stillOverflow
                 if (keep > 0) {
@@ -394,35 +876,161 @@ internal fun runStreamingSegmentLoop(
         return true
     }
 
-    fun performCrossfade(candidate: BufferedMusicSegment): StreamingLoopOutcome {
-        onStartCrossfade()
-        val remain = tailLen.coerceAtMost(alignedFade)
-        val blendLen = minOf(remain, candidate.pcm.size)
-        val prefixLen = remain - blendLen
-        if (prefixLen > 0 && !writeAllStreaming(tail, 0, prefixLen, alignedStep, isCurrent, writeChunk)) {
-            return StreamingLoopOutcome(null, 0, true, null)
+    /** Returns `null` when seek interrupted the transition and caller must `continue`. */
+    fun performTransition(candidate: BufferedMusicSegment, manualSkip: Boolean): StreamingLoopOutcome? {
+        val style = resolveTrackTransitionStyle(
+            manualSkip = manualSkip,
+            fromRollingSessionId = seg.rollingSessionId,
+            toHasRollingReference = candidate.hasRollingReference,
+            toRollingSessionId = candidate.rollingSessionId,
+        )
+        val res = executeTrackTransition(
+            style = style,
+            tailA = tail,
+            tailLen = tailLen,
+            fromTailFrontOnManual = true,
+            candidatePcm = candidate.pcm,
+            deferHeadFadeToNext = false,
+            stepBytes = alignedStep,
+            tailFadeFrames = tailFadeFrames,
+            gapFrames = gapFrames,
+            headFadeFrames = headFadeFrames,
+            rollingSpliceFrames = rollingSpliceFrames,
+            manualSkipFadeFrames = manualSkipFadeFrames,
+            isCurrent = isCurrent,
+            awaitIfPaused = awaitIfPaused,
+            isSeekInterrupted = hasPendingSeek,
+            isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+            writeRawChunk = writeChunk,
+            writeTransitionChunk = txWriter,
+            onRawRollingChunk = onRawRollingChunk,
+            onTailProgress = { written ->
+                playedBytes += written.toLong()
+                onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+            },
+            onStartCrossfade = onStartCrossfade,
+        )
+        if (res.writeFailed) return StreamingLoopOutcome(null, 0, true, null, handoffTransitionStyle = style)
+        if (res.aborted) return StreamingLoopOutcome(null, 0, false, null, handoffTransitionStyle = style)
+        if (res.seekInterrupted) {
+            restoreBufferedNext(candidate)
+            return null
         }
-        val tailA = if (blendLen > 0) tail.copyOfRange(prefixLen, remain) else ByteArray(0)
-        val headB = if (blendLen > 0) candidate.pcm.copyOfRange(0, blendLen) else ByteArray(0)
-        val blended = StereoCrossfadeMixer.crossfadeBytes(tailA, headB)
-        if (blended.isNotEmpty() && !writeAllStreaming(blended, 0, blended.size, alignedStep, isCurrent, writeChunk)) {
-            return StreamingLoopOutcome(null, 0, true, null)
+        val finalStyle = if (res.skipInterrupted) TrackTransitionStyle.MANUAL_SKIP_CROSSFADE else style
+        val fromPlayedMs = bytesToDurationMs(playedBytes)
+        return StreamingLoopOutcome(
+            nextSegment = candidate,
+            nextOffset = if (res.skipInterrupted) 0 else res.nextOffset,
+            writeFailed = false,
+            streamErrorCode = null,
+            handoffTransitionStyle = finalStyle,
+            handoffOverlapBytes = res.overlapBytes,
+            handoffOverlapMs = bytesToDurationMs(res.overlapBytes.toLong()),
+            handoffFromPlayedMs = fromPlayedMs,
+        )
+    }
+
+    /** Returns `null` when seek interrupted the streaming transition and caller must `continue`. */
+    fun performStreamingTransition(promoted: StreamProducerHandle, manualSkip: Boolean): StreamingLoopOutcome? {
+        val style = resolveTrackTransitionStyle(
+            manualSkip = manualSkip,
+            fromRollingSessionId = seg.rollingSessionId,
+            toHasRollingReference = promoted.segment.hasRollingReference,
+            toRollingSessionId = promoted.segment.rollingSessionId,
+        )
+        val safeTailLen = (tailLen.coerceIn(0, tail.size) / StereoCrossfadeMixer.FRAME_BYTES) *
+            StereoCrossfadeMixer.FRAME_BYTES
+        val headBytes: ByteArray = when (style) {
+            TrackTransitionStyle.ALBUM_BREATHING_GAP -> ByteArray(0)
+            TrackTransitionStyle.ROLLING_SHORT_SPLICE -> {
+                val maxBlend = rollingSpliceFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+                val headRes = readStreamingHeadBytes(
+                    promoted.segment,
+                    minOf(safeTailLen, maxBlend),
+                    isCurrent,
+                    hasPendingSeek,
+                )
+                if (headRes.aborted) {
+                    return StreamingLoopOutcome(null, 0, false, null, handoffTransitionStyle = style)
+                }
+                if (headRes.seekInterrupted) {
+                    restoreStreamingHandoff(promoted)
+                    return null
+                }
+                headRes.bytes
+            }
+            TrackTransitionStyle.MANUAL_SKIP_CROSSFADE -> {
+                val maxBlend = manualSkipFadeFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+                val headRes = readStreamingHeadBytes(
+                    promoted.segment,
+                    minOf(safeTailLen, maxBlend),
+                    isCurrent,
+                    hasPendingSeek,
+                )
+                if (headRes.aborted) {
+                    return StreamingLoopOutcome(null, 0, false, null, handoffTransitionStyle = style)
+                }
+                if (headRes.seekInterrupted) {
+                    restoreStreamingHandoff(promoted)
+                    return null
+                }
+                headRes.bytes
+            }
         }
-        return StreamingLoopOutcome(candidate, blended.size, false, null)
+        val res = executeTrackTransition(
+            style = style,
+            tailA = tail,
+            tailLen = tailLen,
+            fromTailFrontOnManual = true,
+            candidatePcm = headBytes,
+            deferHeadFadeToNext = (style == TrackTransitionStyle.ALBUM_BREATHING_GAP),
+            stepBytes = alignedStep,
+            tailFadeFrames = tailFadeFrames,
+            gapFrames = gapFrames,
+            headFadeFrames = headFadeFrames,
+            rollingSpliceFrames = rollingSpliceFrames,
+            manualSkipFadeFrames = manualSkipFadeFrames,
+            isCurrent = isCurrent,
+            awaitIfPaused = awaitIfPaused,
+            isSeekInterrupted = hasPendingSeek,
+            isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+            writeRawChunk = writeChunk,
+            writeTransitionChunk = txWriter,
+            onRawRollingChunk = onRawRollingChunk,
+            onTailProgress = { written ->
+                playedBytes += written.toLong()
+                onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+            },
+            onStartCrossfade = onStartCrossfade,
+        )
+        if (res.writeFailed) return StreamingLoopOutcome(null, 0, true, null, handoffTransitionStyle = style)
+        if (res.aborted) return StreamingLoopOutcome(null, 0, false, null, handoffTransitionStyle = style)
+        if (res.seekInterrupted) {
+            if (headBytes.isNotEmpty()) {
+                promoted.segment.pushBackFront(headBytes)
+            }
+            restoreStreamingHandoff(promoted)
+            return null
+        }
+        val finalStyle = if (res.skipInterrupted) TrackTransitionStyle.MANUAL_SKIP_CROSSFADE else style
+        val fromPlayedMs = bytesToDurationMs(playedBytes)
+        return StreamingLoopOutcome(
+            nextSegment = null,
+            nextOffset = 0,
+            writeFailed = false,
+            streamErrorCode = null,
+            handoffStreaming = promoted,
+            handoffTransitionStyle = finalStyle,
+            handoffApplyHeadFadeIn = !res.skipInterrupted && res.applyHeadFadeIn,
+            handoffOverlapBytes = res.overlapBytes,
+            handoffOverlapMs = bytesToDurationMs(res.overlapBytes.toLong()),
+            handoffFromPlayedMs = fromPlayedMs,
+        )
     }
 
     while (isCurrent()) {
         awaitIfPaused()
         if (!isCurrent()) break
-
-        if (consumeCrossfade()) {
-            val candidate = takeBufferedNext()
-            if (candidate != null) return performCrossfade(candidate)
-            val promoted = takeStreamingHandoff()
-            if (promoted != null) {
-                return StreamingLoopOutcome(null, 0, false, null, handoffStreaming = promoted)
-            }
-        }
 
         val seekTarget = consumeSeekOffset()
         if (seekTarget != null && readSeekedAt != null) {
@@ -436,18 +1044,35 @@ internal fun runStreamingSegmentLoop(
             continue
         }
 
+        val trigger = readTrigger()
+        if (trigger != CrossfadeTrigger.NONE) {
+            val isManual = trigger == CrossfadeTrigger.MANUAL
+            val candidate = takeBufferedNext()
+            if (candidate != null) {
+                val out = performTransition(candidate, isManual)
+                if (out != null) return out
+                continue
+            }
+            val promoted = takeStreamingHandoff()
+            if (promoted != null) {
+                val out = performStreamingTransition(promoted, isManual)
+                if (out != null) return out
+                continue
+            }
+        }
+
         if (replayOffset >= 0 && readSeekedAt != null) {
             // Capture version BEFORE reading so any concurrent append/EOF/seek/cancel
             // landing after a 0-byte read advances signalVersion and wakes immediately.
             val observedVer = seg.signalVersion()
             val n = readSeekedAt(replayOffset, readBuf, alignedStep)
             if (n > 0) {
-                if (!writeAllStreaming(readBuf, 0, n, alignedStep, isCurrent, writeChunk)) {
+                if (!appendToTail(readBuf, n)) {
                     return StreamingLoopOutcome(null, 0, true, null)
                 }
-                replayOffset += n
-                playedBytes = replayOffset.toLong()
-                onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+                if (!hasPendingSeek()) {
+                    replayOffset += n
+                }
                 continue
             }
             // Read returned empty (caught up to buffer tail). On EOF, perform one final
@@ -455,23 +1080,28 @@ internal fun runStreamingSegmentLoop(
             if (seg.isEof() || eofReached) {
                 val tailN = readSeekedAt(replayOffset, readBuf, alignedStep)
                 if (tailN > 0) {
-                    if (!writeAllStreaming(readBuf, 0, tailN, alignedStep, isCurrent, writeChunk)) {
+                    if (!appendToTail(readBuf, tailN)) {
                         return StreamingLoopOutcome(null, 0, true, null)
                     }
-                    replayOffset += tailN
-                    playedBytes = replayOffset.toLong()
-                    onProgress(bytesToDurationMs(playedBytes), seg.exactDurationMs)
+                    if (!hasPendingSeek()) {
+                        replayOffset += tailN
+                    }
                     continue
                 }
-                // Guaranteed drained up to buffer tail at EOF — exit replay cleanly.
+                // Guaranteed drained up to buffer tail at EOF — keep retained tailLen so the
+                // unified EOF transition path still applies tail fade-out / rolling splice!
                 eofReached = true
-                tailLen = 0
                 replayOffset = -1
             } else if (seg.isCancelled()) {
                 break
             } else if (seg.isError()) {
                 streamErr = seg.errorCode() ?: "MUSIC_READ_FAILED"
                 break
+            } else if (tailLen > 0) {
+                if (!flushTailFront(alignedStep)) {
+                    return StreamingLoopOutcome(null, 0, true, null)
+                }
+                continue
             } else {
                 // Block on condition variable until new PCM, EOF, error, cancel, or seek
                 // advances signalVersion — never busy-spin even when seg still holds old chunks.
@@ -535,17 +1165,21 @@ internal fun runStreamingSegmentLoop(
         } else {
             val candidate = takeBufferedNext()
             if (candidate != null) {
-                return performCrossfade(candidate)
+                val out = performTransition(candidate, manualSkip = false)
+                if (out != null) return out
+                continue
+            }
+            val promoted = takeStreamingHandoff()
+            if (promoted != null) {
+                val out = performStreamingTransition(promoted, manualSkip = false)
+                if (out != null) return out
+                continue
             }
             if (tailLen > 0) {
                 if (!flushTailFront(alignedStep)) {
                     return StreamingLoopOutcome(null, 0, true, null)
                 }
             } else {
-                val promoted = takeStreamingHandoff()
-                if (promoted != null) {
-                    return StreamingLoopOutcome(null, 0, false, null, handoffStreaming = promoted)
-                }
                 break
             }
         }
@@ -560,31 +1194,45 @@ internal fun runStreamingSegmentLoop(
 }
 
 /**
- * Pure-JVM driver for buffered stereo PCM playback with 2 s equal-power crossfade
- * and streaming-handoff support. Reuses [writeAllStreaming] so buffered and
- * streaming paths share one exact chunked write loop.
+ * Pure-JVM driver for buffered stereo PCM playback with album breathing gap,
+ * rolling short splice, manual skip crossfade, and streaming-handoff support.
  */
 internal fun runBufferedSegmentLoop(
     activeSeg: BufferedMusicSegment,
     startOffset: Int,
     stepBytes: Int,
-    crossfadeBytes: Int = StereoCrossfadeMixer.DEFAULT_CROSSFADE_BYTES,
+    crossfadeBytes: Int = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+    tailFadeFrames: Int = StereoCrossfadeMixer.ALBUM_TAIL_FADE_FRAMES,
+    gapFrames: Int = StereoCrossfadeMixer.ALBUM_GAP_FRAMES,
+    headFadeFrames: Int = StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
+    rollingSpliceFrames: Int = StereoCrossfadeMixer.ROLLING_SPLICE_FRAMES,
+    manualSkipFadeFrames: Int = StereoCrossfadeMixer.MANUAL_SKIP_FADE_FRAMES,
     isCurrent: () -> Boolean,
     awaitIfPaused: () -> Unit,
     consumeCrossfade: () -> Boolean,
+    consumeCrossfadeTrigger: (() -> CrossfadeTrigger)? = null,
     hasBufferedNext: () -> Boolean,
     takeCrossfadeCandidate: () -> Pair<BufferedMusicSegment?, StreamProducerHandle?>,
+    restoreCandidate: (BufferedMusicSegment?, StreamProducerHandle?) -> Unit = { _, _ -> },
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
+    writeTransitionChunk: ((data: ByteArray, offset: Int, len: Int) -> Int)? = null,
+    onRawRollingChunk: (data: ByteArray, offset: Int, len: Int) -> Unit = { _, _, _ -> },
     onProgress: (positionMs: Long) -> Unit,
     onStartCrossfade: () -> Unit = {},
     consumeSeekOffset: () -> Int? = { null },
+    hasPendingSeek: () -> Boolean = { false },
     onSeekFlush: () -> Unit = {},
 ): BufferedLoopOutcome {
     var offset = startOffset
     val pcm = activeSeg.pcm
     val fadeBytes = minOf(crossfadeBytes, pcm.size / 2)
+    val txWriter = writeTransitionChunk ?: writeChunk
+    val readTrigger: () -> CrossfadeTrigger = {
+        consumeCrossfadeTrigger?.invoke()
+            ?: if (consumeCrossfade()) CrossfadeTrigger.MANUAL else CrossfadeTrigger.NONE
+    }
 
-    while (offset < pcm.size && isCurrent()) {
+    while ((offset < pcm.size || hasPendingSeek() || hasBufferedNext()) && isCurrent()) {
         awaitIfPaused()
         if (!isCurrent()) break
 
@@ -599,29 +1247,167 @@ internal fun runBufferedSegmentLoop(
             continue
         }
 
-        if (consumeCrossfade() || (pcm.size - offset <= fadeBytes && hasBufferedNext())) {
+        val trigger = readTrigger()
+        val atTailLookahead = pcm.size - offset <= fadeBytes && hasBufferedNext()
+        if (trigger != CrossfadeTrigger.NONE || atTailLookahead) {
+            val isManual = trigger == CrossfadeTrigger.MANUAL
             val (candidate, pendingHandoff) = takeCrossfadeCandidate()
             if (candidate != null) {
-                onStartCrossfade()
-                val remain = (pcm.size - offset).coerceAtMost(crossfadeBytes)
-                val blendLen = minOf(remain, candidate.pcm.size)
-                val prefixLen = remain - blendLen
-                if (prefixLen > 0 && !writeAllStreaming(pcm, offset, prefixLen, stepBytes, isCurrent, writeChunk)) {
-                    return BufferedLoopOutcome(writeFailed = true)
+                val style = resolveTrackTransitionStyle(
+                    manualSkip = isManual,
+                    fromRollingSessionId = activeSeg.rollingSessionId,
+                    toHasRollingReference = candidate.hasRollingReference,
+                    toRollingSessionId = candidate.rollingSessionId,
+                )
+                val remainLen = (pcm.size - offset).coerceAtLeast(0)
+                val sliceLen = if (isManual) {
+                    minOf(remainLen, manualSkipFadeFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES)
+                } else {
+                    remainLen
                 }
-                val tailA = pcm.copyOfRange(offset + prefixLen, offset + remain)
-                val headB = candidate.pcm.copyOfRange(0, blendLen)
-                val blended = StereoCrossfadeMixer.crossfadeBytes(tailA, headB)
-                if (!writeAllStreaming(blended, 0, blended.size, stepBytes, isCurrent, writeChunk)) {
-                    return BufferedLoopOutcome(writeFailed = true)
+                val tailSlice = pcm.copyOfRange(offset, offset + sliceLen)
+                var progressOffset = offset
+                val res = executeTrackTransition(
+                    style = style,
+                    tailA = tailSlice,
+                    tailLen = tailSlice.size,
+                    fromTailFrontOnManual = true,
+                    candidatePcm = candidate.pcm,
+                    deferHeadFadeToNext = false,
+                    stepBytes = stepBytes,
+                    tailFadeFrames = tailFadeFrames,
+                    gapFrames = gapFrames,
+                    headFadeFrames = headFadeFrames,
+                    rollingSpliceFrames = rollingSpliceFrames,
+                    manualSkipFadeFrames = manualSkipFadeFrames,
+                    isCurrent = isCurrent,
+                    awaitIfPaused = awaitIfPaused,
+                    isSeekInterrupted = hasPendingSeek,
+                    isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+                    writeRawChunk = writeChunk,
+                    writeTransitionChunk = txWriter,
+                    onRawRollingChunk = onRawRollingChunk,
+                    onTailProgress = { written ->
+                        progressOffset += written
+                        onProgress(bytesToDurationMs(progressOffset.toLong()))
+                    },
+                    onStartCrossfade = onStartCrossfade,
+                )
+                if (res.writeFailed) return BufferedLoopOutcome(writeFailed = true, handoffTransitionStyle = style)
+                if (res.aborted) return BufferedLoopOutcome(handoffTransitionStyle = style)
+                if (res.seekInterrupted) {
+                    restoreCandidate(candidate, null)
+                    continue
                 }
-                return BufferedLoopOutcome(nextBuffered = candidate, nextOffset = blended.size)
+                val finalStyle = if (res.skipInterrupted) TrackTransitionStyle.MANUAL_SKIP_CROSSFADE else style
+                return BufferedLoopOutcome(
+                    nextBuffered = candidate,
+                    nextOffset = if (res.skipInterrupted) 0 else res.nextOffset,
+                    handoffTransitionStyle = finalStyle,
+                    handoffOverlapBytes = res.overlapBytes,
+                    handoffOverlapMs = bytesToDurationMs(res.overlapBytes.toLong()),
+                    handoffFromPlayedMs = bytesToDurationMs(progressOffset.toLong()),
+                )
             }
             if (pendingHandoff != null) {
-                return BufferedLoopOutcome(nextStreaming = pendingHandoff)
+                val style = resolveTrackTransitionStyle(
+                    manualSkip = isManual,
+                    fromRollingSessionId = activeSeg.rollingSessionId,
+                    toHasRollingReference = pendingHandoff.segment.hasRollingReference,
+                    toRollingSessionId = pendingHandoff.segment.rollingSessionId,
+                )
+                val remainLen = (pcm.size - offset).coerceAtLeast(0)
+                val sliceLen = if (isManual) {
+                    minOf(remainLen, manualSkipFadeFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES)
+                } else {
+                    remainLen
+                }
+                val tailSlice = pcm.copyOfRange(offset, offset + sliceLen)
+                val safeTailLen = (tailSlice.size / StereoCrossfadeMixer.FRAME_BYTES) *
+                    StereoCrossfadeMixer.FRAME_BYTES
+                val headBytes: ByteArray = when (style) {
+                    TrackTransitionStyle.ALBUM_BREATHING_GAP -> ByteArray(0)
+                    TrackTransitionStyle.ROLLING_SHORT_SPLICE -> {
+                        val maxBlend = rollingSpliceFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+                        val headRes = readStreamingHeadBytes(
+                            pendingHandoff.segment,
+                            minOf(safeTailLen, maxBlend),
+                            isCurrent,
+                            hasPendingSeek,
+                        )
+                        if (headRes.aborted) return BufferedLoopOutcome(handoffTransitionStyle = style)
+                        if (headRes.seekInterrupted) {
+                            restoreCandidate(null, pendingHandoff)
+                            continue
+                        }
+                        headRes.bytes
+                    }
+                    TrackTransitionStyle.MANUAL_SKIP_CROSSFADE -> {
+                        val maxBlend = manualSkipFadeFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+                        val headRes = readStreamingHeadBytes(
+                            pendingHandoff.segment,
+                            minOf(safeTailLen, maxBlend),
+                            isCurrent,
+                            hasPendingSeek,
+                        )
+                        if (headRes.aborted) return BufferedLoopOutcome(handoffTransitionStyle = style)
+                        if (headRes.seekInterrupted) {
+                            restoreCandidate(null, pendingHandoff)
+                            continue
+                        }
+                        headRes.bytes
+                    }
+                }
+                var progressOffset = offset
+                val res = executeTrackTransition(
+                    style = style,
+                    tailA = tailSlice,
+                    tailLen = tailSlice.size,
+                    fromTailFrontOnManual = true,
+                    candidatePcm = headBytes,
+                    deferHeadFadeToNext = (style == TrackTransitionStyle.ALBUM_BREATHING_GAP),
+                    stepBytes = stepBytes,
+                    tailFadeFrames = tailFadeFrames,
+                    gapFrames = gapFrames,
+                    headFadeFrames = headFadeFrames,
+                    rollingSpliceFrames = rollingSpliceFrames,
+                    manualSkipFadeFrames = manualSkipFadeFrames,
+                    isCurrent = isCurrent,
+                    awaitIfPaused = awaitIfPaused,
+                    isSeekInterrupted = hasPendingSeek,
+                    isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+                    writeRawChunk = writeChunk,
+                    writeTransitionChunk = txWriter,
+                    onRawRollingChunk = onRawRollingChunk,
+                    onTailProgress = { written ->
+                        progressOffset += written
+                        onProgress(bytesToDurationMs(progressOffset.toLong()))
+                    },
+                    onStartCrossfade = onStartCrossfade,
+                )
+                if (res.writeFailed) return BufferedLoopOutcome(writeFailed = true, handoffTransitionStyle = style)
+                if (res.aborted) return BufferedLoopOutcome(handoffTransitionStyle = style)
+                if (res.seekInterrupted) {
+                    if (headBytes.isNotEmpty()) {
+                        pendingHandoff.segment.pushBackFront(headBytes)
+                    }
+                    restoreCandidate(null, pendingHandoff)
+                    continue
+                }
+                val finalStyle = if (res.skipInterrupted) TrackTransitionStyle.MANUAL_SKIP_CROSSFADE else style
+                return BufferedLoopOutcome(
+                    nextStreaming = pendingHandoff,
+                    handoffTransitionStyle = finalStyle,
+                    handoffApplyHeadFadeIn = !res.skipInterrupted && res.applyHeadFadeIn,
+                    handoffOverlapBytes = res.overlapBytes,
+                    handoffOverlapMs = bytesToDurationMs(res.overlapBytes.toLong()),
+                    handoffFromPlayedMs = bytesToDurationMs(progressOffset.toLong()),
+                )
             }
+            if (offset >= pcm.size) break
         }
 
+        if (offset >= pcm.size) break
         val writeLen = minOf(stepBytes, pcm.size - offset)
         val written = writeChunk(pcm, offset, writeLen)
         if (written < 0) {

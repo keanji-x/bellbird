@@ -3104,6 +3104,36 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Next track ready'**
   String get radioUpNextReady;
+
+  /// No description provided for @radioRollingExtendedCount.
+  ///
+  /// In en, this message translates to:
+  /// **'Extended {count} segments'**
+  String radioRollingExtendedCount(int count);
+
+  /// No description provided for @radioUpNextPreparingPct.
+  ///
+  /// In en, this message translates to:
+  /// **'Arranging next · {pct}%'**
+  String radioUpNextPreparingPct(int pct);
+
+  /// No description provided for @radioUpNextPreparingStage.
+  ///
+  /// In en, this message translates to:
+  /// **'Arranging next · {stage}'**
+  String radioUpNextPreparingStage(String stage);
+
+  /// No description provided for @radioUpNextReadyTap.
+  ///
+  /// In en, this message translates to:
+  /// **'Next track ready · Tap to play ›'**
+  String get radioUpNextReadyTap;
+
+  /// No description provided for @radioRollingUpNextReadyTap.
+  ///
+  /// In en, this message translates to:
+  /// **'Next segment ready +{bufferedSecs}s · Tap ›'**
+  String radioRollingUpNextReadyTap(int bufferedSecs);
 }
 
 class _AppLocalizationsDelegate
