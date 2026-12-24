@@ -81,6 +81,7 @@ class MusicRadioPlaybackSnapshot {
     stageTotal = 0;
     positionMs = 0;
     lastObservedPosMs = 0;
+    seekableMs = 0;
     durationMs = (durationSecs * 1000).round();
     amplitude = 0.0;
   }
@@ -171,6 +172,8 @@ class MusicRadioPlaybackSnapshot {
   /// Applies telemetry fields from a native [MusicPlaybackEvent] and updates
   /// favorite completion tracking.
   void applyEventTelemetry(MusicPlaybackEvent event) {
+    final segChanged =
+        event.segmentId.isNotEmpty && event.segmentId != segmentId;
     if (event.segmentId.isNotEmpty) segmentId = event.segmentId;
     final prevPos = lastObservedPosMs;
     positionMs = event.positionMs;
@@ -189,7 +192,7 @@ class MusicRadioPlaybackSnapshot {
     amplitude = event.amplitude;
     thermalLevel = event.thermalLevel;
     errorMessage = event.error;
-    if (event.seekableMs > 0 || event.state == MusicPlaybackState.idle) {
+    if (segChanged || event.seekableMs > 0 || event.state == MusicPlaybackState.idle) {
       seekableMs = event.seekableMs;
     }
     if (event.waveformPeaks.isNotEmpty) waveformPeaks = event.waveformPeaks;

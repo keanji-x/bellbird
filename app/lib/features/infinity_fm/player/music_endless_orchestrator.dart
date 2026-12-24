@@ -36,6 +36,7 @@ class MusicEndlessOrchestrator {
     required this._onStartNewSegment,
     required this._onPlayLocalTrack,
     this._isLockedOneShot,
+    this._isBufferingUnconfirmed,
   });
 
   final VoicePlatformBridge bridge;
@@ -65,10 +66,36 @@ class MusicEndlessOrchestrator {
   })
   _onPlayLocalTrack;
   final bool Function()? _isLockedOneShot;
+  final bool Function()? _isBufferingUnconfirmed;
 
   bool get _locked => _isLockedOneShot?.call() ?? false;
+  bool get _unconfirmedBuffering => _isBufferingUnconfirmed?.call() ?? false;
 
   String? lastLocalStartErrorCode;
+  bool _npuSleeping = false;
+  double _observedRtf = 1.25;
+  bool _lastBuildInterludeSuggested = false;
+
+  bool get npuSleeping => _npuSleeping;
+  double get observedRtf => _observedRtf;
+  bool get lastBuildInterludeSuggested => _lastBuildInterludeSuggested;
+
+  bool consumeBuildInterludeSuggestion() {
+    final suggested = _lastBuildInterludeSuggested;
+    _lastBuildInterludeSuggested = false;
+    return suggested;
+  }
+
+  void recordObservedRtf(double rtf) {
+    if (rtf.isFinite && rtf >= 0.1) {
+      _observedRtf = rtf.clamp(0.5, 4.0);
+    }
+  }
+
+  void resetRunwayState() {
+    _npuSleeping = false;
+    _lastBuildInterludeSuggested = false;
+  }
 
   bool get _allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -105,25 +132,145 @@ class MusicEndlessOrchestrator {
     );
   }
 
+  RadioRunwaySnapshot computeRunwaySnapshot({
+    int queuedLocalDurationMs = 0,
+    int inFlightBufferedAudioMs = 0,
+    double? effectiveRtf,
+  }) {
+    final tune = _currentTune();
+    final catalog = buildUnifiedCatalog();
+    final isLocalActive =
+        snap.playingCachedId != null || snap.playingFavoriteId != null;
+    // R_safe counts ONLY confirmed playable audio (never ungenerated or
+    // unconfirmed promoted/paused buffering, nor stale idle/error data).
+    final isUnconfirmedLive =
+        snap.isIdle ||
+        snap.isGenerating ||
+        snap.state == MusicPlaybackState.error ||
+        (!isLocalActive && _unconfirmedBuffering);
+    final int confirmedEndMs;
+    if (isUnconfirmedLive) {
+      confirmedEndMs = 0;
+    } else if (isLocalActive) {
+      confirmedEndMs = snap.durationMs > 0 ? snap.durationMs : snap.seekableMs;
+    } else {
+      confirmedEndMs = snap.seekableMs;
+    }
+    final remainingMs =
+        confirmedEndMs > snap.positionMs ? confirmedEndMs - snap.positionMs : 0;
+
+    // Include confirmed ready staged local track duration in R_safe.
+    var readyQueuedMs = queuedLocalDurationMs > 0 ? queuedLocalDurationMs : 0;
+    if (replay.ready && replay.trackId != null) {
+      final staged = catalog
+          .where((t) => t.id == replay.trackId)
+          .firstOrNull;
+      if (staged != null && staged.durationMs > 0) {
+        readyQueuedMs += staged.durationMs;
+      }
+    }
+
+    // Un-decoded tail of an active live stream belongs in R_forecast, not R_safe.
+    final int liveUnbufferedMs;
+    if (!isLocalActive &&
+        !snap.isIdle &&
+        snap.state != MusicPlaybackState.error) {
+      liveUnbufferedMs = isUnconfirmedLive
+          ? (snap.durationMs > 0 ? snap.durationMs : 0)
+          : (snap.durationMs > snap.seekableMs
+                ? snap.durationMs - snap.seekableMs
+                : 0);
+    } else {
+      liveUnbufferedMs = 0;
+    }
+    final forecastExtraMs =
+        (inFlightBufferedAudioMs > 0 ? inFlightBufferedAudioMs : 0) +
+        liveUnbufferedMs;
+
+    final totalCacheBytes = history.recentTracks.fold<int>(
+      0,
+      (sum, t) => sum + (t.sizeBytes > 0 ? t.sizeBytes : 0),
+    );
+    return EndlessRadioScheduler.computeRunway(
+      catalog: catalog,
+      presetId: tune.presetId,
+      remainingCurrentMs: remainingMs,
+      queuedLocalDurationMs: readyQueuedMs,
+      inFlightBufferedAudioMs: forecastExtraMs,
+      hasPendingTransition: replay.ready || prebuffer.bufferedNext,
+      voiceSwitch: tune.effectiveLyrics.trim().isNotEmpty,
+      effectiveRtf: effectiveRtf ?? _observedRtf,
+      thermalLevel: snap.thermalLevel,
+      cacheTrackCount: history.recentTracks.length,
+      cacheBytes: totalCacheBytes,
+    );
+  }
+
+  /// Pure deterministic getter (zero RNG): true only when thermal is critical,
+  /// nothing is currently playing/paused, and the station has zero eligible
+  /// local tracks to loop.
+  bool get pausedWaitingCooldown {
+    if (_allowAutoPrebuffer || snap.isPlaying || snap.isPaused) return false;
+    final tune = _currentTune();
+    return !EndlessRadioScheduler.hasEligibleLocalForThermal(
+      catalog: buildUnifiedCatalog(),
+      presetId: tune.presetId,
+      wantVocal: tune.effectiveLyrics.trim().isNotEmpty,
+      recentCanonicalIds: tracker.recentCanonicalIds,
+      thermalLevel: snap.thermalLevel,
+      excludedTrackIds: replay.failedStageTrackIds,
+    );
+  }
+
   bool scheduleNextForCurrentTurn(
     String forSegmentId, {
     String eventPrebufferSegmentId = '',
   }) {
     if (_locked || !tracker.tryClaimScheduleTurn()) return false;
-    final slot = scheduler.scheduleNext(
-      ctx: schedulerContext(),
-      catalog: buildUnifiedCatalog(),
+    final ctx = schedulerContext();
+    final catalog = buildUnifiedCatalog();
+    final runway = computeRunwaySnapshot(
+      inFlightBufferedAudioMs: prebuffer.bufferedMs,
+    );
+    final decision = scheduler.evaluateRunway(
+      ctx: ctx,
+      catalog: catalog,
+      runway: runway,
+      npuCurrentlySleeping: _npuSleeping,
       excludedTrackIds: replay.failedStageTrackIds,
     );
-    if (slot.source != RadioSlotSource.fresh && slot.track != null) {
-      if (!replay.ready &&
-          !(replay.loading && replay.trackId == slot.track!.id)) {
+    _npuSleeping = decision.shouldSleepNpu;
+    _lastBuildInterludeSuggested = decision.shouldBuildInterlude;
+
+    if (decision.directive == RunwayThermalDirective.pauseCooldown) {
+      tracker.releaseScheduleTurn();
+      return false;
+    }
+
+    final slot = decision.slot;
+    if (slot != null &&
+        slot.source != RadioSlotSource.fresh &&
+        slot.track != null) {
+      if (!replay.canSkipStaging(slot.track!)) {
         unawaited(stageSlot(slot));
+      }
+      // Honor decision.shouldSleepNpu identically to the simulation: when a
+      // local interlude is scheduled with shouldSleepNpu == false (vocal runway
+      // overlap), overlap background NPU production during the interlude!
+      if (!decision.shouldSleepNpu &&
+          _allowAutoPrebuffer &&
+          EndlessRadioScheduler.canStartFreshPrebuffer(
+            bufferedNext: prebuffer.bufferedNext,
+            prebuffering: prebuffer.prebuffering,
+            eventPrebufferSegmentId: eventPrebufferSegmentId,
+          )) {
+        _onTriggerPrebuffer(forSegmentId);
       }
       return true;
     }
     unawaited(stageBestReplayIfEligible());
-    if (_allowAutoPrebuffer &&
+    if (!decision.shouldSleepNpu &&
+        _allowAutoPrebuffer &&
         EndlessRadioScheduler.canStartFreshPrebuffer(
           bufferedNext: prebuffer.bufferedNext,
           prebuffering: prebuffer.prebuffering,

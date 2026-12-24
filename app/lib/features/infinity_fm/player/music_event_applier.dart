@@ -58,6 +58,8 @@ class MusicEventApplier {
     required this._onStopInternal,
     this._onProductionJobEvent,
     this._onRenderComplete,
+    this._onVerifiedRenderComplete,
+    this._onThermalRecoveredFromCooldown,
     this._onPlaybackFailed,
     this._isLockedOneShot,
     this._onReadinessStateChanged,
@@ -106,6 +108,8 @@ class MusicEventApplier {
   _onStopInternal;
   final void Function(MusicPlaybackEvent event)? _onProductionJobEvent;
   final void Function(String segmentId)? _onRenderComplete;
+  final void Function(String segmentId)? _onVerifiedRenderComplete;
+  final void Function()? _onThermalRecoveredFromCooldown;
   final void Function(String segmentId)? _onPlaybackFailed;
   final bool Function()? _isLockedOneShot;
   final void Function()? _onReadinessStateChanged;
@@ -276,7 +280,13 @@ class MusicEventApplier {
       prebufferDriver.handleCancelled(event);
       return;
     }
-    if (continuation.explicitlyStopped) return;
+    if (continuation.explicitlyStopped) {
+      if (event.thermalLevel != snap.thermalLevel) {
+        snap.thermalLevel = event.thermalLevel;
+        _onNotify();
+      }
+      return;
+    }
 
     final prevThermal = snap.thermalLevel;
     if (continuation.bufferingPaused) {
@@ -341,6 +351,10 @@ class MusicEventApplier {
       isReattachSnapshot: reattach.awaitingInitialSnapshot || wasDetachedIdle,
     );
     if (!isOneShot) reattach.completeInitialSnapshot();
+    if (prevThermal == 'critical' &&
+        allowsAutoPrebufferForThermal(event.thermalLevel)) {
+      _onThermalRecoveredFromCooldown?.call();
+    }
     final wasThermalWaiting =
         prebuffer.waitingThermalRecovery ||
         (prevThermal == 'critical' && prebuffer.waitingForLatePrebuffer);
@@ -671,6 +685,7 @@ class MusicEventApplier {
         event.segmentId.isNotEmpty ? event.segmentId : prevSegId,
       );
     } else if (event.renderComplete && event.segmentId.isNotEmpty) {
+      _onVerifiedRenderComplete?.call(event.segmentId);
       _onRenderComplete?.call(event.segmentId);
     } else if (!continuation.explicitlyStopped &&
         prevSegId.isNotEmpty &&
