@@ -251,7 +251,7 @@ app/lib/
 │   ├── capabilities/             # ModelCapabilities + TerminalWorkspace 四插槽接口
 │   ├── platform/                 # 按域拆分 Bridge（engine / model_store / tts / music / diagnostics）
 │   │   └── models/               # 纯平台传输 DTO（diagnostic_snapshot / model_benchmark / model_guide_info / soc_arches_gen / reading_setup / music_playback_state / music_platform_models）
-│   ├── design/                   # 10 元素博朗/OKLCH 视觉原语（braun_crystal_progress_bar / braun_linear_scale / braun_primitives / braun_script_stage / braun_signal_triad / braun_play_button / braun_speaker_grille / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
+│   ├── design/                   # 10 元素博朗/OKLCH 视觉原语（braun_crystal_progress_bar / braun_linear_scale / braun_primitives / braun_script_stage / braun_signal_triad / braun_play_button / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
 │   └── l10n/                     # 多语种文案（en / zh / es / th）
 ├── shell/                        # Braun 四段式薄外壳（禁止直接 import 二级抽屉/编解码器）
 │   ├── braun_voice_home.dart     # 主壳（通过 Coordinator 编排弹窗，经 onOpenBenchmark 注入跑分导航）

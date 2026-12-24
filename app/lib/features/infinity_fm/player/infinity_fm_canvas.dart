@@ -436,9 +436,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         maxLines: 2,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          color: pal.isLight
-              ? const Color(0xFF93241E)
-              : const Color(0xFFF3B6A5),
+          color: pal.danger,
           fontSize: 12.5,
           letterSpacing: 0.2,
         ),
@@ -461,9 +459,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              color: pal.isLight
-                  ? const Color(0xFF7D3B00)
-                  : const Color(0xFFF3C99F),
+              color: pal.warning,
               fontSize: 12.5,
               letterSpacing: 0.25,
             ),
@@ -751,7 +747,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         liveRegion: spec.liveRegion,
         label: spec.semanticsLabel ?? spec.label,
         child: Material(
-          color: const Color(0x00000000),
+          color: Colors.transparent,
           child: InkWell(
             key: const Key('music_up_next_ready_btn'),
             borderRadius: BorderRadius.circular(24),
