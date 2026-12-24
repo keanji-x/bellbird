@@ -5,6 +5,136 @@ import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 
+/**
+ * Lightweight listening feedback counters persisted alongside cached/favorite
+ * sidecar metadata. All fields default safely for legacy JSON records.
+ */
+internal data class TrackPlaybackStats(
+    val completeCount: Int = 0,
+    val replayCount: Int = 0,
+    val earlySkipCount: Int = 0,
+    val lastPlayedAtMs: Long = 0L,
+) {
+    fun toMap(): Map<String, Any?> = linkedMapOf(
+        "completeCount" to completeCount,
+        "replayCount" to replayCount,
+        "earlySkipCount" to earlySkipCount,
+        "lastPlayedAtMs" to lastPlayedAtMs,
+    )
+
+    fun toJson(): String = buildString {
+        append('{')
+        append("\"completeCount\":").append(completeCount.coerceAtLeast(0))
+        append(",\"replayCount\":").append(replayCount.coerceAtLeast(0))
+        append(",\"earlySkipCount\":").append(earlySkipCount.coerceAtLeast(0))
+        append(",\"lastPlayedAtMs\":").append(lastPlayedAtMs.coerceAtLeast(0L))
+        append('}')
+    }
+
+    fun applyEvent(event: String, nowMs: Long): TrackPlaybackStats {
+        val safeNow = nowMs.coerceAtLeast(0L)
+        return when (event.trim().lowercase()) {
+            "complete" -> copy(
+                completeCount = completeCount + 1,
+                lastPlayedAtMs = maxOf(lastPlayedAtMs, safeNow),
+            )
+            "replay" -> copy(
+                replayCount = replayCount + 1,
+                lastPlayedAtMs = maxOf(lastPlayedAtMs, safeNow),
+            )
+            "early_skip" -> copy(
+                earlySkipCount = earlySkipCount + 1,
+                lastPlayedAtMs = maxOf(lastPlayedAtMs, safeNow),
+            )
+            else -> this
+        }
+    }
+
+    companion object {
+        val EMPTY = TrackPlaybackStats()
+
+        private fun parseLong(raw: Any?): Long? = when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.toLongOrNull()
+            else -> null
+        }
+
+        fun fromMap(raw: Any?): TrackPlaybackStats {
+            val map = raw as? Map<*, *> ?: return EMPTY
+            return TrackPlaybackStats(
+                completeCount = (parseLong(map["completeCount"]) ?: 0L).toInt().coerceAtLeast(0),
+                replayCount = (parseLong(map["replayCount"]) ?: 0L).toInt().coerceAtLeast(0),
+                earlySkipCount = (parseLong(map["earlySkipCount"]) ?: 0L).toInt().coerceAtLeast(0),
+                lastPlayedAtMs = (parseLong(map["lastPlayedAtMs"]) ?: 0L).coerceAtLeast(0L),
+            )
+        }
+
+        fun extractFromJsonObject(json: String): TrackPlaybackStats {
+            val keyIdx = json.indexOf("\"stats\"")
+            if (keyIdx < 0) return EMPTY
+            val objStart = json.indexOf('{', keyIdx)
+            if (objStart < 0) return EMPTY
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var i = objStart
+            while (i < json.length) {
+                val c = json[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (c == '\\') {
+                        escaped = true
+                    } else if (c == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '{' -> depth++
+                        '}' -> {
+                            depth--
+                            if (depth == 0) {
+                                val slice = json.substring(objStart, i + 1)
+                                return runCatching {
+                                    fromMap(VoicePreferences.parseJsonObject(slice))
+                                }.getOrDefault(EMPTY)
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            return EMPTY
+        }
+    }
+}
+
+/**
+ * Deterministic cross-platform canonical track ID matching pure-Dart
+ * `computeCanonicalTrackId` (`cid_<16 lowercase hex>`).
+ */
+internal fun canonicalTrackId(
+    presetId: String,
+    seed: Long,
+    lyricId: String?,
+): String {
+    val p = presetId.trim()
+    val s = seed.coerceAtLeast(0L)
+    val l = lyricId?.trim().orEmpty()
+    val input = "$p|$s|$l"
+    var h1 = 0x811c9dc5L
+    var h2 = 0x050c5d1fL
+    for (byte in input.toByteArray(Charsets.UTF_8)) {
+        val b = (byte.toInt() and 0xFF).toLong()
+        h1 = h1 xor b
+        h1 = (h1 * 0x01000193L) and 0xFFFFFFFFL
+        h2 = h2 xor b
+        h2 = (h2 * 0x01000193L) and 0xFFFFFFFFL
+    }
+    return "cid_%08x%08x".format(h1, h2)
+}
+
 internal data class CachedTrackMeta(
     val id: String,
     val title: String,
@@ -17,6 +147,10 @@ internal data class CachedTrackMeta(
     val createdAtMs: Long,
     val lastAccessedAtMs: Long = createdAtMs,
     val lyricId: String? = null,
+    val isVocal: Boolean = false,
+    val keyscale: String = "",
+    val canonicalId: String = canonicalTrackId(presetId, seed, lyricId),
+    val stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -30,6 +164,10 @@ internal data class CachedTrackMeta(
         "createdAtMs" to createdAtMs,
         "lastAccessedAtMs" to lastAccessedAtMs,
         "lyricId" to lyricId,
+        "isVocal" to isVocal,
+        "keyscale" to keyscale,
+        "canonicalId" to canonicalId,
+        "stats" to stats.toMap(),
     )
 
     fun toJson(): String = buildString {
@@ -46,6 +184,10 @@ internal data class CachedTrackMeta(
         append(",\"lastAccessedAtMs\":").append(lastAccessedAtMs)
         append(",\"lyricId\":")
         if (lyricId != null) VoicePreferences.appendJsonString(this, lyricId) else append("null")
+        append(",\"isVocal\":").append(isVocal)
+        append(",\"keyscale\":"); VoicePreferences.appendJsonString(this, keyscale)
+        append(",\"canonicalId\":"); VoicePreferences.appendJsonString(this, canonicalId)
+        append(",\"stats\":").append(stats.toJson())
         append('}')
     }
 }
@@ -63,36 +205,103 @@ internal data class MusicSessionHistory(
 }
 
 /**
- * Atomic 5-track LRU ring cache under `music_session_cache/`.
+ * Atomic 24-track / 140 MiB value-weighted LRU ring cache under `music_session_cache/`.
  *
  * Persists completed 48 kHz stereo WAVs alongside a lightweight `session.json`
  * holding `lastTrackId`, `lastPositionMs`, and ordered metadata so cold-start
- * relaunches resume instantaneously from disk with zero NPU recomputation.
+ * relaunches and H-EARS local replay run instantaneously with zero NPU recomputation.
  *
  * Security invariants:
  * - Strictly validates track IDs via [isSafeId] (`^[A-Za-z0-9_-]{1,64}$`).
  * - Rejects symlinks on root dir, temp files, WAVs, and `session.json`.
+ * - Enforces bounded WAV reads (`<= MAX_STAGED_WAV_BYTES`) and 4-byte frame alignment.
  * - Never exposes absolute filesystem paths or internal filenames in maps.
  */
 internal class MusicSessionCache(
     private val rootDir: File,
     private val maxTracks: Int = MAX_CACHED_TRACKS,
+    private val maxTotalBytes: Long = MAX_TOTAL_BYTES,
+    private val minDurationMs: Long = MIN_CACHED_DURATION_MS,
     private val renameFile: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
 ) {
     companion object {
-        const val MAX_CACHED_TRACKS = 5
+        const val MAX_CACHED_TRACKS = 24
+        const val MAX_TOTAL_BYTES = 140L * 1024L * 1024L
+        const val MIN_CACHED_DURATION_MS = 10_000L
+        const val MAX_STAGED_WAV_BYTES = 24L * 1024L * 1024L
         const val SESSION_FILE_NAME = "session.json"
         const val SESSION_BACKUP_FILE_NAME = "$SESSION_FILE_NAME.bak"
         private const val MAX_SESSION_JSON_BYTES = 128 * 1024
         private val SAFE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
 
         fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
+
+        fun isProbeSegmentId(id: String): Boolean = id.trim().startsWith("probe_")
+
+        fun meetsCacheListenGate(playedMs: Long, durationMs: Long, minDurationMs: Long): Boolean {
+            if (minDurationMs <= 0L) return true
+            if (playedMs >= minDurationMs) return true
+            return durationMs > 0L && playedMs > 0L && playedMs * 2L >= durationMs
+        }
+
+        private fun readLeInt(bytes: ByteArray, offset: Int): Int =
+            (bytes[offset].toInt() and 0xFF) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+
+        internal fun isSymlinkFile(file: File): Boolean =
+            try { Files.isSymbolicLink(file.toPath()) } catch (_: Exception) { true }
+
+        /** Validates RIFF/WAVE header, symlink safety, optional max byte bound, and 4-byte alignment. */
+        internal fun isValidWavFile(file: File, maxBytes: Long = Long.MAX_VALUE): Boolean {
+            if (!file.isFile || isSymlinkFile(file)) return false
+            val len = file.length()
+            if (len <= StereoWavWriter.HEADER_BYTES || len > maxBytes) return false
+            val dataLen = len - StereoWavWriter.HEADER_BYTES
+            if (dataLen % StereoCrossfadeMixer.FRAME_BYTES != 0L) return false
+            val header = ByteArray(StereoWavWriter.HEADER_BYTES)
+            val read = runCatching {
+                file.inputStream().use { input ->
+                    var total = 0
+                    while (total < header.size) {
+                        val n = input.read(header, total, header.size - total)
+                        if (n < 0) break
+                        total += n
+                    }
+                    total
+                }
+            }.getOrDefault(0)
+            if (read != StereoWavWriter.HEADER_BYTES) return false
+            val isRiff = header[0] == 'R'.code.toByte() &&
+                header[1] == 'I'.code.toByte() &&
+                header[2] == 'F'.code.toByte() &&
+                header[3] == 'F'.code.toByte()
+            val isWave = header[8] == 'W'.code.toByte() &&
+                header[9] == 'A'.code.toByte() &&
+                header[10] == 'V'.code.toByte() &&
+                header[11] == 'E'.code.toByte()
+            if (!isRiff || !isWave) return false
+            val riffChunkSize = readLeInt(header, 4).toLong() and 0xFFFF_FFFFL
+            val dataChunkSize = readLeInt(header, 40).toLong() and 0xFFFF_FFFFL
+            return riffChunkSize == len - 8L && dataChunkSize == dataLen
+        }
+
+        /** Safely reads frame-aligned PCM16 bytes from a verified non-symlink WAV file within [maxBytes]. */
+        internal fun readVerifiedWavPcm(file: File, maxBytes: Long = MAX_STAGED_WAV_BYTES): ByteArray? {
+            if (!isValidWavFile(file, maxBytes = maxBytes)) return null
+            val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null
+            if (bytes.size <= StereoWavWriter.HEADER_BYTES || bytes.size.toLong() > maxBytes) return null
+            val pcmLen = ((bytes.size - StereoWavWriter.HEADER_BYTES) / StereoCrossfadeMixer.FRAME_BYTES) *
+                StereoCrossfadeMixer.FRAME_BYTES
+            if (pcmLen <= 0) return null
+            return bytes.copyOfRange(StereoWavWriter.HEADER_BYTES, StereoWavWriter.HEADER_BYTES + pcmLen)
+        }
     }
 
     private val lock = Any()
 
-    private fun isSymlink(file: File): Boolean =
-        try { Files.isSymbolicLink(file.toPath()) } catch (_: Exception) { true }
+    private fun isSymlink(file: File): Boolean = isSymlinkFile(file)
 
     private fun ensureDir(): File {
         if (!rootDir.exists()) rootDir.mkdirs()
@@ -124,6 +333,33 @@ internal class MusicSessionCache(
             .trim()
         if (cleaned.isEmpty() || cleaned.contains('/')) return fallback
         return cleaned.replace("..", "").trim().ifEmpty { fallback }.take(80)
+    }
+
+    private fun partitionForRetention(
+        tracks: List<CachedTrackMeta>,
+    ): Pair<List<CachedTrackMeta>, List<CachedTrackMeta>> {
+        val sorted = tracks.sortedWith(
+            compareBy<CachedTrackMeta>(
+                { if (it.stats.earlySkipCount > 0) 1 else 0 },
+                { it.stats.earlySkipCount },
+            )
+                .thenByDescending { it.lastAccessedAtMs }
+                .thenByDescending { it.createdAtMs },
+        )
+        val kept = ArrayList<CachedTrackMeta>()
+        val evicted = ArrayList<CachedTrackMeta>()
+        var keptBytes = 0L
+        for (meta in sorted) {
+            val fitsCount = kept.size < maxTracks
+            val fitsBytes = kept.isEmpty() || (keptBytes + meta.sizeBytes <= maxTotalBytes)
+            if (fitsCount && fitsBytes) {
+                kept.add(meta)
+                keptBytes += meta.sizeBytes
+            } else {
+                evicted.add(meta)
+            }
+        }
+        return kept to evicted
     }
 
     private fun writeSessionLocked(
@@ -176,24 +412,41 @@ internal class MusicSessionCache(
         else -> null
     }
 
-    private fun parseTrackJson(obj: Map<String, Any?>): CachedTrackMeta? {
+    private fun parseBoolean(raw: Any?): Boolean = when (raw) {
+        is Boolean -> raw
+        is String -> raw.equals("true", ignoreCase = true)
+        else -> false
+    }
+
+    private fun parseTrackJson(slice: String, obj: Map<String, Any?>): CachedTrackMeta? {
         val id = sanitizeId(obj["id"] as? String) ?: return null
+        if (isProbeSegmentId(id)) return null
         val wav = File(rootDir, "$id.wav")
         if (!wav.isFile || isSymlink(wav)) return null
+        val presetId = (obj["presetId"] as? String).orEmpty().take(64)
+        val seed = parseLong(obj["seed"]) ?: 0L
+        val lyricId = sanitizeId(obj["lyricId"] as? String)
         val createdAtMs = (parseLong(obj["createdAtMs"]) ?: 0L).coerceAtLeast(0L)
         val lastAccessedAtMs = (parseLong(obj["lastAccessedAtMs"]) ?: createdAtMs).coerceAtLeast(0L)
+        val canonicalId = sanitizeId(obj["canonicalId"] as? String)
+            ?: canonicalTrackId(presetId, seed, lyricId)
+        val stats = TrackPlaybackStats.extractFromJsonObject(slice)
         return CachedTrackMeta(
             id = id,
             title = sanitizeTitle((obj["title"] as? String).orEmpty(), "Untitled"),
-            presetId = (obj["presetId"] as? String).orEmpty().take(64),
-            seed = parseLong(obj["seed"]) ?: 0L,
+            presetId = presetId,
+            seed = seed,
             bpm = parseLong(obj["bpm"])?.toInt(),
             caption = (obj["caption"] as? String).orEmpty().take(512),
             durationMs = (parseLong(obj["durationMs"]) ?: 0L).coerceAtLeast(0L),
             sizeBytes = wav.length(),
             createdAtMs = createdAtMs,
             lastAccessedAtMs = lastAccessedAtMs,
-            lyricId = sanitizeId(obj["lyricId"] as? String),
+            lyricId = lyricId,
+            isVocal = parseBoolean(obj["isVocal"]),
+            keyscale = (obj["keyscale"] as? String).orEmpty().trim().take(32),
+            canonicalId = canonicalId,
+            stats = stats,
         )
     }
 
@@ -235,7 +488,7 @@ internal class MusicSessionCache(
                                 i++
                                 val slice = json.substring(objStart, i)
                                 runCatching {
-                                    parseTrackJson(VoicePreferences.parseJsonObject(slice))
+                                    parseTrackJson(slice, VoicePreferences.parseJsonObject(slice))
                                 }.getOrNull()?.let { meta ->
                                     if (seen.add(meta.id)) result.add(meta)
                                 }
@@ -271,45 +524,6 @@ internal class MusicSessionCache(
             lastPositionMs = clampedPos,
             tracks = tracks,
         )
-    }
-
-    private fun readLeInt(bytes: ByteArray, offset: Int): Int =
-        (bytes[offset].toInt() and 0xFF) or
-            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
-            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
-            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
-
-    private fun isValidWavFile(file: File): Boolean {
-        if (!file.isFile || isSymlink(file)) return false
-        val len = file.length()
-        if (len <= StereoWavWriter.HEADER_BYTES) return false
-        val dataLen = len - StereoWavWriter.HEADER_BYTES
-        if (dataLen % StereoCrossfadeMixer.FRAME_BYTES != 0L) return false
-        val header = ByteArray(StereoWavWriter.HEADER_BYTES)
-        val read = runCatching {
-            file.inputStream().use { input ->
-                var total = 0
-                while (total < header.size) {
-                    val n = input.read(header, total, header.size - total)
-                    if (n < 0) break
-                    total += n
-                }
-                total
-            }
-        }.getOrDefault(0)
-        if (read != StereoWavWriter.HEADER_BYTES) return false
-        val isRiff = header[0] == 'R'.code.toByte() &&
-            header[1] == 'I'.code.toByte() &&
-            header[2] == 'F'.code.toByte() &&
-            header[3] == 'F'.code.toByte()
-        val isWave = header[8] == 'W'.code.toByte() &&
-            header[9] == 'A'.code.toByte() &&
-            header[10] == 'V'.code.toByte() &&
-            header[11] == 'E'.code.toByte()
-        if (!isRiff || !isWave) return false
-        val riffChunkSize = readLeInt(header, 4).toLong() and 0xFFFF_FFFFL
-        val dataChunkSize = readLeInt(header, 40).toLong() and 0xFFFF_FFFFL
-        return riffChunkSize == len - 8L && dataChunkSize == dataLen
     }
 
     private fun recoverSingleWavBackupLocked(id: String) {
@@ -383,8 +597,9 @@ internal class MusicSessionCache(
     }
 
     /**
-     * Atomically writes [pcm] into the 5-track LRU ring cache, updates `session.json`,
-     * and deletes any evicted track WAV files safely.
+     * Atomically writes [pcm] into the value-weighted LRU ring cache, updates `session.json`,
+     * and deletes any evicted track WAV files safely. Short clips below [minDurationMs] are
+     * rejected so fragments never pollute the endless radio replay pool.
      */
     fun recordTrack(
         pcm: ByteArray,
@@ -397,13 +612,22 @@ internal class MusicSessionCache(
         createdAtMs: Long = System.currentTimeMillis(),
         lastAccessedAtMs: Long = createdAtMs,
         lyricId: String? = null,
+        isVocal: Boolean = false,
+        keyscale: String = "",
         positionMs: Long = 0L,
+        playedMs: Long = -1L,
         updateCursor: Boolean = true,
     ): CachedTrackMeta? = synchronized(lock) {
         if (pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return null
-        val alignedLen = (pcm.size / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
-        val alignedPcm = if (alignedLen == pcm.size) pcm else pcm.copyOf(alignedLen)
         val safeId = sanitizeId(id) ?: return null
+        if (isProbeSegmentId(safeId)) return null
+        val alignedLen = (pcm.size / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
+        val durationMs = bytesToDurationMs(alignedLen.toLong())
+        if (durationMs < minDurationMs) return null
+        if (playedMs >= 0L && !meetsCacheListenGate(playedMs, durationMs, minDurationMs)) return null
+        val alignedPcm = if (alignedLen == pcm.size) pcm else pcm.copyOf(alignedLen)
+        val safeLyricId = sanitizeId(lyricId)
+        val cleanPreset = presetId.trim().take(64)
         runCatching {
             val wavFile = safeWavFile(safeId)
             recoverSingleWavBackupLocked(safeId)
@@ -427,11 +651,13 @@ internal class MusicSessionCache(
                 }
                 check(renameFile(tmpFile, wavFile)) { "failed to commit cached wav" }
                 committedWav = true
-                val durationMs = bytesToDurationMs(alignedPcm.size.toLong())
+                val prev = readHistoryLocked(excludeWavBackupId = if (movedToBackup) safeId else null)
+                val existingStats = prev.tracks.firstOrNull { it.id == safeId }?.stats
+                    ?: TrackPlaybackStats.EMPTY
                 val meta = CachedTrackMeta(
                     id = safeId,
-                    title = sanitizeTitle(title, presetId.ifBlank { "Track" }),
-                    presetId = presetId.trim().take(64),
+                    title = sanitizeTitle(title, cleanPreset.ifBlank { "Track" }),
+                    presetId = cleanPreset,
                     seed = seed,
                     bpm = bpm,
                     caption = caption.trim().take(512),
@@ -439,22 +665,31 @@ internal class MusicSessionCache(
                     sizeBytes = wavFile.length(),
                     createdAtMs = createdAtMs,
                     lastAccessedAtMs = lastAccessedAtMs,
-                    lyricId = sanitizeId(lyricId),
+                    lyricId = safeLyricId,
+                    isVocal = isVocal,
+                    keyscale = keyscale.trim().take(32),
+                    canonicalId = canonicalTrackId(cleanPreset, seed, safeLyricId),
+                    stats = existingStats,
                 )
-                val prev = readHistoryLocked(excludeWavBackupId = if (movedToBackup) safeId else null)
                 val merged = buildList {
                     add(meta)
                     for (existing in prev.tracks) {
                         if (existing.id != meta.id) add(existing)
                     }
-                }.sortedByDescending { it.lastAccessedAtMs }
-                val kept = merged.take(maxTracks)
-                val evicted = merged.drop(maxTracks)
-                val nextLastId = if (updateCursor) meta.id else (prev.lastTrackId ?: meta.id)
-                val nextLastPos = if (updateCursor) {
-                    positionMs.coerceIn(0L, durationMs)
+                }
+                val (kept, evicted) = partitionForRetention(merged)
+                val candidateLastId = if (updateCursor) meta.id else (prev.lastTrackId ?: meta.id)
+                val nextLastId = if (kept.any { it.id == candidateLastId }) {
+                    candidateLastId
                 } else {
+                    kept.firstOrNull()?.id
+                }
+                val nextLastPos = if (updateCursor && nextLastId == meta.id) {
+                    positionMs.coerceIn(0L, durationMs)
+                } else if (nextLastId == prev.lastTrackId) {
                     prev.lastPositionMs
+                } else {
+                    0L
                 }
                 writeSessionLocked(nextLastId, nextLastPos, kept)
                 if (movedToBackup) {
@@ -507,6 +742,48 @@ internal class MusicSessionCache(
         }.getOrDefault(false)
     }
 
+    /** Records a discrete listening feedback event (`complete`, `replay`, `early_skip`). */
+    fun recordFeedback(
+        id: String,
+        event: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(lock) {
+        val safeId = sanitizeId(id) ?: return false
+        runCatching {
+            val prev = readHistoryLocked()
+            val target = prev.tracks.firstOrNull { it.id == safeId } ?: return@runCatching false
+            val nextStats = target.stats.applyEvent(event, nowMs)
+            if (nextStats == target.stats) return@runCatching false
+            val bumpAccess = event.trim().equals("complete", ignoreCase = true) ||
+                event.trim().equals("replay", ignoreCase = true)
+            val updated = target.copy(
+                stats = nextStats,
+                lastAccessedAtMs = if (bumpAccess) maxOf(nowMs, target.lastAccessedAtMs) else target.lastAccessedAtMs,
+            )
+            val nextTracks = prev.tracks.map { if (it.id == safeId) updated else it }
+            writeSessionLocked(prev.lastTrackId, prev.lastPositionMs, nextTracks)
+            true
+        }.getOrDefault(false)
+    }
+
+    /** Removes a track entry from `session.json` first and deletes its WAV safely. */
+    fun removeTrack(id: String): Boolean = synchronized(lock) {
+        val safeId = sanitizeId(id) ?: return false
+        runCatching {
+            val prev = readHistoryLocked()
+            val remaining = prev.tracks.filterNot { it.id == safeId }
+            if (remaining.size == prev.tracks.size) return@runCatching false
+            val nextLastId = if (prev.lastTrackId == safeId) remaining.firstOrNull()?.id else prev.lastTrackId
+            val nextLastPos = if (prev.lastTrackId == safeId) 0L else prev.lastPositionMs
+            writeSessionLocked(nextLastId, nextLastPos, remaining)
+            val wav = File(rootDir, "$safeId.wav")
+            if (wav.parentFile == rootDir && wav.exists() && !isSymlink(wav)) {
+                runCatching { wav.delete() }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     /** Atomically updates only the playback cursor (`lastTrackId` + `lastPositionMs`). */
     fun updatePlaybackCursor(trackId: String?, positionMs: Long): Boolean = synchronized(lock) {
         runCatching {
@@ -541,16 +818,27 @@ internal class MusicSessionCache(
         recoverSingleWavBackupLocked(safeId)
         val wav = File(rootDir, "$safeId.wav")
         if (wav.parentFile != rootDir || !wav.isFile || isSymlink(wav)) return null
-        val bytes = runCatching { wav.readBytes() }.getOrNull() ?: return null
-        if (bytes.size <= StereoWavWriter.HEADER_BYTES) return null
-        val pcmLen = ((bytes.size - StereoWavWriter.HEADER_BYTES) / StereoCrossfadeMixer.FRAME_BYTES) *
-            StereoCrossfadeMixer.FRAME_BYTES
-        if (pcmLen <= 0) return null
-        bytes.copyOfRange(StereoWavWriter.HEADER_BYTES, StereoWavWriter.HEADER_BYTES + pcmLen)
+        readVerifiedWavPcm(wav, maxBytes = MAX_STAGED_WAV_BYTES)
+    }
+
+    /** Bounded WAV loader enforcing `isSafeId`, non-symlink, RIFF/WAVE header, 4-byte alignment, and `<= maxBytes`. */
+    fun loadTrackPcmBounded(
+        id: String,
+        maxBytes: Long = MAX_STAGED_WAV_BYTES,
+    ): Pair<CachedTrackMeta, ByteArray>? = synchronized(lock) {
+        val safeId = sanitizeId(id) ?: return null
+        if (!rootDir.exists() || !rootDir.isDirectory || isSymlink(rootDir)) return null
+        val meta = readHistoryLocked().tracks.firstOrNull { it.id == safeId } ?: return null
+        val wav = File(rootDir, "$safeId.wav")
+        if (wav.parentFile != rootDir || !wav.isFile || isSymlink(wav)) return null
+        val pcm = readVerifiedWavPcm(wav, maxBytes = maxBytes) ?: return null
+        meta to pcm
     }
 
     /**
      * Copies a cached track directly into [favorites] without regenerating audio.
+     * Strictly write-before-delete: removes the redundant cache copy ONLY after
+     * `favorites.saveFavorite(...)` commits successfully to disk.
      */
     fun promoteToFavorite(
         id: String,
@@ -564,7 +852,7 @@ internal class MusicSessionCache(
             pcm = loadTrackPcm(id) ?: return null
         }
         val title = titleOverride?.trim()?.takeIf { it.isNotEmpty() } ?: meta.title
-        return runCatching {
+        val saved = runCatching {
             favorites.saveFavorite(
                 pcm = pcm,
                 title = title,
@@ -574,7 +862,14 @@ internal class MusicSessionCache(
                 caption = meta.caption,
                 createdAtMs = meta.createdAtMs,
                 lyricId = meta.lyricId,
+                isVocal = meta.isVocal,
+                keyscale = meta.keyscale,
+                canonicalId = meta.canonicalId,
+                stats = meta.stats,
             )
-        }.getOrNull()
+        }.getOrNull() ?: return null
+        // Remove duplicate cached copy only after favorite commit succeeded.
+        removeTrack(id)
+        return saved
     }
 }

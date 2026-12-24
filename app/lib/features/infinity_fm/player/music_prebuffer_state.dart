@@ -43,6 +43,7 @@ class MusicPrebufferState {
   bool _waitingThermalRecovery = false;
 
   final Set<String> _prebufferedForSegments = <String>{};
+  int? _prebufferedForTurnId;
   final Map<String, int> _prebufferErrorRetries = <String, int>{};
   Timer? _latePrebufferTimer;
   bool _disposed = false;
@@ -170,8 +171,12 @@ class MusicPrebufferState {
   int beginPrebuffer({
     required String forSegmentId,
     required String nextSegmentId,
+    int? playTurnId,
   }) {
     _prebufferedForSegments.add(forSegmentId);
+    if (playTurnId != null) {
+      _prebufferedForTurnId = playTurnId;
+    }
     _prebuffering = true;
     _prebufferedSegmentId = nextSegmentId;
     resetPrebufferProgress();
@@ -179,13 +184,21 @@ class MusicPrebufferState {
   }
 
   /// Resets segment-scoped prebuffer tracking when playback advances to a new segment.
+  /// Also removes [incomingSegmentId] from `_prebufferedForSegments` so replaying
+  /// the same cached/favorite track later in the session triggers a fresh prebuffer.
   void onSegmentChanged(String incomingSegmentId) {
     if (incomingSegmentId == _prebufferedSegmentId) {
       _prebufferedSegmentId = null;
     }
+    _prebufferedForSegments.remove(incomingSegmentId);
     _prebufferErrorRetries.clear();
     _prebuffering = false;
     resetPrebufferProgress();
+  }
+
+  /// Clears per-segment suppression when explicitly starting a local replay instance.
+  void allowPrebufferForSegment(String segmentId) {
+    _prebufferedForSegments.remove(segmentId);
   }
 
   /// True when an automatic crossfade continuation is already waiting for [segmentId].
@@ -199,13 +212,16 @@ class MusicPrebufferState {
     required int positionMs,
     required int durationMs,
     required double triggerRatio,
+    int? playTurnId,
   }) =>
       !_bufferedNext &&
       !_prebuffering &&
       durationMs > 0 &&
       segmentId.isNotEmpty &&
       positionMs >= (durationMs * triggerRatio).round() &&
-      !_prebufferedForSegments.contains(segmentId);
+      (playTurnId != null
+          ? _prebufferedForTurnId != playTurnId
+          : !_prebufferedForSegments.contains(segmentId));
 
   /// Marks an in-flight prebuffer request as failed (without advancing gen).
   void failInFlightPrebuffer() {
@@ -249,9 +265,11 @@ class MusicPrebufferState {
           _prebufferErrorRetries[currentSegmentId] = retryCount;
           if (retryCount <= maxPrebufferErrorRetries) {
             _prebufferedForSegments.remove(currentSegmentId);
+            _prebufferedForTurnId = null;
           }
         } else {
           _prebufferedForSegments.remove(currentSegmentId);
+          _prebufferedForTurnId = null;
         }
       }
     }
@@ -332,6 +350,7 @@ class MusicPrebufferState {
     _prebufferedSegmentId = null;
     resetPrebufferProgress();
     _prebufferedForSegments.clear();
+    _prebufferedForTurnId = null;
     _prebufferErrorRetries.clear();
   }
 

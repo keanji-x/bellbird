@@ -1768,7 +1768,7 @@ class MusicWave4TransitionsTest {
     fun wave4R4P1_2_earlyStreamBEofWhileAIsActiveWritesZeroCursorAndPreservesACursor() {
         val dir = Files.createTempDirectory("wave4_r4_eof_cursor").toFile()
         try {
-            val cache = MusicSessionCache(dir)
+            val cache = MusicSessionCache(dir, minDurationMs = 0L)
             val pcmA = constantStereoPcm(48_000, 3_000) // 1s
             val pcmB = constantStereoPcm(48_000, -3_000) // 1s
 
@@ -1815,7 +1815,7 @@ class MusicWave4TransitionsTest {
             // Even with an empty cache (A not yet archived), early B EOF must never inherit A's 28s position.
             val emptyDir = Files.createTempDirectory("wave4_r4_eof_empty").toFile()
             try {
-                val emptyCache = MusicSessionCache(emptyDir)
+                val emptyCache = MusicSessionCache(emptyDir, minDurationMs = 0L)
                 val emptyEarlyB = resolveStreamEofCacheCursor(
                     activeSegmentId = "seg_a",
                     streamSegmentId = "seg_b",

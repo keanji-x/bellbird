@@ -70,6 +70,30 @@ internal class MusicChannelHandler(
                 val (ok, code) = musicPlayer.crossfadeToNext(automatic = automatic)
                 result.success(mapOf("ok" to ok, "code" to code))
             }
+            "musicStageLocalNext" -> {
+                val id = call.argument<String>("id").orEmpty()
+                val source = call.argument<String>("source").orEmpty()
+                val presetId = call.argument<String>("presetId").orEmpty()
+                val transitionStyle = call.argument<String>("transitionStyle") ?: "ALBUM_BREATHING_GAP"
+                val ok = musicPlayer.stageLocalNext(
+                    id = id,
+                    source = source,
+                    presetId = presetId,
+                    transitionStyleWire = transitionStyle,
+                )
+                result.success(mapOf("ok" to ok, "code" to if (ok) "OK" else "REJECTED"))
+            }
+            "musicRecordTrackFeedback" -> {
+                val id = call.argument<String>("id").orEmpty()
+                val source = call.argument<String>("source").orEmpty()
+                val event = call.argument<String>("event").orEmpty()
+                val ok = musicPlayer.recordTrackFeedback(
+                    id = id,
+                    source = source,
+                    event = event,
+                )
+                result.success(mapOf("ok" to ok, "code" to if (ok) "OK" else "REJECTED"))
+            }
             "musicPause" -> {
                 musicPlayer.pause()
                 result.success(mapOf("ok" to true, "code" to "OK"))
@@ -121,6 +145,8 @@ internal class MusicChannelHandler(
                             presetId = loaded.first.presetId,
                             seed = loaded.first.seed,
                             startPositionMs = startPositionMs,
+                            sourceKind = "cached",
+                            continuousRadio = call.argument<Boolean>("continuousRadio") ?: false,
                         )
                         if (ok) {
                             musicPlayer.touchCachedTrack(loaded.first.id)
@@ -214,6 +240,8 @@ internal class MusicChannelHandler(
             }
             "musicPlayFavorite" -> {
                 val id = call.argument<String>("id").orEmpty()
+                val reqPresetId = call.argument<String>("presetId")?.trim().orEmpty()
+                val continuousRadio = call.argument<Boolean>("continuousRadio") ?: false
                 val reservedGen = musicPlayer.reservePlaybackGeneration()
                 if (reservedGen <= 0L) {
                     result.success(mapOf("ok" to false, "code" to "DESTROYED"))
@@ -222,11 +250,21 @@ internal class MusicChannelHandler(
                         isDestroyed = activityDestroyed::get,
                         onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
                     ) {
-                        val pcm = musicPlayer.loadFavoritePcm(id)
-                        val ok = pcm != null && musicPlayer.playPcmForGeneration(reservedGen, id, pcm)
+                        val loaded = musicPlayer.loadFavoriteMetaAndPcm(id)
+                        val resolvedPreset = reqPresetId.ifBlank { loaded?.first?.presetId.orEmpty() }
+                        val ok = loaded != null && musicPlayer.playPcmForGeneration(
+                            reservedGen = reservedGen,
+                            segmentId = id,
+                            pcm = loaded.second,
+                            presetId = resolvedPreset.ifBlank { "favorite" },
+                            seed = loaded.first.seed,
+                            startPositionMs = 0L,
+                            sourceKind = "favorite",
+                            continuousRadio = continuousRadio,
+                        )
                         activity.runOnUiThread {
                             val code = when {
-                                pcm == null -> "NOT_FOUND"
+                                loaded == null -> "NOT_FOUND"
                                 ok -> "OK"
                                 else -> "SUPERSEDED"
                             }

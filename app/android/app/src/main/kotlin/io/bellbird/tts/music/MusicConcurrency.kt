@@ -14,7 +14,14 @@ internal data class BufferedMusicSegment(
     val pcm: ByteArray,
     val hasRollingReference: Boolean = false,
     val rollingSessionId: String = "",
+    val sourceKind: String = "fresh",
+    val preferredTransitionStyle: TrackTransitionStyle? = null,
+    val originStageGen: Long = 0L,
+    val continuousRadio: Boolean = true,
 ) {
+    val isLocalReplay: Boolean
+        get() = sourceKind == "favorite" || sourceKind == "cached"
+
     val durationMs: Long
         get() = pcm.size.toLong() * 1000L /
             (StereoCrossfadeMixer.SAMPLE_RATE.toLong() * StereoCrossfadeMixer.FRAME_BYTES)

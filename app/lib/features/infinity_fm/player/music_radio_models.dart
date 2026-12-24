@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
 import '../../../core/platform/models/music_platform_models.dart';
+import 'endless_radio_scheduler.dart';
 
 export '../../../core/platform/models/music_platform_models.dart';
 
@@ -29,12 +30,39 @@ String formatRadioTimecode(int ms) {
   return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
 }
 
-/// Display formatting helpers for [MusicCachedTrack].
+/// Display formatting and catalog mapping helpers for [MusicCachedTrack].
 extension MusicCachedTrackFormatting on MusicCachedTrack {
   String get formattedDuration => formatRadioTimecode(durationMs);
+
+  RadioCatalogTrack toCatalogTrack() => RadioCatalogTrack(
+    id: id,
+    canonicalId: canonicalId.isNotEmpty
+        ? canonicalId
+        : computeCanonicalTrackId(
+            presetId: presetId,
+            seed: seed,
+            lyricId: lyricId,
+          ),
+    source: RadioSlotSource.cached,
+    presetId: presetId,
+    seed: seed,
+    bpm: bpm,
+    keyscale: keyscale,
+    isVocal: isVocal,
+    durationMs: durationMs,
+    createdAtMs: createdAtMs,
+    lastAccessedAtMs: lastAccessedAtMs > 0 ? lastAccessedAtMs : createdAtMs,
+    lyricId: lyricId,
+    stats: RadioTrackStats(
+      completeCount: stats.completeCount,
+      replayCount: stats.replayCount,
+      earlySkipCount: stats.earlySkipCount,
+      lastPlayedAtMs: stats.lastPlayedAtMs,
+    ),
+  );
 }
 
-/// Display formatting helpers for [MusicFavorite].
+/// Display formatting and catalog mapping helpers for [MusicFavorite].
 extension MusicFavoriteFormatting on MusicFavorite {
   String get formattedDuration {
     final totalSecs = (durationMs / 1000).round().clamp(0, 35999);
@@ -50,6 +78,36 @@ extension MusicFavoriteFormatting on MusicFavorite {
     }
     return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
+
+  RadioCatalogTrack toCatalogTrack({
+    required bool fallbackIsVocal,
+  }) => RadioCatalogTrack(
+    id: id,
+    canonicalId: canonicalId.isNotEmpty
+        ? canonicalId
+        : computeCanonicalTrackId(
+            presetId: presetId,
+            seed: seed,
+            lyricId: lyricId,
+          ),
+    source: RadioSlotSource.favorite,
+    presetId: presetId,
+    seed: seed,
+    bpm: bpm,
+    keyscale: keyscale,
+    isVocal: isVocal ??
+        ((lyricId != null && lyricId!.isNotEmpty) ? true : fallbackIsVocal),
+    durationMs: durationMs,
+    createdAtMs: createdAtMs,
+    lastAccessedAtMs: createdAtMs,
+    lyricId: lyricId,
+    stats: RadioTrackStats(
+      completeCount: stats.completeCount,
+      replayCount: stats.replayCount,
+      earlySkipCount: stats.earlySkipCount,
+      lastPlayedAtMs: stats.lastPlayedAtMs,
+    ),
+  );
 }
 
 /// Unified FM radio station model for both the 7 built-in frequencies and

@@ -217,9 +217,16 @@ class MusicContinuationState {
     _continuousRadioActive = true;
   }
 
-  void onResumeActivePlayback({required bool isPlayingFavorite}) {
+  void onResumeActivePlayback({
+    required bool isPlayingFavorite,
+    bool? authoritativeContinuousRadio,
+  }) {
     _explicitlyStopped = false;
-    if (!isPlayingFavorite) {
+    if (isPlayingFavorite) {
+      _continuousRadioActive = false;
+    } else if (authoritativeContinuousRadio != null) {
+      _continuousRadioActive = authoritativeContinuousRadio;
+    } else {
       _continuousRadioActive = true;
     }
   }
@@ -270,12 +277,17 @@ class MusicContinuationState {
     required bool bufferingPaused,
     required MusicPlaybackState state,
     required bool isPlayingFavorite,
+    bool? authoritativeContinuousRadio,
   }) {
     _bufferingPaused = bufferingPaused;
     if (state != MusicPlaybackState.idle) {
       _explicitlyStopped = false;
     }
-    if (!isPlayingFavorite) {
+    if (isPlayingFavorite) {
+      _continuousRadioActive = false;
+    } else if (authoritativeContinuousRadio != null) {
+      _continuousRadioActive = authoritativeContinuousRadio;
+    } else {
       _continuousRadioActive = true;
     }
   }

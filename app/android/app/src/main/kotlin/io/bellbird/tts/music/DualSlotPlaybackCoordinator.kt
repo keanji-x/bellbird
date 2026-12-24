@@ -34,6 +34,214 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var prebufferStageCurrent: Long = 0L
     @Volatile var prebufferStageTotal: Long = 0L
 
+    // --- Third independent local-replay slot (H-EARS zero-gap rescue, guarded by stateLock) ---
+    val stageGen = AtomicLong(0L)
+    @Volatile var stagedReplayNext: StagedReplaySlot? = null
+    @Volatile var stagedReplayState: String = "idle"
+    @Volatile var stagedReplayFailedGen: Long = 0L
+    @Volatile var stagedReplayFailedSegmentId: String = ""
+    @Volatile var pendingReplayHandoffSegmentId: String = ""
+    @Volatile var pendingReplayHandoffSource: String = ""
+    @Volatile var activeTrackSource: String = "fresh"
+    @Volatile var playbackInstanceId: Long = 0L
+    @Volatile var continuousRadioMode: Boolean = false
+    var activeContinuousRadio: Boolean
+        get() = continuousRadioMode
+        set(value) { continuousRadioMode = value }
+
+    data class StagedReplaySlot(
+        val segment: BufferedMusicSegment,
+        val source: String,
+        val transitionStyle: TrackTransitionStyle,
+        val presetId: String,
+        val stageGen: Long,
+    )
+
+    data class StageReservation(
+        val stageGen: Long,
+        val playGen: Long,
+        val presetId: String,
+    )
+
+    /**
+     * Caller must hold [stateLock]. Clears [stagedReplayNext] and increments [stageGen]
+     * so any in-flight `cacheExecutor` disk load can never commit stale audio.
+     */
+    fun clearStagedReplayLocked(clearHandoff: Boolean = true) {
+        stageGen.incrementAndGet()
+        stagedReplayNext = null
+        stagedReplayState = "idle"
+        stagedReplayFailedSegmentId = ""
+        if (clearHandoff) {
+            pendingReplayHandoffSegmentId = ""
+            pendingReplayHandoffSource = ""
+        }
+    }
+
+    /** Caller must hold [stateLock]. Records confirmed active segment identity, source, and monotonic instance ID. */
+    fun markActiveTrackMetaLocked(
+        source: String,
+        continuousRadio: Boolean,
+        incrementInstance: Boolean = true,
+    ) {
+        if (incrementInstance) {
+            playbackInstanceId += 1L
+        }
+        activeTrackSource = source.ifBlank { "fresh" }
+        activeContinuousRadio = continuousRadio
+        if (pendingReplayHandoffSegmentId.isNotEmpty() && activeSegmentId == pendingReplayHandoffSegmentId) {
+            pendingReplayHandoffSegmentId = ""
+            pendingReplayHandoffSource = ""
+        }
+    }
+
+    /**
+     * Caller must hold [stateLock]. Reserves a monotonic [stageGen] token before
+     * launching an async disk read on `cacheExecutor` (outside `stateLock`).
+     * Enforces Rolling bypass unless thermal is critical.
+     */
+    fun beginStageLocalNextLocked(expectedPresetId: String): StageReservation? {
+        if (destroyed.get() || explicitlyStopped) return null
+        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) {
+            return null
+        }
+        val nextStageGen = stageGen.incrementAndGet()
+        // Keep Java Heap bounded to at most one staged replay segment.
+        stagedReplayNext = null
+        stagedReplayState = "loading"
+        stagedReplayFailedSegmentId = ""
+        return StageReservation(
+            stageGen = nextStageGen,
+            playGen = genGuard.currentPlayback(),
+            presetId = expectedPresetId.trim().ifEmpty { activePresetId.trim() },
+        )
+    }
+
+    /** Caller must hold [stateLock]. Marks a failed async stage attempt iff its [stageGen] is still current. */
+    fun failStageLocalNextLocked(
+        reservation: StageReservation,
+        failedSegmentId: String = "",
+    ): Boolean {
+        if (destroyed.get() || explicitlyStopped) return false
+        if (stageGen.get() != reservation.stageGen) return false
+        if (!genGuard.isPlaybackCurrent(reservation.playGen)) return false
+        stagedReplayNext = null
+        stagedReplayState = "failed"
+        stagedReplayFailedGen = reservation.stageGen
+        stagedReplayFailedSegmentId = failedSegmentId.trim()
+        return true
+    }
+
+    /**
+     * Caller must hold [stateLock]. Commits a pre-loaded local replay WAV iff
+     * `stageGen`, `playGen`, `activePresetId`, `!destroyed`, `!explicitlyStopped`,
+     * and Rolling bypass invariants all still hold. Rejects writes whenever a Fresh
+     * candidate (`bufferedNext` or ready streaming prebuffer) is already available.
+     */
+    fun commitStagedReplayLocked(
+        reservation: StageReservation,
+        segment: BufferedMusicSegment,
+        source: String,
+        transitionStyle: TrackTransitionStyle,
+    ): Boolean {
+        if (destroyed.get() || explicitlyStopped) return false
+        if (stageGen.get() != reservation.stageGen) return false
+        if (!genGuard.isPlaybackCurrent(reservation.playGen)) return false
+        val curPreset = activePresetId.trim()
+        if (curPreset.isNotEmpty() &&
+            reservation.presetId.isNotEmpty() &&
+            curPreset != reservation.presetId
+        ) {
+            return false
+        }
+        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) {
+            return false
+        }
+        if (bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked()) {
+            stagedReplayNext = null
+            stagedReplayState = "idle"
+            return false
+        }
+        stagedReplayNext = StagedReplaySlot(
+            segment = segment.copy(originStageGen = reservation.stageGen),
+            source = source,
+            transitionStyle = transitionStyle,
+            presetId = reservation.presetId,
+            stageGen = reservation.stageGen,
+        )
+        stagedReplayState = "ready"
+        stagedReplayFailedSegmentId = ""
+        return true
+    }
+
+    /**
+     * Caller must hold [stateLock]. Restores a popped local replay back to
+     * [stagedReplayNext] after a seek interrupts a transition, strictly ONLY
+     * when its `originStageGen` still matches [stageGen] and `bufferedNext` is empty.
+     * Never writes a local replay into the Fresh `bufferedNext` slot.
+     */
+    fun restoreStagedReplayLocked(segment: BufferedMusicSegment): Boolean {
+        if (destroyed.get() || explicitlyStopped || !segment.isLocalReplay) return false
+        if (segment.originStageGen <= 0L || stageGen.get() != segment.originStageGen) return false
+        if (bufferedNext != null || stagedReplayNext != null) return false
+        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) return false
+        val style = segment.preferredTransitionStyle ?: TrackTransitionStyle.ALBUM_BREATHING_GAP
+        stagedReplayNext = StagedReplaySlot(
+            segment = segment,
+            source = segment.sourceKind,
+            transitionStyle = style,
+            presetId = segment.presetId,
+            stageGen = segment.originStageGen,
+        )
+        stagedReplayState = "ready"
+        pendingReplayHandoffSegmentId = ""
+        pendingReplayHandoffSource = ""
+        return true
+    }
+
+    /**
+     * Caller must hold [stateLock]. Pops [stagedReplayNext] for zero-gap EOF rescue
+     * or manual skip when Fresh `bufferedNext` is not ready and NOT in active Rolling
+     * (unless thermal is critical). Keeps `originStageGen == stageGen` so an interrupted
+     * transition may restore back to `stagedReplayNext` iff no newer stage/stop occurred.
+     * Intentionally NEVER calls `clearPrebufferLocked()` so any in-flight Fresh
+     * `activePrebufferHandle` keeps generating uninterrupted.
+     */
+    fun popStagedReplayForEofGapFillLocked(): BufferedMusicSegment? {
+        if (destroyed.get() || explicitlyStopped || pauseSignal.paused) return null
+        if (bufferedNext != null) {
+            clearStagedReplayLocked(clearHandoff = false)
+            return null
+        }
+        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) {
+            return null
+        }
+        val slot = stagedReplayNext ?: return null
+        val curPreset = activePresetId.trim()
+        if (curPreset.isNotEmpty() &&
+            slot.presetId.isNotEmpty() &&
+            curPreset != slot.presetId
+        ) {
+            stagedReplayNext = null
+            stagedReplayState = "idle"
+            return null
+        }
+        stagedReplayNext = null
+        stagedReplayState = "idle"
+        pendingReplayHandoffSegmentId = slot.segment.segmentId
+        pendingReplayHandoffSource = slot.source
+        return slot.segment
+    }
+
+    /** Caller must hold [stateLock]. True when a preset-compatible staged replay is ready. */
+    fun hasEligibleStagedReplayLocked(): Boolean {
+        if (destroyed.get() || explicitlyStopped) return false
+        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) return false
+        val slot = stagedReplayNext ?: return false
+        val curPreset = activePresetId.trim()
+        return curPreset.isEmpty() || slot.presetId.isEmpty() || curPreset == slot.presetId
+    }
+
     // --- Playback control & snapshot state (guarded by stateLock) ---
     @Volatile var state: String = "idle"
     @Volatile var stage: String = "done"
@@ -295,6 +503,10 @@ internal class DualSlotPlaybackCoordinator(
         ) ?: return null
         activeForegroundHandle = committed.handle
         clearPrebufferLocked(clearBufferedNext = false)
+        // Fresh stream promoted to foreground: release any redundant staged replay copy (~5.65 MiB).
+        clearStagedReplayLocked()
+        activeTrackSource = "fresh"
+        continuousRadioMode = true
         launchingBufferedNext = false
         bufferingPaused = false
         promotedBuffering = false
@@ -397,6 +609,9 @@ internal class DualSlotPlaybackCoordinator(
         )
         activeForegroundHandle = h
         clearPrebufferLocked(clearBufferedNext = false)
+        clearStagedReplayLocked()
+        activeTrackSource = "fresh"
+        continuousRadioMode = true
         launchingBufferedNext = false
         bufferingPaused = false
         promotedBuffering = true
@@ -481,6 +696,8 @@ internal class DualSlotPlaybackCoordinator(
                     thermalAllowed = thermalGate.canStartPrebuffer(),
                 )
                 if (readyInBg) {
+                    // Streaming Fresh prebuffer is ready in background: release redundant staged replay copy.
+                    clearStagedReplayLocked(clearHandoff = false)
                     return GateDispatchDecision(GateDispatchKind.READY_IN_BG)
                 }
             }
@@ -577,7 +794,8 @@ internal class DualSlotPlaybackCoordinator(
         }
         val hasBuffered = bufferedNext != null
         val hasStreamingReady = isPrebufferReadyForStreamingHandoffLocked()
-        if (!hasBuffered && !hasStreamingReady) {
+        val hasStagedReplay = !hasBuffered && !hasStreamingReady && hasEligibleStagedReplayLocked()
+        if (!hasBuffered && !hasStreamingReady && !hasStagedReplay) {
             if (isAutomaticHandoffAlreadyActive(
                     automatic = automatic,
                     launchingBufferedNext = launchingBufferedNext,
@@ -592,6 +810,55 @@ internal class DualSlotPlaybackCoordinator(
                 return CrossfadePlan.Rejected("ALREADY_TRANSITIONING")
             }
             return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
+        }
+
+        if (hasStagedReplay) {
+            val loopAbsent = !activePlayLoop || playLoopExiting
+            val oldFg = activeForegroundHandle
+            var launchGen = genGuard.currentPlayback()
+            withLivenessTransition(livenessTransitionSeq) {
+                if (oldFg != null) {
+                    producerGen.incrementAndGet()
+                    oldFg.markRetired()
+                }
+                // Keep playback generation intact when an in-flight Fresh prebuffer is running
+                // so the background NPU generation stays valid and lands in bufferedNext.
+                if (loopAbsent && (activePrebufferHandle == null || !prebufferInFlight)) {
+                    launchGen = genGuard.nextPlayback()
+                }
+            }
+            if (oldFg != null) {
+                oldFg.retire()
+                activeForegroundHandle = null
+            }
+            bufferingPaused = false
+            if (loopAbsent) {
+                val seg = popStagedReplayForEofGapFillLocked()
+                    ?: return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
+                resetRollingStateLocked()
+                activeSegmentId = seg.segmentId
+                activePresetId = seg.presetId
+                activeSeed = seg.seed
+                activeTrackSource = seg.sourceKind
+                activeContinuousRadio = seg.continuousRadio
+                positionMs = 0L
+                durationMs = seg.durationMs
+                amplitude = 0.0
+                npuReleased = true
+                renderComplete = false
+                launchingBufferedNext = true
+                playLoopExiting = false
+                if (state == "paused") state = "idle"
+                applyCrossfadePauseSignal(pauseSignal, loopAbsent = true, manual = !automatic)
+                return CrossfadePlan.LaunchBuffered(seg, launchGen)
+            }
+            applyCrossfadePauseSignal(
+                pauseSignal,
+                loopAbsent = false,
+                manual = !automatic,
+                onPlayExistingTrack = onPlayExistingTrack,
+            )
+            return CrossfadePlan.SignaledLoop
         }
 
         if (hasBuffered) {
@@ -612,6 +879,7 @@ internal class DualSlotPlaybackCoordinator(
                 activeForegroundHandle = null
             }
             bufferingPaused = false
+            clearStagedReplayLocked()
             if (loopAbsent) {
                 val seg = bufferedNext ?: return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
                 bufferedNext = null
@@ -632,6 +900,8 @@ internal class DualSlotPlaybackCoordinator(
                 activeSegmentId = seg.segmentId
                 activePresetId = seg.presetId
                 activeSeed = seg.seed
+                activeTrackSource = seg.sourceKind
+                activeContinuousRadio = seg.continuousRadio
                 positionMs = 0L
                 durationMs = seg.durationMs
                 amplitude = 0.0
@@ -843,6 +1113,7 @@ internal class DualSlotPlaybackCoordinator(
         onCancelExtraHandles()
         streaming?.cancel()
         clearPrebufferLocked()
+        clearStagedReplayLocked()
         return AbortFailureResult(errorGen = errorGen, cancelledTask = task)
     }
 
@@ -962,6 +1233,17 @@ internal class DualSlotPlaybackCoordinator(
             (promotedBuffering && (effectiveState == "generating" || isBufferingPaused)) ||
                 isAwaitingForegroundStartLocked() ||
                 (launchingBufferedNext && (effectiveState == "generating" || isBufferingPaused))
+        val snapshotStagedId = when {
+            stagedReplayNext != null -> stagedReplayNext!!.segment.segmentId
+            pendingReplayHandoffSegmentId.isNotEmpty() -> pendingReplayHandoffSegmentId
+            stagedReplayState == "failed" -> stagedReplayFailedSegmentId
+            else -> ""
+        }
+        val snapshotStagedGen = if (stagedReplayState == "failed" && stagedReplayFailedGen > 0L) {
+            stagedReplayFailedGen
+        } else {
+            stageGen.get()
+        }
         return linkedMapOf(
             "state" to effectiveState,
             "bufferingPaused" to isBufferingPaused,
@@ -989,6 +1271,19 @@ internal class DualSlotPlaybackCoordinator(
             "rollingSessionId" to rollingSessionId,
             "rollingAccumulatedMs" to rollingAccumulatedMs,
             "rollingSegmentIndex" to rollingSegmentIndex,
+            "activeTrackSource" to activeTrackSource,
+            "playbackInstanceId" to playbackInstanceId,
+            "activeContinuousRadio" to continuousRadioMode,
+            "continuousRadioMode" to continuousRadioMode,
+            "stagedReplayReady" to (stagedReplayNext != null),
+            "stagedReplayState" to stagedReplayState,
+            "stagedReplayGen" to snapshotStagedGen,
+            "stagedReplaySource" to (stagedReplayNext?.source ?: pendingReplayHandoffSource),
+            "stagedReplaySegmentId" to snapshotStagedId,
+            "stagedReplayTrackId" to snapshotStagedId,
+            "handoffTargetSegmentId" to pendingReplayHandoffSegmentId,
+            "handoffTargetSource" to pendingReplayHandoffSource,
+            "stagedReplayHandoff" to pendingReplayHandoffSegmentId.isNotEmpty(),
             "error" to lastError,
         )
     }

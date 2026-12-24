@@ -1230,7 +1230,7 @@ class MusicWave5PunchPosterTest {
         try {
             val cacheDir = File(root, "music_session_cache")
             val favDir = File(root, "music_favorites")
-            val cache = MusicSessionCache(cacheDir)
+            val cache = MusicSessionCache(cacheDir, minDurationMs = 0L)
             val favorites = MusicFavoritesStore(favDir)
             val pcm = ByteArray(48_000 * 4) // 1s stereo PCM
             val recordedAtMs = 2_000L
