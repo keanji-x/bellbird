@@ -307,6 +307,10 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String displayTitle,
   }) => _music.musicShareTrackWav(kind: kind, id: id, displayTitle: displayTitle);
   @override
+  Future<Map<String, dynamic>?> musicEncodePunchPoster(
+    Map<String, Object?> payload,
+  ) => _music.musicEncodePunchPoster(payload);
+  @override
   Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
   musicPickAndDecodePoster() => _music.musicPickAndDecodePoster();
 

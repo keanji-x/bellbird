@@ -266,6 +266,9 @@ class _BraunRadioShareSheetContentState
   final GlobalKey _posterKey = GlobalKey();
   bool _stripLyrics = false;
   bool _busy = false;
+  bool _encoding = true;
+  int _encodeSeq = 0;
+  EncodedPunchMatrixResult? _encodeResult;
   String? _statusMessage;
 
   PunchPayload get _effectivePayload => _stripLyrics
@@ -276,6 +279,34 @@ class _BraunRadioShareSheetContentState
       widget.wavKind != null &&
       widget.wavId != null &&
       widget.wavId!.trim().isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _encodeCurrentPayload();
+  }
+
+  Future<void> _encodeCurrentPayload() async {
+    final seq = ++_encodeSeq;
+    final payload = _effectivePayload;
+    final raw = await widget.bridge.musicEncodePunchPoster(payload.toMap());
+    if (!mounted || seq != _encodeSeq) return;
+    setState(() {
+      _encoding = false;
+      _encodeResult = parseEncodedPunchMatrixResult(raw);
+    });
+  }
+
+  void _setStripLyrics(bool value) {
+    if (_stripLyrics == value) return;
+    setState(() {
+      _stripLyrics = value;
+      _statusMessage = null;
+      _encoding = true;
+      _encodeResult = null;
+    });
+    _encodeCurrentPayload();
+  }
 
   Future<void> _exportAndRun(
     Future<({bool ok, String code})> Function(Uint8List png) action, {
@@ -335,26 +366,14 @@ class _BraunRadioShareSheetContentState
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final payload = _effectivePayload;
-
-    PunchMatrix? matrix;
-    PunchCapacityExceeded? overflow;
-    try {
-      matrix = BraunPunchCodec.encode(payload);
-    } on PunchCapacityExceeded catch (e) {
-      overflow = e;
-    }
-
-    var canFitWithoutLyrics = false;
-    if (overflow != null &&
+    final encodeResult = _encodeResult;
+    final matrix = encodeResult?.matrix;
+    final overflow = encodeResult?.overflow;
+    final encodeError = encodeResult?.errorReason;
+    final canFitWithoutLyrics =
+        overflow != null &&
         !_stripLyrics &&
-        widget.initialPayload.lyrics.isNotEmpty) {
-      try {
-        BraunPunchCodec.encode(widget.initialPayload.withoutLyrics());
-        canFitWithoutLyrics = true;
-      } on PunchCapacityExceeded {
-        canFitWithoutLyrics = false;
-      }
-    }
+        encodeResult!.canFitWithoutLyrics;
 
     String overflowTitle = s.radioShareOverCapacityTitle;
     String overflowDetail = '';
@@ -406,7 +425,33 @@ class _BraunRadioShareSheetContentState
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (overflow != null) ...[
+            if (_encoding) ...[
+              Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 272),
+                  child: AspectRatio(
+                    aspectRatio: 3 / 4,
+                    child: Container(
+                      key: const Key('radio_share_encoding_placeholder'),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      alignment: Alignment.center,
+                      child: SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: pal.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+            ] else if (overflow != null) ...[
               Container(
                 key: const Key('radio_share_over_capacity_banner'),
                 padding: const EdgeInsets.all(14),
@@ -444,7 +489,7 @@ class _BraunRadioShareSheetContentState
                         width: double.infinity,
                         child: OutlinedButton(
                           key: const Key('radio_share_strip_lyrics_btn'),
-                          onPressed: () => setState(() => _stripLyrics = true),
+                          onPressed: () => _setStripLyrics(true),
                           style: OutlinedButton.styleFrom(
                             foregroundColor: pal.accent,
                             side: BorderSide(
@@ -457,6 +502,28 @@ class _BraunRadioShareSheetContentState
                       ),
                     ],
                   ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ] else if (encodeError != null) ...[
+              Container(
+                key: const Key('radio_share_encode_error_banner'),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.24),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: pal.accent.withValues(alpha: 0.55),
+                    width: 0.9,
+                  ),
+                ),
+                child: Text(
+                  s.radioShareFailedSnack,
+                  style: const TextStyle(
+                    color: sheetInk,
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                  ),
                 ),
               ),
               const SizedBox(height: 12),
@@ -482,7 +549,7 @@ class _BraunRadioShareSheetContentState
                 Center(
                   child: TextButton(
                     key: const Key('radio_share_restore_lyrics_btn'),
-                    onPressed: () => setState(() => _stripLyrics = false),
+                    onPressed: () => _setStripLyrics(false),
                     child: Text(
                       s.radioShareRestoreLyricsAction,
                       style: TextStyle(color: pal.accent, fontSize: 12.5),
