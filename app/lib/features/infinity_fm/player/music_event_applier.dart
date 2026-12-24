@@ -56,6 +56,12 @@ class MusicEventApplier {
     required this._onLoadSessionHistory,
     required this._onStartNewSegment,
     required this._onStopInternal,
+    this._onProductionJobEvent,
+    this._onRenderComplete,
+    this._onPlaybackFailed,
+    this._isLockedOneShot,
+    this._onReadinessStateChanged,
+    this._onActiveSegmentChanged,
   });
 
   final VoicePlatformBridge bridge;
@@ -98,6 +104,13 @@ class MusicEventApplier {
   _onStartNewSegment;
   final Future<void> Function(int gen, {required bool clearError})
   _onStopInternal;
+  final void Function(MusicPlaybackEvent event)? _onProductionJobEvent;
+  final void Function(String segmentId)? _onRenderComplete;
+  final void Function(String segmentId)? _onPlaybackFailed;
+  final bool Function()? _isLockedOneShot;
+  final void Function()? _onReadinessStateChanged;
+  final void Function()? _onActiveSegmentChanged;
+  bool get _locked => _isLockedOneShot?.call() ?? false;
 
   String? _awaitingInitialInstanceSegmentId;
 
@@ -224,7 +237,11 @@ class MusicEventApplier {
     MusicPlaybackEvent event, {
     required bool fromReplay,
   }) {
-    if (_isDisposed() || !_isActive() || event.productionJobEvent) return;
+    if (_isDisposed() || !_isActive()) return;
+    if (event.productionJobEvent) {
+      _onProductionJobEvent?.call(event);
+      return;
+    }
     if (resumeAckGate.bufferIfInFlight(event, fromReplay: fromReplay)) return;
     final isOneShot = event.remoteAction != null || event.prebufferCancelled;
     final seqCheck = reattach.acceptLiveEventSeq(
@@ -338,10 +355,8 @@ class MusicEventApplier {
       event,
       segmentChanged: segmentChanged,
       wasThermalWaiting: wasThermalWaiting,
-      isBenchmarkSegment: benchmark.matchesEither(
-        snap.segmentId,
-        event.segmentId,
-      ),
+      isBenchmarkSegment:
+          _locked || benchmark.matchesEither(snap.segmentId, event.segmentId),
     );
   }
 
@@ -377,17 +392,24 @@ class MusicEventApplier {
     }
     if (remote == 'play') {
       final playOpGen = _bumpOpGen();
+      final locked = _locked;
       continuation.onRemotePlay(
         bufferingPaused: event.bufferingPaused,
         state: event.state,
         isPlayingFavorite:
-            snap.playingFavoriteId != null || _isBenchmarkSegmentActive(),
+            locked ||
+            snap.playingFavoriteId != null ||
+            _isBenchmarkSegmentActive(),
         authoritativeContinuousRadio:
             event.activeContinuousRadio ??
             endless.replay.authoritativeContinuousRadio,
       );
-      if (_isBenchmarkSegmentActive()) continuation.disableContinuousRadio();
-      final recovery = classifyRemotePlay(
+      if (locked || _isBenchmarkSegmentActive()) {
+        continuation.disableContinuousRadio();
+      }
+      final recovery = locked
+          ? RemotePlayRecovery.normal
+          : classifyRemotePlay(
         remoteHandled: event.remoteHandled,
         state: event.state,
         eventBufferedNext: event.bufferedNext,
@@ -421,7 +443,7 @@ class MusicEventApplier {
             ),
           );
         }
-      } else {
+      } else if (!locked) {
         prebufferDriver.maybeTriggerEarly(
           snap.segmentId,
           npuReleased: continuation.npuReleased,
@@ -594,6 +616,8 @@ class MusicEventApplier {
     }
     if (confirmedStart) prebuffer.cancelWait();
 
+    final prevSegId = snap.segmentId;
+    final prevState = snap.state;
     continuation.reconcileEvent(
       state: event.state,
       incomingSegmentId: event.segmentId,
@@ -601,10 +625,15 @@ class MusicEventApplier {
       eventBufferingPaused: event.bufferingPaused,
       eventPromotedBuffering: event.promotedBuffering,
       eventNpuReleased: event.npuReleased,
-      isPlayingFavorite: snap.playingFavoriteId != null,
+      isPlayingFavorite: _locked || snap.playingFavoriteId != null,
     );
+    if (_locked) continuation.disableContinuousRadio();
     if (event.seed > 0) rolling.setCurrentSeed(event.seed);
     snap.applyEventTelemetry(event);
+    if (prevState != snap.state || segmentChanged) {
+      if (segmentChanged) _onActiveSegmentChanged?.call();
+      _onReadinessStateChanged?.call();
+    }
     final isFreshStageFailure = replay.applySnapshot(
       state: event.state,
       bufferedNext: event.bufferedNext,
@@ -638,6 +667,18 @@ class MusicEventApplier {
     if (event.state == MusicPlaybackState.error) {
       _onClearResumeAck();
       prebuffer.cancelWait();
+      _onPlaybackFailed?.call(
+        event.segmentId.isNotEmpty ? event.segmentId : prevSegId,
+      );
+    } else if (event.renderComplete && event.segmentId.isNotEmpty) {
+      _onRenderComplete?.call(event.segmentId);
+    } else if (!continuation.explicitlyStopped &&
+        prevSegId.isNotEmpty &&
+        (segmentChanged ||
+            (event.state == MusicPlaybackState.idle &&
+                prevState != MusicPlaybackState.idle &&
+                prevState != MusicPlaybackState.error))) {
+      _onRenderComplete?.call(prevSegId);
     }
     final recordedProbe = benchmark.handleRenderStage(
       eventSegmentId: event.segmentId,

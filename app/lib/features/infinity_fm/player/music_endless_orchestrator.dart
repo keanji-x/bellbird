@@ -35,6 +35,7 @@ class MusicEndlessOrchestrator {
     required this._onNotify,
     required this._onStartNewSegment,
     required this._onPlayLocalTrack,
+    this._isLockedOneShot,
   });
 
   final VoicePlatformBridge bridge;
@@ -63,6 +64,9 @@ class MusicEndlessOrchestrator {
     required bool resumeRadioAfter,
   })
   _onPlayLocalTrack;
+  final bool Function()? _isLockedOneShot;
+
+  bool get _locked => _isLockedOneShot?.call() ?? false;
 
   String? lastLocalStartErrorCode;
 
@@ -105,7 +109,7 @@ class MusicEndlessOrchestrator {
     String forSegmentId, {
     String eventPrebufferSegmentId = '',
   }) {
-    if (!tracker.tryClaimScheduleTurn()) return false;
+    if (_locked || !tracker.tryClaimScheduleTurn()) return false;
     final slot = scheduler.scheduleNext(
       ctx: schedulerContext(),
       catalog: buildUnifiedCatalog(),
@@ -131,8 +135,9 @@ class MusicEndlessOrchestrator {
   }
 
   ScheduledRadioSlot? pickInstantLocalSlot({String? extraExcludeId}) {
-    if (_currentTune().rollingContinuation &&
-        allowsAutoPrebufferForThermal(snap.thermalLevel)) {
+    if (_locked ||
+        (_currentTune().rollingContinuation &&
+            allowsAutoPrebufferForThermal(snap.thermalLevel))) {
       return null;
     }
     final excluded = extraExcludeId != null && extraExcludeId.isNotEmpty
@@ -202,6 +207,7 @@ class MusicEndlessOrchestrator {
   Future<void> stageSlot(ScheduledRadioSlot slot) async {
     final track = slot.track;
     if (_isDisposed() ||
+        _locked ||
         snap.playingFavoriteId != null ||
         benchmark.hasActiveSegment) {
       return;
@@ -220,7 +226,7 @@ class MusicEndlessOrchestrator {
   }
 
   Future<void> stageBestReplayIfEligible() async {
-    if (replay.isBusy) return;
+    if (_locked || replay.isBusy) return;
     final slot = scheduler.pickStageableReplay(
       ctx: schedulerContext(),
       catalog: buildUnifiedCatalog(),

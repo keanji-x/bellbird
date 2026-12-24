@@ -36,6 +36,8 @@ class MusicSkipCoordinator {
     required this._onLoadSessionHistory,
     required this._onStartNewSegment,
     required this._onStopInternal,
+    this._isLockedOneShot,
+    this._onRerollLockedLyric,
   });
 
   final VoicePlatformBridge bridge;
@@ -60,6 +62,8 @@ class MusicSkipCoordinator {
   _onStartNewSegment;
   final Future<void> Function(int gen, {required bool clearError})
   _onStopInternal;
+  final bool Function()? _isLockedOneShot;
+  final Future<void> Function()? _onRerollLockedLyric;
 
   bool get _allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -158,6 +162,10 @@ class MusicSkipCoordinator {
 
   Future<void> skipNext() async {
     if (_isDisposed()) return;
+    if ((_isLockedOneShot?.call() ?? false) && _onRerollLockedLyric != null) {
+      await _onRerollLockedLyric();
+      return;
+    }
     final tune = _currentTune();
     final replay = endless.replay;
     final skipTurnId = endless.tracker.playTurnId;

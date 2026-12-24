@@ -268,6 +268,20 @@ class MusicStudioController {
     });
   }
 
+  /// Explicitly toggles whether a user draft or built-in lyric sample may be
+  /// sampled into the radio pool and persists atomically.
+  Future<bool> setLyricInRadioPool(String id, bool inRadioPool) {
+    return _enqueueMutation<bool>(() async {
+      if (_disposed) return false;
+      final prevJson = _store.toJsonString();
+      if (!_store.setLyricInRadioPool(id, inRadioPool)) return false;
+      if (!await _persistOrRollback(prevJson)) return false;
+      final updated = _store.lyricById(id);
+      if (updated != null && !_disposed) _onLyricSaved?.call(updated);
+      return true;
+    });
+  }
+
   /// Single-point atomic transaction: persists studio JSON first and mutates
   /// in-memory drafts only after [VoicePlatformBridge.musicSaveStudioJson]
   /// succeeds.
