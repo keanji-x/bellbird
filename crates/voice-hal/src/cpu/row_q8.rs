@@ -47,7 +47,7 @@ impl<'a> RowQ8<'a> {
     }
 
     /// Project pre-quantized activation `(hi, lo, unit)` onto output rows `row_start..row_start+out.len()`.
-    /// Designed for use inside [`ClusterThreadPool::run_team`] without nested pool dispatches.
+    /// Performs no nested pool dispatches so it is safe to call from worker closures.
     #[inline]
     pub fn project_rows_prequant(
         &self,

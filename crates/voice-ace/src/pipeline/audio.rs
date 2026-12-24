@@ -1,5 +1,8 @@
 //! 48 kHz stereo iSTFT, sliding-window latent decoder with raised-cosine crossfade, and WAV writer.
 
+#[cfg(not(test))]
+use std::{f64::consts::PI, sync::Arc};
+#[cfg(test)]
 use std::{f64::consts::PI, io::Write, path::Path, sync::Arc};
 use voice_contract::{CancelToken, TtsError};
 use crate::{config::LATENT_DIM, invalid};
@@ -276,6 +279,7 @@ impl StreamingLatentDecoder {
 }
 
 /// Write interleaved 48 kHz stereo PCM as 16-bit signed WAV with peak protection (`<= 0.95`).
+#[cfg(test)]
 pub fn write_stereo_wav_i16(path: &Path, pcm_stereo: &[f32]) -> Result<(), TtsError> {
     if pcm_stereo.is_empty() || !pcm_stereo.len().is_multiple_of(ACE_CHANNELS) {
         return Err(invalid("stereo PCM must be non-empty and even length"));

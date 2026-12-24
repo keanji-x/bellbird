@@ -3,6 +3,7 @@
 mod decode_b1;
 mod decode_batch;
 mod dims;
+#[cfg(feature = "cli-offline")]
 mod offline;
 mod prefill;
 

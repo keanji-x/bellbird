@@ -4,16 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["full"]
+full = [
+    "dep:voice-dsp",
+    "dep:voice-probe",
+    "dep:voice-models",
+    "dep:voice-service",
+    "dep:voice-voxcpm",
+]
+
 [dependencies]
 voice-contract = { path = "../voice-contract" }
-voice-dsp = { path = "../voice-dsp" }
+voice-dsp = { path = "../voice-dsp", optional = true }
 voice-hal = { path = "../voice-hal" }
-voice-probe = { path = "../voice-probe" }
-voice-models = { path = "../voice-models" }
+voice-probe = { path = "../voice-probe", optional = true }
+voice-models = { path = "../voice-models", features = ["mock"], optional = true }
 voice-runtime = { path = "../voice-runtime" }
-voice-service = { path = "../voice-service", default-features = false, features = ["kleidiai-backend"] }
-voice-voxcpm = { path = "../voice-voxcpm" }
+voice-service = { path = "../voice-service", default-features = false, features = ["kleidiai-backend"], optional = true }
+voice-voxcpm = { path = "../voice-voxcpm", features = ["cli-offline"], optional = true }
 serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "verify_plugin_e2e"
+required-features = ["full"]

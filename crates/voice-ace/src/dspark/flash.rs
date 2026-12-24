@@ -574,6 +574,7 @@ pub(crate) fn start_dspark_flash_session_with_cache_seg<'a>(
 }
 
 /// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn generate_dspark_flash(
     model: &Flash,

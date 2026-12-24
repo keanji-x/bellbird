@@ -1,7 +1,7 @@
 //! Synchronous data-parallel affinity-pinned compute thread pool (`ClusterThreadPool`).
 //!
 //! Orthogonal contract with the sibling L0 pool:
-//! - [`ClusterThreadPool`]: synchronous data-parallel compute pool (`parallel_for` / `run_team` /
+//! - [`ClusterThreadPool`]: synchronous data-parallel compute pool (`parallel_for` /
 //!   `parallel_chunks_mut`) for SIMD/KleidiAI/DSP kernels (`voice-hal::cpu`, `voice-dsp`,
 //!   `voice-voxcpm`, `voice-ming`).
 //! - [`OverlappedWorkerPool`](crate::runtime::overlapped_pool::OverlappedWorkerPool):
@@ -200,8 +200,6 @@ struct SharedPool {
     /// Cooperative cluster affinity mask + version epoch (allows live Full <-> PerfEco switch).
     affinity_mask: Mutex<Vec<usize>>,
     mask_epoch: AtomicUsize,
-    /// Registered OS thread IDs (for Android ADPF `APerformanceHintManager`).
-    worker_tids: Mutex<Vec<i32>>,
 }
 
 // Safety: `job` is mutated exclusively by the serialized caller while all background workers
@@ -263,91 +261,6 @@ impl Drop for WorkerDoneGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::Release);
-    }
-}
-
-/// Short lock-free spin budget for [`TeamBarrier::wait`] (~8–15 µs) covering uncontended
-/// per-layer serial phases (RMSNorm/RoPE/quantize) with zero syscall overhead before falling
-/// back to a genuine kernel `Condvar` sleep (avoiding infinite `yield_now()` busy-burn on
-/// exclusively pinned cores when a sibling is OS-preempted).
-const TEAM_BARRIER_SPIN_ITERS: usize = 1_024;
-
-/// Reusable generation barrier (lock-free spin fast path with `Condvar` slow-path parking) for
-/// [`ClusterThreadPool::run_team`].
-///
-/// Allows multi-layer CPU loops to synchronize across phases inside a single team dispatch
-/// without re-entering the pool dispatcher between operators. Automatically wakes all waiting
-/// siblings if any worker panics so unwinding never deadlocks.
-pub struct TeamBarrier {
-    parties: usize,
-    arrived: CachePadded<AtomicUsize>,
-    generation: CachePadded<AtomicUsize>,
-    poisoned: CachePadded<AtomicBool>,
-    waiters: CachePadded<AtomicUsize>,
-    park_lock: Mutex<()>,
-    park_cv: Condvar,
-}
-
-impl TeamBarrier {
-    fn new(parties: usize) -> Self {
-        Self {
-            parties: parties.max(1),
-            arrived: CachePadded(AtomicUsize::new(0)),
-            generation: CachePadded(AtomicUsize::new(0)),
-            poisoned: CachePadded(AtomicBool::new(false)),
-            waiters: CachePadded(AtomicUsize::new(0)),
-            park_lock: Mutex::new(()),
-            park_cv: Condvar::new(),
-        }
-    }
-
-    fn poison(&self) {
-        self.poisoned.0.store(true, Ordering::SeqCst);
-        if self.waiters.0.load(Ordering::SeqCst) > 0 {
-            let _guard = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.park_cv.notify_all();
-        }
-    }
-
-    /// Wait for all team members to reach this barrier. Returns `false` if a sibling panicked.
-    #[inline]
-    pub fn wait(&self) -> bool {
-        if self.parties <= 1 {
-            return !self.poisoned.0.load(Ordering::Acquire);
-        }
-        let gen = self.generation.0.load(Ordering::Acquire);
-        if self.arrived.0.fetch_add(1, Ordering::AcqRel) + 1 == self.parties {
-            self.arrived.0.store(0, Ordering::Relaxed);
-            self.generation
-                .0
-                .store(gen.wrapping_add(1), Ordering::SeqCst);
-            if self.waiters.0.load(Ordering::SeqCst) > 0 {
-                let _guard = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-                self.park_cv.notify_all();
-            }
-            return !self.poisoned.0.load(Ordering::Acquire);
-        }
-        for _ in 0..TEAM_BARRIER_SPIN_ITERS {
-            if self.generation.0.load(Ordering::Acquire) != gen {
-                return !self.poisoned.0.load(Ordering::Acquire);
-            }
-            if self.poisoned.0.load(Ordering::Acquire) {
-                return false;
-            }
-            std::hint::spin_loop();
-        }
-        // Slow path: park in the kernel instead of burning 100% CPU in an infinite `yield_now()`
-        // loop on exclusively pinned cores. Uses SeqCst Dekker pairing with `generation`/`poisoned`
-        // so no wakeup can be missed.
-        let mut guard = self.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.waiters.0.fetch_add(1, Ordering::SeqCst);
-        while self.generation.0.load(Ordering::SeqCst) == gen
-            && !self.poisoned.0.load(Ordering::SeqCst)
-        {
-            guard = self.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        self.waiters.0.fetch_sub(1, Ordering::SeqCst);
-        !self.poisoned.0.load(Ordering::Acquire)
     }
 }
 
@@ -517,7 +430,6 @@ impl ClusterThreadPool {
             mask_core_count: AtomicUsize::new(mask_len),
             affinity_mask: Mutex::new(affinity_mask),
             mask_epoch: AtomicUsize::new(1),
-            worker_tids: Mutex::new(Vec::with_capacity(num_bg)),
         });
 
         let mut workers = Vec::with_capacity(num_bg);
@@ -537,13 +449,6 @@ impl ClusterThreadPool {
         shared
             .max_active_workers
             .store(actual_threads, Ordering::Release);
-        if workers.len() < num_bg {
-            shared
-                .worker_tids
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .shrink_to(workers.len());
-        }
 
         Self {
             role,
@@ -655,21 +560,6 @@ impl ClusterThreadPool {
         let _ = pin_worker_slot_in_mask(0, new_mask);
     }
 
-    /// Snapshot OS thread IDs of background workers (plus optionally the caller) for Android ADPF.
-    pub fn worker_tids_with_caller(&self) -> Vec<i32> {
-        let mut out = self
-            .shared
-            .worker_tids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let caller = current_thread_tid();
-        if caller > 0 && !out.contains(&caller) {
-            out.push(caller);
-        }
-        out
-    }
-
     #[inline]
     fn acquire_dispatch_lock(&self) -> DispatchGuard<'_> {
         let mut spins = 0usize;
@@ -757,7 +647,7 @@ impl ClusterThreadPool {
         );
     }
 
-    /// Shared lock-free epoch dispatch used by both [`parallel_for`] and [`run_team`].
+    /// Shared lock-free epoch dispatch used by [`parallel_for`].
     /// Caller MUST hold `dispatch_busy` and ensure `active_threads >= 2`.
     fn dispatch_epoch(
         &self,
@@ -840,91 +730,6 @@ impl ClusterThreadPool {
             }
             panic!("voice worker pool poisoned by callback panic");
         }
-    }
-
-    /// Execute `f(worker_id, num_workers, barrier)` once on each active worker inside a single
-    /// persistent parallel region, avoiding per-operator pool dispatch overhead across multi-layer
-    /// inference loops.
-    ///
-    /// # Barrier Contract
-    /// All active workers MUST arrive at the exact same sequence of `barrier.wait()` calls.
-    /// To exit early (e.g., on cancellation), have worker 0 publish a shared stop flag before a
-    /// barrier and have every worker check that flag immediately after `barrier.wait()` returns.
-    /// Returning from a subset of workers before a barrier will deadlock the remaining siblings
-    /// (only panics automatically poison the barrier).
-    ///
-    /// Respects live `mask_core_count`, `max_active_workers`, and nested recursion safety.
-    pub fn run_team<F>(&self, f: F)
-    where
-        F: Fn(usize, usize, &TeamBarrier) + Sync,
-    {
-        self.check_health();
-        let active = ACTIVE_POOL.get();
-        let n_threads = self.core_ids.len();
-        if !active.is_null() || n_threads <= 1 {
-            let barrier = TeamBarrier::new(1);
-            in_callback(&self.shared, || f(0, 1, &barrier));
-            return;
-        }
-
-        let _dispatch_guard = self.acquire_dispatch_lock();
-        self.check_health();
-        let mask_cap = self.shared.mask_core_count.load(Ordering::Acquire).max(1);
-        let active_threads = self
-            .shared
-            .max_active_workers
-            .load(Ordering::Acquire)
-            .min(mask_cap)
-            .clamp(1, n_threads);
-        if active_threads <= 1 {
-            let barrier = TeamBarrier::new(1);
-            in_callback(&self.shared, || f(0, 1, &barrier));
-            return;
-        }
-
-        let barrier = TeamBarrier::new(active_threads);
-
-        struct TeamCtx<'a, F> {
-            func: &'a F,
-            barrier: &'a TeamBarrier,
-            active_threads: usize,
-        }
-        struct PoisonOnPanic<'a>(&'a TeamBarrier, bool);
-        impl Drop for PoisonOnPanic<'_> {
-            fn drop(&mut self) {
-                if !self.1 {
-                    self.0.poison();
-                }
-            }
-        }
-        unsafe fn team_trampoline<F: Fn(usize, usize, &TeamBarrier) + Sync>(
-            ctx: *const (),
-            start: usize,
-            _end: usize,
-        ) {
-            let c = &*(ctx as *const TeamCtx<'_, F>);
-            let mut guard = PoisonOnPanic(c.barrier, false);
-            (c.func)(start, c.active_threads, c.barrier);
-            guard.1 = true;
-        }
-
-        let ctx = TeamCtx {
-            func: &f,
-            barrier: &barrier,
-            active_threads,
-        };
-        self.dispatch_epoch(
-            team_trampoline::<F>,
-            (&ctx as *const TeamCtx<'_, F>) as *const (),
-            active_threads,
-            1,
-            active_threads,
-            || {
-                let mut guard = PoisonOnPanic(&barrier, false);
-                in_callback(&self.shared, || f(0, active_threads, &barrier));
-                guard.1 = true;
-            },
-        );
     }
 
     /// Execute `f(chunk_start, subslice)` in parallel over disjoint mutable chunks of `slice`.
@@ -1027,14 +832,6 @@ fn compute_slice(
 }
 
 fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
-    let tid = current_thread_tid();
-    if tid > 0 {
-        let mut tids = shared
-            .worker_tids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        tids.push(tid);
-    }
     let mut applied_mask_epoch = shared.mask_epoch.load(Ordering::Acquire);
     {
         let mask = shared

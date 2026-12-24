@@ -131,7 +131,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
   -o "${LITERT_TEST_BIN}"
 "${LITERT_TEST_BIN}"
 ./plugins/voice-plugin-template/build.sh --target host
-cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --json
+cargo run -p voice-cli --no-default-features -- verify-plugin target/plugins/host/libvoice_plugin_template.so --json
 if [[ "${VERIFY_PLUGIN_EXECUTE:-0}" == "1" ]]; then
   cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute --json
 fi

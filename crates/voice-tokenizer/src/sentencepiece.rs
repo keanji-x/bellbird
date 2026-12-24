@@ -1,14 +1,22 @@
 //! Pure-Rust SentencePiece-style Llama BPE tokenizer with `mask_multichar_chinese_tokens` post-pass.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::Deserialize;
 use voice_contract::TtsError;
 
+use crate::{
+    bpe_merge_ids, check_tokenizer_json_len, compile_bpe_merges, deserialize_bounded_merges,
+    deserialize_bounded_vocab, BoundedTokenStr, MAX_BPE_CUMULATIVE_STR_BYTES,
+    MAX_BPE_VOCAB_ENTRIES,
+};
+
 #[derive(Deserialize)]
 struct RawTokenizerJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bounded_added_tokens")]
     added_tokens: Vec<RawAddedToken>,
     model: RawBpeModel,
 }
@@ -16,24 +24,57 @@ struct RawTokenizerJson {
 #[derive(Deserialize)]
 struct RawAddedToken {
     id: u32,
-    content: String,
+    content: BoundedTokenStr,
     #[serde(default)]
     special: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawMergeEntry {
-    Str(String),
-    Pair(String, String),
+fn deserialize_bounded_added_tokens<'de, D>(
+    deserializer: D,
+) -> Result<Vec<RawAddedToken>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BoundedAddedTokensVisitor;
+    impl<'de> Visitor<'de> for BoundedAddedTokensVisitor {
+        type Value = Vec<RawAddedToken>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded array of added_tokens")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_BPE_VOCAB_ENTRIES);
+            let mut out = Vec::with_capacity(cap);
+            let mut total_str_bytes = 0usize;
+            while let Some(tok) = seq.next_element::<RawAddedToken>()? {
+                if out.len() >= MAX_BPE_VOCAB_ENTRIES {
+                    return Err(de::Error::custom(format!(
+                        "added_tokens exceeds max entries ({MAX_BPE_VOCAB_ENTRIES})"
+                    )));
+                }
+                total_str_bytes = total_str_bytes.saturating_add(tok.content.0.len());
+                if total_str_bytes > MAX_BPE_CUMULATIVE_STR_BYTES {
+                    return Err(de::Error::custom(
+                        "added_tokens cumulative string bytes exceed budget",
+                    ));
+                }
+                out.push(tok);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_seq(BoundedAddedTokensVisitor)
 }
 
 #[derive(Deserialize)]
 struct RawBpeModel {
+    #[serde(deserialize_with = "deserialize_bounded_vocab")]
     vocab: HashMap<String, u32>,
-    merges: Vec<RawMergeEntry>,
+    #[serde(deserialize_with = "deserialize_bounded_merges")]
+    merges: Vec<(String, String)>,
     #[serde(default)]
-    unk_token: Option<String>,
+    unk_token: Option<BoundedTokenStr>,
     #[serde(default)]
     byte_fallback: bool,
     #[serde(default)]
@@ -61,6 +102,7 @@ fn is_cjk_ideograph(c: char) -> bool {
 impl SentencePieceBpeTokenizer {
     /// Parse a HuggingFace `tokenizer.json` payload for a SentencePiece-style BPE model.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, TtsError> {
+        check_tokenizer_json_len(bytes, "SentencePiece")?;
         let raw: RawTokenizerJson = serde_json::from_slice(bytes).map_err(|e| {
             TtsError::InvalidModel(format!("invalid SentencePiece tokenizer.json: {e}"))
         })?;
@@ -68,9 +110,10 @@ impl SentencePieceBpeTokenizer {
         let mut vocab = raw.model.vocab;
         let mut special_tokens = Vec::new();
         for tok in raw.added_tokens {
-            vocab.entry(tok.content.clone()).or_insert(tok.id);
-            if tok.special && !tok.content.is_empty() {
-                special_tokens.push((tok.content, tok.id));
+            let content = tok.content.0;
+            vocab.entry(content.clone()).or_insert(tok.id);
+            if tok.special && !content.is_empty() {
+                special_tokens.push((content, tok.id));
             }
         }
         special_tokens.sort_by_key(|t| Reverse(t.0.len()));
@@ -78,30 +121,11 @@ impl SentencePieceBpeTokenizer {
         let unk_id = raw
             .model
             .unk_token
-            .as_deref()
-            .and_then(|s| vocab.get(s).copied())
+            .as_ref()
+            .and_then(|s| vocab.get(s.0.as_str()).copied())
             .unwrap_or(0);
 
-        let mut merges = HashMap::with_capacity(raw.model.merges.len());
-        for (rank, entry) in raw.model.merges.into_iter().enumerate() {
-            let (a, b) = match entry {
-                RawMergeEntry::Str(s) => {
-                    let Some((lhs, rhs)) = s.split_once(' ') else {
-                        continue;
-                    };
-                    (lhs.to_owned(), rhs.to_owned())
-                }
-                RawMergeEntry::Pair(lhs, rhs) => (lhs, rhs),
-            };
-            if let (Some(&id_a), Some(&id_b)) = (vocab.get(&a), vocab.get(&b)) {
-                let mut merged = String::with_capacity(a.len() + b.len());
-                merged.push_str(&a);
-                merged.push_str(&b);
-                if let Some(&id_m) = vocab.get(&merged) {
-                    merges.entry((id_a, id_b)).or_insert((rank as u32, id_m));
-                }
-            }
-        }
+        let merges = compile_bpe_merges(&vocab, raw.model.merges);
 
         let byte_ids = if raw.model.byte_fallback {
             let mut tbl = [unk_id; 256];
@@ -269,72 +293,7 @@ impl SentencePieceBpeTokenizer {
             }
         }
 
-        let n = ids.len();
-        if n <= 1 {
-            out.extend_from_slice(&ids);
-            return;
-        }
-
-        // O(N log N) BPE merge matching HF `tokenizers`: lowest rank, ties broken leftmost.
-        let mut prev: Vec<usize> = (0..n)
-            .map(|i| if i == 0 { usize::MAX } else { i - 1 })
-            .collect();
-        let mut next: Vec<usize> = (0..n)
-            .map(|i| if i + 1 == n { usize::MAX } else { i + 1 })
-            .collect();
-        let mut alive = vec![true; n];
-
-        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
-        for i in 0..(n - 1) {
-            if let Some(&(rank, _)) = self.merges.get(&(ids[i], ids[i + 1])) {
-                heap.push(Reverse((rank, i)));
-            }
-        }
-
-        while let Some(Reverse((rank, left))) = heap.pop() {
-            if !alive[left] {
-                continue;
-            }
-            let right = next[left];
-            if right == usize::MAX || !alive[right] {
-                continue;
-            }
-            let Some(&(cur_rank, merged_id)) = self.merges.get(&(ids[left], ids[right])) else {
-                continue;
-            };
-            if cur_rank != rank {
-                continue;
-            }
-
-            // Merge right into left
-            ids[left] = merged_id;
-            alive[right] = false;
-            let after = next[right];
-            next[left] = after;
-            if after != usize::MAX {
-                prev[after] = left;
-            }
-
-            let before = prev[left];
-            if before != usize::MAX && alive[before] {
-                if let Some(&(r, _)) = self.merges.get(&(ids[before], ids[left])) {
-                    heap.push(Reverse((r, before)));
-                }
-            }
-            if after != usize::MAX && alive[after] {
-                if let Some(&(r, _)) = self.merges.get(&(ids[left], ids[after])) {
-                    heap.push(Reverse((r, left)));
-                }
-            }
-        }
-
-        let mut cur = 0usize;
-        while cur != usize::MAX {
-            if alive[cur] {
-                out.push(ids[cur]);
-            }
-            cur = next[cur];
-        }
+        bpe_merge_ids(&mut ids, &self.merges, out);
     }
 
     /// Encode text with the `mask_multichar_chinese_tokens` post-pass (no BOS `<s>`).

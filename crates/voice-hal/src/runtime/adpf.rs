@@ -1,9 +1,9 @@
-//! Dynamic Android ADPF (`APerformanceHintManager`) & Thermal Headroom (`AThermalManager`) bridge.
+//! Dynamic Android Thermal Headroom (`AThermalManager`) bridge.
 //!
 //! Uses `dlopen("libandroid.so") + dlsym` on Android so `libvoice_engine.so` keeps zero extra
 //! `DT_NEEDED` dependencies and remains binary-compatible down to Android API 31 while
-//! transparently enabling ADPF Hint Sessions on Android 13+ (API 33+) and Predictive Thermal
-//! Headroom on Android 12+ (API 31+). On non-Android hosts, all calls are zero-cost no-ops.
+//! transparently enabling Predictive Thermal Headroom on Android 12+ (API 31+). On non-Android
+//! hosts, all calls are zero-cost no-ops.
 
 /// Predictive thermal headroom reading (`0.0` = cool, `>= 1.0` = throttling imminent/active).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,43 +34,26 @@ mod imp {
 
     use super::ThermalHeadroom;
 
-    type GetHintManagerFn = unsafe extern "C" fn() -> *mut c_void;
-    type CreateSessionFn =
-        unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void;
-    type UpdateTargetFn = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
-    type ReportActualFn = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
-    type CloseSessionFn = unsafe extern "C" fn(*mut c_void);
-
     type AcquireThermalFn = unsafe extern "C" fn() -> *mut c_void;
     type GetHeadroomFn = unsafe extern "C" fn(*mut c_void, c_int) -> f32;
 
-    struct AndroidAdpfFns {
-        get_hint_manager: Option<GetHintManagerFn>,
-        create_session: Option<CreateSessionFn>,
-        update_target: Option<UpdateTargetFn>,
-        report_actual: Option<ReportActualFn>,
-        close_session: Option<CloseSessionFn>,
+    struct AndroidThermalFns {
         acquire_thermal: Option<AcquireThermalFn>,
         get_headroom: Option<GetHeadroomFn>,
     }
 
-    unsafe impl Send for AndroidAdpfFns {}
-    unsafe impl Sync for AndroidAdpfFns {}
+    unsafe impl Send for AndroidThermalFns {}
+    unsafe impl Sync for AndroidThermalFns {}
 
-    fn load_fns() -> &'static AndroidAdpfFns {
-        static FNS: OnceLock<AndroidAdpfFns> = OnceLock::new();
+    fn load_fns() -> &'static AndroidThermalFns {
+        static FNS: OnceLock<AndroidThermalFns> = OnceLock::new();
         FNS.get_or_init(|| unsafe {
             let handle = libc::dlopen(
                 b"libandroid.so\0".as_ptr() as *const c_char,
                 libc::RTLD_LAZY | libc::RTLD_LOCAL,
             );
             if handle.is_null() {
-                return AndroidAdpfFns {
-                    get_hint_manager: None,
-                    create_session: None,
-                    update_target: None,
-                    report_actual: None,
-                    close_session: None,
+                return AndroidThermalFns {
                     acquire_thermal: None,
                     get_headroom: None,
                 };
@@ -78,20 +61,10 @@ mod imp {
             let sym = |name: &[u8]| -> *mut c_void {
                 libc::dlsym(handle, name.as_ptr() as *const c_char)
             };
-            let p_get = sym(b"APerformanceHint_getManager\0");
-            let p_create = sym(b"APerformanceHint_createSession\0");
-            let p_update = sym(b"APerformanceHint_updateTargetWorkDuration\0");
-            let p_report = sym(b"APerformanceHint_reportActualWorkDuration\0");
-            let p_close = sym(b"APerformanceHint_closeSession\0");
             let p_thm_acq = sym(b"AThermal_acquireManager\0");
             let p_thm_head = sym(b"AThermal_getThermalHeadroom\0");
 
-            AndroidAdpfFns {
-                get_hint_manager: (!p_get.is_null()).then(|| std::mem::transmute(p_get)),
-                create_session: (!p_create.is_null()).then(|| std::mem::transmute(p_create)),
-                update_target: (!p_update.is_null()).then(|| std::mem::transmute(p_update)),
-                report_actual: (!p_report.is_null()).then(|| std::mem::transmute(p_report)),
-                close_session: (!p_close.is_null()).then(|| std::mem::transmute(p_close)),
+            AndroidThermalFns {
                 acquire_thermal: (!p_thm_acq.is_null()).then(|| std::mem::transmute(p_thm_acq)),
                 get_headroom: (!p_thm_head.is_null()).then(|| std::mem::transmute(p_thm_head)),
             }
@@ -137,102 +110,16 @@ mod imp {
             guard.last_value
         }
     }
-
-    pub struct AdpfHintSession {
-        session: *mut c_void,
-        update_target: Option<UpdateTargetFn>,
-        report_actual: ReportActualFn,
-        close_session: CloseSessionFn,
-    }
-
-    unsafe impl Send for AdpfHintSession {}
-
-    impl AdpfHintSession {
-        pub fn try_new(tids: &[i32], target_duration: Duration) -> Option<Self> {
-            if tids.is_empty() {
-                return None;
-            }
-            let fns = load_fns();
-            let (get_mgr, create, report, close) = (
-                fns.get_hint_manager?,
-                fns.create_session?,
-                fns.report_actual?,
-                fns.close_session?,
-            );
-            let target_ns = target_duration.as_nanos().clamp(1_000_000, 10_000_000_000) as i64;
-            let mgr = unsafe { get_mgr() };
-            if mgr.is_null() {
-                return None;
-            }
-            let session = unsafe { create(mgr, tids.as_ptr(), tids.len(), target_ns) };
-            if session.is_null() {
-                return None;
-            }
-            Some(Self {
-                session,
-                update_target: fns.update_target,
-                report_actual: report,
-                close_session: close,
-            })
-        }
-
-        #[inline]
-        pub fn update_target(&self, target_duration: Duration) {
-            if let Some(f) = self.update_target {
-                let target_ns = target_duration.as_nanos().clamp(1_000_000, 10_000_000_000) as i64;
-                unsafe {
-                    let _ = f(self.session, target_ns);
-                }
-            }
-        }
-
-        #[inline]
-        pub fn report_actual(&self, actual_duration: Duration) {
-            let actual_ns = actual_duration.as_nanos().clamp(100_000, 30_000_000_000) as i64;
-            unsafe {
-                let _ = (self.report_actual)(self.session, actual_ns);
-            }
-        }
-    }
-
-    impl Drop for AdpfHintSession {
-        fn drop(&mut self) {
-            if !self.session.is_null() {
-                unsafe {
-                    (self.close_session)(self.session);
-                }
-                self.session = std::ptr::null_mut();
-            }
-        }
-    }
 }
 
 #[cfg(not(target_os = "android"))]
 mod imp {
-    use std::time::Duration;
-
     use super::ThermalHeadroom;
 
     pub fn query_thermal_headroom(_forecast_secs: i32) -> Option<ThermalHeadroom> {
         None
     }
-
-    pub struct AdpfHintSession;
-
-    impl AdpfHintSession {
-        pub fn try_new(_tids: &[i32], _target_duration: Duration) -> Option<Self> {
-            None
-        }
-
-        #[inline]
-        pub fn update_target(&self, _target_duration: Duration) {}
-
-        #[inline]
-        pub fn report_actual(&self, _actual_duration: Duration) {}
-    }
 }
-
-pub use imp::AdpfHintSession;
 
 /// Query predictive OS thermal headroom (rate-limited to <= 1 query / 10s per Android guidance).
 #[inline]
@@ -243,7 +130,6 @@ pub fn query_thermal_headroom(forecast_secs: i32) -> Option<ThermalHeadroom> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn thermal_headroom_thresholds_behave_consistently() {
@@ -255,8 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn adpf_host_fallback_is_safe_noop() {
-        assert!(AdpfHintSession::try_new(&[1, 2], Duration::from_millis(50)).is_none());
+    fn thermal_host_fallback_is_safe_noop() {
         let _ = query_thermal_headroom(10);
     }
 }

@@ -356,6 +356,7 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
 }
 
 
+#[cfg(feature = "ace")]
 #[test]
 fn ace_runner_adapter_maps_stages_and_audio() {
     struct MockAce;
@@ -648,6 +649,7 @@ fn rolling_tail_clamps_to_64_and_half_window_and_rejects_non_finite() {
     assert!(RollingLatentTail::from_full_latents(&big, 200, Some(768)).is_none());
 }
 
+#[cfg(feature = "ace")]
 #[test]
 fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
     struct RefCaptureAce {

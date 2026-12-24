@@ -1,4 +1,4 @@
-//! KV-cache primitives: growable F32 [`KvCache`] and head-major BF16 [`HeadMajorBf16Kv`].
+//! KV-cache primitive: growable F32 [`KvCache`].
 
 use voice_contract::TtsError;
 
@@ -146,103 +146,5 @@ impl KvCache {
         let off = pos * self.kv_dim;
         self.k[layer][off..off + self.kv_dim].copy_from_slice(k);
         self.v[layer][off..off + self.kv_dim].copy_from_slice(v);
-    }
-}
-
-/// Immutable head-major BF16 KV cache (`[num_layers][kv_heads * len * head_dim]`), optimized for
-/// half-bandwidth static prefix KV reuse.
-pub struct HeadMajorBf16Kv {
-    len: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    k: Vec<Vec<u16>>,
-    v: Vec<Vec<u16>>,
-}
-
-impl HeadMajorBf16Kv {
-    pub fn from_layers(
-        len: usize,
-        kv_heads: usize,
-        head_dim: usize,
-        k: Vec<Vec<u16>>,
-        v: Vec<Vec<u16>>,
-    ) -> Result<Self, TtsError> {
-        if k.len() != v.len() {
-            return Err(TtsError::InvalidArgument(format!(
-                "HeadMajorBf16Kv layer count mismatch: k={} v={}",
-                k.len(),
-                v.len()
-            )));
-        }
-        if kv_heads == 0 || head_dim == 0 {
-            return Err(TtsError::InvalidArgument(format!(
-                "HeadMajorBf16Kv invalid dimensions: kv_heads={kv_heads} head_dim={head_dim}"
-            )));
-        }
-        let expected = kv_heads
-            .checked_mul(len)
-            .and_then(|n| n.checked_mul(head_dim))
-            .ok_or_else(|| {
-                TtsError::InvalidArgument("HeadMajorBf16Kv element count overflow".into())
-            })?;
-        for (l, (kl, vl)) in k.iter().zip(v.iter()).enumerate() {
-            if kl.len() != expected || vl.len() != expected {
-                return Err(TtsError::InvalidArgument(format!(
-                    "HeadMajorBf16Kv layer {l} len mismatch: k={} v={} expected={expected}",
-                    kl.len(),
-                    vl.len()
-                )));
-            }
-        }
-        Ok(Self {
-            len,
-            kv_heads,
-            head_dim,
-            k,
-            v,
-        })
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    pub fn num_layers(&self) -> usize {
-        self.k.len()
-    }
-
-    #[inline]
-    pub fn kv_heads(&self) -> usize {
-        self.kv_heads
-    }
-
-    #[inline]
-    pub fn head_dim(&self) -> usize {
-        self.head_dim
-    }
-
-    #[inline]
-    pub fn layer(&self, layer: usize) -> (&[u16], &[u16]) {
-        (&self.k[layer], &self.v[layer])
-    }
-
-    #[inline]
-    pub fn layer_head(&self, layer: usize, kv_head: usize) -> (&[u16], &[u16]) {
-        assert!(
-            kv_head < self.kv_heads,
-            "HeadMajorBf16Kv kv_head {kv_head} out of range ({})",
-            self.kv_heads
-        );
-        let head_stride = self.len * self.head_dim;
-        let start = kv_head * head_stride;
-        let end = start + head_stride;
-        (&self.k[layer][start..end], &self.v[layer][start..end])
     }
 }
