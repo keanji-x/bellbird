@@ -574,7 +574,7 @@ fn parse_pt_dynamic(
 }
 
 /// Strict ELF64 `PT_DYNAMIC`/`DT_NEEDED` parser used when staging local sibling dependencies.
-#[cfg(unix)]
+#[cfg(all(unix, any(test, feature = "full")))]
 pub(crate) fn parse_elf64_dynamic_needed_strict(bytes: &[u8]) -> Result<(u16, Vec<String>), String> {
     let mut errors = Vec::new();
     let hdr = parse_elf64_header_and_phdrs(bytes, true, &mut errors)?;

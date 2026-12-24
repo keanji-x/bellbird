@@ -10,7 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["mock-backend"]
-mock-backend = []
+mock-backend = ["voice-models/mock"]
 voxcpm = ["dep:voice-voxcpm"]
 ming = ["dep:voice-ming"]
 ace = ["dep:voice-ace"]
@@ -30,4 +30,4 @@ voice-runtime = { path = "../voice-runtime" }
 voice-voxcpm = { path = "../voice-voxcpm", optional = true }
 
 [dev-dependencies]
-voice-ace = { path = "../voice-ace" }
+voice-models = { path = "../voice-models", features = ["mock"] }

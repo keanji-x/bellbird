@@ -12,16 +12,18 @@
 //!   audited on Linux `x86_64`) NEVER report `PASS` when dynamic tests are skipped—they report
 //!   `STATIC_PASS_DYNAMIC_SKIPPED`.
 
+#[cfg(feature = "full")]
 mod cases;
 mod elf;
 mod report;
+#[cfg(feature = "full")]
 mod sandbox;
 
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "full"))]
 use std::path::Path;
 
 pub const USAGE: &str = "\
@@ -29,6 +31,7 @@ voice-cli verify-plugin <plugin.so> [--runtime-dir <dir>] [--target-tag <backend
 [--model-fp <32-hex>] [--execute] [--case-timeout-ms <ms>] [--ref-vel <f32-bin>] \
 [--min-cosine <f64>] [--min-snr-db <f64>] [--json]";
 
+#[cfg(any(test, feature = "full"))]
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = voice_runtime::package::Sha256::new();
     hasher.update(data);
@@ -65,13 +68,20 @@ pub(crate) fn parse_hex_fp16(s: &str) -> Result<[u8; 16], String> {
 #[derive(Debug, Clone)]
 pub(crate) struct VerifyOptions {
     pub(crate) so_path: PathBuf,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) runtime_dir: Option<PathBuf>,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) target_tag: Option<String>,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) model_fp: [u8; 16],
     pub(crate) execute: bool,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) case_timeout_ms: u64,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) ref_vel: Option<PathBuf>,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) min_cosine: f64,
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     pub(crate) min_snr_db: f64,
     pub(crate) emit_json: bool,
 }
@@ -207,7 +217,7 @@ pub(crate) const DYNAMIC_CASES: &[DynamicCaseSpec] = &[
     },
 ];
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "full"))]
 #[derive(Debug)]
 pub(crate) enum CaseOutcome {
     Pass(String),
@@ -224,7 +234,16 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
 
+    #[cfg(not(feature = "full"))]
+    if opts.execute {
+        eprintln!(
+            "verify-plugin: --execute requires building voice-cli with default `full` features"
+        );
+        return 2;
+    }
+
     // Private parent-authorized worker dispatch (strictly requires --execute + inherited pipe fd).
+    #[cfg(feature = "full")]
     if let Some(child_res) = sandbox::try_read_authorized_child_job(&opts) {
         return match child_res {
             Ok(job) => cases::run_authorized_case(&job),
@@ -267,6 +286,7 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
+    #[cfg(feature = "full")]
     let so_sha256 = sha256_hex(&so_bytes);
 
     let static_audit = match elf::audit_elf64_bytes(&so_bytes) {
@@ -279,9 +299,12 @@ pub fn run(args: &[String]) -> i32 {
     let static_pass = static_audit.passed();
 
     let mut dyn_results: Vec<Value> = Vec::new();
+    #[cfg_attr(not(feature = "full"), allow(unused_mut))]
     let mut dyn_failed = 0usize;
     let mut dyn_skipped = 0usize;
+    #[cfg_attr(not(feature = "full"), allow(unused_mut))]
     let mut dyn_passed = 0usize;
+    #[cfg_attr(not(feature = "full"), allow(unused_mut))]
     let mut mandatory_passed = 0usize;
     let mandatory_total = DYNAMIC_CASES.iter().filter(|c| !c.allow_skip).count();
 
@@ -316,68 +339,75 @@ pub fn run(args: &[String]) -> i32 {
             }));
         }
     } else {
-        #[cfg(unix)]
+        #[cfg(feature = "full")]
         {
-            let effective_runtime_dir = opts
-                .runtime_dir
-                .clone()
-                .or_else(|| canonical_so.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("."));
-            match sandbox::ImmutablePluginSnapshot::create(
-                &canonical_so,
-                &so_bytes,
-                so_sha256,
-                static_audit.machine,
-                &static_audit.dt_needed,
-            ) {
-                Ok(snapshot) => {
-                    for &case in DYNAMIC_CASES {
-                        match sandbox::run_isolated_case_subprocess(
-                            &opts,
-                            &snapshot,
-                            &effective_runtime_dir,
-                            case,
-                        ) {
-                            CaseOutcome::Pass(msg) => {
-                                dyn_passed += 1;
-                                if !case.allow_skip {
-                                    mandatory_passed += 1;
+            #[cfg(unix)]
+            {
+                let effective_runtime_dir = opts
+                    .runtime_dir
+                    .clone()
+                    .or_else(|| canonical_so.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                match sandbox::ImmutablePluginSnapshot::create(
+                    &canonical_so,
+                    &so_bytes,
+                    so_sha256,
+                    static_audit.machine,
+                    &static_audit.dt_needed,
+                ) {
+                    Ok(snapshot) => {
+                        for &case in DYNAMIC_CASES {
+                            match sandbox::run_isolated_case_subprocess(
+                                &opts,
+                                &snapshot,
+                                &effective_runtime_dir,
+                                case,
+                            ) {
+                                CaseOutcome::Pass(msg) => {
+                                    dyn_passed += 1;
+                                    if !case.allow_skip {
+                                        mandatory_passed += 1;
+                                    }
+                                    dyn_results
+                                        .push(json!({"case": case.name, "status": "PASS", "detail": msg}));
                                 }
-                                dyn_results
-                                    .push(json!({"case": case.name, "status": "PASS", "detail": msg}));
-                            }
-                            CaseOutcome::Skip(msg) => {
-                                dyn_skipped += 1;
-                                dyn_results
-                                    .push(json!({"case": case.name, "status": "SKIP", "detail": msg}));
-                            }
-                            CaseOutcome::Fail(msg) => {
-                                dyn_failed += 1;
-                                dyn_results
-                                    .push(json!({"case": case.name, "status": "FAIL", "detail": msg}));
+                                CaseOutcome::Skip(msg) => {
+                                    dyn_skipped += 1;
+                                    dyn_results
+                                        .push(json!({"case": case.name, "status": "SKIP", "detail": msg}));
+                                }
+                                CaseOutcome::Fail(msg) => {
+                                    dyn_failed += 1;
+                                    dyn_results
+                                        .push(json!({"case": case.name, "status": "FAIL", "detail": msg}));
+                                }
                             }
                         }
                     }
-                }
-                Err(e) => {
-                    dyn_failed += 1;
-                    dyn_results.push(json!({
-                        "case": "snapshot_isolation",
-                        "status": "FAIL",
-                        "detail": e
-                    }));
+                    Err(e) => {
+                        dyn_failed += 1;
+                        dyn_results.push(json!({
+                            "case": "snapshot_isolation",
+                            "status": "FAIL",
+                            "detail": e
+                        }));
+                    }
                 }
             }
+            #[cfg(not(unix))]
+            {
+                let _ = &so_sha256;
+                dyn_failed += 1;
+                dyn_results.push(json!({
+                    "case": "snapshot_isolation",
+                    "status": "FAIL",
+                    "detail": "isolated subprocess execution requires Unix"
+                }));
+            }
         }
-        #[cfg(not(unix))]
+        #[cfg(not(feature = "full"))]
         {
-            let _ = &so_sha256;
-            dyn_failed += 1;
-            dyn_results.push(json!({
-                "case": "snapshot_isolation",
-                "status": "FAIL",
-                "detail": "isolated subprocess execution requires Unix"
-            }));
+            unreachable!("--execute rejected above without `full` feature");
         }
     }
 

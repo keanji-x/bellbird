@@ -18,7 +18,7 @@ pub use conv::{
     DepthwiseCausalConv1d, Snake1dParams,
 };
 pub use embedding::EmbeddingTable;
-pub use kv_cache::{HeadMajorBf16Kv, KvCache};
+pub use kv_cache::KvCache;
 pub use linear::{BiasedLinear, LinearWeight};
 pub use prng::{SplitMix64, SPLITMIX64_GAMMA};
 pub use rope::{LongRopeTable, RopeTable};
@@ -287,46 +287,6 @@ mod tests {
         assert_eq!(kv.len(), 129);
         kv.reset();
         assert!(kv.is_empty());
-    }
-
-    #[test]
-    fn head_major_bf16_kv_validates_and_slices_per_head() {
-        let len = 3usize;
-        let kv_heads = 2usize;
-        let head_dim = 4usize;
-        let layer0_k: Vec<u16> = (0..(kv_heads * len * head_dim) as u16).collect();
-        let layer0_v: Vec<u16> = (100..(100 + kv_heads * len * head_dim) as u16).collect();
-
-        // Reject mismatched layer count or wrong element count
-        assert!(matches!(
-            HeadMajorBf16Kv::from_layers(len, kv_heads, head_dim, vec![layer0_k.clone()], vec![]),
-            Err(TtsError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            HeadMajorBf16Kv::from_layers(len, kv_heads, head_dim, vec![vec![0; 5]], vec![vec![0; 5]]),
-            Err(TtsError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            HeadMajorBf16Kv::from_layers(len, 0, head_dim, vec![], vec![]),
-            Err(TtsError::InvalidArgument(_))
-        ));
-
-        let kv = HeadMajorBf16Kv::from_layers(
-            len,
-            kv_heads,
-            head_dim,
-            vec![layer0_k.clone()],
-            vec![layer0_v.clone()],
-        )
-        .expect("valid HeadMajorBf16Kv");
-        assert_eq!(kv.len(), len);
-        assert_eq!(kv.num_layers(), 1);
-        assert_eq!(kv.kv_heads(), kv_heads);
-        assert_eq!(kv.head_dim(), head_dim);
-        assert_eq!(kv.layer(0), (layer0_k.as_slice(), layer0_v.as_slice()));
-        let (k1, v1) = kv.layer_head(0, 1);
-        assert_eq!(k1, &layer0_k[len * head_dim..]);
-        assert_eq!(v1, &layer0_v[len * head_dim..]);
     }
 
     #[test]

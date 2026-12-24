@@ -6,22 +6,34 @@
 //! - `voice-cli synth --qtts <path> --repack-dir <dir> --text <txt> [--rate 1.0] --out <file.wav>`
 //! - `voice-cli bench-vox2-batch --qtts <voxcpm2.qtts> --repack-dir <dir> ...`
 
+#[cfg(feature = "full")]
 mod bench_stage;
+#[cfg(feature = "full")]
 mod cmd;
+#[cfg(feature = "full")]
 mod music;
+#[cfg(feature = "full")]
 mod render_demo;
+#[cfg(feature = "full")]
 mod sys_metrics;
 mod verify_plugin;
+#[cfg(feature = "full")]
 mod wav;
 
+#[cfg(feature = "full")]
 use std::path::PathBuf;
 
+#[cfg(feature = "full")]
 use voice_hal::{has_arm_kleidiai_kernels, DeviceProfile};
+#[cfg(feature = "full")]
 use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
+#[cfg(feature = "full")]
 use voice_runtime::VocoderPrecision;
 
+#[cfg(feature = "full")]
 pub(crate) const DEFAULT_AUDIOBOOK_PARAGRAPH: &str = "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。他停下脚步，抬头望向黑沉沉的屋檐，心里忽然升起一丝不安。片刻后，一阵急促的马蹄声从巷口传来，打破了整条街的寂静。门扉吱呀一声被推开，微弱的烛光映出一张苍白而沉静的脸。两人对视片刻，谁也没有先开口，只有檐角的雨水滴答作响。";
 
+#[cfg(feature = "full")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("smoke");
@@ -63,6 +75,25 @@ fn main() {
     }
 }
 
+#[cfg(not(feature = "full"))]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    if cmd == "verify-plugin" {
+        std::process::exit(verify_plugin::run(&args[2..]));
+    }
+    if cmd.is_empty() {
+        eprintln!("voice-cli (static verify-plugin build): missing subcommand");
+    } else {
+        eprintln!(
+            "voice-cli: subcommand `{cmd}` requires building with default `full` features"
+        );
+    }
+    eprintln!("Usage:\n  {}", verify_plugin::USAGE);
+    std::process::exit(2);
+}
+
+#[cfg(feature = "full")]
 pub(crate) fn print_profile(profile: &DeviceProfile) {
     println!(
         "DeviceProfile: arch={} isa={:?} arm_kleidiai={} cores={} clusters={} rec_batch={} npu={:?} fast_rpc={}",
@@ -90,6 +121,7 @@ pub(crate) fn print_profile(profile: &DeviceProfile) {
     );
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
     for i in 0..args.len() {
         if args[i] == flag {
@@ -99,10 +131,12 @@ pub(crate) fn parse_string_flag(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> usize {
     for i in 0..args.len() {
         if args[i] == flag {
@@ -114,10 +148,12 @@ pub(crate) fn parse_usize_flag(args: &[String], flag: &str, default: usize) -> u
     default
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn parse_optional_usize_flag(args: &[String], flag: &str) -> Option<usize> {
     parse_string_flag(args, flag).and_then(|s| s.parse::<usize>().ok())
 }
 
+#[cfg(feature = "full")]
 pub(crate) fn parse_vocoder_precision_flag(args: &[String]) -> Option<VocoderPrecision> {
     parse_string_flag(args, "--vocoder-precision").map(|raw| {
         VocoderPrecision::parse(&raw).unwrap_or_else(|err| {
@@ -127,6 +163,7 @@ pub(crate) fn parse_vocoder_precision_flag(args: &[String]) -> Option<VocoderPre
     })
 }
 
+#[cfg(feature = "full")]
 fn parse_checked_value_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
     let mut found: Option<String> = None;
     let mut i = 0;
@@ -155,6 +192,7 @@ fn parse_checked_value_flag(args: &[String], flag: &str) -> Result<Option<String
 /// `bench-vox2-batch`. Supports `--accel-policy` + `--accel-perf` alongside backward-compatible
 /// legacy flags (`--htp-perf`, `--no-htp-lm`, `--htp-lm`, `--no-locenc-htp`), rejecting
 /// contradictory combinations with an explicit error.
+#[cfg(feature = "full")]
 pub(crate) fn parse_accel_offload_config(
     args: &[String],
     default_policy: AccelPolicy,
@@ -222,7 +260,7 @@ pub(crate) fn parse_accel_offload_config(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "full"))]
 mod tests {
     use super::parse_accel_offload_config;
     use voice_runtime::accel::{AccelPolicy, PerfHint};

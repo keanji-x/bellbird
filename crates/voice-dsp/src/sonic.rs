@@ -1367,7 +1367,7 @@ impl SonicTimeScaler {
 }
 
 /// Convert mono `f32` samples in `[-1.0, 1.0]` to 16-bit Signed Little-Endian PCM bytes.
-pub fn f32_to_pcm16_le(samples: &[f32], out_bytes: &mut [u8]) -> usize {
+pub(crate) fn f32_to_pcm16_le(samples: &[f32], out_bytes: &mut [u8]) -> usize {
     let count = samples.len().min(out_bytes.len() / 2);
     for i in 0..count {
         let clamped = samples[i].clamp(-1.0, 1.0);

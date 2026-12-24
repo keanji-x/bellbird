@@ -42,6 +42,7 @@ impl<'a> VoxCpm15Engine<'a> {
     ///
     /// Streams lane 0 live and flushes lanes `1..w-1` in strict sentence order, emitting an
     /// explicit [`BatchPatchEvent::SentenceEnd`] after every sentence (including empty ones).
+    #[cfg(any(test, feature = "cli-offline"))]
     pub(crate) fn generate_latents_sentences_batch<F>(
         &self,
         ar_pool: &ClusterThreadPool,

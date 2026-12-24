@@ -17,7 +17,7 @@ pub use cpu::{f16_kernels, kleidiai, neon_attn, ops, quant, repack, row_q8};
 pub use device::soc_registry;
 pub use runtime::{adpf, arena, overlapped_pool, thread_pool, topology};
 
-pub use adpf::{query_thermal_headroom, AdpfHintSession, ThermalHeadroom};
+pub use adpf::{query_thermal_headroom, ThermalHeadroom};
 pub use arena::StaticArena;
 pub use f16_kernels::{all_f32_finite, has_arm_fp16};
 pub use kleidiai::{has_arm_kleidiai_kernels, KleidiCpuBackend, RepackedQ4Matrix, RepackedQ4View};
@@ -30,7 +30,7 @@ pub use soc_registry::{
     SOC_REGISTRY_ENTRIES, SOC_REGISTRY_SCHEMA_VERSION,
 };
 pub use thread_pool::{
-    pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, TeamBarrier, WorkerCapGuard,
+    pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,
 };
 pub use topology::{
     ClusterKind, CpuCluster, DeviceProfile, HexagonCapabilities, IsaFeatures, IsaTier,

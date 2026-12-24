@@ -232,8 +232,6 @@ fn unified_pool_scoped_cap_zero_spin_and_mask_update_work() {
         s3.fetch_add(e - s, Ordering::Relaxed);
     });
     assert_eq!(s3.load(Ordering::Relaxed), 64);
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    assert!(!pool.worker_tids_with_caller().is_empty());
 }
 
 #[test]
@@ -344,75 +342,6 @@ fn parallel_chunks_mut_nested_reentrancy_and_send_not_sync() {
 }
 
 #[test]
-fn run_team_synchronizes_multi_phase_work_and_propagates_panic_without_deadlock() {
-    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-    let phase_a: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
-    let phase_b = AtomicUsize::new(0);
-    pool.run_team(|tid, n, barrier| {
-        assert_eq!(n, 4);
-        phase_a[tid].store(tid + 1, Ordering::Release);
-        assert!(barrier.wait());
-        let sum: usize = phase_a.iter().map(|v| v.load(Ordering::Acquire)).sum();
-        assert_eq!(sum, 10);
-        assert!(barrier.wait());
-        phase_b.fetch_add(sum, Ordering::Relaxed);
-    });
-    assert_eq!(phase_b.load(Ordering::Relaxed), 40);
-
-    let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        panic_pool.run_team(|tid, _, barrier| {
-            if tid == 2 {
-                panic!("team boom");
-            }
-            let _ = barrier.wait();
-        });
-    }));
-    assert_eq!(res.unwrap_err().downcast_ref::<&str>(), Some(&"team boom"));
-}
-
-#[test]
-fn run_team_slow_path_parks_and_wakes_and_handles_delayed_panic() {
-    let wait_until_all_parked = |barrier: &TeamBarrier, expected: usize| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while barrier.waiters.0.load(Ordering::SeqCst) < expected {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for {expected} sibling workers to enter Condvar park"
-            );
-            thread::yield_now();
-        }
-    };
-
-    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-    let done = AtomicUsize::new(0);
-    pool.run_team(|tid, _, barrier| {
-        if tid == 0 {
-            wait_until_all_parked(barrier, 3);
-        }
-        assert!(barrier.wait());
-        done.fetch_add(1, Ordering::Relaxed);
-        assert!(barrier.wait());
-    });
-    assert_eq!(done.load(Ordering::Relaxed), 4);
-
-    let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        panic_pool.run_team(|tid, _, barrier| {
-            if tid == 0 {
-                wait_until_all_parked(barrier, 3);
-                panic!("delayed team boom");
-            }
-            let _ = barrier.wait();
-        });
-    }));
-    assert_eq!(
-        res.unwrap_err().downcast_ref::<&str>(),
-        Some(&"delayed team boom")
-    );
-}
-
-#[test]
 fn partial_worker_spawn_failure_degrades_cleanly() {
     let mut attempts = 0usize;
     let pool = ClusterThreadPool::with_mask_and_spin_with_spawner(
@@ -449,14 +378,6 @@ fn partial_worker_spawn_failure_degrades_cleanly() {
         }
     });
     assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
-
-    let team_sum = AtomicUsize::new(0);
-    pool.run_team(|tid, n, barrier| {
-        assert_eq!(n, 2);
-        team_sum.fetch_add(tid + 1, Ordering::Relaxed);
-        assert!(barrier.wait());
-    });
-    assert_eq!(team_sum.load(Ordering::Relaxed), 3);
 
     let mut data = vec![0usize; 33];
     pool.parallel_chunks_mut(&mut data, 5, |chunk_start, sub| {
@@ -504,15 +425,6 @@ fn total_worker_spawn_failure_falls_back_to_caller_only() {
         total.fetch_add(end - start, Ordering::Relaxed);
     });
     assert_eq!(total.load(Ordering::Relaxed), 64);
-
-    let team_ran = AtomicBool::new(false);
-    pool.run_team(|tid, n, barrier| {
-        assert_eq!(tid, 0);
-        assert_eq!(n, 1);
-        assert!(barrier.wait());
-        team_ran.store(true, Ordering::Release);
-    });
-    assert!(team_ran.load(Ordering::Acquire));
 
     let mut buf = vec![0usize; 19];
     pool.parallel_chunks_mut(&mut buf, 4, |chunk_start, sub| {

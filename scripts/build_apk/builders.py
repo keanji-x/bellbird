@@ -742,7 +742,16 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 plugin_so = plugin_out_dir / f"libvoice_plugin_{plan.accel_backend}.so"
 
             _call_run(
-                ["cargo", "run", "-p", "voice-cli", "--", "verify-plugin", str(plugin_so)],
+                [
+                    "cargo",
+                    "run",
+                    "-p",
+                    "voice-cli",
+                    "--no-default-features",
+                    "--",
+                    "verify-plugin",
+                    str(plugin_so),
+                ],
                 env={**base_env, "CARGO_TARGET_DIR": str(plan.cargo_target_dir)},
                 label=f"[2/6] Auditing {plugin_so.name} with voice-cli verify-plugin",
             )
@@ -772,7 +781,16 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             )
             litert_plugin_so = litert_out_dir / "libvoice_plugin_litert.so"
             _call_run(
-                ["cargo", "run", "-p", "voice-cli", "--", "verify-plugin", str(litert_plugin_so)],
+                [
+                    "cargo",
+                    "run",
+                    "-p",
+                    "voice-cli",
+                    "--no-default-features",
+                    "--",
+                    "verify-plugin",
+                    str(litert_plugin_so),
+                ],
                 env={**base_env, "CARGO_TARGET_DIR": str(plan.cargo_target_dir)},
                 label="[2/6] Auditing libvoice_plugin_litert.so with voice-cli verify-plugin",
             )

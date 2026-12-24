@@ -97,8 +97,11 @@ fn request_json_validation_and_pcm_conversion() {
         let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"quality_profile":"{tier}"}}"#);
         let parsed = parse_music_request_json(&json).unwrap();
         assert_eq!(parsed.quality_profile.as_deref(), Some(tier));
-        let ace_req = params_to_ace_request(&parsed).unwrap();
-        assert_eq!(ace_req.quality_profile.map(|p| p.as_str()), Some(tier));
+        #[cfg(feature = "ace")]
+        {
+            let ace_req = params_to_ace_request(&parsed).unwrap();
+            assert_eq!(ace_req.quality_profile.map(|p| p.as_str()), Some(tier));
+        }
     }
     for bad_tier in ["", " ", "FAST", "extreme", "turbo", "ultra"] {
         let json = format!(r#"{{"caption":"lofi","duration_secs":10.0,"quality_profile":"{bad_tier}"}}"#);
@@ -356,6 +359,7 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
 }
 
 
+#[cfg(feature = "ace")]
 #[test]
 fn ace_runner_adapter_maps_stages_and_audio() {
     struct MockAce;
@@ -648,6 +652,7 @@ fn rolling_tail_clamps_to_64_and_half_window_and_rejects_non_finite() {
     assert!(RollingLatentTail::from_full_latents(&big, 200, Some(768)).is_none());
 }
 
+#[cfg(feature = "ace")]
 #[test]
 fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
     struct RefCaptureAce {
@@ -1725,11 +1730,13 @@ fn request_json_is_background_defaults_false_and_forwards_to_ace() {
     let fg_json = r#"{"caption":"lofi piano","duration_secs":28.16}"#;
     let fg_params = parse_music_request_json(fg_json).unwrap();
     assert!(!fg_params.is_background);
+    #[cfg(feature = "ace")]
     assert!(!params_to_ace_request(&fg_params).unwrap().is_background);
 
     let bg_json = r#"{"caption":"lofi piano","duration_secs":28.16,"is_background":true}"#;
     let bg_params = parse_music_request_json(bg_json).unwrap();
     assert!(bg_params.is_background);
+    #[cfg(feature = "ace")]
     assert!(params_to_ace_request(&bg_params).unwrap().is_background);
 
     assert!(!MusicRequestParams::self_check().is_background);

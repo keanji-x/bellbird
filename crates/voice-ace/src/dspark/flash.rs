@@ -7,7 +7,7 @@ use crate::{
     config::{AceConfig, LM_VOCAB, LM_WIDTH},
     dspark::{
         copy_roundtrip_f16_parallel, dspark_draft_ctrl, rollback_gdn_states_parallel,
-        DsparkBackend, DsparkResult, DsparkSession, MarkovHead, VerifyOutput, VerifySingleOutput,
+        DsparkBackend, DsparkSession, MarkovHead, VerifyOutput, VerifySingleOutput,
         DSPARK_BLOCK_SIZE, DSPARK_GDN_HEAD_DIM, DSPARK_GDN_LAYERS_PER_SHARD,
         DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD,
     },
@@ -15,6 +15,8 @@ use crate::{
     music::{self, control_rows_direct, ortho_inject_cpu, rms_norm_dot_pair, SampleParams},
     Flash, RecurrentExtArgs,
 };
+#[cfg(test)]
+use crate::dspark::DsparkResult;
 
 pub const DSPARK_SHARD_IDS: [&str; 9] = [
     "music0", "music1", "music2", "music3", "music4", "music5", "write", "head_raw", "dspark_draft",
@@ -574,6 +576,7 @@ pub(crate) fn start_dspark_flash_session_with_cache_seg<'a>(
 }
 
 /// Run end-to-end lossless DSpark v8 prefix prefill + speculative decoding over an activated [`Flash`] group.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn generate_dspark_flash(
     model: &Flash,

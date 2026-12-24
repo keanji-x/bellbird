@@ -7,6 +7,7 @@
 pub mod audio_boundary;
 pub mod factory;
 pub mod language_registry;
+#[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod ref_audio;
 pub mod style;

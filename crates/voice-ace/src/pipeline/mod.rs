@@ -747,6 +747,7 @@ impl AceMusicPipeline {
         self.generate_streaming_inner(req, cancel, hooks)
     }
 
+    #[cfg(test)]
     pub fn generate_song(&self, req: &MusicRequest, cancel: &CancelToken, on_progress: &mut dyn FnMut(MusicProgress)) -> Result<GeneratedSong, TtsError> {
         let mut pcm_stereo = Vec::new();
         let mut on_pcm = |c: &[f32]| pcm_stereo.extend_from_slice(c);

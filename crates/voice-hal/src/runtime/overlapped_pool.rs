@@ -4,7 +4,7 @@
 //! - [`OverlappedWorkerPool`]: asynchronous CPU||NPU overlap pool (`dispatch` +
 //!   `dispatch_overlapped`) for concurrent non-blocking stages (e.g. `voice-ace::dspark`).
 //! - [`ClusterThreadPool`](crate::runtime::thread_pool::ClusterThreadPool): synchronous
-//!   data-parallel compute pool (`parallel_for` / `run_team` / `parallel_chunks_mut`) for
+//!   data-parallel compute pool (`parallel_for` / `parallel_chunks_mut`) for
 //!   SIMD/KleidiAI/DSP kernels (`voice-hal::cpu`, `voice-dsp`, `voice-voxcpm`, `voice-ming`).
 //!
 //! Designed for heterogeneous CPU/NPU pipelines (for example overlapping CPU state rollback
