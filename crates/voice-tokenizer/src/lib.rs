@@ -243,12 +243,23 @@ pub(crate) fn compile_bpe_merges(
     merges
 }
 
-/// O(N log N) ID-indexed BPE merge with round-level non-preemption: for the lowest active rank,
-/// merges ALL non-overlapping occurrences left-to-right before enqueueing newly created adjacent
-/// candidate pairs (matching classic GPT-2 BPE round semantics even for inverted merge ranks).
+/// Scheduling policy for [`bpe_merge_ids`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergeSchedule {
+    /// Merge all non-overlapping occurrences of the lowest active rank before enqueueing newly
+    /// created candidate pairs (classic GPT-2 BPE round semantics).
+    RoundBatch,
+    /// Push newly formed adjacent candidate pairs onto the heap immediately after each merge
+    /// (HuggingFace `tokenizers` / original `SentencePieceBpeTokenizer` semantics).
+    Immediate,
+}
+
+/// O(N log N) ID-indexed BPE merge supporting both classic GPT-2 round-batching and immediate
+/// heap push semantics.
 pub(crate) fn bpe_merge_ids(
     ids: &mut [u32],
     merges: &HashMap<(u32, u32), (u32, u32)>,
+    schedule: MergeSchedule,
     out: &mut Vec<u32>,
 ) {
     let n = ids.len();
@@ -272,61 +283,103 @@ pub(crate) fn bpe_merge_ids(
         }
     }
 
-    let mut merged_in_round: Vec<usize> = Vec::new();
-    let mut deferred: Vec<(u32, usize)> = Vec::new();
-    while let Some(Reverse((round_rank, first_left))) = heap.pop() {
-        merged_in_round.clear();
-        deferred.clear();
+    match schedule {
+        MergeSchedule::RoundBatch => {
+            let mut merged_in_round: Vec<usize> = Vec::new();
+            let mut deferred: Vec<(u32, usize)> = Vec::new();
+            while let Some(Reverse((round_rank, first_left))) = heap.pop() {
+                merged_in_round.clear();
+                deferred.clear();
 
-        let mut cur_left = first_left;
-        loop {
-            if alive[cur_left] {
-                let right = next[cur_left];
-                if right != usize::MAX && alive[right] {
-                    if let Some(&(cur_rank, merged_id)) = merges.get(&(ids[cur_left], ids[right])) {
-                        if cur_rank == round_rank {
-                            // Merge right into left
-                            ids[cur_left] = merged_id;
-                            alive[right] = false;
-                            let after = next[right];
-                            next[cur_left] = after;
-                            if after != usize::MAX {
-                                prev[after] = cur_left;
+                let mut cur_left = first_left;
+                loop {
+                    if alive[cur_left] {
+                        let right = next[cur_left];
+                        if right != usize::MAX && alive[right] {
+                            if let Some(&(cur_rank, merged_id)) =
+                                merges.get(&(ids[cur_left], ids[right]))
+                            {
+                                if cur_rank == round_rank {
+                                    ids[cur_left] = merged_id;
+                                    alive[right] = false;
+                                    let after = next[right];
+                                    next[cur_left] = after;
+                                    if after != usize::MAX {
+                                        prev[after] = cur_left;
+                                    }
+                                    merged_in_round.push(cur_left);
+                                }
                             }
-                            merged_in_round.push(cur_left);
+                        }
+                    }
+                    if let Some(&Reverse((next_rank, _))) = heap.peek() {
+                        if next_rank == round_rank {
+                            cur_left = heap.pop().unwrap().0 .1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                // Enqueue candidate pairs formed during this round only AFTER all merges of `round_rank` complete.
+                for &left in &merged_in_round {
+                    if !alive[left] {
+                        continue;
+                    }
+                    let before = prev[left];
+                    if before != usize::MAX && alive[before] {
+                        if let Some(&(r, _)) = merges.get(&(ids[before], ids[left])) {
+                            deferred.push((r, before));
+                        }
+                    }
+                    let after = next[left];
+                    if after != usize::MAX && alive[after] {
+                        if let Some(&(r, _)) = merges.get(&(ids[left], ids[after])) {
+                            deferred.push((r, left));
                         }
                     }
                 }
+                for (r, pos) in deferred.drain(..) {
+                    heap.push(Reverse((r, pos)));
+                }
             }
-            if let Some(&Reverse((next_rank, _))) = heap.peek() {
-                if next_rank == round_rank {
-                    cur_left = heap.pop().unwrap().0 .1;
+        }
+        MergeSchedule::Immediate => {
+            while let Some(Reverse((rank, left))) = heap.pop() {
+                if !alive[left] {
                     continue;
                 }
-            }
-            break;
-        }
+                let right = next[left];
+                if right == usize::MAX || !alive[right] {
+                    continue;
+                }
+                let Some(&(cur_rank, merged_id)) = merges.get(&(ids[left], ids[right])) else {
+                    continue;
+                };
+                if cur_rank != rank {
+                    continue;
+                }
 
-        // Enqueue candidate pairs formed during this round only AFTER all merges of `round_rank` complete.
-        for &left in &merged_in_round {
-            if !alive[left] {
-                continue;
-            }
-            let before = prev[left];
-            if before != usize::MAX && alive[before] {
-                if let Some(&(r, _)) = merges.get(&(ids[before], ids[left])) {
-                    deferred.push((r, before));
+                ids[left] = merged_id;
+                alive[right] = false;
+                let after = next[right];
+                next[left] = after;
+                if after != usize::MAX {
+                    prev[after] = left;
+                }
+
+                let before = prev[left];
+                if before != usize::MAX && alive[before] {
+                    if let Some(&(r, _)) = merges.get(&(ids[before], ids[left])) {
+                        heap.push(Reverse((r, before)));
+                    }
+                }
+                if after != usize::MAX && alive[after] {
+                    if let Some(&(r, _)) = merges.get(&(ids[left], ids[after])) {
+                        heap.push(Reverse((r, left)));
+                    }
                 }
             }
-            let after = next[left];
-            if after != usize::MAX && alive[after] {
-                if let Some(&(r, _)) = merges.get(&(ids[left], ids[after])) {
-                    deferred.push((r, left));
-                }
-            }
-        }
-        for (r, pos) in deferred.drain(..) {
-            heap.push(Reverse((r, pos)));
         }
     }
 
@@ -517,7 +570,7 @@ impl ByteLevelBpeTokenizer {
             }
         }
         let mut merged = Vec::with_capacity(syms.len());
-        bpe_merge_ids(&mut syms, &self.merges, &mut merged);
+        bpe_merge_ids(&mut syms, &self.merges, MergeSchedule::RoundBatch, &mut merged);
         for sid in merged {
             if let Some(vid) = self.sym_vocab_id[sid as usize] {
                 out.push(vid);
@@ -866,13 +919,13 @@ mod tests {
         // [1, 1, 1] -> leftmost (1, 1) wins rank 0 => [10, 1] => rank 2 => [11]
         let mut ids = vec![1u32, 1, 1];
         let mut out = Vec::new();
-        bpe_merge_ids(&mut ids, &merges, &mut out);
+        bpe_merge_ids(&mut ids, &merges, MergeSchedule::RoundBatch, &mut out);
         assert_eq!(out, vec![11]);
 
         // [1, 1, 1, 1] -> (1,1) at 0 and 2 => [10, 10]
         let mut ids4 = vec![1u32, 1, 1, 1];
         out.clear();
-        bpe_merge_ids(&mut ids4, &merges, &mut out);
+        bpe_merge_ids(&mut ids4, &merges, MergeSchedule::RoundBatch, &mut out);
         assert_eq!(out, vec![10, 10]);
     }
 
@@ -956,8 +1009,14 @@ mod tests {
         merges.insert((1, 1), (1, 10)); // rank 1: (1, 1) -> 10
         let mut ids = vec![1u32, 1, 1, 1];
         let mut out = Vec::new();
-        bpe_merge_ids(&mut ids, &merges, &mut out);
+        bpe_merge_ids(&mut ids, &merges, MergeSchedule::RoundBatch, &mut out);
         assert_eq!(out, vec![10, 10]);
+
+        // Immediate scheduling preserves HF/SentencePiece eager preemption semantics.
+        let mut ids_imm = vec![1u32, 1, 1, 1];
+        out.clear();
+        bpe_merge_ids(&mut ids_imm, &merges, MergeSchedule::Immediate, &mut out);
+        assert_eq!(out, vec![11, 1]);
     }
 
     #[test]
@@ -979,6 +1038,12 @@ mod tests {
         .expect("parse tokenizer with intermediate-only merge symbol");
         tok.validate_vocab_bounds(257).unwrap();
         assert_eq!(tok.encode_plain_text("abc"), vec![tok_abc]);
+        // "abcx" is not in vocab, so it bypasses the whole-word fast path and exercises
+        // the multi-step intermediate-symbol merge: "a"+"b"->"ab", "ab"+"c"->"abc".
+        assert_eq!(
+            tok.encode_plain_text("abcx"),
+            vec![tok_abc, u32::from(b'x')]
+        );
         // Intermediate symbol absent from vocab falls back cleanly to its base byte tokens.
         assert_eq!(
             tok.encode_plain_text("ab"),

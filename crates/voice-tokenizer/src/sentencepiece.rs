@@ -10,7 +10,7 @@ use voice_contract::TtsError;
 
 use crate::{
     bpe_merge_ids, check_tokenizer_json_len, compile_bpe_merges, deserialize_bounded_merges,
-    deserialize_bounded_vocab, BoundedTokenStr, MAX_BPE_CUMULATIVE_STR_BYTES,
+    deserialize_bounded_vocab, BoundedTokenStr, MergeSchedule, MAX_BPE_CUMULATIVE_STR_BYTES,
     MAX_BPE_VOCAB_ENTRIES,
 };
 
@@ -293,7 +293,7 @@ impl SentencePieceBpeTokenizer {
             }
         }
 
-        bpe_merge_ids(&mut ids, &self.merges, out);
+        bpe_merge_ids(&mut ids, &self.merges, MergeSchedule::Immediate, out);
     }
 
     /// Encode text with the `mask_multichar_chinese_tokens` post-pass (no BOS `<s>`).
@@ -395,5 +395,22 @@ mod tests {
         assert!(!tok.encode_plain("<|audio_start|>你好", false).contains(&101));
         assert_eq!(tok.encode_plain("你好", true), vec![13, 12]);
         assert_eq!(tok.encode_plain("你好", false), vec![11, 12]);
+    }
+
+    #[test]
+    fn sentencepiece_preserves_immediate_heap_preemption_for_inverted_ranks() {
+        let json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "▁": 10, "a": 1, "aa": 20, "aaa": 21
+                },
+                "merges": ["aa a", "a a"]
+            }
+        }"#;
+        let tok = SentencePieceBpeTokenizer::from_json_bytes(json.as_bytes())
+            .expect("parse inverted-rank SentencePiece tokenizer");
+        // Immediate heap push lets newly formed ("aa","a") rank 0 preempt the trailing ("a","a").
+        assert_eq!(tok.encode("aaaa"), vec![10, 21, 1]);
     }
 }
