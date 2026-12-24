@@ -130,6 +130,94 @@ String _stripCommentsPreservingStrings(String source) {
   return out.toString();
 }
 
+/// Strips comments and blanks string literal contents (preserving newlines) so
+/// static code guards never false-positive on doc comments or string fixtures.
+String _stripCommentsAndStrings(String source) {
+  final noComments = _stripCommentsPreservingStrings(source);
+  final len = noComments.length;
+  final out = StringBuffer();
+  var i = 0;
+
+  while (i < len) {
+    final str = _readStringLiteral(noComments, i);
+    if (str != null) {
+      for (var k = i; k < str.end; k++) {
+        out.writeCharCode(
+          noComments.codeUnitAt(k) == 0x0A ? 0x0A : 0x20,
+        );
+      }
+      i = str.end;
+      continue;
+    }
+    out.writeCharCode(noComments.codeUnitAt(i));
+    i++;
+  }
+  return out.toString();
+}
+
+List<String> _findPersistentAnimationViolations({
+  required String relPath,
+  required String source,
+  required Set<String> finiteTickerAllowlist,
+}) {
+  final stripped = _stripCommentsAndStrings(source);
+  final lines = stripped.split('\n');
+  final violations = <String>[];
+
+  final forbiddenRules = <(String, RegExp)>[
+    ('unbounded .repeat()', RegExp(r'\.\s*repeat\s*\(')),
+    ('Timer.periodic', RegExp(r'\bTimer\s*\.\s*periodic\s*\(')),
+    (
+      'persistent frame callback',
+      RegExp(r'\b(?:addPersistentFrameCallback|scheduleFrameCallback)\s*\('),
+    ),
+    (
+      'unconditional shouldRepaint => true',
+      RegExp(r'\bshouldRepaint\s*\([^)]*\)\s*=>\s*true\b'),
+    ),
+  ];
+
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    for (final (label, re) in forbiddenRules) {
+      if (re.hasMatch(line)) {
+        violations.add('$relPath:${i + 1}: forbidden $label');
+      }
+    }
+  }
+
+  // Catch multiline `shouldRepaint(...) => true` or `return true;` inside single-line-collapsed check.
+  if (RegExp(
+    r'\bshouldRepaint\s*\([^)]*\)\s*=>\s*true\b',
+    multiLine: true,
+    dotAll: true,
+  ).hasMatch(stripped)) {
+    final alreadyReported = violations.any(
+      (v) => v.contains('unconditional shouldRepaint'),
+    );
+    if (!alreadyReported) {
+      violations.add('$relPath: forbidden unconditional shouldRepaint => true');
+    }
+  }
+
+  if (!finiteTickerAllowlist.contains(relPath)) {
+    final tickerRe = RegExp(
+      r'\b(?:AnimationController|SingleTickerProviderStateMixin|TickerProviderStateMixin|createTicker)\b',
+    );
+    for (var i = 0; i < lines.length; i++) {
+      if (tickerRe.hasMatch(lines[i])) {
+        violations.add(
+          '$relPath:${i + 1}: unallowlisted ticker/AnimationController '
+          '(PR #259 1.2W raster-drain guard — prefer discrete repaints or '
+          'explicitly allowlist verified finite one-shot transitions)',
+        );
+      }
+    }
+  }
+
+  return violations;
+}
+
 int _skipWs(String source, int index) {
   var i = index;
   while (i < source.length && _isWhitespace(source.codeUnitAt(i))) {
@@ -563,4 +651,85 @@ final ok = helper.import('not_a_directive.dart');
           '${violations.join('\n')}',
     );
   });
+
+  test(
+    'Power guard detector catches forbidden loops and unallowlisted tickers '
+    'while ignoring comments and strings',
+    () {
+      const cleanSample = '''
+/// Strictly zero AnimationController.repeat(), Timer.periodic(), or Ticker.
+/* shouldRepaint(old) => true; addPersistentFrameCallback((_) {}); */
+const note = 'controller.repeat(); Timer.periodic(d, cb); AnimationController';
+class OkPainter {
+  bool shouldRepaint(Object old) => false;
+}
+''';
+      expect(
+        _findPersistentAnimationViolations(
+          relPath: 'features/demo/clean.dart',
+          source: cleanSample,
+          finiteTickerAllowlist: const {},
+        ),
+        isEmpty,
+      );
+
+      const badSample = '''
+class BadWidget {
+  late final AnimationController c;
+  void start() {
+    c.repeat();
+    Timer.periodic(const Duration(milliseconds: 16), (_) {});
+    SchedulerBinding.instance.addPersistentFrameCallback((_) {});
+  }
+  bool shouldRepaint(covariant Object old) => true;
+}
+''';
+      final found = _findPersistentAnimationViolations(
+        relPath: 'features/demo/bad.dart',
+        source: badSample,
+        finiteTickerAllowlist: const {},
+      );
+      expect(found.any((v) => v.contains('unbounded .repeat()')), isTrue);
+      expect(found.any((v) => v.contains('Timer.periodic')), isTrue);
+      expect(found.any((v) => v.contains('persistent frame callback')), isTrue);
+      expect(
+        found.any((v) => v.contains('unconditional shouldRepaint')),
+        isTrue,
+      );
+      expect(found.any((v) => v.contains('unallowlisted ticker')), isTrue);
+    },
+  );
+
+  test(
+    'Layer 5: app/lib/ forbids persistent playback animations and unbounded '
+    'tickers (PR #259 1.2W raster-drain guard)',
+    () {
+      // Only verified finite one-shot transition controllers may hold a Ticker.
+      const finiteTickerAllowlist = <String>{
+        'shell/braun_voice_home.dart', // PaletteTransitionScope 280ms crossfade
+      };
+
+      final violations = <String>[];
+      for (final file in _dartFilesUnder(libRoot)) {
+        final relFile = file.absolute.path
+            .substring(libRoot.length + 1)
+            .replaceAll(Platform.pathSeparator, '/');
+        if (relFile.startsWith('core/l10n/app_localizations')) continue;
+        violations.addAll(
+          _findPersistentAnimationViolations(
+            relPath: relFile,
+            source: file.readAsStringSync(),
+            finiteTickerAllowlist: finiteTickerAllowlist,
+          ),
+        );
+      }
+      expect(
+        violations,
+        isEmpty,
+        reason: 'Persistent animations / unallowlisted tickers can pin '
+            '[1.raster] to Prime cores (~1.2-1.5W on Snapdragon 8 Elite, PR #259):\n'
+            '${violations.join('\n')}',
+      );
+    },
+  );
 }
