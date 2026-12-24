@@ -1,4 +1,12 @@
-//! Cluster-aware affinity-pinned low-latency thread pool (`ClusterThreadPool`).
+//! Synchronous data-parallel affinity-pinned compute thread pool (`ClusterThreadPool`).
+//!
+//! Orthogonal contract with the sibling L0 pool:
+//! - [`ClusterThreadPool`]: synchronous data-parallel compute pool (`parallel_for` / `run_team` /
+//!   `parallel_chunks_mut`) for SIMD/KleidiAI/DSP kernels (`voice-hal::cpu`, `voice-dsp`,
+//!   `voice-voxcpm`, `voice-ming`).
+//! - [`OverlappedWorkerPool`](crate::runtime::overlapped_pool::OverlappedWorkerPool):
+//!   asynchronous CPU||NPU overlap pool (`dispatch` + `dispatch_overlapped`) for concurrent
+//!   non-blocking stages (e.g. `voice-ace::dspark`).
 //!
 //! Designed for Voice inference hot loops (e.g. 5-layer Code Predictor 15 steps/frame):
 //! - Pins each worker thread to a specific physical core in the selected CPU cluster via
@@ -457,6 +465,26 @@ impl ClusterThreadPool {
         affinity_mask: Vec<usize>,
         spin_iters: usize,
     ) -> Self {
+        Self::with_mask_and_spin_with_spawner(
+            role,
+            core_ids,
+            affinity_mask,
+            spin_iters,
+            |worker_idx, core_id, pool| {
+                thread::Builder::new()
+                    .name(format!("voice-{role:?}-w{}", worker_idx + 1))
+                    .spawn(move || worker_loop(worker_idx + 1, core_id, pool))
+            },
+        )
+    }
+
+    fn with_mask_and_spin_with_spawner(
+        role: ClusterRole,
+        mut core_ids: Vec<usize>,
+        affinity_mask: Vec<usize>,
+        spin_iters: usize,
+        mut spawn_worker: impl FnMut(usize, usize, Arc<SharedPool>) -> std::io::Result<JoinHandle<()>>,
+    ) -> Self {
         assert!(
             core_ids.len() <= u16::MAX as usize,
             "ClusterThreadPool worker count {} exceeds 16-bit dispatch_state capacity",
@@ -496,11 +524,25 @@ impl ClusterThreadPool {
         for worker_idx in 0..num_bg {
             let core_id = core_ids[worker_idx + 1];
             let pool = Arc::clone(&shared);
-            let handle = thread::Builder::new()
-                .name(format!("voice-{role:?}-w{}", worker_idx + 1))
-                .spawn(move || worker_loop(worker_idx + 1, core_id, pool))
-                .expect("spawn voice worker thread");
-            workers.push(handle);
+            match spawn_worker(worker_idx, core_id, pool) {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break,
+            }
+        }
+
+        // Keep background worker indices strictly contiguous `1..=workers.len()` and
+        // degrade cleanly to `1..=requested` threads (caller-only serial when 0 spawned).
+        let actual_threads = 1 + workers.len();
+        core_ids.truncate(actual_threads);
+        shared
+            .max_active_workers
+            .store(actual_threads, Ordering::Release);
+        if workers.len() < num_bg {
+            shared
+                .worker_tids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shrink_to(workers.len());
         }
 
         Self {
@@ -764,7 +806,11 @@ impl ClusterThreadPool {
         };
         if need_wake {
             self.shared.cold_wakeups.0.fetch_add(1, Ordering::Relaxed);
-            let _guard = self.shared.park_lock.lock().expect("pool park lock");
+            let _guard = self
+                .shared
+                .park_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
 
@@ -777,8 +823,22 @@ impl ClusterThreadPool {
         run_caller();
         drop(_wait_guard);
         if self.shared.failed.load(Ordering::Acquire) {
-            let payload = self.shared.panic_payloads.lock().unwrap().remove(0);
-            resume_unwind(payload);
+            let maybe_payload = {
+                let mut payloads = self
+                    .shared
+                    .panic_payloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if payloads.is_empty() {
+                    None
+                } else {
+                    Some(payloads.remove(0))
+                }
+            };
+            if let Some(payload) = maybe_payload {
+                resume_unwind(payload);
+            }
+            panic!("voice worker pool poisoned by callback panic");
         }
     }
 
@@ -924,7 +984,11 @@ impl Drop for ClusterThreadPool {
             Ordering::SeqCst,
         );
         {
-            let _guard = self.shared.park_lock.lock().expect("pool shutdown lock");
+            let _guard = self
+                .shared
+                .park_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.shared.wake_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
@@ -1011,7 +1075,7 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
         // Capped workers immediately park at 0% CPU without touching `job` or `done_count`!
         if !need_work {
             seen_epoch = obs_epoch;
-            let mut guard = shared.park_lock.lock().expect("worker park lock");
+            let mut guard = shared.park_lock.lock().unwrap_or_else(|e| e.into_inner());
             if my_bit != 0 {
                 shared.parked_mask.0.fetch_or(my_bit, Ordering::SeqCst);
             }
@@ -1030,7 +1094,10 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
                     }
                     seen_epoch = obs_epoch;
                 }
-                guard = shared.wake_cv.wait(guard).expect("worker cv wait");
+                guard = shared
+                    .wake_cv
+                    .wait(guard)
+                    .unwrap_or_else(|e| e.into_inner());
             }
             shared.parked_workers.0.fetch_sub(1, Ordering::Release);
             if my_bit != 0 {
@@ -1082,7 +1149,11 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
                 if let Err(payload) = result {
                     // Publish before WorkerDoneGuard acknowledges this epoch. Never
                     // drop arbitrary user panic payloads on a persistent worker.
-                    shared.panic_payloads.lock().unwrap().push(payload);
+                    shared
+                        .panic_payloads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(payload);
                     shared.failed.store(true, Ordering::Release);
                 }
             }
@@ -1091,419 +1162,5 @@ fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn parallel_for_preserves_grain_alignment_and_exact_coverage() {
-        let profile = DeviceProfile::probe();
-        let pool = ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(4));
-        let n = 1024usize;
-        let grain = 16usize;
-        let hits: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
-
-        pool.parallel_for(n, grain, |start, end| {
-            assert_eq!(start % grain, 0);
-            assert!(end <= n);
-            for hit in &hits[start..end] {
-                hit.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-
-        for h in &hits {
-            assert_eq!(h.load(Ordering::Relaxed), 1);
-        }
-    }
-
-    #[test]
-    fn worker_affinity_pinning_runs_cleanly_on_linux() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
-        let observed = AtomicUsize::new(0);
-        pool.parallel_for(64, 16, |start, end| {
-            observed.fetch_add(end - start, Ordering::Relaxed);
-        });
-        assert_eq!(observed.load(Ordering::Relaxed), 64);
-    }
-
-    #[test]
-    fn hot_burst_uses_zero_mutex_wakeups_and_parks_cleanly_on_idle() {
-        // Use a generous spin window here so parallel `cargo test` OS scheduling jitter cannot
-        // spuriously expire the spin timer mid-burst; production default is `DEFAULT_SPIN_ITERS` (60k).
-        let pool = ClusterThreadPool::with_cores_and_spin(
-            ClusterRole::PerfSteady,
-            vec![0, 1, 2, 3],
-            500_000,
-        );
-        // Warmup dispatch so all background workers are active and spinning.
-        pool.parallel_for(128, 16, |_, _| {});
-        let wakeups_after_warmup = pool.cold_wakeups();
-
-        // Simulate 240 consecutive Code Predictor matmuls (2 full frames) in a tight hot burst.
-        let total = AtomicUsize::new(0);
-        for _ in 0..240 {
-            pool.parallel_for(256, 16, |start, end| {
-                total.fetch_add(end - start, Ordering::Relaxed);
-            });
-        }
-        assert_eq!(total.load(Ordering::Relaxed), 240 * 256);
-        assert_eq!(
-            pool.cold_wakeups(),
-            wakeups_after_warmup,
-            "hot burst must incur zero Mutex/Condvar wakeups"
-        );
-
-        // Now test idle parking with a short-spin pool.
-        let idle_pool =
-            ClusterThreadPool::with_cores_and_spin(ClusterRole::PerfSteady, vec![0, 1, 2, 3], 64);
-        idle_pool.parallel_for(128, 16, |_, _| {});
-        // Wait briefly for all 3 background workers to exhaust 64 spins and park on Condvar.
-        for _ in 0..100 {
-            if idle_pool.parked_workers() == 3 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(
-            idle_pool.parked_workers(),
-            3,
-            "all background workers must park cleanly when idle"
-        );
-
-        // Dispatch after parking must cleanly wake all workers and compute exact coverage.
-        let after_wake = AtomicUsize::new(0);
-        idle_pool.parallel_for(256, 16, |start, end| {
-            after_wake.fetch_add(end - start, Ordering::Relaxed);
-        });
-        assert_eq!(after_wake.load(Ordering::Relaxed), 256);
-        assert!(idle_pool.cold_wakeups() >= 1);
-    }
-
-    #[test]
-    fn concurrent_callers_partial_tiles_and_rapid_drop_never_deadlock() {
-        let pool = Arc::new(ClusterThreadPool::with_cores_and_spin(
-            ClusterRole::PerfSteady,
-            vec![0, 1, 2, 3, 4, 5],
-            128,
-        ));
-        let mut callers = Vec::new();
-        for t in 0..4usize {
-            let p = Arc::clone(&pool);
-            callers.push(thread::spawn(move || {
-                for iter in 0..80usize {
-                    // Mix partial-worker tile counts (2 tiles on 6 threads) and full dispatches.
-                    let n = if iter % 3 == 0 { 32 } else { 192 };
-                    let sum = AtomicUsize::new(0);
-                    p.parallel_for(n, 16, |start, end| {
-                        sum.fetch_add((end - start) * (t + 1), Ordering::Relaxed);
-                    });
-                    assert_eq!(sum.load(Ordering::Relaxed), n * (t + 1));
-                }
-            }));
-        }
-        for c in callers {
-            c.join().expect("caller thread ok");
-        }
-        drop(pool);
-
-        // Rapid create -> park/spin -> drop lifecycle stress test.
-        for spin in [0usize, 16, 1024] {
-            let p = ClusterThreadPool::with_cores_and_spin(
-                ClusterRole::PerfSteady,
-                vec![0, 1, 2, 3],
-                spin,
-            );
-            p.parallel_for(64, 16, |_, _| {});
-            drop(p);
-        }
-    }
-
-    #[test]
-    fn worker_panic_propagates_and_poison_rejects_waiters() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, usize::MAX]);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            pool.parallel_for(2, 1, |start, _| {
-                if start != 0 {
-                    panic!("worker sentinel");
-                }
-            })
-        }));
-        assert_eq!(
-            result.unwrap_err().downcast_ref::<&str>(),
-            Some(&"worker sentinel")
-        );
-        assert_eq!(pool.affinity_failures(), 1);
-        for n in [1, 2] {
-            assert!(catch_unwind(AssertUnwindSafe(|| pool.parallel_for(n, 1, |_, _| {}))).is_err());
-        }
-    }
-
-    #[test]
-    fn same_pool_recursion_runs_on_caller_and_worker_locally() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
-        let hits = AtomicUsize::new(0);
-        pool.parallel_for(2, 1, |_, _| {
-            let tid = thread::current().id();
-            pool.parallel_for(64, 8, |start, end| {
-                assert_eq!(tid, thread::current().id());
-                assert_eq!((start, end), (0, 64));
-                hits.fetch_add(1, Ordering::Relaxed);
-            });
-        });
-        assert_eq!(hits.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn queued_caller_observes_worker_failure_before_dispatch() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1]);
-        let barrier = std::sync::Barrier::new(2);
-        let ran = AtomicBool::new(false);
-        thread::scope(|scope| {
-            let waiter = scope.spawn(|| {
-                barrier.wait();
-                catch_unwind(AssertUnwindSafe(|| {
-                    pool.parallel_for(2, 1, |_, _| {
-                        ran.store(true, Ordering::Relaxed);
-                    })
-                }))
-                .is_err()
-            });
-            let dispatch = catch_unwind(AssertUnwindSafe(|| {
-                pool.parallel_for(2, 1, |start, _| {
-                    if start != 0 {
-                        barrier.wait();
-                        // Allow the other caller to contend for this dispatch.
-                        thread::sleep(Duration::from_millis(5));
-                        panic!("background failure");
-                    }
-                })
-            }));
-            assert!(dispatch.is_err());
-            assert!(waiter.join().unwrap());
-        });
-        assert!(!ran.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn unified_pool_scoped_cap_zero_spin_and_mask_update_work() {
-        let pool = ClusterThreadPool::with_cluster_mask(
-            ClusterRole::AllNonLittle,
-            4,
-            vec![0, 1, 2, 3],
-            64,
-        );
-        // Uncapped dispatch covers all 64 elements cleanly
-        let sum = AtomicUsize::new(0);
-        pool.parallel_for(64, 8, |s, e| {
-            sum.fetch_add(e - s, Ordering::Relaxed);
-        });
-        assert_eq!(sum.load(Ordering::Relaxed), 64);
-
-        // Scoped worker cap (e.g. cap=2, then cap=1) still covers 100% of range and restores
-        {
-            let _cap2 = pool.scoped_worker_cap(2);
-            let s2 = AtomicUsize::new(0);
-            pool.parallel_for(64, 8, |s, e| {
-                s2.fetch_add(e - s, Ordering::Relaxed);
-            });
-            assert_eq!(s2.load(Ordering::Relaxed), 64);
-        }
-        {
-            let _cap1 = pool.scoped_worker_cap(1);
-            let s1 = AtomicUsize::new(0);
-            pool.parallel_for(64, 8, |s, e| {
-                s1.fetch_add(e - s, Ordering::Relaxed);
-            });
-            assert_eq!(s1.load(Ordering::Relaxed), 64);
-        }
-
-        // Zero-spin Eco mode + dynamic cluster mask switch works without respawning threads
-        pool.set_spin_iters(0);
-        pool.update_affinity_mask(&[0, 1]);
-        let s3 = AtomicUsize::new(0);
-        pool.parallel_for(64, 8, |s, e| {
-            s3.fetch_add(e - s, Ordering::Relaxed);
-        });
-        assert_eq!(s3.load(Ordering::Relaxed), 64);
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert!(!pool.worker_tids_with_caller().is_empty());
-    }
-
-    #[test]
-    fn parallel_chunks_mut_handles_empty_zero_chunk_and_single_thread() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        let calls = AtomicUsize::new(0);
-
-        let mut empty: Vec<u32> = Vec::new();
-        pool.parallel_chunks_mut(&mut empty, 4, |_, _| {
-            calls.fetch_add(1, Ordering::Relaxed);
-        });
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-
-        let mut non_empty = vec![1u32, 2, 3, 4];
-        pool.parallel_chunks_mut(&mut non_empty, 0, |_, _| {
-            calls.fetch_add(1, Ordering::Relaxed);
-        });
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-        assert_eq!(non_empty, vec![1, 2, 3, 4]);
-
-        let single = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
-        let mut data = vec![0usize; 12];
-        single.parallel_chunks_mut(&mut data, 3, |chunk_start, sub| {
-            assert_eq!(chunk_start, 0);
-            assert_eq!(sub.len(), 12);
-            for (ci, row) in sub.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                for (j, slot) in row.iter_mut().enumerate() {
-                    *slot = (chunk_start + ci) * 10 + j;
-                }
-            }
-        });
-        let expected: Vec<usize> = (0..4).flat_map(|c| (0..3).map(move |j| c * 10 + j)).collect();
-        assert_eq!(data, expected);
-    }
-
-    #[test]
-    fn parallel_chunks_mut_disjoint_multi_thread_and_non_divisible_remainder() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-
-        // Divisible multi-thread writes (64 chunks of 8 elements).
-        let stride = 8usize;
-        let num_chunks = 64usize;
-        let mut grid = vec![0usize; num_chunks * stride];
-        let visits = AtomicUsize::new(0);
-        pool.parallel_chunks_mut(&mut grid, stride, |chunk_start, sub| {
-            assert_eq!(sub.len() % stride, 0);
-            for (local_chunk, row) in sub.chunks_exact_mut(stride).enumerate() {
-                let c = chunk_start + local_chunk;
-                for (j, slot) in row.iter_mut().enumerate() {
-                    *slot = c * 100 + j + 1;
-                }
-                visits.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-        assert_eq!(visits.load(Ordering::Relaxed), num_chunks);
-        for c in 0..num_chunks {
-            for j in 0..stride {
-                assert_eq!(grid[c * stride + j], c * 100 + j + 1);
-            }
-        }
-
-        // Non-divisible remainder (25 elements, chunk_len = 4 -> 6 full + 1 trailing of len 1).
-        for threads in [2usize, 4usize] {
-            let p = ClusterThreadPool::with_cores(
-                ClusterRole::PerfSteady,
-                (0..threads).collect(),
-            );
-            let mut buf = vec![0usize; 25];
-            p.parallel_chunks_mut(&mut buf, 4, |chunk_start, sub| {
-                let elem_base = chunk_start * 4;
-                for (offset, slot) in sub.iter_mut().enumerate() {
-                    *slot = elem_base + offset + 1;
-                }
-            });
-            let expected: Vec<usize> = (1..=25).collect();
-            assert_eq!(buf, expected);
-        }
-
-        // Single partial chunk where chunk_len > slice.len().
-        let mut small = vec![0usize; 3];
-        pool.parallel_chunks_mut(&mut small, 10, |chunk_start, sub| {
-            assert_eq!(chunk_start, 0);
-            assert_eq!(sub.len(), 3);
-            for (i, slot) in sub.iter_mut().enumerate() {
-                *slot = i + 7;
-            }
-        });
-        assert_eq!(small, vec![7, 8, 9]);
-    }
-
-    #[test]
-    fn parallel_chunks_mut_nested_reentrancy_and_send_not_sync() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        // `Cell<usize>` is `Send` and `!Sync`, proving only `T: Send` is required.
-        let mut cells: Vec<Cell<usize>> = (0..48).map(|_| Cell::new(0)).collect();
-        pool.parallel_chunks_mut(&mut cells, 12, |outer_start, outer_sub| {
-            let outer_tid = thread::current().id();
-            pool.parallel_chunks_mut(outer_sub, 4, |inner_start, inner_sub| {
-                assert_eq!(thread::current().id(), outer_tid);
-                assert_eq!(inner_start, 0);
-                let base = outer_start * 12;
-                for (i, cell) in inner_sub.iter().enumerate() {
-                    cell.set(base + i + 1);
-                }
-            });
-        });
-        let got: Vec<usize> = cells.into_iter().map(Cell::into_inner).collect();
-        let expected: Vec<usize> = (1..=48).collect();
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn run_team_synchronizes_multi_phase_work_and_propagates_panic_without_deadlock() {
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        let phase_a: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
-        let phase_b = AtomicUsize::new(0);
-        pool.run_team(|tid, n, barrier| {
-            assert_eq!(n, 4);
-            phase_a[tid].store(tid + 1, Ordering::Release);
-            assert!(barrier.wait());
-            let sum: usize = phase_a.iter().map(|v| v.load(Ordering::Acquire)).sum();
-            assert_eq!(sum, 10);
-            assert!(barrier.wait());
-            phase_b.fetch_add(sum, Ordering::Relaxed);
-        });
-        assert_eq!(phase_b.load(Ordering::Relaxed), 40);
-
-        let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            panic_pool.run_team(|tid, _, barrier| {
-                if tid == 2 {
-                    panic!("team boom");
-                }
-                let _ = barrier.wait();
-            });
-        }));
-        assert_eq!(res.unwrap_err().downcast_ref::<&str>(), Some(&"team boom"));
-    }
-
-    #[test]
-    fn run_team_slow_path_parks_and_wakes_and_handles_delayed_panic() {
-        let wait_until_all_parked = |barrier: &TeamBarrier, expected: usize| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while barrier.waiters.0.load(Ordering::SeqCst) < expected {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for {expected} sibling workers to enter Condvar park"
-                );
-                thread::yield_now();
-            }
-        };
-
-        let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        let done = AtomicUsize::new(0);
-        pool.run_team(|tid, _, barrier| {
-            if tid == 0 {
-                wait_until_all_parked(barrier, 3);
-            }
-            assert!(barrier.wait());
-            done.fetch_add(1, Ordering::Relaxed);
-            assert!(barrier.wait());
-        });
-        assert_eq!(done.load(Ordering::Relaxed), 4);
-
-        let panic_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0, 1, 2, 3]);
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            panic_pool.run_team(|tid, _, barrier| {
-                if tid == 0 {
-                    wait_until_all_parked(barrier, 3);
-                    panic!("delayed team boom");
-                }
-                let _ = barrier.wait();
-            });
-        }));
-        assert_eq!(
-            res.unwrap_err().downcast_ref::<&str>(),
-            Some(&"delayed team boom")
-        );
-    }
-}
+#[path = "thread_pool_tests.rs"]
+mod tests;
