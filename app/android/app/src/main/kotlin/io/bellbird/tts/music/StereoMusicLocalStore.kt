@@ -1,0 +1,329 @@
+package io.bellbird.tts.music
+
+import android.os.SystemClock
+
+internal data class TrackMetaSnapshot(
+    val title: String,
+    val presetId: String,
+    val seed: Long,
+    val bpm: Int?,
+    val caption: String,
+    val lyricId: String?,
+    val isVocal: Boolean = false,
+    val keyscale: String = "",
+)
+
+internal fun parseMetaFromRequest(
+    requestJson: String,
+    presetId: String,
+    seed: Long,
+    title: String? = null,
+    lyricId: String? = null,
+): TrackMetaSnapshot {
+    val obj = runCatching { io.bellbird.tts.speech.VoicePreferences.parseJsonObject(requestJson) }.getOrNull()
+    val caption = (obj?.get("caption") as? String).orEmpty().take(512)
+    val lyrics = (obj?.get("lyrics") as? String).orEmpty().trim()
+    val keyscale = (obj?.get("keyscale") as? String).orEmpty().trim().take(32)
+    val bpm = when (val raw = obj?.get("bpm")) {
+        is Number -> raw.toInt()
+        is String -> raw.toIntOrNull()
+        else -> null
+    }
+    val resolvedTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: presetId.ifBlank { "Track" }
+    return TrackMetaSnapshot(
+        title = resolvedTitle,
+        presetId = presetId,
+        seed = seed,
+        bpm = bpm,
+        caption = caption,
+        lyricId = lyricId,
+        isVocal = lyrics.isNotEmpty(),
+        keyscale = keyscale,
+    )
+}
+
+internal fun StereoMusicPlayer.recordActiveTrackToCacheAsync(
+    segmentId: String,
+    pcm: ByteArray,
+    meta: TrackMetaSnapshot,
+    positionMs: Long = 0L,
+    playedMs: Long = -1L,
+    updateCursor: Boolean = true,
+) {
+    if (segmentId.isBlank() ||
+        !MusicSessionCache.isSafeId(segmentId) ||
+        MusicSessionCache.isProbeSegmentId(segmentId)
+    ) {
+        return
+    }
+    if (pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return
+    val copy = pcm.copyOf()
+    runCatching {
+        if (!cacheExecutor.isShutdown) {
+            cacheExecutor.execute {
+                sessionCache.recordTrack(
+                    pcm = copy,
+                    title = meta.title,
+                    presetId = meta.presetId,
+                    seed = meta.seed,
+                    bpm = meta.bpm,
+                    caption = meta.caption,
+                    id = segmentId,
+                    lyricId = meta.lyricId,
+                    isVocal = meta.isVocal,
+                    keyscale = meta.keyscale,
+                    positionMs = positionMs,
+                    playedMs = playedMs,
+                    updateCursor = updateCursor,
+                )
+            }
+        }
+    }
+}
+
+internal fun StereoMusicPlayer.persistCursorAsync(trackId: String?, positionMs: Long) {
+    if (trackId.isNullOrBlank()) return
+    runCatching {
+        if (!cacheExecutor.isShutdown) {
+            cacheExecutor.execute {
+                sessionCache.updatePlaybackCursor(trackId, positionMs)
+            }
+        }
+    }
+}
+
+internal fun StereoMusicPlayer.putSegmentMetaLocked(segmentId: String, meta: TrackMetaSnapshot) {
+    if (segmentId.isBlank()) return
+    segmentMetaById[segmentId] = meta
+    if (segmentMetaById.size <= maxSegmentMetaEntries) return
+    val iter = segmentMetaById.entries.iterator()
+    while (iter.hasNext() && segmentMetaById.size > maxSegmentMetaEntries) {
+        val key = iter.next().key
+        if (key != slotCoord.activeSegmentId && key != slotCoord.activePrebufferSegmentId) {
+            iter.remove()
+        }
+    }
+}
+
+internal fun StereoMusicPlayer.resetSeekBufferLocked(
+    expectedPlayGen: Long,
+    segmentId: String,
+    initialPcm: ByteArray? = null,
+): Boolean {
+    val currentGen = genGuard.currentPlayback()
+    if (!activeSeekBuffer.resetForGeneration(expectedPlayGen, currentGen, segmentId, initialPcm)) {
+        return false
+    }
+    pendingSeekOffset.set(-1)
+    if (initialPcm != null) {
+        slotCoord.seekableMs = activeSeekBuffer.bufferedMs()
+        slotCoord.waveformPeaks = activeSeekBuffer.waveformPeaks()
+    } else {
+        slotCoord.seekableMs = 0L
+        slotCoord.waveformPeaks = emptyList()
+    }
+    lastPeaksUpdateMs = SystemClock.elapsedRealtime()
+    return true
+}
+
+internal fun StereoMusicPlayer.adoptSeekBufferLocked(
+    expectedPlayGen: Long,
+    handle: StreamProducerHandle,
+): Boolean {
+    val currentGen = genGuard.currentPlayback()
+    val alreadyComplete = handle.segment.isEof() &&
+        !handle.segment.isError() &&
+        !handle.segment.isCancelled()
+    if (!activeSeekBuffer.adoptFromForGeneration(
+            playGen = expectedPlayGen,
+            currentPlayGen = currentGen,
+            segmentId = handle.segment.segmentId,
+            source = handle.seekBuffer,
+            alreadyComplete = alreadyComplete,
+        )
+    ) {
+        return false
+    }
+    pendingSeekOffset.set(-1)
+    slotCoord.seekableMs = activeSeekBuffer.bufferedMs()
+    slotCoord.waveformPeaks = activeSeekBuffer.waveformPeaks()
+    lastPeaksUpdateMs = SystemClock.elapsedRealtime()
+    return true
+}
+
+internal fun StereoMusicPlayer.appendToSeekBufferLocked(
+    expectedPlayGen: Long,
+    segmentId: String,
+    data: ByteArray,
+    offset: Int,
+    length: Int,
+) {
+    if (segmentId.isBlank()) return
+    val currentGen = genGuard.currentPlayback()
+    if (!activeSeekBuffer.appendForGeneration(expectedPlayGen, currentGen, segmentId, data, offset, length)) {
+        return
+    }
+    slotCoord.seekableMs = activeSeekBuffer.bufferedMs()
+    val now = SystemClock.elapsedRealtime()
+    if (now - lastPeaksUpdateMs >= 450L) {
+        lastPeaksUpdateMs = now
+        slotCoord.waveformPeaks = activeSeekBuffer.waveformPeaks()
+    }
+}
+
+internal fun StereoMusicPlayer.refreshPeaksLocked(expectedPlayGen: Long, segmentId: String) {
+    if (!genGuard.isPlaybackCurrent(expectedPlayGen)) return
+    if (activeSeekBuffer.activeSegmentId() != segmentId) return
+    slotCoord.seekableMs = activeSeekBuffer.bufferedMs()
+    slotCoord.waveformPeaks = activeSeekBuffer.waveformPeaks()
+    lastPeaksUpdateMs = SystemClock.elapsedRealtime()
+}
+
+/**
+ * Stages a local favorite or cached track into the independent [DualSlotPlaybackCoordinator.stagedReplayNext]
+ * slot on `cacheExecutor` (outside `stateLock`). Validates `isSafeId`, non-symlink,
+ * RIFF/WAVE header, 4-byte alignment, and `<= 24 MiB` before committing under `stateLock`
+ * with `stageGen`, `playGen`, `activePresetId`, `!destroyed`, and `!explicitlyStopped` guards.
+ */
+internal fun StereoMusicPlayer.runStageLocalNext(
+    id: String,
+    source: String,
+    presetId: String,
+    transitionStyleWire: String = "ALBUM_BREATHING_GAP",
+): Boolean {
+    val cleanId = id.trim()
+    val cleanSource = source.trim().lowercase()
+    if (!MusicSessionCache.isSafeId(cleanId)) return false
+    if (cleanSource != "favorite" && cleanSource != "cached") return false
+    val style = when (transitionStyleWire.trim().uppercase()) {
+        "HARMONIC_SOFT_BLEND" -> TrackTransitionStyle.HARMONIC_SOFT_BLEND
+        else -> TrackTransitionStyle.ALBUM_BREATHING_GAP
+    }
+    val reservation = synchronized(stateLock) {
+        slotCoord.beginStageLocalNextLocked(expectedPresetId = presetId)
+    } ?: return false
+    return submitSafe(cacheExecutor) {
+        val loaded: Pair<Long, ByteArray>? = if (cleanSource == "favorite") {
+            val meta = favorites.listFavorites().firstOrNull { it.id == cleanId }
+            val pcm = if (meta != null) {
+                favorites.loadFavoritePcmBounded(cleanId, MusicSessionCache.MAX_STAGED_WAV_BYTES)
+            } else {
+                null
+            }
+            if (meta != null && pcm != null) meta.seed to pcm else null
+        } else {
+            sessionCache.loadTrackPcmBounded(cleanId, MusicSessionCache.MAX_STAGED_WAV_BYTES)
+                ?.let { (meta, pcm) -> meta.seed to pcm }
+        }
+        if (loaded == null) {
+            val failed = synchronized(stateLock) {
+                slotCoord.failStageLocalNextLocked(reservation, failedSegmentId = cleanId)
+            }
+            if (failed) {
+                pushState(expectedPlaybackGen = reservation.playGen)
+            }
+            return@submitSafe
+        }
+        val (seed, pcm) = loaded
+        val seg = BufferedMusicSegment(
+            segmentId = cleanId,
+            presetId = reservation.presetId,
+            seed = seed,
+            pcm = pcm,
+            sourceKind = cleanSource,
+            preferredTransitionStyle = style,
+        )
+        val committed = synchronized(stateLock) {
+            slotCoord.commitStagedReplayLocked(
+                reservation = reservation,
+                segment = seg,
+                source = cleanSource,
+                transitionStyle = style,
+            )
+        }
+        if (committed) {
+            pushState(expectedPlaybackGen = reservation.playGen)
+        }
+    }
+}
+
+/** Records discrete listening feedback (`complete`, `replay`, `early_skip`) asynchronously on `cacheExecutor`. */
+internal fun StereoMusicPlayer.runRecordTrackFeedback(id: String, source: String, event: String): Boolean {
+    val cleanId = id.trim()
+    val cleanEvent = event.trim().lowercase()
+    if (!MusicSessionCache.isSafeId(cleanId)) return false
+    if (cleanEvent != "complete" && cleanEvent != "replay" && cleanEvent != "early_skip") return false
+    val cleanSource = source.trim().lowercase()
+    return submitSafe(cacheExecutor) {
+        when (cleanSource) {
+            "favorite" -> favorites.recordFeedback(cleanId, cleanEvent)
+            "cached" -> sessionCache.recordFeedback(cleanId, cleanEvent)
+            else -> {
+                if (!sessionCache.recordFeedback(cleanId, cleanEvent)) {
+                    favorites.recordFeedback(cleanId, cleanEvent)
+                }
+            }
+        }
+    }
+}
+
+private sealed class SaveFavoriteSource {
+    data class PromoteCached(val cachedId: String) : SaveFavoriteSource()
+    data class SavePcm(val pcm: ByteArray) : SaveFavoriteSource()
+    object Unavailable : SaveFavoriteSource()
+}
+
+internal fun StereoMusicPlayer.runSaveFavoriteWav(
+    title: String,
+    presetId: String,
+    seed: Long,
+    bpm: Int?,
+    caption: String,
+    seconds: Int = 30,
+    lyricId: String? = null,
+    fullSegment: Boolean = false,
+): MusicFavoriteMeta? {
+    val source = synchronized(stateLock) {
+        if (destroyed.get()) {
+            SaveFavoriteSource.Unavailable
+        } else {
+            val activeId = slotCoord.activeSegmentId
+            if (slotCoord.activeTrackSource == "cached" && activeId.isNotBlank()) {
+                SaveFavoriteSource.PromoteCached(activeId)
+            } else if (fullSegment) {
+                val currentPlayGen = genGuard.currentPlayback()
+                val fgHandle = slotCoord.activeForegroundHandle
+                val fgIncomplete = fgHandle != null &&
+                    fgHandle.segment.segmentId == activeId &&
+                    (!fgHandle.segment.isEof() || fgHandle.segment.isError() || fgHandle.segment.isCancelled())
+                if (slotCoord.state == "generating" || slotCoord.state == "error" || fgIncomplete) {
+                    SaveFavoriteSource.Unavailable
+                } else {
+                    val segPcm = activeSeekBuffer.snapshotCompleteBytesForSegment(
+                        playGen = currentPlayGen,
+                        currentPlayGen = currentPlayGen,
+                        segmentId = activeId,
+                    )
+                    if (segPcm.isNotEmpty()) SaveFavoriteSource.SavePcm(segPcm) else SaveFavoriteSource.Unavailable
+                }
+            } else {
+                val clip = rolling.snapshotLastSeconds(seconds.coerceIn(1, RollingStereoPcmBuffer.DEFAULT_SECONDS))
+                if (clip.isNotEmpty()) SaveFavoriteSource.SavePcm(clip) else SaveFavoriteSource.Unavailable
+            }
+        }
+    }
+    return when (source) {
+        is SaveFavoriteSource.PromoteCached ->
+            sessionCache.promoteToFavorite(source.cachedId, favorites, titleOverride = title)
+        is SaveFavoriteSource.SavePcm -> runCatching {
+            favorites.saveFavorite(source.pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
+        }.getOrNull()
+        SaveFavoriteSource.Unavailable -> null
+    }
+}
+
+internal fun StereoMusicPlayer.runLoadFavoriteMetaAndPcm(id: String): Pair<MusicFavoriteMeta, ByteArray>? {
+    val meta = favorites.listFavorites().firstOrNull { it.id == id } ?: return null
+    val pcm = favorites.loadFavoritePcmBounded(id, MusicSessionCache.MAX_STAGED_WAV_BYTES) ?: return null
+    return meta to pcm
+}
