@@ -425,47 +425,135 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     MorandiPalette pal, {
     required bool hasResume,
   }) {
-    if (_vs.savedBannerActive) {
-      return Semantics(
-        liveRegion: true,
-        child: BraunSignalTriad(
-          palette: pal,
-          states: const [
-            TriadLedState.done,
-            TriadLedState.done,
-            TriadLedState.done,
-          ],
-          label: s.radioStatusSavedClip,
-          labelKey: const Key('music_saved_banner'),
-          emphasizeLabel: true,
-        ),
-      );
-    }
-    if (_vs.saveFailedBanner) {
-      return Semantics(
-        liveRegion: true,
-        child: BraunSignalTriad(
-          palette: pal,
-          states: const [
-            TriadLedState.idle,
-            TriadLedState.idle,
-            TriadLedState.idle,
-          ],
-          label: s.radioStatusSaveFailed,
-          labelKey: const Key('music_save_failed_banner'),
+    if (_vs.state == MusicPlaybackState.error &&
+        !_vs.savedBannerActive &&
+        !_vs.saveFailedBanner &&
+        !_showPrebufferStepper) {
+      return Text(
+        s.radioStatusError,
+        key: const Key('music_status_text'),
+        textAlign: TextAlign.center,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: pal.isLight
+              ? const Color(0xFF93241E)
+              : const Color(0xFFF3B6A5),
+          fontSize: 12.5,
+          letterSpacing: 0.2,
         ),
       );
     }
 
-    final showPrebufferStepper =
-        _vs.waitingForLatePrebuffer &&
-        (_vs.state == MusicPlaybackState.idle ||
-            _vs.state == MusicPlaybackState.generating) &&
-        _vs.prebufferStage != MusicGenStage.none;
-    if (showPrebufferStepper) {
-      return _buildTriadStepper(
+    if (!_vs.savedBannerActive &&
+        !_vs.saveFailedBanner &&
+        !_showPrebufferStepper &&
+        _vs.state == MusicPlaybackState.playing &&
+        _vs.playingFavoriteId == null) {
+      final thermalHint = _thermalHintText(s);
+      if (thermalHint != null) {
+        return Semantics(
+          liveRegion: true,
+          child: Text(
+            thermalHint,
+            key: const Key('music_thermal_hint'),
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: pal.isLight
+                  ? const Color(0xFF7D3B00)
+                  : const Color(0xFFF3C99F),
+              fontSize: 12.5,
+              letterSpacing: 0.25,
+            ),
+          ),
+        );
+      }
+    }
+
+    if (!_vs.savedBannerActive &&
+        !_vs.saveFailedBanner &&
+        !_showPrebufferStepper &&
+        _vs.state == MusicPlaybackState.idle &&
+        hasResume) {
+      return Column(
+        key: const Key('music_resume_hint'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            s.radioResumeLastHint,
+            textAlign: TextAlign.center,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: pal.ink,
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          if (_vs.recentTrackCount > 0) ...[
+            const SizedBox(height: 3),
+            Text(
+              s.radioResumeCacheSubhint(_vs.recentTrackCount),
+              textAlign: TextAlign.center,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary,
+                fontSize: 11.5,
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+
+    final spec = _resolveSignalTriadSpec(s);
+    return _buildSignalTriadWidget(spec, pal);
+  }
+
+  bool get _showPrebufferStepper =>
+      _vs.waitingForLatePrebuffer &&
+      (_vs.state == MusicPlaybackState.idle ||
+          _vs.state == MusicPlaybackState.generating) &&
+      _vs.prebufferStage != MusicGenStage.none;
+
+  String? _thermalHintText(AppStrings s) => switch (_vs.thermalLevel) {
+    'critical' => s.radioThermalCriticalHint,
+    'severe' => s.radioThermalSevereHint,
+    _ => null,
+  };
+
+  _SignalTriadSpec _resolveSignalTriadSpec(AppStrings s) {
+    if (_vs.savedBannerActive) {
+      return _SignalTriadSpec(
+        states: const [
+          TriadLedState.done,
+          TriadLedState.done,
+          TriadLedState.done,
+        ],
+        label: s.radioStatusSavedClip,
+        labelKey: const Key('music_saved_banner'),
+        emphasizeLabel: true,
+        liveRegion: true,
+      );
+    }
+    if (_vs.saveFailedBanner) {
+      return _SignalTriadSpec(
+        states: const [
+          TriadLedState.idle,
+          TriadLedState.idle,
+          TriadLedState.idle,
+        ],
+        label: s.radioStatusSaveFailed,
+        labelKey: const Key('music_save_failed_banner'),
+        liveRegion: true,
+      );
+    }
+    if (_showPrebufferStepper) {
+      return _resolveStepperTriadSpec(
         s,
-        pal,
         stage: _vs.prebufferStage,
         stageCurrent: _vs.prebufferStageCurrent,
         stageTotal: _vs.prebufferStageTotal,
@@ -475,69 +563,39 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
 
     switch (_vs.state) {
       case MusicPlaybackState.generating:
-        return _buildTriadStepper(
+        return _resolveStepperTriadSpec(
           s,
-          pal,
           stage: _vs.stage,
           stageCurrent: _vs.stageCurrent,
           stageTotal: _vs.stageTotal,
           progress: _genLatch.value,
         );
       case MusicPlaybackState.playing:
-        final thermalHint = _vs.thermalLevel == 'critical'
-            ? s.radioThermalCriticalHint
-            : _vs.thermalLevel == 'severe'
-            ? s.radioThermalSevereHint
-            : null;
-        final isThermalDegraded =
-            thermalHint != null && _vs.playingFavoriteId == null;
+        if (_vs.playingFavoriteId != null) {
+          return _SignalTriadSpec(
+            states: const [
+              TriadLedState.done,
+              TriadLedState.done,
+              TriadLedState.done,
+            ],
+            label: s.radioStatusPlayingFavorite,
+            labelKey: const Key('music_status_text'),
+            liveRegion: true,
+          );
+        }
         final isRadioPlaying =
             _vs.playingFavoriteId == null && _vs.playingCachedId == null;
-        final bufferedSecs = (_vs.bufferedMs > 0
-                ? _vs.bufferedMs / 1000
-                : _vs.tune.effectiveDurationSecs)
-            .round();
-
-        if (_vs.playingFavoriteId != null) {
-          return Semantics(
-            liveRegion: true,
-            child: BraunSignalTriad(
-              palette: pal,
-              states: const [
-                TriadLedState.done,
-                TriadLedState.done,
-                TriadLedState.done,
-              ],
-              label: s.radioStatusPlayingFavorite,
-              labelKey: const Key('music_status_text'),
-            ),
-          );
-        }
-        if (isThermalDegraded) {
-          return Semantics(
-            liveRegion: true,
-            child: Text(
-              thermalHint,
-              key: const Key('music_thermal_hint'),
-              textAlign: TextAlign.center,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: pal.isLight
-                    ? const Color(0xFF7D3B00)
-                    : const Color(0xFFF3C99F),
-                fontSize: 12.5,
-                letterSpacing: 0.25,
-              ),
-            ),
-          );
-        }
         if (isRadioPlaying &&
             (_vs.bufferedNext ||
                 (!_vs.prebuffering &&
                     _vs.stagedReplayReady &&
                     (_vs.upNextSource == 'favorite' ||
                         _vs.upNextSource == 'cached')))) {
+          final bufferedSecs =
+              (_vs.bufferedMs > 0
+                      ? _vs.bufferedMs / 1000
+                      : _vs.tune.effectiveDurationSecs)
+                  .round();
           final readyLabel = _vs.rollingContinuation
               ? s.radioRollingUpNextReadyTap(bufferedSecs)
               : s.radioUpNextReadyTap;
@@ -547,70 +605,15 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             'fresh' => '✦',
             _ => null,
           };
-          final displayLabel = sourceGlyph == null
-              ? readyLabel
-              : '$sourceGlyph $readyLabel';
-          return Semantics(
-            button: true,
-            liveRegion: true,
+          return _SignalTriadSpec(
+            states: triadStatesForProgress(1.0, allReady: true),
             label: readyLabel,
-            child: Material(
-              color: const Color(0x00000000),
-              child: InkWell(
-                key: const Key('music_up_next_ready_btn'),
-                borderRadius: BorderRadius.circular(24),
-                onTap: widget.onSkip == null
-                    ? null
-                    : () {
-                        HapticFeedback.selectionClick();
-                        widget.onSkip!();
-                      },
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    minHeight: 48,
-                    minWidth: 48,
-                    maxWidth: 320,
-                  ),
-                  child: Center(
-                    widthFactor: 1.0,
-                    child: sourceGlyph == null
-                        ? BraunSignalTriad(
-                            palette: pal,
-                            states: triadStatesForProgress(1.0, allReady: true),
-                            label: displayLabel,
-                            labelKey: const Key('music_status_text'),
-                            emphasizeLabel: true,
-                          )
-                        : Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                sourceGlyph,
-                                key: const Key('music_up_next_source_badge'),
-                                style: TextStyle(
-                                  color: pal.accent,
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                              Flexible(
-                                child: BraunSignalTriad(
-                                  palette: pal,
-                                  states: triadStatesForProgress(
-                                    1.0,
-                                    allReady: true,
-                                  ),
-                                  label: readyLabel,
-                                  labelKey: const Key('music_status_text'),
-                                  emphasizeLabel: true,
-                                ),
-                              ),
-                            ],
-                          ),
-                  ),
-                ),
-              ),
-            ),
+            labelKey: const Key('music_status_text'),
+            emphasizeLabel: true,
+            sourceBadge: sourceGlyph,
+            liveRegion: true,
+            semanticsLabel: readyLabel,
+            interactive: true,
           );
         }
         if (isRadioPlaying && _vs.prebuffering) {
@@ -639,58 +642,28 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                   _ => null,
                 }
               : null;
-          return Semantics(
+          return _SignalTriadSpec(
+            states: triadStatesForProgress(_prebufferLatch.value),
+            label: label,
+            labelKey: const Key('music_up_next_preparing_text'),
+            sourceBadge: stagedGlyph,
             liveRegion: true,
-            child: stagedGlyph == null
-                ? BraunSignalTriad(
-                    palette: pal,
-                    states: triadStatesForProgress(_prebufferLatch.value),
-                    label: label,
-                    labelKey: const Key('music_up_next_preparing_text'),
-                  )
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        stagedGlyph,
-                        key: const Key('music_up_next_source_badge'),
-                        style: TextStyle(
-                          color: pal.accent,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      Flexible(
-                        child: BraunSignalTriad(
-                          palette: pal,
-                          states: triadStatesForProgress(_prebufferLatch.value),
-                          label: label,
-                          labelKey: const Key('music_up_next_preparing_text'),
-                        ),
-                      ),
-                    ],
-                  ),
           );
         }
-        final text = _vs.rollingContinuation
-            ? s.radioRollingActiveHint
-            : s.radioStatusPlayingPreparing;
-        return Semantics(
+        return _SignalTriadSpec(
+          states: const [
+            TriadLedState.active,
+            TriadLedState.idle,
+            TriadLedState.idle,
+          ],
+          label: _vs.rollingContinuation
+              ? s.radioRollingActiveHint
+              : s.radioStatusPlayingPreparing,
+          labelKey: const Key('music_status_text'),
           liveRegion: true,
-          child: BraunSignalTriad(
-            palette: pal,
-            states: const [
-              TriadLedState.active,
-              TriadLedState.idle,
-              TriadLedState.idle,
-            ],
-            label: text,
-            labelKey: const Key('music_status_text'),
-          ),
         );
       case MusicPlaybackState.paused:
-        return BraunSignalTriad(
-          palette: pal,
+        return _SignalTriadSpec(
           states: const [
             TriadLedState.idle,
             TriadLedState.idle,
@@ -700,55 +673,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
           labelKey: const Key('music_status_text'),
         );
       case MusicPlaybackState.error:
-        return Text(
-          s.radioStatusError,
-          key: const Key('music_status_text'),
-          textAlign: TextAlign.center,
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            color: pal.isLight
-                ? const Color(0xFF93241E)
-                : const Color(0xFFF3B6A5),
-            fontSize: 12.5,
-            letterSpacing: 0.2,
-          ),
-        );
       case MusicPlaybackState.idle:
-        if (hasResume) {
-          return Column(
-            key: const Key('music_resume_hint'),
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                s.radioResumeLastHint,
-                textAlign: TextAlign.center,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: pal.ink,
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              if (_vs.recentTrackCount > 0) ...[
-                const SizedBox(height: 3),
-                Text(
-                  s.radioResumeCacheSubhint(_vs.recentTrackCount),
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: pal.inkSecondary,
-                    fontSize: 11.5,
-                  ),
-                ),
-              ],
-            ],
-          );
-        }
-        return BraunSignalTriad(
-          palette: pal,
+        return _SignalTriadSpec(
           states: const [
             TriadLedState.idle,
             TriadLedState.idle,
@@ -760,9 +686,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     }
   }
 
-  Widget _buildTriadStepper(
-    AppStrings s,
-    MorandiPalette pal, {
+  _SignalTriadSpec _resolveStepperTriadSpec(
+    AppStrings s, {
     required MusicGenStage stage,
     required int stageCurrent,
     required int stageTotal,
@@ -779,20 +704,107 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         : null;
     final showPct = activePct != null && activePct >= 1 && activePct <= 100;
     final label = showPct ? '$stepName $activePct%' : stepName;
-    final states = triadStatesForProgress(
-      progress,
-      allReady: stage == MusicGenStage.done,
-    );
-    return Semantics(
-      liveRegion: true,
-      label: label,
-      child: BraunSignalTriad(
-        key: const Key('music_stage_stepper'),
-        palette: pal,
-        states: states,
-        label: label,
-        emphasizeLabel: true,
+    return _SignalTriadSpec(
+      triadKey: const Key('music_stage_stepper'),
+      states: triadStatesForProgress(
+        progress,
+        allReady: stage == MusicGenStage.done,
       ),
+      label: label,
+      emphasizeLabel: true,
+      liveRegion: true,
+      semanticsLabel: label,
     );
   }
+
+  Widget _buildSignalTriadWidget(_SignalTriadSpec spec, MorandiPalette pal) {
+    final triad = BraunSignalTriad(
+      key: spec.triadKey,
+      palette: pal,
+      states: spec.states,
+      label: spec.label,
+      labelKey: spec.labelKey,
+      emphasizeLabel: spec.emphasizeLabel,
+    );
+    final badge = spec.sourceBadge;
+    final content = badge == null
+        ? triad
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                badge,
+                key: const Key('music_up_next_source_badge'),
+                style: TextStyle(
+                  color: pal.accent,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              Flexible(child: triad),
+            ],
+          );
+
+    if (spec.interactive) {
+      return Semantics(
+        button: true,
+        liveRegion: spec.liveRegion,
+        label: spec.semanticsLabel ?? spec.label,
+        child: Material(
+          color: const Color(0x00000000),
+          child: InkWell(
+            key: const Key('music_up_next_ready_btn'),
+            borderRadius: BorderRadius.circular(24),
+            onTap: widget.onSkip == null
+                ? null
+                : () {
+                    HapticFeedback.selectionClick();
+                    widget.onSkip!();
+                  },
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                minHeight: 48,
+                minWidth: 48,
+                maxWidth: 320,
+              ),
+              child: Center(widthFactor: 1.0, child: content),
+            ),
+          ),
+        ),
+      );
+    }
+
+    if (spec.liveRegion) {
+      return Semantics(
+        liveRegion: true,
+        label: spec.semanticsLabel,
+        child: content,
+      );
+    }
+    return content;
+  }
+}
+
+class _SignalTriadSpec {
+  const _SignalTriadSpec({
+    required this.states,
+    required this.label,
+    this.triadKey,
+    this.labelKey,
+    this.emphasizeLabel = false,
+    this.sourceBadge,
+    this.liveRegion = false,
+    this.semanticsLabel,
+    this.interactive = false,
+  });
+
+  final List<TriadLedState> states;
+  final String label;
+  final Key? triadKey;
+  final Key? labelKey;
+  final bool emphasizeLabel;
+  final String? sourceBadge;
+  final bool liveRegion;
+  final String? semanticsLabel;
+  final bool interactive;
 }
