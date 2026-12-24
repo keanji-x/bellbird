@@ -338,16 +338,13 @@ class MusicPromptCompiler {
         continue;
       }
       punct += _punctRe.allMatches(trimmed).length;
-      if (!_letterOrNumRe.hasMatch(trimmed)) {
-        bodyTokens += _cjkKanaRe.allMatches(trimmed).length;
-        continue;
-      }
+      final m = _scanScriptMetrics(trimmed);
+      bodyTokens += m.tokens;
+      if (!_letterOrNumRe.hasMatch(trimmed)) continue;
       lines++;
       openText = true;
       tagOpen = false;
-      final m = _scanScriptMetrics(trimmed);
       syllables += m.syllables;
-      bodyTokens += m.tokens;
     }
     closeSection();
     final hasVocal = lines > 0;

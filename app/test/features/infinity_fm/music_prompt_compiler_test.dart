@@ -397,12 +397,14 @@ void main() {
         expect(legalBoundaries, contains(p.durationSecs));
       }
 
-      // Punctuation-only line token boundary regression (366 CJK chars + "\n・").
-      final bp = MusicPromptCompiler.compile(
-        stationId: 'lofi_piano', baseCaption: 'piano', bpm: 96, seed: 11,
-        lyrics: '${List.filled(366, '夜').join()}\n・', capabilities: _aceV7,
-      );
-      expect((bp.estimatedLyricTokens, bp.exceedsLyricCapacity), (385, true));
+      // Punctuation-only line token boundary regression (366 CJK chars + "\n・" / "\n။").
+      for (final mark in ['・', '။']) {
+        final bp = MusicPromptCompiler.compile(
+          stationId: 'lofi_piano', baseCaption: 'piano', bpm: 96, seed: 11,
+          lyrics: '${List.filled(366, '夜').join()}\n$mark', capabilities: _aceV7,
+        );
+        expect((bp.estimatedLyricTokens, bp.exceedsLyricCapacity), (385, true), reason: 'mark=$mark');
+      }
 
       final veryLong = _cjk(420);
       final over = MusicPromptCompiler.compile(stationId: 'morning_folk', baseCaption: 'guitar', bpm: 96, seed: 10, lyrics: veryLong, capabilities: _aceV7);
