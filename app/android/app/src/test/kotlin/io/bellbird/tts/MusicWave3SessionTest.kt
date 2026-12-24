@@ -1211,4 +1211,41 @@ class MusicWave3SessionTest {
         assertEquals(109.toByte(), snap[109 * bytesPerSec])
         assertEquals(48, buf.waveformPeaks().size)
     }
+
+    @Test
+    fun generationGuardedSeekBufferFullSnapshotRequiresCleanEofAndMatchingGenAndSegment() {
+        val guarded = GenerationGuardedSeekBuffer()
+        val chunk = makeStereoPcm(500, amplitude = 4000)
+
+        // Streaming reset starts incomplete: partial stream MUST NOT produce a complete snapshot.
+        assertTrue(guarded.resetForGeneration(playGen = 7L, currentPlayGen = 7L, segmentId = "seg_long"))
+        assertTrue(guarded.appendForGeneration(7L, 7L, "seg_long", chunk))
+        assertFalse(guarded.isCompleteForGeneration(7L, 7L, "seg_long"))
+        assertEquals(0, guarded.snapshotCompleteBytesForSegment(7L, 7L, "seg_long").size)
+
+        // Marking complete for wrong gen or wrong segment fails closed.
+        assertFalse(guarded.markCompleteForGeneration(6L, 7L, "seg_long"))
+        assertFalse(guarded.markCompleteForGeneration(7L, 7L, "seg_other"))
+        assertEquals(0, guarded.snapshotCompleteBytesForSegment(7L, 7L, "seg_long").size)
+
+        // Clean EOF marks complete and yields full PCM strictly for matching (gen, segId).
+        assertTrue(guarded.markCompleteForGeneration(7L, 7L, "seg_long"))
+        assertEquals(chunk.size, guarded.snapshotCompleteBytesForSegment(7L, 7L, "seg_long").size)
+        assertEquals(0, guarded.snapshotCompleteBytesForSegment(7L, 8L, "seg_long").size)
+        assertEquals(0, guarded.snapshotCompleteBytesForSegment(7L, 7L, "seg_other").size)
+        assertEquals(0, guarded.snapshotCompleteBytesForSegment(7L, 7L, "").size)
+
+        // Pre-loaded complete PCM (buffered/favorite) is immediately complete.
+        assertTrue(guarded.resetForGeneration(playGen = 8L, currentPlayGen = 8L, segmentId = "seg_buf", initialPcm = chunk))
+        assertTrue(guarded.isCompleteForGeneration(8L, 8L, "seg_buf"))
+        assertEquals(chunk.size, guarded.snapshotCompleteBytesForSegment(8L, 8L, "seg_buf").size)
+
+        // Adopted prebuffer preserves completion flag accurately (false when still streaming, true when EOF).
+        val prebuf = SeekablePcmBuffer()
+        prebuf.append(chunk)
+        assertTrue(guarded.adoptFromForGeneration(9L, 9L, "seg_prom", prebuf, alreadyComplete = false))
+        assertEquals(0, guarded.snapshotCompleteBytesForSegment(9L, 9L, "seg_prom").size)
+        assertTrue(guarded.markCompleteForGeneration(9L, 9L, "seg_prom"))
+        assertEquals(chunk.size, guarded.snapshotCompleteBytesForSegment(9L, 9L, "seg_prom").size)
+    }
 }

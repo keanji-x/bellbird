@@ -388,6 +388,17 @@ internal class StreamingStartGate(
     private var latestObservedWinIdx = -1
     private var latestObservedWinReadyMs = -1.0
 
+    // Tile-agnostic serial All-NPU cycle tracker (usesNpuDecoder == true):
+    // Measures real cross-window (LM + DiT + Vocoder) cycle RTF across v5 (46-STFT)
+    // and v6/v7 (62-STFT) tile cadences without relying on Vulkan 128/96 block thresholds.
+    private var prevNpuReadEndMs: Long = 0L
+    private var prevNpuAudioMs: Long = 0L
+    private var firstNpuAnchorCandTimeMs: Long = 0L
+    private var firstNpuAnchorCandAudioMs: Long = 0L
+    private var npuCycleAnchorTimeMs: Long = 0L
+    private var npuCycleAnchorAudioMs: Long = 0L
+    private var maxObservedNpuCycleRtf: Double = 0.0
+
     val isOpened: Boolean
         get() = opened
 
@@ -592,6 +603,14 @@ internal class StreamingStartGate(
             return false
         }
 
+        if (usesNpuDecoder) {
+            return evaluateAllNpuReadResult(
+                readEndMs = readEndMs,
+                appendedTotalMs = appendedTotalMs,
+                npuReleased = npuReleased,
+            )
+        }
+
         // Fallback auto-detection when explicit onDecoderChunkMode has not been signaled:
         // - If audio reaches >= 9,000 ms -> 256f/stride-224.
         // - Never lock into 128f on a small scheduler hiccup (e.g. 201 ms); require either a
@@ -695,9 +714,6 @@ internal class StreamingStartGate(
                 return false
             }
             val sched = ensureSchedule() ?: return false
-            if (usesNpuDecoder && sched.windowCount > 1 && latestObservedWinIdx < 1) {
-                return false
-            }
             // Use pure same-window GPU decode rate when measured so cross-window NPU
             // idle gaps never masquerade as slow Vulkan decoding.
             val pureBlockMs = if (maxSameWindowBlockMs >= 0.0) {
@@ -710,12 +726,7 @@ internal class StreamingStartGate(
             // NPU stalls never shrink estWindowNpuMs.
             val window1ReadyMs = firstBlockEndMs.toDouble() - initialRawBlockMs
             val estWin0NpuMs = (window1ReadyMs - effectiveWindowStartMs.toDouble()).coerceAtLeast(0.0)
-            val rawEstWindowNpuMs = maxOf(estWin0NpuMs, maxObservedWinNpuMs)
-            val estWindowNpuMs = if (usesNpuDecoder && sched.windowCount > 3) {
-                rawEstWindowNpuMs * NPU_LONG_SONG_THERMAL_HEADROOM
-            } else {
-                rawEstWindowNpuMs
-            }
+            val estWindowNpuMs = maxOf(estWin0NpuMs, maxObservedWinNpuMs)
             val anchorWinIdx = if (latestObservedWinIdx > 0 && latestObservedWinReadyMs >= 0.0) {
                 latestObservedWinIdx
             } else {
@@ -751,6 +762,100 @@ internal class StreamingStartGate(
         }
 
         if (appendedTotalMs >= requiredGpuBufferMs) {
+            opened = true
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Tile-agnostic serial All-NPU start gate (`usesNpuDecoder == true`).
+     *
+     * Because LM, DiT, and the NPU vocoder execute serially on the same HTP without a separate
+     * GPU lane, and Window 0 yields only ~3.8 s (v6/v7 62-STFT) to ~4.2 s (v5 46-STFT) of PCM
+     * before Window 1's multi-second LM+DiT gap, we anchor at the end of Window 0's tile burst
+     * and measure real cross-window cycle RTF over full `>= 9.0 s` window strides.
+     */
+    private fun evaluateAllNpuReadResult(
+        readEndMs: Long,
+        appendedTotalMs: Long,
+        npuReleased: Boolean,
+    ): Boolean {
+        if (npuReleased) {
+            opened = true
+            return true
+        }
+        val gapFromPrevMs = if (prevNpuReadEndMs > 0L) (readEndMs - prevNpuReadEndMs).coerceAtLeast(0L) else 0L
+        if (prevNpuReadEndMs > 0L && gapFromPrevMs >= NPU_WINDOW_GAP_MS) {
+            if (npuCycleAnchorTimeMs <= 0L && prevNpuAudioMs >= NPU_ANCHOR_MIN_AUDIO_MS) {
+                npuCycleAnchorTimeMs = prevNpuReadEndMs
+                npuCycleAnchorAudioMs = prevNpuAudioMs
+            } else if (npuCycleAnchorTimeMs > 0L &&
+                prevNpuAudioMs - npuCycleAnchorAudioMs >= NPU_COMPLETED_CYCLE_MIN_AUDIO_MS
+            ) {
+                val deltaAudio = (prevNpuAudioMs - npuCycleAnchorAudioMs).toDouble()
+                val deltaTime = (prevNpuReadEndMs - npuCycleAnchorTimeMs).coerceAtLeast(0L).toDouble()
+                val cycleRtf = deltaTime / deltaAudio
+                if (cycleRtf > maxObservedNpuCycleRtf) {
+                    maxObservedNpuCycleRtf = cycleRtf
+                }
+                npuCycleAnchorTimeMs = prevNpuReadEndMs
+                npuCycleAnchorAudioMs = prevNpuAudioMs
+            }
+        }
+        if (npuCycleAnchorTimeMs <= 0L && appendedTotalMs >= NPU_ANCHOR_MIN_AUDIO_MS) {
+            if (firstNpuAnchorCandTimeMs <= 0L) {
+                firstNpuAnchorCandTimeMs = readEndMs
+                firstNpuAnchorCandAudioMs = appendedTotalMs
+            } else if (appendedTotalMs - firstNpuAnchorCandAudioMs >= NPU_NO_GAP_ANCHOR_LOCK_AUDIO_MS) {
+                // Fallback anchor for ultra-fast streams with sub-1s inter-window gaps.
+                npuCycleAnchorTimeMs = firstNpuAnchorCandTimeMs
+                npuCycleAnchorAudioMs = firstNpuAnchorCandAudioMs
+            }
+        }
+        var effectiveCycleRtf = maxObservedNpuCycleRtf
+        if (npuCycleAnchorTimeMs > 0L) {
+            val deltaAudio = (appendedTotalMs - npuCycleAnchorAudioMs).coerceAtLeast(0L).toDouble()
+            val deltaTime = (readEndMs - npuCycleAnchorTimeMs).coerceAtLeast(0L).toDouble()
+            if (deltaAudio >= NPU_LIVE_CYCLE_MIN_AUDIO_MS) {
+                val liveRtf = deltaTime / deltaAudio
+                if (liveRtf > effectiveCycleRtf) {
+                    effectiveCycleRtf = liveRtf
+                }
+            } else if (effectiveCycleRtf > 0.0) {
+                // Immediately reflect sudden mid-song thermal cliffs on the first tile after a long gap.
+                val partialFloorRtf = deltaTime / maxOf(NPU_WINDOW_STRIDE_MS, deltaAudio)
+                if (partialFloorRtf > effectiveCycleRtf) {
+                    effectiveCycleRtf = partialFloorRtf
+                }
+            }
+        }
+        prevNpuReadEndMs = readEndMs
+        prevNpuAudioMs = appendedTotalMs
+
+        if (effectiveCycleRtf <= 0.0) {
+            return false
+        }
+        if (estimatedDurationMs <= 0L) {
+            if (effectiveCycleRtf <= UNKNOWN_FAST_DECODE_RTF_THRESHOLD &&
+                appendedTotalMs >= UNKNOWN_DURATION_BUFFER_MS
+            ) {
+                opened = true
+                return true
+            }
+            return false
+        }
+        val headroom = if (estimatedDurationMs > 35_000L) {
+            NPU_LONG_SONG_THERMAL_HEADROOM
+        } else {
+            NPU_SHORT_SEGMENT_HEADROOM
+        }
+        val projectedRtf = effectiveCycleRtf * headroom
+        val remAudioMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L).toDouble()
+        val deficitMs = (remAudioMs * (projectedRtf - 1.0)).coerceAtLeast(0.0)
+        val nextBurstWaitMs = minOf(projectedRtf * NPU_WINDOW_STRIDE_MS, remAudioMs * projectedRtf)
+        val requiredBufferMs = maxOf(deficitMs, nextBurstWaitMs) + SAFETY_MARGIN_MS
+        if (appendedTotalMs.toDouble() >= requiredBufferMs) {
             opened = true
             return true
         }
@@ -832,7 +937,14 @@ internal class StreamingStartGate(
         const val FAST_DECODE_RTF_THRESHOLD = 0.85
         const val UNKNOWN_FAST_DECODE_RTF_THRESHOLD = 0.90
         const val DECODE_RTF_HEADROOM = 1.15
+        const val NPU_SHORT_SEGMENT_HEADROOM = 1.10
         const val NPU_LONG_SONG_THERMAL_HEADROOM = 1.15
+        const val NPU_WINDOW_GAP_MS = 1_000L
+        const val NPU_ANCHOR_MIN_AUDIO_MS = 2_500L
+        const val NPU_NO_GAP_ANCHOR_LOCK_AUDIO_MS = 2_500L
+        const val NPU_COMPLETED_CYCLE_MIN_AUDIO_MS = 7_000L
+        const val NPU_LIVE_CYCLE_MIN_AUDIO_MS = 9_000L
+        const val NPU_WINDOW_STRIDE_MS = 9_600.0
         const val SAFETY_MARGIN_MS = 1_500L
         const val UNKNOWN_DURATION_BUFFER_MS = 16_000L
     }

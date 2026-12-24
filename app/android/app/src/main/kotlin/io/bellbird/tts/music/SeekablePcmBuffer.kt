@@ -222,12 +222,21 @@ internal class GenerationGuardedSeekBuffer(
 ) {
     private var ownerGen: Long = 0L
     private var ownerSegmentId: String = ""
+    private var completed: Boolean = false
 
     @Synchronized
     fun activeSegmentId(): String = ownerSegmentId
 
     @Synchronized
     fun activeGeneration(): Long = ownerGen
+
+    @Synchronized
+    fun isCompleteForGeneration(playGen: Long, currentPlayGen: Long, segmentId: String): Boolean =
+        segmentId.isNotBlank() &&
+            playGen == currentPlayGen &&
+            ownerGen == playGen &&
+            ownerSegmentId == segmentId &&
+            completed
 
     @Synchronized
     fun resetForGeneration(
@@ -239,6 +248,7 @@ internal class GenerationGuardedSeekBuffer(
         if (playGen != currentPlayGen) return false
         ownerGen = playGen
         ownerSegmentId = segmentId
+        completed = initialPcm != null && initialPcm.size >= StereoCrossfadeMixer.FRAME_BYTES
         if (initialPcm != null) {
             buffer.resetWith(initialPcm)
         } else {
@@ -253,11 +263,31 @@ internal class GenerationGuardedSeekBuffer(
         currentPlayGen: Long,
         segmentId: String,
         source: SeekablePcmBuffer,
+        alreadyComplete: Boolean = false,
     ): Boolean {
         if (playGen != currentPlayGen) return false
         ownerGen = playGen
         ownerSegmentId = segmentId
         source.transferTo(buffer)
+        completed = alreadyComplete && buffer.bufferedBytes() >= StereoCrossfadeMixer.FRAME_BYTES
+        return true
+    }
+
+    @Synchronized
+    fun markCompleteForGeneration(
+        playGen: Long,
+        currentPlayGen: Long,
+        segmentId: String,
+    ): Boolean {
+        if (segmentId.isBlank() ||
+            playGen != currentPlayGen ||
+            ownerGen != playGen ||
+            ownerSegmentId != segmentId ||
+            buffer.bufferedBytes() < StereoCrossfadeMixer.FRAME_BYTES
+        ) {
+            return false
+        }
+        completed = true
         return true
     }
 
@@ -281,6 +311,7 @@ internal class GenerationGuardedSeekBuffer(
     fun clearForGeneration(playGen: Long, currentPlayGen: Long): Boolean {
         if (playGen != currentPlayGen || ownerGen != playGen) return false
         ownerSegmentId = ""
+        completed = false
         buffer.reset()
         return true
     }
@@ -308,6 +339,22 @@ internal class GenerationGuardedSeekBuffer(
     @Synchronized
     fun snapshotBytesForSegment(segmentId: String): ByteArray =
         if (ownerSegmentId == segmentId) buffer.snapshotBytes() else ByteArray(0)
+
+    /**
+     * Returns the full buffered PCM for [segmentId] strictly when generation, segment ID,
+     * and clean-EOF completion all match; returns empty array otherwise (never partial audio).
+     */
+    @Synchronized
+    fun snapshotCompleteBytesForSegment(
+        playGen: Long,
+        currentPlayGen: Long,
+        segmentId: String,
+    ): ByteArray {
+        if (!isCompleteForGeneration(playGen, currentPlayGen, segmentId)) {
+            return ByteArray(0)
+        }
+        return buffer.snapshotBytes()
+    }
 
     @Synchronized
     fun waveformPeaks(buckets: Int = SeekablePcmBuffer.DEFAULT_WAVEFORM_BUCKETS): List<Double> =

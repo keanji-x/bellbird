@@ -185,7 +185,7 @@ internal class MusicChannelHandler(
                 val seed = call.argument<Number>("seed")?.toLong() ?: 0L
                 val bpm = call.argument<Number>("bpm")?.toInt()
                 val caption = call.argument<String>("caption").orEmpty()
-                val seconds = (call.argument<Number>("seconds")?.toInt() ?: 30).coerceIn(1, 120)
+                val seconds = (call.argument<Number>("seconds")?.toInt() ?: 30).coerceIn(1, 30)
                 val lyricId = call.argument<String>("lyricId")
                 val fullSegment = call.argument<Boolean>("fullSegment") ?: false
                 executor.submitOrCancel(

@@ -692,11 +692,15 @@ internal class StereoMusicPlayer(
         handle: StreamProducerHandle,
     ): Boolean {
         val currentGen = genGuard.currentPlayback()
+        val alreadyComplete = handle.segment.isEof() &&
+            !handle.segment.isError() &&
+            !handle.segment.isCancelled()
         if (!activeSeekBuffer.adoptFromForGeneration(
                 playGen = expectedPlayGen,
                 currentPlayGen = currentGen,
                 segmentId = handle.segment.segmentId,
                 source = handle.seekBuffer,
+                alreadyComplete = alreadyComplete,
             )
         ) {
             return false
@@ -1114,6 +1118,11 @@ internal class StereoMusicPlayer(
                         if (isProducerCurrent()) {
                             slotCoord.durationMs = streamingSeg.exactDurationMs
                             slotCoord.renderComplete = true
+                            activeSeekBuffer.markCompleteForGeneration(
+                                playGen = myPlayGen,
+                                currentPlayGen = genGuard.currentPlayback(),
+                                segmentId = streamingSeg.segmentId,
+                            )
                             refreshPeaksLocked(myPlayGen, streamingSeg.segmentId)
                             true
                         } else {
@@ -1605,6 +1614,11 @@ internal class StereoMusicPlayer(
                                 if (slotCoord.activeSegmentId == handle.segment.segmentId) {
                                     slotCoord.durationMs = handle.segment.exactDurationMs
                                 }
+                                activeSeekBuffer.markCompleteForGeneration(
+                                    playGen = handle.activePlayGen,
+                                    currentPlayGen = genGuard.currentPlayback(),
+                                    segmentId = handle.segment.segmentId,
+                                )
                                 refreshPeaksLocked(handle.activePlayGen, handle.segment.segmentId)
                                 val snapMeta = segmentMetaById[handle.segment.segmentId]
                                 if (snapMeta != null) {
@@ -2013,6 +2027,12 @@ internal class StereoMusicPlayer(
         }
     }
 
+    private sealed class SaveFavoriteSource {
+        data class PromoteCached(val cachedId: String) : SaveFavoriteSource()
+        data class SavePcm(val pcm: ByteArray) : SaveFavoriteSource()
+        object Unavailable : SaveFavoriteSource()
+    }
+
     fun saveFavoriteWav(
         title: String,
         presetId: String,
@@ -2023,32 +2043,43 @@ internal class StereoMusicPlayer(
         lyricId: String? = null,
         fullSegment: Boolean = false,
     ): MusicFavoriteMeta? {
-        val activeCachedId = synchronized(stateLock) {
-            if (slotCoord.activeTrackSource == "cached" && slotCoord.activeSegmentId.isNotBlank()) {
-                slotCoord.activeSegmentId
+        val source = synchronized(stateLock) {
+            if (destroyed.get()) {
+                SaveFavoriteSource.Unavailable
             } else {
-                null
-            }
-        }
-        if (activeCachedId != null) {
-            return sessionCache.promoteToFavorite(activeCachedId, favorites, titleOverride = title)
-        }
-        val pcm = if (fullSegment) {
-            val segPcm = synchronized(stateLock) {
-                if (slotCoord.activeSegmentId.isNotBlank()) {
-                    activeSeekBuffer.snapshotBytesForSegment(slotCoord.activeSegmentId)
+                val activeId = slotCoord.activeSegmentId
+                if (slotCoord.activeTrackSource == "cached" && activeId.isNotBlank()) {
+                    SaveFavoriteSource.PromoteCached(activeId)
+                } else if (fullSegment) {
+                    val currentPlayGen = genGuard.currentPlayback()
+                    val fgHandle = slotCoord.activeForegroundHandle
+                    val fgIncomplete = fgHandle != null &&
+                        fgHandle.segment.segmentId == activeId &&
+                        (!fgHandle.segment.isEof() || fgHandle.segment.isError() || fgHandle.segment.isCancelled())
+                    if (slotCoord.state == "generating" || slotCoord.state == "error" || fgIncomplete) {
+                        SaveFavoriteSource.Unavailable
+                    } else {
+                        val segPcm = activeSeekBuffer.snapshotCompleteBytesForSegment(
+                            playGen = currentPlayGen,
+                            currentPlayGen = currentPlayGen,
+                            segmentId = activeId,
+                        )
+                        if (segPcm.isNotEmpty()) SaveFavoriteSource.SavePcm(segPcm) else SaveFavoriteSource.Unavailable
+                    }
                 } else {
-                    ByteArray(0)
+                    val clip = rolling.snapshotLastSeconds(seconds.coerceIn(1, RollingStereoPcmBuffer.DEFAULT_SECONDS))
+                    if (clip.isNotEmpty()) SaveFavoriteSource.SavePcm(clip) else SaveFavoriteSource.Unavailable
                 }
             }
-            if (segPcm.isNotEmpty()) segPcm else rolling.snapshotLastSeconds(seconds)
-        } else {
-            rolling.snapshotLastSeconds(seconds)
         }
-        if (pcm.isEmpty()) return null
-        return runCatching {
-            favorites.saveFavorite(pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
-        }.getOrNull()
+        return when (source) {
+            is SaveFavoriteSource.PromoteCached ->
+                sessionCache.promoteToFavorite(source.cachedId, favorites, titleOverride = title)
+            is SaveFavoriteSource.SavePcm -> runCatching {
+                favorites.saveFavorite(source.pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
+            }.getOrNull()
+            SaveFavoriteSource.Unavailable -> null
+        }
     }
 
     fun listFavorites(): List<Map<String, Any?>> = favorites.listFavorites().map { it.toMap() }

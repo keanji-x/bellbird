@@ -1997,7 +1997,14 @@ class StreamingStartGateTest {
         assertEquals(null, parseMusicCapabilitiesJson("""{"capacity":3072}"""))
     }
 
-    private fun simulateAllNpuLongSongWithThermalDrift(windowCount: Int, earlyEosAtWin: Int? = null) {
+    private fun simulateRealAllNpuTileCadence(
+        windowCount: Int,
+        win0AudioMs: Long,
+        tileAudioMs: Long,
+        sliceReadMs: Long = 200L,
+        earlyEosAtWin: Int? = null,
+        thermalCliffAtWin: Int? = null,
+    ) {
         val totalFrames = 256 + (windowCount - 1) * 240
         val totalDurationMs = totalFrames * 40L
         val baseMs = 1_000L
@@ -2009,33 +2016,10 @@ class StreamingStartGateTest {
         )
         gate.onNpuActive(baseMs)
 
-        // Serial All-NPU timeline:
-        // - win 0: LM+DiT ~6,800 ms, then NPU vocoder decodes blocks unlocked by win 0.
-        // - win w >= 1: LM+DiT+Vocoder cycle drifts progressively from 10,500 ms -> 12,200 ms.
-        val blockAudioMs = mutableListOf<Long>()
-        val blockUnlockWin = mutableListOf<Int>()
-        val winEnds = IntArray(windowCount) { w -> minOf(256 + w * 240, totalFrames) }
-        val winFinal = IntArray(windowCount) { w ->
-            if (w == windowCount - 1) totalFrames else winEnds[w] - 8
-        }
-        var prevAudio = 0L
-        var bIdx = 0
-        while (prevAudio < totalDurationMs) {
-            val needFrames = 128 + bIdx * 96
-            val unlockWin = winFinal.indexOfFirst { it >= needFrames }
-            val isFinal = unlockWin < 0 || needFrames >= totalFrames
-            val audioAfter = if (isFinal) totalDurationMs else minOf(totalDurationMs, 4_160L + bIdx * 3_840L)
-            if (audioAfter > prevAudio) {
-                blockUnlockWin.add(if (unlockWin >= 0) unlockWin else windowCount - 1)
-                blockAudioMs.add(audioAfter)
-                prevAudio = audioAfter
-            }
-            bIdx++
-        }
-
         data class Arrival(val readyMs: Long, val audioMs: Long, val winIdx: Int)
         val arrivals = mutableListOf<Arrival>()
         var clockMs = baseMs
+        var deliveredMs = 0L
         var openTimeMs = -1L
         var openWinIdx = -1
         var openAudioMs = 0L
@@ -2043,54 +2027,95 @@ class StreamingStartGateTest {
 
         val effectiveLastWin = earlyEosAtWin ?: (windowCount - 1)
         for (w in 0..effectiveLastWin) {
-            val cycleMs = if (w == 0) {
-                6_800L
+            // Real All-NPU cycle: LM + DiT silent gap (~7.0–8.5 s), then NPU vocoder tile burst
+            // (~3.2–3.8 s) emitting 460 ms (v5 46-STFT) or 620 ms (v6/v7 62-STFT) tiles.
+            val frac = w.toDouble() / (windowCount - 1).coerceAtLeast(1)
+            val baseCycleMs = if (w == 0) {
+                10_400L
             } else {
-                val frac = w.toDouble() / (windowCount - 1).coerceAtLeast(1)
                 (10_500.0 + frac * (12_200.0 - 10_500.0)).toLong()
             }
-            val winBlocks = blockUnlockWin.indices.filter { blockUnlockWin[it] == w }
-            val vocPerBlockMs = if (winBlocks.isEmpty()) 0L else 1_200L
-            val npuBeforeVocMs = (cycleMs - vocPerBlockMs * winBlocks.size).coerceAtLeast(1_000L)
-            clockMs += npuBeforeVocMs
-            for ((idxInWin, bi) in winBlocks.withIndex()) {
-                val rStart = clockMs
-                clockMs += vocPerBlockMs
-                val audioNow = blockAudioMs[bi]
-                val isEof = (earlyEosAtWin == null && bi == blockAudioMs.lastIndex) ||
-                    (earlyEosAtWin == w && idxInWin == winBlocks.lastIndex)
-                arrivals.add(Arrival(clockMs, audioNow, w))
-                if (gate.onReadResult(rStart, clockMs, audioNow, eof = isEof, npuReleased = isEof)) {
-                    openCount++
-                    openTimeMs = clockMs
-                    openWinIdx = w
-                    openAudioMs = audioNow
+            val cycleMs = if (thermalCliffAtWin != null && w >= thermalCliffAtWin) {
+                baseCycleMs + 3_500L
+            } else {
+                baseCycleMs
+            }
+            val isFinalWin = (w == effectiveLastWin)
+            val targetWinAudioMs = when {
+                isFinalWin && earlyEosAtWin == null -> totalDurationMs
+                w == 0 -> minOf(totalDurationMs, win0AudioMs)
+                else -> minOf(totalDurationMs, win0AudioMs + w.toLong() * 9_600L)
+            }
+            val winDeltaMs = (targetWinAudioMs - deliveredMs).coerceAtLeast(0L)
+            val tileCount = ((winDeltaMs + tileAudioMs - 1L) / tileAudioMs).toInt().coerceAtLeast(1)
+            val totalDecMs = if (w == 0) 1_900L else 3_400L
+            val lmDitGapMs = (cycleMs - totalDecMs).coerceAtLeast(2_000L)
+            clockMs += lmDitGapMs
+
+            val perTileMs = (totalDecMs / tileCount).coerceAtLeast(50L)
+            for (t in 0 until tileCount) {
+                val tileStartMs = clockMs
+                clockMs += perTileMs
+                val tileEndAudio = if (t == tileCount - 1) {
+                    targetWinAudioMs
+                } else {
+                    minOf(targetWinAudioMs, deliveredMs + tileAudioMs)
                 }
+                var cursor = deliveredMs
+                var firstSlice = true
+                while (cursor < tileEndAudio) {
+                    val nextCursor = minOf(tileEndAudio, cursor + sliceReadMs)
+                    val isEof = isFinalWin && t == tileCount - 1 && nextCursor >= tileEndAudio
+                    val rStart = if (firstSlice) tileStartMs else clockMs
+                    firstSlice = false
+                    arrivals.add(Arrival(clockMs, nextCursor, w))
+                    if (gate.onReadResult(rStart, clockMs, nextCursor, eof = isEof, npuReleased = isEof)) {
+                        openCount++
+                        openTimeMs = clockMs
+                        openWinIdx = w
+                        openAudioMs = nextCursor
+                    }
+                    cursor = nextCursor
+                }
+                deliveredMs = tileEndAudio
             }
         }
 
         assertEquals("gate must open strictly once", 1, openCount)
         assertTrue("All-NPU multi-window must never open on win 0 (got win $openWinIdx)", openWinIdx >= 1)
-        if (earlyEosAtWin == null) {
-            assertTrue("expected mid-song open (win 2..5) for $windowCount windows, got win $openWinIdx", openWinIdx in 2..5)
+        if (earlyEosAtWin == null && thermalCliffAtWin == null && windowCount >= 10) {
+            assertTrue(
+                "expected mid-song open (win 2..5) for $windowCount windows (win0=${win0AudioMs}ms, tile=${tileAudioMs}ms), got win $openWinIdx",
+                openWinIdx in 2..5,
+            )
         }
-        // Verify ZERO underrun from openTimeMs all the way to EOF.
-        for (a in arrivals) {
+        // Verify ZERO underrun at every single tile/slice arrival from openTimeMs to EOF.
+        for (idx in arrivals.indices) {
+            val a = arrivals[idx]
             if (a.readyMs <= openTimeMs) continue
             val consumedAtArrival = a.readyMs - openTimeMs
-            val idx = arrivals.indexOf(a)
             val bufferedBeforeArrival = if (idx > 0) arrivals[idx - 1].audioMs else openAudioMs
             assertTrue(
-                "underrun at win=${a.winIdx} ready=${a.readyMs}ms: consumed=${consumedAtArrival}ms > buffered=${bufferedBeforeArrival}ms",
+                "underrun at win=${a.winIdx} ready=${a.readyMs}ms (win0=${win0AudioMs}, tile=${tileAudioMs}): consumed=${consumedAtArrival}ms > buffered=${bufferedBeforeArrival}ms",
                 consumedAtArrival <= bufferedBeforeArrival,
             )
         }
     }
 
     @Test
-    fun allNpuTenAndElevenWindowSongsOpenMidSongWithZeroUnderrunAndHandleEarlyEos() {
-        simulateAllNpuLongSongWithThermalDrift(windowCount = 10) // 96.64s (2416f)
-        simulateAllNpuLongSongWithThermalDrift(windowCount = 11) // 106.24s (2656f)
-        simulateAllNpuLongSongWithThermalDrift(windowCount = 10, earlyEosAtWin = 1)
+    fun allNpuRealV5AndV6TileCadencesOpenMidSongWithZeroUnderrun() {
+        // Real ace-v5 tile cadence: win 0 = 423 STFT frames (~4,187 ms), 46-STFT = 460 ms/tile.
+        simulateRealAllNpuTileCadence(windowCount = 3, win0AudioMs = 4_187L, tileAudioMs = 460L)
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 4_187L, tileAudioMs = 460L)
+        simulateRealAllNpuTileCadence(windowCount = 11, win0AudioMs = 4_187L, tileAudioMs = 460L)
+
+        // Real ace-v6/v7 micro-kernel tile cadence: win 0 = 381 STFT frames (~3,767 ms < 4,000 ms), 62-STFT = 620 ms/tile.
+        simulateRealAllNpuTileCadence(windowCount = 3, win0AudioMs = 3_767L, tileAudioMs = 620L)
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L)
+        simulateRealAllNpuTileCadence(windowCount = 11, win0AudioMs = 3_767L, tileAudioMs = 620L)
+
+        // Early EOS while still buffering and sudden mid-song thermal cliff on win 2.
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L, earlyEosAtWin = 1)
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L, thermalCliffAtWin = 2)
     }
 }
