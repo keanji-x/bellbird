@@ -11,6 +11,68 @@ import 'dart:math';
 import '../../../core/platform/models/music_playback_state.dart';
 import 'music_radio_policy.dart';
 
+/// High-level thermal & inventory directive produced by [EndlessRadioScheduler.evaluateRunway].
+enum RunwayThermalDirective {
+  normal,
+  rechargeLocal,
+  pauseCooldown,
+  sleepCool,
+}
+
+/// Deterministic safe/forecast runway & cache-headroom snapshot for a station.
+class RadioRunwaySnapshot {
+  const RadioRunwaySnapshot({
+    required this.safeRunwayMs,
+    required this.forecastRunwayMs,
+    required this.interludeCount,
+    this.effectiveRtf = 1.25,
+    this.thermalLevel = 'normal',
+    this.cacheTrackCount = 0,
+    this.cacheBytes = 0,
+    this.maxCacheTracks = EndlessRadioScheduler.defaultMaxCacheTracks,
+    this.maxCacheBytes = EndlessRadioScheduler.defaultMaxCacheBytes,
+  });
+
+  final int safeRunwayMs;
+  final int forecastRunwayMs;
+  final int interludeCount;
+  final double effectiveRtf;
+  final String thermalLevel;
+  final int cacheTrackCount;
+  final int cacheBytes;
+  final int maxCacheTracks;
+  final int maxCacheBytes;
+
+  bool hasCacheHeadroomFor(int estimatedBytes) =>
+      cacheTrackCount < maxCacheTracks &&
+      cacheBytes + (estimatedBytes > 0 ? estimatedBytes : 0) <= maxCacheBytes;
+
+  /// Under tight global cache pressure (`>= 75%` of 24-track / 140 MiB cap),
+  /// prioritize keeping 1 reusable interlude per station rather than expanding.
+  int get recommendedInterludeTarget {
+    final tightTracks = cacheTrackCount * 4 >= maxCacheTracks * 3;
+    final tightBytes = cacheBytes * 4 >= maxCacheBytes * 3;
+    return (tightTracks || tightBytes) ? 1 : 4;
+  }
+}
+
+/// Immutable runway-aware scheduling decision emitted by [EndlessRadioScheduler.evaluateRunway].
+class RadioRunwayDecision {
+  const RadioRunwayDecision({
+    required this.directive,
+    required this.slot,
+    required this.shouldBuildInterlude,
+    required this.shouldSleepNpu,
+    required this.snapshot,
+  });
+
+  final RunwayThermalDirective directive;
+  final ScheduledRadioSlot? slot;
+  final bool shouldBuildInterlude;
+  final bool shouldSleepNpu;
+  final RadioRunwaySnapshot snapshot;
+}
+
 /// Origin tier of a scheduled radio slot.
 enum RadioSlotSource {
   fresh,
@@ -498,8 +560,26 @@ class EndlessRadioScheduler {
       thermalLevel: ctx.thermalLevel,
       excludedTrackIds: excludedTrackIds,
     );
-    if (candidates.isEmpty) return null;
-    return _pickWeighted(candidates, ctx, isGapFill: false);
+    if (candidates.isNotEmpty) {
+      return _pickWeighted(candidates, ctx, isGapFill: false);
+    }
+    // Under critical thermal, allow vocal stations to fall back to same-station
+    // local instrumentals so pickInstantLocalSlot stays 100% aligned with
+    // hasEligibleLocalForThermal / pausedWaitingCooldown.
+    if (!allowsAutoPrebufferForThermal(ctx.thermalLevel) && ctx.wantVocal) {
+      final interludes = filterEligibleCandidates(
+        catalog: catalog,
+        presetId: ctx.presetId,
+        wantVocal: false,
+        recentCanonicalIds: ctx.recentCanonicalIds,
+        thermalLevel: ctx.thermalLevel,
+        excludedTrackIds: excludedTrackIds,
+      );
+      if (interludes.isNotEmpty) {
+        return _pickWeighted(interludes, ctx, isGapFill: false);
+      }
+    }
+    return null;
   }
 
   /// Main scheduling entry point deciding the next radio slot.
@@ -569,6 +649,297 @@ class EndlessRadioScheduler {
       rollingContinuation &&
       allowsAutoPrebufferForThermal(thermalLevel) &&
       state != MusicPlaybackState.error;
+
+  static const int defaultTransitionOverlapMs = 2000;
+  static const int defaultVoiceSwitchPrefillMs = 1500;
+  static const int lowRunwayWatermarkMs = 45000;
+  static const int expandInterludeRunwayMs = 120000;
+  static const int fullBankRunwayMs = 180000;
+  static const int wakeRunwayMs = 110000;
+  static const double highRtfThreshold = 1.32;
+  static const double maxSafeRtf = 100.0;
+  static const int estimatedInterludeWavBytes = 5800000;
+  static const int defaultMaxCacheTracks = 24;
+  static const int defaultMaxCacheBytes = 140 * 1024 * 1024;
+
+  /// Single-transition overhead (ms): `2F` crossfade/breathing gap margin plus
+  /// optional `H` voice-switch Prefill cost.
+  static int computeTransitionOverheadMs({
+    bool voiceSwitch = false,
+    int overlapMarginMs = defaultTransitionOverlapMs,
+    int prefillOverheadMs = defaultVoiceSwitchPrefillMs,
+  }) =>
+      (overlapMarginMs > 0 ? overlapMarginMs : 0) +
+      (voiceSwitch && prefillOverheadMs > 0 ? prefillOverheadMs : 0);
+
+  /// Full-cycle net runway surplus (ms) per `Vocal + Cached Interlude` cycle,
+  /// deducting both transitions (`2 * overlapMarginMs`) plus `H` Prefill when
+  /// [voiceSwitch] is true. Inputs are clamped so negative durations or huge
+  /// finite RTFs cannot fabricate positive surplus or overflow `.round()`.
+  static int computeInterludeNetSurplusMs({
+    required int vocalDurationMs,
+    required int interludeDurationMs,
+    required double rtf,
+    bool voiceSwitch = true,
+  }) {
+    final vocalMs = vocalDurationMs > 0 ? vocalDurationMs : 0;
+    final interludeMs = interludeDurationMs > 0 ? interludeDurationMs : 0;
+    final safeRtf = (rtf.isFinite && rtf >= 0.1)
+        ? min(rtf, maxSafeRtf)
+        : 1.25;
+    final cycleOverhead =
+        defaultTransitionOverlapMs * 2 +
+        (voiceSwitch ? defaultVoiceSwitchPrefillMs : 0);
+    return (interludeMs - (safeRtf - 1.0) * vocalMs - cycleOverhead).round();
+  }
+
+  /// Pure deterministic check (zero RNG) for whether any eligible local track
+  /// exists to sustain playback under [thermalLevel] for [presetId].
+  static bool hasEligibleLocalForThermal({
+    required List<RadioCatalogTrack> catalog,
+    required String presetId,
+    required bool wantVocal,
+    required List<String> recentCanonicalIds,
+    required String thermalLevel,
+    Set<String> excludedTrackIds = const {},
+  }) {
+    if (filterEligibleCandidates(
+      catalog: catalog,
+      presetId: presetId,
+      wantVocal: wantVocal,
+      recentCanonicalIds: recentCanonicalIds,
+      thermalLevel: thermalLevel,
+      excludedTrackIds: excludedTrackIds,
+    ).isNotEmpty) {
+      return true;
+    }
+    if (!wantVocal) return false;
+    return filterEligibleCandidates(
+      catalog: catalog,
+      presetId: presetId,
+      wantVocal: false,
+      recentCanonicalIds: recentCanonicalIds,
+      thermalLevel: thermalLevel,
+      excludedTrackIds: excludedTrackIds,
+    ).isNotEmpty;
+  }
+
+  /// Computes deterministic `R_safe` (confirmed playable local runway) and
+  /// `R_forecast` (including in-flight decoded audio) for [presetId].
+  static RadioRunwaySnapshot computeRunway({
+    required List<RadioCatalogTrack> catalog,
+    required String presetId,
+    required int remainingCurrentMs,
+    required int queuedLocalDurationMs,
+    int inFlightBufferedAudioMs = 0,
+    bool hasPendingTransition = false,
+    bool voiceSwitch = false,
+    double effectiveRtf = 1.25,
+    String thermalLevel = 'normal',
+    int cacheTrackCount = 0,
+    int cacheBytes = 0,
+    int maxCacheTracks = defaultMaxCacheTracks,
+    int maxCacheBytes = defaultMaxCacheBytes,
+  }) {
+    final rem = remainingCurrentMs > 0 ? remainingCurrentMs : 0;
+    final queued = queuedLocalDurationMs > 0 ? queuedLocalDurationMs : 0;
+    final inFlight = inFlightBufferedAudioMs > 0 ? inFlightBufferedAudioMs : 0;
+    final overhead = (hasPendingTransition || queued > 0)
+        ? computeTransitionOverheadMs(voiceSwitch: voiceSwitch)
+        : 0;
+    final safeMs = max(0, rem + queued - overhead);
+    final interludes = stationPool(
+      catalog: catalog,
+      presetId: presetId,
+      wantVocal: false,
+    ).length;
+    return RadioRunwaySnapshot(
+      safeRunwayMs: safeMs,
+      forecastRunwayMs: safeMs + inFlight,
+      interludeCount: interludes,
+      effectiveRtf: (effectiveRtf.isFinite && effectiveRtf >= 0.1)
+          ? min(effectiveRtf, maxSafeRtf)
+          : 1.25,
+      thermalLevel: thermalLevel,
+      cacheTrackCount: cacheTrackCount > 0 ? cacheTrackCount : 0,
+      cacheBytes: cacheBytes > 0 ? cacheBytes : 0,
+      maxCacheTracks: maxCacheTracks > 0 ? maxCacheTracks : defaultMaxCacheTracks,
+      maxCacheBytes: maxCacheBytes > 0 ? maxCacheBytes : defaultMaxCacheBytes,
+    );
+  }
+
+  /// Safe-inventory runway scheduler decision balancing fresh creation, local
+  /// interlude rotation, cache budget (`24` tracks / `140 MiB`), NPU sleep
+  /// hysteresis (`>= 180s` sleep, `< 110s` wake), and honest `pauseCooldown`
+  /// when `critical` thermal hits a station with zero local assets.
+  RadioRunwayDecision evaluateRunway({
+    required RadioSchedulerContext ctx,
+    required List<RadioCatalogTrack> catalog,
+    required RadioRunwaySnapshot runway,
+    bool npuCurrentlySleeping = false,
+    Set<String> excludedTrackIds = const {},
+  }) {
+    final primaryCandidates = filterEligibleCandidates(
+      catalog: catalog,
+      presetId: ctx.presetId,
+      wantVocal: ctx.wantVocal,
+      recentCanonicalIds: ctx.recentCanonicalIds,
+      thermalLevel: ctx.thermalLevel,
+      excludedTrackIds: excludedTrackIds,
+    );
+    final interludeCandidates = ctx.wantVocal
+        ? filterEligibleCandidates(
+            catalog: catalog,
+            presetId: ctx.presetId,
+            wantVocal: false,
+            recentCanonicalIds: ctx.recentCanonicalIds,
+            thermalLevel: ctx.thermalLevel,
+            excludedTrackIds: excludedTrackIds,
+          )
+        : primaryCandidates;
+    final anyLocalCandidates = interludeCandidates.isNotEmpty
+        ? interludeCandidates
+        : primaryCandidates;
+
+    // 1. Critical thermal: never run NPU. Replay locally if possible, else
+    // surface honest Fail-Fast pauseCooldown (zero silent stall).
+    if (!allowsAutoPrebufferForThermal(ctx.thermalLevel)) {
+      if (anyLocalCandidates.isEmpty) {
+        return RadioRunwayDecision(
+          directive: RunwayThermalDirective.pauseCooldown,
+          slot: null,
+          shouldBuildInterlude: false,
+          shouldSleepNpu: true,
+          snapshot: runway,
+        );
+      }
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.rechargeLocal,
+        slot: _pickWeighted(anyLocalCandidates, ctx, isGapFill: false),
+        shouldBuildInterlude: false,
+        shouldSleepNpu: true,
+        snapshot: runway,
+      );
+    }
+
+    // 2. Rolling continuation stays pure when thermal allows NPU.
+    if (ctx.rollingContinuation) {
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.normal,
+        slot: const ScheduledRadioSlot.fresh(),
+        shouldBuildInterlude: false,
+        shouldSleepNpu: false,
+        snapshot: runway,
+      );
+    }
+
+    final isSevere = ctx.thermalLevel == 'severe';
+    final canBuildInterlude =
+        !isSevere && runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
+
+    // 3. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
+    final shouldSleep =
+        runway.safeRunwayMs >= fullBankRunwayMs ||
+        (npuCurrentlySleeping && runway.safeRunwayMs >= wakeRunwayMs);
+    if (shouldSleep && anyLocalCandidates.isNotEmpty && !ctx.forceFreshIntent) {
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.sleepCool,
+        slot: _pickWeighted(anyLocalCandidates, ctx, isGapFill: false),
+        shouldBuildInterlude: false,
+        shouldSleepNpu: true,
+        snapshot: runway,
+      );
+    }
+
+    // 4. Severe thermal with ANY eligible local track (even if interludeCount==0)
+    // ALWAYS recharges locally before bootstrapping new NPU interludes.
+    if (isSevere && anyLocalCandidates.isNotEmpty && !ctx.forceFreshIntent) {
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.rechargeLocal,
+        slot: _pickWeighted(anyLocalCandidates, ctx, isGapFill: false),
+        shouldBuildInterlude: false,
+        // Severe instrumental replay always sleeps NPU regardless of low watermark;
+        // only vocal mode below low watermark may overlap background vocal production.
+        shouldSleepNpu:
+            !ctx.wantVocal || runway.safeRunwayMs >= lowRunwayWatermarkMs,
+        snapshot: runway,
+      );
+    }
+
+    // 5. Cold/thin station (non-severe): build 1 reusable interlude first.
+    if (runway.interludeCount == 0 && !ctx.forceFreshIntent) {
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.normal,
+        slot: const ScheduledRadioSlot.fresh(),
+        shouldBuildInterlude: canBuildInterlude,
+        shouldSleepNpu: false,
+        snapshot: runway,
+      );
+    }
+
+    // 6. Low runway (for vocal runway mode) or hot RTF: recharge via 0% NPU
+    // local track while honoring maxReplayStreak so fresh generation never starves.
+    final needsRecharge =
+        (ctx.wantVocal && runway.safeRunwayMs < lowRunwayWatermarkMs) ||
+        runway.effectiveRtf > highRtfThreshold;
+    if (needsRecharge &&
+        ctx.consecutiveReplayCount < maxReplayStreak &&
+        anyLocalCandidates.isNotEmpty &&
+        !ctx.forceFreshIntent) {
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.rechargeLocal,
+        slot: _pickWeighted(anyLocalCandidates, ctx, isGapFill: false),
+        shouldBuildInterlude: false,
+        // Pure instrumental high-RTF recharge rests NPU; vocal recharge overlaps
+        // background fresh vocal generation during the short local interlude.
+        shouldSleepNpu: !ctx.wantVocal,
+        snapshot: runway,
+      );
+    }
+
+    // 7. Steady-state: alternate fresh vocal with cached local interlude, and
+    // expand interlude pool only when safe runway & cache headroom are healthy.
+    final expandInterlude =
+        ctx.thermalLevel == 'normal' &&
+        runway.safeRunwayMs >= expandInterludeRunwayMs &&
+        runway.interludeCount < runway.recommendedInterludeTarget &&
+        runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
+
+    if (ctx.wantVocal) {
+      if (!ctx.forceFreshIntent &&
+          ctx.consecutiveFreshCount >= 1 &&
+          interludeCandidates.isNotEmpty) {
+        return RadioRunwayDecision(
+          directive: RunwayThermalDirective.normal,
+          slot: _pickWeighted(interludeCandidates, ctx, isGapFill: false),
+          shouldBuildInterlude: expandInterlude,
+          shouldSleepNpu: false,
+          snapshot: runway,
+        );
+      }
+      return RadioRunwayDecision(
+        directive: RunwayThermalDirective.normal,
+        slot: const ScheduledRadioSlot.fresh(),
+        shouldBuildInterlude: expandInterlude,
+        shouldSleepNpu: false,
+        snapshot: runway,
+      );
+    }
+
+    final slot = scheduleNext(
+      ctx: ctx,
+      catalog: catalog,
+      excludedTrackIds: excludedTrackIds,
+    );
+    return RadioRunwayDecision(
+      directive: RunwayThermalDirective.normal,
+      slot: slot,
+      shouldBuildInterlude: expandInterlude,
+      // When instrumental H-EARS intentionally picks a local replay turn, rest NPU.
+      shouldSleepNpu: slot.source != RadioSlotSource.fresh,
+      snapshot: runway,
+    );
+  }
 
   /// Pure policy guard: never allocate a new Fresh prebuffer when one is
   /// already buffered or in flight (including from the current event snapshot).
@@ -701,14 +1072,16 @@ class ReplaySlotState {
   }
 
   void beginLoading(RadioCatalogTrack track) {
+    ready = false;
     loading = true;
     trackId = track.id;
     source = track.source.wireName;
   }
 
   void cancelLoadingIfMatch(String id) {
+    if (trackId != id) return;
     loading = false;
-    if (trackId == id && !ready) {
+    if (!ready) {
       trackId = null;
       source = null;
     }

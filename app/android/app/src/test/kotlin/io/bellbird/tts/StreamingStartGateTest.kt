@@ -1585,8 +1585,13 @@ class StreamingStartGateTest {
         tailPairMs: Long,
         availByWin: IntArray = intArrayOf(248, 488, 704),
         skipFrames: Int = 0,
+        tailT: Int = 64,
+        tailStride: Int = 46,
+        sequentialWinLmDitMs: Long = 0L,
+        streamStartMs: Long = 1_000L,
     ): List<AceV5TileEvent> {
         require(availByWin.size == winNpuEndMs.size)
+        val tailHalo = (tailT - tailStride) / 2
         val haloLatents = 14 // pre_halo(2) + front_halo(5) + ceil(tail_halo(9)/4)(3) + 4
         val baseLat = if (skipFrames > 0) (skipFrames - haloLatents).coerceAtLeast(0) else 0
         val baseStft = baseLat * 4
@@ -1597,11 +1602,16 @@ class StreamingStartGateTest {
         var tailNext = baseStft; var tailDone = false
         var emittedStft = 0
         var cumTiles = 0
+        var npuClockMs = streamStartMs
 
         for (wIdx in availByWin.indices) {
             val avail = availByWin[wIdx]
             val isFin = (wIdx == availByWin.lastIndex)
-            var t = winNpuEndMs[wIdx]
+            var t = if (sequentialWinLmDitMs > 0L) {
+                npuClockMs + sequentialWinLmDitMs
+            } else {
+                winNpuEndMs[wIdx]
+            }
             while (!preDone && preNext < avail) {
                 if (!isFin && preNext + 128 > avail) break
                 t += preMs
@@ -1617,21 +1627,22 @@ class StreamingStartGateTest {
                     frontValid = (frontNext + localLatHi) * 4
                     if (isFrontLast) frontDone = true else frontNext += 54
                     while (!tailDone && tailNext < frontValid) {
-                        if (!frontDone && tailNext + 64 > frontValid) break
+                        if (!frontDone && tailNext + tailT > frontValid) break
                         t += tailPairMs
-                        val isTailLast = frontDone && tailNext + 64 >= frontValid
-                        val localTLo = if (tailNext == baseStft) 0 else 9
-                        val localTHi = if (isTailLast) frontValid - tailNext else 55
+                        val isTailLast = frontDone && tailNext + tailT >= frontValid
+                        val localTLo = if (tailNext == baseStft) 0 else tailHalo
+                        val localTHi = if (isTailLast) frontValid - tailNext else tailT - tailHalo
                         emittedStft += (localTHi - localTLo)
                         val decodedSamples = emittedStft.toLong() * 480L * 2L - (if (isTailLast) 0L else 4096L)
                         val emittedSamples = (decodedSamples - skipSamples).coerceAtLeast(0L)
                         val audioMs = emittedSamples / 96L // 48 kHz * 2 ch = 96 samples/ms
                         cumTiles++
                         events.add(AceV5TileEvent(wIdx, cumTiles, t, audioMs, isTailLast))
-                        if (isTailLast) tailDone = true else tailNext += 46
+                        if (isTailLast) tailDone = true else tailNext += tailStride
                     }
                 }
             }
+            npuClockMs = t
         }
         return events
     }
@@ -1644,12 +1655,16 @@ class StreamingStartGateTest {
         npuActiveMs: Long = 1_000L,
         estimatedDurationMs: Long = 28_160L,
         hasRollingReference: Boolean = false,
+        singleWindowMaxMs: Long = 30_720L,
+        usesNpuDecoder: Boolean = false,
     ): Pair<Long, Long> {
         val gate = StreamingStartGate(
             estimatedDurationMs = estimatedDurationMs,
+            singleWindowMaxMs = singleWindowMaxMs,
             hasRollingReference = hasRollingReference,
             streamStartMs = streamStartMs,
             autoDetectChunk256 = autoDetect,
+            usesNpuDecoder = usesNpuDecoder,
         )
         gate.onNpuActive(npuActiveMs)
         if (explicitFalse) {
@@ -2117,5 +2132,68 @@ class StreamingStartGateTest {
         // Early EOS while still buffering and sudden mid-song thermal cliff on win 2.
         simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L, earlyEosAtWin = 1)
         simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L, thermalCliffAtWin = 2)
+    }
+
+    @Test
+    fun allNpuExactPhysicalGeometryReplayCovers2_3_6_10_11WindowsColdAndHot() {
+        // Exact NpuAceDecoder physical tile geometry (pre=128/124, front=64/54,
+        // tail=64/46 for ace-v5 and tail=80/62 for ace-v6/v7 micro-kernel) across
+        // all 5 product window counts (2, 3, 6, 10, 11) under BOTH cold and 41C hot profiles.
+        val windowCounts = listOf(2, 3, 6, 10, 11)
+        data class Profile(val label: String, val tailT: Int, val tailStride: Int, val winLmDitMs: Long, val preMs: Long, val frontMs: Long, val tailMs: Long)
+        val profiles = listOf(
+            Profile("v6_cold", tailT = 80, tailStride = 62, winLmDitMs = 7_600L, preMs = 120L, frontMs = 240L, tailMs = 95L),
+            Profile("v6_hot", tailT = 80, tailStride = 62, winLmDitMs = 9_100L, preMs = 150L, frontMs = 310L, tailMs = 120L),
+            Profile("v5_cold", tailT = 64, tailStride = 46, winLmDitMs = 7_800L, preMs = 130L, frontMs = 260L, tailMs = 90L),
+            Profile("v5_hot", tailT = 64, tailStride = 46, winLmDitMs = 9_200L, preMs = 160L, frontMs = 340L, tailMs = 110L),
+        )
+
+        val openLatency = mutableMapOf<Pair<String, Int>, Long>()
+        for (p in profiles) {
+            for (w in windowCounts) {
+                val totalFrames = 256 + (w - 1) * 240
+                val availByWin = IntArray(w) { idx ->
+                    if (idx == w - 1) totalFrames else 248 + idx * 240
+                }
+                val streamStartMs = 1_000L
+                val events = buildRealAceV5TileArrivals(
+                    winNpuEndMs = LongArray(w),
+                    preMs = p.preMs,
+                    frontPairMs = p.frontMs,
+                    tailPairMs = p.tailMs,
+                    availByWin = availByWin,
+                    tailT = p.tailT,
+                    tailStride = p.tailStride,
+                    sequentialWinLmDitMs = p.winLmDitMs,
+                    streamStartMs = streamStartMs,
+                )
+                // Cross-check exact physical geometry on ace-v5 win 0 (4,187ms) & win 1 (12,927ms).
+                if (p.tailT == 64 && w >= 3) {
+                    assertEquals(4_187L, events.last { it.windowIdx == 0 }.audioMs)
+                    assertEquals(12_927L, events.last { it.windowIdx == 1 }.audioMs)
+                }
+                val (openTimeMs, _) = replayAceV5With200msReads(
+                    events = events,
+                    explicitFalse = true,
+                    streamStartMs = streamStartMs,
+                    npuActiveMs = streamStartMs,
+                    estimatedDurationMs = totalFrames * 40L,
+                    singleWindowMaxMs = 115_840L,
+                    usesNpuDecoder = true,
+                )
+                val openWin = events.first { it.readyMs >= openTimeMs }.windowIdx
+                assertTrue("${p.label} w=$w must never open on win 0 (got $openWin)", openWin >= 1)
+                val latency = openTimeMs - streamStartMs
+                assertTrue("${p.label} w=$w honest open latency must exceed 16s (got ${latency}ms)", latency > 16_000L)
+                openLatency[p.label to w] = latency
+            }
+        }
+        // Verify hot latency >= cold latency for every window count and monotonic growth into 10/11-win songs.
+        for (w in windowCounts) {
+            assertTrue(openLatency["v6_hot" to w]!! >= openLatency["v6_cold" to w]!!)
+            assertTrue(openLatency["v5_hot" to w]!! >= openLatency["v5_cold" to w]!!)
+        }
+        assertTrue(openLatency["v6_cold" to 10]!! >= openLatency["v6_cold" to 6]!!)
+        assertTrue(openLatency["v6_hot" to 11]!! >= openLatency["v6_hot" to 3]!!)
     }
 }
