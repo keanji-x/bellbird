@@ -637,10 +637,12 @@ impl NpuDecoderMeta {
                 )));
             }
             let core_hi_0 = tail.strips[0].out_hi / freq_scale;
+            // Require strictly unclipped interior halo (`1 <= b4_halo < core_hi_0`) so
+            // saturated halos cannot collapse interior strips onto repeated `[0, b4_freq_bins)` ranges.
             let b4_halo = tail.strips[0]
                 .b4_hi
                 .checked_sub(core_hi_0)
-                .filter(|&h| h >= 1 && h < tail.b4_freq_bins)
+                .filter(|&h| h >= 1 && h < core_hi_0)
                 .ok_or_else(|| {
                     invalid(format!(
                         "invalid npu_decoder micro_kernel b4_halo from strip[0].b4_hi={} core_hi_0={core_hi_0} (b4_freq_bins={})",
@@ -1930,6 +1932,15 @@ mod tests {
             ),
             // Bad strip[0] b4_hi yielding b4_halo == 0 MUST be rejected.
             full.replace(r#""b4_lo": 0, "b4_hi": 11"#, r#""b4_lo": 0, "b4_hi": 8"#),
+            // Saturated halo (b4_halo >= core_hi_0 collapsing all strips to [0, 128)) MUST be rejected.
+            {
+                let mut v: serde_json::Value = serde_json::from_str(&full).unwrap();
+                for s in v["ace_bundle"]["npu_decoder"]["tail"]["strips"].as_array_mut().unwrap() {
+                    s["b4_lo"] = serde_json::json!(0);
+                    s["b4_hi"] = serde_json::json!(128);
+                }
+                v.to_string()
+            },
             full.replace(r#""name": "a5_in""#, r#""name": "x""#),
             full.replace(r#""name": "b5_in""#, r#""name": "a5_in""#),
             full.replace(r#""row": 1, "offset": 0, "len": 14"#, r#""row": 2, "offset": 0, "len": 14"#),
