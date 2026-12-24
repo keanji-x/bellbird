@@ -797,7 +797,7 @@ pub(crate) trait MusicRunner: Send + Sync {
     }
 }
 
-#[cfg(any(feature = "ace", test))]
+#[cfg(feature = "ace")]
 fn params_to_ace_request(params: &MusicRequestParams) -> Result<voice_ace::MusicRequest, TtsError> {
     let mut sample_params = voice_ace::music::SampleParams::default();
     if let Some(t) = params.temperature {
@@ -839,10 +839,10 @@ fn params_to_ace_request(params: &MusicRequestParams) -> Result<voice_ace::Music
     })
 }
 
-#[cfg(any(feature = "ace", test))]
+#[cfg(feature = "ace")]
 pub(crate) struct AceRunnerAdapter(pub(crate) Arc<dyn voice_ace::AceMusicRunner>);
 
-#[cfg(any(feature = "ace", test))]
+#[cfg(feature = "ace")]
 impl MusicRunner for AceRunnerAdapter {
     fn run_streaming(
         &self,
