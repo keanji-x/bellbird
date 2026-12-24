@@ -141,9 +141,7 @@ class FmStation {
 
   String get formattedFrequency => frequencyMhz.toStringAsFixed(1);
 
-  MorandiPalette get palette =>
-      MorandiPalette.orderedFallbacks[paletteIndex.abs() %
-          MorandiPalette.orderedFallbacks.length];
+  MorandiPalette get palette => MorandiPalette.byIndex(paletteIndex);
 
   String displayName(AppStrings s) {
     final override = customName?.trim();
@@ -190,7 +188,7 @@ class FmStation {
       bpm: 102,
       keyscale: 'G major',
       timesignature: '4',
-      paletteIndex: 3, // oatKhaki
+      paletteIndex: 3, // oatKhaki (light aluminum)
     ),
     FmStation(
       id: 'focus_ambient',
@@ -200,7 +198,7 @@ class FmStation {
       bpm: 72,
       keyscale: 'D minor',
       timesignature: '4',
-      paletteIndex: 2, // sageAsh
+      paletteIndex: 6, // celadonPorcelain (light ceramic)
     ),
     FmStation(
       id: 'city_pop',
@@ -232,7 +230,7 @@ class FmStation {
       timesignature: '4',
       defaultLyrics:
           '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door',
-      paletteIndex: 0, // dustyRose
+      paletteIndex: 5, // terracotta
     ),
   ];
 
@@ -307,7 +305,7 @@ class FmStation {
         : (fallback?.bpm ?? 90);
     final rawPal = map['paletteIndex'];
     final paletteIndex = rawPal is num && rawPal.isFinite
-        ? rawPal.toInt().abs() % MorandiPalette.orderedFallbacks.length
+        ? rawPal.toInt().abs() % MorandiPalette.allPalettes.length
         : (fallback?.paletteIndex ?? 1);
     final customName = (map['customName'] as String?)?.trim();
     if (!isBuiltIn && (customName == null || customName.isEmpty)) return null;

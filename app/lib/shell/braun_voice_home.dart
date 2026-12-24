@@ -484,12 +484,15 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     required MorandiPalette pal,
     required Widget Function(bool compact, double maxHeight) body,
   }) {
+    final overlayIconBrightness =
+        pal.isLight ? Brightness.dark : Brightness.light;
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: const SystemUiOverlayStyle(
+      value: SystemUiOverlayStyle(
         statusBarColor: Colors.transparent,
-        statusBarIconBrightness: Brightness.light,
+        statusBarBrightness: pal.isLight ? Brightness.light : Brightness.dark,
+        statusBarIconBrightness: overlayIconBrightness,
         systemNavigationBarColor: Colors.transparent,
-        systemNavigationBarIconBrightness: Brightness.light,
+        systemNavigationBarIconBrightness: overlayIconBrightness,
       ),
       child: Scaffold(
         resizeToAvoidBottomInset: false,

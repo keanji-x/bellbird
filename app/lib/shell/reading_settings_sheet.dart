@@ -278,7 +278,7 @@ Future<ReadingSettingsAction?> showReadingSettings({
                 child: Text(
                   'Bellbird $kBellbirdDisplayVersion',
                   style: TextStyle(
-                    color: palette.iconMuted.withValues(alpha: 0.78),
+                    color: palette.iconMuted,
                     fontSize: 11.5,
                     letterSpacing: 0.25,
                     fontFeatures: const [FontFeature.tabularFigures()],

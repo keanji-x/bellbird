@@ -269,7 +269,9 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
         .where((s) => ex == null || s.id != ex.id)
         .map((s) => s.frequencyMhz)
         .toList(growable: false);
-    _paletteIndex = (ex?.paletteIndex ?? widget.initialPaletteIndex).abs() % 5;
+    _paletteIndex =
+        (ex?.paletteIndex ?? widget.initialPaletteIndex).abs() %
+        MorandiPalette.allPalettes.length;
     _bpm = (ex?.bpm ?? widget.initialBpm).clamp(60, 160);
     _freqMhz =
         ex?.frequencyMhz ?? _findFreeFreq(widget.initialFrequencyMhz ?? 93.6);
@@ -322,13 +324,16 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
     s.radioPaletteSageAsh,
     s.radioPaletteOatKhaki,
     s.radioPaletteLilacSmoke,
-  ][i % 5];
+    s.radioPaletteTerracotta,
+    s.radioPaletteCeladonPorcelain,
+    s.radioPaletteIndigoInk,
+  ][i.abs() % MorandiPalette.allPalettes.length];
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = _palettePickedByUser
-        ? MorandiPalette.orderedFallbacks[_paletteIndex % 5]
+        ? MorandiPalette.byIndex(_paletteIndex)
         : widget.palette;
     final canCommit = _canCommit;
 

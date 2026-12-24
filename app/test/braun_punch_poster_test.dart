@@ -220,10 +220,76 @@ void main() {
   });
 
   group('BraunRadioPoster & Sheets UI', () {
-    testWidgets('renders BraunRadioPoster across all 5 Morandi palettes', (
+    test('7 official stations map to 7 distinct OKLCH palettes and poster themes preserve optical invariants', () {
+      expect(BraunPunchCodec.maxPaletteIndex, 7);
+      expect(FmStation.defaultStations, hasLength(7));
+      final mapping = {
+        for (final st in FmStation.defaultStations) st.id: st.paletteIndex,
+      };
+      expect(mapping, {
+        'lofi_piano': 1, // slateMist
+        'rainy_jazz': 4, // lilacSmoke
+        'morning_folk': 3, // oatKhaki (light aluminum)
+        'focus_ambient': 6, // celadonPorcelain (light ceramic)
+        'city_pop': 0, // dustyRose
+        'tea_chamber': 2, // sageAsh
+        'indie_vocal': 5, // terracotta
+      });
+      expect(mapping.values.toSet(), hasLength(7));
+
+      double luma(Color c) =>
+          (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) * 255.0;
+
+      for (var i = 0; i < MorandiPalette.allPalettes.length; i++) {
+        final pal = MorandiPalette.byIndex(i);
+        final theme = BraunRadioChassisTheme.forPaletteIndex(i);
+        expect(theme, equals(BraunRadioChassisTheme.fromPalette(pal)));
+        expect(theme.isLight, equals(pal.isLight));
+        expect(theme.bodyTop, equals(pal.surfaceTop));
+        expect(theme.bodyBottom, equals(pal.surfaceBottom));
+        expect(theme.accent, equals(pal.accent));
+
+        final grilleL = luma(theme.grillePlate);
+        final capL = luma(theme.rivetCap);
+        final grooveL = luma(theme.rivetGroove);
+        final hexL = luma(theme.rivetHex);
+        final accL = luma(theme.accent);
+        expect(grooveL, lessThanOrEqualTo(112.0), reason: pal.key);
+        expect(capL - grooveL, greaterThanOrEqualTo(55.0), reason: pal.key);
+        expect((capL - hexL).abs(), greaterThanOrEqualTo(20.0), reason: pal.key);
+        expect((capL - accL).abs(), greaterThanOrEqualTo(20.0), reason: pal.key);
+        if (pal.isLight) {
+          expect(grilleL, greaterThan(135.0), reason: pal.key);
+          expect(grilleL - luma(theme.dotOnOuter), greaterThan(100.0));
+          expect(grilleL - luma(theme.dotOnCenter), greaterThan(100.0));
+        } else {
+          expect(grilleL, lessThan(135.0), reason: pal.key);
+          expect(luma(theme.dotOnOuter) - grilleL, greaterThan(100.0));
+          expect(luma(theme.dotOnCenter) - grilleL, greaterThan(100.0));
+        }
+
+        final parsed = parseDecodedPunchPayload({
+          'isTrack': true,
+          'isRolling': false,
+          'usesBuiltinCaption': false,
+          'paletteIndex': i,
+          'frequencyMhz': 93.6,
+          'bpm': 92,
+          'builtinStationIdx': 255,
+          'seed': 1001,
+          'title': 't',
+          'stationName': 's',
+          'caption': 'c',
+          'lyrics': '',
+        });
+        expect(parsed?.paletteIndex, equals(i));
+      }
+    });
+
+    testWidgets('renders BraunRadioPoster across all 8 OKLCH palettes', (
       tester,
     ) async {
-      for (var pIdx = 0; pIdx < 5; pIdx++) {
+      for (var pIdx = 0; pIdx < 8; pIdx++) {
         final payload = PunchPayload(
           isTrack: true,
           isRolling: pIdx.isEven,

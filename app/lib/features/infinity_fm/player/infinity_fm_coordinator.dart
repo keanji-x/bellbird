@@ -433,7 +433,9 @@ class InfinityFmFlowCoordinator {
     FmStation? targetStation;
     if (reuseBuiltin) {
       targetStationId = builtinStation.id;
-      targetStation = builtinStation;
+      targetStation = builtinStation.copyWith(
+        paletteIndex: payload.paletteIndex,
+      );
     } else {
       // Always pass select: false so importAndPlay performs exactly ONE unified start with payload.seed.
       final created = await controller.createCustomStation(

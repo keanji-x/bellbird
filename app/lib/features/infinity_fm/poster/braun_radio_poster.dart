@@ -5,11 +5,13 @@ import 'dart:ui' as ui;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
 import 'braun_punch_codec.dart';
 
-/// Physical anodized chassis color tokens matching `BraunPunchOpticalDecoder`
-/// luminance invariants across all 5 Morandi palettes.
+/// Physical anodized chassis color tokens derived directly from the single-source
+/// OKLCH [MorandiPalette] while matching `BraunPunchOpticalDecoder` luminance
+/// invariants across all 8 dark & light palettes.
 @immutable
 class BraunRadioChassisTheme {
   const BraunRadioChassisTheme({
@@ -31,6 +33,7 @@ class BraunRadioChassisTheme {
     required this.inkMuted,
     required this.glassBg,
     required this.glassEdge,
+    required this.glassAccent,
     required this.metalHandle,
     required this.dialRing,
     required this.dialFace,
@@ -54,137 +57,135 @@ class BraunRadioChassisTheme {
   final Color inkMuted;
   final Color glassBg;
   final Color glassEdge;
+  final Color glassAccent;
   final Color metalHandle;
   final Color dialRing;
   final Color dialFace;
 
-  /// Index mapping matches `MorandiPalette.orderedFallbacks`:
-  /// 0=dustyRose, 1=slateMist, 2=sageAsh, 3=oatKhaki (Braun T3 light), 4=lilacSmoke.
-  static BraunRadioChassisTheme forPaletteIndex(int index) {
-    switch (index.abs() % 5) {
-      case 0: // dustyRose (暮玫瑰)
-        return const BraunRadioChassisTheme(
-          isLight: false,
-          backdrop: Color(0xFF140D11),
-          bodyTop: Color(0xFF6B4851),
-          bodyBottom: Color(0xFF2B1C24),
-          bevelEdge: Color(0x38FFF1EC),
-          grillePlate: Color(0xFF281920),
-          grilleBorder: Color(0xFF150C10),
-          dotOnOuter: Color(0xFFF5E6E1),
-          dotOnCenter: Color(0xFFF3B6A5),
-          dotOff: Color(0xFF3E2933),
-          rivetGroove: Color(0xFF0E080B),
-          rivetCap: Color(0xFFA27B83),
-          rivetHex: Color(0xFF120A0D),
-          accent: Color(0xFFF3B6A5),
-          ink: Color(0xFFFFF3EF),
-          inkMuted: Color(0xFFE0C2BE),
-          glassBg: Color(0xFF160E12),
-          glassEdge: Color(0x40F3B6A5),
-          metalHandle: Color(0xFFB5A3A6),
-          dialRing: Color(0xFF1B1015),
-          dialFace: Color(0xFF432D35),
-        );
-      case 2: // sageAsh (松石绿)
-        return const BraunRadioChassisTheme(
-          isLight: false,
-          backdrop: Color(0xFF0B1413),
-          bodyTop: Color(0xFF3F6158),
-          bodyBottom: Color(0xFF132826),
-          bevelEdge: Color(0x36EFFFF6),
-          grillePlate: Color(0xFF122624),
-          grilleBorder: Color(0xFF081211),
-          dotOnOuter: Color(0xFFE6F5EE),
-          dotOnCenter: Color(0xFFB4E4C9),
-          dotOff: Color(0xFF1E3936),
-          rivetGroove: Color(0xFF070F0E),
-          rivetCap: Color(0xFF72988E),
-          rivetHex: Color(0xFF091211),
-          accent: Color(0xFFB4E4C9),
-          ink: Color(0xFFF2FFF7),
-          inkMuted: Color(0xFFBDD8CB),
-          glassBg: Color(0xFF0B1817),
-          glassEdge: Color(0x40B4E4C9),
-          metalHandle: Color(0xFF9EB5AE),
-          dialRing: Color(0xFF0B1917),
-          dialFace: Color(0xFF213C38),
-        );
-      case 3: // oatKhaki (暖檀褐 — Classic Braun T3 light warm aluminum + amber orange!)
-        return const BraunRadioChassisTheme(
-          isLight: true,
-          backdrop: Color(0xFF1B1712),
-          bodyTop: Color(0xFFEEE8DC),
-          bodyBottom: Color(0xFFDCD3C2),
-          bevelEdge: Color(0xCCFFFFFF),
-          grillePlate: Color(0xFFE8E2D6),
-          grilleBorder: Color(0xFFC2B7A3),
-          dotOnOuter: Color(0xFF1C1A17),
-          dotOnCenter: Color(0xFF963B11), // rich Braun amber, luma ~81 vs bg ~227
-          dotOff: Color(0xFFD7D0C1),
-          rivetGroove: Color(0xFF1B1916),
-          rivetCap: Color(0xFFE1DAD0),
-          rivetHex: Color(0xFF201D1A),
-          accent: Color(0xFFD96B27), // iconic Braun orange needle & Leica dot
-          ink: Color(0xFF1F1B16),
-          inkMuted: Color(0xFF6B6153),
-          glassBg: Color(0xFF1E1C19),
-          glassEdge: Color(0xFFABA08D),
-          metalHandle: Color(0xFFC6C0B4),
-          dialRing: Color(0xFFC4B9A6),
-          dialFace: Color(0xFFE5DFD2),
-        );
-      case 4: // lilacSmoke (暮烟紫)
-        return const BraunRadioChassisTheme(
-          isLight: false,
-          backdrop: Color(0xFF100E16),
-          bodyTop: Color(0xFF5A5172),
-          bodyBottom: Color(0xFF231C33),
-          bevelEdge: Color(0x36F6F0FF),
-          grillePlate: Color(0xFF201930),
-          grilleBorder: Color(0xFF110D1B),
-          dotOnOuter: Color(0xFFEEE8F9),
-          dotOnCenter: Color(0xFFD1BAEF),
-          dotOff: Color(0xFF332A48),
-          rivetGroove: Color(0xFF0A0810),
-          rivetCap: Color(0xFF8C81A6),
-          rivetHex: Color(0xFF0D0A14),
-          accent: Color(0xFFD1BAEF),
-          ink: Color(0xFFF9F4FF),
-          inkMuted: Color(0xFFD5CBE6),
-          glassBg: Color(0xFF120E1B),
-          glassEdge: Color(0x40D1BAEF),
-          metalHandle: Color(0xFFABA4BD),
-          dialRing: Color(0xFF140F1F),
-          dialFace: Color(0xFF352C4B),
-        );
-      case 1: // slateMist (雾海蓝)
-      default:
-        return const BraunRadioChassisTheme(
-          isLight: false,
-          backdrop: Color(0xFF091119),
-          bodyTop: Color(0xFF355970),
-          bodyBottom: Color(0xFF0F2437),
-          bevelEdge: Color(0x38EBF7FF),
-          grillePlate: Color(0xFF102233),
-          grilleBorder: Color(0xFF07111A),
-          dotOnOuter: Color(0xFFE6F3FC),
-          dotOnCenter: Color(0xFFA2D8F3),
-          dotOff: Color(0xFF1E364A),
-          rivetGroove: Color(0xFF060E15),
-          rivetCap: Color(0xFF6D8EA3),
-          rivetHex: Color(0xFF08121B),
-          accent: Color(0xFFA2D8F3),
-          ink: Color(0xFFEDF8FF),
-          inkMuted: Color(0xFFBFD7E8),
-          glassBg: Color(0xFF0A1622),
-          glassEdge: Color(0x40A2D8F3),
-          metalHandle: Color(0xFF9FB5C4),
-          dialRing: Color(0xFF091622),
-          dialFace: Color(0xFF1D364B),
-        );
+  /// Derives a physical anodized chassis theme directly from a single-source
+  /// OKLCH [MorandiPalette] while guaranteeing `BraunPunchOpticalDecoder`
+  /// luminance invariants across all 8 dark and light palettes.
+  factory BraunRadioChassisTheme.fromPalette(MorandiPalette pal) {
+    if (!pal.isLight) {
+      final grillePlate = Color.lerp(
+        pal.surfaceBottom,
+        pal.sheetBackground,
+        0.5,
+      )!;
+      final rivetGroove = Color.lerp(pal.shadowColor, Colors.black, 0.35)!;
+      final rivetCap = Color.lerp(pal.surfaceTop, pal.ink, 0.44)!;
+      return BraunRadioChassisTheme(
+        isLight: false,
+        backdrop: Color.lerp(pal.sheetBackground, Colors.black, 0.45)!,
+        bodyTop: pal.surfaceTop,
+        bodyBottom: pal.surfaceBottom,
+        bevelEdge: pal.ink.withValues(alpha: 0.22),
+        grillePlate: grillePlate,
+        grilleBorder: Color.lerp(pal.shadowColor, Colors.black, 0.25)!,
+        dotOnOuter: pal.ink,
+        dotOnCenter: pal.accent,
+        dotOff: Color.lerp(grillePlate, pal.surfaceTop, 0.30)!,
+        rivetGroove: rivetGroove,
+        rivetCap: rivetCap,
+        rivetHex: Color.lerp(pal.shadowColor, Colors.black, 0.25)!,
+        accent: pal.accent,
+        ink: pal.ink,
+        inkMuted: pal.inkSecondary,
+        glassBg: Color.lerp(pal.dialBedBot, Colors.black, 0.35)!,
+        glassEdge: pal.accent.withValues(alpha: 0.28),
+        glassAccent: pal.accent,
+        metalHandle: Color.lerp(pal.iconMuted, pal.ink, 0.28)!,
+        dialRing: Color.lerp(pal.shadowColor, Colors.black, 0.15)!,
+        dialFace: Color.lerp(pal.surfaceBottom, pal.surfaceTop, 0.38)!,
+      );
     }
+
+    final grillePlate = Color.lerp(pal.surfaceTop, pal.surfaceMid, 0.45)!;
+    return BraunRadioChassisTheme(
+      isLight: true,
+      backdrop: Color.lerp(pal.ink, pal.surfaceBottom, 0.06)!,
+      bodyTop: pal.surfaceTop,
+      bodyBottom: pal.surfaceBottom,
+      bevelEdge: Colors.white.withValues(alpha: 0.80),
+      grillePlate: grillePlate,
+      grilleBorder: Color.lerp(pal.surfaceBottom, pal.ink, 0.18)!,
+      dotOnOuter: pal.ink,
+      dotOnCenter: pal.accent,
+      dotOff: Color.lerp(grillePlate, pal.surfaceBottom, 0.42)!,
+      rivetGroove: pal.ink,
+      rivetCap: Color.lerp(pal.surfaceTop, pal.surfaceMid, 0.55)!,
+      rivetHex: pal.ink,
+      accent: pal.accent,
+      ink: pal.ink,
+      inkMuted: pal.inkSecondary,
+      glassBg: Color.lerp(pal.ink, pal.dialBedBot, 0.08)!,
+      glassEdge: Color.lerp(pal.surfaceBottom, pal.ink, 0.26)!,
+      glassAccent: oklchToColor(0.84, 0.11, pal.seedHue - 24.0),
+      metalHandle: Color.lerp(pal.surfaceBottom, pal.surfaceMid, 0.35)!,
+      dialRing: Color.lerp(pal.surfaceBottom, pal.ink, 0.16)!,
+      dialFace: pal.dialBedTop,
+    );
   }
+
+  /// Index mapping matches single-source 8-palette `MorandiPalette.allPalettes`:
+  /// 0=dustyRose, 1=slateMist, 2=sageAsh, 3=oatKhaki (light aluminum),
+  /// 4=lilacSmoke, 5=terracotta, 6=celadonPorcelain (light ceramic), 7=indigoInk.
+  static BraunRadioChassisTheme forPaletteIndex(int index) =>
+      BraunRadioChassisTheme.fromPalette(MorandiPalette.byIndex(index));
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is BraunRadioChassisTheme &&
+        other.isLight == isLight &&
+        other.backdrop == backdrop &&
+        other.bodyTop == bodyTop &&
+        other.bodyBottom == bodyBottom &&
+        other.bevelEdge == bevelEdge &&
+        other.grillePlate == grillePlate &&
+        other.grilleBorder == grilleBorder &&
+        other.dotOnOuter == dotOnOuter &&
+        other.dotOnCenter == dotOnCenter &&
+        other.dotOff == dotOff &&
+        other.rivetGroove == rivetGroove &&
+        other.rivetCap == rivetCap &&
+        other.rivetHex == rivetHex &&
+        other.accent == accent &&
+        other.ink == ink &&
+        other.inkMuted == inkMuted &&
+        other.glassBg == glassBg &&
+        other.glassEdge == glassEdge &&
+        other.glassAccent == glassAccent &&
+        other.metalHandle == metalHandle &&
+        other.dialRing == dialRing &&
+        other.dialFace == dialFace;
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    isLight,
+    backdrop,
+    bodyTop,
+    bodyBottom,
+    bevelEdge,
+    grillePlate,
+    grilleBorder,
+    dotOnOuter,
+    dotOnCenter,
+    dotOff,
+    rivetGroove,
+    rivetCap,
+    rivetHex,
+    accent,
+    ink,
+    inkMuted,
+    glassBg,
+    glassEdge,
+    glassAccent,
+    metalHandle,
+    dialRing,
+    dialFace,
+  ]);
 }
 
 /// Renders a PNG byte array from a mounted [RepaintBoundary] keyed by [boundaryKey].
@@ -756,15 +757,15 @@ class _FmGlassWindowPainter extends CustomPainter {
     );
     _drawText(canvas, 'FM  ·  MHz', Offset(11 * s, 8 * s), tpStyle);
 
-    final statusColor = isRolling ? theme.accent : const Color(0xFFE2F1FA);
+    final statusColor = isRolling ? theme.glassAccent : const Color(0xFFE2F1FA);
     final dotCenter = Offset(size.width - (isRolling ? 62 : 50) * s, 12.2 * s);
-    canvas.drawCircle(dotCenter, 2.3 * s, Paint()..color = theme.accent);
+    canvas.drawCircle(dotCenter, 2.3 * s, Paint()..color = theme.glassAccent);
     _drawText(
       canvas,
       statusText,
       Offset(dotCenter.dx + 5.5 * s, 8 * s),
       TextStyle(
-        color: statusColor.withValues(alpha: 0.85),
+        color: statusColor.withValues(alpha: 0.92),
         fontSize: 6.5 * s,
         fontWeight: FontWeight.w700,
         letterSpacing: 0.8 * s,
@@ -822,7 +823,7 @@ class _FmGlassWindowPainter extends CustomPainter {
       Offset(nx, 19 * s),
       Offset(nx, 42 * s),
       Paint()
-        ..color = theme.accent.withValues(alpha: 0.35)
+        ..color = theme.glassAccent.withValues(alpha: 0.35)
         ..strokeWidth = 4.2 * s
         ..strokeCap = StrokeCap.round,
     );
@@ -830,7 +831,7 @@ class _FmGlassWindowPainter extends CustomPainter {
       Offset(nx, 19 * s),
       Offset(nx, 42 * s),
       Paint()
-        ..color = theme.accent
+        ..color = theme.glassAccent
         ..strokeWidth = 1.8 * s
         ..strokeCap = StrokeCap.round,
     );

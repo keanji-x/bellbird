@@ -396,7 +396,7 @@ class _BpmRulerPainter extends CustomPainter {
       old.palette != palette || old.norm != norm;
 }
 
-/// 5-dot Morandi ambient palette selector adapted to [MorandiPalette] polarity.
+/// 8-dot OKLCH chassis palette selector adapted to [MorandiPalette] polarity.
 class BraunPaletteDots extends StatelessWidget {
   const BraunPaletteDots({
     super.key,
@@ -411,7 +411,7 @@ class BraunPaletteDots extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final palettes = MorandiPalette.orderedFallbacks;
+    final palettes = MorandiPalette.allPalettes;
     return Wrap(
       spacing: 6,
       runSpacing: 4,

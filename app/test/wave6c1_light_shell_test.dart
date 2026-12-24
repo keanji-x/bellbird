@@ -164,9 +164,9 @@ class _FakeRoleApi implements RoleApi {
 }
 
 void main() {
-  const lightPal = MorandiPalette.oatAluminum;
+  const lightPal = MorandiPalette.oatKhaki;
 
-  group('Wave 6C-1 light-shell (oatAluminum) unification @ real 1.35x', () {
+  group('Wave 6C-1 light-shell (oatKhaki) unification @ real 1.35x', () {
     testWidgets(
       'radio_tune_sheet inherits real 1.35x text scale, keeps short detent labels & updates palette on edit',
       (tester) async {
@@ -468,7 +468,7 @@ void main() {
   });
 
   group('Wave 6C-1 R1 P1/P2 regressions', () {
-    for (final pal in [MorandiPalette.slateMist, MorandiPalette.oatAluminum]) {
+    for (final pal in [MorandiPalette.slateMist, MorandiPalette.oatKhaki]) {
       testWidgets(
         'RoleEditor bottom sheet + RoleTrim create/import/trim/save flow works on ${pal.key}',
         (tester) async {

@@ -2691,6 +2691,24 @@ abstract class AppLocalizations {
   /// **'Lilac Smoke'**
   String get radioPaletteLilacSmoke;
 
+  /// No description provided for @radioPaletteTerracotta.
+  ///
+  /// In en, this message translates to:
+  /// **'Terracotta'**
+  String get radioPaletteTerracotta;
+
+  /// No description provided for @radioPaletteCeladonPorcelain.
+  ///
+  /// In en, this message translates to:
+  /// **'Celadon Porcelain'**
+  String get radioPaletteCeladonPorcelain;
+
+  /// No description provided for @radioPaletteIndigoInk.
+  ///
+  /// In en, this message translates to:
+  /// **'Indigo Ink'**
+  String get radioPaletteIndigoInk;
+
   /// No description provided for @radioStationerySaveAndSing.
   ///
   /// In en, this message translates to:
