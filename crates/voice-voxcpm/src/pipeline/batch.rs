@@ -7,14 +7,12 @@ use voice_contract::{CancelToken, ThermalLevel, TtsError, AUDIO_BYTES_PER_SAMPLE
 use voice_dsp::{
     f32_to_pcm16_le_with_gain_limit, SonicStreamScaler, StreamingResampler, StreamingSilenceTrimmer,
 };
-use voice_hal::{ClusterRole, ClusterThreadPool};
+use crate::scheduler::stream::{current_level, BatchPools, StreamPolicy, StreamPools, ThermalBackoff};
 
 use super::anchor::VoiceAnchorMode;
+use super::vocoder_worker::SilenceWatchdog;
 use super::custom_voices::{resolve_custom_voice_prompt, CustomVoiceResolveCtx};
 use super::resident::{ensure_prompt_embeds_cached, EmbedCacheCtx};
-use super::stream_driver::{
-    htp_vocoder_threads_override, parse_bool_env, select_htp_vocoder_cores, select_stream_perf_hint,
-};
 use super::super::{
     scheduler, BatchGenRequest, BatchPatchEvent, BatchThermalOpts, VoxCpmGenerateConfig,
     VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
@@ -25,7 +23,6 @@ use super::{snapshot_voice_prompt, BuiltinAnchorCtx, VoxCpm15Pipeline};
 use voice_runtime::decoder::DecoderSession;
 use voice_runtime::diagnostics;
 use voice_runtime::stream::WorkerPermit;
-use voice_runtime::thermal;
 use voice_models::text_frontend::split_batch_segments;
 #[cfg(test)]
 pub(super) use voice_models::text_frontend::MAX_BATCH_SEGMENT_CHARS;
@@ -167,34 +164,13 @@ impl VoxCpm15Pipeline {
                 };
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
-                let level = || ThermalLevel::from(status.load(Ordering::Acquire));
+                let level = || current_level(&status);
 
-                let ar_threads =
-                    thermal::select_ar_threads_for_batch(&profile, level(), 4);
-                let ar_pool =
-                    ClusterThreadPool::for_role(&profile, ClusterRole::PerfSteady, Some(ar_threads));
-                let _ = ar_pool.pin_caller_slot();
-
-                let perf_mask = profile.cooperative_mask(true);
-                let voc_cores = select_htp_vocoder_cores(
-                    &perf_mask,
-                    ar_pool.core_ids(),
-                    level(),
-                    htp_vocoder_threads_override(),
-                );
-                let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
-
-                let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
-                let headroom_hot =
-                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-                let lock_perf_hint = select_stream_perf_hint(
-                    true,
-                    htp_perf_hint,
-                    speech_rate,
-                    level(),
-                    headroom_hot,
-                    rate_adapt,
-                );
+                let policy = StreamPolicy::new(&profile, eng.execution_profile(), eng.dims.is_v2);
+                let mut pools = StreamPools::new(&profile, policy, level(), true);
+                let mut heat = ThermalBackoff::default();
+                let lock_perf_hint =
+                    policy.hints(htp_perf_hint, speech_rate, level(), false, &mut heat).0;
                 let mut active_prompt_snap = initial_prompt;
                 if active_prompt_snap.is_none() && !is_custom_voice {
                     active_prompt_snap = shared.get_prompt_snapshot(&prompt_key);
@@ -207,7 +183,7 @@ impl VoxCpm15Pipeline {
                             &mut pr,
                             &EmbedCacheCtx {
                                 eng,
-                                ar_pool: &ar_pool,
+                                ar_pool: &pools.ar,
                                 shared: &shared,
                                 perf_hint: lock_perf_hint,
                             },
@@ -230,7 +206,7 @@ impl VoxCpm15Pipeline {
                                 container,
                                 has_audio_encoder,
                                 eng,
-                                ar_pool: &ar_pool,
+                                ar_pool: &pools.ar,
                                 shared: &shared,
                                 voices_dir: &voices_dir,
                                 custom_digests: &custom_digests,
@@ -266,7 +242,7 @@ impl VoxCpm15Pipeline {
                                 cache_dir: &cache_dir,
                                 has_audio_encoder,
                                 eng,
-                                ar_pool: &ar_pool,
+                                ar_pool: &pools.ar,
                                 shared: &shared,
                                 voices_dir: &voices_dir,
                                 builtin_anchor_lock: &builtin_anchor_lock,
@@ -290,16 +266,9 @@ impl VoxCpm15Pipeline {
                     None => None,
                 };
 
-                let cur_hot =
-                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-                let perf_hint = select_stream_perf_hint(
-                    true,
-                    htp_perf_hint,
-                    speech_rate,
-                    level(),
-                    cur_hot,
-                    rate_adapt,
-                );
+                // Preserve the requested hint for later cool waves. The engine
+                // applies the thermal guard before every prefill and step.
+                let perf_hint = policy.requested_hint(htp_perf_hint, speech_rate);
                 let cfg = VoxCpmGenerateConfig {
                     retry_badcase: false,
                     seed: 42,
@@ -321,9 +290,12 @@ impl VoxCpm15Pipeline {
                     let cancel_voc = cancel_worker.clone();
                     let audio_vae = &eng.audio_vae;
                     let factory = decoder_factory.as_ref();
+                    let output_health = &resident.borrow_owner().2;
+                    let accelerated = eng.execution_profile().uses_accel();
 
+                    let voc = Arc::clone(&pools.voc);
+                    let voc_status = Arc::clone(&status);
                     let voc_handle = s.spawn(move || -> Result<(), TtsError> {
-                        let _ = voc_pool.pin_caller_slot();
                         let mut decoder = DecoderSession::new(
                             factory,
                             || Box::new(AudioVaeStage::new(audio_vae)),
@@ -337,6 +309,18 @@ impl VoxCpm15Pipeline {
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let mut batch_buf: Vec<f32> = Vec::new();
                         let mut emitted_any = false;
+                        let mut watchdog = SilenceWatchdog::default();
+                        let bad_output = |detail: &'static str| {
+                            if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                                return TtsError::Cancelled;
+                            }
+                            // B=4 never replays an already emitted owner. Let
+                            // the next request recover the failed resident.
+                            if accelerated {
+                                output_health.poison();
+                            }
+                            TtsError::Internal(detail.into())
+                        };
 
                         let emit_bytes = |sentence_idx: usize,
                                           samples: &[f32],
@@ -418,6 +402,7 @@ impl VoxCpm15Pipeline {
                                     )?;
                                 }
                                 BatchPatchEvent::SentenceEnd { sentence_idx } => {
+                                    watchdog.finish_sentence().map_err(bad_output)?;
                                     flush_segment(
                                         sentence_idx,
                                         true,
@@ -454,12 +439,25 @@ impl VoxCpm15Pipeline {
                                         }
                                     }
 
-                                    let pcm_native = decoder.decode(
-                                        &batch_buf,
-                                        batched_patches * p_frames,
-                                        &voc_pool,
-                                        &cancel_voc,
-                                    )?;
+                                    let pcm_native = {
+                                        let mut guard = voc.lock().unwrap_or_else(|e| e.into_inner());
+                                        let pool = guard.acquire();
+                                        let level = current_level(&voc_status);
+                                        let _cap = (level >= ThermalLevel::Severe)
+                                            .then(|| pool.scoped_worker_cap(1));
+                                        decoder.decode(
+                                            &batch_buf,
+                                            batched_patches * p_frames,
+                                            pool,
+                                            &cancel_voc,
+                                        )?
+                                    };
+                                    if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                                        return Err(TtsError::Cancelled);
+                                    }
+                                    watchdog
+                                        .validate_pcm(batched_patches, &pcm_native, accelerated)
+                                        .map_err(bad_output)?;
                                     let pcm = resampler.convert(&pcm_native, false);
                                     let trimmed = trimmer.push(&pcm);
                                     let scaled = if use_rate {
@@ -484,7 +482,7 @@ impl VoxCpm15Pipeline {
 
                     let ar_res = eng
                         .generate_latents_sentences_batch_with_thermal(
-                            &ar_pool,
+                            BatchPools::Streaming(&mut pools, &profile),
                             &seg_texts,
                             &BatchGenRequest {
                                 batch_size: 4,
@@ -495,6 +493,7 @@ impl VoxCpm15Pipeline {
                                 },
                             },
                             &cancel_worker,
+                            &mut heat,
                             |ev| match ev {
                                 BatchPatchEvent::Patch {
                                     sentence_idx: seg_idx,
@@ -561,7 +560,7 @@ impl VoxCpm15Pipeline {
                     if ar_res.is_err() {
                         failed.store(true, Ordering::Release);
                     }
-                    drop(ar_pool);
+                    drop(pools);
                     drop(patch_tx);
 
                     let voc_res = voc_handle.join().unwrap_or_else(|_| {

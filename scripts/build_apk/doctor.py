@@ -6,12 +6,14 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import (
     CheckItem,
+    XIAOMI18_UI_REV,
     LITERT_DUAL_ACCELERATOR_LIBS,
     LITERT_DUAL_OPTIONAL_LIBS,
     LITERT_DUAL_REQUIRED_LIBS,
@@ -595,6 +597,20 @@ def run_doctor(plan: ResolvedPlan) -> Tuple[bool, List[CheckItem], Optional[Qtts
     qtts_info: Optional[QttsInfo] = None
     is_core = plan.mode == "core"
     is_bbpack = plan.mode == "bbpack"
+
+    if plan.profile_id == "voxcpm2-core-xiaomi18":
+        try:
+            available = subprocess.run(
+                ["git", "--no-replace-objects", "cat-file", "-e", f"{XIAOMI18_UI_REV}:app/lib/main.dart"],
+                cwd=_repo_root(), capture_output=True, check=False,
+            ).returncode == 0
+        except OSError:
+            available = False
+        checks.append(CheckItem(
+            "xiaomi18_ui", "ok" if available else "fail",
+            f"Original x18test Flutter UI {XIAOMI18_UI_REV[:7]}" if available
+            else f"Missing original Flutter sources. Use a checkout with commit {XIAOMI18_UI_REV}.",
+        ))
 
     # 1. Android SDK & build-tools
     if is_bbpack:

@@ -122,6 +122,33 @@ uint16_t validate_requested_htp_arch(
     return target_arch;
 }
 
+#if defined(VOICE_XIAOMI18_V85) && VOICE_XIAOMI18_V85
+// The host sets this after HAL authorization on this device. It cannot
+// enable a graph or bypass normal ABI v3 probe / target validation.
+std::atomic<bool> g_sm8950_tuning{false};
+
+// Revalidate this opt-in on changes to the graph package or runtime. The
+// slim .2 and full-weight control manifests bind the same five graph hashes.
+// These pins only select a performance hint, after normal bundle verification.
+bool matches_xiaomi18_profile(const std::string& rdir, const std::string& cdir) {
+    if (!g_sm8950_tuning.load(std::memory_order_acquire)) return false;
+    const auto manifest = voice_qnn::sha256_file_hex_cached(join_path(cdir, "accel_bundle_manifest.json"));
+    if (manifest != "646fe657fe264e692e34f448bab9e80340007ac70c2ac49b8d9708318d451c54" &&
+        manifest != "424fead11bcd2edd3d87c0cfc748ad66c39fd4d10e2b41cb3f5c0d96b65cd0f5")
+        return false;
+
+    // QAIRT 2.53.0 and Android ORT QNN 1.29.0 (APK-stripped or CLI).
+    auto digest = [&](const char* name) { return voice_qnn::sha256_file_hex_cached(join_path(rdir, name)); };
+    const auto ort = digest("libonnxruntime.so");
+    return (ort == "e2a6d0c78ef47a0696495b64b05a1fbc0b85571481215bd0c9051cf8834b7181" ||
+            ort == "f1caf5448b86fb5ab6584f26c219786dc3c807d20b2bc02667782c2dd3c7a32c") &&
+           digest("libQnnHtp.so") == "327c4d8d0fde344f179e01a45d5f1a87ceb8b2781dc832ee40a16b00ad6354a3" &&
+           digest("libQnnSystem.so") == "edb7a38e50fb1351aa45a21150bf7b21f04ee9ff1276d4e420c23d5462141de3" &&
+           digest("libQnnHtpV85Stub.so") == "8d9a454541062af84741c4e7091a7b85b0d0f9fda86bf6e5192350c421529190" &&
+           digest("libQnnHtpV85Skel.so") == "ca168e61f3ed23197c027c74e02ea2514fb7cc1f0a65dbc44341de3c5faa21ae";
+}
+#endif
+
 const char* resolve_perf_mode(uint32_t perf_hint) {
     switch (perf_hint) {
         case VOICE_PERF_BURST: return "burst";
@@ -393,6 +420,13 @@ using namespace voice_qnn_plugin;
 
 extern "C" {
 
+#if defined(VOICE_XIAOMI18_V85) && VOICE_XIAOMI18_V85
+// Optional private extension in the dedicated build only (outside ABI v3).
+VOICE_PLUGIN_EXPORT void bellbird_qnn_set_sm8950_tuning(uint32_t enabled) noexcept {
+    g_sm8950_tuning.store(enabled == 1u, std::memory_order_release);
+}
+#endif
+
 VOICE_PLUGIN_EXPORT int32_t voice_accel_probe_v3(
     const char*     runtime_dir,
     const char*     requested_target_tag,
@@ -598,24 +632,27 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             sg,
             std::getenv("VOICE_QNN_DISABLE_SHMEM"),
             std::getenv("VOICE_QNN_STATELESS_SHMEM"));
-        static std::atomic<bool> g_rpc_latency_unsupported{false};
-        const uint32_t configured_rpc_lat =
-            voice_qnn::parse_rpc_control_latency_us(std::getenv("VOICE_QNN_RPC_LATENCY"), 100u);
-        uint32_t active_rpc_lat =
-            g_rpc_latency_unsupported.load(std::memory_order_acquire) ? 0u : configured_rpc_lat;
+        bool tuned_profile = false;
+#if defined(VOICE_XIAOMI18_V85) && VOICE_XIAOMI18_V85
+        tuned_profile = probed_arch == 85u && paths.is_precompiled && matches_xiaomi18_profile(rdir, cdir);
+#endif
+        const uint32_t configured_rpc_lat = voice_qnn::session_rpc_latency_us(
+            probed_arch, sg, tuned_profile, std::getenv("VOICE_QNN_RPC_LATENCY"));
+        // Never carry failed comparisons into a concurrent open or another model.
+        bool rpc_unsupported = false;
+        uint32_t active_rpc_lat = configured_rpc_lat;
+        unsigned attempts = 0u;
         auto open_ort_session = [&](const char* path,
+                                    const char* role,
                                     bool share_ctx,
                                     bool stop_share,
                                     bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
-            bool rpc_unsupported = g_rpc_latency_unsupported.load(std::memory_order_acquire);
-            struct PublishLatch {
-                const bool* flag;
-                ~PublishLatch() noexcept {
-                    if (*flag) {
-                        g_rpc_latency_unsupported.store(true, std::memory_order_release);
-                    }
-                }
-            } publish_latch{&rpc_unsupported};
+            auto log_failure = [&](const char* stage, const std::exception& e) {
+                [[maybe_unused]] const auto reason = voice_qnn::classify_open_failure(e);
+                VOICE_QNN_LOGW("%s role=%s stage=%s reason=%s rpc_lat=%u shared_io=%d share_ctx=%d attempt=%u",
+                               sg.c_str(), role, stage, voice_qnn::open_failure_tag(reason),
+                               active_rpc_lat, use_htp_shared, share_ctx, attempts);
+            };
             return voice_qnn::open_session_with_rpc_latency_fallback(
                 configured_rpc_lat,
                 share_ctx,
@@ -623,15 +660,29 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 &rpc_unsupported,
                 &active_rpc_lat,
                 [&](uint32_t rpc_lat) {
-                    return make_qnn_session_opts(
-                        rdir, init_perf, share_ctx, stop_share, use_htp_shared, rpc_lat);
+                    ++attempts;
+                    try {
+                        return make_qnn_session_opts(
+                            rdir, init_perf, share_ctx, stop_share, use_htp_shared, rpc_lat);
+                    } catch (const std::exception& e) {
+                        log_failure("options", e);
+                        throw;
+                    }
                 },
                 [&](const Ort::SessionOptions& opts) {
-                    return std::make_unique<Ort::Session>(get_ort_env(), path, opts);
+                    try {
+                        auto session = std::make_unique<Ort::Session>(get_ort_env(), path, opts);
+                        VOICE_QNN_LOGI("%s role=%s session=qnn-htp-v%u rpc_lat=%u shared_io=%d attempt=%u",
+                                       sg.c_str(), role, static_cast<unsigned>(probed_arch),
+                                       active_rpc_lat, use_htp_shared, attempts);
+                        return session;
+                    } catch (const std::exception& e) {
+                        log_failure("create", e);
+                        throw;
+                    }
                 },
                 [&](const char* msg) {
-                    VOICE_QNN_LOGW("%s: %s (rpc_lat=%u)",
-                                   sg.c_str(), msg, static_cast<unsigned>(configured_rpc_lat));
+                    VOICE_QNN_LOGW("%s role=%s: %s", sg.c_str(), role, msg);
                 });
         };
         std::unique_ptr<Ort::Session> pending_b4_session;
@@ -668,7 +719,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     } else if (role == voice_qnn::SharedSessionRole::Batch4) {
                         path = third_path.c_str();
                     }
-                    return open_ort_session(path, share_ctx, stop_share, use_htp_shared);
+                    const char* label = role == voice_qnn::SharedSessionRole::Primary ? "primary" :
+                        role == voice_qnn::SharedSessionRole::Prefill ? "pf16" : (has_b4 ? "b4" : "v8");
+                    return open_ort_session(path, label, share_ctx, stop_share, use_htp_shared);
                 },
                 [&](const char* msg) {
                     VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
@@ -715,7 +768,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                             if (role == voice_qnn::SharedSessionRole::Prefill) idx = 1u;
                             else if (role == voice_qnn::SharedSessionRole::Batch4) idx = 2u;
                             return open_ort_session(
-                                paths.append_paths[idx].c_str(),
+                                paths.append_paths[idx].c_str(), "append",
                                 share_ctx,
                                 stop_share,
                                 use_htp_shared);
@@ -725,7 +778,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                         },
                         &app_group,
                         voice_qnn::kv_pair_append_uses_htp_shared());
-                    if (!app_ok || app_group.m1 == nullptr ||
+                    if (!app_ok) {
+                        set_global_error("voice_accel_open_v3(" + sg +
+                                         "): append shared EP context group is dangling; failing closed");
+                        return VOICE_ACCEL_ERR_RUNTIME;
+                    }
+                    if (app_group.m1 == nullptr ||
                         (app_has_pf && app_group.pf16 == nullptr) ||
                         (app_has_b4 && app_group.b4 == nullptr)) {
                         VOICE_QNN_LOGW("%s: mandatory append session group failed", sg.c_str());
@@ -805,7 +863,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         std::array<const char*, 3> role_shared{"off", "off", "off"};
         if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv) {
             const char* p_tag = (*kv)->uses_shared ? "ok" : disabled_or_fallback;
-            role_shared = {p_tag, p_tag, p_tag};
+            role_shared = {p_tag, h->lm_pf16_session ? p_tag : "off", "off"};
             if ((*kv)->b4 != nullptr) {
                 const char* b_tag = (*kv)->b4->uses_shared ? "ok" : disabled_or_fallback;
                 role_shared[2] = b_tag;
@@ -815,18 +873,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             }
         } else if (auto* st = std::get_if<std::unique_ptr<StatelessState>>(&h->state); st && *st) {
             const char* p_tag = (*st)->uses_shared ? "ok" : disabled_or_fallback;
-            const char* a_tag = "off";
-            if (!(*st)->alts.empty()) {
-                bool any_ok = false;
-                bool any_fallback = false;
-                for (const auto& alt : (*st)->alts) {
-                    if (alt == nullptr) continue;
-                    if (alt->uses_shared) any_ok = true;
-                    else if (allow_htp_shared) any_fallback = true;
-                }
-                a_tag = any_fallback ? "fallback" : (any_ok ? "ok" : "off");
+            role_shared = {p_tag, "off", "off"};
+            for (const auto& alt : (*st)->alts) {
+                if (!alt) continue;
+                const size_t index = alt->session == h->lm_pf16_session.get() ? 1u : 2u;
+                role_shared[index] = alt->uses_shared ? "ok" : disabled_or_fallback;
             }
-            role_shared = {p_tag, "off", a_tag};
             htp_shared_tag = p_tag;
         } else if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
             const char* p_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
@@ -856,6 +908,9 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                        aux_tag,
                        htp_shared_tag.c_str(),
                        static_cast<unsigned>(active_rpc_lat));
+        VOICE_QNN_LOGI("%s shared_io_requested=%d primary=%s pf16=%s aux=%s rpc_requested=%u attempts=%u",
+                       sg.c_str(), allow_htp_shared, role_shared[0], role_shared[1], role_shared[2],
+                       configured_rpc_lat, attempts);
         if (perf_enabled()) {
             const uint32_t rpc_lat_ok = (configured_rpc_lat == 0u || active_rpc_lat > 0u) ? 1u : 0u;
             const uint32_t share_ctx_val = open_share_ctx ? 1u : 0u;

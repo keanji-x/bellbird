@@ -14,7 +14,7 @@ use voice_runtime::diagnostics;
 use voice_runtime::observation::{enter, Catalog, Op, Phase};
 
 use super::super::{
-    LmBackboneAccel, PatchDiffusionSolver, PatchEncoder, VoxCpmHtpBundle, VOXCPM2_OBSERVATION_OPS,
+    LmBackboneAccel, OpenFailure, PatchDiffusionSolver, PatchEncoder, VoxCpmHtpBundle, VOXCPM2_OBSERVATION_OPS,
 };
 use super::{PluginLmBackbone, PluginLocDiTSolver, PluginPatchEncoder};
 
@@ -77,11 +77,15 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         return VoxCpmHtpBundle::cpu_only();
     };
 
+    let unavailable = |reason| VoxCpmHtpBundle {
+        open_failure: Some(reason),
+        ..Default::default()
+    };
     if let AccelAuthPolicy::Denied { reason } = profile.npu.auth_policy {
         diagnostics::log(|| {
             format!("[voice-hetero] HAL denied accelerator offload ({reason}); staying on CpuOnly")
         });
-        return VoxCpmHtpBundle::cpu_only();
+        return unavailable(OpenFailure::NotAuthorized);
     }
 
     let candidates = discover_plugin_candidates(dir, DEFAULT_PLUGIN_BACKENDS);
@@ -92,7 +96,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
                 dir.display()
             )
         });
-        return VoxCpmHtpBundle::cpu_only();
+        return unavailable(OpenFailure::MissingRuntime);
     }
 
     let init_perf = config.initial_perf_hint;
@@ -112,6 +116,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
     // `voice_accel_probe_v3` AND required `locdit.b1` `voice_accel_open_v3` succeed.
     let mut committed: Option<CommittedPlugin> = None;
 
+    let mut last_failure = None;
     for (backend_id, so_path) in candidates {
         let staged_gen_dir: Option<&std::path::PathBuf> =
             if let Some(staged) = android_staged_backends {
@@ -130,6 +135,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         ) {
             Ok(tag) => tag,
             Err(reason) => {
+                last_failure = Some(OpenFailure::NotAuthorized);
                 diagnostics::log(|| {
                     format!(
                         "[voice-hetero] skipping candidate plugin `{backend_id}` before dlopen ({reason})"
@@ -147,6 +153,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         ) {
             Ok(lib) => Arc::new(lib),
             Err(err) => {
+                last_failure = Some(OpenFailure::classify(&err));
                 diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate plugin `{backend_id}` probe failed ({err}); trying next"
@@ -163,6 +170,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
             false,
         );
         let Some(target) = ep.target() else {
+            last_failure = Some(OpenFailure::WrongTarget);
             diagnostics::log(|| {
                 format!(
                     "[voice-hetero] profile selection declined `{backend_id}` ({reason}); trying next"
@@ -184,7 +192,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
                         "[voice-hetero] empty explicit graph_dir rejected; staying on CpuOnly"
                             .into()
                     });
-                    return VoxCpmHtpBundle::cpu_only();
+                    return unavailable(OpenFailure::InvalidGraphs);
                 }
                 Some(p) => p.to_path_buf(),
                 None => dir.to_path_buf(),
@@ -202,6 +210,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         }
         let (manifest_subgraphs, manifest_lm_max_seq) = match manifest_status {
             BundleManifestStatus::Invalid => {
+                last_failure = Some(OpenFailure::InvalidGraphs);
                 diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate `{backend_id}` has invalid accel_bundle_manifest.json in {}; trying next",
@@ -213,6 +222,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
             BundleManifestStatus::Absent => (None, None),
             BundleManifestStatus::Valid(meta) => {
                 if !meta.subgraphs.iter().any(|s| s == &locdit_b1_id) {
+                    last_failure = Some(OpenFailure::InvalidGraphs);
                     diagnostics::log(|| {
                         format!(
                             "[voice-hetero] candidate `{backend_id}` manifest in {} does not declare required `{locdit_b1_id}`; trying next",
@@ -256,6 +266,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
                 break;
             }
             Err(err) => {
+                last_failure = Some(OpenFailure::classify(&err.to_string()));
                 diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate `{backend_id}` failed to open required `{locdit_b1_id}` ({err}); trying next"
@@ -276,6 +287,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
     else {
         return VoxCpmHtpBundle {
             catalog,
+            open_failure: last_failure,
             ..Default::default()
         };
     };
@@ -283,12 +295,17 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
     let health = Arc::clone(loc_dit_b1_sg.health());
     let lib = backend.library();
     let catalog = std::cell::RefCell::new(catalog);
+    // Do not let optional B4 diagnostics mask a required graph failure.
+    let open_failure = std::cell::Cell::new(None);
     let open = |subgraph_id: &str| {
         let op = Op::find_in(subgraph_id, VOXCPM2_OBSERVATION_OPS);
         let _phase = op.map(|op| enter(op.phase()));
         let result =
             backend.open_plugin_subgraph(subgraph_id, &backend_cache_dir, model_fp, init_perf);
         if let Some(op) = op {
+            if let Err(err) = &result {
+                open_failure.set(Some(OpenFailure::classify(&err.to_string())));
+            }
             let mut cat = catalog.borrow_mut();
             if publish_progress {
                 cat.opened(op, result.is_ok(), lib.info().backend_id == "qnn");
@@ -502,6 +519,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
 
     VoxCpmHtpBundle {
         catalog: catalog.into_inner(),
+        open_failure: open_failure.get(),
         profile: ep,
         loc_dit_b1: Some(loc_dit_b1),
         loc_dit_b4,

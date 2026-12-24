@@ -1100,3 +1100,20 @@ fn ming_supported_languages_are_all_registered_and_exclude_thai() {
         );
     }
 }
+
+#[test]
+fn sm8950_uses_cpu_lm_before_the_first_piece_and_keeps_manual_controls() {
+    assert!(use_cpu_lm(true, None));
+    assert!(use_cpu_lm(true, Some("invalid")));
+    assert!(!use_cpu_lm(true, Some("0")));
+    assert!(!use_cpu_lm(false, None));
+    assert!(use_cpu_lm(false, Some("1")));
+}
+
+#[test]
+fn ming_validates_pcm_before_delivery_without_rejecting_short_pauses() {
+    assert!(check_ming_pcm(&[0.0, 0.0, 0.0]).is_ok());
+    for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(check_ming_pcm(&[0.01, s]).is_err());
+    }
+}

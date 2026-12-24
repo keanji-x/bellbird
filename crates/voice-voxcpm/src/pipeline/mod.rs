@@ -5,6 +5,7 @@ mod anchor;
 mod batch;
 mod custom_voices;
 mod pause_policy;
+mod recovery;
 mod resident;
 mod stream_driver;
 #[cfg(test)]

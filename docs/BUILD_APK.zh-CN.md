@@ -29,6 +29,7 @@ build/profiles/<profile>.toml   （+ 可选本机 build/local.toml [gitignored] 
 | Profile ID | 目标芯片档位 | 加速策略 | 打包内容 |
 | :--- | :--- | :--- | :--- |
 | `voxcpm2-core-qcom` | 支持原生 `W4A16` 的高通芯片档位（`v73`/`v75`/`v79`/`v81`/`v85`） | Qualcomm Multi-Arch Core（默认 `--mode core`、`--release-naming`） | 约 `35–65 MB` 高通全系 Core APK（`bellbird-<ver>-qcom-arm64.apk`）：ABI v3 QNN 插件 + `libvk_ace_decoder.so` + 通用高通/ORT 库 + 同目录多架构 Stub/Skel 库；零 `.qtts`、零 `.ctx.onnx`，搭配 Ed25519 签名的 `.bbpack` 模型归档使用 |
+| `voxcpm2-core-xiaomi18` | SM8950 / `qnn:v85` | Xiaomi 18 Core | 保留原版主页及操作界面，构建时需本地 Git 历史包含 `2b80659`。 小米 18 专用升级版，仅含 V85 运行库。同时信任官方及小米 18 旧模型公钥，支持导入原版签名的 .bbpack。APK 覆盖安装仍需匹配原应用的签名证书。 |
 | `voxcpm2-npu-v79`（**默认**） | 骁龙 8 Elite（`SM8750` / Hexagon `v79`） | Full-NPU 精简（`slim_npu=true`，5 子图全上 NPU） | 精简 `voxcpm2.qtts`（`~490 MiB`，保留克隆，裁 1.41 GiB 冗余 CPU 权重）+ 压缩 `v79` 图 + ABI v3 QNN 插件（约 `1.72 GiB`） |
 | `voxcpm2-npu-v75` | 骁龙 8 Gen 3（`SM8650` / Hexagon `v75`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v75` 图 + ABI v3 QNN 插件 |
 | `voxcpm2-npu-v81` | 骁龙 8 Elite Gen 5（`SM8850` / Hexagon `v81`） | Full-NPU 精简（`slim_npu=true`） | 精简 `voxcpm2.qtts` + 压缩 `v81` 图 + ABI v3 QNN 插件 |

@@ -1,4 +1,5 @@
 //! One reader supplies wall-time feedback. Only the producer decides the next width.
+pub(crate) mod stream;
 use std::sync::Mutex;
 use std::time::Instant;
 

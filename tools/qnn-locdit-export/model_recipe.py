@@ -67,10 +67,20 @@ def validate(recipe: dict) -> None:
         raise ValueError("Unsupported LM projection precision")
     if not 64 <= recipe["kv_length"] <= 4096:
         raise ValueError("Unsupported KV length")
+    calib = recipe["lm"].get("calibration_length", recipe["kv_length"])
+    if type(calib) is not int or not 64 <= calib <= recipe["kv_length"]:
+        raise ValueError("Invalid LM calibration length")
     if recipe["locdit"]["weight_bits"] != 8 or recipe["locenc"]["weight_bits"] not in (4, 8):
         raise ValueError("Unsupported acoustic quantization")
     layers(recipe["lm"]["base_float_down"], 28)
     layers(recipe["lm"]["res_float_down"], 8)
+    for part, count in (("base", 28), ("res", 8)):
+        keep = recipe["lm"].get(f"{part}_int8_down", [])
+        layers(keep, count)
+        if set(keep).intersection(recipe["lm"][f"{part}_float_down"]):
+            raise ValueError("Conflicting INT8 and floating down projections")
+        if keep and recipe["lm"]["down_bits"] != 4:
+            raise ValueError("INT8 exceptions require INT4 down projections")
     for module in ("locdit", "locenc"):
         layers(recipe[module]["float_down"], 12)
     if type(recipe["locenc"]["retain_sensitive_int8"]) is not bool:
@@ -80,13 +90,32 @@ def validate(recipe: dict) -> None:
 def candidate(path: Path) -> tuple[dict, dict]:
     changes = tomllib.loads(path.read_text(encoding="utf-8"))
     recipe, lock = load(changes.pop("base"))
+    # Candidates may pin a different acoustic calibration set without changing
+    # the reference checkpoint, source model, tokenizer or archived graph lock.
+    if "calibration_sha256" in changes:
+        sha = changes.pop("calibration_sha256")
+        if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
+            raise ValueError("Invalid calibration digest")
+        lock["inputs"]["_calib_v2_cache.npz"] = sha
+        recipe["calibration_sha256"] = sha
+    if "kv_length" in changes:
+        recipe["kv_length"] = changes.pop("kv_length")
+    if "target_arch" in changes:
+        recipe["target_arch"] = changes.pop("target_arch")
+        if recipe["target_arch"] != "v85":
+            raise ValueError("Unsupported candidate target")
     for module, options in changes.items():
         if module not in ("lm", "locenc", "locdit") or not isinstance(options, dict):
             raise ValueError(f"Unknown recipe module: {module}")
-        if options.keys() - recipe[module].keys():
+        extra = {"base_int8_down", "res_int8_down", "calibration_length"} if module == "lm" else set()
+        if options.keys() - recipe[module].keys() - extra:
             raise ValueError(f"Unknown recipe options in {module}")
         recipe[module].update(options)
     validate(recipe)
+    # Legacy receipts implicitly calibrated at graph width. Keep their exact
+    # identity when an override simply makes that default explicit.
+    if recipe["lm"].get("calibration_length") == recipe["kv_length"]:
+        del recipe["lm"]["calibration_length"]
     if path.stem == recipe["id"]:
         raise ValueError("Candidate must have its own identity")
     recipe["id"] = path.stem
@@ -154,7 +183,8 @@ def effective_precision(spec: dict) -> dict:
     return {
         "activation": spec["activation"], "embedding": spec["embedding"],
         "lm": {"q_k_o_gate_up": lm["weight_bits"], "v": lm["v_bits"], "down": lm["down_bits"],
-               "base_float_down": lm["base_float_down"], "res_float_down": lm["res_float_down"]},
+               "base_float_down": lm["base_float_down"], "res_float_down": lm["res_float_down"],
+               **{k: lm[k] for k in ("base_int8_down", "res_int8_down") if lm.get(k)}},
         "locdit": {"default": dit["weight_bits"], "float_down": dit["float_down"], "output": "float"},
         "locenc": {"default": enc["weight_bits"], "o_down": sensitive,
                    "expected_float_down": enc["float_down"], "input_and_lm_projection": "float"},
@@ -178,6 +208,8 @@ def build_plan(name: str, profile: str, arch: str, *, rebuild: bool = False) -> 
 
 def _resolved_plan(spec: dict, lock: dict, profile: str, arch: str, rebuild: bool) -> dict:
     name = spec["id"]
+    if spec.get("target_arch", arch) != arch:
+        raise ValueError("Candidate target does not match the selected architecture")
     target = resolve_target(arch, profile)
     if not target.native_w4a16:
         raise ValueError("Full-NPU B4 requires a registered native W4A16 target")
@@ -238,6 +270,11 @@ def export_commands(recipe: dict, hf: Path, cache: Path, out: Path):
                "--down-bits", str(lm["down_bits"]), "--v-bits", str(lm["v_bits"]),
                "--base-float-down", layers(lm["base_float_down"], 28),
                "--res-float-down", layers(lm["res_float_down"], 8)]
+        if "calibration_length" in lm:
+            command.extend(["--calib-max-seq", str(lm["calibration_length"])])
+        for part, count in (("base", 28), ("res", 8)):
+            if keep := lm.get(f"{part}_int8_down"):
+                command.extend([f"--w8-{part}-down", layers(keep, count)])
         if size == 16:
             command.extend(["--prefill-report", str(out / "prefill.json")])
         yield command

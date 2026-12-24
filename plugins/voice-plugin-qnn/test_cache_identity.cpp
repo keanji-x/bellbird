@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 static void write_file(const std::string& path, const std::string& body) {
@@ -32,7 +33,172 @@ static std::string read_file(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
+// Exercise the same nested helpers as voice_accel_open_v3. Record actual
+// driver calls separately from provider-options construction failures.
+static void test_rpc_session_groups() {
+    using namespace voice_qnn;
+    using Role = SharedSessionRole;
+    using Calls = std::vector<std::tuple<Role, bool, uint32_t>>;
+    enum class Fault { None, SharedIo, Options, SessionRpc, PrefillRpc };
+    const auto primary = Role::Primary;
+    const auto prefill = Role::Prefill;
+    const std::string sg = "voxcpm2.base_lm.p0";
+    const uint32_t tuned = session_rpc_latency_us(85, sg, true, nullptr);
+    const uint32_t unknown = session_rpc_latency_us(85, sg, false, nullptr);
+    assert(tuned == 100u && unknown == 0u);
+    for (uint16_t arch : {73, 75, 79, 81}) assert(session_rpc_latency_us(arch, sg, true, nullptr) == 0u);
+    for (const char* other : {"ming.dit", "music0", "dec_pre", "voxcpm2.some_new_graph"}) {
+        assert(session_rpc_latency_us(85, other, true, nullptr) == 0u);
+    }
+    assert(session_rpc_latency_us(85, sg, true, " false ") == 0u);
+    assert(session_rpc_latency_us(85, sg, true, "0") == 0u);
+    assert(session_rpc_latency_us(85, sg, false, "100") == 100u);
+    assert(session_rpc_latency_us(85, sg, false, "abc") == 0u);
+    auto check = [&](Fault fault, bool paired, uint32_t rpc, bool success, bool disable,
+                     bool expect_dangling, const Calls& expected) {
+        bool dangling = false, unsupported = false;
+        uint32_t active = rpc;
+        int options_rejected = 0;
+        Calls calls;
+        SharedSessionGroup<std::unique_ptr<int>> group;
+        auto warn = [](const char*) {};
+        auto open = [&](Role role, bool shared_ctx, bool stop_share, bool shmem) {
+            assert(shared_ctx == paired && stop_share == (role == prefill));
+            return open_session_with_rpc_latency_fallback(
+                rpc, shared_ctx, shmem, &unsupported, &active,
+                [&](uint32_t latency) {
+                    if (fault == Fault::Options && latency) {
+                        ++options_rejected;
+                        throw std::runtime_error("unknown provider option");
+                    }
+                    return latency;
+                },
+                [&](uint32_t latency) {
+                    calls.emplace_back(role, shmem, latency);
+                    if (fault == Fault::SharedIo && shmem) throw std::runtime_error("QnnHtpShared rejected");
+                    if (latency && (fault == Fault::SessionRpc ||
+                                    (fault == Fault::PrefillRpc && role == prefill))) {
+                        throw std::runtime_error("rpc_control_latency rejected");
+                    }
+                    return std::make_unique<int>(1);
+                }, warn);
+        };
+        bool opened = false;
+        try {
+            opened = try_open_shared_session_group_fail_closed(paired, false, &dangling, open, warn, &group);
+        } catch (const std::runtime_error&) {
+            assert(fault == Fault::SessionRpc && paired && rpc != 0u);
+        }
+        assert(opened == success && unsupported == disable && dangling == expect_dangling);
+        assert(calls == expected && options_rejected == (fault == Fault::Options ? 1 : 0));
+        assert(bool(group.m1) == success && bool(group.pf16) == (paired && success));
+        if (success) {
+            assert(group.htp_shared_enabled == std::get<1>(expected.back()));
+            assert(active == (disable ? 0u : rpc));
+        }
+        if (expect_dangling) {
+            assert(!try_open_shared_session_group_fail_closed(true, false, &dangling, open, warn, &group));
+            assert(dangling && calls == expected);
+        }
+    };
+
+    const Calls both{{primary, true, 100}, {prefill, true, 100}};
+    const Calls plain_rpc{{primary, true, 0}, {prefill, true, 0}};
+    check(Fault::None, true, tuned, true, false, false, both); // R1
+    check(Fault::SharedIo, true, tuned, true, false, false,   // R2
+          {{primary, true, 100}, {primary, false, 100}, {prefill, false, 100}});
+    check(Fault::Options, true, tuned, true, true, false, plain_rpc); // R3
+    check(Fault::SessionRpc, false, tuned, true, true, false,        // R4
+          {{primary, true, 100}, {primary, false, 100}, {primary, false, 0}});
+    check(Fault::SessionRpc, true, tuned, false, false, false, {{primary, true, 100}}); // R5
+    check(Fault::PrefillRpc, true, tuned, false, false, true, both); // R6
+    check(Fault::SessionRpc, true, session_rpc_latency_us(85, sg, true, "0"),
+          true, false, false, plain_rpc); // R7
+    for (Fault fault : {Fault::SessionRpc, Fault::PrefillRpc}) {
+        check(fault, true, unknown, true, false, false, plain_rpc);
+    }
+    // Simultaneous opens and subsequent reloads own independent decisions.
+    auto reject = [&]() { check(Fault::Options, true, tuned, true, true, false, plain_rpc); };
+    auto accept = [&]() { check(Fault::None, true, tuned, true, false, false, both); };
+    std::thread a(reject), b(accept);
+    a.join();
+    b.join();
+    accept();
+
+    // Both attempts failing proves nothing about RPC capability. Definite
+    // model/resource/memory errors should never trigger an RPC comparison.
+    assert(classify_open_failure(std::bad_alloc{}) == OpenFailure::Resource);
+    for (const char* msg : {"other error", "out of memory", "INVALID_PROTOBUF", "memRegister failed"}) {
+        for (bool options : {true, false}) {
+            int count = 0;
+            bool unsupported = false;
+            auto fail = [&]() { ++count; throw std::runtime_error(msg); };
+            try {
+                (void)open_session_with_rpc_latency_fallback(
+                    tuned, false, false, &unsupported, nullptr,
+                    [&](uint32_t lat) { if (options) fail(); return lat; },
+                    [&](uint32_t) { fail(); return 0; },
+                    [](const char*) {});
+                assert(false);
+            } catch (const std::runtime_error&) {
+                assert(count == (std::string(msg) == "other error" ? 2 : 1));
+                assert(!unsupported);
+            }
+        }
+    }
+}
+
+static void test_stateless_registration_retry() {
+    using namespace voice_qnn;
+    assert(!is_qnn_mem_register_error("QNN error handle: 80030"));
+    for (const char* error : {"QNN error handle: 8003", "memRegister failed"}) {
+        for (int prior_successes : {0, 3}) {
+            for (bool retry_fails : {false, true}) {
+                int calls = 0, released = 0;
+                bool shared = true;
+                auto run = [&]() {
+                    return run_stateless_with_io_fallback(
+                        shared,
+                        [&]() {
+                            if (++calls > prior_successes && (shared || retry_fails)) {
+                                throw std::runtime_error(error);
+                            }
+                            return 42;
+                        },
+                        [&]() { assert(shared); shared = false; ++released; });
+                };
+                for (int i = 0; i < prior_successes; ++i) assert(run() == 42);
+                try {
+                    assert(run() == 42 && !retry_fails);
+                } catch (const std::runtime_error&) {
+                    assert(retry_fails);
+                }
+                assert(!shared && calls == prior_successes + 2 && released == 1);
+                try { (void)run(); } catch (const std::runtime_error&) { assert(retry_fails); }
+                assert(calls == prior_successes + 3 && released == 1);
+            }
+        }
+    }
+    int calls = 0;
+    try {
+        (void)run_stateless_with_io_fallback(true,
+            [&]() -> int { ++calls; throw std::runtime_error("driver failure"); },
+            []() { assert(false); });
+        assert(false);
+    } catch (const std::runtime_error&) { assert(calls == 1); }
+    float previous[3] = {1.f, 2.f, 3.f};
+    invalidate_stateless_output(previous, 3u);
+    previous[0] = previous[1] = 4.f;
+    assert(!all_f32_finite(previous, 3u));
+    previous[2] = std::numeric_limits<float>::infinity();
+    assert(!all_f32_finite(previous, 3u));
+    previous[2] = 5.f;
+    assert(all_f32_finite(previous, 3u));
+}
+
 int main() {
+    test_rpc_session_groups();
+    test_stateless_registration_retry();
     // 1. Standard FIPS 180-4 SHA-256 test vectors
     {
         voice_qnn::Sha256 h;
@@ -1430,16 +1596,16 @@ int main() {
                             if (r == Role::Primary) {
                                 ++(*m1_opens);
                                 if ((htp && fl.m1_pre_s) || (!htp && fl.m1_pre_c))
-                                    throw std::runtime_error("m1 pre");
+                                    throw std::runtime_error("QnnHtpShared m1 pre");
                                 if (share) { reg_g("pf"); if (has_b4) reg_g("b4"); }
                             } else if (r == Role::Prefill) {
-                                if (htp && fl.pf_pre_s) throw std::runtime_error("pf pre");
+                                if (htp && fl.pf_pre_s) throw std::runtime_error("QnnHtpShared pf pre");
                                 pop_g("pf");
                                 if ((htp && fl.pf_post_s) || (!htp && fl.pf_post_c))
                                     throw std::runtime_error("pf post");
                             } else {
                                 if (stop) *last_b4_stop = true;  // stop_share does NOT clear unconsumed graphs
-                                if (htp && fl.b4_pre_s) throw std::runtime_error("b4 pre");
+                                if (htp && fl.b4_pre_s) throw std::runtime_error("QnnHtpShared b4 pre");
                                 pop_g("b4");
                                 if (htp && fl.b4_post_s) throw std::runtime_error("b4 post");
                             }
@@ -1478,12 +1644,13 @@ int main() {
                     auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
                     assert(g2.m1 && g2.pf16 && g2.b4 && gm.empty());
                 }
-                // 5. pf16 fails after consume / both fail -> no m1 reopen, b4 still runs w/ stop_share=true
+                // 5. Unknown failure after PF16 consumption must not replay PF16
+                // or M1. B4 still runs w/ stop_share=true and retains shared I/O.
                 {
                     std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
                     Faults fl; fl.pf_post_s = true; fl.pf_post_c = true;
                     auto g = run_case(true, true, fl, &gm, &m1, &w, &b4s);
-                    assert(g.m1 && !g.pf16 && g.b4 && !g.htp_shared_enabled && m1 == 1 && w == 1 && b4s && gm.empty());
+                    assert(g.m1 && !g.pf16 && g.b4 && g.htp_shared_enabled && g.b4->htp && m1 == 1 && w == 1 && b4s && gm.empty());
                 }
                 // 6. b4 fails before consume (shared) -> retry b4(false) + 2nd open
                 {
@@ -1499,7 +1666,7 @@ int main() {
                     std::vector<std::string> gm; int m1 = 0, w = 0; bool b4s = false;
                     Faults fl; fl.b4_post_s = true;
                     auto g = run_case(true, true, fl, &gm, &m1, &w, &b4s);
-                    assert(g.m1 && g.pf16 && !g.b4 && !g.htp_shared_enabled && m1 == 1 && w == 1 && gm.empty());
+                    assert(g.m1 && g.pf16 && !g.b4 && g.htp_shared_enabled && m1 == 1 && w == 1 && gm.empty());
                     auto g2 = run_case(true, true, {}, &gm, &m1, &w, &b4s);
                     assert(g2.m1 && g2.pf16 && g2.b4 && gm.empty());
                 }
@@ -1978,12 +2145,12 @@ int main() {
                     ++(*m1_opens);
                     if (share) { reg_g("pf"); if (has_b4) reg_g("b4"); }
                 } else if (r == Role::Prefill) {
-                    if ((htp && fl.pf_pre_s) || (!htp && fl.pf_pre_c)) throw std::runtime_error("pf pre");
+                    if ((htp && fl.pf_pre_s) || (!htp && fl.pf_pre_c)) throw std::runtime_error("QnnHtpShared pf pre");
                     pop_g("pf");
                     if ((htp && fl.pf_post_s) || (!htp && fl.pf_post_c)) throw std::runtime_error("pf post");
                 } else {
                     (void)stop;
-                    if ((htp && fl.b4_pre_s) || (!htp && fl.b4_pre_c)) throw std::runtime_error("b4 pre");
+                    if ((htp && fl.b4_pre_s) || (!htp && fl.b4_pre_c)) throw std::runtime_error("QnnHtpShared b4 pre");
                     pop_g("b4");
                     if ((htp && fl.b4_post_s) || (!htp && fl.b4_post_c)) throw std::runtime_error("b4 post");
                 }
@@ -2009,6 +2176,7 @@ int main() {
                 [&](const char*) { ++warns; }, &g);
             assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
             assert(gm.size() == 1 && gm[0] == "pf");
+            assert(total_opens == 3); // primary plus two attempts on a pre-consumption I/O error.
 
             // Subsequent shared-group open fails closed immediately without touching graph map.
             const std::vector<std::string> gm_snap = gm;
@@ -2040,6 +2208,7 @@ int main() {
                 [&](const char*) { ++warns; }, &g);
             assert(!ok1 && !g.m1 && !g.pf16 && m1_opens == 1 && dangling && warns == 1);
 
+            assert(total_opens == 2); // No speculative replay after an unknown failure.
             const int opens_before = total_opens;
             const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
                 /*has_pf16=*/true, /*has_b4=*/true, &dangling,
@@ -2064,6 +2233,7 @@ int main() {
                 [&](const char*) { ++warns; }, &g);
             assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
 
+            assert(total_opens == (post_fail ? 3 : 4));
             const int opens_before = total_opens;
             const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
                 /*has_pf16=*/true, /*has_b4=*/false, &dangling,
@@ -2426,23 +2596,23 @@ int main() {
             // `parse_rpc_control_latency_us` parsing, whitespace trimming & fail-safe bounds.
             assert(voice_qnn::parse_env_bool_flag("  yes \t", &parsed) && parsed);
             assert(voice_qnn::parse_env_bool_flag(" off\n", &parsed) && !parsed);
-            assert(voice_qnn::parse_rpc_control_latency_us(nullptr) == 100u);
-            assert(voice_qnn::parse_rpc_control_latency_us("") == 100u);
-            assert(voice_qnn::parse_rpc_control_latency_us("   ") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us(nullptr) == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("   ") == 0u);
             assert(voice_qnn::parse_rpc_control_latency_us("0") == 0u);
             assert(voice_qnn::parse_rpc_control_latency_us("off") == 0u);
             assert(voice_qnn::parse_rpc_control_latency_us(" FALSE ") == 0u);
             assert(voice_qnn::parse_rpc_control_latency_us(" 50 ") == 50u);
             assert(voice_qnn::parse_rpc_control_latency_us("10000") == 10000u);
-            assert(voice_qnn::parse_rpc_control_latency_us("10001") == 100u);
-            assert(voice_qnn::parse_rpc_control_latency_us("-1") == 100u);
-            assert(voice_qnn::parse_rpc_control_latency_us("abc") == 100u);
+            assert(voice_qnn::parse_rpc_control_latency_us("10001") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("-1") == 0u);
+            assert(voice_qnn::parse_rpc_control_latency_us("abc") == 0u);
 
             // 14f. `open_session_with_rpc_latency_fallback`:
             // - Shared EP context (`share_ctx=true`) NEVER retries `Ort::Session` on failure (fail-closed).
             // - `use_htp_shared=true` NEVER misattributes `QnnHtpShared` failure to `rpc_control_latency`.
             // - `AppendExecutionProvider` rejection falls back cleanly and latches `rpc_lat_unsupported`.
-            // - Standalone CPU-IO (`!share_ctx && !use_htp_shared`) retries once and latches globally.
+            // - Standalone CPU-IO (`!share_ctx && !use_htp_shared`) retries once and latches within this open.
             {
                 bool rpc_unsup = false;
                 uint32_t active_lat = 100u;
@@ -2496,7 +2666,7 @@ int main() {
                 assert(s1 != nullptr && rpc_unsup && active_lat == 0u);
                 assert(seen_lats.size() == 2u && seen_lats[0] == 100u && seen_lats[1] == 0u);
 
-                // Next subgraph skips 100us immediately due to latched `rpc_unsup`.
+                // Next sibling skips 100us immediately due to latched `rpc_unsup`.
                 auto s2 = voice_qnn::open_session_with_rpc_latency_fallback(
                     100u, /*share_ctx=*/false, /*use_htp_shared=*/false,
                     &rpc_unsup, &active_lat,

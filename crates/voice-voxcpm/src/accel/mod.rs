@@ -428,12 +428,62 @@ pub trait LmBackboneAccel: Send + Sync {
     ) -> Result<Box<dyn LmBackboneSession + 'a>, TtsError>;
 }
 
+/// Stable, path-free failure reason for slim bundles. ABI v3 only provides a
+/// string for vendor details. Unknown errors must not be blamed on RPC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenFailure {
+    NotAuthorized,
+    WrongTarget,
+    MissingRuntime,
+    InvalidGraphs,
+    DriverConfig,
+    Resources,
+    DanglingGroup,
+    Other,
+}
+
+impl OpenFailure {
+    pub(crate) fn classify(msg: &str) -> Self {
+        let msg = msg.to_ascii_lowercase();
+        let has = |terms: &[&str]| terms.iter().any(|term| msg.contains(term));
+        if msg.contains("shared ep context group is dangling") {
+            Self::DanglingGroup
+        } else if has(&["out of memory", "bad_alloc", "cannot allocate", "resource exhausted"]) {
+            Self::Resources
+        } else if has(&["invalid_config", "invalid config", "unsupported configuration"]) {
+            Self::DriverConfig
+        } else if has(&["missing lib", "dlopen failed", "cannot open shared object"]) {
+            Self::MissingRuntime
+        } else if has(&["target_tag", "target tag", "unsupported hexagon", "arch mismatch"]) {
+            Self::WrongTarget
+        } else if has(&["manifest", "fingerprint", "missing graph", "hash mismatch"]) {
+            Self::InvalidGraphs
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(crate) fn guidance(self) -> &'static str {
+        match self {
+            Self::NotAuthorized => "accelerator denied by device policy",
+            Self::WrongTarget => "incompatible accelerator target; select a matching model",
+            Self::MissingRuntime => "accelerator plugin or runtime library missing",
+            Self::InvalidGraphs => "required graphs missing or invalid; reload a compatible model",
+            Self::DriverConfig => "driver rejected the session configuration",
+            Self::Resources => "accelerator resources exhausted; free memory and reload",
+            Self::DanglingGroup => "shared context did not close; restart the engine process or select a compatible model",
+            Self::Other => "accelerator unavailable; reload or select a compatible model",
+        }
+    }
+}
+
 /// Resolved bundle of optional HTP subgraph handles for VoxCPM (`LocDiT` + optional `LocEnc`,
 /// `B=1` + optional `B=4`, plus optional Full-NPU `base_lm`/`res_lm` on native-W4A16 Hexagon),
 /// governed by the strictly closed `ExecutionProfile`.
 #[derive(Default)]
 pub struct VoxCpmHtpBundle {
     pub(crate) catalog: Catalog,
+    pub(crate) open_failure: Option<OpenFailure>,
     pub profile: ExecutionProfile,
     pub loc_dit_b1: Option<Arc<dyn PatchDiffusionSolver>>,
     pub loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,
@@ -444,6 +494,21 @@ pub struct VoxCpmHtpBundle {
 }
 
 impl VoxCpmHtpBundle {
+    pub(crate) fn require_full_npu(&self) -> Result<(), TtsError> {
+        if self.profile.offloads_lm()
+            && self.lm_backbone.is_some()
+            && self.loc_enc_b1.is_some()
+            && self.loc_dit_b1.is_some()
+        {
+            return Ok(());
+        }
+        let reason = self.open_failure.unwrap_or(OpenFailure::InvalidGraphs);
+        Err(TtsError::InvalidModel(format!(
+            "NPU-only slim VoxCPM2 bundle requires Full-NPU acceleration (CPU fallback weights omitted): {}",
+            reason.guidance()
+        )))
+    }
+
     pub fn cpu_only() -> Self {
         Self::default()
     }

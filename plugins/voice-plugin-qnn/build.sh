@@ -12,6 +12,7 @@ set -euo pipefail
 #   ANDROID_NDK_HOME (default: /opt/android-ndk-r29)
 #   ANDROID_API      (default: 31)
 #   OUT_DIR          (default: <repo>/target/plugins/arm64-v8a)
+#   VOICE_XIAOMI18_V85=1  Restricted Xiaomi 18 build, never set for universal releases
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -81,6 +82,13 @@ if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
     PREFIX_FLAGS+=("-ffile-prefix-map=${HOME}=/user")
 fi
 
+POLICY_FLAGS=()
+case "${VOICE_XIAOMI18_V85:-0}" in
+    0) ;;
+    1) POLICY_FLAGS+=("-DVOICE_XIAOMI18_V85=1") ;;
+    *) echo "ERROR: VOICE_XIAOMI18_V85 must be 0 or 1" >&2; exit 1 ;;
+esac
+
 if [[ ! -x "${CXX}" ]]; then
     echo "ERROR: Android NDK clang++ not found at ${CXX}" >&2
     exit 1
@@ -98,6 +106,7 @@ echo "[build] Compiling ${OUT_SO} (API ${ANDROID_API}, 16KB page aligned, -Werro
     -std=c++17 \
     -O3 \
     -g1 \
+    "${POLICY_FLAGS[@]}" \
     "${PREFIX_FLAGS[@]}" \
     -fPIC \
     -fvisibility=hidden \

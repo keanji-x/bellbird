@@ -412,6 +412,9 @@ impl LoadedModel for VoxCpm15Pipeline {
             }
             self.residency_epoch.load(Ordering::Acquire)
         };
+        if self.npu_only {
+            super::resident::check_shared_group(&self.npu_reinit_attempts)?;
+        }
         let fresh_bundle = if self.load_stats.dims.is_v2 {
             resolve_voxcpm_accel_bundle_with_publish(
                 &self.profile,
@@ -426,6 +429,9 @@ impl LoadedModel for VoxCpm15Pipeline {
         } else {
             VoxCpmHtpBundle::cpu_only()
         };
+        if self.npu_only {
+            super::resident::check_reopened_bundle(&self.npu_reinit_attempts, &fresh_bundle)?;
+        }
         let fresh_health = Arc::clone(&fresh_bundle.health);
         let fresh = PreparedVox::try_new(
             (Arc::clone(&self.container), Arc::clone(&self.repack), fresh_health),

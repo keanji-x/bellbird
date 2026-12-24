@@ -212,3 +212,70 @@ def test_registered_soc_resolves_without_reusing_arch_default():
     assert resolve_target("v85", "voxcpm2-npu-sm8975").soc_model == "103"
     with pytest.raises(ValueError):
         resolve_target("v81", "voxcpm2-npu-sm8750")
+
+
+@pytest.mark.parametrize("length", [256, 512])
+@pytest.mark.parametrize("kind", ["mixed", "standard"])
+def test_xiaomi18_export_matrix(kind, length):
+    name = f"xiaomi18-{kind}-{length}"
+    spec, lock = recipe.resolve(name)
+    plan = recipe.build_plan(name, "voxcpm2-npu-v85", "v85")
+    assert not plan["archive"] and plan["kv_length"] == length
+    assert plan["precision"]["locenc"]["o_down"] == 8
+    assert spec["calibration_sha256"] == recipe.calibration_inputs(lock)["_calib_v2_cache.npz"]
+    assert lock["model_fp"] == recipe.load("voxcpm2-v3")[1]["model_fp"]
+    with pytest.raises(ValueError, match="target"):
+        recipe.build_plan(name, "voxcpm2-npu-v79", "v79")
+    _, _, decode, prefill = recipe.export_commands(spec, Path("hf"), Path("cache"), Path("out"))
+    for cmd in (decode, prefill):
+        assert cmd[cmd.index("--max-seq") + 1] == str(length)
+        if length == 256:
+            # Keep the original 256 recipe receipt and export CLI valid.
+            assert "calibration_length" not in spec["lm"]
+            assert "--calib-max-seq" not in cmd
+        else:
+            assert cmd[cmd.index("--calib-max-seq") + 1] == "256"
+        assert cmd[cmd.index("--base-float-down") + 1] == "2,27"
+        assert cmd[cmd.index("--v-bits") + 1] == "8"
+        if kind == "mixed":
+            assert cmd[cmd.index("--down-bits") + 1] == "4"
+            assert cmd[cmd.index("--w8-base-down") + 1] == "1,26"
+            assert plan["precision"]["lm"]["base_int8_down"] == [1, 26]
+        else:
+            assert cmd[cmd.index("--down-bits") + 1] == "8"
+            assert "--w8-base-down" not in cmd
+    assert "--prefill-report" in prefill
+
+
+@pytest.mark.parametrize("indices", [[1, 1], [True], [-1], [28], [2], [27]])
+def test_invalid_int8_exceptions(indices):
+    spec, _ = recipe.resolve("xiaomi18-mixed-256")
+    spec["lm"]["base_int8_down"] = indices
+    with pytest.raises(ValueError):
+        recipe.validate(spec)
+
+
+@pytest.mark.parametrize("width", [True, 63, 257, 256.0, "256"])
+def test_calibration_length_requires_bounded_integer(width):
+    spec, _ = recipe.resolve("xiaomi18-mixed-256")
+    spec["lm"]["calibration_length"] = width
+    with pytest.raises(ValueError, match="calibration length"):
+        recipe.validate(spec)
+
+
+def test_paired_trials_share_corpus_but_use_private_caches(tmp_path):
+    corpora = set()
+    caches = set()
+    for length in (256, 512):
+        for kind in ("mixed", "standard"):
+            name = f"xiaomi18-{kind}-{length}"
+            spec, lock = recipe.resolve(name)
+            _, _, decode, prefill = recipe.export_commands(spec, Path("hf"), Path("cache"), tmp_path / name)
+            cache = decode[decode.index("--cache-path") + 1]
+            assert cache == prefill[prefill.index("--cache-path") + 1]
+            caches.add(cache)
+            corpora.add((lock["inputs"]["_calib_v2_cache.npz"],
+                         spec["lm"].get("calibration_length", spec["kv_length"])))
+    assert len(caches) == 4
+    assert len(corpora) == 1
+    assert corpora.pop()[1] == 256

@@ -56,6 +56,20 @@ fn resolve_ming_decode_perf_hint(
     decode_perf_hint(base_hint)
 }
 
+// The V85 Ming LM can return finite tensors and EOS yet produce corrupt
+// speech on SM8950. Start with the resident CPU backbone on this pairing.
+// DiT/feedback and the waveform graphs retain their own accelerator health.
+fn use_cpu_lm(sm8950_v85: bool, override_raw: Option<&str>) -> bool {
+    voice_runtime::parse_bool_flag(override_raw).unwrap_or(sm8950_v85)
+}
+
+fn check_ming_pcm(pcm: &[f32]) -> Result<(), TtsError> {
+    if pcm.iter().any(|s| !s.is_finite()) {
+        return Err(TtsError::Internal("non-finite Ming waveform".into()));
+    }
+    Ok(())
+}
+
 fn detect_ming_waveform_anomaly(
     frames: usize,
     sample_count: u64,
@@ -543,9 +557,10 @@ impl VoicePipeline for MingPipeline {
             .execution_info()
             .map(|i| i.loc_dit_backend)
             .unwrap_or_else(|| "cpu".into());
-        let force_cpu_lm =
-            voice_runtime::parse_bool_flag(std::env::var("VOICE_MING_CPU_LM").ok().as_deref())
-                .unwrap_or(false);
+        let force_cpu_lm = use_cpu_lm(
+            profile.npu.supports_sm8950_tuning(self.backend.target().as_str()),
+            std::env::var("VOICE_MING_CPU_LM").ok().as_deref(),
+        );
         let steady_wave =
             voice_runtime::parse_bool_flag(std::env::var("VOICE_MING_STEADY_WAVE").ok().as_deref())
                 .unwrap_or(false);
@@ -1008,6 +1023,7 @@ impl Resident {
             let ready_pcm = wave_frag.push_frame(z, cpu.pool(), token)?;
             stats.wave_ms += t_wave.elapsed().as_secs_f64() * 1000.0;
             if !ready_pcm.is_empty() {
+                check_ming_pcm(&ready_pcm)?;
                 stats.record_pcm(&ready_pcm);
                 on_pcm(&ready_pcm)?;
             }
@@ -1053,6 +1069,7 @@ impl Resident {
         let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
         stats.wave_ms += t_wave.elapsed().as_secs_f64() * 1000.0;
         if !tail_pcm.is_empty() {
+            check_ming_pcm(&tail_pcm)?;
             stats.record_pcm(&tail_pcm);
             on_pcm(&tail_pcm)?;
         }

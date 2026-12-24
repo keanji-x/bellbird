@@ -1,13 +1,12 @@
 //! Intra-paragraph batched (B=1..=4) autoregressive + LocDiT patch generation loop
 //! with active-lane compaction and ordered lane flushing.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
 use std::time::Instant;
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError};
 use voice_hal::{ClusterThreadPool, StaticArena};
 use voice_nn::KvCache;
-use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::thermal;
 
@@ -15,6 +14,7 @@ use crate::accel::{LmDecodeLanes, PatchSolveInput};
 use crate::backbone::{BatchDecodeCtx, MiniCpmScratch};
 use crate::local_modules::{LocDiTBuffers, RngState};
 use crate::scheduler;
+use crate::scheduler::stream::{current_level, BatchPools, ThermalBackoff};
 
 use super::prefill::PrefillCtx;
 use super::{
@@ -55,7 +55,7 @@ impl<'a> VoxCpm15Engine<'a> {
         F: FnMut(BatchPatchEvent) -> Result<(), TtsError>,
     {
         self.generate_latents_sentences_batch_with_thermal(
-            ar_pool,
+            BatchPools::Offline(ar_pool),
             sentences,
             &BatchGenRequest {
                 batch_size,
@@ -66,16 +66,18 @@ impl<'a> VoxCpm15Engine<'a> {
                 },
             },
             cancel,
+            &mut ThermalBackoff::default(),
             on_event,
         )
     }
 
     pub(crate) fn generate_latents_sentences_batch_with_thermal<F>(
         &self,
-        ar_pool: &ClusterThreadPool,
+        mut pools: BatchPools<'_>,
         sentences: &[String],
         req: &BatchGenRequest<'_>,
         cancel: &CancelToken,
+        heat: &mut ThermalBackoff,
         mut on_event: F,
     ) -> Result<(f64, f64, f64, f64, Vec<usize>), TtsError>
     where
@@ -149,6 +151,18 @@ impl<'a> VoxCpm15Engine<'a> {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
+            let ar_pool = match &mut pools {
+                BatchPools::Offline(pool) => *pool,
+                BatchPools::Streaming(live, profile) => {
+                    let level = thermal_status.map_or(ThermalLevel::None, current_level);
+                    live.refresh(profile, level);
+                    diagnostics::log(|| format!(
+                        "stage=vox_schedule batch=4 wave={wave_start} thermal={level:?} ar={:?} voc_threads={}",
+                        live.ar.active_core_ids(), live.voc_threads(),
+                    ));
+                    &live.ar
+                }
+            };
             let runway = feedback.and_then(scheduler::PlaybackRunway::remaining);
             let w = planner.choose(&sentences[wave_start..], batch_size, runway);
             let wave_end = wave_start + w;
@@ -179,6 +193,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 let Some(pre) = self.prefill_sentence(
                     &mut PrefillCtx {
                         pool: ar_pool,
+                        hint: heat.limit(cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint), thermal_status),
                         arena: &arena,
                         ext_lm: lm_session.as_deref_mut(),
                         enc_seq: &mut enc_seq_single,
@@ -267,12 +282,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 }
                 let pool = thermal::frame_pool(ar_pool, &mut limited, thermal_status);
                 let cpu = self.cpu_backend(pool, &arena);
-                let active_perf_hint = match thermal_status
-                    .map(|s| ThermalLevel::from(s.load(Ordering::Acquire)))
-                {
-                    Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
-                    _ => cfg.perf_hint,
-                };
+                let active_perf_hint = heat.limit(cfg.perf_hint, thermal_status);
                 let n_act = active.len();
 
                 // 1. Batched mu_batch [n_act, mu_dim] via lm_to_dit_proj & res_to_dit_proj

@@ -43,6 +43,9 @@ PROFILES_DIR = REPO_ROOT / "build" / "profiles"
 SOC_REGISTRY_PATH = qnn_targets.SOC_REGISTRY_PATH
 DEFAULT_LOCAL_CONFIG = REPO_ROOT / "build" / "local.toml"
 DEFAULT_PROFILE_ID = "voxcpm2-npu-v79"
+# x18test (40200) shipped this Flutter source. Keep its home screen and
+# interaction model independent of later changes to the mainline app.
+XIAOMI18_UI_REV = "2b80659e2c8a5c650b93b67fe69ce46a2a16d6ba"
 BUILD_MODES = ("all-in-one", "core", "bbpack")
 HOST_PACKAGE_NAME = "io.bellbird.tts"
 MAX_PROFILE_EXTENDS_DEPTH = 4

@@ -1,0 +1,16 @@
+# V85 trial. Keep acoustic calibration and sensitivity protection fixed.
+base = "voxcpm2-v3"
+target_arch = "v85"
+kv_length = 512
+calibration_sha256 = "38cced95cf1d8bc75810bc9c8d58c5fd250ce7c8866723a679cff7ed771004d2"
+
+[lm]
+# Freeze the LM calibration traces across both KV windows.
+calibration_length = 256
+down_bits = 4
+v_bits = 8
+base_int8_down = [1, 26]
+base_float_down = [2, 27]
+
+[locenc]
+retain_sensitive_int8 = true

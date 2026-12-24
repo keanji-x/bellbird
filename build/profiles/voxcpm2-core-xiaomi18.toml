@@ -1,0 +1,20 @@
+# Private upgrade track. Keep the official Core trust list and defaults independent.
+extends = "voxcpm2-core-qcom"
+
+[profile]
+id = "voxcpm2-core-xiaomi18"
+name = "Bellbird Xiaomi 18 Core (SM8950)"
+description = "V85-only Core with legacy Xiaomi 18 model signing key and gated QNN tuning."
+version_suffix = "xiaomi18"
+release_vendor_slug = "xiaomi18"
+default_version = "v0.4.2-local.3"
+default_build_number = 40203
+
+[accel]
+hexagon_arch = "v85"
+target_tag = "qnn:v85"
+required_runtime_libs = [
+    "libonnxruntime.so", "libQnnSystem.so", "libQnnHtp.so",
+    "libQnnHtpV85Stub.so", "libQnnHtpV85Skel.so",
+]
+optional_arch_runtime_libs = []

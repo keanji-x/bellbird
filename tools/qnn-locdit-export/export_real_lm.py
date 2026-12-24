@@ -341,6 +341,8 @@ def save_lm_calib_cache(
     res_stats: Dict[str, Tuple[float, float]],
     eval_steps: List[dict],
     max_seq: int = MAX_SEQ,
+    *,
+    calib_max_seq: int | None = None,
 ) -> None:
     payload: Dict[str, np.ndarray] = {
         "calib_schema_version": np.array(CALIB_SCHEMA_VERSION, dtype=np.int32),
@@ -356,6 +358,10 @@ def save_lm_calib_cache(
         "eval_res_x_in": np.stack([s["res_x_in"] for s in eval_steps], axis=0),
         "eval_res_out": np.stack([s["res_out"] for s in eval_steps], axis=0),
     }
+    # Legacy caches always calibrated at graph width. Preserve their format
+    # when both widths match, including all standalone default exports.
+    if calib_max_seq is not None and calib_max_seq != max_seq:
+        payload["calib_max_seq"] = np.array(calib_max_seq, dtype=np.int32)
     np.savez(cache_path, **payload)
     print(
         f"[calib] Cached streaming min/max stats (schema=v{CALIB_SCHEMA_VERSION}, max_seq={max_seq}, "
@@ -364,14 +370,18 @@ def save_lm_calib_cache(
     )
 
 
-def load_lm_calib_cache(cache_path: str, expected_max_seq: int):
+def load_lm_calib_cache(cache_path: str, expected_max_seq: int, *, calib_max_seq: int | None = None):
     d = np.load(cache_path, allow_pickle=False)
     schema = int(d["calib_schema_version"]) if "calib_schema_version" in d else 1
     cached_max_seq = int(d["max_seq"]) if "max_seq" in d else None
-    if schema != CALIB_SCHEMA_VERSION or cached_max_seq != int(expected_max_seq):
+    cached_calib = int(d["calib_max_seq"]) if "calib_max_seq" in d else cached_max_seq
+    expected_calib = expected_max_seq if calib_max_seq is None else calib_max_seq
+    if (schema != CALIB_SCHEMA_VERSION or cached_max_seq != int(expected_max_seq)
+            or cached_calib != expected_calib):
         raise ValueError(
             f"Incompatible LM calib cache {cache_path}: schema={schema} (expected {CALIB_SCHEMA_VERSION}), "
-            f"max_seq={cached_max_seq} (expected {expected_max_seq})"
+            f"max_seq={cached_max_seq} (expected {expected_max_seq}), "
+            f"calib_max_seq={cached_calib} (expected {expected_calib})"
         )
     base_stats = {str(k): (float(v[0]), float(v[1])) for k, v in zip(d["base_keys"], d["base_minmax"])}
     res_stats = {str(k): (float(v[0]), float(v[1])) for k, v in zip(d["res_keys"], d["res_minmax"])}
@@ -883,6 +893,8 @@ def main():
     ap.add_argument("--prefill-report", help="Record verified prefill graph hashes and errors")
     ap.add_argument("--seq-len", type=int, default=1)
     ap.add_argument("--max-seq", type=int, default=MAX_SEQ, help="Static KV cache length (e.g. 256 or 512)")
+    ap.add_argument("--calib-max-seq", type=int,
+                    help="Collect LM calibration traces at this KV length (default: --max-seq)")
     ap.add_argument("--force", action="store_true")
     ap.add_argument(
         "--hf-dir",
@@ -911,6 +923,9 @@ def main():
     max_seq = int(args.max_seq)
     if not (64 <= max_seq <= 4096):
         raise ValueError(f"--max-seq must be in [64, 4096], got {max_seq}")
+    calib_max_seq = max_seq if args.calib_max_seq is None else args.calib_max_seq
+    if not 64 <= calib_max_seq <= max_seq:
+        raise ValueError(f"--calib-max-seq must be in [64, {max_seq}], got {calib_max_seq}")
     calib_npz = args.calib_npz or "./out/htp-onnx/_calib_v2_cache.npz"
     sf_path = os.path.join(hf_dir, "model.safetensors")
     w8_base = {int(x) for x in args.w8_base_down.split(",") if x.strip()}
@@ -934,11 +949,12 @@ def main():
     ]
     eval_prompt = "清晨的阳光穿过树叶洒在湖面上，远处的山峦被薄雾轻轻笼罩。"
 
-    cache_path = args.cache_path or os.path.join(out_dir, f"_lm_calib_cache_kv{max_seq}.npz")
+    calib_suffix = "" if calib_max_seq == max_seq else f"_calib{calib_max_seq}"
+    cache_path = args.cache_path or os.path.join(out_dir, f"_lm_calib_cache_kv{max_seq}{calib_suffix}.npz")
     loaded_cache = None
     if os.path.exists(cache_path):
         try:
-            loaded_cache = load_lm_calib_cache(cache_path, expected_max_seq=max_seq)
+            loaded_cache = load_lm_calib_cache(cache_path, expected_max_seq=max_seq, calib_max_seq=calib_max_seq)
         except ValueError as exc:
             if args.cache_path and not args.force:
                 raise
@@ -965,11 +981,16 @@ def main():
             for k in f.keys():
                 if not k.startswith("feat_decoder."):
                     sd_full[k] = f.get_tensor(k).float()
+        # Hold enrollment and generated patch counts fixed for paired KV
+        # experiments. Export and both verification paths keep the real KV size.
         base_trace, res_trace, eval_steps = collect_lm_traces(
-            sd_full, cfg, vocab, torch.from_numpy(cos_np), torch.from_numpy(sin_np),
-            calib_prompts, eval_prompt, calib_npz, max_seq=max_seq,
+            sd_full, cfg, vocab,
+            torch.from_numpy(cos_np[:, :, :calib_max_seq]),
+            torch.from_numpy(sin_np[:, :, :calib_max_seq]),
+            calib_prompts, eval_prompt, calib_npz, max_seq=calib_max_seq,
         )
-        save_lm_calib_cache(cache_path, base_trace, res_trace, eval_steps, max_seq=max_seq)
+        save_lm_calib_cache(cache_path, base_trace, res_trace, eval_steps,
+                            max_seq=max_seq, calib_max_seq=calib_max_seq)
         del sd_full
         gc.collect()
 

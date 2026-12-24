@@ -444,6 +444,12 @@ impl ClusterThreadPool {
         Self::with_mask_and_spin(role, core_ids, mask, spin_iters)
     }
 
+    /// Caller-only pool without an affinity request. Slot 0 is a logical worker
+    /// index only. The active mask is empty and no background worker is spawned.
+    pub fn unbound(role: ClusterRole) -> Self {
+        Self::with_mask_and_spin(role, vec![0], Vec::new(), 0)
+    }
+
     /// Build a pool whose workers share the cluster bitmask of `core_ids`.
     pub fn with_cores(role: ClusterRole, core_ids: Vec<usize>) -> Self {
         Self::with_cores_and_spin(role, core_ids, DEFAULT_SPIN_ITERS)

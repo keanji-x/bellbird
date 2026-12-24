@@ -7,27 +7,28 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use voice_contract::{CancelToken, ThermalLevel, TtsError, VoiceInfo};
-use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
+use voice_hal::{ClusterThreadPool, DeviceProfile};
 use voice_models::text_frontend::{split_with_ranges_budget, ChunkBudget, Sentence};
 use voice_models::voice_store::AnchorOrigin;
 use voice_models::INTER_SENTENCE_PAUSE_MS;
-use voice_runtime::accel::{AccelOffloadConfig, ExecutionProfile, PerfHint};
+use voice_runtime::accel::{AccelOffloadConfig, PerfHint};
 use voice_runtime::decoder::DecoderFactory;
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{self, enter, Phase};
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::{StreamItem, StreamSender, WorkerPermit};
-use voice_runtime::thermal;
+use crate::scheduler::stream::{current_level, StreamPolicy, StreamPools, ThermalBackoff};
 use voice_runtime::VocoderPrecision;
 
 use super::anchor::{prepare_design_anchor, ColdAnchorEnv, VoiceAnchorMode};
 use super::custom_voices::{resolve_custom_voice_prompt, CustomVoiceResolveCtx};
 use super::pause_policy::{effective_pause_scale_rate, select_sentence_control_for_mode};
+use super::recovery::{can_retry_cpu, has_cpu_modules, join_stages, FailureStage};
 use super::resident::{
     ensure_prompt_embeds_cached, recover_prepared_resident, BuiltinAnchorGate, EmbedCacheCtx,
     PreparedVox, ResidentRecoveryCtx,
 };
-use super::vocoder_worker::{run_vocoder_worker, VocMsg, VocoderWorkerCtx};
+use super::vocoder_worker::{run_vocoder_worker, VocMsg, VocoderError, VocoderWorkerCtx};
 use super::{send_item_cancellable, BuiltinAnchorCtx, VoxCpm15Pipeline};
 use crate::profile::{Stage, StageTimer};
 use crate::{VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache, VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY};
@@ -71,101 +72,16 @@ pub(super) struct StreamJob {
 
 type PromptAndAudit = (Option<(u64, VoxCpmVoicePrompt)>, Option<(u64, Vec<Vec<f32>>)>);
 
-pub(super) fn parse_bool_env(name: &str) -> bool {
-    voice_runtime::parse_bool_flag(std::env::var(name).ok().as_deref()).unwrap_or(false)
-}
-
-pub(super) fn htp_vocoder_threads_override() -> Option<usize> {
-    std::env::var("VOICE_VOX_HTP_VOC_THREADS")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, 2))
-}
-
-/// Select dedicated non-overlapping Perf-cluster cores for AudioVAE under HTP offload.
-///
-/// - When cool (`< Severe`) and at least 2 idle Perf cores remain outside `ar_core_ids`,
-///   assigns up to 2 idle Perf cores (measured -33% to -37% AudioVAE time on SM8950/V85).
-/// - Scales down to 1 core on `ThermalLevel::Severe`/`Critical` or smaller Perf clusters,
-///   and never steals Prime cores.
-pub(super) fn select_htp_vocoder_cores(
-    perf_mask: &[usize],
-    ar_core_ids: &[usize],
-    lvl: ThermalLevel,
-    max_override: Option<usize>,
-) -> Vec<usize> {
-    let target = if lvl >= ThermalLevel::Severe {
-        1
-    } else {
-        max_override.unwrap_or(2).clamp(1, 2)
-    };
-    let idle: Vec<usize> = perf_mask
-        .iter()
-        .copied()
-        .filter(|core| !ar_core_ids.contains(core))
-        .take(target)
-        .collect();
-    if !idle.is_empty() {
-        idle
-    } else {
-        perf_mask.iter().copied().take(1).collect()
-    }
-}
-
-/// Elevate `Balanced` to `Sustained` when cool (`< Moderate`, `!headroom_hot`) and playback
-/// speed exceeds `1.15x` to eliminate underruns without incurring unnecessary heat at `1.0x`.
-/// Under warm thermal (`>= Moderate`) or hot ADPF headroom (`>= 0.95`), always step down to
-/// `PerfHint::Eco` so hot devices never get upgraded to `Sustained`.
-pub(super) fn select_stream_perf_hint(
-    htp_offloaded: bool,
-    base_hint: PerfHint,
-    speech_rate: f32,
-    lvl: ThermalLevel,
-    headroom_hot: bool,
-    rate_adapt_enabled: bool,
-) -> PerfHint {
-    if !htp_offloaded {
-        return PerfHint::from_thermal(lvl);
-    }
-    if lvl >= ThermalLevel::Moderate || headroom_hot {
-        return PerfHint::Eco;
-    }
-    if rate_adapt_enabled && speech_rate > 1.15 && base_hint == PerfHint::Balanced {
-        PerfHint::Sustained
-    } else {
-        base_hint
-    }
-}
-
-/// One-shot cold-state `Sustained` prefill pulse to cut TTFA while decode stays at `Balanced`.
-pub(super) fn select_prefill_perf_hint(
-    htp_offloaded: bool,
-    decode_hint: PerfHint,
-    lvl: ThermalLevel,
-    headroom_hot: bool,
-    pulse_enabled: bool,
-) -> Option<PerfHint> {
-    if htp_offloaded
-        && pulse_enabled
-        && lvl == ThermalLevel::None
-        && !headroom_hot
-        && decode_hint == PerfHint::Balanced
-    {
-        Some(PerfHint::Sustained)
-    } else {
-        None
-    }
-}
-
 impl StreamJob {
     pub(super) fn run(mut self) {
         let _permit = &self.permit;
         if self.cancel.is_cancelled() {
             return;
         }
-        let initial_prompt_backup = self.initial_prompt.clone();
+        let mut initial_prompt_backup = self.initial_prompt.clone();
         let mut fallback_triggered = false;
         let mut fallback_fault: u8 = 0;
+        let mut fallback_stage = None;
         let mut last_backend_label = String::from("cpu");
         let mut last_profile_label = String::from("CpuOnly");
         let mut last_ar_threads = 0usize;
@@ -177,7 +93,10 @@ impl StreamJob {
         let _scope = self.trace.attach();
 
         let final_res: Result<(), TtsError> = 'attempt: {
-            for _attempt in 0..2 {
+            for attempt in 0..2 {
+                if self.cancel.is_cancelled() {
+                    break 'attempt Err(TtsError::Cancelled);
+                }
                 last_prefill_pulse = false;
                 let bind_start = Instant::now();
                 let (resident, reused) = match recover_prepared_resident(&ResidentRecoveryCtx {
@@ -206,14 +125,20 @@ impl StreamJob {
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
                 let exec_profile = eng.execution_profile();
-                let htp_offloaded = exec_profile.uses_accel();
-                let lm_offloaded = exec_profile.offloads_lm();
+                if attempt > 0 && exec_profile.uses_accel() {
+                    break 'attempt Err(TtsError::Internal(
+                        "VoxCPM resident changed during CPU recovery".into(),
+                    ));
+                }
+                let uses_accel = exec_profile.uses_accel();
+                let policy = StreamPolicy::new(&self.profile, exec_profile, eng.dims.is_v2);
+                let mut heat = ThermalBackoff::default();
                 last_backend_label = eng.loc_dit_backend_name().to_string();
                 last_profile_label = format!("{exec_profile:?}");
 
-                let (mut ar_pool, voc_pool) = self.build_pools(exec_profile);
-                last_ar_threads = ar_pool.num_threads();
-                last_voc_threads = voc_pool.num_threads();
+                let mut pools = StreamPools::new(&self.profile, policy, self.thermal_level(), false);
+                last_ar_threads = pools.ar.num_threads();
+                last_voc_threads = pools.voc_threads();
 
                 let chunk_budget = ChunkBudget::for_lm_max_seq(eng.external_lm_max_seq());
                 let sentences = StageTimer::new(Stage::Frontend, "cpu")
@@ -240,43 +165,51 @@ impl StreamJob {
                 let emitted_any_pcm = Arc::new(AtomicBool::new(false));
                 let npu_only = self.npu_only;
                 let cancel_check = self.cancel.clone();
-                let mut try_fallback = |err: &TtsError| -> bool {
-                    if let TtsError::Internal(_) = err {
-                        if htp_offloaded && !cancel_check.is_cancelled() {
-                            // Always poison the failing HTP backend latch so subsequent requests
-                            // recover cleanly even if PCM was already emitted on this stream.
-                            resident.borrow_owner().2.poison();
-                            if !npu_only
-                                && !fallback_triggered
-                                && !emitted_any_pcm.load(Ordering::Acquire)
-                            {
-                                fallback_triggered = true;
-                                let backend_safe = diagnostics::sanitize_label(&last_backend_label);
-                                let fault = observation::Fault::from_tts_error(None, err).kind as u8;
-                                fallback_fault = fault;
-                                diagnostics::emit_kv(|| {
-                                    format!(
-                                        "ev=fallback t_ms={} stage=vox_fallback backend={backend_safe} fault={fault} action=retry_cpu_only",
-                                        diagnostics::mono_ms(),
-                                    )
-                                });
-                                return true;
-                            }
-                        }
+                let trace = self.trace.clone();
+                let mut try_fallback = |stage: FailureStage, err: &TtsError| -> bool {
+                    if !exec_profile.uses_accel() || attempt != 0 {
+                        return false;
                     }
-                    false
+                    let cpu_available = !npu_only && has_cpu_modules(container);
+                    if !can_retry_cpu(
+                        stage,
+                        err,
+                        &resident.borrow_owner().2,
+                        &cancel_check,
+                        &trace,
+                        emitted_any_pcm.load(Ordering::Acquire),
+                        cpu_available,
+                    ) {
+                        return false;
+                    }
+                    fallback_triggered = true;
+                    fallback_stage = Some(stage);
+                    let backend_safe = diagnostics::sanitize_label(&last_backend_label);
+                    let fault = trace.update(|s| {
+                        s.record_fault(observation::Fault::from_tts_error(None, err));
+                        s.fault
+                    });
+                    fallback_fault = fault.kind as u8;
+                    let op = fault.op.map_or(0, observation::Op::id);
+                    diagnostics::emit_kv(|| {
+                        format!(
+                            "ev=fallback t_ms={} stage=vox_fallback origin={stage:?} op={op} backend={backend_safe} fault={fallback_fault} action=retry_cpu_only",
+                            diagnostics::mono_ms(),
+                        )
+                    });
+                    true
                 };
 
                 let (active_prompt, audit) = match self.resolve_active_prompt(
                     container,
                     eng,
-                    &ar_pool,
-                    htp_offloaded,
+                    &pools.ar,
+                    policy.hints(self.htp_perf_hint, self.speech_rate, self.thermal_level(), false, &mut heat).0,
                     (anchor, anchor_start, setup_ms),
                 ) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        if try_fallback(&e) {
+                        if try_fallback(FailureStage::Anchor, &e) {
                             drop(resident);
                             self.initial_prompt = initial_prompt_backup.clone();
                             self.reset_trace_for_retry();
@@ -286,6 +219,11 @@ impl StreamJob {
                     }
                 };
 
+                // A cold anchor may have just been created. Keep that exact
+                // version even if another stream updates the shared cache.
+                if attempt == 0 && initial_prompt_backup.is_none() {
+                    initial_prompt_backup = active_prompt.clone();
+                }
                 let (patch_tx, patch_rx) = mpsc::sync_channel::<VocMsg>(VOCODER_JOB_QUEUE_CAPACITY);
                 let failed = Arc::new(AtomicBool::new(false));
                 let failed_voc = Arc::clone(&failed);
@@ -295,7 +233,7 @@ impl StreamJob {
                     let voc_ctx = VocoderWorkerCtx {
                         audio_vae: &eng.audio_vae,
                         factory: self.decoder_factory.as_ref(),
-                        voc_pool,
+                        voc_pool: Arc::clone(&pools.voc),
                         patch_rx,
                         tx: self.tx.clone(),
                         cancel: self.cancel.clone(),
@@ -303,7 +241,10 @@ impl StreamJob {
                         ar_done: &ar_done_flag,
                         profile: &self.profile,
                         status: &self.status,
-                        htp_offloaded,
+                        uses_accel,
+                        buffer_short_start: policy.tuned
+                            && self.htp_perf_hint == PerfHint::Balanced
+                            && policy.requested_hint(self.htp_perf_hint, self.speech_rate) == PerfHint::Sustained,
                         p_frames: eng.dims.patch_size,
                         native_sr: eng.dims.sample_rate,
                         output_hz: self.output_hz,
@@ -322,32 +263,32 @@ impl StreamJob {
                         eng,
                         &sentences,
                         active_prompt,
-                        &mut ar_pool,
+                        &mut pools,
                         &patch_tx,
-                        (htp_offloaded, lm_offloaded),
+                        &mut heat,
                         (&mut last_perf_hint, &mut last_prefill_pulse),
                     );
-                    last_ar_threads = ar_pool.num_threads();
+                    last_ar_threads = pools.ar.num_threads();
+                    last_voc_threads = pools.voc_threads();
                     if ar_res.is_err() {
                         failed.store(true, Ordering::Release);
                     }
-                    drop(ar_pool);
+                    drop(pools);
                     ar_done_flag.store(true, Ordering::Release);
                     drop(patch_tx);
 
-                    let voc_res = voc_handle
-                        .join()
-                        .unwrap_or_else(|_| Err(TtsError::Internal("AudioVAE thread panicked".into())));
-                    match (ar_res, voc_res) {
-                        (Err(TtsError::Cancelled), Err(err)) => Err(err),
-                        (ar, voc) => ar.and(voc),
-                    }
+                    let voc_res = voc_handle.join().unwrap_or_else(|_| {
+                        Err(VocoderError::Worker(TtsError::Internal(
+                            "AudioVAE thread panicked".into(),
+                        )))
+                    });
+                    join_stages(ar_res, voc_res)
                 });
 
                 match res {
                     Ok(()) => break 'attempt Ok(()),
-                    Err(e) => {
-                        if try_fallback(&e) {
+                    Err((stage, e)) => {
+                        if try_fallback(stage, &e) {
                             drop(resident);
                             self.initial_prompt = initial_prompt_backup.clone();
                             self.reset_trace_for_retry();
@@ -376,7 +317,7 @@ impl StreamJob {
         let backend_safe = diagnostics::sanitize_label(&last_backend_label);
         diagnostics::log(|| {
             format!(
-                "stage=vox_stream backend={backend_safe} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} fallback_triggered={fallback_triggered} fault={fallback_fault}"
+                "stage=vox_stream backend={backend_safe} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} fallback_triggered={fallback_triggered} fault={fallback_fault} fallback_stage={fallback_stage:?}"
             )
         });
 
@@ -406,7 +347,7 @@ impl StreamJob {
             s.tail_peak = 0.0;
             s.latent_bad = 0;
             s.anchor_failed = false;
-            s.fault = Default::default();
+            // The first fault (including its subgraph) survives CPU recovery.
             s.first_patch_ms = None;
             s.first_emit_ms = None;
             s.metrics = Default::default();
@@ -415,73 +356,7 @@ impl StreamJob {
 
     #[inline]
     fn thermal_level(&self) -> ThermalLevel {
-        ThermalLevel::from(self.status.load(Ordering::Acquire))
-    }
-
-    #[inline]
-    fn select_ar_threads(&self, htp_offloaded: bool, lm_offloaded: bool, lvl: ThermalLevel) -> usize {
-        if lm_offloaded {
-            // Full-NPU mode: base_lm + res_lm + LocDiT + LocEnc all execute on HTP;
-            // CPU only runs tiny scalar glue (FSQ/fusion/stop_head) -> 1 Perf thread,
-            // 0 worker threads, 0 spin barriers!
-            1
-        } else if htp_offloaded {
-            // With LocDiT/LocEnc offloaded to HTP NPU, CPU only runs memory-bound LM
-            // layers; cap to the HAL bandwidth sweet spot (<=4 Perf cores) for cool
-            // sustained audiobook playback.
-            thermal::select_ar_threads_for_batch(&self.profile, lvl, 2)
-        } else {
-            thermal::select_thermal_threads(&self.profile, lvl).0
-        }
-    }
-
-    #[inline]
-    fn perf_hint_for(&self, htp_offloaded: bool, lvl: ThermalLevel) -> PerfHint {
-        let headroom_hot = voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-        let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
-        select_stream_perf_hint(
-            htp_offloaded,
-            self.htp_perf_hint,
-            self.speech_rate,
-            lvl,
-            headroom_hot,
-            rate_adapt,
-        )
-    }
-
-    fn build_pools(&self, exec_profile: ExecutionProfile) -> (ClusterThreadPool, ClusterThreadPool) {
-        let htp_offloaded = exec_profile.uses_accel();
-        let lm_offloaded = exec_profile.offloads_lm();
-        let lvl = self.thermal_level();
-        let ar_threads = self.select_ar_threads(htp_offloaded, lm_offloaded, lvl);
-        let ar_pool =
-            ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(ar_threads));
-        // Pin caller thread (worker 0) to its exclusive slot `mask[0]` symmetrically with
-        // workers `1..N-1` on `mask[1..N-1]`, preventing EAS from colliding worker 0 onto
-        // a spinning worker core or migrating it onto high-watt Prime cores.
-        let _ = ar_pool.pin_caller_slot();
-
-        let voc_pool = if htp_offloaded {
-            // Assign up to 2 idle non-overlapping Perf-cluster cores for AudioVAE when cool,
-            // scaling to 1 core on Severe/Critical heat or small Perf clusters (0 Prime heat).
-            let perf_mask = self.profile.cooperative_mask(true);
-            let voc_cores = select_htp_vocoder_cores(
-                &perf_mask,
-                ar_pool.core_ids(),
-                lvl,
-                htp_vocoder_threads_override(),
-            );
-            ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores)
-        } else {
-            let (_, voc_threads) =
-                thermal::select_thermal_threads(&self.profile, self.thermal_level());
-            ClusterThreadPool::for_role(
-                &self.profile,
-                ClusterRole::VocoderAsync,
-                Some(voc_threads),
-            )
-        };
-        (ar_pool, voc_pool)
+        current_level(&self.status)
     }
 
     fn resolve_active_prompt(
@@ -489,7 +364,7 @@ impl StreamJob {
         container: &QttsContainer,
         eng: &VoxCpm15Engine<'_>,
         ar_pool: &ClusterThreadPool,
-        htp_offloaded: bool,
+        anchor_perf_hint: PerfHint,
         anchor_timing: (observation::Guard, Instant, f64),
     ) -> Result<PromptAndAudit, TtsError> {
         let (anchor, anchor_start, setup_ms) = anchor_timing;
@@ -499,7 +374,6 @@ impl StreamJob {
         let mut active_prompt = self.initial_prompt.take();
 
         if active_prompt.is_none() && self.is_custom_voice {
-            let anchor_perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
             active_prompt = Some(resolve_custom_voice_prompt(
                 &self.voice_id,
                 &CustomVoiceResolveCtx {
@@ -520,7 +394,6 @@ impl StreamJob {
             let Some(ref b_voice) = self.builtin_voice_info else {
                 return Err(TtsError::UnknownVoice(self.voice_id.clone()));
             };
-            let anchor_perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
             // The anchor has its own AR loop. Never attribute its EOS, tensors,
             // or patches to the caller, even if it fails before publication.
             let cold = observation::Observation::default();
@@ -652,15 +525,12 @@ impl StreamJob {
         eng: &VoxCpm15Engine<'_>,
         sentences: &[Sentence],
         mut active_prompt: Option<(u64, VoxCpmVoicePrompt)>,
-        ar_pool: &mut ClusterThreadPool,
+        pools: &mut StreamPools,
         patch_tx: &mpsc::SyncSender<VocMsg>,
-        offload: (bool, bool),
+        heat: &mut ThermalBackoff,
         telemetry: (&mut PerfHint, &mut bool),
     ) -> Result<(), TtsError> {
-        let (htp_offloaded, lm_offloaded) = offload;
         let (last_perf_hint, last_prefill_pulse) = telemetry;
-        let pulse_enabled = !parse_bool_env("VOICE_VOX_DISABLE_PREFILL_PULSE");
-        let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
         let mut prev_pause_ms = INTER_SENTENCE_PAUSE_MS as u32;
         let mut prev_pause_scale_rate = self.speech_rate;
 
@@ -680,27 +550,18 @@ impl StreamJob {
             }
             let sentence = &sentence_obj.spoken;
             let lvl = self.thermal_level();
-            self.refresh_ar_pool(ar_pool, htp_offloaded, lm_offloaded, lvl);
+            pools.refresh(&self.profile, lvl);
+            let ar_pool = &pools.ar;
             if active_prompt.is_none() && !self.is_custom_voice {
                 active_prompt = self.shared.get_prompt_snapshot(&self.prompt_key);
             }
-            let headroom_hot =
-                voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-            let perf_hint = select_stream_perf_hint(
-                htp_offloaded,
-                self.htp_perf_hint,
-                self.speech_rate,
-                lvl,
-                headroom_hot,
-                rate_adapt,
+            let (perf_hint, prefill_perf_hint) = pools.policy.hints(
+                self.htp_perf_hint, self.speech_rate, lvl, s_idx == 0, heat,
             );
-            let prefill_perf_hint = select_prefill_perf_hint(
-                htp_offloaded,
-                perf_hint,
-                lvl,
-                headroom_hot,
-                pulse_enabled,
-            );
+            diagnostics::log(|| format!(
+                "stage=vox_schedule sentence={s_idx} tuned={} thermal={lvl:?} decode={perf_hint:?} prefill={prefill_perf_hint:?} ar={:?} voc_threads={}",
+                pools.policy.tuned, ar_pool.active_core_ids(), pools.voc_threads(),
+            ));
             *last_perf_hint = perf_hint;
             *last_prefill_pulse |= prefill_perf_hint.is_some();
 
@@ -751,6 +612,7 @@ impl StreamJob {
                 &cfg,
                 &self.cancel,
                 Some(&self.status),
+                heat,
                 |_idx, patch| {
                     if s_idx == 0 && emitted_patches == 0 {
                         self.trace.update(|s| {
@@ -766,20 +628,5 @@ impl StreamJob {
             )?;
         }
         Ok(())
-    }
-
-    fn refresh_ar_pool(
-        &self,
-        ar_pool: &mut ClusterThreadPool,
-        htp_offloaded: bool,
-        lm_offloaded: bool,
-        lvl: ThermalLevel,
-    ) {
-        let threads = self.select_ar_threads(htp_offloaded, lm_offloaded, lvl);
-        if ar_pool.num_threads() != threads {
-            *ar_pool =
-                ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(threads));
-            let _ = ar_pool.pin_caller_slot();
-        }
     }
 }

@@ -146,7 +146,11 @@ androidComponents {
             ),
         )
         val defaultBbpackPubKeys = "d80cfa1a9ab709d658684f760ce4f8f6e7af8290a0c9e247fe79762d6385e5ca"
-        val configuredBbpackPubKeys = (project.findProperty("bellbird.bbpackPubKeys") as? String)
+        val xiaomi18 = providers.environmentVariable("BELLBIRD_APK_PROFILE").orNull == "voxcpm2-core-xiaomi18"
+        val legacyXiaomi18Key = "aa95eedad4b35b622122ca8b5d03d6d09139485ed58684a45641e08af3986885"
+        val configuredBbpackPubKeys = if (xiaomi18) {
+            "$defaultBbpackPubKeys,$legacyXiaomi18Key"
+        } else (project.findProperty("bellbird.bbpackPubKeys") as? String)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: defaultBbpackPubKeys

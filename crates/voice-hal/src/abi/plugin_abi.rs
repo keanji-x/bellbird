@@ -714,6 +714,25 @@ impl AccelPluginLibrary {
                 );
             }
 
+            // An optional private tuning hook, outside the frozen v3 contract. Old and
+            // generic plugins need no hook. Never infer SM8950 from a V85 tag alone.
+            if info.backend_id == "qnn" && info.target_tag == "qnn:v85" {
+                type SetTuning = unsafe extern "C" fn(u32);
+                // SAFETY: resolve only from the same verified DSO as probe, while
+                // dl_guard owns the library. No per-session state or pointers escape.
+                unsafe {
+                    if let Some(set_tuning) = resolve_optional_symbol_same_dso::<SetTuning>(
+                        dl_guard.0,
+                        so_path,
+                        candidate_fbase,
+                        "bellbird_qnn_set_sm8950_tuning",
+                    )? {
+                        let enabled = crate::NpuCapability::probe().supports_sm8950_tuning(&info.target_tag);
+                        set_tuning(u32::from(enabled));
+                    }
+                }
+            }
+
             Ok(Self {
                 dl_handle: dl_guard.take(),
                 plugin_dir: runtime_dir.to_path_buf(),

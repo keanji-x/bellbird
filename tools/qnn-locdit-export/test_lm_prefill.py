@@ -198,3 +198,64 @@ def test_prefill_vs_decode(monkeypatch, tmp_path, fault):
         for shard in ("base_lm.p0", "base_lm.p1", "res_lm"):
             assert calls.count(f"voxcpm2.{shard}.onnx") == 18
             assert calls.count(f"voxcpm2.{shard}.pf16.onnx") == 1
+
+
+@pytest.mark.parametrize(("name", "graph_width", "calib_width"), [
+    ("xiaomi18-mixed-256", 256, 256),
+    ("xiaomi18-mixed-512", 512, 256),
+    ("voxcpm2-v3", 512, 512),
+])
+def test_recipe_cli_keeps_graph_and_calibration_widths_distinct(
+    tmp_path, monkeypatch, name, graph_width, calib_width
+):
+    """Exercise the actual LM CLI and cache without loading a model or running inference."""
+    from contextlib import nullcontext
+    import json
+    import model_recipe
+
+    spec, _ = model_recipe.resolve(name)
+    _, _, decode, prefill = model_recipe.export_commands(spec, tmp_path, tmp_path, tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"lm_config": {
+        "kv_channels": 4, "rope_theta": 10000, "max_position_embeddings": 2048,
+        "rope_scaling": {"original_max_position_embeddings": 2048, "short_factor": [1, 1]},
+    }}))
+    (tmp_path / "tokenizer.json").write_text('{"model":{"vocab":{}}}')
+    (tmp_path / "_calib_v2_cache.npz").touch()
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(set_num_threads=lambda _: None, from_numpy=np.asarray))
+    monkeypatch.setitem(sys.modules, "safetensors", SimpleNamespace(safe_open=lambda *a, **k: nullcontext({})))
+    monkeypatch.setattr(lm, "LazySafeTensorDict", lambda _: {})
+    calls = []
+
+    def collect(sd, cfg, vocab, cos, sin, *args, max_seq):
+        assert cos.shape[2] == sin.shape[2] == max_seq == calib_width
+        calls.append("calibrate")
+        inputs = dict.fromkeys(("base_x_in", "base_out", "res_x_in", "res_out"), np.zeros((1, 1, 4)))
+        return {}, {}, [dict(inputs, pos=0, is_audio=False)]
+
+    def export(sd, trace, module, start, end, **kwargs):
+        assert kwargs["max_seq"] == graph_width
+        if name.startswith("xiaomi18-") and module == "base_lm":
+            assert kwargs["w8_down_layers"] == {1, 26}
+            assert kwargs["fp16_down_layers"] == {2, 27}.intersection(range(start, end))
+        calls.append(kwargs["seq_len"])
+
+    def verify(out, steps, cos, sin, max_seq, seq_len=1):
+        assert cos.shape[2] == sin.shape[2] == max_seq == graph_width
+        calls.append(f"verify{seq_len}")
+        return {}
+
+    monkeypatch.setattr(lm, "collect_lm_traces", collect)
+    monkeypatch.setattr(lm, "export_lm_shard_w4a16", export)
+    monkeypatch.setattr(lm, "verify_lm_shards", verify)
+    monkeypatch.setattr(lm, "verify_prefill", verify)
+    for command in (decode, prefill):
+        monkeypatch.setattr(sys, "argv", command)
+        lm.main()
+    assert calls == ["calibrate", 1, 1, 1, "verify1", 16, 16, 16, "verify16"]
+
+    cache = tmp_path / "_lm_calib_cache.npz"
+    other_width = 512 if calib_width == 256 else 256
+    with pytest.raises(ValueError, match="calib_max_seq"):
+        lm.load_lm_calib_cache(cache, graph_width, calib_max_seq=other_width)
+    with pytest.raises(ValueError, match="max_seq"):
+        lm.load_lm_calib_cache(cache, 256 if graph_width == 512 else 512, calib_max_seq=calib_width)

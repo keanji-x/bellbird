@@ -1014,6 +1014,7 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
         "shell",
         "voxcpm2-core-litert",
         "voxcpm2-core-qcom",
+        "voxcpm2-core-xiaomi18",
         "voxcpm2-litert-hybrid",
         "voxcpm2-npu-v69",
         "voxcpm2-npu-v75",
@@ -3094,3 +3095,33 @@ def test_should_bundle_vk_ace_decoder_gating(tmp_path: Path):
         _plan("voxcpm2", "core-litert", accel_backend="litert"),
         is_core=True, is_bbpack=False, vk_ndk_dir=ndk_dir, vk_build_sh=build_sh,
     ) is False
+
+
+def test_xiaomi18_upgrade_profile_is_separate_from_official_core():
+    args = ["--profile", "voxcpm2-core-xiaomi18", "--no-local-config"]
+    x18 = MOD.resolve_plan(MOD.parse_args(args))
+    official = MOD.resolve_plan(MOD.parse_args(["--profile", "voxcpm2-core-qcom", "--no-local-config"]))
+    assert x18.package_name == official.package_name and x18.build_number > 402
+    assert x18.mode == "core" and x18.target_tag == "qnn:v85"
+    assert x18.artifact_name != official.artifact_name
+    assert not x18.optional_arch_runtime_libs
+    assert "libQnnHtpV85Skel.so" in x18.required_runtime_libs
+    assert official.target_tag == "qnn:universal"
+    with pytest.raises(ValueError, match="V85 Core"):
+        MOD.resolve_plan(MOD.parse_args([*args, "--mode", "all-in-one"]))
+
+
+def test_xiaomi18_ui_is_scoped_and_uses_pinned_dart_sources(tmp_path, monkeypatch):
+    import build_apk.builders as builders
+
+    def archive(cmd, **kwargs):
+        assert kwargs["check"] and cmd[-2:] == [builders.XIAOMI18_UI_REV, "app/lib"]
+        with zipfile.ZipFile(tmp_path / "x18-ui.zip", "w") as out:
+            out.writestr("app/lib/main.dart", "void main() {}")
+
+    monkeypatch.setattr(builders.subprocess, "run", archive)
+    assert builders._flutter_target_args("voxcpm2-core-qcom", tmp_path) == []
+    assert not list(tmp_path.iterdir())
+    target = tmp_path / "app/lib/main.dart"
+    assert builders._flutter_target_args("voxcpm2-core-xiaomi18", tmp_path) == [f"--target={target}"]
+    assert target.read_text() == "void main() {}"

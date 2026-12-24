@@ -2274,7 +2274,7 @@ int32_t voice_accel_run_v3(void* a, const VoiceAccelRunParams* b, const VoiceTen
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return VOICE_ACCEL_OK;
 }}
 void voice_accel_close_v3(void* a) {{ free(a); }}
-const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
+const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "shared EP context group is dangling"; }}
 "#,
             canary.display()
         ),
@@ -2361,6 +2361,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         None,
     );
     assert_eq!(b_full.profile, ExecutionProfile::FullAccel(target_v79));
+    b_full.require_full_npu().unwrap();
     assert!(b_full.lm_backbone.is_some());
     assert!(b_full.loc_dit_b1.is_some());
     assert!(b_full.loc_enc_b1.is_some());
@@ -2460,6 +2461,10 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         None,
     );
     assert_eq!(b_lm_fail.profile, ExecutionProfile::HybridAccel(target_v79));
+    // This is still a usable hybrid for a full-weight model. The same
+    // result must be rejected for a slim model with actionable guidance.
+    assert_eq!(b_lm_fail.open_failure, Some(super::OpenFailure::DanglingGroup));
+    assert!(b_lm_fail.require_full_npu().unwrap_err().to_string().contains("restart the engine"));
     assert!(b_lm_fail.lm_backbone.is_none());
     assert!(b_lm_fail.loc_dit_b4.is_some());
     assert!(b_lm_fail.loc_enc_b4.is_some());
@@ -2762,5 +2767,32 @@ fn speculative_bundle_resolve_returns_local_catalog_for_cpu_only() {
     let h = enc[1] as usize;
     for (idx, _) in Op::ALL.iter().enumerate() {
         assert_eq!(enc[h + idx * 10 + 1], Backend::Missing as u8 as f64);
+    }
+}
+
+#[test]
+fn slim_requires_all_handles_and_reports_path_free_open_failures() {
+    use super::{OpenFailure, VoxCpmHtpBundle};
+    use voice_runtime::accel::{AccelTarget, ExecutionProfile};
+    let full = ExecutionProfile::FullAccel(AccelTarget::from_tag("qnn:v85").unwrap());
+    for (input, cause) in [
+        ("shared EP context group is dangling", OpenFailure::DanglingGroup),
+        ("QNN_DEVICE_ERROR_INVALID_CONFIG", OpenFailure::DriverConfig),
+        ("std::bad_alloc", OpenFailure::Resources),
+        ("missing libQnnSystem.so", OpenFailure::MissingRuntime),
+        ("target_tag mismatch", OpenFailure::WrongTarget),
+        ("manifest fingerprint mismatch", OpenFailure::InvalidGraphs),
+        ("other failure", OpenFailure::Other),
+    ] {
+        let failure = OpenFailure::classify(&format!("{input} (/sensitive/path)"));
+        assert_eq!(failure, cause);
+        let partial = VoxCpmHtpBundle {
+            profile: full,
+            open_failure: Some(failure),
+            ..Default::default()
+        };
+        let err = partial.require_full_npu().unwrap_err().to_string();
+        assert!(err.contains(cause.guidance()));
+        assert!(!err.contains("/sensitive"));
     }
 }

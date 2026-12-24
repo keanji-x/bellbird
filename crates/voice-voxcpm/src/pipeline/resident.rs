@@ -1,7 +1,7 @@
 //! Resident engine lifecycle, cancellable anchor gates, and prompt embedding cache hydration.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -85,6 +85,46 @@ impl Drop for BuiltinAnchorGuard<'_> {
 /// Maximum bounded Full-NPU session re-initializations for `npu_only` slim bundles
 /// (which strip CPU fallback weights and therefore cannot degrade to `CpuOnly`).
 const MAX_NPU_ONLY_REINITS: usize = 2;
+const BLOCKED_SHARED_GROUP: usize = usize::MAX;
+
+fn shared_group_error() -> TtsError {
+    TtsError::InvalidModel(crate::accel::OpenFailure::DanglingGroup.guidance().into())
+}
+
+/// A failed trailing shared session leaves the plugin unsafe for another group.
+/// Preserve this terminal state across requests and park/activate cycles.
+pub(super) fn check_shared_group(attempts: &AtomicUsize) -> Result<(), TtsError> {
+    if attempts.load(Ordering::Acquire) == BLOCKED_SHARED_GROUP {
+        return Err(shared_group_error());
+    }
+    Ok(())
+}
+
+pub(super) fn check_reopened_bundle(
+    attempts: &AtomicUsize,
+    bundle: &VoxCpmHtpBundle,
+) -> Result<(), TtsError> {
+    if bundle.open_failure == Some(crate::accel::OpenFailure::DanglingGroup) {
+        attempts.store(BLOCKED_SHARED_GROUP, Ordering::Release);
+        return Err(shared_group_error());
+    }
+    check_shared_group(attempts)
+}
+
+fn reserve_npu_reinit(attempts: &AtomicUsize) -> Result<usize, TtsError> {
+    attempts
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            (used < MAX_NPU_ONLY_REINITS).then(|| used + 1)
+        })
+        .map_err(|used| {
+            if used == BLOCKED_SHARED_GROUP {
+                return shared_group_error();
+            }
+            TtsError::InvalidModel(format!(
+                "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS}); reload or select a compatible model"
+            ))
+        })
+}
 
 // Keep validated views tied to the lifetime of both mappings plus the resident's
 // matched accelerator health latch (atomically swapped together on recovery).
@@ -145,21 +185,7 @@ pub(super) fn recover_prepared_resident(
         (Arc::clone(c), Arc::clone(r), cur.borrow_dependent().dims.dit_mean_mode)
     };
     let recovered = if ctx.npu_only {
-        let attempt = loop {
-            let cur = ctx.npu_reinit_attempts.load(Ordering::Acquire);
-            if cur >= MAX_NPU_ONLY_REINITS {
-                return Err(TtsError::InvalidModel(format!(
-                    "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
-                )));
-            }
-            if ctx
-                .npu_reinit_attempts
-                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break cur;
-            }
-        };
+        let attempt = reserve_npu_reinit(ctx.npu_reinit_attempts)?;
         diagnostics::log(|| {
             format!(
                 "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
@@ -176,6 +202,7 @@ pub(super) fn recover_prepared_resident(
             ctx.staged_backends,
             false,
         );
+        check_reopened_bundle(ctx.npu_reinit_attempts, &fresh_bundle)?;
         let fresh_health = Arc::clone(&fresh_bundle.health);
         PreparedVox::try_new(
             (container, repack, fresh_health),
@@ -299,4 +326,39 @@ pub(super) fn ensure_prompt_embeds_cached(
         prompt.cached_feat_embeds = Some(embeds);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accel::OpenFailure;
+
+    #[test]
+    fn slim_budget_is_shared_and_dangling_context_blocks_all_later_reopens() {
+        let attempts = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| reserve_npu_reinit(&attempts).is_ok()))
+                .collect();
+            assert_eq!(
+                jobs.into_iter().map(|j| j.join().unwrap()).filter(|ok| *ok).count(),
+                MAX_NPU_ONLY_REINITS
+            );
+        });
+        assert!(reserve_npu_reinit(&attempts).is_err());
+
+        let fresh = AtomicUsize::new(0);
+        assert_eq!(reserve_npu_reinit(&fresh).unwrap(), 0);
+        let partial = VoxCpmHtpBundle {
+            open_failure: Some(OpenFailure::DanglingGroup),
+            ..Default::default()
+        };
+        assert!(check_reopened_bundle(&fresh, &partial).is_err());
+        assert!(check_shared_group(&fresh).is_err());
+        for _ in 0..3 {
+            let err = reserve_npu_reinit(&fresh).unwrap_err();
+            assert!(err.to_string().contains("restart the engine"));
+        }
+        assert!(check_reopened_bundle(&fresh, &VoxCpmHtpBundle::cpu_only()).is_err());
+    }
 }

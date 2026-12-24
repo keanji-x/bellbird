@@ -21,6 +21,7 @@ from . import (
     LITERT_DUAL_OPTIONAL_LIBS,
     LITERT_DUAL_REQUIRED_LIBS,
     QttsInfo,
+    XIAOMI18_UI_REV,
     ResolvedPlan,
     _assert_direct_regular_file,
     _assert_no_symlink_in_path,
@@ -54,6 +55,24 @@ from .toolchains import (
     list_online_adb_devices,
     resolve_adb_serial,
 )
+
+def _flutter_target_args(profile_id: str, work_dir: Path) -> List[str]:
+    if profile_id != "voxcpm2-core-xiaomi18":
+        return []
+    # Extract only Dart sources. The current Android bridge, signature
+    # verification, resources and native engine stay in the active checkout.
+    archive = work_dir / "x18-ui.zip"
+    subprocess.run(
+        ["git", "--no-replace-objects", "archive", "--format=zip", f"--output={archive}",
+         XIAOMI18_UI_REV, "app/lib"],
+        cwd=_repo_root(), check=True,
+    )
+    with zipfile.ZipFile(archive) as src:
+        src.extractall(work_dir)
+    target = work_dir / "app" / "lib" / "main.dart"
+    _assert_direct_regular_file(target)
+    return [f"--target={target}"]
+
 
 def stage_jni_libraries(
     jnilibs_dir: Path,
@@ -730,6 +749,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     )
                 plugin_out_dir = work_dir / "plugins" / "arm64-v8a"
                 plugin_env = base_env.copy()
+                # A shell used for standalone plugin experiments must not change a release.
+                plugin_env["VOICE_XIAOMI18_V85"] = "1" if plan.profile_id == "voxcpm2-core-xiaomi18" else "0"
                 plugin_env["ORT_HEADERS_DIR"] = str(ort_hdrs)
                 plugin_env["ORT_LIBS_DIR"] = str(plan.runtime_libs_dir)
                 plugin_env["OUT_DIR"] = str(plugin_out_dir)
@@ -1085,6 +1106,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             # Step 5: Flutter Release APK build
             assert plan.flutter_cmd is not None
             flutter_env = base_env.copy()
+            # Gradle's configuration cache must see the edition as an explicit input.
+            flutter_env["BELLBIRD_APK_PROFILE"] = plan.profile_id
             if litert_plugin_so is not None:
                 existing_opts = flutter_env.get("GRADLE_OPTS", "").strip()
                 prop_opt = "-Dorg.gradle.project.bellbird.accelBackends=qnn,litert"
@@ -1097,6 +1120,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                     "--release",
                     "--target-platform",
                     "android-arm64",
+                    *_flutter_target_args(plan.profile_id, work_dir),
                     f"--build-name={plan.build_name}",
                     f"--build-number={plan.build_number}",
                     f"--dart-define=BELLBIRD_VERSION={plan.version_tag}",
@@ -1197,6 +1221,7 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             "quantization": recipe_receipt,
             "quantization_plan": plan.quantization_plan,
             "git_rev": git_rev,
+            **({"flutter_ui_rev": XIAOMI18_UI_REV} if plan.profile_id == "voxcpm2-core-xiaomi18" else {}),
             "mode": plan.mode,
             "package_name": plan.package_name,
             "profile_id": plan.profile_id,

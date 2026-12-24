@@ -1,11 +1,10 @@
 //! Single-stream (B=1) autoregressive + LocDiT patch generation loop.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
 use std::time::Instant;
 
-use voice_contract::{CancelToken, ThermalLevel, TtsError};
+use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterThreadPool, StaticArena};
-use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::observation;
 use voice_runtime::thermal;
@@ -14,6 +13,7 @@ use crate::accel::PatchSolveInput;
 use crate::backbone::CausalStepCtx;
 use crate::local_modules::{LocDiTBuffers, RngState};
 use crate::profile::{Stage, StageTimer};
+use crate::scheduler::stream::ThermalBackoff;
 
 use super::prefill::PrefillCtx;
 use super::{
@@ -35,7 +35,9 @@ impl<'a> VoxCpm15Engine<'a> {
     where
         F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
     {
-        self.generate_latents_with_thermal(pool, cfg, cancel, None, on_patch)
+        self.generate_latents_with_thermal(
+            pool, cfg, cancel, None, &mut ThermalBackoff::default(), on_patch,
+        )
     }
 
     pub(crate) fn generate_latents_with_thermal<F>(
@@ -44,6 +46,7 @@ impl<'a> VoxCpm15Engine<'a> {
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
         thermal_status: Option<&AtomicU8>,
+        heat: &mut ThermalBackoff,
         on_patch: F,
     ) -> Result<(Vec<f32>, bool, usize, f64, f64), TtsError>
     where
@@ -54,6 +57,7 @@ impl<'a> VoxCpm15Engine<'a> {
             cfg,
             cancel,
             thermal_status,
+            heat,
             on_patch,
         )?;
         Ok((latents, stopped, tok_n, brk.prefill_ms, brk.ar_dit_ms))
@@ -71,7 +75,9 @@ impl<'a> VoxCpm15Engine<'a> {
     where
         F: FnMut(usize, &[f32]) -> Result<(), TtsError>,
     {
-        self.generate_latents_streaming_detailed_with_thermal(pool, cfg, cancel, None, on_patch)
+        self.generate_latents_streaming_detailed_with_thermal(
+            pool, cfg, cancel, None, &mut ThermalBackoff::default(), on_patch,
+        )
     }
 
     fn generate_latents_streaming_detailed_with_thermal<F>(
@@ -80,6 +86,7 @@ impl<'a> VoxCpm15Engine<'a> {
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
         thermal_status: Option<&AtomicU8>,
+        heat: &mut ThermalBackoff,
         mut on_patch: F,
     ) -> Result<(Vec<f32>, bool, usize, VoxCpmStageBreakdown), TtsError>
     where
@@ -128,9 +135,13 @@ impl<'a> VoxCpm15Engine<'a> {
             .map(|lm| lm.acquire_session(cancel))
             .transpose()?;
 
+        // Carry pressure observed mid-decode into the next sentence. CPU
+        // compute continues to use the independent per-frame thread cap.
+        let accel_status = thermal_status.filter(|_| self.execution_profile().uses_accel());
         let pre = self.prefill_sentence(
             &mut PrefillCtx {
                 pool,
+                hint: heat.limit(cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint), accel_status),
                 arena: &arena,
                 ext_lm: lm_session.as_deref_mut(),
                 enc_seq: &mut enc_seq,
@@ -222,12 +233,7 @@ impl<'a> VoxCpm15Engine<'a> {
             for v in init_noise.iter_mut() {
                 *v = rng.next_normal() * cfg.temperature;
             }
-            let active_perf_hint = match thermal_status
-                .map(|s| ThermalLevel::from(s.load(Ordering::Acquire)))
-            {
-                Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
-                _ => cfg.perf_hint,
-            };
+            let active_perf_hint = heat.decode_hint(cfg.perf_hint, step, accel_status);
             let patch_steps = effective_patch_diffusion_steps(
                 step,
                 cfg.inference_timesteps,

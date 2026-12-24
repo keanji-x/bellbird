@@ -773,6 +773,34 @@ fn style_prompt_cache_keys_isolate_text_only_roles_and_evict_bounded() {
 }
 
 #[test]
+fn prompt_tokenization_includes_audio_start_and_cached_prefix_at_kv_boundary() {
+    let tok = crate::tokenizer::VoxCpmTokenizer::from_json_bytes(
+        r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"▁":1,"雨":2},"merges":[]}}"#.as_bytes(),
+    )
+    .unwrap();
+    let cfg = VoxCpmGenerateConfig::default();
+    for width in [256usize, 512] {
+        for prefix in [0, 31] {
+            for position in [width - 2, width - 1, width, width + 1, width * 2] {
+                // SentencePiece prepends ▁ and VoxCPM appends audio_start.
+                let text = "雨".repeat(position - prefix - 2);
+                let (tokens, text_len) = tok.encode_tts_prompt(&text);
+                assert_eq!(tokens.len() + prefix, position);
+                assert_eq!(tokens.last(), Some(&crate::VOXCPM15_AUDIO_START_TOKEN));
+                let result = super::super::compute_prefill_effective_max_len(
+                    prefix + tokens.len(), text_len, &cfg, 2048, Some(width),
+                );
+                if position == width - 2 {
+                    assert_eq!(result.unwrap(), 2);
+                } else {
+                    assert!(matches!(result, Err(TtsError::InvalidArgument(_))));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn prefill_bounds_guard_htp_and_cpu_max_seq_without_control_cap_inflation() {
     let cfg = VoxCpmGenerateConfig {
         min_len: 2,
@@ -1414,7 +1442,7 @@ fn park_guard_fails_fast_when_extra_worker_arc_clone_is_live() {
 
 #[test]
 fn select_htp_vocoder_cores_adapts_across_soc_topologies_and_thermal() {
-    use super::stream_driver::select_htp_vocoder_cores;
+    use crate::scheduler::stream::select_htp_vocoder_cores;
     use voice_contract::ThermalLevel;
 
     // Xiaomi 18 (SM8950): 6 Perf cores [0..6], Full-NPU AR uses [0] -> 2 idle Perf cores.
@@ -1453,7 +1481,7 @@ fn select_htp_vocoder_cores_adapts_across_soc_topologies_and_thermal() {
 
 #[test]
 fn select_stream_and_prefill_perf_hints_honor_rate_thermal_and_toggles() {
-    use super::stream_driver::{select_prefill_perf_hint, select_stream_perf_hint};
+    use crate::scheduler::stream::{select_prefill_perf_hint, select_stream_perf_hint};
     use voice_contract::ThermalLevel;
     use voice_runtime::accel::PerfHint;
 
@@ -1540,12 +1568,12 @@ fn pcm_health_and_silence_watchdog_catch_nan_and_dead_htp_silence() {
     let mut wd = SilenceWatchdog::default();
     assert!(wd.observe(4, 0.0).is_ok());
     assert!(wd.observe(4, 0.0).is_ok());
-    assert_eq!(wd.observe(4, 0.0).unwrap_err(), "HTP produced sustained silent audio");
+    assert_eq!(wd.observe(4, 0.0).unwrap_err(), "accelerated stream produced sustained silent audio");
 
     // Short EOF all-zero (>= 4 patches) also triggers fallback.
     let mut short_wd = SilenceWatchdog::default();
     assert!(short_wd.observe(4, 0.0).is_ok());
-    assert_eq!(short_wd.finish().unwrap_err(), "HTP produced sustained silent audio");
+    assert_eq!(short_wd.finish().unwrap_err(), "accelerated stream produced sustained silent audio");
 
     // Very short (< 4 patches) or normal quiet speech followed by long pause passes cleanly.
     let mut tiny_wd = SilenceWatchdog::default();

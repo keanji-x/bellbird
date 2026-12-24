@@ -553,6 +553,7 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
                     &lock_cfg,
                     cancel,
                     env.thermal_status,
+                    &mut Default::default(),
                     |_idx, patch| {
                         if cancel.is_cancelled() {
                             return Err(TtsError::Cancelled);

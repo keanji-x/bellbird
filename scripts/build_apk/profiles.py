@@ -521,6 +521,9 @@ def resolve_plan(args: argparse.Namespace) -> ResolvedPlan:
             f"(got --mode '{mode}'). Use a target-specific profile (e.g. 'voxcpm2-npu-v79') for '{mode}' builds."
         )
 
+    if profile_id == "voxcpm2-core-xiaomi18" and (mode != "core" or target_tag != "qnn:v85"):
+        raise ValueError("Xiaomi 18 edition requires V85 Core mode")
+
     ver_clean = version_tag.lstrip("v")
     version_suffix = str(prof.get("version_suffix", profile_id)).strip()
 

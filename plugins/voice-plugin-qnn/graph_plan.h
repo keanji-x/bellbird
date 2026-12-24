@@ -15,7 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -292,18 +294,41 @@ inline bool is_qnn_mem_register_error(const char* msg) noexcept {
     if (msg == nullptr) {
         return false;
     }
-    return std::strstr(msg, "memRegister") != nullptr ||
-           std::strstr(msg, "QNN error handle: 8003") != nullptr;
+    if (std::strstr(msg, "memRegister") != nullptr) return true;
+    constexpr char code[] = "QNN error handle: 8003";
+    const char* match = std::strstr(msg, code);
+    if (!match) return false;
+    const char next = match[sizeof(code) - 1u];
+    return next < '0' || next > '9';
+}
+
+// Never apply this retry to a KV graph. The caller must release the failed
+// mapping and rebind plain I/O before the second (and last) attempt.
+template <typename RunFn, typename DowngradeFn>
+inline int32_t run_stateless_with_io_fallback(bool shared, RunFn&& run, DowngradeFn&& downgrade) {
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        if (!shared || !is_qnn_mem_register_error(e.what())) throw;
+        downgrade();
+    }
+    return run();
+}
+
+// An incompletely written output must fail the same finite check as NaN/Inf,
+// even if the previous run filled the entire reusable buffer successfully.
+inline void invalidate_stateless_output(float* data, size_t count) noexcept {
+    std::fill_n(data, count, std::numeric_limits<float>::quiet_NaN());
 }
 
 // Parse optional `VOICE_QNN_RPC_LATENCY` (microseconds) for FastRPC control latency tuning.
-// - Unset or empty -> `default_us` (100 us).
+// - Unset or empty -> `default_us` (off in universal builds).
 // - Falsy boolean ("0", "off", "false", "no") -> 0 (disabled).
 // - Strict unsigned decimal in [0..10000] -> parsed value.
 // - Invalid / negative / overflow / > 10000 -> `default_us` (fail-safe).
 inline uint32_t parse_rpc_control_latency_us(
     const char* raw,
-    uint32_t    default_us = 100u
+    uint32_t    default_us = 0u
 ) noexcept {
     if (raw == nullptr) {
         return default_us;
@@ -336,16 +361,50 @@ inline uint32_t parse_rpc_control_latency_us(
     return static_cast<uint32_t>(val);
 }
 
-// Two-phase session opener that safely handles optional `rpc_control_latency` fallback:
-// 1. Options build (`make_opts_fn(rpc_lat)`, e.g. `AppendExecutionProvider("QNN", ...)`):
-//    if this throws with `rpc_lat > 0`, retries with `0` and latches `*rpc_lat_unsupported = true`
-//    before `Ort::Session` starts (safe even when `share_ctx == true`).
-// 2. Session creation (`create_sess_fn(opts)`):
-//    - When `share_ctx == true` or `use_htp_shared == true`, never retries on failure so ORT's
-//      shared EP context fail-closed invariant is preserved and `QnnHtpShared` failures are never
-//      misattributed to `rpc_control_latency`.
-//    - When `!share_ctx && !use_htp_shared && rpc_lat > 0`, retries once with `rpc_lat = 0` and
-//      latches `*rpc_lat_unsupported = true` on success so subsequent subgraphs skip the option.
+// ABI v3 carries the target architecture, not the SoC. Only a device-specific
+// build with a matching bundle and runtime may supply the tuned default.
+// An explicit environment value is reserved for controlled CLI comparisons.
+inline uint32_t session_rpc_latency_us(
+    uint16_t arch, const std::string& sg, bool verified_xiaomi18, const char* override_us
+) noexcept {
+    const bool tuned = verified_xiaomi18 && arch == 85u &&
+        (sg == "voxcpm2.base_lm.p0" || sg == "voxcpm2.base_lm.p1" ||
+         sg == "voxcpm2.res_lm" || sg == "voxcpm2.locdit.b1" || sg == "voxcpm2.locenc.b1");
+    return parse_rpc_control_latency_us(override_us, tuned ? 100u : 0u);
+}
+
+enum class OpenFailure { Resource, Model, SharedIo, Rpc, Other };
+
+inline OpenFailure classify_open_failure(const std::exception& e) noexcept {
+    const char* msg = e.what();
+    auto has = [msg](const char* key) { return msg && std::strstr(msg, key); };
+    if (dynamic_cast<const std::bad_alloc*>(&e) || has("out of memory") ||
+        has("Out of memory") || has("Cannot allocate memory") || has("RESOURCE_EXHAUSTED"))
+        return OpenFailure::Resource;
+    if (has("INVALID_PROTOBUF") || has("InvalidProtobuf") || has("Protobuf parsing failed") ||
+        has("No such file") || has("INVALID_GRAPH") || has("invalid model"))
+        return OpenFailure::Model;
+    if (is_qnn_mem_register_error(msg) || has("QnnHtpShared") ||
+        has("enable_htp_shared_memory_allocator"))
+        return OpenFailure::SharedIo;
+    if (has("rpc_control_latency")) return OpenFailure::Rpc;
+    return OpenFailure::Other;
+}
+
+inline const char* open_failure_tag(OpenFailure reason) noexcept {
+    switch (reason) {
+        case OpenFailure::Resource: return "resource";
+        case OpenFailure::Model: return "model";
+        case OpenFailure::SharedIo: return "shared_io";
+        case OpenFailure::Rpc: return "rpc_option";
+        default: return "other";
+    }
+}
+
+// Only one graph open owns this latch (including its PF16/B4 siblings).
+// Rebuild provider options before registering any context. Never retry a
+// shared-context session to test an RPC option. For standalone ordinary
+// I/O allow one comparison, latching only after a successful control.
 template <typename MakeOptsFn, typename CreateSessFn, typename WarnFn>
 inline auto open_session_with_rpc_latency_fallback(
     uint32_t       configured_rpc_lat,
@@ -369,12 +428,15 @@ inline auto open_session_with_rpc_latency_fallback(
         }
         try {
             return make_opts_fn(rpc_lat);
-        } catch (...) {
-            on_warn("AppendExecutionProvider failed with rpc_control_latency; retrying without it");
+        } catch (const std::exception& e) {
+            const auto reason = classify_open_failure(e);
+            if (reason != OpenFailure::Rpc && reason != OpenFailure::Other) throw;
+            on_warn("options build failed; comparing without rpc_control_latency");
             rpc_lat = 0u;
-            if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
             if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
-            return make_opts_fn(0u);
+            auto plain = make_opts_fn(0u);
+            if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
+            return plain;
         }
     }();
 
@@ -384,12 +446,14 @@ inline auto open_session_with_rpc_latency_fallback(
 
     try {
         return create_sess_fn(opts);
-    } catch (...) {
-        on_warn("session open failed with rpc_control_latency; retrying without it");
+    } catch (const std::exception& e) {
+        const auto reason = classify_open_failure(e);
+        if (reason != OpenFailure::Rpc && reason != OpenFailure::Other) throw;
+        on_warn("standalone open failed; comparing without rpc_control_latency");
+        if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
         OptsT fallback_opts = make_opts_fn(0u);
         auto sess = create_sess_fn(fallback_opts);
         if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
-        if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
         return sess;
     }
 }
@@ -483,25 +547,31 @@ inline auto open_shared_session_group(
             SessionPtr s = open_fn(role, share_ctx, stop_share, out.htp_shared_enabled);
             *dst = std::move(s);
             return true;
-        } catch (...) {
-            if (out.htp_shared_enabled) {
+        } catch (const std::exception& e) {
+            const auto reason = classify_open_failure(e);
+            // Once sharing begins, an arbitrary failure can follow graph
+            // registration. Only explicit shared I/O errors justify another
+            // attempt. A standalone session has no graph map to corrupt.
+            const bool retry_io = reason == OpenFailure::SharedIo ||
+                (!share_ctx && (reason == OpenFailure::Other || reason == OpenFailure::Rpc));
+            if (out.htp_shared_enabled && retry_io) {
                 out.htp_shared_enabled = false;
                 try {
                     SessionPtr s = open_fn(role, share_ctx, stop_share, false);
                     *dst = std::move(s);
                     return true;
                 } catch (...) {
-                    if (role == SharedSessionRole::Primary) {
-                        throw;
-                    }
+                    if (role == SharedSessionRole::Primary) throw;
                 }
             } else if (role == SharedSessionRole::Primary) {
                 throw;
             }
-            dst->reset();
-            on_warn(warn_msg);
-            return false;
+        } catch (...) {
+            if (role == SharedSessionRole::Primary) throw;
         }
+        dst->reset();
+        on_warn(warn_msg);
+        return false;
     };
 
     const bool share_any = has_pf16 || has_b4;

@@ -194,6 +194,22 @@ impl Default for NpuCapability {
 }
 
 impl NpuCapability {
+    /// V85 alone is insufficient: SM8975 has the same accelerator target.
+    /// Model, runtime and build-specific restrictions remain with the caller.
+    pub fn supports_sm8950_tuning(&self, target: &str) -> bool {
+        matches!(
+            self.auth_policy,
+            crate::soc_registry::AccelAuthPolicy::Authoritative {
+                soc_id: "sm8950",
+                target_tag: "qnn:v85",
+                ..
+            }
+        ) && self
+            .auth_policy
+            .authorize_backend("qnn", self.fast_rpc_accessible, Some(target))
+            .is_ok()
+    }
+
     /// Construct a simulated authorized Qualcomm Hexagon capability (tests/benchmarks).
     pub fn qualcomm(arch: u16, fast_rpc_accessible: bool) -> Self {
         let spec = crate::soc_registry::find_hexagon_arch(arch);
@@ -636,6 +652,22 @@ impl DeviceProfile {
         // Ultimate fallback (e.g. background cpuset restricted strictly to LITTLE 0-2):
         // cooperate with the OS rather than failing `sched_setaffinity`!
         allowed.to_vec()
+    }
+
+    /// One live snapshot for a pair of cooperating pools. Unlike `cooperative_mask`,
+    /// an empty or fully unschedulable set means that neither caller should pin itself.
+    pub fn schedulable_steady_cores(&self) -> Vec<usize> {
+        let allowed = Self::live_allowed_cpus();
+        if allowed.is_empty() {
+            return Vec::new();
+        }
+        let preferred = self.cooperative_mask_with_allowed(true, &allowed);
+        let available = filter_schedulable_cpus(&preferred);
+        if available.is_empty() {
+            filter_schedulable_cpus(&self.cooperative_mask_with_allowed(false, &allowed))
+        } else {
+            available
+        }
     }
 
     /// Cooperative cluster bitmask intersected with live OS `cpuset` AND dynamically filtered
