@@ -3188,6 +3188,7 @@ void main() {
           ),
         );
         await tester.pump();
+        await tester.pump();
         expect(find.text('00:18'), findsOneWidget);
         expect(find.text('00:18 / 00:30'), findsNothing);
         expect(find.byKey(const Key('music_up_next_ready_btn')), findsOneWidget);
@@ -3513,6 +3514,7 @@ void main() {
             ),
           );
           await tester.pump();
+          await tester.pump();
           expect(find.textContaining('48%'), findsOneWidget);
           expect(tester.takeException(), isNull);
           fake.emitMusicEvent(
@@ -3527,6 +3529,7 @@ void main() {
             ),
           );
           await tester.pump();
+          await tester.pump();
           expect(find.textContaining('50%'), findsOneWidget);
           expect(tester.takeException(), isNull);
           fake.emitMusicEvent(
@@ -3540,6 +3543,7 @@ void main() {
               presetId: 'lofi_piano',
             ),
           );
+          await tester.pump();
           await tester.pump();
           expect(find.textContaining('87%'), findsOneWidget);
           expect(tester.takeException(), isNull);

@@ -5,7 +5,6 @@ import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_localizations.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
-import 'package:bellbird/features/infinity_fm/braun_dot_matrix_wave.dart';
 import 'package:bellbird/features/infinity_fm/infinity_fm_canvas.dart';
 import 'package:bellbird/features/infinity_fm/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
@@ -303,9 +302,8 @@ void main() {
       expect(find.byKey(const Key('music_up_next_ready_btn')), findsNothing);
     });
 
-    testWidgets('zero overflow at 320dp & 360dp across 4 locales at 1.35x in rolling+UpNext states and preserves bare 48px play + 34ms wave gate', (tester) async {
+    testWidgets('zero overflow at 320dp & 360dp across 4 locales at 1.35x in rolling+UpNext states and preserves bare 48px play with animation-free wave', (tester) async {
       addTearDown(tester.view.reset);
-      expect(BraunDotMatrixWave.minFrameIntervalMs, 34);
 
       final rollingReady = InfinityFmViewState(
         station: FmStation.defaultStations.first,

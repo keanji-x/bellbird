@@ -72,21 +72,22 @@ class VoiceHeader extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          RepaintBoundary(
-            child: BraunTopSpeakerGrille(
-              palette: palette,
-              isPlaying: playing,
-              amplitude: amplitude,
-              controlBounds: showSettings || showCreate || showShare
-                  ? Rect.fromLTRB(
-                      rightInset + 12,
-                      settingsTop,
-                      trailingWidth,
-                      settingsTop + actionWidth,
-                    )
-                  : null,
+          if (!isMusic)
+            RepaintBoundary(
+              child: BraunTopSpeakerGrille(
+                palette: palette,
+                isPlaying: playing,
+                amplitude: amplitude,
+                controlBounds: showSettings || showCreate || showShare
+                    ? Rect.fromLTRB(
+                        rightInset + 12,
+                        settingsTop,
+                        trailingWidth,
+                        settingsTop + actionWidth,
+                      )
+                    : null,
+              ),
             ),
-          ),
           Positioned(
             left: leftInset,
             right: rightInset,
