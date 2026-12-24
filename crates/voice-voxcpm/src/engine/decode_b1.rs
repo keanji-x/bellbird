@@ -109,7 +109,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let arena = StaticArena::new(arena_bytes);
         let mut scratch = crate::backbone::MiniCpmScratch::default();
         let mut dit_bufs = if self.feat_decoder.is_some() {
-            Some(LocDiTBuffers::new(dit_h, p, d, self.dims.is_v2))
+            Some(LocDiTBuffers::new(dit_h, p, d))
         } else {
             None
         };
@@ -173,7 +173,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let mut pred_patch = vec![0.0f32; pd];
         let mut dit_h1 = vec![0.0f32; dit_h];
         let mut dit_h2 = vec![0.0f32; dit_h];
-        let mut dit_mu = vec![0.0f32; if self.dims.is_v2 { 2 * dit_h } else { dit_h }];
+        let mut dit_mu = vec![0.0f32; 2 * dit_h];
         let mut curr_embed = vec![0.0f32; h];
         let mut stop_tmp = vec![0.0f32; h];
         let mut next_lm_raw = vec![0.0f32; h];
@@ -200,18 +200,11 @@ impl<'a> VoxCpm15Engine<'a> {
             }
 
             // 1. VoxCPM2: cat(lm_to_dit_proj(lm_hidden), res_to_dit_proj(res_hidden)) [2 * dit_h]
-            //    VoxCPM1.5: lm_to_dit_proj(lm_hidden) + res_to_dit_proj(res_hidden) [dit_h]
             let t_proj = Instant::now();
             self.lm_to_dit_proj.forward(&cpu, 1, &lm_hidden, &mut dit_h1);
             self.res_to_dit_proj.forward(&cpu, 1, &res_hidden, &mut dit_h2);
-            if self.dims.is_v2 {
-                dit_mu[..dit_h].copy_from_slice(&dit_h1);
-                dit_mu[dit_h..2 * dit_h].copy_from_slice(&dit_h2);
-            } else {
-                for i in 0..dit_h {
-                    dit_mu[i] = dit_h1[i] + dit_h2[i];
-                }
-            }
+            dit_mu[..dit_h].copy_from_slice(&dit_h1);
+            dit_mu[dit_h..2 * dit_h].copy_from_slice(&dit_h2);
             let elapsed = t_proj.elapsed().as_secs_f64() * 1000.0;
             lm_ms += elapsed;
             record(|s| s.lm += elapsed);
@@ -333,15 +326,10 @@ impl<'a> VoxCpm15Engine<'a> {
             self.fsq_layer
                 .forward_one(&cpu, &next_lm_raw, &mut fsq_latent, &mut lm_hidden);
 
-            if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
-                res_cat[..h].copy_from_slice(&lm_hidden);
-                res_cat[h..2 * h].copy_from_slice(&curr_embed);
-                fusion_proj.forward(&cpu, 1, &res_cat, &mut res_in);
-            } else {
-                for i in 0..h {
-                    res_in[i] = lm_hidden[i] + curr_embed[i];
-                }
-            }
+            res_cat[..h].copy_from_slice(&lm_hidden);
+            res_cat[h..2 * h].copy_from_slice(&curr_embed);
+            self.fusion_concat_proj
+                .forward(&cpu, 1, &res_cat, &mut res_in);
             if let Some(ext_lm) = lm_session.as_deref_mut() {
                 ext_lm.step_res(&res_in, pos, active_perf_hint, &mut next_res, cancel)
                     .inspect_err(|_| record(|s| s.lm += t_lm.elapsed().as_secs_f64() * 1000.))?;

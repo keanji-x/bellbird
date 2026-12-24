@@ -498,7 +498,7 @@ mod tests {
     use voice_hal::{ClusterRole, DeviceProfile};
 
     fn write_test_qtts(tensors: &[(&str, Vec<u64>, Vec<f32>)]) -> std::path::PathBuf {
-        let meta = br#"{"model_arch":"voxcpm15","model_id":"test","preset":"test","sample_rate":48000,"frame_rate_hz":6.25,"num_codebooks":0}"#;
+        let meta = br#"{"model_arch":"voxcpm2","model_id":"test","preset":"test","sample_rate":48000,"frame_rate_hz":6.25,"num_codebooks":0}"#;
         let align64 = |n: usize| (n + 63) & !63;
         let meta_off = 128usize;
         let index_off = align64(meta_off + meta.len());
@@ -561,7 +561,6 @@ mod tests {
 
     fn synthetic_dims() -> VoxCpm15Dims {
         VoxCpm15Dims {
-            is_v2: true,
             residual_lm_no_rope: false,
             hidden_size: 16,
             intermediate_size: 32,

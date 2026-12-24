@@ -89,7 +89,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let h = self.dims.hidden_size;
         let enc_h = self.dims.enc_hidden_size;
         let dit_h = self.dims.dit_hidden_size;
-        let mu_dim = if self.dims.is_v2 { 2 * dit_h } else { dit_h };
+        let mu_dim = 2 * dit_h;
         let p = self.dims.patch_size;
         let d = self.dims.feat_dim;
         let pd = p * d;
@@ -99,7 +99,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let arena = StaticArena::new(8 * 1024 * 1024);
         let mut scratch = MiniCpmScratch::default();
         let mut dit_bufs = if self.feat_decoder.is_some() {
-            Some(LocDiTBuffers::new(dit_h, p, d, self.dims.is_v2))
+            Some(LocDiTBuffers::new(dit_h, p, d))
         } else {
             None
         };
@@ -299,14 +299,8 @@ impl<'a> VoxCpm15Engine<'a> {
                     let h1 = &dit_h1_act[a * dit_h..(a + 1) * dit_h];
                     let h2 = &dit_h2_act[a * dit_h..(a + 1) * dit_h];
                     let dst = &mut mu_batch[a * mu_dim..(a + 1) * mu_dim];
-                    if self.dims.is_v2 {
-                        dst[..dit_h].copy_from_slice(h1);
-                        dst[dit_h..2 * dit_h].copy_from_slice(h2);
-                    } else {
-                        for i in 0..dit_h {
-                            dst[i] = h1[i] + h2[i];
-                        }
-                    }
+                    dst[..dit_h].copy_from_slice(h1);
+                    dst[dit_h..2 * dit_h].copy_from_slice(h2);
                 }
                 lm_ms += t_proj.elapsed().as_secs_f64() * 1000.0;
 
@@ -478,23 +472,17 @@ impl<'a> VoxCpm15Engine<'a> {
                     &mut fsq_latent_batch,
                     &mut next_lm_hidden[..n_next * h],
                 );
-                if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
-                    for j in 0..n_next {
-                        let dst = &mut res_cat_batch[j * 2 * h..(j + 1) * 2 * h];
-                        dst[..h].copy_from_slice(&next_lm_hidden[j * h..(j + 1) * h]);
-                        dst[h..2 * h].copy_from_slice(&curr_embeds[j * h..(j + 1) * h]);
-                    }
-                    fusion_proj.forward(
-                        &cpu,
-                        n_next,
-                        &res_cat_batch[..n_next * 2 * h],
-                        &mut res_in_batch[..n_next * h],
-                    );
-                } else {
-                    for i in 0..n_next * h {
-                        res_in_batch[i] = next_lm_hidden[i] + curr_embeds[i];
-                    }
+                for j in 0..n_next {
+                    let dst = &mut res_cat_batch[j * 2 * h..(j + 1) * 2 * h];
+                    dst[..h].copy_from_slice(&next_lm_hidden[j * h..(j + 1) * h]);
+                    dst[h..2 * h].copy_from_slice(&curr_embeds[j * h..(j + 1) * h]);
                 }
+                self.fusion_concat_proj.forward(
+                    &cpu,
+                    n_next,
+                    &res_cat_batch[..n_next * 2 * h],
+                    &mut res_in_batch[..n_next * h],
+                );
                 if let Some(lm) = lm_session.as_deref_mut() {
                     if w == 1 {
                         lm.step_res(

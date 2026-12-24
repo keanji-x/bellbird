@@ -231,22 +231,23 @@ fn run_native_48k(
     accel_cfg: AccelOffloadConfig,
     tracks: &[TrackSpec],
     out_dir: &Path,
-) {
+) -> Result<(), String> {
     let profile = DeviceProfile::probe();
     let t0 = Instant::now();
     let container = QttsContainer::open(&ModelSource::FilePath(qtts_path.to_string()))
-        .expect("open qtts");
+        .map_err(|e| format!("open qtts failed: {e}"))?;
+    let dims = VoxCpm15Dims::from_qtts(&container)
+        .map_err(|e| format!("invalid VoxCPM model: {e}"))?;
     let repack = container
         .open_or_build_repack_cache(Path::new(repack_dir), profile.isa_tier)
-        .expect("repack");
-    let shared = VoxCpmSharedCache::from_qtts(&container).expect("shared cache");
-    let dims = VoxCpm15Dims::from_qtts(&container).expect("dims");
+        .map_err(|e| format!("repack failed: {e}"))?;
+    let shared = VoxCpmSharedCache::from_qtts(&container)
+        .map_err(|e| format!("shared cache failed: {e}"))?;
     let perf_hint = accel_cfg.initial_perf_hint;
     let bundle = resolve_voxcpm_accel_bundle(
         &profile,
         Path::new(repack_dir),
         container.model_fingerprint,
-        true,
         dims.dit_mean_mode,
         &accel_cfg,
         None,
@@ -259,7 +260,7 @@ fn run_native_48k(
         &bundle,
         VocoderPrecision::Auto,
     )
-    .expect("load VoxCpm15Engine");
+    .map_err(|e| format!("load VoxCpm15Engine failed: {e}"))?;
     let sr = eng.dims.sample_rate;
     println!(
         "[render-demo 48k] loaded VoxCPM2 in {:.1}ms | sr={}Hz | profile={:?}",
@@ -446,6 +447,25 @@ fn run_native_48k(
             meta_path.display()
         );
     }
+    Ok(())
+}
+
+fn load_demo_pipeline(
+    qtts_path: &str,
+    repack_dir: &Path,
+    profile: DeviceProfile,
+    load_cfg: &ModelLoadConfig,
+) -> Result<VoxCpm15Pipeline, String> {
+    let source = ModelSource::FilePath(qtts_path.to_string());
+    let container = std::sync::Arc::new(
+        QttsContainer::open(&source).map_err(|e| format!("open qtts failed: {e}"))?,
+    );
+    // Validate dims before building repack cache or parsing tokenizer so retired VoxCPM 1.5
+    // packages always fail cleanly with the retirement diagnostic.
+    let _dims = VoxCpm15Dims::from_qtts(&container)
+        .map_err(|e| format!("load VoxCpm15Pipeline failed: {e}"))?;
+    VoxCpm15Pipeline::from_container_with_config(container, repack_dir, profile, load_cfg)
+        .map_err(|e| format!("load VoxCpm15Pipeline failed: {e}"))
 }
 
 pub fn run(args: &[String]) {
@@ -465,13 +485,16 @@ pub fn run(args: &[String]) {
     );
 
     if native_48k {
-        run_native_48k(
+        if let Err(err) = run_native_48k(
             &qtts_path,
             &repack_dir,
             accel_cfg,
             &tracks,
             &out_dir,
-        );
+        ) {
+            eprintln!("[render-demo 48k] {err}");
+            std::process::exit(2);
+        }
         return;
     }
 
@@ -482,13 +505,18 @@ pub fn run(args: &[String]) {
     };
 
     let t0 = Instant::now();
-    let pipeline = VoxCpm15Pipeline::load_with_config(
-        &ModelSource::FilePath(qtts_path.clone()),
+    let pipeline = match load_demo_pipeline(
+        &qtts_path,
         Path::new(&repack_dir),
-        profile.clone(),
+        profile,
         &load_cfg,
-    )
-    .expect("load VoxCpm15Pipeline");
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[render-demo] {err}");
+            std::process::exit(2);
+        }
+    };
     println!(
         "[render-demo] loaded VoxCPM2 in {:.1}ms | htp_active={}",
         t0.elapsed().as_secs_f64() * 1000.0,
@@ -677,5 +705,121 @@ mod tests {
         // 5. Invalid/contradictory flags rejected
         assert!(parse_render_demo_accel_config(&svec("--accel-policy full --no-htp-lm")).is_err());
         assert!(parse_render_demo_accel_config(&svec("--accel-policy invalid")).is_err());
+    }
+
+    fn write_retired_voxcpm15_qtts(model_arch: &str) -> PathBuf {
+        use std::io::Write;
+        use voice_runtime::package::crc32_ieee;
+
+        let meta_json = format!(
+            r#"{{
+                "model_arch": "{model_arch}",
+                "model_id": "openbmb/VoxCPM1.5",
+                "preset": "voxcpm-1.5",
+                "sample_rate": 44100,
+                "frame_rate_hz": 6.25,
+                "num_codebooks": 0,
+                "model_config": {{ "architecture": "voxcpm" }}
+            }}"#
+        );
+        let meta = meta_json.as_bytes();
+        let name = "base_lm.embed_tokens.weight";
+        let shape = [32u64, 16, 0, 0];
+        let vals = vec![0.0f32; 32 * 16];
+        let align64 = |n: usize| (n + 63) & !63;
+        let meta_off = 128usize;
+        let index_off = align64(meta_off + meta.len());
+        let mut index = Vec::new();
+        index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        index.extend_from_slice(name.as_bytes());
+        let data_base = align64(index_off + index.len() + 56);
+        index.extend_from_slice(&0u16.to_le_bytes()); // module
+        index.extend_from_slice(&0u16.to_le_bytes()); // dtype F32
+        index.extend_from_slice(&0u16.to_le_bytes()); // group_size
+        index.extend_from_slice(&2u16.to_le_bytes()); // ndim
+        for d in shape {
+            index.extend_from_slice(&d.to_le_bytes());
+        }
+        index.extend_from_slice(&(data_base as u64).to_le_bytes());
+        index.extend_from_slice(&((vals.len() * 4) as u64).to_le_bytes());
+        let total_len = data_base + align64(vals.len() * 4);
+        let mut buf = vec![0u8; total_len];
+        buf[0..8].copy_from_slice(b"QTTS0001");
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        buf[80..88].copy_from_slice(&(index_off as u64).to_le_bytes());
+        buf[88..96].copy_from_slice(&(index.len() as u64).to_le_bytes());
+        buf[96..100].copy_from_slice(&1u32.to_le_bytes());
+        let header_crc = crc32_ieee(&buf[0..100]);
+        buf[100..104].copy_from_slice(&header_crc.to_le_bytes());
+        buf[meta_off..meta_off + meta.len()].copy_from_slice(meta);
+        buf[index_off..index_off + index.len()].copy_from_slice(&index);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bellbird_render_demo_retired_{}_{}.qtts",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&buf).unwrap();
+        path
+    }
+
+    #[test]
+    fn render_demo_native_and_pipeline_reject_retired_voxcpm15_without_panic() {
+        let work_dir = std::env::temp_dir().join(format!(
+            "bellbird_render_demo_repack_{}",
+            std::process::id()
+        ));
+        let repack_str = work_dir.to_string_lossy().into_owned();
+        let cpu_accel = AccelOffloadConfig {
+            policy: AccelPolicy::CpuOnly,
+            plugin_dir: None,
+            graph_dir: None,
+            initial_perf_hint: PerfHint::Sustained,
+        };
+        let load_cfg = ModelLoadConfig {
+            vocoder_precision: Some(VocoderPrecision::Auto),
+            accel: cpu_accel.clone(),
+        };
+
+        for arch in ["voxcpm15", "voxcpm1.5", "voxcpm-1.5"] {
+            let qtts_path = write_retired_voxcpm15_qtts(arch);
+            let qtts_str = qtts_path.to_string_lossy().into_owned();
+
+            let native_err = match run_native_48k(
+                &qtts_str,
+                &repack_str,
+                cpu_accel.clone(),
+                &[],
+                &work_dir,
+            ) {
+                Ok(()) => panic!("expected native 48k to reject retired {arch}"),
+                Err(e) => e,
+            };
+            assert!(
+                native_err.contains("VoxCPM 1.5 is retired"),
+                "unexpected native error for {arch}: {native_err}"
+            );
+
+            let pipe_err = match load_demo_pipeline(
+                &qtts_str,
+                &work_dir,
+                DeviceProfile::probe(),
+                &load_cfg,
+            ) {
+                Ok(_) => panic!("expected default pipeline to reject retired {arch}"),
+                Err(e) => e,
+            };
+            assert!(
+                pipe_err.contains("VoxCPM 1.5 is retired"),
+                "unexpected pipeline error for {arch}: {pipe_err}"
+            );
+
+            let _ = std::fs::remove_file(&qtts_path);
+        }
+
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }

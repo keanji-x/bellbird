@@ -729,11 +729,8 @@ impl StreamJob {
             );
             self.trace.update(|s| s.style |= sent_control.is_some());
             prev_pause_ms = sent_pause_ms;
-            prev_pause_scale_rate = effective_pause_scale_rate(
-                self.speech_rate,
-                eng.dims.is_v2,
-                sent_control.as_deref(),
-            );
+            prev_pause_scale_rate =
+                effective_pause_scale_rate(self.speech_rate, sent_control.as_deref());
 
             let cfg = VoxCpmGenerateConfig {
                 text: sentence.clone(),

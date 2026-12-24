@@ -92,7 +92,6 @@ pub(crate) fn run_stress(args: &[String]) {
             &profile,
             &repack_dir,
             container.model_fingerprint,
-            dims_preview.is_v2,
             dims_preview.dit_mean_mode,
             &accel_cfg,
         );

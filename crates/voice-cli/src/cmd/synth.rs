@@ -239,7 +239,6 @@ pub(crate) fn run_synth(args: &[String]) {
         &profile,
         &repack_dir,
         container.model_fingerprint,
-        dims_preview.is_v2,
         dims_preview.dit_mean_mode,
         &accel_cfg,
     );
@@ -288,11 +287,7 @@ pub(crate) fn run_synth(args: &[String]) {
     let peak_rss_mb = read_peak_rss_mb();
     write_wav_pcm16_mono(&out_wav, native_sr, &pcm_f32).expect("write WAV file");
 
-    let model_label = if vox.dims.is_v2 {
-        "VoxCPM2"
-    } else {
-        "VoxCPM 1.5"
-    };
+    let model_label = "VoxCPM2";
     println!(
         "\n{} E2E Synthesis Complete [backend={} isa={:?} execution_profile={} loc_dit_backend={} loc_enc_backend={} htp_perf={}] -> {}\n  \
          text_tokens={} | patches={} (6.25Hz) | stopped_by_head={} | timesteps={} | cfg={:.2} | rate={:.2}x\n  \

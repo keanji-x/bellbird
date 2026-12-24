@@ -189,7 +189,7 @@ struct PrefilledSentence {
     prefix_cond: Vec<f32>,
 }
 
-/// Zero-copy `VoxCPM 1.5` / `VoxCPM2` inference engine borrowing weights from `QttsContainer` & `RepackCache`.
+/// Zero-copy `VoxCPM2` inference engine borrowing weights from `QttsContainer` & `RepackCache`.
 pub struct VoxCpm15Engine<'a> {
     execution_profile: ExecutionProfile,
     pub dims: VoxCpm15Dims,
@@ -220,7 +220,7 @@ pub struct VoxCpm15Engine<'a> {
     fsq_layer: FsqLayer<'a>,
     lm_to_dit_proj: BiasedLinear<'a>,
     res_to_dit_proj: BiasedLinear<'a>,
-    fusion_concat_proj: Option<BiasedLinear<'a>>,
+    fusion_concat_proj: BiasedLinear<'a>,
     stop_predictor: StopPredictor<'a>,
     pub audio_vae: AudioVaeDecoder<'a>,
 }
@@ -358,11 +358,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let fsq_layer = FsqLayer::load(container, repack, dims.fsq_scale)?;
         let lm_to_dit_proj = container.load_biased_linear(repack, "lm_to_dit_proj")?;
         let res_to_dit_proj = container.load_biased_linear(repack, "res_to_dit_proj")?;
-        let fusion_concat_proj = if dims.is_v2 {
-            Some(container.load_biased_linear(repack, "fusion_concat_proj")?)
-        } else {
-            None
-        };
+        let fusion_concat_proj = container.load_biased_linear(repack, "fusion_concat_proj")?;
         let stop_predictor = StopPredictor::load(container, repack)?;
         let h = dims.hidden_size;
         let enc_h = dims.enc_hidden_size;
@@ -380,9 +376,7 @@ impl<'a> VoxCpm15Engine<'a> {
             || !fsq_layer.out_proj.weight.matches(h, dims.fsq_latent_dim)
             || !lm_to_dit_proj.weight.matches(dit_h, h)
             || !res_to_dit_proj.weight.matches(dit_h, h)
-            || fusion_concat_proj
-                .as_ref()
-                .is_some_and(|p| !p.weight.matches(h, 2 * h))
+            || !fusion_concat_proj.weight.matches(h, 2 * h)
             || !stop_predictor.stop_proj.weight.matches(h, h)
             || !stop_predictor.stop_head.matches(2, h)
         {
@@ -560,11 +554,7 @@ impl<'a> VoxCpm15Engine<'a> {
     ) -> Result<(), TtsError> {
         let n_act = input.batch_size;
         let pd = input.patch_size * input.feat_dim;
-        let mu_dim = if self.dims.is_v2 {
-            2 * self.dims.dit_hidden_size
-        } else {
-            self.dims.dit_hidden_size
-        };
+        let mu_dim = 2 * self.dims.dit_hidden_size;
         if n_act > 1 {
             if let Some(solver_b4) = self.external_loc_dit_b4.as_ref() {
                 return solve_patches_checked(solver_b4.as_ref(), input, out_patches, pool, cancel);
@@ -618,7 +608,7 @@ impl<'a> VoxCpm15Engine<'a> {
 
     /// Resolve the active voice prompt for the given generation config.
     fn resolve_active_prompt<'c>(&self, cfg: &'c VoxCpmGenerateConfig) -> Option<&'c VoxCpmVoicePrompt> {
-        let ref_only_ok = self.dims.is_v2 && cfg.use_ref_audio_prefix_cache;
+        let ref_only_ok = cfg.use_ref_audio_prefix_cache;
         cfg.prompt.as_ref().filter(|pr| {
             !pr.prompt_patches.is_empty() && (ref_only_ok || !pr.prompt_text.trim().is_empty())
         })
@@ -653,7 +643,6 @@ impl<'a> VoxCpm15Engine<'a> {
             self.dims.dit_hidden_size,
             self.dims.patch_size,
             self.dims.feat_dim,
-            self.dims.is_v2,
         );
         let cpu = self.cpu_backend(pool, &arena);
         cpu_dit.sample_patch_with_noise(

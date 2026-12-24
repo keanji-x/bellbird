@@ -148,7 +148,7 @@ pub(super) fn resolve_custom_voice_prompt(
         )?;
         return Ok((ver, prompt));
     }
-    if !ctx.eng.dims.is_v2 || !ctx.has_audio_encoder {
+    if !ctx.has_audio_encoder {
         return Err(TtsError::InvalidModel(
             "active VoxCPM model does not support external voice anchors".into(),
         ));
@@ -217,7 +217,6 @@ pub(super) fn resolve_custom_voice_prompt(
 
 /// Shared voice-store state for creating designed voice anchors.
 pub(super) struct VoiceStoreEnv<'a> {
-    pub(super) is_v2: bool,
     pub(super) has_audio_encoder: bool,
     pub(super) sample_rate: u32,
     pub(super) patch_size: usize,
@@ -256,7 +255,6 @@ where
     ) -> Result<(Vec<Vec<f32>>, Vec<i16>, Option<Vec<f32>>, bool), TtsError>,
 {
     let VoiceStoreEnv {
-        is_v2,
         has_audio_encoder,
         sample_rate,
         patch_size,
@@ -278,7 +276,7 @@ where
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
-    if !is_v2 || !has_audio_encoder {
+    if !has_audio_encoder {
         return Err(TtsError::InvalidModel(
             "voice design anchor creation requires VoxCPM2 with AudioVAE encoder weights".into(),
         ));
@@ -444,15 +442,11 @@ pub(super) struct AnchorCacheEnv<'a> {
     pub(super) shared: &'a VoxCpmSharedCache,
     pub(super) patch_size: usize,
     pub(super) feat_dim: usize,
-    pub(super) is_v2: bool,
 }
 
 /// Warm L1 from L2 `.vcache` for any persisted built-in anchor WAVs (`<dir>/anchors/<voice_id>.wav`).
 /// Cache misses stay empty and compile lazily on first use in `ensure_builtin_prompt_locked`.
 pub(super) fn load_builtin_anchors_into_cache(dir: &Path, env: &AnchorCacheEnv<'_>) -> usize {
-    if !env.is_v2 {
-        return 0;
-    }
     let mut loaded_count = 0usize;
     for voice in env.builtin_voices {
         if !is_valid_builtin_anchor_id(&voice.voice_id) {
@@ -750,11 +744,10 @@ impl VoxCpm15Pipeline {
             shared: &self.shared,
             patch_size: self.load_stats.dims.patch_size,
             feat_dim: self.load_stats.dims.feat_dim,
-            is_v2: self.load_stats.dims.is_v2,
         };
         load_builtin_anchors_into_cache(dir, &cache_env);
 
-        if !self.load_stats.dims.is_v2 || !self.has_audio_encoder {
+        if !self.has_audio_encoder {
             let mut customs = self.custom_voices.write().unwrap_or_else(|e| e.into_inner());
             let mut digests = self.custom_digests.write().unwrap_or_else(|e| e.into_inner());
             for old in customs.iter() {
@@ -844,7 +837,6 @@ impl VoxCpm15Pipeline {
         let mut reused_cache_entry: Option<(String, u64)> = None;
         let meta = create_voice_from_style_impl(
             &VoiceStoreEnv {
-                is_v2: dims.is_v2,
                 has_audio_encoder: self.has_audio_encoder,
                 sample_rate: dims.sample_rate,
                 patch_size: dims.patch_size,

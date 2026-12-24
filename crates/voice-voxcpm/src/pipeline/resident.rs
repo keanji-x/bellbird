@@ -170,7 +170,6 @@ pub(super) fn recover_prepared_resident(
             ctx.profile,
             ctx.cache_dir,
             container.model_fingerprint,
-            true,
             dit_mean_mode,
             ctx.accel_cfg,
             ctx.staged_backends,
