@@ -2,6 +2,7 @@ package io.bellbird.tts.channels
 
 import android.app.Activity
 import android.content.Intent
+import io.bellbird.tts.EngineBridge
 import io.bellbird.tts.TtsMethodHandler
 import io.bellbird.tts.music.BraunPunchCodec
 import io.bellbird.tts.music.MusicPosterBridge
@@ -111,6 +112,7 @@ internal class MusicChannelHandler(
                 musicPlayer.stop(emitIdle = true)
                 result.success(mapOf("ok" to true, "code" to "OK"))
             }
+            "musicGetCapabilities" -> result.success(EngineBridge.musicCapabilities()?.toMap())
             "musicGetState" -> result.success(musicPlayer.getState())
             "musicSeek" -> {
                 val positionMs = (call.argument<Number>("positionMs")?.toLong() ?: 0L).coerceAtLeast(0L)
@@ -183,13 +185,16 @@ internal class MusicChannelHandler(
                 val seed = call.argument<Number>("seed")?.toLong() ?: 0L
                 val bpm = call.argument<Number>("bpm")?.toInt()
                 val caption = call.argument<String>("caption").orEmpty()
-                val seconds = (call.argument<Number>("seconds")?.toInt() ?: 30).coerceIn(1, 30)
+                val seconds = (call.argument<Number>("seconds")?.toInt() ?: 30).coerceIn(1, 120)
                 val lyricId = call.argument<String>("lyricId")
+                val fullSegment = call.argument<Boolean>("fullSegment") ?: false
                 executor.submitOrCancel(
                     isDestroyed = activityDestroyed::get,
                     onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
                 ) {
-                    val saved = musicPlayer.saveFavoriteWav(title, presetId, seed, bpm, caption, seconds, lyricId)
+                    val saved = musicPlayer.saveFavoriteWav(
+                        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment,
+                    )
                     val payload = if (saved != null) {
                         mapOf("ok" to true, "code" to "OK", "favorite" to saved.toMap())
                     } else {

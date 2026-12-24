@@ -5,7 +5,7 @@ import kotlin.math.sqrt
 
 /**
  * Pure JVM, frame-aligned, randomly seekable 48 kHz stereo PCM16 LE buffer for the
- * currently active track (default cap: 60 s = ~11.52 MB).
+ * currently active track (default cap: 120 s = ~23.04 MB, lazily allocated from 256 KiB).
  *
  * Supports concurrent streaming append from the producer thread and frame-aligned
  * seeking/reading/envelope extraction from the playback & snapshot threads.
@@ -14,7 +14,7 @@ internal class SeekablePcmBuffer(
     capacityBytes: Int = DEFAULT_CAPACITY_BYTES,
 ) {
     companion object {
-        const val DEFAULT_SECONDS = 60
+        const val DEFAULT_SECONDS = 120
         const val DEFAULT_CAPACITY_BYTES =
             DEFAULT_SECONDS * StereoCrossfadeMixer.SAMPLE_RATE * StereoCrossfadeMixer.FRAME_BYTES
         const val DEFAULT_WAVEFORM_BUCKETS = 48
@@ -175,7 +175,7 @@ internal class SeekablePcmBuffer(
             val startFrame = (b.toLong() * totalFrames / safeBuckets).toInt()
             val endFrame = (((b + 1).toLong() * totalFrames / safeBuckets).toInt()).coerceAtLeast(startFrame + 1)
                 .coerceAtMost(totalFrames)
-            // Stride larger windows so envelope computation stays sub-millisecond on 60 s clips.
+            // Stride larger windows so envelope computation stays sub-millisecond on 120 s clips.
             val frameCount = endFrame - startFrame
             val stride = (frameCount / 64).coerceAtLeast(1)
             var sumSq = 0.0

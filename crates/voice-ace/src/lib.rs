@@ -29,9 +29,9 @@ pub use flash::config::{
     NpuDecoderPreMeta, NpuDecoderSnakeInputMeta, NpuDecoderStripMeta, NpuDecoderTailMeta,
 };
 pub use pipeline::{
-    audio, factory, flow, music, vk_decoder, AceLoadedModel, AceModelFactory, AceMusicPipeline,
-    AceMusicRunner, AceStreamHooks, GeneratedSong, GeneratedSongInfo, MusicProgress, MusicRequest,
-    MusicStage, StageTimings,
+    audio, factory, flow, music, vk_decoder, AceLoadedModel, AceModelFactory, AceMusicCapabilities,
+    AceMusicPipeline, AceMusicRunner, AceStreamHooks, GeneratedSong, GeneratedSongInfo,
+    MusicProgress, MusicRequest, MusicStage, StageTimings,
 };
 pub use pipeline::flow::{
     FlowCachePolicy, FlowResidualCache, FlowSolverSpec, QualityProfile, TimeGrid,

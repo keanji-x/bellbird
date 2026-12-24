@@ -30,6 +30,7 @@ internal fun parseEstimatedDurationMs(requestJson: String): Long {
 private const val DEFAULT_RADIO_SEGMENT_SECS = 28.16
 private const val DEFAULT_RADIO_DURATION_EPS = 1e-6
 private const val ALIGNED_NPU_SEGMENT_MS = 29_440L
+private const val MIN_CLAMP_DURATION_MS = 2_000L
 
 private fun formatDurationSecs(durationMs: Long): String {
     val secs = durationMs / 1000L
@@ -40,21 +41,25 @@ private fun formatDurationSecs(durationMs: Long): String {
 }
 
 /**
- * Strictly aligns default radio segment requests (`duration_secs` equal to `28.16` within `1e-6`)
- * to `29_440L` ms (`"29.44"`) when the native resolver approves [resolvedDurationMs] `== 29_440L`,
- * preserving all other raw JSON lexemes byte-for-byte via [TopLevelObjectSpanScanner].
+ * Strictly aligns or safely clamps music request durations, preserving all other raw JSON lexemes
+ * byte-for-byte via [TopLevelObjectSpanScanner].
  *
- * Fails closed (returns `requestJson to parseEstimatedDurationMs(requestJson)` untouched) if the
- * JSON is malformed, contains duplicate keys (so `serde_json` rejects them consistently), has 0 or
- * >1 top-level `"duration_secs"` keys, has a non-numeric value (e.g. quoted `"28.16"`, boolean, or
- * null), or has any value other than `28.16` (including `28.15`, `28.17`, `10.0`, `5.12`).
+ * Allows two safe rewrites:
+ * - Default radio upgrade: `resolvedDurationMs == 29_440L` when `duration_secs` equals `28.16`
+ *   (within `1e-6`) -> `"29.44"`.
+ * - Capacity-safe downward clamp: `resolvedDurationMs in 2_000L until parsedMs` ->
+ *   `formatDurationSecs(resolvedDurationMs)`.
+ *
+ * Fails closed (returns `requestJson to parseEstimatedDurationMs(requestJson)` untouched) on
+ * `0L`, any non-default upward expansion (`resolvedDurationMs > parsedMs`), malformed JSON,
+ * duplicate keys, 0 or >1 top-level `"duration_secs"` keys, or non-numeric values.
  */
 internal fun resolveAlignedRequestDuration(
     requestJson: String,
     resolvedDurationMs: Long,
 ): Pair<String, Long> {
     val parsedMs = parseEstimatedDurationMs(requestJson)
-    if (resolvedDurationMs != ALIGNED_NPU_SEGMENT_MS || parsedMs <= 0L) {
+    if (resolvedDurationMs <= 0L || parsedMs <= 0L) {
         return requestJson to parsedMs
     }
     val strictObj = runCatching {
@@ -71,7 +76,13 @@ internal fun resolveAlignedRequestDuration(
         return requestJson to parsedMs
     }
     val dur = raw.toDouble()
-    if (!dur.isFinite() || abs(dur - DEFAULT_RADIO_SEGMENT_SECS) > DEFAULT_RADIO_DURATION_EPS) {
+    if (!dur.isFinite() || dur <= 0.0) {
+        return requestJson to parsedMs
+    }
+    val isDefaultUpgrade = resolvedDurationMs == ALIGNED_NPU_SEGMENT_MS &&
+        abs(dur - DEFAULT_RADIO_SEGMENT_SECS) <= DEFAULT_RADIO_DURATION_EPS
+    val isDownwardClamp = resolvedDurationMs in MIN_CLAMP_DURATION_MS until parsedMs
+    if (!isDefaultUpgrade && !isDownwardClamp) {
         return requestJson to parsedMs
     }
     val scanner = TopLevelObjectSpanScanner(requestJson)
@@ -80,12 +91,12 @@ internal fun resolveAlignedRequestDuration(
         return requestJson to parsedMs
     }
     val span = matches[0]
-    val targetLiteral = formatDurationSecs(ALIGNED_NPU_SEGMENT_MS)
+    val targetLiteral = formatDurationSecs(resolvedDurationMs)
     val sb = StringBuilder(requestJson.length + targetLiteral.length)
     sb.append(requestJson, 0, span.first)
     sb.append(targetLiteral)
     sb.append(requestJson, span.last + 1, requestJson.length)
-    return sb.toString() to ALIGNED_NPU_SEGMENT_MS
+    return sb.toString() to resolvedDurationMs
 }
 
 internal fun parseContinueRolling(requestJson: String): Boolean {
@@ -318,6 +329,7 @@ internal class StreamingStartGate(
     private val streamStartMs: Long = 0L,
     private val decoderChunkFrames: Int = DECODER_CHUNK_FRAMES,
     private val autoDetectChunk256: Boolean = false,
+    private val usesNpuDecoder: Boolean = false,
 ) {
     private class MultiWindowSchedule(
         val totalFrames: Int,
@@ -683,6 +695,9 @@ internal class StreamingStartGate(
                 return false
             }
             val sched = ensureSchedule() ?: return false
+            if (usesNpuDecoder && sched.windowCount > 1 && latestObservedWinIdx < 1) {
+                return false
+            }
             // Use pure same-window GPU decode rate when measured so cross-window NPU
             // idle gaps never masquerade as slow Vulkan decoding.
             val pureBlockMs = if (maxSameWindowBlockMs >= 0.0) {
@@ -695,7 +710,12 @@ internal class StreamingStartGate(
             // NPU stalls never shrink estWindowNpuMs.
             val window1ReadyMs = firstBlockEndMs.toDouble() - initialRawBlockMs
             val estWin0NpuMs = (window1ReadyMs - effectiveWindowStartMs.toDouble()).coerceAtLeast(0.0)
-            val estWindowNpuMs = maxOf(estWin0NpuMs, maxObservedWinNpuMs)
+            val rawEstWindowNpuMs = maxOf(estWin0NpuMs, maxObservedWinNpuMs)
+            val estWindowNpuMs = if (usesNpuDecoder && sched.windowCount > 3) {
+                rawEstWindowNpuMs * NPU_LONG_SONG_THERMAL_HEADROOM
+            } else {
+                rawEstWindowNpuMs
+            }
             val anchorWinIdx = if (latestObservedWinIdx > 0 && latestObservedWinReadyMs >= 0.0) {
                 latestObservedWinIdx
             } else {
@@ -812,6 +832,7 @@ internal class StreamingStartGate(
         const val FAST_DECODE_RTF_THRESHOLD = 0.85
         const val UNKNOWN_FAST_DECODE_RTF_THRESHOLD = 0.90
         const val DECODE_RTF_HEADROOM = 1.15
+        const val NPU_LONG_SONG_THERMAL_HEADROOM = 1.15
         const val SAFETY_MARGIN_MS = 1_500L
         const val UNKNOWN_DURATION_BUFFER_MS = 16_000L
     }
@@ -830,6 +851,7 @@ internal class StartGateCoordinator(
     private val nowMs: () -> Long = { 0L },
     decoderChunkFrames: Int = StreamingStartGate.DECODER_CHUNK_FRAMES,
     autoDetectChunk256: Boolean = false,
+    usesNpuDecoder: Boolean = false,
 ) {
     private val lock = Any()
     private val gate = StreamingStartGate(
@@ -839,6 +861,7 @@ internal class StartGateCoordinator(
         streamStartMs = streamStartMs,
         decoderChunkFrames = decoderChunkFrames,
         autoDetectChunk256 = autoDetectChunk256,
+        usesNpuDecoder = usesNpuDecoder,
     )
     private var opened = false
     private var npuReleasedLatched = false

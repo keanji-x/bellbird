@@ -1398,12 +1398,20 @@ internal class StereoMusicPlayer(
                             if (durationPushGen > 0L) {
                                 pushState(expectedPlaybackGen = durationPushGen, onlyIfGenerating = true)
                             }
+                            val caps = EngineBridge.musicCapabilities()
+                            val singleWindowMaxMs = if (caps?.supportsIntraSongStreaming == true) {
+                                maxOf(StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS, caps.maxDurationMs)
+                            } else {
+                                StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS
+                            }
                             val startGateCoord = StartGateCoordinator(
                                 estimatedDurationMs = resolved.estimatedDurationMs,
                                 hasRollingReference = handle.segment.hasRollingReference,
+                                singleWindowMaxMs = singleWindowMaxMs,
                                 streamStartMs = SystemClock.elapsedRealtime(),
                                 nowMs = SystemClock::elapsedRealtime,
                                 autoDetectChunk256 = true,
+                                usesNpuDecoder = caps?.usesNpuDecoder == true,
                             )
 
                             fun dispatchPromotedOrBackgroundGate(
@@ -2013,6 +2021,7 @@ internal class StereoMusicPlayer(
         caption: String,
         seconds: Int = 30,
         lyricId: String? = null,
+        fullSegment: Boolean = false,
     ): MusicFavoriteMeta? {
         val activeCachedId = synchronized(stateLock) {
             if (slotCoord.activeTrackSource == "cached" && slotCoord.activeSegmentId.isNotBlank()) {
@@ -2024,7 +2033,18 @@ internal class StereoMusicPlayer(
         if (activeCachedId != null) {
             return sessionCache.promoteToFavorite(activeCachedId, favorites, titleOverride = title)
         }
-        val pcm = rolling.snapshotLastSeconds(seconds)
+        val pcm = if (fullSegment) {
+            val segPcm = synchronized(stateLock) {
+                if (slotCoord.activeSegmentId.isNotBlank()) {
+                    activeSeekBuffer.snapshotBytesForSegment(slotCoord.activeSegmentId)
+                } else {
+                    ByteArray(0)
+                }
+            }
+            if (segPcm.isNotEmpty()) segPcm else rolling.snapshotLastSeconds(seconds)
+        } else {
+            rolling.snapshotLastSeconds(seconds)
+        }
         if (pcm.isEmpty()) return null
         return runCatching {
             favorites.saveFavorite(pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
@@ -2512,12 +2532,20 @@ internal class StereoMusicPlayer(
         if (durationPushGen > 0L) {
             pushState(expectedPlaybackGen = durationPushGen, onlyIfGenerating = true)
         }
+        val caps = EngineBridge.musicCapabilities()
+        val singleWindowMaxMs = if (caps?.supportsIntraSongStreaming == true) {
+            maxOf(StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS, caps.maxDurationMs)
+        } else {
+            StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS
+        }
         val startGateCoord = StartGateCoordinator(
             estimatedDurationMs = resolved.estimatedDurationMs,
             hasRollingReference = seg.hasRollingReference,
+            singleWindowMaxMs = singleWindowMaxMs,
             streamStartMs = SystemClock.elapsedRealtime(),
             nowMs = SystemClock::elapsedRealtime,
             autoDetectChunk256 = true,
+            usesNpuDecoder = caps?.usesNpuDecoder == true,
         )
         val startTriggered = AtomicBoolean(false)
         val firstChunkLogged = AtomicBoolean(false)

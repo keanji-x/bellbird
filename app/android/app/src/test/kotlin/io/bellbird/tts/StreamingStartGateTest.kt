@@ -4,6 +4,7 @@ import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
 import io.bellbird.tts.music.isLmActiveProgress
 import io.bellbird.tts.music.parseContinueRolling
+import io.bellbird.tts.music.parseMusicCapabilitiesJson
 import io.bellbird.tts.music.resolveAlignedRequestDuration
 import io.bellbird.tts.music.shouldDispatchSnapshot
 import org.junit.Assert.assertEquals
@@ -1913,11 +1914,29 @@ class StreamingStartGateTest {
         assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 0L))
         assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 30_000L))
 
-        // Explicit self-check (10.0), fast-start (5.12), and custom (60.0) are never altered.
-        for ((dur, expectedMs) in listOf("10.0" to 10_000L, "5.12" to 5_120L, "60.0" to 60_000L)) {
+        // Explicit self-check (10.0) and fast-start (5.12) refuse upward expansion;
+        // custom (60.0) safely clamps downward to 29_440 ms.
+        for ((dur, expectedMs) in listOf("10.0" to 10_000L, "5.12" to 5_120L)) {
             val req = """{"caption":"x","duration_secs":$dur,"seed":42}"""
             assertEquals(req to expectedMs, resolveAlignedRequestDuration(req, 29_440L))
         }
+        val req60 = """{"caption":"x","duration_secs":60.0,"seed":42}"""
+        assertEquals(
+            """{"caption":"x","duration_secs":29.44,"seed":42}""" to 29_440L,
+            resolveAlignedRequestDuration(req60, 29_440L),
+        )
+        // Downward clamp to 39.04s preserves u64 seed verbatim; sub-2s and 0L fail closed.
+        val req100 = """{"caption":"x","duration_secs":100.0,"seed":18446744073709551615}"""
+        assertEquals(
+            """{"caption":"x","duration_secs":39.04,"seed":18446744073709551615}""" to 39_040L,
+            resolveAlignedRequestDuration(req100, 39_040L),
+        )
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 1_999L))
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 0L))
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 60_000L))
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 65_000L))
+        val dup60 = """{"duration_secs":60.0,"duration_secs":60.0}"""
+        assertEquals(dup60 to 60_000L, resolveAlignedRequestDuration(dup60, 39_040L))
 
         // Nested key must remain untouched while top-level default is rewritten.
         val nested = """{"meta":{"duration_secs":28.16},"duration_secs":28.16,"seed":18446744073709551615}"""
@@ -1932,5 +1951,146 @@ class StreamingStartGateTest {
         assertEquals("{bad" to 0L, resolveAlignedRequestDuration("{bad", 29_440L))
         val trailing = """{"duration_secs":28.16} garbage"""
         assertEquals(trailing, resolveAlignedRequestDuration(trailing, 29_440L).first)
+    }
+
+    @Test
+    fun parseMusicCapabilitiesJsonValidatesFieldsAndTypes() {
+        val validJson = """{
+            "capacity":3072,
+            "windowFrames":256,
+            "windowOverlapFrames":16,
+            "windowStrideFrames":240,
+            "recommendedSegmentMs":29440,
+            "maxDurationMs":115840,
+            "promptMaxTokens":256,
+            "lyricsMaxTokens":384,
+            "textBudgetTokens":510,
+            "shortDitTextBudgetTokens":126,
+            "usesNpuDecoder":true,
+            "supportsIntraSongStreaming":true
+        }"""
+        val caps = parseMusicCapabilitiesJson(validJson)!!
+        assertEquals(3072, caps.capacity)
+        assertEquals(256, caps.windowFrames)
+        assertEquals(16, caps.windowOverlapFrames)
+        assertEquals(240, caps.windowStrideFrames)
+        assertEquals(29_440L, caps.recommendedSegmentMs)
+        assertEquals(115_840L, caps.maxDurationMs)
+        assertEquals(256, caps.promptMaxTokens)
+        assertEquals(384, caps.lyricsMaxTokens)
+        assertEquals(510, caps.textBudgetTokens)
+        assertEquals(126, caps.shortDitTextBudgetTokens)
+        assertTrue(caps.usesNpuDecoder)
+        assertTrue(caps.supportsIntraSongStreaming)
+        assertEquals(115_840L, caps.toMap()["maxDurationMs"])
+
+        val nullShort = validJson.replace("126", "null")
+        assertEquals(null, parseMusicCapabilitiesJson(nullShort)!!.shortDitTextBudgetTokens)
+
+        // Reject null/blank, malformed, duplicate keys, missing required fields, wrong types, negatives.
+        assertEquals(null, parseMusicCapabilitiesJson(null))
+        assertEquals(null, parseMusicCapabilitiesJson("   "))
+        assertEquals(null, parseMusicCapabilitiesJson("{bad"))
+        assertEquals(null, parseMusicCapabilitiesJson(validJson.replace("3072,", "3072,\"capacity\":3072,")))
+        assertEquals(null, parseMusicCapabilitiesJson(validJson.replace("3072", "-1")))
+        assertEquals(null, parseMusicCapabilitiesJson(validJson.replace("true", "\"true\"")))
+        assertEquals(null, parseMusicCapabilitiesJson("""{"capacity":3072}"""))
+    }
+
+    private fun simulateAllNpuLongSongWithThermalDrift(windowCount: Int, earlyEosAtWin: Int? = null) {
+        val totalFrames = 256 + (windowCount - 1) * 240
+        val totalDurationMs = totalFrames * 40L
+        val baseMs = 1_000L
+        val gate = StreamingStartGate(
+            estimatedDurationMs = totalDurationMs,
+            singleWindowMaxMs = 115_840L,
+            streamStartMs = baseMs,
+            usesNpuDecoder = true,
+        )
+        gate.onNpuActive(baseMs)
+
+        // Serial All-NPU timeline:
+        // - win 0: LM+DiT ~6,800 ms, then NPU vocoder decodes blocks unlocked by win 0.
+        // - win w >= 1: LM+DiT+Vocoder cycle drifts progressively from 10,500 ms -> 12,200 ms.
+        val blockAudioMs = mutableListOf<Long>()
+        val blockUnlockWin = mutableListOf<Int>()
+        val winEnds = IntArray(windowCount) { w -> minOf(256 + w * 240, totalFrames) }
+        val winFinal = IntArray(windowCount) { w ->
+            if (w == windowCount - 1) totalFrames else winEnds[w] - 8
+        }
+        var prevAudio = 0L
+        var bIdx = 0
+        while (prevAudio < totalDurationMs) {
+            val needFrames = 128 + bIdx * 96
+            val unlockWin = winFinal.indexOfFirst { it >= needFrames }
+            val isFinal = unlockWin < 0 || needFrames >= totalFrames
+            val audioAfter = if (isFinal) totalDurationMs else minOf(totalDurationMs, 4_160L + bIdx * 3_840L)
+            if (audioAfter > prevAudio) {
+                blockUnlockWin.add(if (unlockWin >= 0) unlockWin else windowCount - 1)
+                blockAudioMs.add(audioAfter)
+                prevAudio = audioAfter
+            }
+            bIdx++
+        }
+
+        data class Arrival(val readyMs: Long, val audioMs: Long, val winIdx: Int)
+        val arrivals = mutableListOf<Arrival>()
+        var clockMs = baseMs
+        var openTimeMs = -1L
+        var openWinIdx = -1
+        var openAudioMs = 0L
+        var openCount = 0
+
+        val effectiveLastWin = earlyEosAtWin ?: (windowCount - 1)
+        for (w in 0..effectiveLastWin) {
+            val cycleMs = if (w == 0) {
+                6_800L
+            } else {
+                val frac = w.toDouble() / (windowCount - 1).coerceAtLeast(1)
+                (10_500.0 + frac * (12_200.0 - 10_500.0)).toLong()
+            }
+            val winBlocks = blockUnlockWin.indices.filter { blockUnlockWin[it] == w }
+            val vocPerBlockMs = if (winBlocks.isEmpty()) 0L else 1_200L
+            val npuBeforeVocMs = (cycleMs - vocPerBlockMs * winBlocks.size).coerceAtLeast(1_000L)
+            clockMs += npuBeforeVocMs
+            for ((idxInWin, bi) in winBlocks.withIndex()) {
+                val rStart = clockMs
+                clockMs += vocPerBlockMs
+                val audioNow = blockAudioMs[bi]
+                val isEof = (earlyEosAtWin == null && bi == blockAudioMs.lastIndex) ||
+                    (earlyEosAtWin == w && idxInWin == winBlocks.lastIndex)
+                arrivals.add(Arrival(clockMs, audioNow, w))
+                if (gate.onReadResult(rStart, clockMs, audioNow, eof = isEof, npuReleased = isEof)) {
+                    openCount++
+                    openTimeMs = clockMs
+                    openWinIdx = w
+                    openAudioMs = audioNow
+                }
+            }
+        }
+
+        assertEquals("gate must open strictly once", 1, openCount)
+        assertTrue("All-NPU multi-window must never open on win 0 (got win $openWinIdx)", openWinIdx >= 1)
+        if (earlyEosAtWin == null) {
+            assertTrue("expected mid-song open (win 2..5) for $windowCount windows, got win $openWinIdx", openWinIdx in 2..5)
+        }
+        // Verify ZERO underrun from openTimeMs all the way to EOF.
+        for (a in arrivals) {
+            if (a.readyMs <= openTimeMs) continue
+            val consumedAtArrival = a.readyMs - openTimeMs
+            val idx = arrivals.indexOf(a)
+            val bufferedBeforeArrival = if (idx > 0) arrivals[idx - 1].audioMs else openAudioMs
+            assertTrue(
+                "underrun at win=${a.winIdx} ready=${a.readyMs}ms: consumed=${consumedAtArrival}ms > buffered=${bufferedBeforeArrival}ms",
+                consumedAtArrival <= bufferedBeforeArrival,
+            )
+        }
+    }
+
+    @Test
+    fun allNpuTenAndElevenWindowSongsOpenMidSongWithZeroUnderrunAndHandleEarlyEos() {
+        simulateAllNpuLongSongWithThermalDrift(windowCount = 10) // 96.64s (2416f)
+        simulateAllNpuLongSongWithThermalDrift(windowCount = 11) // 106.24s (2656f)
+        simulateAllNpuLongSongWithThermalDrift(windowCount = 10, earlyEosAtWin = 1)
     }
 }

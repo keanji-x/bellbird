@@ -10,8 +10,8 @@ use crate::music::{
     parse_music_request_json, BellbirdMusicProgress, MusicStreamHandle, MUSIC_FRAME_BYTES,
 };
 use crate::{
-    active_modality, music_recommended_duration_ms, music_resolve_duration_ms,
-    open_music_self_check, open_music_stream,
+    active_modality, music_capabilities_json, music_recommended_duration_ms,
+    music_resolve_duration_ms, open_music_self_check, open_music_stream,
 };
 
 /// Return the active model modality: `0 = Unknown`, `1 = Tts`, `2 = Music`.
@@ -27,9 +27,19 @@ pub extern "C" fn bellbird_music_recommended_duration_ms() -> u32 {
     music_recommended_duration_ms()
 }
 
-/// Resolve the aligned segment duration in ms for a specific music request JSON,
-/// returning `0` when the request is invalid, contains duplicate keys, is non-default,
-/// or no music model is active.
+/// Return the active music model's capabilities as a heap-allocated UTF-8 JSON C string
+/// (freed via [`super::voice_free_string`]), or `NULL` when no music model is active.
+#[no_mangle]
+pub extern "C" fn bellbird_music_capabilities_json() -> *mut c_char {
+    music_capabilities_json()
+        .and_then(|json| std::ffi::CString::new(json).ok())
+        .map_or(ptr::null_mut(), std::ffi::CString::into_raw)
+}
+
+/// Resolve the aligned or capacity-safe clamped segment duration in ms for a specific music
+/// request JSON, returning `0` when the request is invalid, contains duplicate keys, already
+/// fits unmodified for an explicit non-default duration, cannot fit even `2.0 s`, or no music
+/// model is active.
 ///
 /// # Safety
 /// - `request_json` must be a valid non-null NUL-terminated UTF-8 C string.

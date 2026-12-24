@@ -10,7 +10,9 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import io.bellbird.tts.music.MusicCapabilities
 import io.bellbird.tts.music.MusicThermalPolicy
+import io.bellbird.tts.music.parseMusicCapabilitiesJson
 import io.bellbird.tts.diagnostics.CrashKind
 import io.bellbird.tts.diagnostics.CrashLoopGuard
 import io.bellbird.tts.diagnostics.Diagnostics
@@ -710,6 +712,9 @@ object EngineBridge {
     external fun nativeModelModality(): Int
 
     @JvmStatic
+    external fun nativeMusicCapabilitiesJson(): String?
+
+    @JvmStatic
     external fun nativeMusicRecommendedDurationMs(): Long
 
     @JvmStatic
@@ -748,6 +753,15 @@ object EngineBridge {
         val snap = activeSnapshot
         return initGate.initialized && snap != null && snap.isMusic
     }
+
+    fun musicCapabilitiesJson(): String? {
+        val snap = activeSnapshot
+        if (!nativeLoaded || !initGate.initialized || snap == null || !snap.isMusic) return null
+        return runCatching { nativeMusicCapabilitiesJson() }.getOrNull()
+    }
+
+    fun musicCapabilities(): MusicCapabilities? =
+        parseMusicCapabilitiesJson(musicCapabilitiesJson())
 
     fun musicRecommendedDurationMs(): Long {
         val snap = activeSnapshot

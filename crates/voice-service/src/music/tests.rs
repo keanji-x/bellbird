@@ -6,10 +6,10 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::ffi::{
-    bellbird_model_modality, bellbird_music_get_progress, bellbird_music_open_self_check,
-    bellbird_music_open_stream, bellbird_music_read_pcm_into,
+    bellbird_model_modality, bellbird_music_capabilities_json, bellbird_music_get_progress,
+    bellbird_music_open_self_check, bellbird_music_open_stream, bellbird_music_read_pcm_into,
     bellbird_music_recommended_duration_ms, bellbird_music_resolve_duration_ms,
-    bellbird_music_stream_free, VoiceChunkMeta, VoiceStatus,
+    bellbird_music_stream_free, voice_free_string, VoiceChunkMeta, VoiceStatus,
 };
 use crate::{
     current_engine, is_htp_active, list_voices, output_sample_rate, runtime, unload_model,
@@ -248,10 +248,14 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
             self.0
         }
         fn resolve_duration_ms(&self, params: &MusicRequestParams) -> u32 {
-            if params.lyrics.len() > 200 {
-                28_160
+            if (params.duration_secs - 28.16f32).abs() <= 1e-4 {
+                if params.lyrics.len() > 200 {
+                    28_160
+                } else {
+                    self.0
+                }
             } else {
-                self.0
+                0
             }
         }
     }
@@ -350,6 +354,7 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
         *DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
     }
 }
+
 
 #[test]
 fn ace_runner_adapter_maps_stages_and_audio() {
@@ -623,6 +628,7 @@ fn rolling_latent_anchor_reuses_same_session_isolates_switch_self_check_and_unlo
         *DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
     }
 }
+
 
 #[test]
 fn rolling_tail_clamps_to_64_and_half_window_and_rejects_non_finite() {
@@ -1796,6 +1802,86 @@ fn reset_and_unload_reject_while_music_stream_active_without_clearing_slot() {
     assert_eq!(active_streams.load(std::sync::atomic::Ordering::Acquire), 0);
     unload_model(handle_id).unwrap();
     assert!(DEFAULT_MUSIC_SLOT.read().unwrap_or_else(|e| e.into_inner()).is_none());
+
+    if let Some(binding) = prev_music {
+        *DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+    }
+    if let Some(binding) = prev_tts {
+        *DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
+    }
+}
+
+#[test]
+fn music_capabilities_json_and_explicit_duration_clamping_ffi() {
+    let _serial = TEST_GLOBAL_SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_tts = {
+        let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
+    };
+    let prev_music = {
+        let _init = INIT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()).take()
+    };
+
+    // Uninitialized -> NULL.
+    assert!(bellbird_music_capabilities_json().is_null());
+    assert!(crate::music_capabilities_json().is_none());
+
+    struct CapAndClampRunner;
+    impl MusicRunner for CapAndClampRunner {
+        fn run_streaming(
+            &self,
+            _: &MusicRequestParams,
+            _: &CancelToken,
+            _: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            Ok(None)
+        }
+        fn resolve_duration_ms(&self, params: &MusicRequestParams) -> u32 {
+            if params.duration_secs > 39.04 {
+                39_040
+            } else {
+                0
+            }
+        }
+        fn capabilities(&self) -> Option<String> {
+            Some(r#"{"capacity":3072,"maxDurationMs":115840,"usesNpuDecoder":true}"#.into())
+        }
+    }
+
+    let model = Arc::new(DummyMusicModel { healthy: AtomicBool::new(true) });
+    let prot = runtime().register_protected(Arc::clone(&model) as Arc<dyn LoadedModel>).unwrap();
+    let hid = prot.handle();
+    {
+        let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(DefaultMusicBinding {
+            protected: prot,
+            model,
+            runner: Arc::new(CapAndClampRunner),
+            rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
+            thermal: runtime().thermal().clone(),
+            source: ModelSourceKey::Path("ace_caps.qtts".into()),
+            active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+    }
+
+    unsafe {
+        let ptr = bellbird_music_capabilities_json();
+        assert!(!ptr.is_null());
+        let text = std::ffi::CStr::from_ptr(ptr).to_str().unwrap().to_string();
+        voice_free_string(ptr);
+        assert_eq!(text, r#"{"capacity":3072,"maxDurationMs":115840,"usesNpuDecoder":true}"#);
+
+        // Explicit non-default 60.0s now reaches runner.resolve_duration_ms instead of short-circuiting.
+        let req_60 = CString::new(r#"{"caption":"lofi","duration_secs":60.0}"#).unwrap();
+        assert_eq!(bellbird_music_resolve_duration_ms(req_60.as_ptr()), 39_040);
+
+        let req_10 = CString::new(r#"{"caption":"lofi","duration_secs":10.0}"#).unwrap();
+        assert_eq!(bellbird_music_resolve_duration_ms(req_10.as_ptr()), 0);
+    }
+
+    unload_model(hid).unwrap();
+    assert!(bellbird_music_capabilities_json().is_null());
 
     if let Some(binding) = prev_music {
         *DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);

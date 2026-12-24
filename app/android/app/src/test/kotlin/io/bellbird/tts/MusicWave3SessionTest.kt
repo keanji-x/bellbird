@@ -1182,4 +1182,33 @@ class MusicWave3SessionTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun seekablePcmBufferSupports110sAppendSeekAndSnapshot() {
+        assertEquals(120, SeekablePcmBuffer.DEFAULT_SECONDS)
+        assertEquals(23_040_000, SeekablePcmBuffer.DEFAULT_CAPACITY_BYTES)
+        assertEquals(256 * 1024, SeekablePcmBuffer.INITIAL_CAPACITY)
+
+        val buf = SeekablePcmBuffer()
+        assertEquals(120_000L, buf.capacityMs())
+
+        val bytesPerSec = 48_000 * 4
+        val oneSec = ByteArray(bytesPerSec) { (it % 127).toByte() }
+        // Tag the 100s mark uniquely to verify frame-aligned seeking near the end.
+        for (s in 0 until 110) {
+            oneSec[0] = (s and 0x7F).toByte()
+            assertEquals(bytesPerSec, buf.append(oneSec))
+        }
+        assertEquals(110_000L, buf.bufferedMs())
+        val seekOffset = buf.seekToMs(100_000L)
+        assertEquals(100 * bytesPerSec, seekOffset)
+        val probe = ByteArray(16)
+        assertEquals(16, buf.readAt(seekOffset, probe))
+        assertEquals(100.toByte(), probe[0])
+
+        val snap = buf.snapshotBytes()
+        assertEquals(110 * bytesPerSec, snap.size)
+        assertEquals(109.toByte(), snap[109 * bytesPerSec])
+        assertEquals(48, buf.waveformPeaks().size)
+    }
 }
