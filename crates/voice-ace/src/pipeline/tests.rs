@@ -4550,3 +4550,228 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
     assert_eq!(rs_song.latents, rm_song.latents);
     assert_eq!(rs_song.pcm_stereo, rm_song.pcm_stereo);
 }
+
+#[test]
+fn capabilities_and_capacity_safe_duration_clamping() {
+    let tmp = crate::TempTestDir::new("pipe_caps_clamp");
+    let (pmax, lmax, budget, fp) = (256, 384, 510, [0x79; 16]);
+    let mk_cfg = |cap: usize, frames: usize, dspark: bool, short_dit: Option<crate::config::ShortDitMeta>, varlen: bool| AceConfig {
+        target: "v79".into(),
+        capacity: cap,
+        frames,
+        prefill: 16,
+        prompt_len: pmax,
+        lyrics_len: lmax,
+        dit_seq: budget + 2 + frames,
+        loop_depth: 1,
+        dit_steps: 1,
+        dit_cache: 0,
+        tokens: frames,
+        varlen,
+        prompt_max: pmax,
+        lyrics_max: lmax,
+        text_budget: budget,
+        flat_layout: true,
+        model_fp: Some(fp),
+        dspark: dspark.then_some(crate::config::DsparkMeta {
+            block_size: 8,
+            verify_n: 8,
+            layers: 5,
+            kv_heads: 2,
+            head_dim: 256,
+            width: DIT_HIDDEN_DIM,
+            append_seq: Some(1),
+            append_seqs: None,
+            markov_asset: None,
+        }),
+        short_dit,
+        npu_decoder: None,
+        render_profiles: crate::RenderProfiles::default(),
+        solver_override: None,
+    };
+    let meta = synth_test_npu_decoder_meta();
+    let be = Arc::new(MockBe {
+        health: Arc::new(AccelBackendHealth::new()),
+        opened: Arc::new(Mutex::new(Vec::new())),
+    });
+    let dec = Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+
+    // 1. ace-v7-like (cap=3072, frames=256, ov=16, dspark=Some, varlen=true, short_dit budget=126).
+    let assets_v7 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("v7.qtts"), 3072, 256, pmax, lmax, budget, fp,
+    ));
+    let sd_126 = crate::config::ShortDitMeta { frames: 256, dit_seq: 126 + 2 + 256, text_budget: Some(126) };
+    let cfg_v7 = mk_cfg(3072, 256, true, Some(sd_126), true);
+    let pipe_v7 = Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_v7.clone(), tmp.0.clone(), cfg_v7.clone(), be.clone(), meta.clone(),
+    ));
+    let caps_v7 = pipe_v7.capabilities();
+    assert_eq!(caps_v7.capacity, 3072);
+    assert_eq!(caps_v7.window_frames, 256);
+    assert_eq!(caps_v7.window_overlap_frames, 16);
+    assert_eq!(caps_v7.window_stride_frames, 240);
+    assert_eq!(caps_v7.recommended_segment_ms, 29_440);
+    // Wait: mini tokenizer uses byte-level tokenization; verify max_duration_ms is window-aligned
+    // and strictly fits prepare_song! (On real Qwen tokenizer min_prefix <= 176 -> 2896f = 115_840ms.)
+    assert!(caps_v7.max_duration_ms >= 50 * 40 && caps_v7.max_duration_ms <= 120_000);
+    assert_eq!((caps_v7.max_duration_ms as usize / 40 - 256) % 240, 0);
+    assert_eq!(caps_v7.prompt_max_tokens, pmax);
+    assert_eq!(caps_v7.lyrics_max_tokens, lmax);
+    assert_eq!(caps_v7.text_budget_tokens, budget);
+    assert_eq!(caps_v7.short_dit_text_budget_tokens, Some(126));
+    assert!(caps_v7.uses_npu_decoder);
+    assert!(caps_v7.supports_intra_song_streaming);
+    assert_eq!(AceLoadedModel::new(pipe_v7.clone(), "ace-v7").capabilities(), caps_v7);
+
+    // Confirm real math formula directly on a capacity matching exact min_prefix + 2896f.
+    let probe = SongPrompt {
+        caption: "a".into(),
+        lyrics: String::new(),
+        duration_secs: 2.0,
+        bpm: None,
+        keyscale: None,
+        timesignature: None,
+        language: None,
+    };
+    let min_pref = prepare_song(&probe, assets_v7.tokenizer(), assets_v7.special_tokens(), &cfg_v7, 3000)
+        .unwrap()
+        .lm_prefix_ids
+        .len();
+    // 1 token short of "115.84" duration text safely steps down one window (2656f = 106_240 ms).
+    let assets_v7_tight = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("v7t.qtts"), min_pref + 2896 + 4, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_v7_tight = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_v7_tight, tmp.0.clone(), mk_cfg(min_pref + 2896 + 4, 256, true, None, true), be.clone(), meta.clone(),
+    );
+    assert_eq!(pipe_v7_tight.capabilities().max_duration_ms, 106_240);
+
+    // With headroom for "duration: 115.84" vs "duration: 2", exact 2896f = 115_840 ms fits.
+    let assets_v7_exact = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("v7e.qtts"), min_pref + 2896 + 8, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_v7_exact = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_v7_exact, tmp.0.clone(), mk_cfg(min_pref + 2896 + 8, 256, true, None, true), be.clone(), meta.clone(),
+    );
+    assert_eq!(pipe_v7_exact.capabilities().max_duration_ms, 115_840);
+
+    // 2. ace-v6-like (cap=1152, frames=256, ov=16): 60s request clamps downward to window-aligned ms.
+    let assets_v6 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("v6.qtts"), 1152, 256, pmax, lmax, budget, fp,
+    ));
+    let cfg_v6 = mk_cfg(1152, 256, true, None, true);
+    let pipe_v6 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_v6.clone(), tmp.0.clone(), cfg_v6.clone(), be.clone(), meta.clone(),
+    );
+    let caps_v6 = pipe_v6.capabilities();
+    assert!(caps_v6.max_duration_ms <= 39_040);
+    assert_eq!((caps_v6.max_duration_ms as usize / 40 - 256) % 240, 0);
+    let req_60 = SongPrompt {
+        caption: "warm piano".into(),
+        lyrics: String::new(),
+        duration_secs: 60.0,
+        bpm: Some(90),
+        keyscale: Some("C major".into()),
+        timesignature: Some("4/4".into()),
+        language: None,
+    };
+    let clamped_60 = pipe_v6.resolve_segment_duration_ms(&req_60);
+    assert!(clamped_60 > 0 && clamped_60 <= 39_040, "clamped_60={clamped_60}");
+    let mut check_60 = req_60.clone();
+    check_60.duration_secs = clamped_60 as f32 / 1000.0;
+    assert!(prepare_song(&check_60, assets_v6.tokenizer(), assets_v6.special_tokens(), &cfg_v6, 1152).is_ok());
+
+    // Exact cap = min_pref + 976 + 8 (room for "duration: 39.04" vs "duration: 2") -> 39_040 ms.
+    let assets_v6_exact = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("v6e.qtts"), min_pref + 976 + 8, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_v6_exact = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_v6_exact, tmp.0.clone(), mk_cfg(min_pref + 976 + 8, 256, true, None, true), be.clone(), meta.clone(),
+    );
+    assert_eq!(pipe_v6_exact.capabilities().max_duration_ms, 39_040);
+
+    // 3. 250-300 Chinese chars on cap=3072: requesting 115.84s clamps safely down to a fitting window.
+    let zh_lyrics = "夜风吹过长街灯影轻摇".repeat(28); // 280 chars (840 bytes on byte tokenizer)
+    let zh_prompt = SongPrompt {
+        caption: "indie ballad".into(),
+        lyrics: zh_lyrics,
+        duration_secs: 115.84,
+        bpm: Some(88),
+        keyscale: Some("G major".into()),
+        timesignature: Some("4/4".into()),
+        language: Some("zh".into()),
+    };
+    let zh_clamped = pipe_v7.resolve_segment_duration_ms(&zh_prompt);
+    if zh_clamped > 0 {
+        assert!(zh_clamped < 115_840, "expected downward clamp for 280 Chinese chars");
+        let mut zh_check = zh_prompt.clone();
+        zh_check.duration_secs = zh_clamped as f32 / 1000.0;
+        let max_f = cfg_v7.capacity.min(cfg_v7.frames.saturating_mul(16)).max(cfg_v7.frames);
+        let prep = prepare_song(&zh_check, assets_v7.tokenizer(), assets_v7.special_tokens(), &cfg_v7, max_f).unwrap();
+        assert!(prep.lm_prefix_ids.len() + prep.target_frames <= cfg_v7.capacity);
+    }
+
+    // 4. Already-fitting explicit duration returns 0 (caller duration untouched).
+    let req_10 = SongPrompt { duration_secs: 10.0, ..req_60.clone() };
+    assert_eq!(pipe_v6.resolve_segment_duration_ms(&req_10), 0);
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&req_10), 0);
+    let req_60_v7 = SongPrompt { duration_secs: 60.0, ..req_60.clone() };
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&req_60_v7), 0);
+
+    // 5. Out-of-range duration and over-budget even at 2.0s fail closed with 0.
+    let mut too_short = req_60.clone();
+    too_short.duration_secs = 1.5;
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&too_short), 0);
+    let mut too_long = req_60.clone();
+    too_long.duration_secs = 120.5;
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&too_long), 0);
+    let assets_tiny = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("tiny.qtts"), 260, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_tiny = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_tiny, tmp.0.clone(), mk_cfg(260, 256, false, None, false), be.clone(), meta.clone(),
+    );
+    assert_eq!(pipe_tiny.capabilities().max_duration_ms, 0);
+    assert!(!pipe_tiny.capabilities().supports_intra_song_streaming);
+    assert_eq!(pipe_tiny.resolve_segment_duration_ms(&req_10), 0);
+
+    // 6. Default 28.16s when even 704f overflows capacity clamps downward cleanly.
+    let cap_small = min_pref + 400; // fits 256f (10.24s) but NOT 704f (28.16s)
+    let assets_small = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("small.qtts"), cap_small, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_small = AceMusicPipeline::with_backend_and_decoder(
+        assets_small, tmp.0.clone(), mk_cfg(cap_small, 256, true, None, true), be, dec,
+    );
+    let def_small = SongPrompt { duration_secs: 28.16, ..probe.clone() };
+    let clamped_def = pipe_small.resolve_segment_duration_ms(&def_small);
+    assert!(clamped_def > 0 && clamped_def < 28_160, "clamped_def={clamped_def}");
+
+    // 7. Regression for IEEE-754 rounding on 1936f (77.44s) and every aligned 256f window candidate:
+    //    `(1936 as f64 / 25.0) as f32` must round-trip to target_frames == 1936 (not 1935), and
+    //    clamping a 105s request when 1936f fits (but 2176f does not) must return 77_440 ms.
+    let probe_1936 = SongPrompt { duration_secs: 77.44, ..probe.clone() };
+    let pref_1936 = prepare_song(
+        &probe_1936, assets_v7.tokenizer(), assets_v7.special_tokens(), &cfg_v7, 3072,
+    ).unwrap().lm_prefix_ids.len();
+    let cap_1936 = pref_1936 + 1936 + 16; // fits 1936f (77.44s) cleanly, cannot fit 2176f (87.04s)
+    assert!(pref_1936 + 2176 > cap_1936);
+    let assets_1936 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("c1936.qtts"), cap_1936, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_1936 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_1936, tmp.0.clone(), mk_cfg(cap_1936, 256, true, None, true),
+        Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+        meta,
+    );
+    let req_105 = SongPrompt { duration_secs: 105.0, ..probe };
+    assert_eq!(pipe_1936.resolve_segment_duration_ms(&req_105), 77_440);
+    assert_eq!(pipe_1936.capabilities().max_duration_ms, 77_440);
+
+    // Exhaustive round-trip check across all 12 aligned 256f windows (256..=2896) and all 50..=3000.
+    for frames in 50usize..=3000 {
+        let dur_f32 = ((frames as f64) / 25.0) as f32;
+        let roundtrip = ((dur_f32 as f64 * 25.0) + 1e-4).floor() as usize;
+        assert_eq!(roundtrip, frames, "f64/25 -> f32 roundtrip failed for frames={frames}");
+    }
+}

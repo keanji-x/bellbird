@@ -45,6 +45,67 @@ use residency::{NpuGroupSlot, NpuStageGate, PipelineReentrantGuard, ResidentNpuG
 use text_cache::{choose_flow_group, TextCondCache, TEXT_COND_CACHE_CAP};
 
 pub const ROLLING_REDO_FRAMES: usize = 16;
+const MAX_REQUEST_DURATION_FRAMES: usize = 3_000;
+const MIN_REQUEST_DURATION_FRAMES: usize = 50;
+
+/// Read-only capability descriptor derived dynamically from [`AceConfig`] and the active backend.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AceMusicCapabilities {
+    pub capacity: usize,
+    pub window_frames: usize,
+    pub window_overlap_frames: usize,
+    pub window_stride_frames: usize,
+    pub recommended_segment_ms: u32,
+    pub max_duration_ms: u32,
+    pub prompt_max_tokens: usize,
+    pub lyrics_max_tokens: usize,
+    pub text_budget_tokens: usize,
+    pub short_dit_text_budget_tokens: Option<usize>,
+    pub uses_npu_decoder: bool,
+    pub supports_intra_song_streaming: bool,
+}
+
+fn descending_candidate_frames(avail: usize, frames: usize, overlap: usize) -> Vec<usize> {
+    if avail < MIN_REQUEST_DURATION_FRAMES {
+        return Vec::new();
+    }
+    let mut cands = Vec::new();
+    let stride = frames.saturating_sub(overlap);
+    if frames <= 256 && avail >= frames && stride > 0 {
+        let k = (avail - frames) / stride;
+        let mut cur = frames + k * stride;
+        while cur >= frames && cur >= MIN_REQUEST_DURATION_FRAMES {
+            cands.push(cur);
+            match cur.checked_sub(stride) {
+                Some(next) if next >= frames => cur = next,
+                _ => break,
+            }
+        }
+        let below_start = frames.min(avail).saturating_sub(4);
+        let mut f = below_start;
+        while f >= MIN_REQUEST_DURATION_FRAMES {
+            cands.push(f);
+            match f.checked_sub(4) {
+                Some(next) => f = next,
+                None => break,
+            }
+        }
+    } else {
+        let mut f = avail;
+        while f >= MIN_REQUEST_DURATION_FRAMES {
+            cands.push(f);
+            match f.checked_sub(4) {
+                Some(next) => f = next,
+                None => break,
+            }
+        }
+    }
+    if cands.last().copied() != Some(MIN_REQUEST_DURATION_FRAMES) {
+        cands.push(MIN_REQUEST_DURATION_FRAMES);
+    }
+    cands
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MusicStage { EncodingText, ComposingLm, RenderingFlow, DecodingAudio }
@@ -225,43 +286,199 @@ impl AceMusicPipeline {
         }
     }
 
-    /// Resolve the aligned segment duration in ms for a specific [`SongPrompt`].
+    /// Return read-only capabilities derived dynamically from the active [`AceConfig`] and backend.
+    pub fn capabilities(&self) -> AceMusicCapabilities {
+        let overlap = flow::window_overlap(self.cfg.frames);
+        let stride = self.cfg.frames.saturating_sub(overlap);
+        let max_frames = self
+            .cfg
+            .capacity
+            .min(self.cfg.frames.saturating_mul(16))
+            .max(self.cfg.frames)
+            .min(MAX_REQUEST_DURATION_FRAMES);
+        let probe = SongPrompt {
+            caption: "a".to_string(),
+            lyrics: String::new(),
+            duration_secs: 2.0,
+            bpm: None,
+            keyscale: None,
+            timesignature: None,
+            language: None,
+        };
+        let max_duration_ms = prepare_song(
+            &probe,
+            self.assets.tokenizer(),
+            self.assets.special_tokens(),
+            &self.cfg,
+            max_frames,
+        )
+        .map_or(0, |min_prep| {
+            let avail = self
+                .cfg
+                .capacity
+                .saturating_sub(min_prep.lm_prefix_ids.len())
+                .min(max_frames);
+            self.first_fitting_duration_ms(&probe, avail, max_frames, overlap)
+        });
+        let (prompt_max_tokens, lyrics_max_tokens, text_budget_tokens) = if self.cfg.varlen {
+            (self.cfg.prompt_max, self.cfg.lyrics_max, self.cfg.text_budget)
+        } else {
+            (
+                self.cfg.prompt_len,
+                self.cfg.lyrics_len,
+                self.cfg.prompt_len.saturating_add(self.cfg.lyrics_len),
+            )
+        };
+        AceMusicCapabilities {
+            capacity: self.cfg.capacity,
+            window_frames: self.cfg.frames,
+            window_overlap_frames: overlap,
+            window_stride_frames: stride,
+            recommended_segment_ms: self.recommended_segment_duration_ms(),
+            max_duration_ms,
+            prompt_max_tokens,
+            lyrics_max_tokens,
+            text_budget_tokens,
+            short_dit_text_budget_tokens: self
+                .cfg
+                .short_dit
+                .as_ref()
+                .map(|sd| sd.effective_text_budget(&self.cfg)),
+            uses_npu_decoder: self.uses_npu_decoder(),
+            supports_intra_song_streaming: self.cfg.dspark.is_some()
+                && self.cfg.varlen
+                && self.cfg.frames <= 256,
+        }
+    }
+
+    fn first_fitting_duration_ms(
+        &self,
+        base_prompt: &SongPrompt,
+        avail: usize,
+        max_frames: usize,
+        overlap: usize,
+    ) -> u32 {
+        for cand_frames in descending_candidate_frames(avail, self.cfg.frames, overlap) {
+            let mut cand = base_prompt.clone();
+            // Divide in f64 before narrowing to f32 so exact decimal durations (e.g. 1936f -> 77.44s)
+            // match canonical JSON float parsing without `f32 * 0.04f32` under-rounding to 1935f.
+            cand.duration_secs = ((cand_frames as f64) / 25.0) as f32;
+            if let Ok(p) = prepare_song(
+                &cand,
+                self.assets.tokenizer(),
+                self.assets.special_tokens(),
+                &self.cfg,
+                max_frames,
+            ) {
+                if p.target_frames == cand_frames
+                    && p.lm_prefix_ids
+                        .len()
+                        .checked_add(cand_frames)
+                        .is_some_and(|n| n <= self.cfg.capacity)
+                {
+                    return (cand_frames * 40) as u32;
+                }
+            }
+        }
+        0
+    }
+
+    /// Resolve the aligned or capacity-safe clamped segment duration in ms for a specific [`SongPrompt`].
     ///
-    /// - Returns `0` when `prompt.duration_secs` is not the exact default `28.16` (within `1e-4`),
-    ///   so explicit caller durations (`28.15`, `28.17`, `10.0`, `5.12`, etc.) remain unchanged.
-    /// - Returns `29_440` (`736f`) only when `self.uses_npu_decoder() && self.cfg.frames == 256` AND
-    ///   `prepare_song` succeeds for `29.44s` with `target_frames == 736` and
-    ///   `lm_prefix_ids.len() + 736 <= cfg.capacity`.
-    /// - Returns `28_160` (`704f`) otherwise (e.g. long lyrics exceeding capacity at `736f`,
-    ///   `cfg.frames != 256`, or Vulkan/external decoder backend).
+    /// - Returns `0` when `prompt.duration_secs` is outside `[2.0, 120.0]` or non-finite, when an
+    ///   explicit non-default request already fits unmodified, or when even `2.0 s` cannot fit.
+    /// - For the default radio duration (`28.16 s` within `1e-4`): returns `29_440` (`736f`) when
+    ///   `self.uses_npu_decoder() && self.cfg.frames == 256` and `736f` fits; `28_160` (`704f`) when
+    ///   `704f` fits; otherwise clamps downward to the largest fitting duration (or `0`).
+    /// - For any other explicit duration in `[2.0, 120.0]`: returns `0` if it already fits, or
+    ///   clamps downward to the largest valid window-aligned duration `>= 50` frames that fits.
     pub fn resolve_segment_duration_ms(&self, prompt: &SongPrompt) -> u32 {
-        if !prompt.duration_secs.is_finite() || (prompt.duration_secs - 28.16f32).abs() > 1e-4 {
+        if !prompt.duration_secs.is_finite() || !(2.0..=120.0).contains(&prompt.duration_secs) {
             return 0;
         }
-        if !self.uses_npu_decoder() || self.cfg.frames != 256 {
-            return 28_160;
-        }
-        let mut candidate = prompt.clone();
-        candidate.duration_secs = 29.44;
-        let max_frames = self.cfg.capacity.min(self.cfg.frames.saturating_mul(16)).max(self.cfg.frames);
-        match prepare_song(
-            &candidate,
+        let max_frames = self
+            .cfg
+            .capacity
+            .min(self.cfg.frames.saturating_mul(16))
+            .max(self.cfg.frames);
+        let overlap = flow::window_overlap(self.cfg.frames);
+        let is_default_radio = (prompt.duration_secs - 28.16f32).abs() <= 1e-4;
+        let requested_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4)
+            .floor()
+            .clamp(
+                MIN_REQUEST_DURATION_FRAMES as f64,
+                MAX_REQUEST_DURATION_FRAMES as f64,
+            ) as usize;
+        if is_default_radio {
+            if self.uses_npu_decoder() && self.cfg.frames == 256 {
+                let mut candidate = prompt.clone();
+                candidate.duration_secs = 29.44;
+                if let Ok(p) = prepare_song(
+                    &candidate,
+                    self.assets.tokenizer(),
+                    self.assets.special_tokens(),
+                    &self.cfg,
+                    max_frames,
+                ) {
+                    if p.target_frames == 736
+                        && p.lm_prefix_ids
+                            .len()
+                            .checked_add(736)
+                            .is_some_and(|n| n <= self.cfg.capacity)
+                    {
+                        return 29_440;
+                    }
+                }
+            }
+            let mut default_candidate = prompt.clone();
+            default_candidate.duration_secs = 28.16;
+            if let Ok(p) = prepare_song(
+                &default_candidate,
+                self.assets.tokenizer(),
+                self.assets.special_tokens(),
+                &self.cfg,
+                max_frames,
+            ) {
+                if p.target_frames == 704
+                    && p.lm_prefix_ids
+                        .len()
+                        .checked_add(704)
+                        .is_some_and(|n| n <= self.cfg.capacity)
+                {
+                    return 28_160;
+                }
+            }
+        } else if let Ok(p) = prepare_song(
+            prompt,
             self.assets.tokenizer(),
             self.assets.special_tokens(),
             &self.cfg,
             max_frames,
         ) {
-            Ok(p)
-                if p.target_frames == 736
-                    && p.lm_prefix_ids
-                        .len()
-                        .checked_add(736)
-                        .is_some_and(|n| n <= self.cfg.capacity) =>
-            {
-                29_440
+            if p.target_frames == requested_frames {
+                return 0;
             }
-            _ => 28_160,
         }
+
+        let mut min_prompt = prompt.clone();
+        min_prompt.duration_secs = 2.0;
+        let Ok(min_probe) = prepare_song(
+            &min_prompt,
+            self.assets.tokenizer(),
+            self.assets.special_tokens(),
+            &self.cfg,
+            max_frames,
+        ) else {
+            return 0;
+        };
+        let avail = self
+            .cfg
+            .capacity
+            .saturating_sub(min_probe.lm_prefix_ids.len())
+            .min(requested_frames)
+            .min(max_frames)
+            .min(MAX_REQUEST_DURATION_FRAMES);
+        self.first_fitting_duration_ms(prompt, avail, max_frames, overlap)
     }
 
     /// Attach a shared OS/battery thermal source updated by `EngineRuntime`.

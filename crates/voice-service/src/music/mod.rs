@@ -791,6 +791,10 @@ pub(crate) trait MusicRunner: Send + Sync {
     fn resolve_duration_ms(&self, _params: &MusicRequestParams) -> u32 {
         0
     }
+
+    fn capabilities(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(any(feature = "ace", test))]
@@ -923,6 +927,12 @@ impl MusicRunner for AceRunnerAdapter {
             return 0;
         };
         self.0.resolve_segment_duration_ms(&req.prompt)
+    }
+
+    fn capabilities(&self) -> Option<String> {
+        self.0
+            .capabilities()
+            .and_then(|c| serde_json::to_string(&c).ok())
     }
 }
 

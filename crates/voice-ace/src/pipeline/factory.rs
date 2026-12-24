@@ -13,7 +13,9 @@ use voice_runtime::{
 
 use crate::assets::{AceAssets, ACE_ARCH};
 use crate::config::AceConfig;
-use crate::pipeline::{AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest};
+use crate::pipeline::{
+    AceMusicCapabilities, AceMusicPipeline, GeneratedSongInfo, MusicProgress, MusicRequest,
+};
 use crate::vk_decoder::VK_ACE_MODE_FP32;
 
 pub type DeferredRefFn<'a> = &'a mut dyn FnMut() -> Option<Vec<f32>>;
@@ -101,6 +103,10 @@ pub trait AceMusicRunner: Send + Sync {
     fn resolve_segment_duration_ms(&self, _prompt: &crate::frontend::SongPrompt) -> u32 {
         0
     }
+
+    fn capabilities(&self) -> Option<AceMusicCapabilities> {
+        None
+    }
 }
 
 impl AceMusicRunner for AceMusicPipeline {
@@ -136,6 +142,10 @@ impl AceMusicRunner for AceMusicPipeline {
     fn resolve_segment_duration_ms(&self, prompt: &crate::frontend::SongPrompt) -> u32 {
         AceMusicPipeline::resolve_segment_duration_ms(self, prompt)
     }
+
+    fn capabilities(&self) -> Option<AceMusicCapabilities> {
+        Some(AceMusicPipeline::capabilities(self))
+    }
 }
 
 /// Runtime-managed ACE Music model holding a staged [`AceMusicPipeline`] and health state.
@@ -170,6 +180,10 @@ impl AceLoadedModel {
 
     pub fn resolve_segment_duration_ms(&self, prompt: &crate::frontend::SongPrompt) -> u32 {
         self.pipeline.resolve_segment_duration_ms(prompt)
+    }
+
+    pub fn capabilities(&self) -> AceMusicCapabilities {
+        self.pipeline.capabilities()
     }
 
     pub fn mark_unhealthy(&self) {

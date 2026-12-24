@@ -30,6 +30,7 @@ internal fun parseEstimatedDurationMs(requestJson: String): Long {
 private const val DEFAULT_RADIO_SEGMENT_SECS = 28.16
 private const val DEFAULT_RADIO_DURATION_EPS = 1e-6
 private const val ALIGNED_NPU_SEGMENT_MS = 29_440L
+private const val MIN_CLAMP_DURATION_MS = 2_000L
 
 private fun formatDurationSecs(durationMs: Long): String {
     val secs = durationMs / 1000L
@@ -40,21 +41,25 @@ private fun formatDurationSecs(durationMs: Long): String {
 }
 
 /**
- * Strictly aligns default radio segment requests (`duration_secs` equal to `28.16` within `1e-6`)
- * to `29_440L` ms (`"29.44"`) when the native resolver approves [resolvedDurationMs] `== 29_440L`,
- * preserving all other raw JSON lexemes byte-for-byte via [TopLevelObjectSpanScanner].
+ * Strictly aligns or safely clamps music request durations, preserving all other raw JSON lexemes
+ * byte-for-byte via [TopLevelObjectSpanScanner].
  *
- * Fails closed (returns `requestJson to parseEstimatedDurationMs(requestJson)` untouched) if the
- * JSON is malformed, contains duplicate keys (so `serde_json` rejects them consistently), has 0 or
- * >1 top-level `"duration_secs"` keys, has a non-numeric value (e.g. quoted `"28.16"`, boolean, or
- * null), or has any value other than `28.16` (including `28.15`, `28.17`, `10.0`, `5.12`).
+ * Allows two safe rewrites:
+ * - Default radio upgrade: `resolvedDurationMs == 29_440L` when `duration_secs` equals `28.16`
+ *   (within `1e-6`) -> `"29.44"`.
+ * - Capacity-safe downward clamp: `resolvedDurationMs in 2_000L until parsedMs` ->
+ *   `formatDurationSecs(resolvedDurationMs)`.
+ *
+ * Fails closed (returns `requestJson to parseEstimatedDurationMs(requestJson)` untouched) on
+ * `0L`, any non-default upward expansion (`resolvedDurationMs > parsedMs`), malformed JSON,
+ * duplicate keys, 0 or >1 top-level `"duration_secs"` keys, or non-numeric values.
  */
 internal fun resolveAlignedRequestDuration(
     requestJson: String,
     resolvedDurationMs: Long,
 ): Pair<String, Long> {
     val parsedMs = parseEstimatedDurationMs(requestJson)
-    if (resolvedDurationMs != ALIGNED_NPU_SEGMENT_MS || parsedMs <= 0L) {
+    if (resolvedDurationMs <= 0L || parsedMs <= 0L) {
         return requestJson to parsedMs
     }
     val strictObj = runCatching {
@@ -71,7 +76,13 @@ internal fun resolveAlignedRequestDuration(
         return requestJson to parsedMs
     }
     val dur = raw.toDouble()
-    if (!dur.isFinite() || abs(dur - DEFAULT_RADIO_SEGMENT_SECS) > DEFAULT_RADIO_DURATION_EPS) {
+    if (!dur.isFinite() || dur <= 0.0) {
+        return requestJson to parsedMs
+    }
+    val isDefaultUpgrade = resolvedDurationMs == ALIGNED_NPU_SEGMENT_MS &&
+        abs(dur - DEFAULT_RADIO_SEGMENT_SECS) <= DEFAULT_RADIO_DURATION_EPS
+    val isDownwardClamp = resolvedDurationMs in MIN_CLAMP_DURATION_MS until parsedMs
+    if (!isDefaultUpgrade && !isDownwardClamp) {
         return requestJson to parsedMs
     }
     val scanner = TopLevelObjectSpanScanner(requestJson)
@@ -80,12 +91,12 @@ internal fun resolveAlignedRequestDuration(
         return requestJson to parsedMs
     }
     val span = matches[0]
-    val targetLiteral = formatDurationSecs(ALIGNED_NPU_SEGMENT_MS)
+    val targetLiteral = formatDurationSecs(resolvedDurationMs)
     val sb = StringBuilder(requestJson.length + targetLiteral.length)
     sb.append(requestJson, 0, span.first)
     sb.append(targetLiteral)
     sb.append(requestJson, span.last + 1, requestJson.length)
-    return sb.toString() to ALIGNED_NPU_SEGMENT_MS
+    return sb.toString() to resolvedDurationMs
 }
 
 internal fun parseContinueRolling(requestJson: String): Boolean {
@@ -318,6 +329,7 @@ internal class StreamingStartGate(
     private val streamStartMs: Long = 0L,
     private val decoderChunkFrames: Int = DECODER_CHUNK_FRAMES,
     private val autoDetectChunk256: Boolean = false,
+    private val usesNpuDecoder: Boolean = false,
 ) {
     private class MultiWindowSchedule(
         val totalFrames: Int,
@@ -375,6 +387,17 @@ internal class StreamingStartGate(
     private var maxObservedWinNpuMs = -1.0
     private var latestObservedWinIdx = -1
     private var latestObservedWinReadyMs = -1.0
+
+    // Tile-agnostic serial All-NPU cycle tracker (usesNpuDecoder == true):
+    // Measures real cross-window (LM + DiT + Vocoder) cycle RTF across v5 (46-STFT)
+    // and v6/v7 (62-STFT) tile cadences without relying on Vulkan 128/96 block thresholds.
+    private var prevNpuReadEndMs: Long = 0L
+    private var prevNpuAudioMs: Long = 0L
+    private var firstNpuAnchorCandTimeMs: Long = 0L
+    private var firstNpuAnchorCandAudioMs: Long = 0L
+    private var npuCycleAnchorTimeMs: Long = 0L
+    private var npuCycleAnchorAudioMs: Long = 0L
+    private var maxObservedNpuCycleRtf: Double = 0.0
 
     val isOpened: Boolean
         get() = opened
@@ -580,6 +603,14 @@ internal class StreamingStartGate(
             return false
         }
 
+        if (usesNpuDecoder) {
+            return evaluateAllNpuReadResult(
+                readEndMs = readEndMs,
+                appendedTotalMs = appendedTotalMs,
+                npuReleased = npuReleased,
+            )
+        }
+
         // Fallback auto-detection when explicit onDecoderChunkMode has not been signaled:
         // - If audio reaches >= 9,000 ms -> 256f/stride-224.
         // - Never lock into 128f on a small scheduler hiccup (e.g. 201 ms); require either a
@@ -737,6 +768,100 @@ internal class StreamingStartGate(
         return false
     }
 
+    /**
+     * Tile-agnostic serial All-NPU start gate (`usesNpuDecoder == true`).
+     *
+     * Because LM, DiT, and the NPU vocoder execute serially on the same HTP without a separate
+     * GPU lane, and Window 0 yields only ~3.8 s (v6/v7 62-STFT) to ~4.2 s (v5 46-STFT) of PCM
+     * before Window 1's multi-second LM+DiT gap, we anchor at the end of Window 0's tile burst
+     * and measure real cross-window cycle RTF over full `>= 9.0 s` window strides.
+     */
+    private fun evaluateAllNpuReadResult(
+        readEndMs: Long,
+        appendedTotalMs: Long,
+        npuReleased: Boolean,
+    ): Boolean {
+        if (npuReleased) {
+            opened = true
+            return true
+        }
+        val gapFromPrevMs = if (prevNpuReadEndMs > 0L) (readEndMs - prevNpuReadEndMs).coerceAtLeast(0L) else 0L
+        if (prevNpuReadEndMs > 0L && gapFromPrevMs >= NPU_WINDOW_GAP_MS) {
+            if (npuCycleAnchorTimeMs <= 0L && prevNpuAudioMs >= NPU_ANCHOR_MIN_AUDIO_MS) {
+                npuCycleAnchorTimeMs = prevNpuReadEndMs
+                npuCycleAnchorAudioMs = prevNpuAudioMs
+            } else if (npuCycleAnchorTimeMs > 0L &&
+                prevNpuAudioMs - npuCycleAnchorAudioMs >= NPU_COMPLETED_CYCLE_MIN_AUDIO_MS
+            ) {
+                val deltaAudio = (prevNpuAudioMs - npuCycleAnchorAudioMs).toDouble()
+                val deltaTime = (prevNpuReadEndMs - npuCycleAnchorTimeMs).coerceAtLeast(0L).toDouble()
+                val cycleRtf = deltaTime / deltaAudio
+                if (cycleRtf > maxObservedNpuCycleRtf) {
+                    maxObservedNpuCycleRtf = cycleRtf
+                }
+                npuCycleAnchorTimeMs = prevNpuReadEndMs
+                npuCycleAnchorAudioMs = prevNpuAudioMs
+            }
+        }
+        if (npuCycleAnchorTimeMs <= 0L && appendedTotalMs >= NPU_ANCHOR_MIN_AUDIO_MS) {
+            if (firstNpuAnchorCandTimeMs <= 0L) {
+                firstNpuAnchorCandTimeMs = readEndMs
+                firstNpuAnchorCandAudioMs = appendedTotalMs
+            } else if (appendedTotalMs - firstNpuAnchorCandAudioMs >= NPU_NO_GAP_ANCHOR_LOCK_AUDIO_MS) {
+                // Fallback anchor for ultra-fast streams with sub-1s inter-window gaps.
+                npuCycleAnchorTimeMs = firstNpuAnchorCandTimeMs
+                npuCycleAnchorAudioMs = firstNpuAnchorCandAudioMs
+            }
+        }
+        var effectiveCycleRtf = maxObservedNpuCycleRtf
+        if (npuCycleAnchorTimeMs > 0L) {
+            val deltaAudio = (appendedTotalMs - npuCycleAnchorAudioMs).coerceAtLeast(0L).toDouble()
+            val deltaTime = (readEndMs - npuCycleAnchorTimeMs).coerceAtLeast(0L).toDouble()
+            if (deltaAudio >= NPU_LIVE_CYCLE_MIN_AUDIO_MS) {
+                val liveRtf = deltaTime / deltaAudio
+                if (liveRtf > effectiveCycleRtf) {
+                    effectiveCycleRtf = liveRtf
+                }
+            } else if (effectiveCycleRtf > 0.0) {
+                // Immediately reflect sudden mid-song thermal cliffs on the first tile after a long gap.
+                val partialFloorRtf = deltaTime / maxOf(NPU_WINDOW_STRIDE_MS, deltaAudio)
+                if (partialFloorRtf > effectiveCycleRtf) {
+                    effectiveCycleRtf = partialFloorRtf
+                }
+            }
+        }
+        prevNpuReadEndMs = readEndMs
+        prevNpuAudioMs = appendedTotalMs
+
+        if (effectiveCycleRtf <= 0.0) {
+            return false
+        }
+        if (estimatedDurationMs <= 0L) {
+            if (effectiveCycleRtf <= UNKNOWN_FAST_DECODE_RTF_THRESHOLD &&
+                appendedTotalMs >= UNKNOWN_DURATION_BUFFER_MS
+            ) {
+                opened = true
+                return true
+            }
+            return false
+        }
+        val headroom = if (estimatedDurationMs > 35_000L) {
+            NPU_LONG_SONG_THERMAL_HEADROOM
+        } else {
+            NPU_SHORT_SEGMENT_HEADROOM
+        }
+        val projectedRtf = effectiveCycleRtf * headroom
+        val remAudioMs = (estimatedDurationMs - appendedTotalMs).coerceAtLeast(0L).toDouble()
+        val deficitMs = (remAudioMs * (projectedRtf - 1.0)).coerceAtLeast(0.0)
+        val nextBurstWaitMs = minOf(projectedRtf * NPU_WINDOW_STRIDE_MS, remAudioMs * projectedRtf)
+        val requiredBufferMs = maxOf(deficitMs, nextBurstWaitMs) + SAFETY_MARGIN_MS
+        if (appendedTotalMs.toDouble() >= requiredBufferMs) {
+            opened = true
+            return true
+        }
+        return false
+    }
+
     private fun remainingBlockCount(appendedTotalMs: Long, strideAudioMs: Double): Int {
         if (is256Mode) {
             val sched = ensureSchedule()
@@ -812,6 +937,14 @@ internal class StreamingStartGate(
         const val FAST_DECODE_RTF_THRESHOLD = 0.85
         const val UNKNOWN_FAST_DECODE_RTF_THRESHOLD = 0.90
         const val DECODE_RTF_HEADROOM = 1.15
+        const val NPU_SHORT_SEGMENT_HEADROOM = 1.10
+        const val NPU_LONG_SONG_THERMAL_HEADROOM = 1.15
+        const val NPU_WINDOW_GAP_MS = 1_000L
+        const val NPU_ANCHOR_MIN_AUDIO_MS = 2_500L
+        const val NPU_NO_GAP_ANCHOR_LOCK_AUDIO_MS = 2_500L
+        const val NPU_COMPLETED_CYCLE_MIN_AUDIO_MS = 7_000L
+        const val NPU_LIVE_CYCLE_MIN_AUDIO_MS = 9_000L
+        const val NPU_WINDOW_STRIDE_MS = 9_600.0
         const val SAFETY_MARGIN_MS = 1_500L
         const val UNKNOWN_DURATION_BUFFER_MS = 16_000L
     }
@@ -830,6 +963,7 @@ internal class StartGateCoordinator(
     private val nowMs: () -> Long = { 0L },
     decoderChunkFrames: Int = StreamingStartGate.DECODER_CHUNK_FRAMES,
     autoDetectChunk256: Boolean = false,
+    usesNpuDecoder: Boolean = false,
 ) {
     private val lock = Any()
     private val gate = StreamingStartGate(
@@ -839,6 +973,7 @@ internal class StartGateCoordinator(
         streamStartMs = streamStartMs,
         decoderChunkFrames = decoderChunkFrames,
         autoDetectChunk256 = autoDetectChunk256,
+        usesNpuDecoder = usesNpuDecoder,
     )
     private var opened = false
     private var npuReleasedLatched = false

@@ -1307,6 +1307,28 @@ static int validate_int_array_len(JNIEnv* env, jintArray arr, jsize min_len) {
     return !(*env)->ExceptionCheck(env) && len >= min_len;
 }
 
+JNIEXPORT jstring JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicCapabilitiesJson(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)clazz;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    char* json = bellbird_music_capabilities_json();
+    if (!json) {
+        return NULL;
+    }
+    jstring result = utf8_to_jstring(env, json);
+    voice_free_string(json);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionClear(env);
+        return NULL;
+    }
+    return result;
+}
+
 JNIEXPORT jlong JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeMusicRecommendedDurationMs(
     JNIEnv* env,

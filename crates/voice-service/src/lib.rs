@@ -724,10 +724,19 @@ pub fn music_recommended_duration_ms() -> u32 {
         .map_or(0, |b| b.runner.recommended_duration_ms())
 }
 
-/// Resolve the aligned segment duration in ms for a validated music request against the active
-/// music model (`0` when not music or when `duration_secs` is not the exact default `28.16`).
+/// Return serialized JSON capabilities for the active music model (`None` when not music).
+pub fn music_capabilities_json() -> Option<String> {
+    DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|b| b.runner.capabilities())
+}
+
+/// Resolve the aligned or capacity-safe clamped segment duration in ms for a validated music
+/// request against the active music model (`0` when not music, invalid, or already fits).
 pub fn music_resolve_duration_ms(params: &MusicRequestParams) -> u32 {
-    if !params.duration_secs.is_finite() || (params.duration_secs - 28.16f32).abs() > 1e-4 {
+    if params.validate().is_err() {
         return 0;
     }
     DEFAULT_MUSIC_SLOT

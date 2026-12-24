@@ -4,6 +4,7 @@ import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
 import io.bellbird.tts.music.isLmActiveProgress
 import io.bellbird.tts.music.parseContinueRolling
+import io.bellbird.tts.music.parseMusicCapabilitiesJson
 import io.bellbird.tts.music.resolveAlignedRequestDuration
 import io.bellbird.tts.music.shouldDispatchSnapshot
 import org.junit.Assert.assertEquals
@@ -1913,11 +1914,29 @@ class StreamingStartGateTest {
         assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 0L))
         assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 30_000L))
 
-        // Explicit self-check (10.0), fast-start (5.12), and custom (60.0) are never altered.
-        for ((dur, expectedMs) in listOf("10.0" to 10_000L, "5.12" to 5_120L, "60.0" to 60_000L)) {
+        // Explicit self-check (10.0) and fast-start (5.12) refuse upward expansion;
+        // custom (60.0) safely clamps downward to 29_440 ms.
+        for ((dur, expectedMs) in listOf("10.0" to 10_000L, "5.12" to 5_120L)) {
             val req = """{"caption":"x","duration_secs":$dur,"seed":42}"""
             assertEquals(req to expectedMs, resolveAlignedRequestDuration(req, 29_440L))
         }
+        val req60 = """{"caption":"x","duration_secs":60.0,"seed":42}"""
+        assertEquals(
+            """{"caption":"x","duration_secs":29.44,"seed":42}""" to 29_440L,
+            resolveAlignedRequestDuration(req60, 29_440L),
+        )
+        // Downward clamp to 39.04s preserves u64 seed verbatim; sub-2s and 0L fail closed.
+        val req100 = """{"caption":"x","duration_secs":100.0,"seed":18446744073709551615}"""
+        assertEquals(
+            """{"caption":"x","duration_secs":39.04,"seed":18446744073709551615}""" to 39_040L,
+            resolveAlignedRequestDuration(req100, 39_040L),
+        )
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 1_999L))
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 0L))
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 60_000L))
+        assertEquals(req60 to 60_000L, resolveAlignedRequestDuration(req60, 65_000L))
+        val dup60 = """{"duration_secs":60.0,"duration_secs":60.0}"""
+        assertEquals(dup60 to 60_000L, resolveAlignedRequestDuration(dup60, 39_040L))
 
         // Nested key must remain untouched while top-level default is rewritten.
         val nested = """{"meta":{"duration_secs":28.16},"duration_secs":28.16,"seed":18446744073709551615}"""
@@ -1932,5 +1951,171 @@ class StreamingStartGateTest {
         assertEquals("{bad" to 0L, resolveAlignedRequestDuration("{bad", 29_440L))
         val trailing = """{"duration_secs":28.16} garbage"""
         assertEquals(trailing, resolveAlignedRequestDuration(trailing, 29_440L).first)
+    }
+
+    @Test
+    fun parseMusicCapabilitiesJsonValidatesFieldsAndTypes() {
+        val validJson = """{
+            "capacity":3072,
+            "windowFrames":256,
+            "windowOverlapFrames":16,
+            "windowStrideFrames":240,
+            "recommendedSegmentMs":29440,
+            "maxDurationMs":115840,
+            "promptMaxTokens":256,
+            "lyricsMaxTokens":384,
+            "textBudgetTokens":510,
+            "shortDitTextBudgetTokens":126,
+            "usesNpuDecoder":true,
+            "supportsIntraSongStreaming":true
+        }"""
+        val caps = parseMusicCapabilitiesJson(validJson)!!
+        assertEquals(3072, caps.capacity)
+        assertEquals(256, caps.windowFrames)
+        assertEquals(16, caps.windowOverlapFrames)
+        assertEquals(240, caps.windowStrideFrames)
+        assertEquals(29_440L, caps.recommendedSegmentMs)
+        assertEquals(115_840L, caps.maxDurationMs)
+        assertEquals(256, caps.promptMaxTokens)
+        assertEquals(384, caps.lyricsMaxTokens)
+        assertEquals(510, caps.textBudgetTokens)
+        assertEquals(126, caps.shortDitTextBudgetTokens)
+        assertTrue(caps.usesNpuDecoder)
+        assertTrue(caps.supportsIntraSongStreaming)
+        assertEquals(115_840L, caps.toMap()["maxDurationMs"])
+
+        val nullShort = validJson.replace("126", "null")
+        assertEquals(null, parseMusicCapabilitiesJson(nullShort)!!.shortDitTextBudgetTokens)
+
+        // Reject null/blank, malformed, duplicate keys, missing required fields, wrong types, negatives.
+        assertEquals(null, parseMusicCapabilitiesJson(null))
+        assertEquals(null, parseMusicCapabilitiesJson("   "))
+        assertEquals(null, parseMusicCapabilitiesJson("{bad"))
+        assertEquals(null, parseMusicCapabilitiesJson(validJson.replace("3072,", "3072,\"capacity\":3072,")))
+        assertEquals(null, parseMusicCapabilitiesJson(validJson.replace("3072", "-1")))
+        assertEquals(null, parseMusicCapabilitiesJson(validJson.replace("true", "\"true\"")))
+        assertEquals(null, parseMusicCapabilitiesJson("""{"capacity":3072}"""))
+    }
+
+    private fun simulateRealAllNpuTileCadence(
+        windowCount: Int,
+        win0AudioMs: Long,
+        tileAudioMs: Long,
+        sliceReadMs: Long = 200L,
+        earlyEosAtWin: Int? = null,
+        thermalCliffAtWin: Int? = null,
+    ) {
+        val totalFrames = 256 + (windowCount - 1) * 240
+        val totalDurationMs = totalFrames * 40L
+        val baseMs = 1_000L
+        val gate = StreamingStartGate(
+            estimatedDurationMs = totalDurationMs,
+            singleWindowMaxMs = 115_840L,
+            streamStartMs = baseMs,
+            usesNpuDecoder = true,
+        )
+        gate.onNpuActive(baseMs)
+
+        data class Arrival(val readyMs: Long, val audioMs: Long, val winIdx: Int)
+        val arrivals = mutableListOf<Arrival>()
+        var clockMs = baseMs
+        var deliveredMs = 0L
+        var openTimeMs = -1L
+        var openWinIdx = -1
+        var openAudioMs = 0L
+        var openCount = 0
+
+        val effectiveLastWin = earlyEosAtWin ?: (windowCount - 1)
+        for (w in 0..effectiveLastWin) {
+            // Real All-NPU cycle: LM + DiT silent gap (~7.0–8.5 s), then NPU vocoder tile burst
+            // (~3.2–3.8 s) emitting 460 ms (v5 46-STFT) or 620 ms (v6/v7 62-STFT) tiles.
+            val frac = w.toDouble() / (windowCount - 1).coerceAtLeast(1)
+            val baseCycleMs = if (w == 0) {
+                10_400L
+            } else {
+                (10_500.0 + frac * (12_200.0 - 10_500.0)).toLong()
+            }
+            val cycleMs = if (thermalCliffAtWin != null && w >= thermalCliffAtWin) {
+                baseCycleMs + 3_500L
+            } else {
+                baseCycleMs
+            }
+            val isFinalWin = (w == effectiveLastWin)
+            val targetWinAudioMs = when {
+                isFinalWin && earlyEosAtWin == null -> totalDurationMs
+                w == 0 -> minOf(totalDurationMs, win0AudioMs)
+                else -> minOf(totalDurationMs, win0AudioMs + w.toLong() * 9_600L)
+            }
+            val winDeltaMs = (targetWinAudioMs - deliveredMs).coerceAtLeast(0L)
+            val tileCount = ((winDeltaMs + tileAudioMs - 1L) / tileAudioMs).toInt().coerceAtLeast(1)
+            val totalDecMs = if (w == 0) 1_900L else 3_400L
+            val lmDitGapMs = (cycleMs - totalDecMs).coerceAtLeast(2_000L)
+            clockMs += lmDitGapMs
+
+            val perTileMs = (totalDecMs / tileCount).coerceAtLeast(50L)
+            for (t in 0 until tileCount) {
+                val tileStartMs = clockMs
+                clockMs += perTileMs
+                val tileEndAudio = if (t == tileCount - 1) {
+                    targetWinAudioMs
+                } else {
+                    minOf(targetWinAudioMs, deliveredMs + tileAudioMs)
+                }
+                var cursor = deliveredMs
+                var firstSlice = true
+                while (cursor < tileEndAudio) {
+                    val nextCursor = minOf(tileEndAudio, cursor + sliceReadMs)
+                    val isEof = isFinalWin && t == tileCount - 1 && nextCursor >= tileEndAudio
+                    val rStart = if (firstSlice) tileStartMs else clockMs
+                    firstSlice = false
+                    arrivals.add(Arrival(clockMs, nextCursor, w))
+                    if (gate.onReadResult(rStart, clockMs, nextCursor, eof = isEof, npuReleased = isEof)) {
+                        openCount++
+                        openTimeMs = clockMs
+                        openWinIdx = w
+                        openAudioMs = nextCursor
+                    }
+                    cursor = nextCursor
+                }
+                deliveredMs = tileEndAudio
+            }
+        }
+
+        assertEquals("gate must open strictly once", 1, openCount)
+        assertTrue("All-NPU multi-window must never open on win 0 (got win $openWinIdx)", openWinIdx >= 1)
+        if (earlyEosAtWin == null && thermalCliffAtWin == null && windowCount >= 10) {
+            assertTrue(
+                "expected mid-song open (win 2..5) for $windowCount windows (win0=${win0AudioMs}ms, tile=${tileAudioMs}ms), got win $openWinIdx",
+                openWinIdx in 2..5,
+            )
+        }
+        // Verify ZERO underrun at every single tile/slice arrival from openTimeMs to EOF.
+        for (idx in arrivals.indices) {
+            val a = arrivals[idx]
+            if (a.readyMs <= openTimeMs) continue
+            val consumedAtArrival = a.readyMs - openTimeMs
+            val bufferedBeforeArrival = if (idx > 0) arrivals[idx - 1].audioMs else openAudioMs
+            assertTrue(
+                "underrun at win=${a.winIdx} ready=${a.readyMs}ms (win0=${win0AudioMs}, tile=${tileAudioMs}): consumed=${consumedAtArrival}ms > buffered=${bufferedBeforeArrival}ms",
+                consumedAtArrival <= bufferedBeforeArrival,
+            )
+        }
+    }
+
+    @Test
+    fun allNpuRealV5AndV6TileCadencesOpenMidSongWithZeroUnderrun() {
+        // Real ace-v5 tile cadence: win 0 = 423 STFT frames (~4,187 ms), 46-STFT = 460 ms/tile.
+        simulateRealAllNpuTileCadence(windowCount = 3, win0AudioMs = 4_187L, tileAudioMs = 460L)
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 4_187L, tileAudioMs = 460L)
+        simulateRealAllNpuTileCadence(windowCount = 11, win0AudioMs = 4_187L, tileAudioMs = 460L)
+
+        // Real ace-v6/v7 micro-kernel tile cadence: win 0 = 381 STFT frames (~3,767 ms < 4,000 ms), 62-STFT = 620 ms/tile.
+        simulateRealAllNpuTileCadence(windowCount = 3, win0AudioMs = 3_767L, tileAudioMs = 620L)
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L)
+        simulateRealAllNpuTileCadence(windowCount = 11, win0AudioMs = 3_767L, tileAudioMs = 620L)
+
+        // Early EOS while still buffering and sudden mid-song thermal cliff on win 2.
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L, earlyEosAtWin = 1)
+        simulateRealAllNpuTileCadence(windowCount = 10, win0AudioMs = 3_767L, tileAudioMs = 620L, thermalCliffAtWin = 2)
     }
 }
