@@ -210,16 +210,53 @@ fn flush_language(fields: &BTreeMap<String, (usize, String)>, languages: &mut Ve
     });
 }
 
+fn scan_array_brackets(s: &str) -> (i32, bool) {
+    let mut depth: i32 = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '[' if !in_quotes => depth += 1,
+            ']' if !in_quotes => depth -= 1,
+            _ => {}
+        }
+    }
+    (depth, in_quotes)
+}
+
 fn parse_registry(raw: &str) -> RegistryFile {
     let mut schema_version: Option<u32> = None;
     let mut in_language = false;
     let mut current_fields: BTreeMap<String, (usize, String)> = BTreeMap::new();
     let mut languages: Vec<RawLanguage> = Vec::new();
+    let mut pending_array: Option<(String, usize, String, i32)> = None;
 
     for (line_idx, raw_line) in raw.lines().enumerate() {
         let line_no = line_idx + 1;
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
+            continue;
+        }
+        if let Some((key, start_ln, mut buf, mut depth)) = pending_array.take() {
+            let (delta, unclosed) = scan_array_brackets(line);
+            assert!(
+                !unclosed,
+                "language_registry.toml:{line_no}: unterminated string literal in array `{key}`"
+            );
+            buf.push('\n');
+            buf.push_str(line);
+            depth += delta;
+            if depth <= 0 {
+                current_fields.insert(key, (start_ln, buf));
+            } else {
+                pending_array = Some((key, start_ln, buf, depth));
+            }
             continue;
         }
         if line.starts_with('[') {
@@ -260,12 +297,21 @@ fn parse_registry(raw: &str) -> RegistryFile {
             );
         } else {
             assert!(
-                current_fields
-                    .insert(key.to_string(), (line_no, val.to_string()))
-                    .is_none(),
+                !current_fields.contains_key(key),
                 "language_registry.toml:{line_no}: duplicate key `{key}` in [[language]]"
             );
+            if val.starts_with('[') {
+                let (depth, unclosed) = scan_array_brackets(val);
+                if !unclosed && depth > 0 {
+                    pending_array = Some((key.to_string(), line_no, val.to_string(), depth));
+                    continue;
+                }
+            }
+            current_fields.insert(key.to_string(), (line_no, val.to_string()));
         }
+    }
+    if let Some((key, start_ln, _, _)) = pending_array {
+        panic!("language_registry.toml:{start_ln}: unclosed array for `{key}`");
     }
     if in_language {
         flush_language(&current_fields, &mut languages);

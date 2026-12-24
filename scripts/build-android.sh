@@ -49,48 +49,94 @@ PROFILE_DIR="debug"
 if [[ "${BUILD_PROFILE}" == "release" ]]; then
     PROFILE_FLAG=(--release)
     PROFILE_DIR="release"
+    export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+    export CARGO_PROFILE_RELEASE_STRIP=none
 fi
 
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 CARGO_HOME_DIR="${CARGO_HOME:-${HOME:+${HOME}/.cargo}}"
+SEP=$'\x1f'
+ENCODED_RUSTFLAGS=""
+if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then
+    ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}"
+elif [[ -n "${RUSTFLAGS:-}" ]]; then
+    read -r -a _legacy_rustflags <<< "${RUSTFLAGS}"
+    for _flag in "${_legacy_rustflags[@]}"; do
+        ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
+    done
+fi
 # In rustc, LATER --remap-path-prefix flags override earlier ones:
 # keep HOME=/user FIRST so specific mappings placed AFTER it win.
-REMAP_FLAGS=""
 if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
-    REMAP_FLAGS="--remap-path-prefix=${HOME}=/user"
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=${HOME}=/user"
 fi
 if [[ -n "${CARGO_HOME_DIR}" ]]; then
-    REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
 fi
-REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${ROOT_DIR}=/src"
-COMMON_RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--build-id=sha1"
+for _flag in \
+    "--remap-path-prefix=${NDK_HOME}=/ndk" \
+    "--remap-path-prefix=${TOOLCHAIN}=/toolchain" \
+    "--remap-path-prefix=${ROOT_DIR}=/src"; do
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS:+${ENCODED_RUSTFLAGS}${SEP}}${_flag}"
+done
+if [[ -n "${TMPDIR:-}" ]]; then
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${SEP}--remap-path-prefix=${TMPDIR}=/tmp-build"
+fi
+for _flag in \
+    "-C" \
+    "link-arg=-Wl,-z,max-page-size=16384" \
+    "-C" \
+    "link-arg=-Wl,--build-id=sha1"; do
+    ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}${SEP}${_flag}"
+done
+
 # In clang, EARLIER -ffile-prefix-map flags win:
 # keep specific mappings FIRST and HOME=/user LAST.
-CFLAGS_PREFIX="-ffile-prefix-map=${ROOT_DIR}=/src"
-if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
-    CFLAGS_PREFIX="${CFLAGS_PREFIX} -ffile-prefix-map=${HOME}=/user"
+JNI_PREFIX_FLAGS=(
+    "-ffile-prefix-map=${ROOT_DIR}=/src"
+    "-ffile-prefix-map=${TOOLCHAIN}=/toolchain"
+    "-ffile-prefix-map=${NDK_HOME}=/ndk"
+)
+if [[ -n "${TMPDIR:-}" ]]; then
+    JNI_PREFIX_FLAGS+=("-ffile-prefix-map=${TMPDIR}=/tmp-build")
 fi
-export CFLAGS_aarch64_linux_android="${CFLAGS_PREFIX}"
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+    JNI_PREFIX_FLAGS+=("-ffile-prefix-map=${HOME}=/user")
+fi
+CC_PREFIX_FLAGS=""
+for _pflag in "${JNI_PREFIX_FLAGS[@]}"; do
+    CC_PREFIX_FLAGS="${CC_PREFIX_FLAGS:+${CC_PREFIX_FLAGS} }$(sh_quote "${_pflag}")"
+done
+export CFLAGS_aarch64_linux_android="${CFLAGS_aarch64_linux_android:+${CFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
+export CXXFLAGS_aarch64_linux_android="${CXXFLAGS_aarch64_linux_android:+${CXXFLAGS_aarch64_linux_android} }${CC_PREFIX_FLAGS}"
 
 echo "==> Building libvoice_engine.so (${TARGET}, API ${ANDROID_API}, backend=${VOICE_BACKEND}, profile=${BUILD_PROFILE})"
 (
     cd "${ROOT_DIR}"
-    RUSTFLAGS="${COMMON_RUSTFLAGS}" \
-    cargo build \
-        --target "${TARGET}" \
-        "${PROFILE_FLAG[@]}" \
-        -p voice-service \
-        --no-default-features \
-        --features "${VOICE_BACKEND}"
+    env -u RUSTFLAGS \
+        CC_SHELL_ESCAPED_FLAGS=1 \
+        CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
+        cargo build \
+            --target "${TARGET}" \
+            "${PROFILE_FLAG[@]}" \
+            -p voice-service \
+            --no-default-features \
+            --features "${VOICE_BACKEND}"
 )
 
 echo "==> Building voice-cli (${TARGET}, API ${ANDROID_API}, profile=${BUILD_PROFILE})"
 (
     cd "${ROOT_DIR}"
-    RUSTFLAGS="${COMMON_RUSTFLAGS}" \
-    cargo build \
-        --target "${TARGET}" \
-        "${PROFILE_FLAG[@]}" \
-        -p voice-cli
+    env -u RUSTFLAGS \
+        CC_SHELL_ESCAPED_FLAGS=1 \
+        CARGO_ENCODED_RUSTFLAGS="${ENCODED_RUSTFLAGS}" \
+        cargo build \
+            --target "${TARGET}" \
+            "${PROFILE_FLAG[@]}" \
+            -p voice-cli
 )
 
 OUT_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/${TARGET}/${PROFILE_DIR}"
@@ -100,6 +146,10 @@ DIST_DIR="${ROOT_DIR}/target/android-dist/arm64-v8a"
 mkdir -p "${DIST_DIR}"
 cp -f "${SO_PATH}" "${DIST_DIR}/libvoice_engine.so"
 cp -f "${CLI_PATH}" "${DIST_DIR}/voice-cli"
+if [[ "${BUILD_PROFILE}" == "release" ]]; then
+    "${LLVM_STRIP}" --strip-unneeded "${DIST_DIR}/libvoice_engine.so"
+    "${LLVM_STRIP}" --strip-all "${DIST_DIR}/voice-cli"
+fi
 cp -f "${ROOT_DIR}/crates/voice-contract/include/voice_engine.h" "${DIST_DIR}/voice_engine.h"
 
 echo ""
