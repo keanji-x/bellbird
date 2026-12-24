@@ -46,6 +46,7 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var activePresetId: String = ""
     @Volatile var activeSeed: Long = 0L
     @Volatile var bufferingPaused: Boolean = false
+    @Volatile var promotedBuffering: Boolean = false
     @Volatile var launchingBufferedNext: Boolean = false
     @Volatile var npuReleased: Boolean = false
     @Volatile var renderComplete: Boolean = false
@@ -53,8 +54,104 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var waveformPeaks: List<Double> = emptyList()
     @Volatile var lastForegroundEofMs: Long = 0L
     @Volatile var lastError: String? = null
+    @Volatile var rollingSessionId: String = ""
+    @Volatile var rollingAccumulatedMs: Long = 0L
+    @Volatile var rollingSegmentIndex: Int = 0
+    @Volatile var transitionInProgress: Boolean = false
+    @Volatile var lastHandoffCompletedAtMs: Long = 0L
     var explicitlyStopped: Boolean = false
     var playLoopExiting: Boolean = false
+
+    /** Caller must hold [stateLock]. Clears process-level rolling continuation state. */
+    fun resetRollingStateLocked() {
+        rollingSessionId = ""
+        rollingAccumulatedMs = 0L
+        rollingSegmentIndex = 0
+    }
+
+    /** Caller must hold [stateLock]. Clears rolling state unless a same-session prebuffer is still active. */
+    fun resetRollingIfNoPendingContinuationLocked() {
+        val sid = rollingSessionId.trim()
+        val hasSameSessionPending = sid.isNotEmpty() && (
+            bufferedNext?.rollingSessionId?.trim() == sid ||
+                activePrebufferHandle?.segment?.rollingSessionId?.trim() == sid
+            )
+        if (!hasSameSessionPending) {
+            resetRollingStateLocked()
+        }
+    }
+
+    /** Caller must hold [stateLock]. Commits rolling state update only when [expectedPlayGen] is still current. */
+    fun commitRollingHandoffIfCurrentLocked(
+        expectedPlayGen: Long,
+        fromRollingSessionId: String,
+        toRollingSessionId: String,
+        toHasRollingReference: Boolean,
+        fromDurationMs: Long,
+        overlapMs: Long = 0L,
+    ): Boolean {
+        if (destroyed.get() || !genGuard.isPlaybackCurrent(expectedPlayGen)) return false
+        advanceRollingHandoffLocked(
+            fromRollingSessionId = fromRollingSessionId,
+            toRollingSessionId = toRollingSessionId,
+            toHasRollingReference = toHasRollingReference,
+            fromDurationMs = fromDurationMs,
+            overlapMs = overlapMs,
+        )
+        return true
+    }
+
+    private fun isTransitionActiveOrJustCompletedLocked(): Boolean {
+        if (transitionInProgress || launchingBufferedNext || pendingStreamingHandoff != null) return true
+        val completedAt = lastHandoffCompletedAtMs
+        if (completedAt > 0L) {
+            val elapsed = nowMs() - completedAt
+            if (elapsed in 0L..2_000L) return true
+        }
+        return false
+    }
+
+    /** Caller must hold [stateLock]. Starts a fresh rolling session or clears it when blank. */
+    fun beginRollingOrResetLocked(sessionId: String) {
+        val sid = sessionId.trim()
+        if (sid.isNotEmpty()) {
+            rollingSessionId = sid
+            rollingAccumulatedMs = 0L
+            rollingSegmentIndex = 1
+        } else {
+            resetRollingStateLocked()
+        }
+    }
+
+    /**
+     * Caller must hold [stateLock]. Advances the process-level single source of truth
+     * for continuous rolling timecode and segment index across an A -> B handoff,
+     * subtracting any spliced overlap ([overlapMs]) so there is zero drift.
+     */
+    fun advanceRollingHandoffLocked(
+        fromRollingSessionId: String,
+        toRollingSessionId: String,
+        toHasRollingReference: Boolean,
+        fromDurationMs: Long,
+        overlapMs: Long = 0L,
+    ) {
+        val fromSid = fromRollingSessionId.trim()
+        val toSid = toRollingSessionId.trim()
+        if (toSid.isNotEmpty() && toHasRollingReference && fromSid.isNotEmpty() && fromSid == toSid) {
+            if (rollingSessionId != toSid) {
+                rollingSessionId = toSid
+                rollingAccumulatedMs = 0L
+                rollingSegmentIndex = 1
+            }
+            val effectiveMs = (fromDurationMs.coerceAtLeast(0L) - overlapMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+            rollingAccumulatedMs += effectiveMs
+            rollingSegmentIndex = if (rollingSegmentIndex <= 0) 2 else rollingSegmentIndex + 1
+        } else if (toSid.isNotEmpty()) {
+            beginRollingOrResetLocked(toSid)
+        } else {
+            resetRollingStateLocked()
+        }
+    }
 
     sealed class CrossfadePlan {
         data class LaunchBuffered(val segment: BufferedMusicSegment, val playGen: Long) : CrossfadePlan()
@@ -182,6 +279,7 @@ internal class DualSlotPlaybackCoordinator(
     fun promotePrebufferToForegroundLocked(
         advancePlaybackGen: Boolean,
         retireOldForeground: Boolean = true,
+        requireReadyForHandoff: Boolean = true,
     ): PromotionCommitResult? {
         val committed = promoteActivePrebufferAtomicLocked(
             destroyed = destroyed.get(),
@@ -193,32 +291,62 @@ internal class DualSlotPlaybackCoordinator(
             livenessTransitionSeq = livenessTransitionSeq,
             advancePlaybackGen = advancePlaybackGen,
             retireOldForeground = retireOldForeground,
+            requireReadyForHandoff = requireReadyForHandoff,
         ) ?: return null
         activeForegroundHandle = committed.handle
         clearPrebufferLocked(clearBufferedNext = false)
         launchingBufferedNext = false
         bufferingPaused = false
+        promotedBuffering = false
         npuReleased = committed.handle.npuReleased
         renderComplete = false
         thermalGate.wakeAll()
         return committed
     }
 
+    /**
+     * Caller must hold [stateLock]. True when an unpromoted rolling continuation prebuffer
+     * has released NPU, matches [fromRollingSessionId], and already buffered at least one
+     * full `ROLLING_SPLICE_BYTES` (200 ms) head so [ROLLING_SHORT_SPLICE] can blend smoothly
+     * even while [StreamingStartGate] keeps the gate closed awaiting EOF.
+     */
+    fun canPromoteRollingUnEofForSpliceLocked(fromRollingSessionId: String): Boolean {
+        val sid = fromRollingSessionId.trim()
+        if (sid.isEmpty()) return false
+        val prebuf = activePrebufferHandle ?: return false
+        if (destroyed.get() || !thermalGate.canStartPrebuffer()) return false
+        return !prebuf.promotedToForeground &&
+            !prebuf.isCancelled &&
+            !prebuf.isRetired &&
+            prebuf.npuReleased &&
+            prebuf.segment.hasRollingReference &&
+            prebuf.segment.rollingSessionId.trim() == sid &&
+            prebuf.segment.availableBytes() >= StereoCrossfadeMixer.ROLLING_SPLICE_BYTES
+    }
+
     fun takeOrPromoteStreamingHandoffLocked(
         myPlayGen: Long,
         allowPromoteFromPrebuffer: Boolean,
+        fromRollingSessionId: String = "",
+        allowRollingUnEofSplice: Boolean = false,
     ): StreamProducerHandle? {
+        if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) return null
         val pending = pendingStreamingHandoff
         if (pending != null) {
             pendingStreamingHandoff = null
-            return if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen) && !pending.isCancelled) {
-                pending
-            } else {
-                null
-            }
+            return if (!pending.isCancelled) pending else null
         }
         if (!allowPromoteFromPrebuffer) return null
-        return promotePrebufferToForegroundLocked(advancePlaybackGen = false)?.handle
+        promotePrebufferToForegroundLocked(advancePlaybackGen = false)?.let { return it.handle }
+        if (allowRollingUnEofSplice && canPromoteRollingUnEofForSpliceLocked(fromRollingSessionId)) {
+            val committed = promotePrebufferToForegroundLocked(
+                advancePlaybackGen = false,
+                requireReadyForHandoff = false,
+            ) ?: return null
+            committed.handle.startGateOpened = true
+            return committed.handle
+        }
+        return null
     }
 
     /**
@@ -238,6 +366,13 @@ internal class DualSlotPlaybackCoordinator(
         val promotedStage = prebufferStage.takeIf { it.isNotBlank() && it != "done" }
         val promotedCur = prebufferStageCurrent
         val promotedTot = prebufferStageTotal
+        val oldFg = activeForegroundHandle
+        val fromRollingSid = oldFg?.segment?.rollingSessionId?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: rollingSessionId.trim()
+        val fromDurMs = oldFg?.segment?.exactDurationMs?.takeIf { it > 0L }
+            ?: durationMs.takeIf { it > 0L }
+            ?: positionMs
         val committed = promoteActivePrebufferAtomicLocked(
             destroyed = destroyed.get(),
             thermalAllowed = thermalGate.canStartPrebuffer(),
@@ -252,10 +387,19 @@ internal class DualSlotPlaybackCoordinator(
             awaitForegroundStart = true,
         ) ?: return null
         val h = committed.handle
+        val sameRolling = fromRollingSid.isNotEmpty() && h.segment.rollingSessionId.trim() == fromRollingSid
+        advanceRollingHandoffLocked(
+            fromRollingSessionId = fromRollingSid,
+            toRollingSessionId = h.segment.rollingSessionId,
+            toHasRollingReference = h.segment.hasRollingReference || sameRolling,
+            fromDurationMs = fromDurMs,
+            overlapMs = 0L,
+        )
         activeForegroundHandle = h
         clearPrebufferLocked(clearBufferedNext = false)
         launchingBufferedNext = false
         bufferingPaused = false
+        promotedBuffering = true
         playLoopExiting = true
         lastError = null
         activeSegmentId = h.segment.segmentId
@@ -305,6 +449,7 @@ internal class DualSlotPlaybackCoordinator(
         if (!ready || !handle.claimForegroundStart()) return false
         val paused = pauseSignal.paused || bufferingPaused
         bufferingPaused = false
+        promotedBuffering = false
         durationMs = if (useExactDuration) {
             handle.segment.exactDurationMs
         } else {
@@ -443,6 +588,9 @@ internal class DualSlotPlaybackCoordinator(
             ) {
                 return CrossfadePlan.Rejected("ALREADY_PLAYING")
             }
+            if (!automatic && isTransitionActiveOrJustCompletedLocked()) {
+                return CrossfadePlan.Rejected("ALREADY_TRANSITIONING")
+            }
             return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
         }
 
@@ -467,30 +615,88 @@ internal class DualSlotPlaybackCoordinator(
             if (loopAbsent) {
                 val seg = bufferedNext ?: return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
                 bufferedNext = null
+                val curSid = rollingSessionId.trim()
+                if (curSid.isNotEmpty() && seg.rollingSessionId.trim() == curSid) {
+                    advanceRollingHandoffLocked(
+                        fromRollingSessionId = curSid,
+                        toRollingSessionId = seg.rollingSessionId,
+                        toHasRollingReference = true,
+                        fromDurationMs = durationMs.takeIf { it > 0L } ?: positionMs,
+                        overlapMs = 0L,
+                    )
+                } else if (seg.rollingSessionId.isNotBlank()) {
+                    beginRollingOrResetLocked(seg.rollingSessionId)
+                } else {
+                    resetRollingStateLocked()
+                }
+                activeSegmentId = seg.segmentId
+                activePresetId = seg.presetId
+                activeSeed = seg.seed
+                positionMs = 0L
+                durationMs = seg.durationMs
+                amplitude = 0.0
+                npuReleased = true
+                renderComplete = false
                 launchingBufferedNext = true
                 playLoopExiting = false
                 if (state == "paused") state = "idle"
-                applyCrossfadePauseSignal(pauseSignal, loopAbsent = true)
+                applyCrossfadePauseSignal(pauseSignal, loopAbsent = true, manual = !automatic)
                 return CrossfadePlan.LaunchBuffered(seg, launchGen)
             }
-            applyCrossfadePauseSignal(pauseSignal, loopAbsent = false, onPlayExistingTrack = onPlayExistingTrack)
+            applyCrossfadePauseSignal(
+                pauseSignal,
+                loopAbsent = false,
+                manual = !automatic,
+                onPlayExistingTrack = onPlayExistingTrack,
+            )
             return CrossfadePlan.SignaledLoop
         }
 
         val loopAbsent = !activePlayLoop || playLoopExiting
+        val curSidBeforePromote = rollingSessionId.trim()
+        val prevDurBeforePromote = durationMs.takeIf { it > 0L } ?: positionMs
         val committed = promotePrebufferToForegroundLocked(
             advancePlaybackGen = loopAbsent,
             retireOldForeground = true,
         ) ?: return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
         return if (loopAbsent) {
+            val h = committed.handle
+            if (curSidBeforePromote.isNotEmpty() &&
+                h.segment.rollingSessionId.trim() == curSidBeforePromote
+            ) {
+                advanceRollingHandoffLocked(
+                    fromRollingSessionId = curSidBeforePromote,
+                    toRollingSessionId = h.segment.rollingSessionId,
+                    toHasRollingReference = true,
+                    fromDurationMs = prevDurBeforePromote,
+                    overlapMs = 0L,
+                )
+            } else if (h.segment.rollingSessionId.isNotBlank()) {
+                beginRollingOrResetLocked(h.segment.rollingSessionId)
+            } else {
+                resetRollingStateLocked()
+            }
+            activeSegmentId = h.segment.segmentId
+            activePresetId = h.segment.presetId
+            activeSeed = h.segment.seed
+            positionMs = 0L
+            durationMs = h.segment.exactDurationMs
+            amplitude = 0.0
+            npuReleased = h.npuReleased
+            renderComplete = false
             if (state == "paused") state = "idle"
-            applyCrossfadePauseSignal(pauseSignal, loopAbsent = true)
+            applyCrossfadePauseSignal(pauseSignal, loopAbsent = true, manual = !automatic)
             launchingBufferedNext = true
             playLoopExiting = false
-            CrossfadePlan.LaunchStreaming(committed.handle, committed.playGen)
+            CrossfadePlan.LaunchStreaming(h, committed.playGen)
         } else {
             pendingStreamingHandoff = committed.handle
-            applyCrossfadePauseSignal(pauseSignal, loopAbsent = false, onPlayExistingTrack = onPlayExistingTrack)
+            applyCrossfadePauseSignal(
+                pauseSignal,
+                loopAbsent = false,
+                manual = !automatic,
+                onPlayExistingTrack = onPlayExistingTrack,
+            )
             CrossfadePlan.SignaledLoop
         }
     }
@@ -623,8 +829,12 @@ internal class DualSlotPlaybackCoordinator(
         }
         launchingBufferedNext = false
         bufferingPaused = false
+        promotedBuffering = false
         npuReleased = false
         renderComplete = false
+        transitionInProgress = false
+        lastHandoffCompletedAtMs = 0L
+        resetRollingStateLocked()
         lastError = errorCode
         state = "error"
         amplitude = 0.0
@@ -748,9 +958,14 @@ internal class DualSlotPlaybackCoordinator(
             state == "idle" && launchingBufferedNext -> "generating"
             else -> state
         }
+        val effectivePromotedBuffering =
+            (promotedBuffering && (effectiveState == "generating" || isBufferingPaused)) ||
+                isAwaitingForegroundStartLocked() ||
+                (launchingBufferedNext && (effectiveState == "generating" || isBufferingPaused))
         return linkedMapOf(
             "state" to effectiveState,
             "bufferingPaused" to isBufferingPaused,
+            "promotedBuffering" to effectivePromotedBuffering,
             "stage" to stage,
             "stageCurrent" to stageCurrent,
             "stageTotal" to stageTotal,
@@ -771,6 +986,9 @@ internal class DualSlotPlaybackCoordinator(
             "renderComplete" to renderComplete,
             "seekableMs" to seekableMs,
             "waveformPeaks" to waveformPeaks,
+            "rollingSessionId" to rollingSessionId,
+            "rollingAccumulatedMs" to rollingAccumulatedMs,
+            "rollingSegmentIndex" to rollingSegmentIndex,
             "error" to lastError,
         )
     }
@@ -788,3 +1006,33 @@ internal class DualSlotPlaybackCoordinator(
         awaitingForegroundStart = isAwaitingForegroundStartLocked(),
     )
 }
+
+internal data class StreamEofCacheCursor(
+    val positionMs: Long,
+    val updateCursor: Boolean,
+)
+
+/**
+ * Pure helper deciding the cache cursor written when a streaming producer hits EOF.
+ *
+ * Caller must hold `stateLock`. Only reads [currentPositionMs] and updates the
+ * persistent session resume cursor when [streamSegmentId] has actually taken over
+ * as [activeSegmentId]; if stream B reaches EOF during an A -> B transition before
+ * taking ownership, B is archived with cursor `0L` without clobbering A's cursor.
+ */
+internal fun resolveStreamEofCacheCursor(
+    activeSegmentId: String,
+    streamSegmentId: String,
+    currentPositionMs: Long,
+): StreamEofCacheCursor =
+    if (activeSegmentId.isNotEmpty() && activeSegmentId == streamSegmentId) {
+        StreamEofCacheCursor(
+            positionMs = currentPositionMs.coerceAtLeast(0L),
+            updateCursor = true,
+        )
+    } else {
+        StreamEofCacheCursor(
+            positionMs = 0L,
+            updateCursor = false,
+        )
+    }

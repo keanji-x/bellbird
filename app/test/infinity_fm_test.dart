@@ -3190,7 +3190,8 @@ void main() {
         await tester.pump();
         expect(find.text('00:18'), findsOneWidget);
         expect(find.text('00:18 / 00:30'), findsNothing);
-        expect(find.text('下一首已就绪'), findsOneWidget);
+        expect(find.byKey(const Key('music_up_next_ready_btn')), findsOneWidget);
+        expect(find.text('下一首已就绪 · 轻触切入 ›'), findsOneWidget);
 
         // Open Composer sheet and apply custom tuning (zero duration picker / fastStart).
         await tester.tap(find.byKey(const Key('music_tune_btn')));

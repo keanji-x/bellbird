@@ -61,6 +61,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       onFavorite: onSaveFavorite,
       onSeekMs: (ms) => unawaited(controller.seekToMs(ms)),
       onSelectStation: (station) => unawaited(controller.selectPreset(station.id)),
+      onSkip: () => unawaited(controller.handoffPrebufferedNext()),
     );
   }
 

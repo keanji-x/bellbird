@@ -19,6 +19,9 @@ bool isMusicEventForCurrentSession({
   required String currentSegmentId,
   required String? prebufferedSegmentId,
   required String? playingFavoriteId,
+  String incomingRollingSessionId = '',
+  String currentRollingSessionId = '',
+  bool isStrictlyNewerEventSeq = false,
 }) {
   if (prebufferCancelled &&
       prebufferSegmentId.isNotEmpty &&
@@ -39,6 +42,11 @@ bool isMusicEventForCurrentSession({
     return incomingSegmentId == playingFavoriteId;
   }
   if (currentSegmentId.isEmpty && prebufferedSegmentId == null) {
+    return true;
+  }
+  if (isStrictlyNewerEventSeq &&
+      incomingRollingSessionId.isNotEmpty &&
+      incomingRollingSessionId == currentRollingSessionId) {
     return true;
   }
   return incomingSegmentId == currentSegmentId ||

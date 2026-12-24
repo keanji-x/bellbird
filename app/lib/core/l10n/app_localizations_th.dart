@@ -1646,4 +1646,27 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioUpNextReady => 'เพลงถัดไปพร้อมแล้ว';
+
+  @override
+  String radioRollingExtendedCount(int count) {
+    return 'ต่อทำนองไร้รอยต่อ $count ช่วง';
+  }
+
+  @override
+  String radioUpNextPreparingPct(int pct) {
+    return 'กำลังเรียบเรียงเพลงถัดไป · $pct%';
+  }
+
+  @override
+  String radioUpNextPreparingStage(String stage) {
+    return 'กำลังเรียบเรียงเพลงถัดไป · $stage';
+  }
+
+  @override
+  String get radioUpNextReadyTap => 'เพลงถัดไปพร้อมแล้ว · แตะเพื่อเล่น ›';
+
+  @override
+  String radioRollingUpNextReadyTap(int bufferedSecs) {
+    return 'ช่วงถัดไปพร้อม +$bufferedSecs วิ · แตะ ›';
+  }
 }

@@ -12,6 +12,8 @@ internal data class BufferedMusicSegment(
     val presetId: String,
     val seed: Long,
     val pcm: ByteArray,
+    val hasRollingReference: Boolean = false,
+    val rollingSessionId: String = "",
 ) {
     val durationMs: Long
         get() = pcm.size.toLong() * 1000L /
@@ -485,6 +487,7 @@ internal class PauseCrossfadeSignal {
     @Volatile var paused: Boolean = false
         private set
     private var crossfadeRequested: Boolean = false
+    private var crossfadeManual: Boolean = false
 
     fun pause() = synchronized(monitor) {
         paused = true
@@ -495,8 +498,9 @@ internal class PauseCrossfadeSignal {
         monitor.notifyAll()
     }
 
-    fun requestCrossfadeAndWake() = synchronized(monitor) {
+    fun requestCrossfadeAndWake(manual: Boolean = true) = synchronized(monitor) {
         crossfadeRequested = true
+        crossfadeManual = manual
         paused = false
         monitor.notifyAll()
     }
@@ -504,17 +508,26 @@ internal class PauseCrossfadeSignal {
     fun reset() = synchronized(monitor) {
         paused = false
         crossfadeRequested = false
+        crossfadeManual = false
         monitor.notifyAll()
     }
 
     val isCrossfadeRequested: Boolean
         get() = synchronized(monitor) { crossfadeRequested }
 
-    fun consumeCrossfade(): Boolean = synchronized(monitor) {
-        val v = crossfadeRequested
-        crossfadeRequested = false
-        v
+    /** Consumes any pending crossfade request and returns its kind (`MANUAL`, `AUTOMATIC`, or `NONE`). */
+    fun consumeCrossfadeRequest(): CrossfadeTrigger = synchronized(monitor) {
+        if (!crossfadeRequested) {
+            CrossfadeTrigger.NONE
+        } else {
+            val trigger = if (crossfadeManual) CrossfadeTrigger.MANUAL else CrossfadeTrigger.AUTOMATIC
+            crossfadeRequested = false
+            crossfadeManual = false
+            trigger
+        }
     }
+
+    fun consumeCrossfade(): Boolean = consumeCrossfadeRequest() != CrossfadeTrigger.NONE
 
     fun wake() = synchronized(monitor) {
         monitor.notifyAll()
@@ -529,6 +542,12 @@ internal class PauseCrossfadeSignal {
             }
         }
     }
+}
+
+internal enum class CrossfadeTrigger {
+    NONE,
+    MANUAL,
+    AUTOMATIC,
 }
 
 /** Returns `true` when pausing should enter `bufferingPaused` (idle late-prebuffer or promoted StartGate wait). */
@@ -730,12 +749,13 @@ internal fun handleResumeNoneLocked(
 internal fun applyCrossfadePauseSignal(
     pauseSignal: PauseCrossfadeSignal,
     loopAbsent: Boolean,
+    manual: Boolean = true,
     onPlayExistingTrack: () -> Unit = {},
 ) {
     if (loopAbsent) {
         pauseSignal.reset()
     } else {
-        pauseSignal.requestCrossfadeAndWake()
+        pauseSignal.requestCrossfadeAndWake(manual = manual)
         onPlayExistingTrack()
     }
 }

@@ -16,6 +16,7 @@ import io.bellbird.tts.music.PrebufferNpuHandoff
 import io.bellbird.tts.music.PrebufferTaskState
 import io.bellbird.tts.music.ReloadDrainGate
 import io.bellbird.tts.music.ScopedPrebufferHandoffHold
+import io.bellbird.tts.music.StereoCrossfadeMixer
 import io.bellbird.tts.music.StreamProducerHandle
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
@@ -681,6 +682,7 @@ class StreamingPrebufferHandoffTest {
         seg1.append(pcm1)
         seg1.markEof()
         val written = ByteArrayOutputStream()
+        val transitionOut = ByteArrayOutputStream()
         var pending: StreamProducerHandle? = promoted
         val outcome = runStreamingSegmentLoop(
             seg = seg1,
@@ -699,9 +701,18 @@ class StreamingPrebufferHandoffTest {
                 written.write(data, off, len)
                 len
             },
+            writeTransitionChunk = { data, off, len ->
+                transitionOut.write(data, off, len)
+                len
+            },
+            onRawRollingChunk = { data, off, len ->
+                written.write(data, off, len)
+            },
             onProgress = { _, _ -> },
         )
-        assertEquals("Seg 1 tail must be completely flushed before streaming handoff", pcm1.size, written.size())
+        assertEquals("Seg 1 raw tail must be completely preserved before streaming handoff", pcm1.size, written.size())
+        assertEquals(800 + StereoCrossfadeMixer.ALBUM_GAP_BYTES, transitionOut.size())
+        assertTrue(outcome.handoffApplyHeadFadeIn)
         assertSame(promoted, outcome.handoffStreaming)
         assertNull(outcome.nextSegment)
         assertNull(outcome.streamErrorCode)

@@ -53,6 +53,7 @@ class MusicContinuationState {
     required String incomingSegmentId,
     required bool segmentChanged,
     required bool eventBufferingPaused,
+    bool eventPromotedBuffering = false,
     required bool eventNpuReleased,
     required bool isPlayingFavorite,
   }) {
@@ -63,7 +64,9 @@ class MusicContinuationState {
     }
 
     if (state == MusicPlaybackState.generating) {
-      if (segmentChanged && !isPlayingFavorite && _continuousRadioActive) {
+      if ((segmentChanged || eventPromotedBuffering) &&
+          !isPlayingFavorite &&
+          _continuousRadioActive) {
         _isPromotedBuffering = true;
       }
     } else if (state == MusicPlaybackState.paused && eventBufferingPaused) {
@@ -174,9 +177,15 @@ class MusicContinuationState {
 
   /// Restores continuous radio state when a recreated controller rebinds to an
   /// active (playing/paused/generating) process-level session host.
-  void onRestoreContinuousSession(String segmentId) {
+  void onRestoreContinuousSession(
+    String segmentId, {
+    bool promotedBuffering = false,
+  }) {
     _explicitlyStopped = false;
     _continuousRadioActive = true;
+    if (promotedBuffering) {
+      _isPromotedBuffering = true;
+    }
     if (segmentId.isNotEmpty) {
       recordSegmentPlayed(segmentId);
     }

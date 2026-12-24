@@ -788,4 +788,9 @@ class AppStrings {
   String get radioPromoteFavoriteTooltip => _l10n.radioPromoteFavoriteTooltip;
   String get radioRollingActiveHint => _l10n.radioRollingActiveHint;
   String get radioUpNextReady => _l10n.radioUpNextReady;
+  String radioRollingExtendedCount(int count) => _l10n.radioRollingExtendedCount(count);
+  String radioUpNextPreparingPct(int pct) => _l10n.radioUpNextPreparingPct(pct);
+  String radioUpNextPreparingStage(String stage) => _l10n.radioUpNextPreparingStage(stage);
+  String get radioUpNextReadyTap => _l10n.radioUpNextReadyTap;
+  String radioRollingUpNextReadyTap(int bufferedSecs) => _l10n.radioRollingUpNextReadyTap(bufferedSecs);
 }

@@ -724,5 +724,38 @@
   },
   "radioPromoteFavoriteTooltip": "Save to favorites",
   "radioRollingActiveHint": "Rolling motif · Extending session",
-  "radioUpNextReady": "Next track ready"
+  "radioUpNextReady": "Next track ready",
+  "radioRollingExtendedCount": "Extended {count} segments",
+  "@radioRollingExtendedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "radioUpNextPreparingPct": "Arranging next · {pct}%",
+  "@radioUpNextPreparingPct": {
+    "placeholders": {
+      "pct": {
+        "type": "int"
+      }
+    }
+  },
+  "radioUpNextPreparingStage": "Arranging next · {stage}",
+  "@radioUpNextPreparingStage": {
+    "placeholders": {
+      "stage": {
+        "type": "String"
+      }
+    }
+  },
+  "radioUpNextReadyTap": "Next track ready · Tap to play ›",
+  "radioRollingUpNextReadyTap": "Next segment ready +{bufferedSecs}s · Tap ›",
+  "@radioRollingUpNextReadyTap": {
+    "placeholders": {
+      "bufferedSecs": {
+        "type": "int"
+      }
+    }
+  }
 }
