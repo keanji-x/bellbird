@@ -248,6 +248,12 @@ class MusicPlaybackEvent {
     this.activeTrackSource = '',
     this.playbackInstanceId = 0,
     this.activeContinuousRadio,
+    this.productionJobEvent = false,
+    this.productionJobId = '',
+    this.productionJobState = '',
+    this.productionSessionEpoch = 0,
+    this.productionCacheCommitted = false,
+    this.productionProducedMs = 0,
     this.reason,
     this.error,
   });
@@ -300,6 +306,12 @@ class MusicPlaybackEvent {
   final String activeTrackSource;
   final int playbackInstanceId;
   final bool? activeContinuousRadio;
+  final bool productionJobEvent;
+  final String productionJobId;
+  final String productionJobState;
+  final int productionSessionEpoch;
+  final bool productionCacheCommitted;
+  final int productionProducedMs;
 
   bool get hasAuthoritativeRolling =>
       hasRollingSnapshot ||
@@ -360,9 +372,9 @@ class MusicPlaybackEvent {
       prebufferStageCurrent: parseInt(map['prebufferStageCurrent']),
       prebufferStageTotal: parseInt(map['prebufferStageTotal']),
       amplitude: parseAmp(map['amplitude']),
-      segmentId: (map['segmentId'] as String?)?.trim() ?? '',
+      segmentId: _asTrimmedString(map['segmentId']),
       seed: parseInt(map['seed']),
-      presetId: (map['presetId'] as String?)?.trim() ?? '',
+      presetId: _asTrimmedString(map['presetId']),
       thermalLevel: parseThermal(map['thermalLevel']),
       remoteAction: parseRemoteAction(map['remoteAction']),
       remoteHandled: map['remoteHandled'] == true,
@@ -409,7 +421,13 @@ class MusicPlaybackEvent {
           : (map['activeContinuousRadio'] is bool
                 ? map['activeContinuousRadio'] as bool
                 : null),
-      reason: (map['reason'] as String?)?.trim(),
+      productionJobEvent: map['productionJobEvent'] == true,
+      productionJobId: _asTrimmedString(map['productionJobId']),
+      productionJobState: _asTrimmedString(map['productionJobState']).toLowerCase(),
+      productionSessionEpoch: parseInt(map['productionSessionEpoch']),
+      productionCacheCommitted: map['productionCacheCommitted'] == true,
+      productionProducedMs: parseInt(map['productionProducedMs']),
+      reason: _asNullableTrimmedString(map['reason']),
       error: error,
     );
   }
@@ -618,29 +636,34 @@ class MusicFavorite {
       return null;
     }
 
-    final rawLyricId = (map['lyricId'] as String?)?.trim();
+    final rawLyricId = _asNullableTrimmedString(map['lyricId']);
     final rawIsVocal = map['isVocal'];
     final bool? isVocal = rawIsVocal is bool
         ? rawIsVocal
         : (rawLyricId != null && rawLyricId.isNotEmpty ? true : null);
     return MusicFavorite(
-      id: (map['id'] as String?)?.trim() ?? '',
-      title: (map['title'] as String?)?.trim() ?? '',
-      presetId: (map['presetId'] as String?)?.trim() ?? '',
+      id: _asTrimmedString(map['id']),
+      title: _asTrimmedString(map['title']),
+      presetId: _asTrimmedString(map['presetId']),
       seed: parseInt(map['seed']),
       bpm: parseNullableInt(map['bpm']),
-      caption: (map['caption'] as String?)?.trim() ?? '',
+      caption: _asTrimmedString(map['caption']),
       durationMs: parseInt(map['durationMs']),
       sizeBytes: parseInt(map['sizeBytes']),
       createdAtMs: parseInt(map['createdAtMs']),
       lyricId: (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
       isVocal: isVocal,
-      keyscale: (map['keyscale'] as String?)?.trim() ?? '',
-      canonicalId: (map['canonicalId'] as String?)?.trim() ?? '',
+      keyscale: _asTrimmedString(map['keyscale']),
+      canonicalId: _asTrimmedString(map['canonicalId']),
       stats: MusicTrackStats.fromMap(map['stats']),
     );
   }
 }
+
+String _asTrimmedString(Object? raw) => raw is String ? raw.trim() : '';
+
+String? _asNullableTrimmedString(Object? raw) =>
+    raw is String ? raw.trim() : null;
 
 /// Strips path separators, traversal sequences, and control chars so a
 /// favorite clip title can never leak a local filesystem path into the UI.

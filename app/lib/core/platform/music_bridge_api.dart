@@ -26,6 +26,20 @@ abstract class MusicBridgeApi {
     required int seed,
     String? lyricId,
   });
+  Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
+  musicRenderToCache({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+    String? lyricId,
+    String? jobId,
+    int sessionEpoch = 0,
+  });
+  Future<({bool ok, String code, bool cancelled})> musicCancelBackgroundJob({
+    String? jobId,
+    int minSessionEpoch = 0,
+  });
   Future<({bool ok, String code})> musicCrossfadeToNext({
     bool automatic = false,
   });
@@ -64,6 +78,7 @@ abstract class MusicBridgeApi {
     int seconds = 30,
     String? lyricId,
     bool fullSegment = false,
+    String? expectedSegmentId,
   });
   Future<List<MusicFavorite>> musicListFavorites();
   Future<bool> musicDeleteFavorite(String id);
@@ -187,6 +202,87 @@ class AndroidMusicBridge implements MusicBridgeApi {
       return raw?['ok'] == true;
     } on Exception {
       return false;
+    }
+  }
+
+  static String? _asString(Object? raw) => raw is String ? raw.trim() : null;
+
+  @override
+  Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
+  musicRenderToCache({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+    String? lyricId,
+    String? jobId,
+    int sessionEpoch = 0,
+  }) async {
+    if (sessionEpoch < 0) {
+      return (ok: false, code: 'INVALID_REQUEST', jobId: '', segmentId: '', sessionEpoch: 0);
+    }
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'musicRenderToCache',
+        {
+          'requestJson': requestJson,
+          'segmentId': segmentId,
+          'presetId': presetId,
+          'seed': seed,
+          if (lyricId != null && lyricId.trim().isNotEmpty)
+            'lyricId': lyricId.trim(),
+          if (jobId != null && jobId.trim().isNotEmpty) 'jobId': jobId.trim(),
+          'sessionEpoch': sessionEpoch,
+        },
+      );
+      if (raw is! Map) {
+        return (ok: false, code: 'NO_RESULT', jobId: '', segmentId: '', sessionEpoch: 0);
+      }
+      final ok = raw['ok'] == true;
+      final resJobId = _asString(raw['jobId']) ?? '';
+      final resSegId = _asString(raw['segmentId']) ?? '';
+      final rawEpoch = raw['sessionEpoch'];
+      final epoch = rawEpoch is int ? rawEpoch : (rawEpoch == null ? 0 : -1);
+      if (ok && (resJobId.isEmpty || resSegId.isEmpty || epoch < 0)) {
+        return (ok: false, code: 'INVALID_RESPONSE', jobId: '', segmentId: '', sessionEpoch: 0);
+      }
+      return (
+        ok: ok,
+        code: _asString(raw['code']) ?? 'UNKNOWN',
+        jobId: resJobId,
+        segmentId: resSegId,
+        sessionEpoch: epoch < 0 ? 0 : epoch,
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR', jobId: '', segmentId: '', sessionEpoch: 0);
+    }
+  }
+
+  @override
+  Future<({bool ok, String code, bool cancelled})> musicCancelBackgroundJob({
+    String? jobId,
+    int minSessionEpoch = 0,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Object?>(
+        'musicCancelBackgroundJob',
+        {
+          if (jobId != null && jobId.trim().isNotEmpty) 'jobId': jobId.trim(),
+          if (minSessionEpoch > 0) 'minSessionEpoch': minSessionEpoch,
+        },
+      );
+      if (raw is! Map) return (ok: false, code: 'NO_RESULT', cancelled: false);
+      final rawCancelled = raw['cancelled'];
+      if (rawCancelled != null && rawCancelled is! bool) {
+        return (ok: false, code: 'INVALID_RESPONSE', cancelled: false);
+      }
+      return (
+        ok: raw['ok'] == true,
+        code: _asString(raw['code']) ?? 'UNKNOWN',
+        cancelled: rawCancelled == true,
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR', cancelled: false);
     }
   }
 
@@ -393,9 +489,10 @@ class AndroidMusicBridge implements MusicBridgeApi {
     int seconds = 30,
     String? lyricId,
     bool fullSegment = false,
+    String? expectedSegmentId,
   }) async {
     try {
-      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+      final raw = await _channel.invokeMethod<Object?>(
         'musicSaveFavoriteWav',
         {
           'title': title,
@@ -407,16 +504,21 @@ class AndroidMusicBridge implements MusicBridgeApi {
           if (lyricId != null && lyricId.trim().isNotEmpty)
             'lyricId': lyricId.trim(),
           'fullSegment': fullSegment,
+          'expectedSegmentId': ?expectedSegmentId,
         },
       );
-      if (raw == null) {
+      if (raw is! Map) {
         return (ok: false, code: 'NO_RESULT', favorite: null);
       }
       final favMap = raw['favorite'];
       final favorite = favMap is Map ? MusicFavorite.fromMap(favMap) : null;
+      final ok = raw['ok'] == true;
+      if (ok && (favorite == null || favorite.id.isEmpty)) {
+        return (ok: false, code: 'INVALID_RESPONSE', favorite: null);
+      }
       return (
-        ok: raw['ok'] == true,
-        code: (raw['code'] as String?) ?? 'UNKNOWN',
+        ok: ok,
+        code: _asString(raw['code']) ?? 'UNKNOWN',
         favorite: favorite,
       );
     } on Exception {

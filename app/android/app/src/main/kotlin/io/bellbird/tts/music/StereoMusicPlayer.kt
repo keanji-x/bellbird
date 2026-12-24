@@ -73,6 +73,32 @@ internal class StereoMusicPlayer(
     internal val streamDrainTracker = InFlightStreamTracker()
     internal val reloadDrainGate = ReloadDrainGate()
     internal val thermalHandles = ThermalMonitorHandles()
+    internal val backgroundCacheProducer = BackgroundCacheProducer(
+        appContext = appContext,
+        mainHandler = mainHandler,
+        stateLock = stateLock,
+        sessionCache = sessionCache,
+        warmupCoord = warmupCoord,
+        prebufferNpuHandoff = prebufferNpuHandoff,
+        streamDrainTracker = streamDrainTracker,
+        admitLocked = {
+            when {
+                destroyed.get() -> "DESTROYED"
+                reloadDrainGate.isDraining() -> "ENGINE_RELOADING"
+                !thermalGate.canStartPrebuffer() -> "THERMAL_CRITICAL"
+                slotCoord.transitionInProgress ||
+                    slotCoord.launchingBufferedNext ||
+                    slotCoord.pendingStreamingHandoff != null ||
+                    slotCoord.rollingSessionId.isNotBlank() ||
+                    slotCoord.activeForegroundHandle?.segment?.rollingSessionId?.isNotBlank() == true ||
+                    slotCoord.bufferedNext?.rollingSessionId?.isNotBlank() == true ||
+                    slotCoord.activePrebufferHandle?.segment?.rollingSessionId?.isNotBlank() == true -> "ROLLING_ACTIVE"
+                foregroundHoldsNpuLocked() -> "NPU_BUSY"
+                else -> null
+            }
+        },
+        onEvent = emitEvent,
+    )
     internal var lastOsThermalStatus: Int = MusicThermalPolicy.STATUS_NONE
     internal var lastBatteryTenthsC: Int = -1
     internal var lastLoggedPrebufferLevel: String = ""
@@ -346,6 +372,24 @@ internal class StereoMusicPlayer(
         slotCoord.buildStateSnapshotLocked()
     }
 
+    internal fun foregroundHoldsNpuLocked(): Boolean {
+        val fg = slotCoord.activeForegroundHandle
+        if (fg != null && !fg.npuReleased && !fg.segment.isEof() && !fg.segment.isError() && !fg.segment.isCancelled()) {
+            return true
+        }
+        val pb = slotCoord.activePrebufferHandle
+        return pb != null && !pb.npuReleased && !pb.segment.isEof() && !pb.segment.isError() && !pb.segment.isCancelled()
+    }
+
+    fun renderToCache(
+        requestJson: String, segmentId: String, presetId: String, seed: Long,
+        lyricId: String? = null, jobId: String? = null, sessionEpoch: Long = 0L,
+    ): BackgroundStartOutcome =
+        backgroundCacheProducer.start(requestJson, segmentId, presetId, seed, lyricId, jobId, sessionEpoch)
+
+    fun cancelBackgroundJob(jobId: String? = null, minSessionEpoch: Long = 0L): Boolean =
+        backgroundCacheProducer.cancel(jobId = jobId, minSessionEpoch = minSessionEpoch, reason = "cancelled")
+
     fun warmup(requestJson: String, presetId: String) = runWarmup(requestJson, presetId)
 
     fun startSegment(
@@ -421,6 +465,7 @@ internal class StereoMusicPlayer(
             slotCoord.resetRollingStateLocked()
         }
         cursorPair?.let { persistCursorAsync(it.first, it.second) }
+        backgroundCacheProducer.cancel(reason = "stopped")
         MusicPlaybackService.stopService(appContext)
         if (emitIdle) pushState(forceServiceSync = true)
     }
@@ -516,7 +561,10 @@ internal class StereoMusicPlayer(
      */
     fun stopAndAwaitStreamsIdle(emitIdle: Boolean = true, timeoutMs: Long = 2_000L): Boolean {
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
-        beginReloadDrain()
+        synchronized(stateLock) {
+            reloadDrainGate.begin()
+            backgroundCacheProducer.cancel(reason = "reloading")
+        }
         try {
             stop(emitIdle = false)
             if (emitIdle) {
@@ -543,7 +591,10 @@ internal class StereoMusicPlayer(
         seconds: Int = 30,
         lyricId: String? = null,
         fullSegment: Boolean = false,
-    ): MusicFavoriteMeta? = runSaveFavoriteWav(title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment)
+        expectedSegmentId: String? = null,
+    ): SaveFavoriteOutcome = runSaveFavoriteWav(
+        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment, expectedSegmentId,
+    )
 
     fun listFavorites(): List<Map<String, Any?>> = favorites.listFavorites().map { it.toMap() }
 
@@ -703,6 +754,7 @@ internal class StereoMusicPlayer(
         }
         // Each producer handle owns and frees its own native stream & cancel token in finally
         // once cancel() unwinds read_pcm_into (zero UAF / double-free).
+        backgroundCacheProducer.destroy()
         MusicMediaHost.unregister(this)
         unregisterThermalMonitor()
         MusicPlaybackService.stopService(appContext)

@@ -229,6 +229,33 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     lyricId: lyricId,
   );
   @override
+  Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
+  musicRenderToCache({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+    String? lyricId,
+    String? jobId,
+    int sessionEpoch = 0,
+  }) => _music.musicRenderToCache(
+    requestJson: requestJson,
+    segmentId: segmentId,
+    presetId: presetId,
+    seed: seed,
+    lyricId: lyricId,
+    jobId: jobId,
+    sessionEpoch: sessionEpoch,
+  );
+  @override
+  Future<({bool ok, String code, bool cancelled})> musicCancelBackgroundJob({
+    String? jobId,
+    int minSessionEpoch = 0,
+  }) => _music.musicCancelBackgroundJob(
+    jobId: jobId,
+    minSessionEpoch: minSessionEpoch,
+  );
+  @override
   Future<({bool ok, String code})> musicCrossfadeToNext({
     bool automatic = false,
   }) => _music.musicCrossfadeToNext(automatic: automatic);
@@ -295,6 +322,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     int seconds = 30,
     String? lyricId,
     bool fullSegment = false,
+    String? expectedSegmentId,
   }) => _music.musicSaveFavoriteWav(
     title: title,
     presetId: presetId,
@@ -304,6 +332,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     seconds: seconds,
     lyricId: lyricId,
     fullSegment: fullSegment,
+    expectedSegmentId: expectedSegmentId,
   );
   @override
   Future<List<MusicFavorite>> musicListFavorites() =>

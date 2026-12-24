@@ -626,6 +626,30 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
+  Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
+  musicRenderToCache({
+    required String requestJson,
+    required String segmentId,
+    required String presetId,
+    required int seed,
+    String? lyricId,
+    String? jobId,
+    int sessionEpoch = 0,
+  }) async => (
+    ok: true,
+    code: 'OK',
+    jobId: jobId ?? 'fake_job_1',
+    segmentId: segmentId,
+    sessionEpoch: sessionEpoch,
+  );
+
+  @override
+  Future<({bool ok, String code, bool cancelled})> musicCancelBackgroundJob({
+    String? jobId,
+    int minSessionEpoch = 0,
+  }) async => (ok: true, code: 'OK', cancelled: false);
+
+  @override
   Future<({bool ok, String code})> musicCrossfadeToNext({
     bool automatic = false,
   }) async {
@@ -762,6 +786,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     int seconds = 30,
     String? lyricId,
     bool fullSegment = false,
+    String? expectedSegmentId,
   }) async {
     musicSaveFavoriteCount++;
     musicSaveFavoriteFullSegments.add(fullSegment);
