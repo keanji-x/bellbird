@@ -15,9 +15,13 @@ import '../features/models/model_guide_info.dart';
 import '../features/tts_reading/reading_setup.dart';
 import '../core/platform/voice_models.dart';
 import '../features/voice_studio/role_api.dart';
+import '../core/platform/bellbird_channels.dart';
 import '../core/platform/tts_platform_channel.dart';
 import '../core/design/morandi_palettes.dart';
 import '../features/tts_reading/excerpt_editor_sheet.dart';
+import '../features/infinity_fm/braun_punch_codec.dart';
+import '../features/infinity_fm/braun_radio_import_sheet.dart';
+import '../features/infinity_fm/braun_radio_share_sheet.dart';
 import '../features/infinity_fm/fm_station_sheets.dart';
 import '../features/infinity_fm/infinity_fm_workspace.dart';
 import '../features/infinity_fm/lyric_stationery_sheet.dart';
@@ -58,6 +62,22 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool _managingRole = false;
   bool _modelsOpenedDuringDeferral = false;
   bool _retryingCrashLoop = false;
+  bool _drainingImportQueue = false;
+  bool _importRecheckRequested = false;
+  bool _pickingPoster = false;
+  final List<
+    ({
+      bool ok,
+      String code,
+      int? tier,
+      int? rotationDeg,
+      Map<String, Object?>? payload,
+    })
+  >
+  _localPosterImportQueue = [];
+  static const MethodChannel _incomingChannel = MethodChannel(
+    BellbirdChannels.tts,
+  );
 
   @override
   void initState() {
@@ -86,6 +106,20 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     )..start();
     _musicCtrl = MusicRadioController(bridge: _bridge)
       ..addListener(_onControllerChanged);
+    _incomingChannel.setMethodCallHandler(_handleNativeCall);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_drainPendingImportedPosters());
+    });
+  }
+
+  Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (!mounted) return null;
+    if (call.method == 'musicPosterImported') {
+      unawaited(_drainPendingImportedPosters());
+    } else if (call.method == 'musicPosterImportBusy') {
+      _showSnack(AppStrings.of(context).radioImportQueueBusySnack);
+    }
+    return null;
   }
 
   AppLanguageController get _effectiveLanguageController {
@@ -178,6 +212,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   @override
   void dispose() {
+    _localPosterImportQueue.clear();
+    _incomingChannel.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     ModelCatalog.activeNotifier.removeListener(_onCatalogChanged);
     _languageController?.removeListener(_onLanguageChanged);
@@ -211,6 +247,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       unawaited(_ctrl.refreshAppLanguage());
       unawaited(_ctrl.refreshSystemTtsStatus());
       unawaited(_modelStore.syncActiveTransfer());
+      unawaited(_drainPendingImportedPosters());
     } else if (state == AppLifecycleState.paused && _ctrl.phase.active) {
       unawaited(_ctrl.stopPreview());
     }
@@ -219,7 +256,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void _showSnack(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
+      ..clearSnackBars()
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
@@ -474,6 +511,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             ),
         onProbeRenderMode: (mode, draftTune) =>
             _musicCtrl.probeRenderMode(mode, baseTune: draftTune),
+        onImportPoster: () => unawaited(_pickAndImportPoster()),
+        onShareStation: (st) => unawaited(_shareStationPoster(st)),
       ),
     );
     if (!mounted || nextTune == null) return;
@@ -501,6 +540,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       allStations: _musicCtrl.stations,
       existingStation: st,
       hasBuiltInOverride: _musicCtrl.studio.hasBuiltInOverride(st.id),
+      onShareStation: () => unawaited(_shareStationPoster(st)),
       languageController: _effectiveLanguageController,
     );
     if (!mounted || res == null) return;
@@ -562,6 +602,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
       },
       onDeleteFavorite: _musicCtrl.deleteFavorite,
+      onShareFavorite: (fav) => unawaited(_shareFavoritePoster(fav)),
+      onImportPoster: () => unawaited(_pickAndImportPoster()),
       onPlayCachedTrack: (id) => unawaited(_musicCtrl.playCachedTrack(id)),
       onPromoteCachedToFavorite: _musicCtrl.promoteCachedToFavorite,
       onSelectLyric: (draft) {
@@ -615,6 +657,313 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   Future<void> _saveCurrentRadioClip() async {
     final s = AppStrings.of(context);
     await _musicCtrl.saveCurrentClip(title: _musicCtrl.station.displayName(s));
+  }
+
+  Future<void> _shareCurrentRadioPoster() async {
+    if (!mounted) return;
+    final s = AppStrings.of(context);
+    final favId = _musicCtrl.playingFavoriteId;
+    if (favId != null && favId.isNotEmpty) {
+      final fav = _musicCtrl.favorites.where((f) => f.id == favId).firstOrNull;
+      if (fav == null) {
+        _showSnack(s.radioShareFailedSnack);
+        return;
+      }
+      await _shareFavoritePoster(fav);
+      return;
+    }
+    final cachedId = _musicCtrl.playingCachedId;
+    if (cachedId != null && cachedId.isNotEmpty) {
+      final cached = _musicCtrl.recentTracks
+          .where((t) => t.id == cachedId)
+          .firstOrNull;
+      final cachedStation = cached != null
+          ? _musicCtrl.stations
+                .where((st) => st.id == cached.presetId)
+                .firstOrNull
+          : null;
+      final cachedLyric = cached?.lyricId != null
+          ? _musicCtrl.lyricsNotebook
+                .where((d) => d.id == cached!.lyricId)
+                .firstOrNull
+          : null;
+      final payload = buildPunchPayloadForCachedTrack(
+        cached,
+        station: cachedStation,
+        stationDisplayName: cachedStation?.displayName(s) ?? '',
+        lyric: cachedLyric,
+        fallbackTitle: s.radioPresetName(''),
+      );
+      await showBraunRadioShareSheet(
+        context: context,
+        palette: cachedStation?.palette ?? FmStation.defaultStations.first.palette,
+        payload: payload,
+        bridge: _bridge,
+        isCustomStation: false,
+        wavKind: 'cached',
+        wavId: cachedId,
+        languageController: _effectiveLanguageController,
+      );
+      return;
+    }
+    final station = _musicCtrl.station;
+    final tune = _musicCtrl.tune;
+      final payload = buildPunchPayloadForStation(
+        station,
+        displayName: station.displayName(s),
+        seed: _musicCtrl.currentSeed,
+        captionOverride: tune.effectiveCaption,
+        bpmOverride: tune.effectiveBpm,
+        lyricsOverride: tune.effectiveLyrics,
+        isRolling: tune.rollingContinuation,
+        // Preserve valid seed == 0 whenever an active track segment exists.
+        isTrack: _musicCtrl.segmentId.isNotEmpty || _musicCtrl.currentSeed > 0,
+        usesBuiltinCaption: !tune.hasCustomCaption,
+      );
+    await showBraunRadioShareSheet(
+      context: context,
+      palette: station.palette,
+      payload: payload,
+      bridge: _bridge,
+      isCustomStation: !station.isBuiltIn,
+      languageController: _effectiveLanguageController,
+    );
+  }
+
+  Future<void> _shareStationPoster(FmStation station) async {
+    if (!mounted) return;
+    final s = AppStrings.of(context);
+    final payload = buildPunchPayloadForStation(
+      station,
+      displayName: station.displayName(s),
+      isTrack: false,
+      usesBuiltinCaption:
+          station.isBuiltIn && !_musicCtrl.studio.hasBuiltInOverride(station.id),
+    );
+    await showBraunRadioShareSheet(
+      context: context,
+      palette: station.palette,
+      payload: payload,
+      bridge: _bridge,
+      isCustomStation: !station.isBuiltIn,
+      languageController: _effectiveLanguageController,
+    );
+  }
+
+  Future<void> _shareFavoritePoster(MusicFavorite fav) async {
+    if (!mounted) return;
+    final s = AppStrings.of(context);
+    final station = _musicCtrl.stations
+        .where((st) => st.id == fav.presetId)
+        .firstOrNull;
+    final lyric = fav.lyricId != null
+        ? _musicCtrl.lyricsNotebook
+              .where((d) => d.id == fav.lyricId)
+              .firstOrNull
+        : null;
+    final payload = buildPunchPayloadForFavorite(
+      fav,
+      station: station,
+      stationDisplayName: station?.displayName(s) ?? '',
+      lyric: lyric,
+      fallbackTitle: fav.formattedDuration,
+    );
+    await showBraunRadioShareSheet(
+      context: context,
+      palette: station?.palette ?? _musicCtrl.palette,
+      payload: payload,
+      bridge: _bridge,
+      isCustomStation: false,
+      wavKind: 'favorite',
+      wavId: fav.id,
+      languageController: _effectiveLanguageController,
+    );
+  }
+
+  Future<void> _pickAndImportPoster() async {
+    if (!mounted || _pickingPoster) return;
+    _pickingPoster = true;
+    try {
+      final res = await _bridge.musicPickAndDecodePoster();
+      if (!mounted) return;
+      if (res.code == 'CANCELLED') {
+        unawaited(_drainPendingImportedPosters());
+        return;
+      }
+      _localPosterImportQueue.add(res);
+      await _drainPendingImportedPosters();
+    } finally {
+      _pickingPoster = false;
+    }
+  }
+
+  Future<void> _drainPendingImportedPosters() async {
+    if (!mounted) return;
+    if (_drainingImportQueue) {
+      _importRecheckRequested = true;
+      return;
+    }
+    // Acquire the single-consumer lock synchronously BEFORE the very first await.
+    _drainingImportQueue = true;
+    try {
+      while (mounted) {
+        _importRecheckRequested = false;
+        ({
+          bool ok,
+          String code,
+          int? tier,
+          int? rotationDeg,
+          Map<String, Object?>? payload,
+        })?
+        next;
+        if (_localPosterImportQueue.isNotEmpty) {
+          next = _localPosterImportQueue.removeAt(0);
+        } else {
+          next = await _bridge.musicConsumePendingImportedPoster();
+        }
+        if (!mounted) break;
+        if (next == null) {
+          if (_importRecheckRequested || _localPosterImportQueue.isNotEmpty) {
+            continue;
+          }
+          break;
+        }
+        await _presentDecodedPosterResult(next);
+      }
+    } finally {
+      _drainingImportQueue = false;
+    }
+  }
+
+  Future<void> _presentDecodedPosterResult(
+    ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload}) res,
+  ) async {
+    if (!mounted || res.code == 'CANCELLED') return;
+    final s = AppStrings.of(context);
+    if (res.code == 'QUEUE_BUSY' || res.code == 'BUSY') {
+      _showSnack(s.radioImportQueueBusySnack);
+      return;
+    }
+    if (!res.ok) {
+      _showSnack(s.radioImportFailedSnack);
+      return;
+    }
+    final payload = parseDecodedPunchPayload(res.payload);
+    if (payload == null) {
+      _showSnack(s.radioImportFailedSnack);
+      return;
+    }
+    await _musicCtrl.loadStudio();
+    if (!mounted) return;
+    final existingStations = _musicCtrl.stations;
+    final builtinStation =
+        (payload.builtinStationIdx >= 0 &&
+            payload.builtinStationIdx <= BraunPunchCodec.maxBuiltinStationIdx)
+        ? FmStation.defaultStations[payload.builtinStationIdx]
+        : null;
+    final reuseBuiltin =
+        builtinStation != null &&
+        payload.usesBuiltinCaption &&
+        payload.caption.isEmpty;
+    final resolved = reuseBuiltin
+        ? (frequencyMhz: builtinStation.frequencyMhz, relocated: false)
+        : resolveFreeFrequencyMhz(payload.frequencyMhz, existingStations);
+    final action = await showBraunRadioImportSheet(
+      context: context,
+      payload: payload,
+      tierId: res.tier ?? 0,
+      resolvedFrequencyMhz: resolved.frequencyMhz,
+      frequencyRelocated: resolved.relocated,
+      languageController: _effectiveLanguageController,
+    );
+    if (!mounted || action == null) return;
+
+    final displayTitle = payload.title.isNotEmpty
+        ? payload.title
+        : (payload.stationName.isNotEmpty
+              ? payload.stationName
+              : (builtinStation?.displayName(s) ??
+                    'FM ${resolved.frequencyMhz.toStringAsFixed(1)}'));
+    final effectiveCaption = payload.caption.isNotEmpty
+        ? payload.caption
+        : (builtinStation?.caption ?? _musicCtrl.station.caption);
+
+    String targetStationId = _musicCtrl.station.id;
+    FmStation? targetStation;
+    if (reuseBuiltin) {
+      targetStationId = builtinStation.id;
+      targetStation = builtinStation;
+    } else {
+      // Always pass select: false so importAndPlay performs exactly ONE unified start with payload.seed.
+      final created = await _musicCtrl.createCustomStation(
+        frequencyMhz: resolved.frequencyMhz,
+        name: (payload.stationName.isNotEmpty
+                ? payload.stationName
+                : displayTitle)
+            .characters
+            .take(12)
+            .toString(),
+        caption: effectiveCaption,
+        bpm: payload.bpm,
+        paletteIndex: payload.paletteIndex,
+        keyscale: builtinStation?.keyscale ?? _musicCtrl.station.keyscale,
+        timesignature:
+            builtinStation?.timesignature ??
+            _musicCtrl.station.timesignature,
+        select: false,
+      );
+      if (!mounted) return;
+      if (created == null) {
+        _showSnack(s.radioStudioSaveFailed);
+        return;
+      }
+      targetStationId = created.id;
+      targetStation = created;
+    }
+
+    String? savedLyricId;
+    var lyricSaveFailed = false;
+    if (payload.lyrics.isNotEmpty) {
+      final draft = await _musicCtrl.saveLyricDraft(
+        title: displayTitle,
+        rawLyrics: payload.lyrics,
+      );
+      if (!mounted) return;
+      savedLyricId = draft?.id;
+      lyricSaveFailed = draft == null;
+    }
+
+    if (action == BraunPosterImportAction.saveOnly) {
+      if (reuseBuiltin && lyricSaveFailed) {
+        _showSnack(s.radioStudioSaveFailed);
+      } else if (lyricSaveFailed) {
+        _showSnack(s.radioImportStationSavedLyricsFailedSnack);
+      } else {
+        _showSnack(s.radioImportSavedSnack);
+      }
+      return;
+    }
+
+    if (lyricSaveFailed) {
+      _showSnack(s.radioImportStationSavedLyricsFailedSnack);
+    }
+
+    final nextTune = MusicTuneConfig(
+      presetId: targetStationId,
+      stationSnapshot: targetStation,
+      customCaption: reuseBuiltin ? '' : effectiveCaption,
+      customLyrics: payload.lyrics,
+      activeLyricId: savedLyricId,
+      bpm: payload.bpm,
+      rollingContinuation: payload.isRolling,
+      renderMode: _musicCtrl.tune.renderMode,
+    );
+    await _musicCtrl.applyTune(
+      nextTune,
+      startImmediately: true,
+      // Honor explicit track seeds including valid seed == 0; pure station cards allocate fresh seed.
+      seedOverride: payload.isTrack ? (payload.seed & 0xFFFFFFFF) : null,
+    );
   }
 
   void _openExcerptSheet() {
@@ -745,6 +1094,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         onOpenLibrary: _openRadioLibrarySheet,
         onOpenBandDirectory: _openFmBandDirectory,
         onSaveFavorite: () => unawaited(_saveCurrentRadioClip()),
+        onSharePoster: () => unawaited(_shareCurrentRadioPoster()),
       );
     }
     return TtsReadingWorkspace(
@@ -1054,6 +1404,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       amplitude: header.amplitude,
       onSelect: header.onSelect,
       onCreate: header.onCreate,
+      onShare: header.onShare,
       onSettings: _openSettings,
     );
   }

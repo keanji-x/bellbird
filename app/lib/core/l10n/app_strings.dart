@@ -793,4 +793,52 @@ class AppStrings {
   String radioUpNextPreparingStage(String stage) => _l10n.radioUpNextPreparingStage(stage);
   String get radioUpNextReadyTap => _l10n.radioUpNextReadyTap;
   String radioRollingUpNextReadyTap(int bufferedSecs) => _l10n.radioRollingUpNextReadyTap(bufferedSecs);
+  String get radioSharePosterTooltip => _l10n.radioSharePosterTooltip;
+  String get radioImportPosterTooltip => _l10n.radioImportPosterTooltip;
+  String get radioShareTrackTitle => _l10n.radioShareTrackTitle;
+  String get radioShareStationTitle => _l10n.radioShareStationTitle;
+  String get radioShareCloseAction => _l10n.radioShareCloseAction;
+  String get radioShareActionPoster => _l10n.radioShareActionPoster;
+  String get radioShareActionSaveGallery => _l10n.radioShareActionSaveGallery;
+  String get radioShareActionWav => _l10n.radioShareActionWav;
+  String get radioShareDecoderHint => _l10n.radioShareDecoderHint;
+  String get radioShareOverCapacityTitle => _l10n.radioShareOverCapacityTitle;
+  String radioShareOverCapacityDetail(int requiredBytes, int maxBytes) =>
+      _l10n.radioShareOverCapacityDetail(requiredBytes, maxBytes);
+  String get radioShareFieldTooLongTitle => _l10n.radioShareFieldTooLongTitle;
+  String radioShareFieldTooLongDetail(
+    String fieldName,
+    int actualChars,
+    int maxChars,
+  ) => _l10n.radioShareFieldTooLongDetail(fieldName, actualChars, maxChars);
+  String get radioShareFieldTitle => _l10n.radioShareFieldTitle;
+  String get radioShareFieldStationName => _l10n.radioShareFieldStationName;
+  String get radioShareFieldCaption => _l10n.radioShareFieldCaption;
+  String get radioShareFieldLyrics => _l10n.radioShareFieldLyrics;
+  String get radioShareWithoutLyricsAction => _l10n.radioShareWithoutLyricsAction;
+  String get radioShareRestoreLyricsAction => _l10n.radioShareRestoreLyricsAction;
+  String get radioShareSavedGallerySnack => _l10n.radioShareSavedGallerySnack;
+  String get radioShareSavedFallbackSnack => _l10n.radioShareSavedFallbackSnack;
+  String get radioShareFailedSnack => _l10n.radioShareFailedSnack;
+  String get radioShareWavFailedSnack => _l10n.radioShareWavFailedSnack;
+  String get radioImportDecodingHint => _l10n.radioImportDecodingHint;
+  String get radioImportFailedSnack => _l10n.radioImportFailedSnack;
+  String get radioImportQueueBusySnack => _l10n.radioImportQueueBusySnack;
+  String get radioImportConfirmTitle => _l10n.radioImportConfirmTitle;
+  String radioImportFreqAvailable(String freq) => _l10n.radioImportFreqAvailable(freq);
+  String radioImportFreqRelocated(String origFreq, String nextFreq) =>
+      _l10n.radioImportFreqRelocated(origFreq, nextFreq);
+  String get radioImportPlayNowAction => _l10n.radioImportPlayNowAction;
+  String get radioImportSaveOnlyAction => _l10n.radioImportSaveOnlyAction;
+  String get radioImportSavedSnack => _l10n.radioImportSavedSnack;
+  String get radioImportStationSavedLyricsFailedSnack =>
+      _l10n.radioImportStationSavedLyricsFailedSnack;
+  String get radioImportLyricsLabel => _l10n.radioImportLyricsLabel;
+  String get radioImportNoLyricsHint => _l10n.radioImportNoLyricsHint;
+  String radioImportTierBadge(int tier, int cols, int rows) =>
+      _l10n.radioImportTierBadge(tier, cols, rows);
+  String get radioPosterScanCaption => _l10n.radioPosterScanCaption;
+  String get radioPosterScanStationCaption => _l10n.radioPosterScanStationCaption;
+  String get radioPosterRollingBadge => _l10n.radioPosterRollingBadge;
+  String get radioPosterOnAirBadge => _l10n.radioPosterOnAirBadge;
 }

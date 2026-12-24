@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/design/morandi_palettes.dart';
+import '../../core/design/player_symbol.dart';
 import '../../core/design/sheet_container.dart';
 import '../../core/l10n/app_strings.dart';
 import 'braun_tactile_controls.dart';
@@ -24,6 +25,8 @@ class RadioComposerHooks {
     this.onDeleteCustomStation,
     this.onSaveLyricDraft,
     this.onProbeRenderMode,
+    this.onImportPoster,
+    this.onShareStation,
   });
 
   final List<FmStation> stations;
@@ -47,6 +50,8 @@ class RadioComposerHooks {
   })? onSaveLyricDraft;
   final Future<void> Function(MusicRenderMode mode, MusicTuneConfig draftTune)?
   onProbeRenderMode;
+  final VoidCallback? onImportPoster;
+  final ValueChanged<FmStation>? onShareStation;
 }
 
 /// Braun functionalist Composer drawer (`创作台`).
@@ -193,6 +198,9 @@ class _RadioComposerSheetContentState
       initialCaption: _captionCtrl.text.trim().isNotEmpty ? _captionCtrl.text.trim() : active.caption,
       initialBpm: (_bpm ?? active.bpm).clamp(60, 160),
       initialPaletteIndex: active.paletteIndex,
+      onShareStation: existing != null && widget.hooks.onShareStation != null
+          ? () => widget.hooks.onShareStation!(existing)
+          : null,
       languageController: widget.languageController,
     );
     if (!mounted || res == null) return;
@@ -348,13 +356,35 @@ class _RadioComposerSheetContentState
         key: const Key('radio_tune_sheet'),
         tint: pal.surfaceFlat,
         title: s.radioComposerTitle,
-        action: TextButton(
-          key: const Key('radio_tune_apply_btn'),
-          onPressed: _apply,
-          child: Text(
-            s.radioComposerGenerate,
-            style: TextStyle(color: pal.accent, fontSize: 15, fontWeight: FontWeight.w600),
-          ),
+        action: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (widget.hooks.onImportPoster != null)
+              IconButton(
+                key: const Key('radio_tune_import_poster_btn'),
+                tooltip: s.radioImportPosterTooltip,
+                onPressed: () {
+                  HapticFeedback.selectionClick();
+                  Navigator.of(context).pop();
+                  widget.hooks.onImportPoster?.call();
+                },
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+                icon: PlayerIcon(
+                  PlayerSymbol.importPoster,
+                  size: 19,
+                  color: sheetInk.withValues(alpha: 0.88),
+                ),
+              ),
+            TextButton(
+              key: const Key('radio_tune_apply_btn'),
+              onPressed: _apply,
+              child: Text(
+                s.radioComposerGenerate,
+                style: TextStyle(color: pal.accent, fontSize: 15, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
         ),
         child: Material(
           type: MaterialType.transparency,

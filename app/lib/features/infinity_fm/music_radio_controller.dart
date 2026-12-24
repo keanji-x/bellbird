@@ -116,6 +116,7 @@ class MusicRadioController extends ChangeNotifier {
   String _segmentId = '';
   int _currentSeed = 0;
   int _nextSeed;
+  final List<int> _pinnedSeedsToSkip = [];
   int _lastObservedPosMs = 0;
   int _listenedMs = 0;
   String? _playingFavoriteId;
@@ -1375,6 +1376,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> applyTune(
     MusicTuneConfig nextTune, {
     bool startImmediately = false,
+    int? seedOverride,
   }) async {
     if (_disposed) return;
     _clearBenchmarkTracking();
@@ -1418,7 +1420,11 @@ class MusicRadioController extends ChangeNotifier {
     }
     if (shouldStart) {
       _cancelWarmupDebounce();
-      await _startNewSegment(gen, continueRolling: false);
+      await _startNewSegment(
+        gen,
+        continueRolling: false,
+        seedOverride: seedOverride,
+      );
     } else {
       _scheduleWarmup();
       _notify();
@@ -1676,14 +1682,39 @@ class MusicRadioController extends ChangeNotifier {
     _rollingSegmentCount = (_rollingSegmentCount <= 0 ? 1 : _rollingSegmentCount) + 1;
   }
 
+  /// Allocates the next generation seed, honoring explicit [preferredSeed]
+  /// values (including valid `0`) and advancing [_nextSeed] / skipping pinned
+  /// seeds so subsequent `skipNext()` or prebuffer calls never duplicate them.
+  int _allocateSeed({int? preferredSeed}) {
+    if (preferredSeed != null) {
+      final chosen = preferredSeed & 0xFFFFFFFF;
+      _pinnedSeedsToSkip.remove(chosen);
+      _pinnedSeedsToSkip.add(chosen);
+      if (_pinnedSeedsToSkip.length > 64) {
+        _pinnedSeedsToSkip.removeAt(0);
+      }
+      if ((_nextSeed & 0xFFFFFFFF) == chosen) {
+        _nextSeed = (chosen + 1) & 0xFFFFFFFF;
+      }
+      return chosen;
+    }
+    while (_pinnedSeedsToSkip.contains(_nextSeed & 0xFFFFFFFF)) {
+      _nextSeed = (_nextSeed + 1) & 0xFFFFFFFF;
+    }
+    final allocated = _nextSeed & 0xFFFFFFFF;
+    _nextSeed = (allocated + 1) & 0xFFFFFFFF;
+    return allocated;
+  }
+
   Future<void> _startNewSegment(
     int gen, {
     bool continueRolling = false,
     double? durationSecsOverride,
     bool isProbe = false,
+    int? seedOverride,
   }) async {
     if (_disposed || gen != _opGen) return;
-    final seed = _nextSeed++;
+    final seed = _allocateSeed(preferredSeed: seedOverride);
     final segId = generateSecureStudioId(isProbe ? 'probe_' : 'seg_');
     final continuingSameSession =
         !isProbe &&
@@ -2469,7 +2500,7 @@ class MusicRadioController extends ChangeNotifier {
   void _triggerPrebuffer(String forSegmentId) {
     if (!allowAutoPrebuffer) return;
     final myOpGen = _opGen;
-    final nextSeed = _nextSeed++;
+    final nextSeed = _allocateSeed();
     final nextSegId = generateSecureStudioId('seg_');
     final myPrebufGen = _prebuffer.beginPrebuffer(
       forSegmentId: forSegmentId,

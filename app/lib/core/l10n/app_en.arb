@@ -757,5 +757,74 @@
         "type": "int"
       }
     }
-  }
+  },
+  "radioSharePosterTooltip": "Share radio poster",
+  "radioImportPosterTooltip": "Import radio poster",
+  "radioShareTrackTitle": "Send a Portable Radio",
+  "radioShareStationTitle": "Share Custom Radio",
+  "radioShareCloseAction": "Close",
+  "radioShareActionPoster": "Share poster",
+  "radioShareActionSaveGallery": "Save to gallery",
+  "radioShareActionWav": "Share .wav",
+  "radioShareDecoderHint": "Recipients can open this image in Bellbird to replay the exact recipe offline on NPU.",
+  "radioShareOverCapacityTitle": "Lyrics exceed the perforated grille capacity",
+  "radioShareOverCapacityDetail": "Compressed payload needs {requiredBytes} B (limit {maxBytes} B at T2 88×40). No dots are shrunk and nothing is silently truncated.",
+  "@radioShareOverCapacityDetail": {
+    "placeholders": {
+      "requiredBytes": { "type": "int" },
+      "maxBytes": { "type": "int" }
+    }
+  },
+  "radioShareFieldTooLongTitle": "Field exceeds character limit",
+  "radioShareFieldTooLongDetail": "{fieldName} has {actualChars} characters (limit {maxChars}). Shorten it and try again — nothing is silently truncated.",
+  "@radioShareFieldTooLongDetail": {
+    "placeholders": {
+      "fieldName": { "type": "String" },
+      "actualChars": { "type": "int" },
+      "maxChars": { "type": "int" }
+    }
+  },
+  "radioShareFieldTitle": "Title",
+  "radioShareFieldStationName": "Station name",
+  "radioShareFieldCaption": "Description",
+  "radioShareFieldLyrics": "Lyrics",
+  "radioShareWithoutLyricsAction": "Share station recipe without lyrics",
+  "radioShareRestoreLyricsAction": "Include lyrics",
+  "radioShareSavedGallerySnack": "Radio poster saved to Pictures/Bellbird",
+  "radioShareSavedFallbackSnack": "Opened share sheet to save poster",
+  "radioShareFailedSnack": "Could not export radio poster",
+  "radioShareWavFailedSnack": "Could not share .wav clip",
+  "radioImportDecodingHint": "Reading perforated grille…",
+  "radioImportFailedSnack": "No valid Bellbird radio grille found in that image",
+  "radioImportQueueBusySnack": "Import queue is busy — please try again in a moment",
+  "radioImportConfirmTitle": "Punch Recipe Decoded",
+  "radioImportFreqAvailable": "FM {freq} · Ready to save",
+  "@radioImportFreqAvailable": {
+    "placeholders": { "freq": { "type": "String" } }
+  },
+  "radioImportFreqRelocated": "FM {origFreq} busy · Auto-placed at FM {nextFreq}",
+  "@radioImportFreqRelocated": {
+    "placeholders": {
+      "origFreq": { "type": "String" },
+      "nextFreq": { "type": "String" }
+    }
+  },
+  "radioImportPlayNowAction": "Import & regenerate on NPU",
+  "radioImportSaveOnlyAction": "Save station & lyrics only",
+  "radioImportSavedSnack": "Imported into your radio dial and lyric notebook",
+  "radioImportStationSavedLyricsFailedSnack": "Station imported, but lyrics could not be saved (notebook full or write failed)",
+  "radioImportLyricsLabel": "Lyrics",
+  "radioImportNoLyricsHint": "Instrumental station recipe",
+  "radioImportTierBadge": "T{tier} · {cols}×{rows} · RS-ECC",
+  "@radioImportTierBadge": {
+    "placeholders": {
+      "tier": { "type": "int" },
+      "cols": { "type": "int" },
+      "rows": { "type": "int" }
+    }
+  },
+  "radioPosterScanCaption": "OFFLINE NPU · SCAN TO REPLAY",
+  "radioPosterScanStationCaption": "PUNCH MATRIX · RS-ECC",
+  "radioPosterRollingBadge": "∞ ROLLING",
+  "radioPosterOnAirBadge": "ON AIR"
 }

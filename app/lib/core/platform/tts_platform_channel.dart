@@ -290,6 +290,28 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<bool> musicSaveStudioJson(String json) =>
       _music.musicSaveStudioJson(json);
+  @override
+  Future<({bool ok, String code})> musicSharePosterPng(
+    Uint8List pngBytes, {
+    String fileNameHint = 'bellbird_radio',
+  }) => _music.musicSharePosterPng(pngBytes, fileNameHint: fileNameHint);
+  @override
+  Future<({bool ok, String code})> musicSavePosterToGallery(
+    Uint8List pngBytes, {
+    String displayName = 'bellbird_radio',
+  }) => _music.musicSavePosterToGallery(pngBytes, displayName: displayName);
+  @override
+  Future<({bool ok, String code})> musicShareTrackWav({
+    required String kind,
+    required String id,
+    required String displayTitle,
+  }) => _music.musicShareTrackWav(kind: kind, id: id, displayTitle: displayTitle);
+  @override
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
+  musicPickAndDecodePoster() => _music.musicPickAndDecodePoster();
+  @override
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
+  musicConsumePendingImportedPoster() => _music.musicConsumePendingImportedPoster();
 
   // --- DiagnosticsBridgeApi ---
   @override

@@ -1672,4 +1672,147 @@ class AppLocalizationsEn extends AppLocalizations {
   String radioRollingUpNextReadyTap(int bufferedSecs) {
     return 'Next segment ready +${bufferedSecs}s · Tap ›';
   }
+
+  @override
+  String get radioSharePosterTooltip => 'Share radio poster';
+
+  @override
+  String get radioImportPosterTooltip => 'Import radio poster';
+
+  @override
+  String get radioShareTrackTitle => 'Send a Portable Radio';
+
+  @override
+  String get radioShareStationTitle => 'Share Custom Radio';
+
+  @override
+  String get radioShareCloseAction => 'Close';
+
+  @override
+  String get radioShareActionPoster => 'Share poster';
+
+  @override
+  String get radioShareActionSaveGallery => 'Save to gallery';
+
+  @override
+  String get radioShareActionWav => 'Share .wav';
+
+  @override
+  String get radioShareDecoderHint =>
+      'Recipients can open this image in Bellbird to replay the exact recipe offline on NPU.';
+
+  @override
+  String get radioShareOverCapacityTitle =>
+      'Lyrics exceed the perforated grille capacity';
+
+  @override
+  String radioShareOverCapacityDetail(int requiredBytes, int maxBytes) {
+    return 'Compressed payload needs $requiredBytes B (limit $maxBytes B at T2 88×40). No dots are shrunk and nothing is silently truncated.';
+  }
+
+  @override
+  String get radioShareFieldTooLongTitle => 'Field exceeds character limit';
+
+  @override
+  String radioShareFieldTooLongDetail(
+    String fieldName,
+    int actualChars,
+    int maxChars,
+  ) {
+    return '$fieldName has $actualChars characters (limit $maxChars). Shorten it and try again — nothing is silently truncated.';
+  }
+
+  @override
+  String get radioShareFieldTitle => 'Title';
+
+  @override
+  String get radioShareFieldStationName => 'Station name';
+
+  @override
+  String get radioShareFieldCaption => 'Description';
+
+  @override
+  String get radioShareFieldLyrics => 'Lyrics';
+
+  @override
+  String get radioShareWithoutLyricsAction =>
+      'Share station recipe without lyrics';
+
+  @override
+  String get radioShareRestoreLyricsAction => 'Include lyrics';
+
+  @override
+  String get radioShareSavedGallerySnack =>
+      'Radio poster saved to Pictures/Bellbird';
+
+  @override
+  String get radioShareSavedFallbackSnack =>
+      'Opened share sheet to save poster';
+
+  @override
+  String get radioShareFailedSnack => 'Could not export radio poster';
+
+  @override
+  String get radioShareWavFailedSnack => 'Could not share .wav clip';
+
+  @override
+  String get radioImportDecodingHint => 'Reading perforated grille…';
+
+  @override
+  String get radioImportFailedSnack =>
+      'No valid Bellbird radio grille found in that image';
+
+  @override
+  String get radioImportQueueBusySnack =>
+      'Import queue is busy — please try again in a moment';
+
+  @override
+  String get radioImportConfirmTitle => 'Punch Recipe Decoded';
+
+  @override
+  String radioImportFreqAvailable(String freq) {
+    return 'FM $freq · Ready to save';
+  }
+
+  @override
+  String radioImportFreqRelocated(String origFreq, String nextFreq) {
+    return 'FM $origFreq busy · Auto-placed at FM $nextFreq';
+  }
+
+  @override
+  String get radioImportPlayNowAction => 'Import & regenerate on NPU';
+
+  @override
+  String get radioImportSaveOnlyAction => 'Save station & lyrics only';
+
+  @override
+  String get radioImportSavedSnack =>
+      'Imported into your radio dial and lyric notebook';
+
+  @override
+  String get radioImportStationSavedLyricsFailedSnack =>
+      'Station imported, but lyrics could not be saved (notebook full or write failed)';
+
+  @override
+  String get radioImportLyricsLabel => 'Lyrics';
+
+  @override
+  String get radioImportNoLyricsHint => 'Instrumental station recipe';
+
+  @override
+  String radioImportTierBadge(int tier, int cols, int rows) {
+    return 'T$tier · $cols×$rows · RS-ECC';
+  }
+
+  @override
+  String get radioPosterScanCaption => 'OFFLINE NPU · SCAN TO REPLAY';
+
+  @override
+  String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
+
+  @override
+  String get radioPosterRollingBadge => '∞ ROLLING';
+
+  @override
+  String get radioPosterOnAirBadge => 'ON AIR';
 }

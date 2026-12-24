@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/design/morandi_palettes.dart';
+import '../../core/design/player_symbol.dart';
 import '../../core/design/sheet_container.dart';
 import '../../core/l10n/app_strings.dart';
 import 'braun_tactile_controls.dart';
@@ -191,6 +192,7 @@ Future<FmStationEditorResult?> showFmStationEditorSheet({
   String initialCaption = '',
   int initialBpm = 92,
   int initialPaletteIndex = 1,
+  VoidCallback? onShareStation,
   AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<FmStationEditorResult>(
@@ -207,6 +209,7 @@ Future<FmStationEditorResult?> showFmStationEditorSheet({
         initialCaption: initialCaption,
         initialBpm: initialBpm,
         initialPaletteIndex: initialPaletteIndex,
+        onShareStation: onShareStation,
       );
       return languageController == null
           ? sheet
@@ -224,6 +227,7 @@ class _FmStationEditorContent extends StatefulWidget {
     required this.initialCaption,
     required this.initialBpm,
     required this.initialPaletteIndex,
+    this.onShareStation,
   });
 
   final List<FmStation> allStations;
@@ -233,6 +237,7 @@ class _FmStationEditorContent extends StatefulWidget {
   final String initialCaption;
   final int initialBpm;
   final int initialPaletteIndex;
+  final VoidCallback? onShareStation;
 
   @override
   State<_FmStationEditorContent> createState() => _FmStationEditorContentState();
@@ -324,17 +329,35 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
         key: const Key('fm_station_editor_sheet'),
         tint: pal.surfaceFlat,
         title: _isCreate ? s.radioStationCreateTitle : s.radioStationEditTitle,
-        action: TextButton(
-          key: const Key('fm_station_commit_btn'),
-          onPressed: canCommit ? () => _commit(s) : null,
-          child: Text(
-            _isCreate ? s.radioStationCommitAction : s.radioStationSaveAction,
-            style: TextStyle(
-              color: canCommit ? pal.accent : sheetMuted.withValues(alpha: 0.45),
-              fontSize: 14.5,
-              fontWeight: FontWeight.w600,
+        action: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!_isCreate && widget.onShareStation != null)
+              IconButton(
+                key: const Key('fm_station_share_btn'),
+                tooltip: s.radioSharePosterTooltip,
+                onPressed: widget.onShareStation,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+                icon: PlayerIcon(
+                  PlayerSymbol.share,
+                  size: 19,
+                  color: sheetInk.withValues(alpha: 0.88),
+                ),
+              ),
+            TextButton(
+              key: const Key('fm_station_commit_btn'),
+              onPressed: canCommit ? () => _commit(s) : null,
+              child: Text(
+                _isCreate ? s.radioStationCommitAction : s.radioStationSaveAction,
+                style: TextStyle(
+                  color: canCommit ? pal.accent : sheetMuted.withValues(alpha: 0.45),
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
             ),
-          ),
+          ],
         ),
         child: Material(
           type: MaterialType.transparency,

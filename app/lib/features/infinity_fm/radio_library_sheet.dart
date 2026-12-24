@@ -30,6 +30,8 @@ Future<void> showRadioStationLibrarySheet({
   MusicPlaybackState Function()? livePlaybackState,
   required ValueChanged<String> onPlayFavorite,
   required Future<bool> Function(String id) onDeleteFavorite,
+  ValueChanged<MusicFavorite>? onShareFavorite,
+  VoidCallback? onImportPoster,
   ValueChanged<String>? onPlayCachedTrack,
   Future<bool> Function(String id)? onPromoteCachedToFavorite,
   required ValueChanged<LyricDraft> onSelectLyric,
@@ -66,6 +68,8 @@ Future<void> showRadioStationLibrarySheet({
         initialLyricFilterId: initialLyricFilterId,
         onPlayFavorite: onPlayFavorite,
         onDeleteFavorite: onDeleteFavorite,
+        onShareFavorite: onShareFavorite,
+        onImportPoster: onImportPoster,
         onPlayCachedTrack: onPlayCachedTrack,
         onPromoteCachedToFavorite: onPromoteCachedToFavorite,
         onSelectLyric: (d) {
@@ -112,6 +116,8 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     required this.initialLyricFilterId,
     required this.onPlayFavorite,
     required this.onDeleteFavorite,
+    this.onShareFavorite,
+    this.onImportPoster,
     this.onPlayCachedTrack,
     this.onPromoteCachedToFavorite,
     required this.onSelectLyric,
@@ -139,6 +145,8 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final String? initialLyricFilterId;
   final ValueChanged<String> onPlayFavorite;
   final Future<bool> Function(String id) onDeleteFavorite;
+  final ValueChanged<MusicFavorite>? onShareFavorite;
+  final VoidCallback? onImportPoster;
   final ValueChanged<String>? onPlayCachedTrack;
   final Future<bool> Function(String id)? onPromoteCachedToFavorite;
   final ValueChanged<LyricDraft> onSelectLyric;
@@ -295,7 +303,22 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               constraints: const BoxConstraints.tightFor(width: 48, height: 48),
               icon: const Icon(Icons.add_rounded, color: sheetInk, size: 22),
             )
-          : Text('48 kHz WAV', style: TextStyle(color: sheetMuted.withValues(alpha: 0.72), fontSize: 11.5, fontFeatures: kTabularNums)),
+          : (_tabIndex == 0 && widget.onImportPoster != null
+                ? IconButton(
+                    key: const Key('radio_library_import_poster_btn'),
+                    tooltip: s.radioImportPosterTooltip,
+                    onPressed: () {
+                      HapticFeedback.selectionClick();
+                      widget.onImportPoster?.call();
+                    },
+                    constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+                    icon: PlayerIcon(
+                      PlayerSymbol.importPoster,
+                      size: 20,
+                      color: sheetInk.withValues(alpha: 0.9),
+                    ),
+                  )
+                : Text('48 kHz WAV', style: TextStyle(color: sheetMuted.withValues(alpha: 0.72), fontSize: 11.5, fontFeatures: kTabularNums))),
       child: Material(
         type: MaterialType.transparency,
         child: Column(
@@ -603,6 +626,21 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             ),
           ),
         ),
+        if (widget.onShareFavorite != null)
+          IconButton(
+            key: Key('radio_fav_share_${fav.id}'),
+            tooltip: s.radioSharePosterTooltip,
+            onPressed: () {
+              HapticFeedback.selectionClick();
+              widget.onShareFavorite!(fav);
+            },
+            constraints: const BoxConstraints.tightFor(width: 44, height: 48),
+            icon: PlayerIcon(
+              PlayerSymbol.share,
+              size: 18,
+              color: sheetMuted.withValues(alpha: 0.85),
+            ),
+          ),
         IconButton(
           key: Key('radio_fav_delete_${fav.id}'),
           tooltip: s.radioDeleteFavoriteTooltip,
