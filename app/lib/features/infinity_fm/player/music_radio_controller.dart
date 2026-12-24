@@ -12,7 +12,9 @@ import '../studio/music_benchmark_tracker.dart';
 import '../studio/music_studio_controller.dart';
 import 'endless_radio_scheduler.dart';
 import 'music_continuation_state.dart';
-import 'music_event_decisions.dart';
+import 'music_early_skip_tracker.dart';
+import 'music_endless_orchestrator.dart';
+import 'music_event_applier.dart';
 import 'music_prebuffer_state.dart';
 import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
@@ -22,6 +24,7 @@ import 'music_resume_ack_gate.dart';
 import 'music_rolling_state.dart';
 import 'music_session_history_state.dart';
 import 'music_session_reattach_tracker.dart';
+import 'music_skip_coordinator.dart';
 import 'music_warmup_scheduler.dart';
 
 /// Pure [ChangeNotifier] driving Infinity FM endless radio playback,
@@ -72,6 +75,46 @@ class MusicRadioController extends ChangeNotifier {
       state: _favoritesState,
       onChanged: _notify,
     );
+    _earlySkip = MusicEarlySkipTracker(
+      recordFeedback: ({required id, required source, required event}) =>
+          bridge.musicRecordTrackFeedback(id: id, source: source, event: event),
+    );
+    _endless = MusicEndlessOrchestrator(
+      bridge: bridge,
+      scheduler: _scheduler,
+      tracker: _tracker,
+      replay: _replay,
+      prebuffer: _prebuffer,
+      snap: _snap,
+      favoritesState: _favoritesState,
+      history: _history,
+      studioController: _studioController,
+      benchmark: _benchmark,
+      nowMs: _nowMs,
+      currentTune: () => _tune,
+      currentOpGen: () => _opGen,
+      bumpOpGen: _bumpOpGen,
+      isDisposed: () => _disposed,
+      onTriggerPrebuffer: (forSegId) =>
+          _prebufferDriver.triggerPrebuffer(forSegId),
+      onEnterLateWait: _enterLatePrebufferWait,
+      onNotify: _notify,
+      onStartNewSegment: (gen, {continueRolling = false}) =>
+          _startNewSegment(gen, continueRolling: continueRolling),
+      onPlayLocalTrack: (candidate, {required resumeRadioAfter}) =>
+          candidate.isFavorite
+          ? playFavorite(
+              candidate.id,
+              resumeRadioAfter: resumeRadioAfter,
+              fallbackToFreshOnFailure: false,
+            )
+          : playCachedTrack(
+              candidate.id,
+              startPositionMs: 0,
+              resumeRadioAfter: resumeRadioAfter,
+              fallbackToFreshOnFailure: false,
+            ),
+    );
     _prebufferDriver = MusicRadioPrebufferDriver(
       bridge: bridge,
       prebuffer: _prebuffer,
@@ -89,7 +132,7 @@ class MusicRadioController extends ChangeNotifier {
       currentPlayTurnId: () => _tracker.playTurnId,
       onReleaseScheduleTurn: _tracker.releaseScheduleTurn,
       onScheduleNextForTurn: (forSegId, {eventPrebufferSegmentId = ''}) =>
-          _scheduleNextForCurrentTurn(
+          _endless.scheduleNextForCurrentTurn(
             forSegId,
             eventPrebufferSegmentId: eventPrebufferSegmentId,
           ),
@@ -99,10 +142,13 @@ class MusicRadioController extends ChangeNotifier {
         unawaited(bridge.musicCrossfadeToNext(automatic: true));
       },
       onCriticalLocalFallback: () {
-        final localSlot = _pickInstantLocalSlot();
+        final localSlot = _endless.pickInstantLocalSlot();
         if (localSlot != null && localSlot.track != null) {
           unawaited(
-            _startLocalRadioSlot(localSlot.track!, resumeRadioAfter: true),
+            _endless.startLocalRadioSlot(
+              localSlot.track!,
+              resumeRadioAfter: true,
+            ),
           );
           return true;
         }
@@ -110,9 +156,66 @@ class MusicRadioController extends ChangeNotifier {
       },
       onRefillReplayIfCritical: () {
         if (!_replay.isBusy) {
-          unawaited(_stageBestReplayIfEligible());
+          unawaited(_endless.stageBestReplayIfEligible());
         }
       },
+    );
+    _skipCoordinator = MusicSkipCoordinator(
+      bridge: bridge,
+      prebuffer: _prebuffer,
+      continuation: _continuation,
+      history: _history,
+      benchmark: _benchmark,
+      rolling: _rolling,
+      snap: _snap,
+      endless: _endless,
+      earlySkip: _earlySkip,
+      currentOpGen: () => _opGen,
+      bumpOpGen: _bumpOpGen,
+      isDisposed: () => _disposed,
+      currentTune: () => _tune,
+      onNotify: _notify,
+      onClearResumeAck: _clearResumeAck,
+      onClearLoadingCachedTrack: () => _loadingCachedTrackOpGen = null,
+      onLoadSessionHistory: loadSessionHistory,
+      onStartNewSegment: (gen, {continueRolling = false}) =>
+          _startNewSegment(gen, continueRolling: continueRolling),
+      onStopInternal: _stopInternal,
+    );
+    _eventApplier = MusicEventApplier(
+      bridge: bridge,
+      prebuffer: _prebuffer,
+      prebufferDriver: _prebufferDriver,
+      remoteActionGate: _remoteActionGate,
+      resumeAckGate: _resumeAckGate,
+      continuation: _continuation,
+      history: _history,
+      reattach: _reattach,
+      snap: _snap,
+      rolling: _rolling,
+      benchmark: _benchmark,
+      favoritesState: _favoritesState,
+      studioController: _studioController,
+      endless: _endless,
+      earlySkip: _earlySkip,
+      skipCoordinator: _skipCoordinator,
+      isDisposed: () => _disposed,
+      isActive: () => _active,
+      currentOpGen: () => _opGen,
+      bumpOpGen: _bumpOpGen,
+      currentTune: () => _tune,
+      isStandardRadioMode: () => _isStandardRadioMode,
+      isRollingRadioSession: () => _isRollingRadioSession,
+      isBenchmarkSegmentActive: () => _isBenchmarkSegmentActive,
+      onNotify: _notify,
+      onClearResumeAck: _clearResumeAck,
+      onResetToIdleSnapshot: _resetToIdleSnapshot,
+      onSyncStationPreset: _syncStationPresetIfMatched,
+      onSyncAuthoritativeRolling: _syncAuthoritativeRolling,
+      onLoadSessionHistory: loadSessionHistory,
+      onStartNewSegment: (gen, {continueRolling = false}) =>
+          _startNewSegment(gen, continueRolling: continueRolling),
+      onStopInternal: _stopInternal,
     );
   }
 
@@ -127,122 +230,14 @@ class MusicRadioController extends ChangeNotifier {
   final EndlessRadioScheduler _scheduler;
   final RadioPlaybackTracker _tracker = RadioPlaybackTracker();
   final ReplaySlotState _replay = ReplaySlotState();
-  String? _lastLocalStartErrorCode;
-  String? _awaitingInitialInstanceSegmentId;
-  int? _pendingSkipOpGen;
-  int? _pendingSkipTurnId;
-  String _pendingSkipTrackId = '';
-  String _pendingSkipTrackSource = 'fresh';
-  int _pendingSkipListenedMs = 0;
-  _PendingEarlySkipFeedback? _pendingEarlySkipFeedback;
-  final Set<int> _settledFeedbackTurnIds = <int>{};
-
-  void _clearPendingSkip() {
-    _pendingSkipOpGen = null;
-    _pendingSkipTurnId = null;
-    _pendingSkipTrackId = '';
-    _pendingSkipTrackSource = 'fresh';
-    _pendingSkipListenedMs = 0;
-  }
-
-  void _clearPendingEarlySkip({int? onlyForTurnId, int? onlyForOpGen}) {
-    final pending = _pendingEarlySkipFeedback;
-    if (pending == null) return;
-    final turnMatches =
-        onlyForTurnId == null || pending.sourcePlayTurnId == onlyForTurnId;
-    final genMatches = onlyForOpGen == null || pending.opGen == onlyForOpGen;
-    if (turnMatches && genMatches) {
-      _pendingEarlySkipFeedback = null;
-    }
-  }
-
-  void _markTurnFeedbackSettled(int turnId) {
-    _settledFeedbackTurnIds.add(turnId);
-    if (_settledFeedbackTurnIds.length > 64) {
-      _settledFeedbackTurnIds.remove(_settledFeedbackTurnIds.first);
-    }
-  }
-
-  void _armPendingEarlySkip({
-    required int sourcePlayTurnId,
-    required String id,
-    required String source,
-    required int listenedMs,
-    required int opGen,
-    String targetSegmentId = '',
-  }) {
-    if (listenedMs < 5000 &&
-        id.isNotEmpty &&
-        !_isBenchmarkSegmentActive &&
-        !_settledFeedbackTurnIds.contains(sourcePlayTurnId)) {
-      _pendingEarlySkipFeedback = _PendingEarlySkipFeedback(
-        sourcePlayTurnId: sourcePlayTurnId,
-        trackId: id,
-        source: source,
-        opGen: opGen,
-        targetSegmentId: targetSegmentId,
-      );
-    }
-  }
-
-  void _confirmPendingEarlySkipHandoff({int? sourcePlayTurnId, int? opGen}) {
-    final pending = _pendingEarlySkipFeedback;
-    if (pending == null) return;
-    if (sourcePlayTurnId != null &&
-        pending.sourcePlayTurnId != sourcePlayTurnId) {
-      return;
-    }
-    if (opGen != null && pending.opGen != opGen) return;
-    pending.handoffConfirmed = true;
-    _trySettlePendingEarlySkip();
-  }
-
-  void _onPendingEarlySkipTargetEvent(MusicPlaybackEvent event) {
-    final pending = _pendingEarlySkipFeedback;
-    if (pending == null) return;
-    if (pending.opGen != _opGen) {
-      _pendingEarlySkipFeedback = null;
-      return;
-    }
-    if (event.segmentId.isEmpty) return;
-    if (event.segmentId != pending.trackId &&
-        pending.targetSegmentId.isNotEmpty &&
-        event.segmentId != pending.targetSegmentId) {
-      _pendingEarlySkipFeedback = null;
-      return;
-    }
-    if (event.state == MusicPlaybackState.playing &&
-        pending.targetSegmentId.isNotEmpty &&
-        event.segmentId == pending.targetSegmentId &&
-        _tracker.playTurnId != pending.sourcePlayTurnId) {
-      pending.targetPlayingReached = true;
-      _trySettlePendingEarlySkip();
-    }
-  }
-
-  void _trySettlePendingEarlySkip() {
-    final pending = _pendingEarlySkipFeedback;
-    if (pending == null ||
-        !pending.handoffConfirmed ||
-        !pending.targetPlayingReached) {
-      return;
-    }
-    _pendingEarlySkipFeedback = null;
-    if (!_settledFeedbackTurnIds.contains(pending.sourcePlayTurnId)) {
-      _markTurnFeedbackSettled(pending.sourcePlayTurnId);
-      unawaited(
-        bridge.musicRecordTrackFeedback(
-          id: pending.trackId,
-          source: pending.source,
-          event: 'early_skip',
-        ),
-      );
-    }
-  }
 
   late final MusicStudioController _studioController;
   late final MusicFavoritesController _favoritesController;
+  late final MusicEarlySkipTracker _earlySkip;
+  late final MusicEndlessOrchestrator _endless;
   late final MusicRadioPrebufferDriver _prebufferDriver;
+  late final MusicSkipCoordinator _skipCoordinator;
+  late final MusicEventApplier _eventApplier;
   final MusicFavoritesState _favoritesState;
   final MusicPrebufferState _prebuffer;
   final MusicRemoteActionGate _remoteActionGate;
@@ -326,6 +321,7 @@ class MusicRadioController extends ChangeNotifier {
   bool get isPaused => _snap.isPaused;
   bool get isCurrentSegmentFavorited =>
       _favoritesState.isSegmentFavorited(_snap.segmentId);
+
   /// Whether native currently holds a confirmed ready local replay track.
   bool get stagedReplayReady => _replay.ready;
 
@@ -477,7 +473,7 @@ class MusicRadioController extends ChangeNotifier {
     }
     final captured = _reattach.takeActivateSnapshot();
     if (_disposed || gen != _opGen) return;
-    _restoreSessionFromSnapshot(
+    _eventApplier.restoreSessionFromSnapshot(
       captured.snapshot,
       presetIdOverride: captured.presetId,
     );
@@ -485,69 +481,6 @@ class MusicRadioController extends ChangeNotifier {
     _warmup.cancel();
     _triggerWarmup();
     _notify();
-  }
-
-  void _restoreSessionFromSnapshot(
-    MusicPlaybackEvent? snapshot, {
-    String? presetIdOverride,
-  }) {
-    if (snapshot == null || !_isStandardRadioMode || !_snap.isSessionActive) {
-      return;
-    }
-    if (snapshot.segmentId.isNotEmpty &&
-        _snap.segmentId.isNotEmpty &&
-        snapshot.segmentId != _snap.segmentId) {
-      return;
-    }
-    final resolvedPresetId = snapshot.presetId.isNotEmpty
-        ? snapshot.presetId
-        : (presetIdOverride ?? '');
-    _syncStationPresetIfMatched(resolvedPresetId);
-    final activeSegId = _snap.segmentId.isNotEmpty
-        ? _snap.segmentId
-        : snapshot.segmentId;
-    final matchesSavedFavorite =
-        activeSegId.isNotEmpty &&
-        _favoritesState.favorites.any((f) => f.id == activeSegId);
-    switch (classifyRestoredSession(
-      activeSegmentId: activeSegId,
-      resolvedPresetId: resolvedPresetId,
-      matchesSavedFavorite: matchesSavedFavorite,
-      activeTrackSource: snapshot.activeTrackSource,
-      activeContinuousRadio: snapshot.activeContinuousRadio,
-    )) {
-      case RestoredSessionKind.cachedSingle:
-        _snap.playingCachedId = activeSegId;
-        _replay.activeTrackSource = 'cached';
-        _replay.authoritativeContinuousRadio = false;
-        _rolling.resetCounters();
-        _continuation.disableContinuousRadio();
-      case RestoredSessionKind.favorite:
-        _snap.playingFavoriteId = activeSegId;
-        _snap.favoriteHasStartedPlaying = _snap.isPlaying;
-        _rolling.resetCounters();
-        _continuation.disableContinuousRadio();
-      case RestoredSessionKind.probe:
-        _benchmark.attachRestored(activeSegId);
-        _rolling.resetCounters();
-        _continuation.disableContinuousRadio();
-      case RestoredSessionKind.continuous:
-        _continuation.onRestoreContinuousSession(
-          activeSegId,
-          promotedBuffering: snapshot.promotedBuffering && _snap.isGenerating,
-        );
-        if (snapshot.hasAuthoritativeRolling) {
-          _syncAuthoritativeRolling(
-            snapshot,
-            requirePositiveProgressForEnable: false,
-            clearWhenEmpty: true,
-          );
-        } else if (_tune.rollingContinuation) {
-          _rolling.ensureSegmentCountAtLeastOne();
-        }
-      case RestoredSessionKind.none:
-        break;
-    }
   }
 
   void _reconcileSeedFloor() {
@@ -624,51 +557,6 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> setActive(bool nextActive) =>
       nextActive ? activate() : deactivate();
 
-  bool _hydrateReattachedLiveState(
-    MusicPlaybackEvent event, {
-    required bool segmentChanged,
-    required bool isReattachSnapshot,
-  }) {
-    var prebufferAdvanced = false;
-    final incomingPrebufId = event.prebufferSegmentId.trim();
-    switch (resolvePrebufferHydration(
-      segmentChanged: segmentChanged,
-      isReattachSnapshot: isReattachSnapshot,
-      eventBufferedNext: event.bufferedNext,
-      incomingPrebufferSegmentId: incomingPrebufId,
-      localPrebufferSegmentId: _prebuffer.prebufferedSegmentId,
-      matchesPendingHeartbeat: _prebufferDriver.matchesPendingHeartbeat(event),
-    )) {
-      case PrebufferHydrationAction.restore:
-        _prebuffer.restoreFromSnapshot(
-          segmentId: incomingPrebufId,
-          bufferedNext: event.bufferedNext,
-          bufferedMs: event.bufferedMs,
-          stage: event.prebufferStage,
-          current: event.prebufferStageCurrent,
-          total: event.prebufferStageTotal,
-          forSegmentId: event.segmentId,
-        );
-        prebufferAdvanced =
-            !event.bufferedNext && event.prebufferStage != MusicGenStage.none;
-      case PrebufferHydrationAction.recordProgress:
-        prebufferAdvanced = _prebuffer.recordPrebufferProgress(
-          stage: event.prebufferStage,
-          current: event.prebufferStageCurrent,
-          total: event.prebufferStageTotal,
-        );
-      case PrebufferHydrationAction.none:
-        break;
-    }
-    if (isReattachSnapshot && _isStandardRadioMode) {
-      _restoreSessionFromSnapshot(
-        event,
-        presetIdOverride: _reattach.latestActivatePresetId,
-      );
-    }
-    return prebufferAdvanced;
-  }
-
   Future<MusicPlaybackEvent?> _syncStateFromNative(int gen) async {
     final snapshot = await bridge.musicGetState();
     if (_disposed || !_active || gen != _opGen || snapshot == null) return null;
@@ -677,11 +565,11 @@ class MusicRadioController extends ChangeNotifier {
     if (!_reattach.acceptInitialSnapshot(snapshot, isOneShot: isOneShot)) {
       return null;
     }
-    final segmentChanged = _applyEvent(snapshot);
+    final segmentChanged = _eventApplier.applyEvent(snapshot);
     if (!isOneShot) {
       _reattach.recordActivateEvent(snapshot, eligible: _isStandardRadioMode);
     }
-    _hydrateReattachedLiveState(
+    _eventApplier.hydrateReattachedLiveState(
       snapshot,
       segmentChanged: segmentChanged,
       isReattachSnapshot: true,
@@ -713,7 +601,7 @@ class MusicRadioController extends ChangeNotifier {
     _continuation.onPauseBufferingWait();
     _prebuffer.cancelTimer();
     _snap.pauseNow();
-    _clearPendingSkip();
+    _earlySkip.clearPendingSkip();
     _notify();
     await bridge.musicPause();
     if (_disposed || gen != _opGen) return;
@@ -738,9 +626,11 @@ class MusicRadioController extends ChangeNotifier {
           );
           return;
         }
-        final instantSlot = _snap.isIdle ? _pickInstantLocalSlot() : null;
+        final instantSlot = _snap.isIdle
+            ? _endless.pickInstantLocalSlot()
+            : null;
         if (instantSlot != null && instantSlot.track != null) {
-          await _startLocalRadioSlot(
+          await _endless.startLocalRadioSlot(
             instantSlot.track!,
             resumeRadioAfter: true,
           );
@@ -814,10 +704,10 @@ class MusicRadioController extends ChangeNotifier {
       );
       for (final queuedEvent in queued) {
         if (_disposed || gen != _opGen) break;
-        _processMusicEvent(queuedEvent, fromReplay: true);
+        _eventApplier.processMusicEvent(queuedEvent, fromReplay: true);
       }
       if (!_disposed && gen == _opGen) {
-        if (_maybeTriggerEarlyPrebuffer(
+        if (_prebufferDriver.maybeTriggerEarly(
           _snap.segmentId,
           npuReleased: _continuation.npuReleased,
         )) {
@@ -841,7 +731,7 @@ class MusicRadioController extends ChangeNotifier {
     _notify();
     await bridge.musicResume();
     if (_disposed || gen != _opGen) return;
-    if (_maybeTriggerEarlyPrebuffer(
+    if (_prebufferDriver.maybeTriggerEarly(
       _snap.segmentId,
       npuReleased: _continuation.npuReleased,
     )) {
@@ -924,7 +814,7 @@ class MusicRadioController extends ChangeNotifier {
       cachedDurationMs: cached?.durationMs ?? 0,
     );
     _replay.beginLocalStart('cached');
-    _lastLocalStartErrorCode = null;
+    _endless.lastLocalStartErrorCode = null;
     _prebuffer.allowPrebufferForSegment(id);
     final turnAtStart = _tracker.playTurnId;
     _notify();
@@ -936,7 +826,7 @@ class MusicRadioController extends ChangeNotifier {
       );
       if (_disposed || gen != _opGen) return false;
       if (!res.ok) {
-        _lastLocalStartErrorCode = res.code;
+        _endless.lastLocalStartErrorCode = res.code;
         _continuation.clearNpuReleased();
         if (resumeRadioAfter &&
             fallbackToFreshOnFailure &&
@@ -956,7 +846,7 @@ class MusicRadioController extends ChangeNotifier {
         return false;
       }
       if (cached != null && _tracker.playTurnId == turnAtStart) {
-        _awaitingInitialInstanceSegmentId = id;
+        _eventApplier.expectInitialInstanceFor(id);
         _tracker.beginTurn(
           canonicalId: cached.toCatalogTrack().canonicalId,
           isReplay: true,
@@ -966,7 +856,7 @@ class MusicRadioController extends ChangeNotifier {
         _history.promoteTrackToFront(cached, positionMs: clampedStart);
       }
       if (resumeRadioAfter) {
-        _scheduleNextForCurrentTurn(id);
+        _endless.scheduleNextForCurrentTurn(id);
       }
       return true;
     } finally {
@@ -983,211 +873,10 @@ class MusicRadioController extends ChangeNotifier {
     return ok;
   }
 
-  Future<void> handoffPrebufferedNext() async {
-    if (_disposed) return;
-    if (!_prebuffer.bufferedNext &&
-        _replay.ready &&
-        _replay.trackId != null &&
-        _snap.playingFavoriteId == null &&
-        (!_tune.rollingContinuation || !allowAutoPrebuffer)) {
-      final targetReplayId = _replay.trackId;
-      final gen = _opGen;
-      final res = await bridge.musicCrossfadeToNext(automatic: false);
-      if (_disposed || gen != _opGen) return;
-      if (res.ok || res.code == 'ALREADY_TRANSITIONING') {
-        _replay.beginHandoff(targetReplayId);
-        if (_continuation.continuousRadioActive || _snap.isPaused) {
-          _continuation.onSkipNext();
-        }
-        _notify();
-      }
-      return;
-    }
-    await _performPrebufferHandoff(fallbackOnMissing: false);
-  }
+  Future<void> handoffPrebufferedNext() =>
+      _skipCoordinator.handoffPrebufferedNext();
 
-  void _prepareSkipTransitionState(String? awaitingPrebufId) {
-    _history.recordPreviousTrack(
-      _snap.playingCachedId ??
-          (_snap.segmentId.isNotEmpty ? _snap.segmentId : null),
-    );
-    _benchmark.clear();
-    _history.clearResumeCandidate();
-    _snap.playingCachedId = null;
-    _loadingCachedTrackOpGen = null;
-    _continuation.onSkipNext();
-    _clearResumeAck();
-    _prebuffer.clearErrorRetries();
-    _prebuffer.cancelWait();
-    if (awaitingPrebufId != null) {
-      _prebuffer.setAwaitingStartSegmentId(awaitingPrebufId);
-    }
-  }
-
-  Future<void> _performPrebufferHandoff({
-    required bool fallbackOnMissing,
-  }) async {
-    if (_disposed ||
-        !_prebuffer.bufferedNext ||
-        _snap.playingFavoriteId != null) {
-      return;
-    }
-    final targetPrebufId = _prebuffer.prebufferedSegmentId;
-    final gen = fallbackOnMissing ? _bumpOpGen() : _opGen;
-    if (fallbackOnMissing) {
-      _prepareSkipTransitionState(targetPrebufId);
-      unawaited(loadSessionHistory(expectedGen: gen));
-    }
-    final res = await bridge.musicCrossfadeToNext(automatic: false);
-    if (_disposed || gen != _opGen) {
-      return;
-    }
-    if (res.ok) {
-      _confirmPendingEarlySkipHandoff(opGen: gen);
-    } else {
-      // ALREADY_TRANSITIONING or any !res.ok: never treat as confirmed skip success.
-      _clearPendingEarlySkip(onlyForOpGen: gen);
-    }
-    if (_prebuffer.prebufferedSegmentId != targetPrebufId) {
-      return;
-    }
-    if (res.ok || res.code == 'ALREADY_TRANSITIONING') {
-      if (!fallbackOnMissing) {
-        _prepareSkipTransitionState(targetPrebufId);
-        final nextGen = _bumpOpGen();
-        final pendingSkipFb = _pendingEarlySkipFeedback;
-        if (pendingSkipFb != null && pendingSkipFb.opGen == gen) {
-          pendingSkipFb.opGen = nextGen;
-        }
-        unawaited(loadSessionHistory(expectedGen: nextGen));
-      }
-      if (res.ok) _rolling.promotePrebufferedMeta(targetPrebufId);
-      _prebuffer.markCrossfadeStarted();
-      _notify();
-      return;
-    }
-    if (!fallbackOnMissing) {
-      _prebuffer.setAwaitingStartSegmentId(null);
-      _prebuffer.syncBufferedSnapshot(bufferedNext: false, bufferedMs: 0);
-      _notify();
-      return;
-    }
-    _prebuffer.setAwaitingStartSegmentId(null);
-    await _startNewSegment(gen, continueRolling: false);
-  }
-
-  Future<void> skipNext() async {
-    if (_disposed) return;
-    final skipTurnId = _tracker.playTurnId;
-    final skipId = _snap.segmentId;
-    final skipSource = _replay.activeTrackSource;
-    final skipPosMs = _snap.positionMs;
-    if (_prebuffer.bufferedNext &&
-        _snap.playingFavoriteId == null &&
-        !_tune.rollingContinuation) {
-      _clearPendingSkip();
-      _armPendingEarlySkip(
-        sourcePlayTurnId: skipTurnId,
-        id: skipId,
-        source: skipSource,
-        listenedMs: skipPosMs,
-        opGen: _opGen + 1,
-        targetSegmentId: _prebuffer.prebufferedSegmentId ?? '',
-      );
-      await _performPrebufferHandoff(fallbackOnMissing: true);
-      return;
-    }
-    if (_replay.ready &&
-        _replay.trackId != null &&
-        _snap.playingFavoriteId == null &&
-        (!_tune.rollingContinuation || !allowAutoPrebuffer)) {
-      _clearPendingSkip();
-      final targetReplayId = _replay.trackId!;
-      final gen = _opGen;
-      _armPendingEarlySkip(
-        sourcePlayTurnId: skipTurnId,
-        id: skipId,
-        source: skipSource,
-        listenedMs: skipPosMs,
-        opGen: gen,
-        targetSegmentId: targetReplayId,
-      );
-      final res = await bridge.musicCrossfadeToNext(automatic: false);
-      if (_disposed || gen != _opGen) return;
-      if (res.ok) {
-        _confirmPendingEarlySkipHandoff(
-          sourcePlayTurnId: skipTurnId,
-          opGen: gen,
-        );
-        _replay.beginHandoff(targetReplayId);
-        if (_continuation.continuousRadioActive || _snap.isPaused) {
-          _continuation.onSkipNext();
-        }
-        _notify();
-        return;
-      }
-      _clearPendingEarlySkip(onlyForTurnId: skipTurnId);
-      if (res.code == 'ALREADY_TRANSITIONING') {
-        _replay.beginHandoff(targetReplayId);
-        if (_continuation.continuousRadioActive || _snap.isPaused) {
-          _continuation.onSkipNext();
-        }
-        _notify();
-      }
-      return;
-    }
-    if (!allowAutoPrebuffer && _snap.playingFavoriteId == null) {
-      _clearPendingSkip();
-      final localSlot = _pickInstantLocalSlot();
-      if (localSlot != null && localSlot.track != null) {
-        _armPendingEarlySkip(
-          sourcePlayTurnId: skipTurnId,
-          id: skipId,
-          source: skipSource,
-          listenedMs: skipPosMs,
-          opGen: _opGen + 1,
-          targetSegmentId: localSlot.track!.id,
-        );
-        final started = await _startLocalRadioSlot(
-          localSlot.track!,
-          resumeRadioAfter: true,
-          expectedGen: _opGen,
-        );
-        if (started) {
-          _confirmPendingEarlySkipHandoff(sourcePlayTurnId: skipTurnId);
-        } else {
-          _clearPendingEarlySkip(onlyForTurnId: skipTurnId);
-        }
-      } else {
-        await _stopInternal(_bumpOpGen(), clearError: true);
-        _notify();
-      }
-      return;
-    }
-    if (_snap.playingFavoriteId == null &&
-        (_replay.loading || _prebuffer.prebuffering) &&
-        (!_tune.rollingContinuation || !allowAutoPrebuffer)) {
-      _pendingSkipOpGen = _opGen;
-      _pendingSkipTurnId = skipTurnId;
-      _pendingSkipTrackId = skipId;
-      _pendingSkipTrackSource = skipSource;
-      _pendingSkipListenedMs = skipPosMs;
-      return;
-    }
-    _clearPendingSkip();
-    _prepareSkipTransitionState(null);
-    final gen = _bumpOpGen();
-    _armPendingEarlySkip(
-      sourcePlayTurnId: skipTurnId,
-      id: skipId,
-      source: skipSource,
-      listenedMs: skipPosMs,
-      opGen: gen,
-    );
-    _rolling.resetSession(enabled: _tune.rollingContinuation);
-    unawaited(loadSessionHistory(expectedGen: gen));
-    await _startNewSegment(gen, continueRolling: false);
-  }
+  Future<void> skipNext() => _skipCoordinator.skipNext();
 
   Future<void> selectPreset(String presetId) {
     final nextStation = _studioController.stationById(presetId);
@@ -1346,9 +1035,9 @@ class MusicRadioController extends ChangeNotifier {
     final oldPalette = palette;
     _tune = resolvedTune;
     _replay.clearFailedStages();
-    _awaitingInitialInstanceSegmentId = null;
-    _clearPendingSkip();
-    _clearPendingEarlySkip();
+    _eventApplier.clearAwaitingInitialInstance();
+    _earlySkip.clearPendingSkip();
+    _earlySkip.clearPendingEarlySkip();
     _rolling.resetSession(enabled: _tune.rollingContinuation);
     _snap.applyPaletteTransition(oldPalette, resolvedStation.palette);
     final shouldStart =
@@ -1379,9 +1068,9 @@ class MusicRadioController extends ChangeNotifier {
     }
     _warmup.cancel();
     if (allowLocalInstantOpen && seedOverride == null && !startImmediately) {
-      final instantSlot = _pickInstantLocalSlot();
+      final instantSlot = _endless.pickInstantLocalSlot();
       if (instantSlot != null && instantSlot.track != null) {
-        await _startLocalRadioSlot(
+        await _endless.startLocalRadioSlot(
           instantSlot.track!,
           resumeRadioAfter: true,
         );
@@ -1488,7 +1177,7 @@ class MusicRadioController extends ChangeNotifier {
       _snap.seekableMs = fav.durationMs;
     }
     _replay.beginLocalStart('favorite');
-    _lastLocalStartErrorCode = null;
+    _endless.lastLocalStartErrorCode = null;
     _prebuffer.allowPrebufferForSegment(id);
     final turnAtStart = _tracker.playTurnId;
     _notify();
@@ -1499,7 +1188,7 @@ class MusicRadioController extends ChangeNotifier {
     );
     if (_disposed || gen != _opGen) return false;
     if (!res.ok) {
-      _lastLocalStartErrorCode = res.code;
+      _endless.lastLocalStartErrorCode = res.code;
       _continuation.clearNpuReleased();
       if (resumeRadioAfter &&
           fallbackToFreshOnFailure &&
@@ -1520,7 +1209,7 @@ class MusicRadioController extends ChangeNotifier {
       return false;
     }
     if (fav != null && _tracker.playTurnId == turnAtStart) {
-      _awaitingInitialInstanceSegmentId = id;
+      _eventApplier.expectInitialInstanceFor(id);
       _tracker.beginTurn(
         canonicalId: fav
             .toCatalogTrack(
@@ -1531,7 +1220,7 @@ class MusicRadioController extends ChangeNotifier {
       );
     }
     if (resumeRadioAfter) {
-      _scheduleNextForCurrentTurn(id);
+      _endless.scheduleNextForCurrentTurn(id);
     }
     return true;
   }
@@ -1613,8 +1302,8 @@ class MusicRadioController extends ChangeNotifier {
     _continuation.onStartNewSegment();
     if (isProbe) _continuation.disableContinuousRadio();
     _loadingCachedTrackOpGen = null;
-    _awaitingInitialInstanceSegmentId = null;
-    _clearPendingSkip();
+    _eventApplier.clearAwaitingInitialInstance();
+    _earlySkip.clearPendingSkip();
     _replay.beginLocalStart('fresh');
     _history.clearResumeCandidate();
     final meta = _snapshotMetaForCurrentTune(
@@ -1622,10 +1311,10 @@ class MusicRadioController extends ChangeNotifier {
       rollingSessionId: activeSid,
     );
     _rolling.setActiveMeta(meta);
-    final pendingSkipFb = _pendingEarlySkipFeedback;
-    if (pendingSkipFb != null && pendingSkipFb.opGen == gen) {
-      pendingSkipFb.targetSegmentId = segId;
-    }
+    _earlySkip.retargetPendingEarlySkipTarget(
+      opGen: gen,
+      targetSegmentId: segId,
+    );
     _prebuffer.setAwaitingStartSegmentId(segId);
     _rolling.setCurrentSeed(seed);
     _snap.beginGeneratingSegment(segmentId: segId, durationSecs: reqDuration);
@@ -1655,21 +1344,21 @@ class MusicRadioController extends ChangeNotifier {
           ),
           isReplay: false,
         );
-        _confirmPendingEarlySkipHandoff(opGen: gen);
-        unawaited(_stageBestReplayIfEligible());
+        _earlySkip.confirmPendingEarlySkipHandoff(opGen: gen);
+        unawaited(_endless.stageBestReplayIfEligible());
       }
       _notify();
       return;
     }
     if (res.reloading && _snap.segmentId == segId) {
-      _clearPendingEarlySkip();
+      _earlySkip.clearPendingEarlySkip();
       _continuation.onStop();
       _resetToIdleSnapshot(clearError: true);
       _notify();
       return;
     }
     if (_snap.segmentId == segId) {
-      _clearPendingEarlySkip();
+      _earlySkip.clearPendingEarlySkip();
       _prebuffer.setAwaitingStartSegmentId(null);
       _continuation.onStartSegmentFailed();
       if (_benchmark.isActiveFor(segId)) {
@@ -1683,9 +1372,9 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> _stopInternal(int gen, {required bool clearError}) async {
     _warmup.cancel();
-    _awaitingInitialInstanceSegmentId = null;
-    _clearPendingSkip();
-    _clearPendingEarlySkip();
+    _eventApplier.clearAwaitingInitialInstance();
+    _earlySkip.clearPendingSkip();
+    _earlySkip.clearPendingEarlySkip();
     _continuation.onStop();
     _resetToIdleSnapshot(clearError: clearError);
     await bridge.musicStop();
@@ -1693,683 +1382,9 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   void _onMusicEvent(MusicPlaybackEvent event) =>
-      _processMusicEvent(event, fromReplay: false);
-
-  void _processMusicEvent(
-    MusicPlaybackEvent event, {
-    required bool fromReplay,
-  }) {
-    if (_disposed || !_active) return;
-    if (_resumeAckGate.bufferIfInFlight(event, fromReplay: fromReplay)) return;
-    final isOneShot = event.remoteAction != null || event.prebufferCancelled;
-    final seqCheck = _reattach.acceptLiveEventSeq(
-      event.eventSeq,
-      isOneShot: isOneShot,
-    );
-    if (!seqCheck.accepted) return;
-    final forSession = isMusicEventForCurrentSession(
-      incomingSegmentId: event.segmentId,
-      isIdleState: event.state == MusicPlaybackState.idle,
-      prebufferCancelled: event.prebufferCancelled,
-      prebufferSegmentId: event.prebufferSegmentId,
-      remoteAction: event.remoteAction,
-      currentSegmentId: _snap.segmentId,
-      prebufferedSegmentId: _prebuffer.prebufferedSegmentId,
-      playingFavoriteId: _snap.playingFavoriteId,
-      incomingRollingSessionId: event.rollingSessionId,
-      currentRollingSessionId: _rolling.sessionId ?? '',
-      stagedReplayTrackId: _replay.trackId,
-      handoffReplaySegmentId: _replay.handoffSegmentId,
-      handoffTargetSegmentId: event.handoffTargetSegmentId.isNotEmpty
-          ? event.handoffTargetSegmentId
-          : _replay.handoffSegmentId,
-      isStrictlyNewerEventSeq: seqCheck.strictlyNewer,
-    );
-    if (!forSession) return;
-    if (!isOneShot) _reattach.markLiveEventReceived();
-
-    if (event.remoteAction != null && _handleRemoteActionEvent(event)) return;
-    if (event.prebufferCancelled) {
-      _prebufferDriver.handleCancelled(event);
-      return;
-    }
-    if (_continuation.explicitlyStopped) return;
-
-    final prevThermal = _snap.thermalLevel;
-    if (_continuation.bufferingPaused) {
-      final absorbed = _continuation.reconcileBufferingPausedEvent(
-        state: event.state,
-        error: event.error,
-        incomingSegmentId: event.segmentId,
-        currentSegmentId: _snap.segmentId,
-        eventNpuReleased: event.npuReleased,
-        waitingThermalRecovery: _prebuffer.waitingThermalRecovery,
-        prebuffering: _prebuffer.prebuffering,
-        bufferedNext: _prebuffer.bufferedNext,
-      );
-      if (!absorbed) {
-        _prebuffer.cancelWait();
-      } else {
-        if (event.bufferedNext) {
-          _prebuffer.absorbBufferedNext(event.bufferedMs);
-        } else if (_prebufferDriver.matchesPendingHeartbeat(event)) {
-          _prebuffer.recordPrebufferProgress(
-            stage: event.prebufferStage,
-            current: event.prebufferStageCurrent,
-            total: event.prebufferStageTotal,
-          );
-        }
-        _snap.applyBufferingPausedProgress(event);
-        _notify();
-        return;
-      }
-    }
-
-    if (_resumeAckGate.shouldDropEvent(event)) return;
-    final isActiveOrIdle =
-        event.state == MusicPlaybackState.playing ||
-        event.state == MusicPlaybackState.generating ||
-        event.state == MusicPlaybackState.idle;
-    if (_prebuffer.shouldDropStaleSegmentEvent(
-      incomingSegmentId: event.segmentId,
-      isActiveOrIdle: isActiveOrIdle,
-    )) {
-      return;
-    }
-
-    final wasDetachedIdle =
-        !isOneShot &&
-        _snap.segmentId.isEmpty &&
-        _isStandardRadioMode &&
-        !_continuation.continuousRadioActive &&
-        !_continuation.explicitlyStopped;
-    final segmentChanged = _applyEvent(event);
-    if (!isOneShot) {
-      _reattach.recordActivateEvent(event, eligible: _isStandardRadioMode);
-      if (_reattach.awaitingActivateFinalize &&
-          segmentChanged &&
-          _isStandardRadioMode) {
-        _syncStationPresetIfMatched(event.presetId);
-      }
-    }
-    final prebufferAdvanced = _hydrateReattachedLiveState(
-      event,
-      segmentChanged: segmentChanged,
-      isReattachSnapshot: _reattach.awaitingInitialSnapshot || wasDetachedIdle,
-    );
-    if (!isOneShot) _reattach.completeInitialSnapshot();
-    final wasThermalWaiting =
-        _prebuffer.waitingThermalRecovery ||
-        (prevThermal == 'critical' && _prebuffer.waitingForLatePrebuffer);
-    if (prebufferAdvanced &&
-        _prebuffer.waitingForLatePrebuffer &&
-        !_continuation.bufferingPaused &&
-        allowAutoPrebuffer &&
-        !wasThermalWaiting) {
-      _armLatePrebufferTimer();
-    }
-    _prebufferDriver.handlePostApplyContinuation(
-      event,
-      segmentChanged: segmentChanged,
-      wasThermalWaiting: wasThermalWaiting,
-      isBenchmarkSegment: _benchmark.matchesEither(
-        _snap.segmentId,
-        event.segmentId,
-      ),
-    );
-  }
-
-  bool _handleRemoteActionEvent(MusicPlaybackEvent event) {
-    final remote = event.remoteAction;
-    if (!_remoteActionGate.accept(
-      remoteAction: remote,
-      remoteActionSeq: event.remoteActionSeq,
-    )) {
-      return false;
-    }
-    _clearResumeAck();
-    _snap.thermalLevel = event.thermalLevel;
-    if (remote == 'stop') {
-      _bumpOpGen();
-      _continuation.onStop();
-      _resetToIdleSnapshot(clearError: false);
-      _notify();
-      return true;
-    }
-    if (remote == 'pause') {
-      _bumpOpGen();
-      _clearPendingSkip();
-      _continuation.onRemotePause(bufferingPaused: event.bufferingPaused);
-      if (event.bufferingPaused) {
-        _prebuffer.cancelTimer();
-      } else {
-        _prebuffer.cancelWait();
-      }
-      _snap.pauseNow();
-      _notify();
-      return true;
-    }
-    if (remote == 'play') {
-      final playOpGen = _bumpOpGen();
-      _continuation.onRemotePlay(
-        bufferingPaused: event.bufferingPaused,
-        state: event.state,
-        isPlayingFavorite:
-            _snap.playingFavoriteId != null || _isBenchmarkSegmentActive,
-        authoritativeContinuousRadio:
-            event.activeContinuousRadio ?? _replay.authoritativeContinuousRadio,
-      );
-      if (_isBenchmarkSegmentActive) _continuation.disableContinuousRadio();
-      final recovery = classifyRemotePlay(
-        remoteHandled: event.remoteHandled,
-        state: event.state,
-        eventBufferedNext: event.bufferedNext,
-        eventPrebufferSegmentId: event.prebufferSegmentId,
-        explicitlyStopped: _continuation.explicitlyStopped,
-        isPlayingFavorite: _snap.playingFavoriteId != null,
-        localPrebuffering: _prebuffer.prebuffering,
-        localBufferedNext: _prebuffer.bufferedNext,
-      );
-      if (event.state == MusicPlaybackState.playing ||
-          event.state == MusicPlaybackState.generating) {
-        _prebuffer.cancelWait();
-      } else if (recovery == RemotePlayRecovery.resumingIntoWait) {
-        _prebuffer.setAwaitingStartSegmentId(null);
-      }
-      _applyEvent(event);
-      if (recovery == RemotePlayRecovery.resumingIntoWait) {
-        _enterLatePrebufferWait();
-        if (_snap.isIdle) _snap.state = MusicPlaybackState.generating;
-      } else if (recovery == RemotePlayRecovery.unhandledIdleRecovery) {
-        _prebuffer.failInFlightPrebuffer();
-        if (!allowAutoPrebuffer) {
-          _prebuffer.setAwaitingStartSegmentId(null);
-          _enterLatePrebufferWait();
-        } else {
-          _prebuffer.cancelWait();
-          unawaited(
-            _startNewSegment(
-              playOpGen,
-              continueRolling: _tune.rollingContinuation,
-            ),
-          );
-        }
-      } else {
-        _maybeTriggerEarlyPrebuffer(
-          _snap.segmentId,
-          npuReleased: _continuation.npuReleased,
-        );
-      }
-      _notify();
-      return true;
-    }
-    if (remote == 'skip_next') {
-      if (!event.remoteHandled) {
-        unawaited(skipNext());
-        return true;
-      }
-      _bumpOpGen();
-      return false;
-    }
-    return false;
-  }
-
-  bool _maybeTriggerEarlyPrebuffer(
-    String segmentId, {
-    required bool npuReleased,
-  }) => _prebufferDriver.maybeTriggerEarly(segmentId, npuReleased: npuReleased);
-
-  bool _applyEvent(MusicPlaybackEvent event) {
-    final segmentChanged =
-        event.segmentId.isNotEmpty &&
-        _snap.segmentId.isNotEmpty &&
-        event.segmentId != _snap.segmentId;
-    final adoptedInitialInstance =
-        !segmentChanged &&
-        _awaitingInitialInstanceSegmentId != null &&
-        event.segmentId == _awaitingInitialInstanceSegmentId &&
-        event.state == MusicPlaybackState.playing &&
-        event.playbackInstanceId > 0;
-    if (adoptedInitialInstance) {
-      _replay.playbackInstanceId = event.playbackInstanceId;
-      _awaitingInitialInstanceSegmentId = null;
-    }
-    final turnChanged =
-        !adoptedInitialInstance &&
-        EndlessRadioScheduler.isNewTurn(
-          segmentChanged: segmentChanged,
-          incomingInstanceId: event.playbackInstanceId,
-          currentInstanceId: _replay.playbackInstanceId,
-        );
-    if (turnChanged) {
-      _awaitingInitialInstanceSegmentId = null;
-      _clearPendingSkip();
-    }
-    final awaitingId = _prebuffer.awaitingStartSegmentId;
-    final confirmedStart =
-        (event.state == MusicPlaybackState.playing ||
-            event.state == MusicPlaybackState.generating) &&
-        (awaitingId == null || event.segmentId == awaitingId);
-
-    // R3-1: Sync authoritative Fresh buffer/in-flight state BEFORE deciding
-    // any turn transition scheduling so Replay takeover never cancels Fresh B.
-    _prebuffer.syncBufferedSnapshot(
-      bufferedNext: event.bufferedNext,
-      bufferedMs: event.bufferedMs,
-    );
-    if (event.prebufferSegmentId.isNotEmpty &&
-        event.prebufferSegmentId != event.segmentId &&
-        !event.bufferedNext &&
-        !_prebuffer.prebuffering &&
-        _prebuffer.prebufferedSegmentId == null) {
-      _prebuffer.restoreFromSnapshot(
-        segmentId: event.prebufferSegmentId,
-        bufferedNext: false,
-        bufferedMs: event.bufferedMs,
-        stage: event.prebufferStage,
-        current: event.prebufferStageCurrent,
-        total: event.prebufferStageTotal,
-        forSegmentId: event.segmentId,
-      );
-    }
-
-    var shouldScheduleAfterReplayTakeover = false;
-    if (turnChanged) {
-      final leavingTurnId = _tracker.playTurnId;
-      final leavingId = _snap.playingCachedId ?? _snap.segmentId;
-      if (leavingId.isNotEmpty &&
-          _snap.durationMs > 0 &&
-          _snap.lastObservedPosMs >= (_snap.durationMs * 0.85).round() &&
-          !_replay.feedbackSent &&
-          !_settledFeedbackTurnIds.contains(leavingTurnId) &&
-          !_benchmark.hasActiveSegment) {
-        _replay.feedbackSent = true;
-        _markTurnFeedbackSettled(leavingTurnId);
-        unawaited(
-          bridge.musicRecordTrackFeedback(
-            id: leavingId,
-            source: _replay.activeTrackSource,
-            event: 'complete',
-          ),
-        );
-      }
-      var wasStagedReplayTakeover = false;
-      final isReplayTakeover = _replay.isReplayTakeover(
-        incomingSegmentId: event.segmentId,
-        eventActiveTrackSource: event.activeTrackSource,
-      );
-      if (isReplayTakeover) {
-        wasStagedReplayTakeover = true;
-        _replay.onReplayTakeover(event.activeTrackSource);
-        final matched = _buildUnifiedCatalog()
-            .where((t) => t.id == event.segmentId)
-            .firstOrNull;
-        _tracker.beginTurn(
-          canonicalId: matched?.canonicalId ?? '',
-          isReplay: true,
-        );
-        shouldScheduleAfterReplayTakeover =
-            _continuation.continuousRadioActive &&
-            _snap.playingFavoriteId == null &&
-            (!_tune.rollingContinuation || !allowAutoPrebuffer);
-      } else {
-        _replay.onFreshTurn();
-        final prebufMeta = _rolling.prebufferedMeta;
-        final resolvedPreset = prebufMeta?.presetId ?? event.presetId;
-        final resolvedSeed = event.seed > 0 ? event.seed : _rolling.currentSeed;
-        _tracker.beginTurn(
-          canonicalId: computeCanonicalTrackId(
-            presetId:
-                resolvedPreset.isNotEmpty ? resolvedPreset : _tune.presetId,
-            seed: resolvedSeed,
-            lyricId: prebufMeta?.lyricId,
-          ),
-          isReplay: false,
-        );
-      }
-      _replay.feedbackSent = false;
-      _history.recordPreviousTrack(leavingId, nextId: event.segmentId);
-      final prevRollingSid = _rolling.activeMeta?.rollingSessionId;
-      if (_snap.playingCachedId != null &&
-          event.segmentId != _snap.playingCachedId) {
-        _snap.playingCachedId = null;
-      }
-      _rolling.promotePrebufferedMeta(event.segmentId);
-      if (event.hasAuthoritativeRolling) {
-        _syncAuthoritativeRolling(
-          event,
-          requirePositiveProgressForEnable: true,
-          clearWhenEmpty: true,
-        );
-      } else {
-        _rolling.reconcileLocalSegmentChange(
-          prevRollingSessionId: prevRollingSid,
-          isRollingRadioSession: _isRollingRadioSession,
-          lastObservedPosMs: _snap.lastObservedPosMs,
-          durationMs: _snap.durationMs,
-        );
-      }
-      final keepInFlightFresh =
-          wasStagedReplayTakeover &&
-          _prebuffer.prebuffering &&
-          _prebuffer.prebufferedSegmentId != null &&
-          _prebuffer.prebufferedSegmentId != event.segmentId;
-      if (!keepInFlightFresh) {
-        _prebuffer.onSegmentChanged(event.segmentId);
-      }
-      _snap.lastObservedPosMs = 0;
-      unawaited(loadSessionHistory(expectedGen: _opGen));
-    } else if (event.hasAuthoritativeRolling && _isStandardRadioMode) {
-      _syncAuthoritativeRolling(
-        event,
-        requirePositiveProgressForEnable: true,
-        clearWhenEmpty:
-            (event.state == MusicPlaybackState.idle &&
-                !_prebuffer.prebuffering &&
-                !_prebuffer.waitingForLatePrebuffer &&
-                !_continuation.isPromotedBuffering) ||
-            event.state == MusicPlaybackState.error,
-      );
-    }
-    if (confirmedStart) _prebuffer.cancelWait();
-
-    _continuation.reconcileEvent(
-      state: event.state,
-      incomingSegmentId: event.segmentId,
-      segmentChanged: segmentChanged,
-      eventBufferingPaused: event.bufferingPaused,
-      eventPromotedBuffering: event.promotedBuffering,
-      eventNpuReleased: event.npuReleased,
-      isPlayingFavorite: _snap.playingFavoriteId != null,
-    );
-    if (event.seed > 0) _rolling.setCurrentSeed(event.seed);
-    _snap.applyEventTelemetry(event);
-    final isFreshStageFailure = _replay.applySnapshot(
-      state: event.state,
-      bufferedNext: event.bufferedNext,
-      stagedReplayReady: event.stagedReplayReady,
-      stagedReplayState: event.stagedReplayState,
-      stagedReplayGen: event.stagedReplayGen,
-      stagedReplayTrackId: event.stagedReplayTrackId,
-      stagedReplaySource: event.stagedReplaySource,
-      stagedReplayHandoff: event.stagedReplayHandoff,
-      handoffTargetSegmentId: event.handoffTargetSegmentId,
-      handoffTargetSource: event.handoffTargetSource,
-      incomingInstanceId: event.playbackInstanceId,
-      incomingContinuousRadio: event.activeContinuousRadio,
-    );
-    if (shouldScheduleAfterReplayTakeover) {
-      _scheduleNextForCurrentTurn(
-        event.segmentId,
-        eventPrebufferSegmentId: event.prebufferSegmentId,
-      );
-    }
-    _onPendingEarlySkipTargetEvent(event);
-    if (_pendingSkipOpGen == _opGen &&
-        _pendingSkipTurnId == _tracker.playTurnId) {
-      final capTurnId = _pendingSkipTurnId!;
-      final capId = _pendingSkipTrackId;
-      final capSource = _pendingSkipTrackSource;
-      final capMs = _pendingSkipListenedMs;
-      if (_prebuffer.bufferedNext) {
-        _clearPendingSkip();
-        _armPendingEarlySkip(
-          sourcePlayTurnId: capTurnId,
-          id: capId,
-          source: capSource,
-          listenedMs: capMs,
-          opGen: _opGen,
-          targetSegmentId: _prebuffer.prebufferedSegmentId ?? '',
-        );
-        unawaited(_performPrebufferHandoff(fallbackOnMissing: false));
-      } else if (_replay.ready && _replay.trackId != null) {
-        final targetReplayId = _replay.trackId!;
-        final gen = _opGen;
-        _clearPendingSkip();
-        _armPendingEarlySkip(
-          sourcePlayTurnId: capTurnId,
-          id: capId,
-          source: capSource,
-          listenedMs: capMs,
-          opGen: gen,
-          targetSegmentId: targetReplayId,
-        );
-        unawaited(
-          bridge.musicCrossfadeToNext(automatic: false).then((res) {
-            if (_disposed || gen != _opGen) return;
-            if (res.ok) {
-              _confirmPendingEarlySkipHandoff(
-                sourcePlayTurnId: capTurnId,
-                opGen: gen,
-              );
-              _replay.beginHandoff(targetReplayId);
-              if (_continuation.continuousRadioActive || _snap.isPaused) {
-                _continuation.onSkipNext();
-              }
-              _notify();
-            } else {
-              _clearPendingEarlySkip(onlyForTurnId: capTurnId);
-            }
-          }),
-        );
-      } else if (isFreshStageFailure &&
-          !_prebuffer.prebuffering &&
-          !_replay.loading) {
-        final nextCandidate = _pickInstantLocalSlot(extraExcludeId: capId);
-        if (nextCandidate != null && nextCandidate.track != null) {
-          unawaited(_stageSlot(nextCandidate));
-        } else {
-          _clearPendingSkip();
-          if (allowAutoPrebuffer) {
-            final nextGen = _bumpOpGen();
-            _armPendingEarlySkip(
-              sourcePlayTurnId: capTurnId,
-              id: capId,
-              source: capSource,
-              listenedMs: capMs,
-              opGen: nextGen,
-            );
-            unawaited(_startNewSegment(nextGen, continueRolling: false));
-          } else {
-            unawaited(
-              _stopInternal(
-                _bumpOpGen(),
-                clearError: true,
-              ).then((_) => _notify()),
-            );
-          }
-        }
-      }
-    }
-    if (event.state == MusicPlaybackState.playing ||
-        event.state == MusicPlaybackState.generating) {
-      _history.clearResumeCandidate();
-    }
-    if (event.state == MusicPlaybackState.error) {
-      _clearResumeAck();
-      _prebuffer.cancelWait();
-    }
-    final recordedProbe = _benchmark.handleRenderStage(
-      eventSegmentId: event.segmentId,
-      state: event.state,
-      stage: event.stage,
-      renderComplete: event.renderComplete,
-      error: event.error,
-      segmentChanged: segmentChanged,
-    );
-    if (recordedProbe != null) {
-      unawaited(_studioController.commitBenchmarkRecord(recordedProbe));
-    }
-    return segmentChanged;
-  }
+      _eventApplier.processMusicEvent(event, fromReplay: false);
 
   void _enterLatePrebufferWait() => _prebufferDriver.enterLateWait();
-
-  void _armLatePrebufferTimer() => _prebufferDriver.armTimer();
-
-  List<RadioCatalogTrack> _buildUnifiedCatalog() {
-    final defaultIsVocal = _tune.effectiveLyrics.trim().isNotEmpty;
-    return EndlessRadioScheduler.buildUnifiedCatalog(
-      favorites: _favoritesState.favorites.map(
-        (f) => f.toCatalogTrack(
-          fallbackIsVocal:
-              _studioController
-                  .findById(f.presetId)
-                  ?.defaultLyrics
-                  .trim()
-                  .isNotEmpty ??
-              defaultIsVocal,
-        ),
-      ),
-      history: _history.recentTracks.map((c) => c.toCatalogTrack()),
-    );
-  }
-
-  RadioSchedulerContext _schedulerContext({bool forceFreshIntent = false}) =>
-      _tracker.buildContext(
-        presetId: _tune.presetId,
-        wantVocal: _tune.effectiveLyrics.trim().isNotEmpty,
-        thermalLevel: _snap.thermalLevel,
-        targetBpm: _tune.effectiveBpm,
-        rollingContinuation: _tune.rollingContinuation,
-        forceFreshIntent: forceFreshIntent,
-        nowMs: _nowMs(),
-      );
-
-  bool _scheduleNextForCurrentTurn(
-    String forSegmentId, {
-    String eventPrebufferSegmentId = '',
-  }) {
-    if (!_tracker.tryClaimScheduleTurn()) return false;
-    final slot = _scheduler.scheduleNext(
-      ctx: _schedulerContext(),
-      catalog: _buildUnifiedCatalog(),
-      excludedTrackIds: _replay.failedStageTrackIds,
-    );
-    if (slot.source != RadioSlotSource.fresh && slot.track != null) {
-      if (!_replay.ready &&
-          !(_replay.loading && _replay.trackId == slot.track!.id)) {
-        unawaited(_stageSlot(slot));
-      }
-      return true;
-    }
-    unawaited(_stageBestReplayIfEligible());
-    if (allowAutoPrebuffer &&
-        EndlessRadioScheduler.canStartFreshPrebuffer(
-          bufferedNext: _prebuffer.bufferedNext,
-          prebuffering: _prebuffer.prebuffering,
-          eventPrebufferSegmentId: eventPrebufferSegmentId,
-        )) {
-      _prebufferDriver.triggerPrebuffer(forSegmentId);
-    }
-    return true;
-  }
-
-  ScheduledRadioSlot? _pickInstantLocalSlot({String? extraExcludeId}) {
-    if (_tune.rollingContinuation &&
-        allowsAutoPrebufferForThermal(_snap.thermalLevel)) {
-      return null;
-    }
-    final excluded = extraExcludeId != null && extraExcludeId.isNotEmpty
-        ? {..._replay.failedStageTrackIds, extraExcludeId}
-        : _replay.failedStageTrackIds;
-    return _scheduler.pickStageableReplay(
-      ctx: _schedulerContext(),
-      catalog: _buildUnifiedCatalog(),
-      excludedTrackIds: excluded,
-    );
-  }
-
-  Future<bool> _startLocalRadioSlot(
-    RadioCatalogTrack track, {
-    required bool resumeRadioAfter,
-    int? expectedGen,
-  }) async {
-    Future<bool> tryTrack(RadioCatalogTrack candidate) => candidate.isFavorite
-        ? playFavorite(
-            candidate.id,
-            resumeRadioAfter: resumeRadioAfter,
-            fallbackToFreshOnFailure: false,
-          )
-        : playCachedTrack(
-            candidate.id,
-            startPositionMs: 0,
-            resumeRadioAfter: resumeRadioAfter,
-            fallbackToFreshOnFailure: false,
-          );
-
-    if (_disposed || (expectedGen != null && expectedGen != _opGen)) {
-      return false;
-    }
-    var callGen = _opGen + 1;
-    final ok = await tryTrack(track);
-    if (_disposed || _opGen != callGen) return false;
-    if (ok ||
-        !resumeRadioAfter ||
-        EndlessRadioScheduler.isLocalStartSupersededCode(
-          _lastLocalStartErrorCode,
-        )) {
-      return ok;
-    }
-    final remaining = EndlessRadioScheduler.remainingLocalCandidates(
-      catalog: _buildUnifiedCatalog(),
-      presetId: _tune.presetId,
-      wantVocal: _tune.effectiveLyrics.trim().isNotEmpty,
-      excludeId: track.id,
-    );
-    for (final alt in remaining) {
-      if (_disposed || _opGen != callGen) return false;
-      callGen = _opGen + 1;
-      final altOk = await tryTrack(alt);
-      if (_disposed || _opGen != callGen) return false;
-      if (altOk ||
-          EndlessRadioScheduler.isLocalStartSupersededCode(
-            _lastLocalStartErrorCode,
-          )) {
-        return altOk;
-      }
-    }
-    if (_disposed || _opGen != callGen) return false;
-    if (!allowAutoPrebuffer) {
-      _snap.state = MusicPlaybackState.idle;
-      _enterLatePrebufferWait();
-      _notify();
-      return false;
-    }
-    await _startNewSegment(_bumpOpGen(), continueRolling: false);
-    return false;
-  }
-
-  Future<void> _stageSlot(ScheduledRadioSlot slot) async {
-    final track = slot.track;
-    if (_disposed ||
-        _snap.playingFavoriteId != null ||
-        _benchmark.hasActiveSegment) {
-      return;
-    }
-    if (track == null || _replay.canSkipStaging(track)) return;
-    final gen = _opGen;
-    _replay.beginLoading(track);
-    final ok = await bridge.musicStageLocalNext(
-      id: track.id,
-      source: track.source.wireName,
-      presetId: _tune.presetId,
-      transitionStyle: slot.transitionStyle.wireName,
-    );
-    if (_disposed || gen != _opGen) return;
-    if (!ok) _replay.cancelLoadingIfMatch(track.id);
-  }
-
-  Future<void> _stageBestReplayIfEligible() async {
-    if (_replay.isBusy) return;
-    final slot = _scheduler.pickStageableReplay(
-      ctx: _schedulerContext(),
-      catalog: _buildUnifiedCatalog(),
-      excludedTrackIds: _replay.failedStageTrackIds,
-    );
-    if (slot == null) return;
-    await _stageSlot(slot);
-  }
 
   @override
   void dispose() {
@@ -2388,22 +1403,4 @@ class MusicRadioController extends ChangeNotifier {
     // deactivate() (switching away to TTS) stops playback.
     super.dispose();
   }
-}
-
-class _PendingEarlySkipFeedback {
-  _PendingEarlySkipFeedback({
-    required this.sourcePlayTurnId,
-    required this.trackId,
-    required this.source,
-    required this.opGen,
-    required this.targetSegmentId,
-  });
-
-  final int sourcePlayTurnId;
-  final String trackId;
-  final String source;
-  int opGen;
-  String targetSegmentId;
-  bool handoffConfirmed = false;
-  bool targetPlayingReached = false;
 }
