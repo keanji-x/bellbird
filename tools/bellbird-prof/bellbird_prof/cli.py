@@ -328,6 +328,27 @@ def _build_qnn_and_vulkan_tables(
     return qnn_table, vk_rows
 
 
+def _first_play_state_after(
+    events: Sequence[Any], start_t_ms: float, state: str, seg_id: Optional[int] = 1
+) -> Optional[Any]:
+    """Find the first `play_state` matching `state` at/after `start_t_ms`, preferring foreground (`role=fg`)."""
+    fallback: Optional[Any] = None
+    for ev in events:
+        if ev.ev != "play_state" or ev.t_ms is None or ev.t_ms < start_t_ms:
+            continue
+        if str(ev.fields.get("state", "")) != state:
+            continue
+        ev_seg = parse_seg_id(ev.fields.get("seg"))
+        if seg_id is not None and ev_seg is not None and ev_seg != seg_id:
+            continue
+        role = str(ev.fields.get("role", ""))
+        if role in ("fg", ""):
+            return ev
+        if fallback is None:
+            fallback = ev
+    return fallback
+
+
 def _compute_kpis(
     run: ParsedRun,
     events: Sequence[Any],
@@ -346,7 +367,17 @@ def _compute_kpis(
     ming_f = ming_ev.fields if ming_ev else {}
     dv2 = run.diagnostics_v2
 
-    # TTFA priority: diagnostics_v2 [SELF_CHECK] -> tts_req -> ming_stream -> seg_1 first_chunk.
+    s1 = next(
+        (ev for ev in events if ev.ev == "seg_start" and parse_seg_id(ev.fields.get("seg")) == 1 and ev.t_ms is not None),
+        None,
+    )
+    first_chunk_ms: Optional[float] = None
+    if s1 is not None:
+        fc = _first_play_state_after(events, float(s1.t_ms), "first_chunk", seg_id=1)
+        if fc is not None and fc.t_ms is not None and fc.t_ms >= s1.t_ms:
+            first_chunk_ms = float(fc.t_ms - s1.t_ms)
+
+    # TTFA priority: diagnostics_v2 [SELF_CHECK] -> tts_req -> ming_stream -> seg_1 audible start (fallback gate_open -> first_chunk).
     ttfa_ms: Optional[float] = safe_float(dv2.get("first_pcm_ms"))
     if ttfa_ms is None:
         for ev in events:
@@ -357,11 +388,14 @@ def _compute_kpis(
                     break
     if ttfa_ms is None:
         ttfa_ms = safe_float(ming_f.get("ttfa_ms"))
-    if ttfa_ms is None:
-        s1 = next((ev for ev in events if ev.ev == "seg_start" and parse_seg_id(ev.fields.get("seg")) == 1 and ev.t_ms is not None), None)
-        fc = next((ev for ev in events if ev.ev == "play_state" and ev.fields.get("state") == "first_chunk" and ev.t_ms is not None), None)
-        if s1 and fc and fc.t_ms >= s1.t_ms:
-            ttfa_ms = float(fc.t_ms - s1.t_ms)
+    if ttfa_ms is None and s1 is not None:
+        for st_name in ("start", "gate_open"):
+            ps = _first_play_state_after(events, float(s1.t_ms), st_name, seg_id=1)
+            if ps is not None and ps.t_ms is not None and ps.t_ms >= s1.t_ms:
+                ttfa_ms = float(ps.t_ms - s1.t_ms)
+                break
+        if ttfa_ms is None:
+            ttfa_ms = first_chunk_ms
 
     # Headline ACE RTF strictly over COMPLETED segments (pcm_samples > 0 and wall_ms > 0).
     # ACE pcm_samples is 48 kHz 2-channel stereo interleaved = 96.0 samples/ms.
@@ -439,6 +473,7 @@ def _compute_kpis(
 
     kpis = {
         "ttfa_ms": round(ttfa_ms, 1) if ttfa_ms is not None else None,
+        "first_chunk_ms": round(first_chunk_ms, 1) if first_chunk_ms is not None else None,
         "rtf": round(rtf, 3) if rtf is not None else None,
         "total_wall_ms": round(total_wall_ms, 1) if total_wall_ms is not None else None,
         "audio_ms": round(audio_ms, 1) if (audio_ms is not None and audio_ms > 0) else None,
@@ -487,6 +522,11 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
         "| Metric | Value |",
         "| :--- | ---: |",
         f"| TTFA | {_f(kpis['ttfa_ms'], ' ms', 1)} |",
+        *(
+            [f"| First Chunk | {_f(kpis.get('first_chunk_ms'), ' ms', 1)} |"]
+            if kpis.get("first_chunk_ms") is not None and kpis.get("first_chunk_ms") != kpis.get("ttfa_ms")
+            else []
+        ),
         f"| RTF | {_f(kpis['rtf'], '', 3)} |",
         f"| Total Wall | {_f(kpis['total_wall_ms'], ' ms', 1)} |",
         f"| Completed Audio | {_f(kpis.get('audio_ms'), ' ms', 1)} |",

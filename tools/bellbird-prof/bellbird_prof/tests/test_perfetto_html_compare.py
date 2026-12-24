@@ -166,3 +166,45 @@ def test_overflow_floats_rejected_without_json_error(tmp_path: Path) -> None:
     assert main(["analyze", str(log), "--out", str(out)]) == 0
     json.loads((out / "summary.json").read_text(encoding="utf-8"))
     json.loads((out / "trace.json").read_text(encoding="utf-8"))
+
+
+def test_ace_ttfa_uses_audible_start_and_preserves_first_chunk(tmp_path: Path) -> None:
+    log = tmp_path / "ace_ttfa.log"
+    log.write_text(
+        "BellbirdPerf: ev=warmup_done t_ms=3701876 wall_ms=12386 reused=0 outcome=ok\n"
+        "BellbirdPerf: ev=seg_start t_ms=3701881 seg=1 bg=0 thermal=0 lm_perf=0 dit_perf=2 dec_perf=2 dec_backend=npu frames=736\n"
+        "BellbirdPerf: ev=play_state t_ms=3710036 state=first_chunk role=fg gap_ms=-1 buf_ms=200\n"
+        "BellbirdPerf: ev=play_state t_ms=3730906 state=gate_open role=fg gap_ms=-1 buf_ms=23387\n"
+        "BellbirdPerf: ev=play_state t_ms=3731014 state=start role=fg gap_ms=-1 buf_ms=23607\n"
+        "BellbirdPerf: ev=seg_end t_ms=3732800 seg=1 wall_ms=30919 prefill_ms=100 lm_ms=5000 dit_ms=15000 dec_ms=10000 pcm_samples=2826240\n",
+        encoding="utf-8",
+    )
+    out = tmp_path / "out_ttfa"
+    summary = analyze_run(str(log), out_dir=str(out), write_outputs=True)
+    assert summary["kpis"]["ttfa_ms"] == 29133.0
+    assert summary["kpis"]["first_chunk_ms"] == 8155.0
+    md = (out / "profile_report.md").read_text(encoding="utf-8")
+    assert "| TTFA | 29133.0 ms |" in md
+    assert "| First Chunk | 8155.0 ms |" in md
+
+    # Fallback when `start` is absent: gate_open -> first_chunk.
+    log_gate = tmp_path / "ace_gate.log"
+    log_gate.write_text(
+        "BellbirdPerf: ev=seg_start t_ms=1000 seg=1 bg=0 frames=736\n"
+        "BellbirdPerf: ev=play_state t_ms=2500 state=first_chunk role=fg\n"
+        "BellbirdPerf: ev=play_state t_ms=5200 state=gate_open role=fg\n",
+        encoding="utf-8",
+    )
+    sum_gate = analyze_run(str(log_gate), write_outputs=False)
+    assert sum_gate["kpis"]["ttfa_ms"] == 4200.0
+    assert sum_gate["kpis"]["first_chunk_ms"] == 1500.0
+
+    log_fc = tmp_path / "ace_fc.log"
+    log_fc.write_text(
+        "BellbirdPerf: ev=seg_start t_ms=1000 seg=1 bg=0 frames=736\n"
+        "BellbirdPerf: ev=play_state t_ms=2500 state=first_chunk role=fg\n",
+        encoding="utf-8",
+    )
+    sum_fc = analyze_run(str(log_fc), write_outputs=False)
+    assert sum_fc["kpis"]["ttfa_ms"] == 1500.0
+    assert sum_fc["kpis"]["first_chunk_ms"] == 1500.0
