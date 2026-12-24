@@ -391,4 +391,41 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Reading window keeps the active line anchored on jump', (
+    tester,
+  ) async {
+    _useZhLocale(tester);
+    tester.view.physicalSize = const Size(784, 1744); // 392x872 dp @ 2.0x
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    final fake = FakeVoicePlatformBridge(systemDefaultTts: true);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            padding: const EdgeInsets.only(top: 46, bottom: 24),
+            viewPadding: const EdgeInsets.only(top: 46, bottom: 24),
+            textScaler: const TextScaler.linear(1.16),
+          ),
+          child: child!,
+        ),
+        home: BraunVoiceHome(bridge: fake),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final focus = find.text('像一封迟迟没有寄出的旧信');
+    final position = tester.getCenter(focus).dy;
+    expect(position / 872, inInclusiveRange(0.38, 0.42));
+
+    await tester.tap(find.text('纸页边角早已微微泛黄'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(tester.getCenter(find.text('纸页边角早已微微泛黄')).dy, closeTo(position, 1));
+    await tester.tap(find.byKey(const Key('play_pause_btn')));
+    await tester.pumpAndSettle();
+  });
 }

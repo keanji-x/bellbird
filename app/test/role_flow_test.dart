@@ -302,6 +302,21 @@ void main() {
     },
   );
 
+  testWidgets('Deleting the active custom role falls back to natural', (
+    tester,
+  ) async {
+    final roles = FakeRoles();
+    await open(tester, roles);
+    expect(roles.active, 'night0');
+    await tap(tester, 'manage_night0');
+    await tester.tap(find.text('删除角色'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(roles.active, 'natural');
+    expect(find.text('标准自然'), findsOneWidget);
+  });
+
   testWidgets(
     'Import failure retains text and discard leaves active role alone',
     (tester) async {

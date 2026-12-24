@@ -33,7 +33,7 @@ flutter build apk --debug --target-platform android-arm64
 - [音色列表](lib/features/tts_reading/voice_list_sheet.dart)、[文本编辑](lib/features/tts_reading/excerpt_editor_sheet.dart) 和 [朗读设置](lib/shell/reading_settings_sheet.dart) 共用 [SheetContainer](lib/core/design/sheet_container.dart)。[音色切换测试](test/voice_selection_test.dart) 覆盖首次加载、保存回调顺序和小屏大字号。
 - [ReadingWindow](lib/features/tts_reading/reading_window.dart) 负责高亮、滚动和渐隐。界面使用引擎返回的估算进度，实际朗读节奏可能与高亮略有偏差。
 
-在 `app/` 下执行 `flutter test test/render_snapshots_test.dart` 会将播放器截图写入 `build/review/`，系统朗读流程的 9 张截图位于 `build/review/setup/`。测试模拟 392 × 872 dp、1.16 倍字号和系统栏。在 Linux 上复核定稿时使用 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体。不同字体或 Flutter 版本可能影响像素对比。
+在 `app/` 下执行 `flutter test test/stories/smoke_stories_test.dart` 会以无落盘模式跑完冷启导购、TTS 朗读与 Infinity FM 三条主干冒烟（零磁盘写入）；需出图复核时设置 `BELLBIRD_STORY_SHOTS=1`（可选 `BELLBIRD_STORY_OUT_DIR=<dir>`，默认写入 `build/stories/`），会在真实 `BellbirdApp` 上输出 2.0x PNG、`index.json` 与静态 `storyboard.html`。测试覆盖 392 × 872 dp 标准屏与 320 × 640 dp / 1.35x 窄屏，在 Linux 上优先加载 `/usr/share/fonts/opentype/noto/` 下的 Noto Sans CJK 常规体和粗体（缺字体时优雅降级）。
 
 ## 试听与单音色预览
 
@@ -43,7 +43,7 @@ flutter build apk --debug --target-platform android-arm64
 
 [播放状态测试](test/preview_phase_test.dart) 覆盖等待、取消、失败重试及旧请求回调。每次试听都有独立的 `requestId`。准备期间再次点击可取消。Android 预缓冲后调用 `AudioTrack.play()` 并确认播放状态，Flutter 才展示暂停和声孔动效。该信号无法确认设备是否静音或扬声器实际出声。
 
-执行截图测试后，在 `build/review/phase2/` 查看 8 张模拟状态图。
+需出图复核状态时，运行 `BELLBIRD_STORY_SHOTS=1 flutter test test/stories/smoke_stories_test.dart` 并打开生成的 `storyboard.html`。
 
 ## 系统朗读启用
 
@@ -59,4 +59,4 @@ flutter build apk --debug --target-platform android-arm64
 - [RoleMedia](android/app/src/main/kotlin/io/bellbird/tts/roles/RoleMedia.kt) 使用 Android 系统文件选择器读取视频或音频，提取首条受支持音轨。长素材按约 30 秒窗口定位，解码精度与格式由设备决定。Flutter 仅接收文件名、时间和波形峰值。截取时必须确认授权；底层仍会筛选有效人声。导入不需要录音权限。
 - 确认截取后，原生层先创建可试听的本地声音。编辑器关闭和启动时回收不再被引用的编辑器声音。复制角色共用同一声音。保存后只保留声音特征和风格，不复制完整源文件；要重新截取已保存角色，请重新选择素材。
 - [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/speech/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 64 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。
-- 运行 `flutter test` 后可查看 `build/review/roles/`。测试使用模拟平台事件与参考音轨，覆盖导入授权、失败重试、复制与删除、草稿回退、窄屏和长素材选段。实机需另验音轨解码、克隆质量、重启恢复、系统服务发声与不同模型兼容性。
+- 运行 `flutter test` 可执行角色与导入回归测试；测试使用模拟平台事件与参考音轨，覆盖导入授权、失败重试、复制与删除、草稿回退、窄屏和长素材选段。实机需另验音轨解码、克隆质量、重启恢复、系统服务发声与不同模型兼容性。
