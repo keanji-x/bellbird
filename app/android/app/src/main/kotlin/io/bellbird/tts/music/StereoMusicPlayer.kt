@@ -16,6 +16,7 @@ import android.os.SystemClock
 import android.util.Log
 import io.bellbird.tts.EngineBridge
 import io.bellbird.tts.MusicPlaybackService
+import io.bellbird.tts.diagnostics.BellbirdPerfLog
 import io.bellbird.tts.engine.PlaybackAdmission
 import java.io.File
 import java.nio.ByteBuffer
@@ -26,6 +27,9 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+internal fun parseNumericSegId(raw: String): Long? =
+    raw.removePrefix("seg_").toLongOrNull() ?: raw.toLongOrNull()
 
 internal enum class StartSegmentOutcome {
     STARTED,
@@ -154,8 +158,15 @@ internal class StereoMusicPlayer(
     ) {
         stopPoller()
         val gapMs = consumeForegroundEofGapMs()
+        val segPart = segField(handle.segment.segmentId)
         if (gapMs >= 0L) {
             Log.i("BellbirdMusic", "handoff_gap_ms seg=${handle.segment.segmentId} gap_ms=$gapMs")
+            BellbirdPerfLog.emit {
+                "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gap role=fg$segPart gap_ms=$gapMs buf_ms=${handle.segment.appendedDurationMs}"
+            }
+        }
+        BellbirdPerfLog.emit {
+            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=promote role=fg$segPart gap_ms=$gapMs buf_ms=${handle.segment.appendedDurationMs}"
         }
         pushState(expectedPlaybackGen = handle.activePlayGen, forceServiceSync = true)
         if (!submitSafe(playExecutor) { launchTrackLoop(ActivePlayItem.Streaming(handle), handle.activePlayGen) }) {
@@ -174,6 +185,9 @@ internal class StereoMusicPlayer(
             "BellbirdMusic",
             "promote_buffering seg=${eager.segment.segmentId} npu_released=${eager.npuReleased} gate_opened=${eager.startGateOpened}",
         )
+        BellbirdPerfLog.emit {
+            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=promote role=bg${segField(eager.segment.segmentId)} gap_ms=-1 buf_ms=${eager.segment.appendedDurationMs}"
+        }
         val launchNow = synchronized(stateLock) {
             slotCoord.tryClaimEagerForegroundStartLocked(
                 handle = eager,
@@ -289,6 +303,11 @@ internal class StereoMusicPlayer(
                 "BellbirdMusic",
                 "thermal_change os_status=$osStatus batt_c=$tempLabel npu_level=$effectiveNpuLevel level=${decision.levelName} allow_prebuf=${!decision.isCritical}",
             )
+            BellbirdPerfLog.emit {
+                val batPart = if (resolvedBatteryTenths > 0) " bat_c=$tempLabel" else ""
+                val effPart = if (effectiveNpuLevel in 0..3) " eff=$effectiveNpuLevel" else ""
+                "ev=thermal t_ms=${BellbirdPerfLog.nowMs()} os=$osStatus$batPart$effPart"
+            }
         }
         if (!emitUpdate) return
         val cancelledTask = decision.cancelledTask
@@ -678,6 +697,9 @@ internal class StereoMusicPlayer(
                 warmupCoord.finish(ticket, succeeded = succeeded, currentModelGeneration = finishModelGen)
                 val elapsedMs = SystemClock.elapsedRealtime() - startMs
                 Log.i("BellbirdMusic", "warmup_done elapsed_ms=$elapsedMs outcome=$outcome")
+                BellbirdPerfLog.emit {
+                    "ev=warmup_done t_ms=${BellbirdPerfLog.nowMs()} wall_ms=$elapsedMs reused=0 outcome=${normalizeWarmupPerfOutcome(outcome)}"
+                }
             }
         }
         val submitted = synchronized(stateLock) {
@@ -892,10 +914,28 @@ internal class StereoMusicPlayer(
                 )
             ) {
                 PrebufferAdmissionResult.REJECT_DESTROYED -> return
-                PrebufferAdmissionResult.REJECT_STOPPED -> rejectLocked("stopped")
-                PrebufferAdmissionResult.REJECT_ERROR -> rejectLocked("error")
-                PrebufferAdmissionResult.REJECT_THERMAL -> rejectLocked("thermal_critical")
+                PrebufferAdmissionResult.REJECT_STOPPED -> {
+                    BellbirdPerfLog.emit {
+                        "ev=prebuf_req t_ms=${BellbirdPerfLog.nowMs()}${segField(segmentId)} reason=stopped"
+                    }
+                    rejectLocked("stopped")
+                }
+                PrebufferAdmissionResult.REJECT_ERROR -> {
+                    BellbirdPerfLog.emit {
+                        "ev=prebuf_req t_ms=${BellbirdPerfLog.nowMs()}${segField(segmentId)} reason=error"
+                    }
+                    rejectLocked("error")
+                }
+                PrebufferAdmissionResult.REJECT_THERMAL -> {
+                    BellbirdPerfLog.emit {
+                        "ev=prebuf_req t_ms=${BellbirdPerfLog.nowMs()}${segField(segmentId)} reason=thermal_critical"
+                    }
+                    rejectLocked("thermal_critical")
+                }
                 PrebufferAdmissionResult.ACCEPT -> {
+                    BellbirdPerfLog.emit {
+                        "ev=prebuf_req t_ms=${BellbirdPerfLog.nowMs()}${segField(segmentId)} reason=ok"
+                    }
                     thermalGate.wakeAll()
                     // Cancel ONLY an unpromoted prior prebuffer; a promoted handle now lives on
                     // `activeForegroundHandle` with its own token/stream slots and continues draining GPU.
@@ -1140,7 +1180,12 @@ internal class StereoMusicPlayer(
                         val openedNow = if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
                             startGateCoord.onNpuReleased(
                                 npuReleased = handle.npuReleased,
-                                onOpened = { handle.startGateOpened = true },
+                                onOpened = {
+                                    handle.startGateOpened = true
+                                    BellbirdPerfLog.emit {
+                                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=${handle.segment.appendedDurationMs}"
+                                    }
+                                },
                             )
                         } else {
                             false
@@ -1153,8 +1198,14 @@ internal class StereoMusicPlayer(
                         )
                     },
                     onChunk = { tmp, n, readStartMs, readEndMs, eof, stopPoller ->
+                        val wasFirstChunk = !handle.segment.hasFirstChunk && n > 0
                         handle.segment.append(tmp, 0, n)
                         val appendedMs = handle.segment.appendedDurationMs
+                        if (wasFirstChunk) {
+                            BellbirdPerfLog.emit {
+                                "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=first_chunk role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=$appendedMs"
+                            }
+                        }
                         if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
                             val openedNow = if (!eof || handle.awaitingForegroundStart) {
                                 startGateCoord.onChunk(
@@ -1163,7 +1214,12 @@ internal class StereoMusicPlayer(
                                     appendedTotalMs = appendedMs,
                                     eof = eof,
                                     npuReleased = handle.npuReleased,
-                                    onOpened = { handle.startGateOpened = true },
+                                    onOpened = {
+                                        handle.startGateOpened = true
+                                        BellbirdPerfLog.emit {
+                                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=$appendedMs"
+                                        }
+                                    },
                                 )
                             } else {
                                 startGateCoord.recordChunk(
@@ -1854,6 +1910,7 @@ internal class StereoMusicPlayer(
             autoDetectChunk256 = true,
         )
         val startTriggered = AtomicBoolean(false)
+        val firstChunkLogged = AtomicBoolean(false)
         fun maybeTriggerStart(readStartMs: Long, readEndMs: Long, eof: Boolean, stopPoller: () -> Unit) {
             if (startTriggered.get() || isStale()) return
             val appendedTotalMs = seg.appendedDurationMs
@@ -1863,7 +1920,12 @@ internal class StereoMusicPlayer(
                 appendedTotalMs = appendedTotalMs,
                 eof = eof,
                 npuReleased = handle.npuReleased,
-                onOpened = { handle.startGateOpened = true },
+                onOpened = {
+                    handle.startGateOpened = true
+                    BellbirdPerfLog.emit {
+                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=fg${segField(seg.segmentId)} gap_ms=-1 buf_ms=$appendedTotalMs"
+                    }
+                },
             )
             if ((opened || (eof && seg.hasFirstChunk)) && startTriggered.compareAndSet(false, true)) {
                 stopPoller()
@@ -1886,7 +1948,12 @@ internal class StereoMusicPlayer(
                 handle.npuReleased = true
                 val openedNow = startGateCoord.onNpuReleased(
                     npuReleased = true,
-                    onOpened = { handle.startGateOpened = true },
+                    onOpened = {
+                        handle.startGateOpened = true
+                        BellbirdPerfLog.emit {
+                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=fg${segField(seg.segmentId)} gap_ms=-1 buf_ms=${seg.appendedDurationMs}"
+                        }
+                    },
                 )
                 val shouldPush = synchronized(stateLock) {
                     if (destroyed.get() ||
@@ -1910,6 +1977,11 @@ internal class StereoMusicPlayer(
             },
             onChunk = { tmp, n, readStartMs, readEndMs, eof, stopPoller ->
                 seg.append(tmp, 0, n)
+                if (n > 0 && firstChunkLogged.compareAndSet(false, true)) {
+                    BellbirdPerfLog.emit {
+                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=first_chunk role=fg${segField(seg.segmentId)} gap_ms=-1 buf_ms=${seg.appendedDurationMs}"
+                    }
+                }
                 maybeTriggerStart(readStartMs, readEndMs, eof, stopPoller)
             },
             onEof = { readStartMs, readEndMs, stopPoller ->
@@ -2124,7 +2196,15 @@ internal class StereoMusicPlayer(
                         return
                     }
                     pushState(expectedPlaybackGen = myPlayGen)
+                    BellbirdPerfLog.emit {
+                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=start role=fg${segField(streaming.segmentId)} gap_ms=-1 buf_ms=${streaming.appendedDurationMs}"
+                    }
                     var lastEmitMs = 0L
+                    var lastUnderruns = if (BellbirdPerfLog.isEnabled()) {
+                        runCatching { track.underrunCount }.getOrDefault(0)
+                    } else {
+                        -1
+                    }
                     val outcome = runStreamingSegmentLoop(
                         seg = streaming,
                         stepBytes = stepBytes,
@@ -2166,6 +2246,19 @@ internal class StereoMusicPlayer(
                                 }
                             }
                             if (updated) {
+                                if (BellbirdPerfLog.isEnabled()) {
+                                    val curUnderruns = runCatching { track.underrunCount }
+                                        .getOrDefault(lastUnderruns.coerceAtLeast(0))
+                                    if (lastUnderruns < 0) {
+                                        lastUnderruns = curUnderruns
+                                    } else if (curUnderruns > lastUnderruns) {
+                                        val delta = curUnderruns - lastUnderruns
+                                        BellbirdPerfLog.emit {
+                                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=underrun role=fg${segField(streaming.segmentId)} gap_ms=0 underruns=$delta buf_ms=${streaming.appendedDurationMs}"
+                                        }
+                                        lastUnderruns = curUnderruns
+                                    }
+                                }
                                 val now = System.currentTimeMillis()
                                 if (now - lastEmitMs >= 120L) {
                                     lastEmitMs = now
@@ -2176,6 +2269,11 @@ internal class StereoMusicPlayer(
                         onStartCrossfade = { startCrossfadeIfAllowed(track, myPlayGen) },
                     )
                     writeFailed = outcome.writeFailed
+                    if (!writeFailed && outcome.completedNaturally) {
+                        BellbirdPerfLog.emit {
+                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=eof role=fg${segField(streaming.segmentId)} gap_ms=-1 buf_ms=${streaming.appendedDurationMs}"
+                        }
+                    }
                     val handoffStream = outcome.handoffStreaming
                     val nextSeg = outcome.nextSegment
                     if (handoffStream != null && !writeFailed) {
@@ -2277,6 +2375,9 @@ internal class StereoMusicPlayer(
                     }
                     if (!stillCurrent) return
                     pushState(expectedPlaybackGen = myPlayGen)
+                    BellbirdPerfLog.emit {
+                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=start role=buf${segField(activeSeg.segmentId)} gap_ms=-1 buf_ms=${activeSeg.durationMs}"
+                    }
 
                     var lastEmitMs = 0L
                     val outcome = runBufferedSegmentLoop(
@@ -2327,6 +2428,11 @@ internal class StereoMusicPlayer(
                         onStartCrossfade = { startCrossfadeIfAllowed(track, myPlayGen) },
                     )
                     writeFailed = outcome.writeFailed
+                    if (!writeFailed && outcome.completedNaturally) {
+                        BellbirdPerfLog.emit {
+                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=eof role=buf${segField(activeSeg.segmentId)} gap_ms=-1 buf_ms=${activeSeg.durationMs}"
+                        }
+                    }
                     var nextItem: ActivePlayItem? = when {
                         outcome.nextBuffered != null ->
                             ActivePlayItem.Buffered(outcome.nextBuffered, outcome.nextOffset, isPrebuffered = true)
@@ -2455,5 +2561,21 @@ internal class StereoMusicPlayer(
             }
         }
         return done
+    }
+
+    private companion object {
+        fun segField(segmentId: String): String =
+            parseNumericSegId(segmentId)?.takeIf { it >= 0L }?.let { " seg=$it" }.orEmpty()
+
+        fun normalizeWarmupPerfOutcome(raw: String): String = when {
+            raw == "ok" -> "ok"
+            raw == "done" -> "done"
+            raw == "cancelled" || raw == "cancel" -> "cancel"
+            raw == "skipped" || raw == "busy" || raw == "superseded" ||
+                raw == "not_ready" || raw == "not_music" -> "rejected"
+            raw == "error" || raw == "token_failed" ||
+                raw.startsWith("open_failed_") || raw.startsWith("read_failed_") -> "error"
+            else -> "incomplete"
+        }
     }
 }

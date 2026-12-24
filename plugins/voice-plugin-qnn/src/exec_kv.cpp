@@ -622,14 +622,15 @@ int32_t run_kv_batch(
         std::copy_n(in[3].data, 4 * D, b.lm_sin_buf.data());
     }
     try {
-        const Ort::RunOptions& run_opts = select_run_opts(h, b.last_perf_hint, params->perf_hint);
+        bool used_ovr = false;
+        const Ort::RunOptions& run_opts = select_run_opts(h, b.last_perf_hint, params->perf_hint, &used_ovr);
         ++h->aux_calls;
         const auto run_t0 = SteadyClock::now();
         b.session->Run(
             run_opts,
             b.lm_in_names.data(), b.lm_in_tensors.data(), b.lm_in_names.size(),
             b.lm_out_names.data(), b.lm_out_tensors.data(), b.lm_out_names.size());
-        timer.record_run(run_t0, SteadyClock::now());
+        timer.record_run_role(2u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
         b.last_perf_hint = params->perf_hint;
     } catch (const std::exception& e) {
         b.positions.fill(0);
@@ -799,8 +800,9 @@ int32_t run_kv_shard(
     try {
         if (seq_len >= 2u && h->lm_pf16_session != nullptr &&
             static_cast<size_t>(seq_len) <= kv.prefill_chunk) {
+            bool used_ovr = false;
             const Ort::RunOptions& run_opts =
-                select_run_opts(h, h->pf16_last_perf_hint, params->perf_hint);
+                select_run_opts(h, h->pf16_last_perf_hint, params->perf_hint, &used_ovr);
             const size_t S = kv.prefill_chunk;
             const size_t total_kv = max_seq + S;
             for (size_t q = 0; q < S; ++q) {
@@ -837,7 +839,7 @@ int32_t run_kv_shard(
                 run_opts,
                 kv.pf16_in_names.data(), kv.pf16_in_tensors.data(), kv.pf16_in_names.size(),
                 kv.pf16_out_names.data(), kv.pf16_out_tensors.data(), kv.pf16_out_names.size());
-            timer.record_run(run_t0, SteadyClock::now());
+            timer.record_run_role(1u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
             h->pf16_last_perf_hint = params->perf_hint;
 
             // Validate ALL active output slices (x_out, k_out, v_out) BEFORE scattering into KV.
@@ -897,15 +899,16 @@ int32_t run_kv_shard(
                         HD * sizeof(float));
                 }
 
+                bool used_ovr = false;
                 const Ort::RunOptions& run_opts =
-                    select_run_opts(h, h->session_last_perf_hint, params->perf_hint);
+                    select_run_opts(h, h->session_last_perf_hint, params->perf_hint, &used_ovr);
                 ++h->primary_calls;
                 const auto run_t0 = SteadyClock::now();
                 h->session->Run(
                     run_opts,
                     kv.in_names.data(), kv.in_tensors.data(), kv.in_names.size(),
                     kv.out_names.data(), kv.out_tensors.data(), kv.out_names.size());
-                timer.record_run(run_t0, SteadyClock::now());
+                timer.record_run_role(0u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
                 h->session_last_perf_hint = params->perf_hint;
 
                 // Validate ALL outputs (x_out, k_out, v_out) BEFORE scattering into persistent KV.

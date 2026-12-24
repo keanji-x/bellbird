@@ -582,8 +582,10 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         h->model_path = paths.load_path;
         h->hexagon_arch = probed_arch;
 
+        const auto open_t0 = SteadyClock::now();
         bool htp_shared_enabled = false;
         bool append_htp_shared_enabled = false;
+        bool open_share_ctx = false;
         const bool allow_htp_shared = voice_qnn::subgraph_uses_htp_shared(
             sg,
             std::getenv("VOICE_QNN_DISABLE_SHMEM"),
@@ -635,6 +637,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             const bool aux_shared = voice_qnn::aux_shares_ep_context(paths.aux_is_v8, paths.aux_is_append);
             const bool has_shared_third = has_b4 || (has_aux && aux_shared);
             const bool plan_needs_share = has_pf16 || has_shared_third;
+            open_share_ctx = plan_needs_share;
             const std::string& third_path = has_b4 ? paths.b4_path : paths.aux_path;
 
             std::unique_lock<std::mutex> share_lock(g_ort_share_mu, std::defer_lock);
@@ -763,29 +766,52 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         }
         const char* disabled_or_fallback = allow_htp_shared ? "fallback" : "off";
         std::string htp_shared_tag = "na";
+        std::array<const char*, 3> role_shared{"off", "off", "off"};
         if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv) {
             const char* p_tag = (*kv)->uses_shared ? "ok" : disabled_or_fallback;
+            role_shared = {p_tag, p_tag, p_tag};
             if ((*kv)->b4 != nullptr) {
                 const char* b_tag = (*kv)->b4->uses_shared ? "ok" : disabled_or_fallback;
+                role_shared[2] = b_tag;
                 htp_shared_tag = std::string(p_tag) + "/" + b_tag;
             } else {
                 htp_shared_tag = p_tag;
             }
         } else if (auto* st = std::get_if<std::unique_ptr<StatelessState>>(&h->state); st && *st) {
-            htp_shared_tag = (*st)->uses_shared ? "ok" : disabled_or_fallback;
+            const char* p_tag = (*st)->uses_shared ? "ok" : disabled_or_fallback;
+            const char* a_tag = "off";
+            if (!(*st)->alts.empty()) {
+                bool any_ok = false;
+                bool any_fallback = false;
+                for (const auto& alt : (*st)->alts) {
+                    if (alt == nullptr) continue;
+                    if (alt->uses_shared) any_ok = true;
+                    else if (allow_htp_shared) any_fallback = true;
+                }
+                a_tag = any_fallback ? "fallback" : (any_ok ? "ok" : "off");
+            }
+            role_shared = {p_tag, "off", a_tag};
+            htp_shared_tag = p_tag;
         } else if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
-            htp_shared_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
+            const char* p_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
+            role_shared = {p_tag, p_tag, p_tag};
+            htp_shared_tag = p_tag;
         } else if (auto* kp = std::get_if<std::unique_ptr<KvPairState>>(&h->state); kp && *kp) {
             const char* p_tag = ((*kp)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
+            role_shared = {p_tag, p_tag, p_tag};
             if ((*kp)->has_append) {
                 const char* a_tag = !voice_qnn::kv_pair_append_uses_htp_shared()
                                         ? "off"
                                         : (((*kp)->append_shared_alloc != nullptr) ? "ok" : "fallback");
+                role_shared[2] = a_tag;
                 htp_shared_tag = std::string(p_tag) + "/" + a_tag;
             } else {
                 htp_shared_tag = p_tag;
             }
         }
+        const char* htp_shared_perf = voice_qnn::normalize_htp_shared_perf_tag(htp_shared_tag);
+        h->htp_shared_perf = htp_shared_perf;
+        h->role_htp_shared = role_shared;
         VOICE_QNN_LOGI("opened %s on qnn-htp-v%u (batch=%u, pf=%s, aux=%s, htp_shared=%s, rpc_lat=%u)",
                        sg.c_str(),
                        static_cast<unsigned>(probed_arch),
@@ -794,6 +820,19 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                        aux_tag,
                        htp_shared_tag.c_str(),
                        static_cast<unsigned>(active_rpc_lat));
+        if (perf_enabled()) {
+            const uint32_t rpc_lat_ok = (configured_rpc_lat == 0u || active_rpc_lat > 0u) ? 1u : 0u;
+            const uint32_t share_ctx_val = open_share_ctx ? 1u : 0u;
+            const double open_ms = static_cast<double>(elapsed_us(open_t0, SteadyClock::now())) / 1000.0;
+            char perf_buf[512];
+            if (voice_qnn::format_qnn_open_line(
+                    perf_buf, sizeof(perf_buf), perf_boot_ms(),
+                    sg.c_str(), info.target_tag,
+                    config->initial_perf_hint, htp_shared_perf,
+                    rpc_lat_ok, share_ctx_val, h->vtcm_mb, open_ms) > 0) {
+                perf_emit(perf_buf);
+            }
+        }
 
         *out_handle = h.release();
         set_global_error_cstr("");
@@ -857,6 +896,10 @@ VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
     try {
         if (handle == nullptr) return;
         auto* h = static_cast<QnnPluginHandle*>(handle);
+        {
+            std::lock_guard<std::mutex> lock(h->run_mu);
+            flush_all_role_stats_locked(h);
+        }
         const uint64_t total_calls = h->primary_calls + h->pf_calls + h->aux_calls;
         if (total_calls > 0u) {
             VOICE_QNN_LOGI(

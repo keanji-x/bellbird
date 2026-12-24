@@ -412,16 +412,20 @@ int32_t run_recurrent_stateful(
             out_vals.push_back(Ort::Value::CreateTensor(bank.trace_out_buf.mem_info(bank.shared_mem_info, cpu_mi), bank.trace_out_buf.data(), tr_elems * sizeof(uint16_t), sh_tr.data(), sh_tr.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16));
         }
 
-        const Ort::RunOptions& run_opts = select_run_opts(h, *active_last_perf, params->perf_hint);
-        if (active_session == h->session.get()) ++h->primary_calls;
-        else if (active_session == h->lm_pf16_session.get()) ++h->pf_calls;
+        bool used_ovr = false;
+        const Ort::RunOptions& run_opts = select_run_opts(h, *active_last_perf, params->perf_hint, &used_ovr);
+        const size_t role_idx = (active_session == h->session.get()) ? 0u
+                              : (active_session == h->lm_pf16_session.get()) ? 1u
+                              : 2u;
+        if (role_idx == 0u) ++h->primary_calls;
+        else if (role_idx == 1u) ++h->pf_calls;
         else ++h->aux_calls;
         const auto run_t0 = SteadyClock::now();
         active_session->Run(
             run_opts,
             kInNames, in_vals.data(), in_vals.size(),
             out_names.data(), out_vals.data(), no_graph);
-        timer.record_run(run_t0, SteadyClock::now());
+        timer.record_run_role(role_idx, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
         *active_last_perf = params->perf_hint;
 
         if (!all_finite(h_out->data, h_elems)) {

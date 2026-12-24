@@ -9,6 +9,7 @@
 //     `VOICE_LITERT_ALLOW_CPU=1` for local verification and SNR testing
 //   - `accel_bundle_manifest.json` verification (`O_NOFOLLOW`, SHA-256, `model_fp`, `target_tag`)
 #include "litert_plan.h"
+#include "../common/perf_bridge.h"
 #include "voice_accel_plugin.h"
 
 #include "litert/c/litert_any.h"
@@ -24,9 +25,12 @@
 
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -56,6 +60,12 @@ thread_local char g_last_error[kLastErrorCap] = "";
 thread_local char g_handle_error_copy[kLastErrorCap] = "";
 // LiteRT 2.5.0 requires callers to serialize NPU compiled-model creation across handles.
 std::mutex g_compile_mutex;
+
+using bellbird_perf::PerfClock;
+using bellbird_perf::perf_boot_ms;
+using bellbird_perf::perf_elapsed_us;
+using bellbird_perf::perf_emit;
+using bellbird_perf::perf_enabled;
 
 void set_global_error_cstr(const char* msg) noexcept {
     std::snprintf(g_last_error, kLastErrorCap, "%s", msg ? msg : "");
@@ -212,6 +222,8 @@ struct LiteRtHandle {
     std::string last_error;
     std::string target_tag;
     std::string subgraph_id;
+    const char* delegate_name = "cpu";
+    voice_litert::LiteRtPerfStat perf_stat{};
 
     // Read-only file mapping backing `LiteRtCreateModelFromBuffer`. Declared before LiteRT
     // handles so `~LiteRtHandle()` explicitly destroys `in_buffers`, `out_buffers`, `compiled`,
@@ -696,6 +708,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         for (size_t s = 0; s < h->plan.outputs.size(); ++s) {
             h->out_staging[s].resize(h->plan.outputs[s].numel, 0.0f);
         }
+        h->delegate_name = voice_litert::delegate_name_for_target(kind);
 
         // Compilation, non-CPU acceleration checks, and I/O requirement reflection are complete.
         // Drop clean file-backed page-cache RSS immediately while keeping the mapping alive for
@@ -729,6 +742,8 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
         }
         auto* h = static_cast<LiteRtHandle*>(handle);
         std::lock_guard<std::mutex> lock(h->mutex);
+        const bool prof = perf_enabled();
+        const auto t0 = prof ? PerfClock::now() : PerfClock::time_point{};
 
         std::string err;
         if (!voice_litert::validate_stateless_run_params(params, &err)) {
@@ -780,10 +795,12 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
         }
 
         // Synchronous execution of signature 0.
+        const auto run_t0 = prof ? PerfClock::now() : PerfClock::time_point{};
         LiteRtStatus st = LiteRtRunCompiledModel(
             h->compiled, 0,
             h->in_buffers.size(), h->in_buffers.data(),
             h->out_buffers.size(), h->out_buffers.data());
+        const auto run_t1 = prof ? PerfClock::now() : PerfClock::time_point{};
         if (st != kLiteRtStatusOk) {
             return h->fail(VOICE_ACCEL_ERR_RUNTIME, litert_err("LiteRtRunCompiledModel", st));
         }
@@ -832,6 +849,21 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
             }
         }
 
+        if (prof) {
+            const uint64_t total_us = perf_elapsed_us(t0, PerfClock::now());
+            const uint64_t run_us = perf_elapsed_us(run_t0, run_t1);
+            const uint64_t bnd_us = (total_us > run_us) ? (total_us - run_us) : 0u;
+            voice_litert::record_litert_stat_step(
+                h->perf_stat,
+                h->subgraph_id.c_str(),
+                h->delegate_name,
+                run_us,
+                bnd_us,
+                perf_boot_ms(),
+                perf_emit);
+        } else {
+            voice_litert::reset_litert_stat(h->perf_stat);
+        }
         h->last_error.clear();
         return VOICE_ACCEL_OK;
     } catch (const std::exception& e) {
@@ -845,7 +877,17 @@ VOICE_EXPORT int32_t voice_accel_run_v3(
 
 VOICE_EXPORT void voice_accel_close_v3(void* handle) {
     try {
-        delete static_cast<LiteRtHandle*>(handle);
+        auto* h = static_cast<LiteRtHandle*>(handle);
+        if (h != nullptr) {
+            std::lock_guard<std::mutex> lock(h->mutex);
+            if (perf_enabled()) {
+                voice_litert::flush_litert_stat(
+                    h->perf_stat, h->subgraph_id.c_str(), h->delegate_name, perf_boot_ms(), perf_emit);
+            } else {
+                voice_litert::reset_litert_stat(h->perf_stat);
+            }
+        }
+        delete h;
     } catch (...) {
         // Never allow exceptions to cross C-ABI boundary.
     }
