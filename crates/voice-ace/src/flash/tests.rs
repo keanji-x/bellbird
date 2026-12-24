@@ -239,7 +239,7 @@ fn select_stage_perf_hints_policy_and_env_overrides() {
     // Default policy matrix (no env overrides).
     assert_eq!(
         select_stage_perf_hints_with_env(false, ThermalLevel::None, None, None),
-        (PerfHint::Burst, PerfHint::Balanced)
+        (PerfHint::Burst, PerfHint::Eco)
     );
     assert_eq!(
         select_stage_perf_hints_with_env(true, ThermalLevel::None, None, None),
@@ -287,7 +287,7 @@ fn select_stage_perf_hints_policy_and_env_overrides() {
     );
     assert_eq!(
         select_stage_perf_hints_with_env(false, ThermalLevel::None, None, Some("bogus")),
-        (PerfHint::Burst, PerfHint::Balanced)
+        (PerfHint::Burst, PerfHint::Eco)
     );
 
     // Text encoder defaults to Sustained and honors ACE_PERF_HINT.
@@ -741,6 +741,97 @@ fn select_decoder_tail_perf_hint_and_micro_kernel_fallback_specs() {
     assert_eq!(fb["dec_tail_hi"].inputs["x"], vec![1, 2, 20, 5]);
     assert_eq!(fb["dec_tail_hi"].inputs.len(), 1);
     assert_eq!(fb["dec_tail_mid"].outputs["spectrum"], vec![1, 2, 20, 512]);
+
+    // Per-subgraph init_perf overrides for ace-v6 micro-kernel vs ace-v5 monolithic decoder.
+    let base_cfg = AceConfig {
+        target: "v79".into(), capacity: 64, frames: 256, prefill: 16, prompt_len: 16, lyrics_len: 16,
+        dit_seq: 384, loop_depth: 1, dit_steps: 5, dit_cache: 4, tokens: 64,
+        varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 126,
+        flat_layout: true, model_fp: Some([0x42; 16]),
+        dspark: None, short_dit: None, npu_decoder: None,
+        render_profiles: RenderProfiles::default(), solver_override: None,
+    };
+    assert!(bundle_init_perf_overrides_with_env(&base_cfg, None, None).is_empty());
+
+    let mut v5_meta = meta.clone();
+    v5_meta.tail.micro_kernel = None;
+    let v5_cfg = AceConfig { npu_decoder: Some(v5_meta), ..base_cfg.clone() };
+    assert!(bundle_init_perf_overrides_with_env(&v5_cfg, None, None).is_empty());
+
+    let v6_cfg = AceConfig { npu_decoder: Some(meta.clone()), ..base_cfg };
+    let default_ov = bundle_init_perf_overrides_with_env(&v6_cfg, None, None);
+    assert_eq!(default_ov.len(), 3);
+    assert_eq!(default_ov["dec_tail_lo"], PerfHint::Burst);
+    assert_eq!(default_ov["dec_tail_mid"], PerfHint::Burst);
+    assert_eq!(default_ov["dec_tail_hi"], PerfHint::Burst);
+
+    let env_dec_ov = bundle_init_perf_overrides_with_env(&v6_cfg, Some("eco"), Some("balanced"));
+    assert_eq!(env_dec_ov["dec_tail_lo"], PerfHint::Balanced);
+    assert_eq!(env_dec_ov["dec_tail_mid"], PerfHint::Balanced);
+    assert_eq!(env_dec_ov["dec_tail_hi"], PerfHint::Balanced);
+
+    let env_global_ov = bundle_init_perf_overrides_with_env(&v6_cfg, Some("sustained"), None);
+    assert_eq!(env_global_ov["dec_tail_lo"], PerfHint::Sustained);
+    assert_eq!(env_global_ov["dec_tail_mid"], PerfHint::Sustained);
+    assert_eq!(env_global_ov["dec_tail_hi"], PerfHint::Sustained);
+
+    let env_bogus_dec_ov = bundle_init_perf_overrides_with_env(&v6_cfg, Some("eco"), Some("bogus"));
+    assert_eq!(env_bogus_dec_ov["dec_tail_lo"], PerfHint::Eco);
+    assert_eq!(env_bogus_dec_ov["dec_tail_mid"], PerfHint::Eco);
+    assert_eq!(env_bogus_dec_ov["dec_tail_hi"], PerfHint::Eco);
+
+    // Flash::activate_npu opens dec_pre/dec_front at Balanced and dec_tail_{lo,mid,hi} at Burst.
+    struct OpenPerfSg { id: String, h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo }
+    impl CompiledSubgraph for OpenPerfSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            for o in outs { o.data.fill(0.0); }
+            Ok(())
+        }
+    }
+    struct OpenPerfBe { h: Arc<AccelBackendHealth>, opened: Arc<Mutex<BTreeMap<String, PerfHint>>> }
+    impl AccelBackend for OpenPerfBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], perf: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opened.lock().unwrap().insert(id.to_string(), perf);
+            let info = voice_hal::plugin_abi::AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(OpenPerfSg { id: id.to_string(), h: self.h.clone(), info }))
+        }
+    }
+
+    let tmp = TempTestDir::new("dec_tail_init_perf");
+    let dec_ids = ["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"];
+    for id in dec_ids {
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), format!(r#"{{"subgraph":"{id}","vtcm_mb":8}}"#)).unwrap();
+    }
+    let fb_strict: BTreeMap<String, FallbackSpec> = fb
+        .into_iter()
+        .map(|(k, v)| (k, FallbackSpec::Strict(v)))
+        .collect();
+    let opened = Arc::new(Mutex::new(BTreeMap::new()));
+    let be = Arc::new(OpenPerfBe { h: Arc::new(AccelBackendHealth::new()), opened: opened.clone() });
+    let flash = Flash::from_backend_with_specs(
+        be, &tmp.0, &dec_ids, PerfHint::Balanced, None, true, Some([0x42; 16]), None, Some(&fb_strict),
+    )
+    .unwrap()
+    .with_subgraph_init_perf(default_ov);
+    flash.activate_npu().unwrap();
+
+    let got = opened.lock().unwrap();
+    assert_eq!(got.len(), 5);
+    assert_eq!(got["dec_pre"], PerfHint::Balanced);
+    assert_eq!(got["dec_front"], PerfHint::Balanced);
+    assert_eq!(got["dec_tail_lo"], PerfHint::Burst);
+    assert_eq!(got["dec_tail_mid"], PerfHint::Burst);
+    assert_eq!(got["dec_tail_hi"], PerfHint::Burst);
 }
 
 #[test]

@@ -256,18 +256,20 @@ impl AceMusicPipeline {
         #[cfg(test)]
         if let Some(factory) = &self.backend_factory {
             let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-            return Flash::from_backend_with_specs(
+            let init_perf = crate::flash::bundle_init_perf_overrides(cfg);
+            return Ok(Flash::from_backend_with_specs(
                 factory(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
                 Some((self.assets.model_fp(), self.assets.dims_tuple())), Some(&fallback_specs),
-            );
+            )?.with_subgraph_init_perf(init_perf));
         }
         match &self.backend_override {
             Some(be) => {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-                Flash::from_backend_with_specs(
+                let init_perf = crate::flash::bundle_init_perf_overrides(cfg);
+                Ok(Flash::from_backend_with_specs(
                     be.clone(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
                     Some((self.assets.model_fp(), self.assets.dims_tuple())), Some(&fallback_specs),
-                )
+                )?.with_subgraph_init_perf(init_perf))
             }
             None => Flash::open_with_dirs_perf(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets, initial_perf),
         }
