@@ -48,6 +48,7 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var bufferingPaused: Boolean = false
     @Volatile var launchingBufferedNext: Boolean = false
     @Volatile var npuReleased: Boolean = false
+    @Volatile var renderComplete: Boolean = false
     @Volatile var lastForegroundEofMs: Long = 0L
     @Volatile var lastError: String? = null
     var explicitlyStopped: Boolean = false
@@ -196,6 +197,7 @@ internal class DualSlotPlaybackCoordinator(
         launchingBufferedNext = false
         bufferingPaused = false
         npuReleased = committed.handle.npuReleased
+        renderComplete = false
         thermalGate.wakeAll()
         return committed
     }
@@ -265,6 +267,7 @@ internal class DualSlotPlaybackCoordinator(
         stageCurrent = if (promotedStage != null) promotedCur else 0L
         stageTotal = if (promotedStage != null) promotedTot else 0L
         npuReleased = h.npuReleased
+        renderComplete = false
         lastForegroundEofMs = nowMs()
         thermalGate.wakeAll()
         return h
@@ -619,6 +622,7 @@ internal class DualSlotPlaybackCoordinator(
         launchingBufferedNext = false
         bufferingPaused = false
         npuReleased = false
+        renderComplete = false
         lastError = errorCode
         state = "error"
         amplitude = 0.0
@@ -762,6 +766,7 @@ internal class DualSlotPlaybackCoordinator(
             "seed" to activeSeed,
             "thermalLevel" to thermalGate.currentAdvice().levelName,
             "npuReleased" to npuReleased,
+            "renderComplete" to renderComplete,
             "error" to lastError,
         )
     }

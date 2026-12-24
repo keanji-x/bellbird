@@ -16,6 +16,7 @@ internal data class MusicFavoriteMeta(
     val durationMs: Long,
     val sizeBytes: Long,
     val createdAtMs: Long,
+    val lyricId: String? = null,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -27,6 +28,7 @@ internal data class MusicFavoriteMeta(
         "durationMs" to durationMs,
         "sizeBytes" to sizeBytes,
         "createdAtMs" to createdAtMs,
+        "lyricId" to lyricId,
     )
 
     fun toJson(): String = buildString {
@@ -40,6 +42,8 @@ internal data class MusicFavoriteMeta(
         append(",\"durationMs\":").append(durationMs)
         append(",\"sizeBytes\":").append(sizeBytes)
         append(",\"createdAtMs\":").append(createdAtMs)
+        append(",\"lyricId\":")
+        if (lyricId != null) VoicePreferences.appendJsonString(this, lyricId) else append("null")
         append('}')
     }
 }
@@ -78,10 +82,12 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         caption: String,
         id: String = "fav_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}",
         createdAtMs: Long = System.currentTimeMillis(),
+        lyricId: String? = null,
     ): MusicFavoriteMeta {
         require(pcm.isNotEmpty() && pcm.size % StereoCrossfadeMixer.FRAME_BYTES == 0) {
             "PCM payload must be non-empty and 4-byte aligned"
         }
+        val cleanLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
         val wavFile = safeChild(id, "wav")
         val jsonFile = safeChild(id, "json")
         val wavTmp = File(wavFile.parentFile, "${wavFile.name}.tmp")
@@ -101,6 +107,7 @@ internal class MusicFavoritesStore(private val rootDir: File) {
                 durationMs = durationMs,
                 sizeBytes = wavTmp.length(),
                 createdAtMs = createdAtMs,
+                lyricId = cleanLyricId,
             )
             jsonTmp.writeText(meta.toJson(), Charsets.UTF_8)
             check(wavTmp.renameTo(wavFile)) { "failed to commit favorite WAV" }
@@ -143,6 +150,7 @@ internal class MusicFavoritesStore(private val rootDir: File) {
                     durationMs = parseLong(obj["durationMs"]) ?: 0L,
                     sizeBytes = wav.length(),
                     createdAtMs = parseLong(obj["createdAtMs"]) ?: 0L,
+                    lyricId = (obj["lyricId"] as? String)?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) },
                 )
             }.getOrNull()
         }.sortedByDescending { it.createdAtMs }

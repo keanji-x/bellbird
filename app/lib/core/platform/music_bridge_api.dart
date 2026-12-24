@@ -39,10 +39,13 @@ abstract class MusicBridgeApi {
     int? bpm,
     required String caption,
     int seconds = 30,
+    String? lyricId,
   });
   Future<List<MusicFavorite>> musicListFavorites();
   Future<bool> musicDeleteFavorite(String id);
   Future<({bool ok, String code})> musicPlayFavorite(String id);
+  Future<String?> musicLoadStudioJson();
+  Future<bool> musicSaveStudioJson(String json);
 }
 
 /// Android [MethodChannel]/[EventChannel] implementation of [MusicBridgeApi].
@@ -207,6 +210,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     int? bpm,
     required String caption,
     int seconds = 30,
+    String? lyricId,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -218,6 +222,8 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'bpm': bpm,
           'caption': caption,
           'seconds': seconds.clamp(1, 30),
+          if (lyricId != null && lyricId.trim().isNotEmpty)
+            'lyricId': lyricId.trim(),
         },
       );
       if (raw == null) {
@@ -278,6 +284,28 @@ class AndroidMusicBridge implements MusicBridgeApi {
       );
     } on Exception {
       return (ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<String?> musicLoadStudioJson() async {
+    try {
+      return await _channel.invokeMethod<String>('musicLoadStudioJson');
+    } on Exception {
+      return null;
+    }
+  }
+
+  @override
+  Future<bool> musicSaveStudioJson(String json) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicSaveStudioJson',
+        {'json': json},
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
     }
   }
 }

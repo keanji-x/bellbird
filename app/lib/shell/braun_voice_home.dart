@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../features/tts_reading/home_playback_controller.dart';
 import '../features/models/model_store_controller.dart';
 import '../features/infinity_fm/music_radio_controller.dart';
+import '../features/infinity_fm/music_radio_models.dart';
 import '../core/l10n/app_strings.dart';
 import '../core/capabilities/model_capabilities.dart';
 import '../core/capabilities/terminal_workspace.dart';
@@ -17,7 +18,9 @@ import '../features/voice_studio/role_api.dart';
 import '../core/platform/tts_platform_channel.dart';
 import '../core/design/morandi_palettes.dart';
 import '../features/tts_reading/excerpt_editor_sheet.dart';
+import '../features/infinity_fm/fm_station_sheets.dart';
 import '../features/infinity_fm/infinity_fm_workspace.dart';
+import '../features/infinity_fm/lyric_stationery_sheet.dart';
 import '../features/models/model_info_sheet.dart';
 import '../features/infinity_fm/radio_library_sheet.dart';
 import '../features/infinity_fm/radio_tune_sheet.dart';
@@ -148,10 +151,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       return;
     }
     final s = AppStrings.of(context);
-    final preset = _musicCtrl.preset;
+    final station = _musicCtrl.station;
     _ctrl.recordUiAppearance(
-      paletteKey: preset.palette.key,
-      title: preset.localizedName(s),
+      paletteKey: station.palette.key,
+      title: 'FM ${station.formattedFrequency} · ${station.displayName(s)}',
       modality: ModelModality.music,
       modelLabel: safeModelDisplayLabel(_ctrl.engineStatus, s),
     );
@@ -437,9 +440,93 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       palette: _musicCtrl.palette,
       currentTune: _musicCtrl.tune,
       languageController: _effectiveLanguageController,
+      hooks: RadioComposerHooks(
+        stations: _musicCtrl.stations,
+        hasBuiltInOverride: _musicCtrl.studio.hasBuiltInOverride,
+        lyricsNotebook: _musicCtrl.lyricsNotebook,
+        probeRecords: _musicCtrl.probeRecords,
+        onCreateStation: (data, paletteIndex, keyscale, timesignature) =>
+            _musicCtrl.createCustomStation(
+              frequencyMhz: data.frequencyMhz,
+              name: data.name,
+              caption: data.caption,
+              bpm: data.bpm,
+              paletteIndex: paletteIndex,
+              keyscale: keyscale,
+              timesignature: timesignature,
+              select: false,
+            ),
+        onSaveStationEdit: (id, data) => _musicCtrl.saveStationEdit(
+          id: id,
+          frequencyMhz: data.frequencyMhz,
+          customName: data.name,
+          caption: data.caption,
+          bpm: data.bpm,
+          paletteIndex: data.paletteIndex,
+        ),
+        onRestoreBuiltInStation: _musicCtrl.restoreBuiltInStation,
+        onDeleteCustomStation: _musicCtrl.deleteCustomStation,
+        onSaveLyricDraft: ({id, required title, required rawLyrics}) =>
+            _musicCtrl.saveLyricDraft(
+              id: id,
+              title: title,
+              rawLyrics: rawLyrics,
+            ),
+        onProbeRenderMode: (mode, draftTune) =>
+            _musicCtrl.probeRenderMode(mode, baseTune: draftTune),
+      ),
     );
     if (!mounted || nextTune == null) return;
-    await _musicCtrl.applyTune(nextTune);
+    await _musicCtrl.applyTune(nextTune, startImmediately: true);
+  }
+
+  Future<void> _openFmBandDirectory() async {
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    await showFmBandDirectorySheet(
+      context: context,
+      palette: _musicCtrl.palette,
+      stations: _musicCtrl.stations,
+      activeStationId: _musicCtrl.station.id,
+      languageController: _effectiveLanguageController,
+      onSelect: (st) => unawaited(_musicCtrl.selectPreset(st.id)),
+      onEdit: (st) => unawaited(_editStationFromDirectory(st)),
+    );
+  }
+
+  Future<void> _editStationFromDirectory(FmStation st) async {
+    if (!mounted) return;
+    final res = await showFmStationEditorSheet(
+      context: context,
+      palette: st.palette,
+      allStations: _musicCtrl.stations,
+      existingStation: st,
+      hasBuiltInOverride: _musicCtrl.studio.hasBuiltInOverride(st.id),
+      languageController: _effectiveLanguageController,
+    );
+    if (!mounted || res == null) return;
+    if (res is FmStationSaved) {
+      final saved = await _musicCtrl.saveStationEdit(
+        id: st.id,
+        frequencyMhz: res.frequencyMhz,
+        customName: res.name,
+        caption: res.caption,
+        bpm: res.bpm,
+        paletteIndex: res.paletteIndex,
+      );
+      if (saved == null && mounted) {
+        _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      }
+    } else if (res is FmStationRestored) {
+      final ok = await _musicCtrl.restoreBuiltInStation(st.id);
+      if (!ok && mounted) {
+        _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      }
+    } else if (res is FmStationDeleted) {
+      final ok = await _musicCtrl.deleteCustomStation(st.id);
+      if (!ok && mounted) {
+        _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      }
+    }
   }
 
   Future<void> _openRadioLibrarySheet({int initialTab = 0}) async {
@@ -449,13 +536,20 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     await showRadioStationLibrarySheet(
       context: context,
       palette: _musicCtrl.palette,
-      activePresetId: _musicCtrl.preset.id,
+      listenable: _musicCtrl,
       favorites: _musicCtrl.favorites,
+      lyrics: _musicCtrl.lyricsNotebook,
+      stations: _musicCtrl.stations,
+      stationStore: _musicCtrl.studio,
       playingFavoriteId: _musicCtrl.playingFavoriteId,
       playbackState: _musicCtrl.state,
+      liveFavorites: () => _musicCtrl.favorites,
+      liveLyrics: () => _musicCtrl.lyricsNotebook,
+      liveStations: () => _musicCtrl.stations,
+      livePlayingFavoriteId: () => _musicCtrl.playingFavoriteId,
+      livePlaybackState: () => _musicCtrl.state,
       initialTab: initialTab,
       languageController: _effectiveLanguageController,
-      onSelectPreset: (presetId) => unawaited(_musicCtrl.selectPreset(presetId)),
       onPlayFavorite: (id) async {
         final ok = await _musicCtrl.playOrToggleFavorite(id);
         if (!ok && mounted && _musicCtrl.errorMessage != null) {
@@ -463,12 +557,57 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
       },
       onDeleteFavorite: _musicCtrl.deleteFavorite,
+      onSelectLyric: (draft) {
+        final nextTune = _musicCtrl.tune.copyWith(
+          customLyrics: draft.rawLyrics,
+          activeLyricId: draft.id,
+        );
+        unawaited(_musicCtrl.applyTune(nextTune, startImmediately: true));
+      },
+      onSwitchToInstrumental: () {
+        final nextTune = _musicCtrl.tune.copyWith(
+          customLyrics: '',
+          clearActiveLyricId: true,
+        );
+        unawaited(_musicCtrl.applyTune(nextTune));
+      },
+      onCreateLyric: () => unawaited(_createLyricFromLibrary()),
+      onDeleteLyric: _musicCtrl.deleteLyricDraft,
+    );
+  }
+
+  Future<void> _createLyricFromLibrary() async {
+    if (!mounted) return;
+    final res = await showLyricStationerySheet(
+      context: context,
+      palette: _musicCtrl.palette,
+      initialTitle: '',
+      initialRawLyrics: '',
+      languageController: _effectiveLanguageController,
+    );
+    if (!mounted || res == null || res.rawLyrics.isEmpty) return;
+    final draft = await _musicCtrl.saveLyricDraft(
+      title: res.title,
+      rawLyrics: res.rawLyrics,
+    );
+    if (!mounted) return;
+    if (draft == null) {
+      _showSnack(AppStrings.of(context).radioStudioSaveFailed);
+      return;
+    }
+    if (!res.saveAndSing) return;
+    await _musicCtrl.applyTune(
+      _musicCtrl.tune.copyWith(
+        customLyrics: draft.rawLyrics,
+        activeLyricId: draft.id,
+      ),
+      startImmediately: true,
     );
   }
 
   Future<void> _saveCurrentRadioClip() async {
     final s = AppStrings.of(context);
-    await _musicCtrl.saveCurrentClip(title: _musicCtrl.preset.localizedName(s));
+    await _musicCtrl.saveCurrentClip(title: _musicCtrl.station.displayName(s));
   }
 
   void _openExcerptSheet() {
@@ -597,6 +736,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         controller: _musicCtrl,
         onOpenTune: _openRadioTuneSheet,
         onOpenLibrary: _openRadioLibrarySheet,
+        onOpenBandDirectory: _openFmBandDirectory,
         onSaveFavorite: () => unawaited(_saveCurrentRadioClip()),
       );
     }

@@ -2463,24 +2463,6 @@ abstract class AppLocalizations {
   /// **'Stations & favorites'**
   String get radioLibraryTooltip;
 
-  /// No description provided for @radioTuneSheetTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Tune Frequency'**
-  String get radioTuneSheetTitle;
-
-  /// No description provided for @radioTunePresetsLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Quick channels'**
-  String get radioTunePresetsLabel;
-
-  /// No description provided for @radioTunePromptLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Style prompt (optional)'**
-  String get radioTunePromptLabel;
-
   /// No description provided for @radioTunePromptHint.
   ///
   /// In en, this message translates to:
@@ -2493,83 +2475,395 @@ abstract class AppLocalizations {
   /// **'Tempo (BPM)'**
   String get radioTuneBpmLabel;
 
-  /// No description provided for @radioTuneBpmAuto.
-  ///
-  /// In en, this message translates to:
-  /// **'Auto'**
-  String get radioTuneBpmAuto;
-
-  /// No description provided for @radioTuneLyricsLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Lyrics (optional)'**
-  String get radioTuneLyricsLabel;
-
-  /// No description provided for @radioTuneLyricsHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Leave blank for pure instrumental'**
-  String get radioTuneLyricsHint;
-
-  /// No description provided for @radioTuneApplyBtn.
-  ///
-  /// In en, this message translates to:
-  /// **'Apply & Arrange'**
-  String get radioTuneApplyBtn;
-
-  /// No description provided for @radioTuneRollingLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Endless single track'**
-  String get radioTuneRollingLabel;
-
-  /// No description provided for @radioTuneRollingHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Carry trailing musical motif into the next segment'**
-  String get radioTuneRollingHint;
-
   /// No description provided for @radioTuneRenderModeLabel.
   ///
   /// In en, this message translates to:
-  /// **'Render mode'**
+  /// **'Render quality'**
   String get radioTuneRenderModeLabel;
 
-  /// No description provided for @radioTuneRenderExtremeLabel.
+  /// No description provided for @radioComposerTitle.
   ///
   /// In en, this message translates to:
-  /// **'Max'**
-  String get radioTuneRenderExtremeLabel;
+  /// **'Composer'**
+  String get radioComposerTitle;
 
-  /// No description provided for @radioTuneRenderTurboLabel.
+  /// No description provided for @radioComposerGenerate.
   ///
   /// In en, this message translates to:
-  /// **'Turbo 9-NFE'**
-  String get radioTuneRenderTurboLabel;
+  /// **'Generate'**
+  String get radioComposerGenerate;
 
-  /// No description provided for @radioTuneRenderStudioLabel.
+  /// No description provided for @radioFmFrequencyLabel.
   ///
   /// In en, this message translates to:
-  /// **'Studio 16-NFE'**
-  String get radioTuneRenderStudioLabel;
+  /// **'Frequency'**
+  String get radioFmFrequencyLabel;
 
-  /// No description provided for @radioTuneRenderModeHint.
+  /// No description provided for @radioBpmAutoTag.
   ///
   /// In en, this message translates to:
-  /// **'Max: fastest · Turbo: balanced · Studio: 16-step'**
-  String get radioTuneRenderModeHint;
+  /// **'Auto'**
+  String get radioBpmAutoTag;
 
-  /// No description provided for @radioTuneFastStartLabel.
+  /// No description provided for @radioPlayModeLabel.
   ///
   /// In en, this message translates to:
-  /// **'Fast start (5s)'**
-  String get radioTuneFastStartLabel;
+  /// **'Playback mode'**
+  String get radioPlayModeLabel;
 
-  /// No description provided for @radioTuneFastStartHint.
+  /// No description provided for @radioPlayModeRadio.
   ///
   /// In en, this message translates to:
-  /// **'Play first 5s quickly, then 30s segments'**
-  String get radioTuneFastStartHint;
+  /// **'Radio flow'**
+  String get radioPlayModeRadio;
+
+  /// No description provided for @radioPlayModeRolling.
+  ///
+  /// In en, this message translates to:
+  /// **'∞ Endless track'**
+  String get radioPlayModeRolling;
+
+  /// No description provided for @radioAutoTailHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto-framed by engine'**
+  String get radioAutoTailHint;
+
+  /// No description provided for @radioQualityI.
+  ///
+  /// In en, this message translates to:
+  /// **'I Fast'**
+  String get radioQualityI;
+
+  /// No description provided for @radioQualityII.
+  ///
+  /// In en, this message translates to:
+  /// **'II Balanced'**
+  String get radioQualityII;
+
+  /// No description provided for @radioQualityIII.
+  ///
+  /// In en, this message translates to:
+  /// **'III Studio'**
+  String get radioQualityIII;
+
+  /// No description provided for @radioProbeAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Probe'**
+  String get radioProbeAction;
+
+  /// No description provided for @radioWriteLyricsEntry.
+  ///
+  /// In en, this message translates to:
+  /// **'Write lyrics'**
+  String get radioWriteLyricsEntry;
+
+  /// No description provided for @radioCurrentInstrumental.
+  ///
+  /// In en, this message translates to:
+  /// **'Instrumental · Freeform phrasing'**
+  String get radioCurrentInstrumental;
+
+  /// No description provided for @radioCurrentLyricEntry.
+  ///
+  /// In en, this message translates to:
+  /// **'Lyrics: “{title}”'**
+  String radioCurrentLyricEntry(String title);
+
+  /// No description provided for @radioBandDirectoryTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'FM Band'**
+  String get radioBandDirectoryTitle;
+
+  /// No description provided for @radioStationCreateTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'New Station'**
+  String get radioStationCreateTitle;
+
+  /// No description provided for @radioStationEditTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit Station'**
+  String get radioStationEditTitle;
+
+  /// No description provided for @radioStationCommitAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Save'**
+  String get radioStationCommitAction;
+
+  /// No description provided for @radioStationSaveAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Save'**
+  String get radioStationSaveAction;
+
+  /// No description provided for @radioStationPickFreeFreq.
+  ///
+  /// In en, this message translates to:
+  /// **'Open frequency'**
+  String get radioStationPickFreeFreq;
+
+  /// No description provided for @radioStationPickFreeFreqHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Slide to pick a free slot · Occupied dots skipped'**
+  String get radioStationPickFreeFreqHint;
+
+  /// No description provided for @radioStationNameLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Station name'**
+  String get radioStationNameLabel;
+
+  /// No description provided for @radioStationPaletteLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Palette'**
+  String get radioStationPaletteLabel;
+
+  /// No description provided for @radioStationDescAndBpmLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Sound prompt & tempo'**
+  String get radioStationDescAndBpmLabel;
+
+  /// No description provided for @radioStationRestoreDefault.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore default'**
+  String get radioStationRestoreDefault;
+
+  /// No description provided for @radioStationDelete.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete station'**
+  String get radioStationDelete;
+
+  /// No description provided for @radioStationBuiltinTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Official'**
+  String get radioStationBuiltinTag;
+
+  /// No description provided for @radioStationCustomTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom'**
+  String get radioStationCustomTag;
+
+  /// No description provided for @radioStationCreateFooterHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom stations appear as ◉ on the FM dial. Long-press to edit or delete.'**
+  String get radioStationCreateFooterHint;
+
+  /// No description provided for @radioPaletteDustyRose.
+  ///
+  /// In en, this message translates to:
+  /// **'Dusty Rose'**
+  String get radioPaletteDustyRose;
+
+  /// No description provided for @radioPaletteSlateMist.
+  ///
+  /// In en, this message translates to:
+  /// **'Slate Mist'**
+  String get radioPaletteSlateMist;
+
+  /// No description provided for @radioPaletteSageAsh.
+  ///
+  /// In en, this message translates to:
+  /// **'Sage Ash'**
+  String get radioPaletteSageAsh;
+
+  /// No description provided for @radioPaletteOatKhaki.
+  ///
+  /// In en, this message translates to:
+  /// **'Oat Khaki'**
+  String get radioPaletteOatKhaki;
+
+  /// No description provided for @radioPaletteLilacSmoke.
+  ///
+  /// In en, this message translates to:
+  /// **'Lilac Smoke'**
+  String get radioPaletteLilacSmoke;
+
+  /// No description provided for @radioStationerySaveAndSing.
+  ///
+  /// In en, this message translates to:
+  /// **'Save & Sing'**
+  String get radioStationerySaveAndSing;
+
+  /// No description provided for @radioStationerySaveOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'Save draft'**
+  String get radioStationerySaveOnly;
+
+  /// No description provided for @radioStationeryTitleHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Title this lyric'**
+  String get radioStationeryTitleHint;
+
+  /// No description provided for @radioStationeryPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'Leave blank lines naturally · Tap margin line to tag structure'**
+  String get radioStationeryPlaceholder;
+
+  /// No description provided for @radioStationeryHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Phrased naturally from start to finish'**
+  String get radioStationeryHint;
+
+  /// No description provided for @radioSectionVerse.
+  ///
+  /// In en, this message translates to:
+  /// **'Verse'**
+  String get radioSectionVerse;
+
+  /// No description provided for @radioSectionChorus.
+  ///
+  /// In en, this message translates to:
+  /// **'Chorus'**
+  String get radioSectionChorus;
+
+  /// No description provided for @radioSectionBridge.
+  ///
+  /// In en, this message translates to:
+  /// **'Bridge'**
+  String get radioSectionBridge;
+
+  /// No description provided for @radioSectionOutro.
+  ///
+  /// In en, this message translates to:
+  /// **'Outro'**
+  String get radioSectionOutro;
+
+  /// No description provided for @radioSectionInterlude.
+  ///
+  /// In en, this message translates to:
+  /// **'Interlude'**
+  String get radioSectionInterlude;
+
+  /// No description provided for @radioAddInterlude.
+  ///
+  /// In en, this message translates to:
+  /// **'Interlude'**
+  String get radioAddInterlude;
+
+  /// No description provided for @radioRemoveBlock.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove section'**
+  String get radioRemoveBlock;
+
+  /// No description provided for @radioLibraryArchiveTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Archive'**
+  String get radioLibraryArchiveTitle;
+
+  /// No description provided for @radioTabSongs.
+  ///
+  /// In en, this message translates to:
+  /// **'Songs'**
+  String get radioTabSongs;
+
+  /// No description provided for @radioTabLyrics.
+  ///
+  /// In en, this message translates to:
+  /// **'Lyrics'**
+  String get radioTabLyrics;
+
+  /// No description provided for @radioSongsEmptyTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No saved songs yet'**
+  String get radioSongsEmptyTitle;
+
+  /// No description provided for @radioSongsEmptyHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Tap the heart while listening to save local 48 kHz WAV audio.'**
+  String get radioSongsEmptyHint;
+
+  /// No description provided for @radioLyricsEmptyTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No lyric drafts yet'**
+  String get radioLyricsEmptyTitle;
+
+  /// No description provided for @radioLyricsEmptyHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Write lyrics in Composer or tap + above.'**
+  String get radioLyricsEmptyHint;
+
+  /// No description provided for @radioLyricSongCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} songs'**
+  String radioLyricSongCount(int count);
+
+  /// No description provided for @radioLyricNoSongsYet.
+  ///
+  /// In en, this message translates to:
+  /// **'Unrecorded'**
+  String get radioLyricNoSongsYet;
+
+  /// No description provided for @radioLyricBuiltinHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Starter draft · Tap to sing'**
+  String get radioLyricBuiltinHint;
+
+  /// No description provided for @radioLyricOriginTag.
+  ///
+  /// In en, this message translates to:
+  /// **'“{title}”'**
+  String radioLyricOriginTag(String title);
+
+  /// No description provided for @radioInstrumentalTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Instrumental'**
+  String get radioInstrumentalTag;
+
+  /// No description provided for @radioBackToInstrumental.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to instrumental (keep drafts)'**
+  String get radioBackToInstrumental;
+
+  /// No description provided for @radioSwitchAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch'**
+  String get radioSwitchAction;
+
+  /// No description provided for @radioShowAllSongs.
+  ///
+  /// In en, this message translates to:
+  /// **'Show all'**
+  String get radioShowAllSongs;
+
+  /// No description provided for @radioPlayingTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Playing'**
+  String get radioPlayingTag;
+
+  /// No description provided for @radioStudioSaveFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save; previous state restored'**
+  String get radioStudioSaveFailed;
 
   /// No description provided for @radioStatusRollingBuffered.
   ///
@@ -2595,36 +2889,6 @@ abstract class AppLocalizations {
   /// **'Device hot · prebuffer paused to cool down'**
   String get radioThermalCriticalHint;
 
-  /// No description provided for @radioLibrarySheetTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Stations & Favorites'**
-  String get radioLibrarySheetTitle;
-
-  /// No description provided for @radioTabChannels.
-  ///
-  /// In en, this message translates to:
-  /// **'Radio Channels'**
-  String get radioTabChannels;
-
-  /// No description provided for @radioTabFavorites.
-  ///
-  /// In en, this message translates to:
-  /// **'Saved WAVs'**
-  String get radioTabFavorites;
-
-  /// No description provided for @radioFavoritesEmptyTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'No saved clips yet'**
-  String get radioFavoritesEmptyTitle;
-
-  /// No description provided for @radioFavoritesEmptyHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Tap the heart while listening to save the last 30s as local WAV.'**
-  String get radioFavoritesEmptyHint;
-
   /// No description provided for @radioDeleteFavoriteTooltip.
   ///
   /// In en, this message translates to:
@@ -2636,12 +2900,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not play saved clip'**
   String get radioFavoritePlayFailed;
-
-  /// No description provided for @radioActiveTag.
-  ///
-  /// In en, this message translates to:
-  /// **'Active'**
-  String get radioActiveTag;
 
   /// No description provided for @radioTotalSegments.
   ///

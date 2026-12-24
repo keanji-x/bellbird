@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/l10n/app_strings.dart';
 import 'infinity_fm_view_state.dart';
+import 'lyrics_notebook.dart';
 import 'music_radio_models.dart';
 
 export 'infinity_fm_controls.dart';
@@ -81,11 +82,18 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
-    final totalMs = _vs.durationMs > 0
+    final hasRealDuration = _vs.playingFavoriteId != null && _vs.durationMs > 0;
+    final totalMs = hasRealDuration ? _vs.durationMs : 0;
+    final waveTotalMs = _vs.durationMs > 0
         ? _vs.durationMs
         : (_vs.tune.effectiveDurationSecs * 1000).round();
-    final posMs = _vs.positionMs.clamp(0, totalMs);
-    final progress = totalMs > 0 ? (posMs / totalMs).clamp(0.0, 1.0) : 0.0;
+    final posMs = waveTotalMs > 0 ? _vs.positionMs.clamp(0, waveTotalMs) : 0;
+    final progress = waveTotalMs > 0
+        ? (posMs / waveTotalMs).clamp(0.0, 1.0)
+        : 0.0;
+    final timecodeLabel = hasRealDuration
+        ? '${formatRadioTimecode(posMs)} / ${formatRadioTimecode(totalMs)}'
+        : formatRadioTimecode(posMs);
     final effectiveLyrics = _vs.tune.effectiveLyrics;
     final showLyrics = effectiveLyrics.isNotEmpty;
     final metaText =
@@ -125,9 +133,9 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                   ),
                 ),
                 SizedBox(height: compact ? 14 : 22),
-                // Tabular timecode readout
+                // Tabular timecode readout (never exposes hardcoded 00:28 total on live radio)
                 Text(
-                  '${formatRadioTimecode(posMs)} / ${formatRadioTimecode(totalMs)}',
+                  timecodeLabel,
                   key: const Key('music_timecode_text'),
                   maxLines: 1,
                   style: TextStyle(
@@ -186,7 +194,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas>
                       ),
                       child: Center(
                         child: Text(
-                          effectiveLyrics.replaceAll(RegExp(r'\[.*?\]\s*'), ''),
+                          stripLyricStructureTags(effectiveLyrics),
                           key: const Key('music_lyrics_preview'),
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,

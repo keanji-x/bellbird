@@ -546,6 +546,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Completer<int?>? musicResumeGate;
   MusicPlaybackEvent? musicState;
   List<MusicFavorite> musicFavorites = [];
+  String? musicStudioJson;
+  int musicSaveStudioCalls = 0;
 
   void emitMusicEvent(MusicPlaybackEvent event) {
     musicState = event;
@@ -645,6 +647,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     int? bpm,
     required String caption,
     int seconds = 30,
+    String? lyricId,
   }) async {
     musicSaveFavoriteCount++;
     final gate = musicSaveFavoriteGate;
@@ -662,6 +665,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       durationMs: seconds * 1000,
       sizeBytes: seconds * 48000 * 4 + 44,
       createdAtMs: 1700000000000 + musicSaveFavoriteCount,
+      lyricId: lyricId,
     );
     musicFavorites = [fav, ...musicFavorites];
     return (ok: true, code: 'OK', favorite: fav);
@@ -685,5 +689,15 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     final gate = musicPlayFavoriteGate;
     if (gate != null) return gate.future;
     return musicPlayFavoriteResult;
+  }
+
+  @override
+  Future<String?> musicLoadStudioJson() async => musicStudioJson;
+
+  @override
+  Future<bool> musicSaveStudioJson(String json) async {
+    musicSaveStudioCalls++;
+    musicStudioJson = json;
+    return true;
   }
 }

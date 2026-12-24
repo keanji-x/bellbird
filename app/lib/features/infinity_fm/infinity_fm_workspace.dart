@@ -15,6 +15,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     required this.controller,
     required this.onOpenTune,
     required this.onOpenLibrary,
+    required this.onOpenBandDirectory,
     required this.onSaveFavorite,
   }) : viewState = InfinityFmViewState.fromController(controller);
 
@@ -22,6 +23,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final InfinityFmViewState viewState;
   final VoidCallback onOpenTune;
   final VoidCallback onOpenLibrary;
+  final VoidCallback onOpenBandDirectory;
   final VoidCallback onSaveFavorite;
 
   @override
@@ -39,12 +41,13 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   @override
   TerminalWorkspaceHeaderConfig headerConfig(BuildContext context) {
     final s = AppStrings.of(context);
+    final station = viewState.station;
     return TerminalWorkspaceHeaderConfig(
-      titleOverride: viewState.preset.localizedName(s),
+      titleOverride: 'FM ${station.formattedFrequency} · ${station.displayName(s)}',
       isMusic: true,
       playing: controller.isPlaying,
       amplitude: viewState.amplitude,
-      onSelect: onOpenLibrary,
+      onSelect: onOpenBandDirectory,
       onCreate: null,
     );
   }

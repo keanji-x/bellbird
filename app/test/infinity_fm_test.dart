@@ -18,7 +18,6 @@ import 'package:bellbird/core/design/braun_play_button.dart';
 import 'package:bellbird/features/infinity_fm/infinity_fm_canvas.dart';
 import 'package:bellbird/features/tts_reading/player_controls.dart';
 import 'package:bellbird/features/tts_reading/reading_window.dart';
-import 'package:bellbird/shell/voice_header.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -34,9 +33,9 @@ EngineStatus _musicStatus() => const EngineStatus(
 
 void main() {
   group('Music radio models & serialization', () {
-    test('7 curated presets all carry non-empty English captions', () {
-      expect(RadioPreset.defaultPresets.length, 7);
-      final ids = RadioPreset.defaultPresets.map((p) => p.id).toSet();
+    test('7 curated official FM stations map cleanly with English captions and auto language', () {
+      expect(FmStation.defaultStations.length, 7);
+      final ids = FmStation.defaultStations.map((p) => p.id).toSet();
       expect(ids, {
         'lofi_piano',
         'rainy_jazz',
@@ -46,17 +45,21 @@ void main() {
         'tea_chamber',
         'indie_vocal',
       });
-      for (final preset in RadioPreset.defaultPresets) {
-        expect(preset.caption.trim().isNotEmpty, isTrue);
-        expect(preset.bpm, inInclusiveRange(60, 180));
-        expect(preset.keyscale.trim().isNotEmpty, isTrue);
-        expect(preset.localizedName(AppStrings.zh).isNotEmpty, isTrue);
-        expect(preset.localizedName(AppStrings.en).isNotEmpty, isTrue);
-        expect(preset.localizedName(AppStrings.es).isNotEmpty, isTrue);
+      final freqs = FmStation.defaultStations.map((p) => p.frequencyMhz).toList();
+      expect(freqs, [88.4, 91.8, 95.2, 98.6, 102.0, 104.8, 107.4]);
+      for (final station in FmStation.defaultStations) {
+        expect(station.caption.trim().isNotEmpty, isTrue);
+        expect(station.bpm, inInclusiveRange(60, 180));
+        expect(station.keyscale.trim().isNotEmpty, isTrue);
+        expect(station.language, 'auto');
+        expect(station.isBuiltIn, isTrue);
+        expect(station.displayName(AppStrings.zh).isNotEmpty, isTrue);
+        expect(station.displayName(AppStrings.en).isNotEmpty, isTrue);
+        expect(station.displayName(AppStrings.es).isNotEmpty, isTrue);
       }
     });
 
-    test('MusicTuneConfig serializes exact MusicRequestParams JSON keys', () {
+    test('MusicTuneConfig serializes exact MusicRequestParams JSON keys with language=auto', () {
       const tune = MusicTuneConfig(
         presetId: 'rainy_jazz',
         customCaption: '  soft saxophone over midnight rain  ',
@@ -70,6 +73,7 @@ void main() {
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
       expect(decoded['quality_profile'], 'fast');
+      expect(decoded['language'], 'auto');
       expect(decoded.containsKey('loop_depth'), isFalse);
       expect(decoded.containsKey('dit_steps'), isFalse);
       expect(decoded.containsKey('dit_cache'), isFalse);
@@ -82,11 +86,11 @@ void main() {
           jsonDecode(
                 tune.toRequestJson(
                   seed: 2049,
-                  durationSecsOverride: MusicTuneConfig.fastStartDurationSecs,
+                  durationSecsOverride: kProbeSegmentDurationSecs,
                 ),
               )
               as Map<String, dynamic>;
-      expect(overrideJson['duration_secs'], 5.12);
+      expect(overrideJson['duration_secs'], 10.24);
       final clampedLow =
           jsonDecode(tune.toRequestJson(seed: 2050, durationSecsOverride: 0.5))
               as Map<String, dynamic>;
@@ -112,22 +116,24 @@ void main() {
 
       final studioTune = tune.copyWith(
         renderMode: MusicRenderMode.studio,
-        fastStart: true,
+        keyscale: 'G minor',
       );
       expect(studioTune, isNot(equals(tune)));
       expect(studioTune.hashCode, isNot(equals(tune.hashCode)));
-      expect(studioTune.fastStart, isTrue);
+      expect(studioTune.effectiveKeyscale, 'G minor');
       final studioJson =
           jsonDecode(studioTune.toRequestJson(seed: 2052))
               as Map<String, dynamic>;
       expect(studioJson['quality_profile'], 'studio');
+      expect(studioJson['keyscale'], 'G minor');
+      expect(studioJson['language'], 'auto');
       expect(studioJson.containsKey('loop_depth'), isFalse);
       expect(studioJson.containsKey('dit_steps'), isFalse);
       expect(studioJson.containsKey('dit_cache'), isFalse);
       expect(
         studioTune.copyWith(
           renderMode: MusicRenderMode.extreme,
-          fastStart: false,
+          clearKeyscale: true,
         ),
         equals(tune),
       );
@@ -140,10 +146,11 @@ void main() {
               as Map<String, dynamic>;
       expect(
         fallbackJson['caption'],
-        RadioPreset.byId('lofi_piano').caption,
+        FmStation.byId('lofi_piano').caption,
       );
       expect(fallbackJson['duration_secs'], 28.16);
       expect(fallbackJson['bpm'], 84);
+      expect(fallbackJson['language'], 'auto');
       expect(fallbackJson['continue_rolling'], isFalse);
       expect(fallbackJson.containsKey('rolling_session_id'), isFalse);
       expect(fallbackJson.containsKey('warmup_only'), isFalse);
@@ -227,7 +234,7 @@ void main() {
       expect(keepDefault.effectiveLyrics, isNotEmpty);
       expect(
         jsonDecode(keepDefault.toRequestJson(seed: 1))['lyrics'],
-        RadioPreset.byId('indie_vocal').defaultLyrics,
+        FmStation.byId('indie_vocal').defaultLyrics,
       );
 
       const forceInstrumental = MusicTuneConfig(
@@ -1275,7 +1282,7 @@ void main() {
     test('selectPreset, applyTune, favorite play/delete, and deactivation stop', () async {
       // Idle preset switch updates palette without starting generation.
       await ctrl.selectPreset('rainy_jazz');
-      expect(ctrl.preset.id, 'rainy_jazz');
+      expect(ctrl.station.id, 'rainy_jazz');
       expect(fake.musicStartCalls, isEmpty);
 
       // Start playback, then tune -> restarts with custom prompt & BPM.
@@ -1314,153 +1321,37 @@ void main() {
       expect(ctrl.active, isFalse);
     });
 
-    test('fastStart sends 5.12s only on fresh interactive starts and preserves renderMode across presets', () async {
-      // Configure Studio + Fast Start ON.
+    test('renderMode persists across presets and defaults to 28.16s hardware-aligned segments', () async {
       await ctrl.applyTune(
         const MusicTuneConfig(
           presetId: 'lofi_piano',
-          fastStart: true,
           renderMode: MusicRenderMode.studio,
         ),
       );
       expect(fake.musicStartCalls, isEmpty);
 
-      // selectPreset preserves fastStart and renderMode.
       await ctrl.selectPreset('rainy_jazz');
-      expect(ctrl.tune.fastStart, isTrue);
       expect(ctrl.tune.renderMode, MusicRenderMode.studio);
 
-      // Cold play from idle -> 5.12s short_dit fast start with Studio quality profile.
       await ctrl.togglePlayPause();
-      expect(ctrl.durationMs, 5120);
+      expect(ctrl.durationMs, 28160);
       final req1 =
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
-      expect(req1['duration_secs'], 5.12);
+      expect(req1['duration_secs'], 28.16);
       expect(req1['quality_profile'], 'studio');
-      expect(req1.containsKey('loop_depth'), isFalse);
-      expect(req1.containsKey('dit_steps'), isFalse);
-      expect(req1.containsKey('dit_cache'), isFalse);
+      expect(req1['language'], 'auto');
 
-      // Auto-prebuffer always uses full 28.16s default.
-      final seg1 = fake.musicStartCalls.last.segmentId;
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 2000,
-          durationMs: 5120,
-          segmentId: seg1,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls.length, 1);
-      final prebufReq =
-          jsonDecode(fake.musicPrebufferCalls.first.requestJson)
-              as Map<String, dynamic>;
-      expect(prebufReq['duration_secs'], 28.16);
-      expect(prebufReq['quality_profile'], 'studio');
-      expect(prebufReq.containsKey('loop_depth'), isFalse);
-      expect(prebufReq.containsKey('dit_steps'), isFalse);
-      expect(prebufReq.containsKey('dit_cache'), isFalse);
-
-      // Unbuffered skipNext -> 5.12s fast start.
-      await ctrl.skipNext();
-      expect(ctrl.durationMs, 5120);
-      final skipReq =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(skipReq['duration_secs'], 5.12);
-
-      // applyTune while active with Turbo + fastStart=true -> 5.12s Turbo quality profile.
-      await ctrl.applyTune(
-        const MusicTuneConfig(
-          presetId: 'city_pop',
-          fastStart: true,
-          renderMode: MusicRenderMode.turbo,
-        ),
-      );
-      expect(ctrl.durationMs, 5120);
-      final tuneReq =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(tuneReq['duration_secs'], 5.12);
-      expect(tuneReq['quality_profile'], 'balanced');
-      expect(tuneReq.containsKey('loop_depth'), isFalse);
-      expect(tuneReq.containsKey('dit_steps'), isFalse);
-      expect(tuneReq.containsKey('dit_cache'), isFalse);
-
-      // Post-EOF idle continuation -> full 28.16s (never fast-start).
-      final segTune = fake.musicStartCalls.last.segmentId;
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.idle,
-          segmentId: segTune,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.durationMs, 28160);
-      final contReq =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(contReq['duration_secs'], 28.16);
-
-      // Restart from error -> 5.12s fast start.
-      final segCont = fake.musicStartCalls.last.segmentId;
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.error,
-          segmentId: segCont,
-          error: 'DECODE_FAILED',
-        ),
-      );
-      await pumpEventQueue();
-      await ctrl.togglePlayPause();
-      expect(ctrl.durationMs, 5120);
-      final errRetryReq =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(errRetryReq['duration_secs'], 5.12);
-
-      // Turning fastStart OFF sends full 28.16s even on active tune switch.
-      await ctrl.applyTune(
-        const MusicTuneConfig(
-          presetId: 'morning_folk',
-          fastStart: false,
-          renderMode: MusicRenderMode.turbo,
-        ),
-      );
-      expect(ctrl.durationMs, 28160);
-      final fullReq =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(fullReq['duration_secs'], 28.16);
-
-      // Preserves fastStart=false across selectPreset as well.
       await ctrl.selectPreset('tea_chamber');
-      expect(ctrl.tune.fastStart, isFalse);
-      expect(ctrl.tune.renderMode, MusicRenderMode.turbo);
-
-      // Shorter durationSecs (<= 5.12s) is never inflated by fastStart.
-      await ctrl.applyTune(
-        const MusicTuneConfig(
-          presetId: 'morning_folk',
-          durationSecs: 4.0,
-          fastStart: true,
-        ),
-      );
-      expect(ctrl.durationMs, 4000);
-      final shortReq =
-          jsonDecode(fake.musicStartCalls.last.requestJson)
-              as Map<String, dynamic>;
-      expect(shortReq['duration_secs'], 4.0);
+      expect(ctrl.tune.renderMode, MusicRenderMode.studio);
+      expect(ctrl.durationMs, 28160);
     });
 
-    test('non-default durationSecs (42.0s) is used across rolling prebuffer, EOF continuation, and late-prebuffer failure fallback with fastStart enabled', () async {
+    test('non-default durationSecs (42.0s) is used across rolling prebuffer, EOF continuation, and late-prebuffer failure fallback', () async {
       await ctrl.applyTune(
         const MusicTuneConfig(
           presetId: 'lofi_piano',
           durationSecs: 42.0,
-          fastStart: true,
           rollingContinuation: true,
         ),
       );
@@ -1468,7 +1359,7 @@ void main() {
       final req1 =
           jsonDecode(fake.musicStartCalls.last.requestJson)
               as Map<String, dynamic>;
-      expect(req1['duration_secs'], 5.12);
+      expect(req1['duration_secs'], 42.0);
       expect(req1['continue_rolling'], isFalse);
       final sid1 = req1['rolling_session_id'] as String?;
       expect(sid1, isNotNull);
@@ -2887,10 +2778,10 @@ void main() {
           MaterialApp(
             home: Scaffold(
               body: InfinityFmControls(
-                palette: RadioPreset.defaultPresets.first.palette,
+                palette: FmStation.defaultStations.first.palette,
                 compact: false,
                 viewState: InfinityFmViewState(
-                  preset: RadioPreset.defaultPresets.first,
+                  station: FmStation.defaultStations.first,
                   tune: const MusicTuneConfig(),
                   state: state,
                   waitingForLatePrebuffer: waiting,
@@ -3217,7 +3108,7 @@ void main() {
         // Main stage & header display radio preset title.
         expect(find.byKey(const Key('music_canvas_slot')), findsOneWidget);
         expect(find.byKey(const Key('music_controls_slot')), findsOneWidget);
-        expect(find.text('深夜钢琴 · Lo-Fi'), findsOneWidget);
+        expect(find.text('FM 88.4 · 深夜钢琴 · Lo-Fi'), findsOneWidget);
         expect(find.byType(PlayerControls), findsNothing);
         expect(find.byType(ReadingWindow), findsNothing);
         // Zero redundant instrumental/vocal segmented toggle on main screen.
@@ -3289,46 +3180,33 @@ void main() {
           ),
         );
         await tester.pump();
-        expect(find.text('00:18 / 00:30'), findsOneWidget);
+        expect(find.text('00:18'), findsOneWidget);
+        expect(find.text('00:18 / 00:30'), findsNothing);
         expect(find.text('∞ 无极续写中 · 已预缓冲 +30s'), findsOneWidget);
 
-        // Open tune sheet and apply custom tuning (including >=48dp BPM Auto target).
+        // Open Composer sheet and apply custom tuning (zero duration picker / fastStart).
         await tester.tap(find.byKey(const Key('music_tune_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
-        final autoSize = tester.getSize(find.byKey(const Key('radio_tune_bpm_auto')));
-        expect(autoSize.width, greaterThanOrEqualTo(48.0));
-        expect(autoSize.height, greaterThanOrEqualTo(48.0));
+        expect(find.byKey(const Key('radio_tune_fast_start_switch')), findsNothing);
         await tester.enterText(
           find.byKey(const Key('radio_tune_caption_field')),
           'rainy rooftop rhodes chords',
         );
-        await tester.tap(find.byKey(const Key('radio_tune_preset_indie_vocal')));
+        // Open Band Directory via frequency readout and select indie_vocal.
+        await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
         await tester.pump();
-        // Explicitly clear indie_vocal default lyrics -> pure instrumental override.
-        await tester.enterText(find.byKey(const Key('radio_tune_lyrics_field')), '');
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.byKey(const Key('fm_band_directory_sheet')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('fm_band_station_indie_vocal')));
         await tester.pump();
-        // Switch render mode across all 3 chips (>= 48dp touch targets) and toggle Fast Start off.
+        await tester.pump(const Duration(milliseconds: 400));
+        // Switch render mode across the 3-stop detent toggle and enable rolling mode.
         await tester.ensureVisible(
-          find.byKey(const Key('radio_tune_render_extreme')),
-        );
-        await tester.pump();
-        final extremeSize = tester.getSize(
-          find.byKey(const Key('radio_tune_render_extreme')),
-        );
-        final turboSize = tester.getSize(
-          find.byKey(const Key('radio_tune_render_turbo')),
-        );
-        final studioSize = tester.getSize(
           find.byKey(const Key('radio_tune_render_studio')),
         );
-        expect(extremeSize.width, greaterThanOrEqualTo(48.0));
-        expect(extremeSize.height, greaterThanOrEqualTo(48.0));
-        expect(turboSize.width, greaterThanOrEqualTo(48.0));
-        expect(turboSize.height, greaterThanOrEqualTo(48.0));
-        expect(studioSize.width, greaterThanOrEqualTo(48.0));
-        expect(studioSize.height, greaterThanOrEqualTo(48.0));
+        await tester.pump();
         await tester.tap(find.byKey(const Key('radio_tune_render_turbo')));
         await tester.pump();
         await tester.tap(find.byKey(const Key('radio_tune_render_extreme')));
@@ -3336,17 +3214,10 @@ void main() {
         await tester.tap(find.byKey(const Key('radio_tune_render_studio')));
         await tester.pump();
         await tester.ensureVisible(
-          find.byKey(const Key('radio_tune_fast_start_switch')),
+          find.byKey(const Key('radio_play_mode_rolling')),
         );
         await tester.pump();
-        await tester.tap(find.byKey(const Key('radio_tune_fast_start_switch')));
-        await tester.pump();
-        // Enable Rolling Latent continuation switch inside tune drawer (never on main screen).
-        await tester.ensureVisible(
-          find.byKey(const Key('radio_tune_rolling_switch')),
-        );
-        await tester.pump();
-        await tester.tap(find.byKey(const Key('radio_tune_rolling_switch')));
+        await tester.tap(find.byKey(const Key('radio_play_mode_rolling')));
         await tester.pump();
         await tester.ensureVisible(
           find.byKey(const Key('radio_tune_apply_btn')),
@@ -3359,13 +3230,12 @@ void main() {
         final appliedReq =
             jsonDecode(fake.musicStartCalls.last.requestJson)
                 as Map<String, dynamic>;
-        expect(appliedReq['lyrics'], '');
         expect(appliedReq['quality_profile'], 'studio');
+        expect(appliedReq['language'], 'auto');
+        expect(appliedReq['duration_secs'], 28.16);
         expect(appliedReq.containsKey('loop_depth'), isFalse);
         expect(appliedReq.containsKey('dit_steps'), isFalse);
         expect(appliedReq.containsKey('dit_cache'), isFalse);
-        // fastStart defaults to false; tapping the switch above enabled 5.12s fast start.
-        expect(appliedReq['duration_secs'], 5.12);
         expect(appliedReq['rolling_session_id'], isNotEmpty);
 
         // Rolling continuation status & thermal backoff hint render gently in existing status band.
@@ -3396,14 +3266,14 @@ void main() {
         expect(find.byKey(const Key('music_thermal_hint')), findsOneWidget);
         expect(find.text('机身过热 · 已暂停自动预缓冲以散热'), findsOneWidget);
 
-        // Open library sheet via bottom-right button, switch to Favorites, toggle pause/resume, delete.
+        // Open Archive sheet (pure Songs | Lyrics dual tabs), play/pause/delete favorite.
         await tester.tap(find.byKey(const Key('music_library_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(find.byKey(const Key('radio_library_sheet')), findsOneWidget);
-        await tester.tap(find.byKey(const Key('radio_tab_favorites')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byKey(const Key('radio_tab_favorites')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tab_lyrics')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tab_presets')), findsNothing);
         expect(find.text('深夜钢琴 · 00:30'), findsOneWidget);
         expect(find.textContaining('/data/user'), findsNothing);
 
@@ -3419,33 +3289,23 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
         expect(fake.musicDeletedFavoriteIds, ['fav_seed_1']);
-        expect(find.text('还没有收藏的片段'), findsOneWidget);
+        expect(find.text('还没有收藏的歌曲'), findsOneWidget);
 
-        // Switch back to channels and switch preset via header too.
-        await tester.tap(find.byKey(const Key('radio_tab_presets')));
+        // Switch to Lyrics tab and confirm built-in sample drafts appear.
+        await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
-        await tester.tap(find.byKey(const Key('radio_preset_city_pop')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
-        expect(
-          find.descendant(
-            of: find.byType(VoiceHeader),
-            matching: find.text('日落合成器 · City Pop'),
-          ),
-          findsOneWidget,
-        );
+        expect(find.text('末班车'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'RadioTuneSheet round-trip preserves studio mode, fastStart=false, rollingContinuation=true, and durationSecs=42.0 when switching preset',
+      'RadioTuneSheet round-trip preserves studio mode, rollingContinuation=true, keyscale, and durationSecs=42.0 when switching station',
       (tester) async {
         const initialTune = MusicTuneConfig(
           presetId: 'lofi_piano',
           renderMode: MusicRenderMode.studio,
-          fastStart: false,
           rollingContinuation: true,
           durationSecs: 42.0,
         );
@@ -3476,20 +3336,17 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
 
-        // Select a different preset without touching renderMode/fastStart/rolling controls.
-        await tester.tap(find.byKey(const Key('radio_tune_preset_rainy_jazz')));
-        await tester.pump();
-        await tester.ensureVisible(
-          find.byKey(const Key('radio_tune_apply_btn')),
-        );
-        await tester.pump();
+        // Switch station via Band Directory without touching render/rolling controls.
+        await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('fm_band_station_rainy_jazz')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
         await tester.pumpAndSettle();
 
         expect(appliedTune, isNotNull);
         expect(appliedTune!.presetId, 'rainy_jazz');
         expect(appliedTune!.renderMode, MusicRenderMode.studio);
-        expect(appliedTune!.fastStart, isFalse);
         expect(appliedTune!.rollingContinuation, isTrue);
         expect(appliedTune!.durationSecs, 42.0);
         final json =
@@ -3502,9 +3359,8 @@ void main() {
                 )
                 as Map<String, dynamic>;
         expect(json['quality_profile'], 'studio');
-        expect(json.containsKey('loop_depth'), isFalse);
-        expect(json.containsKey('dit_steps'), isFalse);
-        expect(json.containsKey('dit_cache'), isFalse);
+        expect(json['language'], 'auto');
+        expect(json['keyscale'], 'F major');
         expect(json['duration_secs'], 42.0);
         expect(json['continue_rolling'], isTrue);
         expect(json['rolling_session_id'], 'roll_42');
@@ -3679,18 +3535,13 @@ void main() {
           expect(find.textContaining('87%'), findsOneWidget);
           expect(tester.takeException(), isNull);
 
-          // Tune sheet (scroll down to verify Render Mode, Fast Start, and Rolling Latent)
+          // Composer sheet (verify zero overflow across detent toggles & stationery entry)
           await tester.tap(find.byKey(const Key('music_tune_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
           await tester.ensureVisible(
-            find.byKey(const Key('radio_tune_render_extreme')),
-          );
-          await tester.pump();
-          expect(tester.takeException(), isNull);
-          await tester.ensureVisible(
-            find.byKey(const Key('radio_tune_render_turbo')),
+            find.byKey(const Key('radio_play_mode_rolling')),
           );
           await tester.pump();
           expect(tester.takeException(), isNull);
@@ -3700,12 +3551,7 @@ void main() {
           await tester.pump();
           expect(tester.takeException(), isNull);
           await tester.ensureVisible(
-            find.byKey(const Key('radio_tune_fast_start_switch')),
-          );
-          await tester.pump();
-          expect(tester.takeException(), isNull);
-          await tester.ensureVisible(
-            find.byKey(const Key('radio_tune_rolling_switch')),
+            find.byKey(const Key('radio_open_stationery_btn')),
           );
           await tester.pump();
           expect(tester.takeException(), isNull);
@@ -3715,16 +3561,17 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
 
-          // Library sheet (both channels & populated favorites tabs)
+          // Archive sheet (both Songs & Lyrics tabs)
           await tester.tap(find.byKey(const Key('music_library_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_library_sheet')), findsOneWidget);
+          expect(find.byKey(const Key('radio_fav_play_fav_overflow_1')), findsOneWidget);
           expect(tester.takeException(), isNull);
-          await tester.tap(find.byKey(const Key('radio_tab_favorites')));
+          await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 250));
-          expect(find.byKey(const Key('radio_fav_play_fav_overflow_1')), findsOneWidget);
+          expect(find.text('末班车'), findsOneWidget);
           expect(tester.takeException(), isNull);
         },
       );
@@ -5726,10 +5573,10 @@ void main() {
       Widget buildControls({required bool promoted}) => MaterialApp(
         home: Scaffold(
           body: InfinityFmControls(
-            palette: RadioPreset.defaultPresets.first.palette,
+            palette: FmStation.defaultStations.first.palette,
             compact: false,
             viewState: InfinityFmViewState(
-              preset: RadioPreset.defaultPresets.first,
+              station: FmStation.defaultStations.first,
               tune: const MusicTuneConfig(),
               state: MusicPlaybackState.generating,
               isPromotedBuffering: promoted,

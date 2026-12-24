@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'fm_station_store.dart';
+import 'lyrics_notebook.dart';
 import 'music_radio_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import '../../core/design/morandi_palettes.dart';
@@ -28,6 +30,7 @@ class MusicRadioController extends ChangeNotifier {
     this.channelWarmupDebounce = const Duration(milliseconds: 300),
     int Function()? nowMs,
   }) : _nextSeed = initialSeed,
+       _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch),
        _favoritesState = MusicFavoritesState(
          savedBannerDuration: savedBannerDuration,
        ),
@@ -43,7 +46,14 @@ class MusicRadioController extends ChangeNotifier {
   final Duration savedBannerDuration;
   final Duration latePrebufferTimeout;
   final Duration channelWarmupDebounce;
+  final int Function() _nowMs;
 
+  final FmStationStore _studio = FmStationStore();
+  Future<void>? _studioLoadFuture;
+  Future<void> _studioWriteQueue = Future<void>.value();
+  bool _studioLoaded = false;
+  _SegmentMetaSnapshot? _activeSegmentMeta;
+  _SegmentMetaSnapshot? _prebufferedSegmentMeta;
   final MusicFavoritesState _favoritesState;
   final MusicPrebufferState _prebuffer;
   final MusicRemoteActionGate _remoteActionGate;
@@ -63,6 +73,10 @@ class MusicRadioController extends ChangeNotifier {
   /// controller's lifetime (one-shot `remoteAction` / `prebufferCancelled`
   /// events are never dropped by this sequence gate).
   int _lastStateEventSeq = 0;
+
+  /// Monotonic sequence incremented on every favorites list query and after
+  /// successful deletion so late out-of-order responses never revert state.
+  int _favoritesLoadSeq = 0;
 
   /// True only after the active favorite clip has emitted a matching `playing`
   /// event; prevents loading-time/paused `idle` snapshots from clearing it.
@@ -90,8 +104,14 @@ class MusicRadioController extends ChangeNotifier {
   String? _lastWarmupKey;
   Timer? _warmupDebounceTimer;
   int _activeEngineGeneration = -1;
+  MusicRenderMode? _benchmarkMode;
+  String? _benchmarkSegmentId;
+  int? _benchmarkStartedAtMs;
+  bool _benchmarkTimingFromComposing = false;
+  bool _benchmarkRecorded = false;
+  String? _probeError;
 
-  MorandiPalette _fromPalette = RadioPreset.defaultPresets.first.palette;
+  MorandiPalette _fromPalette = FmStation.defaultStations.first.palette;
   int _paletteEpoch = 0;
 
   // --- Public read-only getters ---
@@ -102,7 +122,15 @@ class MusicRadioController extends ChangeNotifier {
   bool get isPromotedBuffering => _continuation.isPromotedBuffering;
   bool get npuReleased => _continuation.npuReleased;
   bool get waitingThermalRecovery => _prebuffer.waitingThermalRecovery;
-  RadioPreset get preset => _tune.preset;
+  FmStationStore get studio => _studio;
+  List<FmStation> get stations => _studio.stations;
+  FmStation get station => _studio.stationById(_tune.presetId);
+  List<LyricDraft> get lyricsNotebook => _studio.allLyrics;
+  Map<MusicRenderMode, MusicQualityProbeRecord> get probeRecords =>
+      _studio.probeRecords;
+  MusicRenderMode? get probingRenderMode =>
+      _benchmarkRecorded ? null : _benchmarkMode;
+  String? get probeError => _probeError;
   MusicTuneConfig get tune => _tune;
   MusicPlaybackState get state => _state;
   MusicGenStage get stage => _stage;
@@ -137,7 +165,7 @@ class MusicRadioController extends ChangeNotifier {
   bool get isPaused => _state == MusicPlaybackState.paused;
   bool get isCurrentSegmentFavorited =>
       _favoritesState.isSegmentFavorited(_segmentId);
-  MorandiPalette get palette => _tune.preset.palette;
+  MorandiPalette get palette => station.palette;
   MorandiPalette get fromPalette => _fromPalette;
   int get paletteEpoch => _paletteEpoch;
 
@@ -158,7 +186,11 @@ class MusicRadioController extends ChangeNotifier {
     _lastWarmupKey = null;
     final gen = ++_opGen;
     _eventSub ??= bridge.musicEvents().listen(_onMusicEvent, onError: (_) {});
-    await Future.wait([loadFavorites(expectedGen: gen), _syncStateFromNative(gen)]);
+    await Future.wait([
+      loadStudio(expectedGen: gen),
+      loadFavorites(expectedGen: gen),
+      _syncStateFromNative(gen),
+    ]);
     if (_disposed || gen != _opGen) return;
     _cancelWarmupDebounce();
     _triggerWarmup();
@@ -235,10 +267,105 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<void> loadFavorites({int? expectedGen}) async {
+    final seq = ++_favoritesLoadSeq;
     final list = await bridge.musicListFavorites();
-    if (_disposed || (expectedGen != null && expectedGen != _opGen)) return;
+    if (_disposed ||
+        seq != _favoritesLoadSeq ||
+        (expectedGen != null && expectedGen != _opGen)) {
+      return;
+    }
     _favoritesState.setFavorites(list);
     _notify();
+  }
+
+  Future<void> _ensureStudioLoaded() {
+    if (_studioLoaded) return Future<void>.value();
+    final inflight = _studioLoadFuture;
+    if (inflight != null) return inflight;
+    final future = () async {
+      try {
+        final raw = await bridge.musicLoadStudioJson();
+        if (_disposed) return;
+        _studio.loadFromJsonString(raw);
+        _studioLoaded = true;
+        _tune = _tune.copyWith(
+          stationSnapshot: _studio.stationById(_tune.presetId),
+        );
+        _notify();
+      } catch (_) {
+        // Leave _studioLoaded=false only on hard error so later ops can retry.
+      } finally {
+        _studioLoadFuture = null;
+      }
+    }();
+    _studioLoadFuture = future;
+    return future;
+  }
+
+  Future<void> loadStudio({int? expectedGen}) async {
+    await _ensureStudioLoaded();
+    if (_disposed || (expectedGen != null && expectedGen != _opGen)) return;
+  }
+
+  Future<bool> _persistStudioOrRollback(String previousJson) async {
+    bool ok = false;
+    try {
+      ok = await bridge.musicSaveStudioJson(_studio.toJsonString());
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok) {
+      _studio.loadFromJsonString(previousJson);
+      // Never overwrite a concurrent channel switch; fall back only if current ID vanished.
+      final curId = _tune.presetId;
+      final exists =
+          FmStation.defaultStations.any((d) => d.id == curId) ||
+          _studio.customStations.any((s) => s.id == curId);
+      if (exists) {
+        _tune = _tune.copyWith(stationSnapshot: _studio.stationById(curId));
+      } else {
+        final fallback = _studio.stations.first;
+        _tune = _tune.copyWith(presetId: fallback.id, stationSnapshot: fallback);
+      }
+      if (!_disposed) _notify();
+    }
+    return ok;
+  }
+
+  void _clearBenchmarkTracking({String? error}) {
+    _benchmarkSegmentId = null;
+    _benchmarkStartedAtMs = null;
+    _benchmarkMode = null;
+    _benchmarkTimingFromComposing = false;
+    _benchmarkRecorded = false;
+    if (error != null) _probeError = error;
+  }
+
+  bool get _isBenchmarkSegmentActive =>
+      _benchmarkSegmentId != null && _segmentId == _benchmarkSegmentId;
+
+  Future<T> _enqueueStudioMutation<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _studioWriteQueue = _studioWriteQueue.then((_) async {
+      try {
+        await _ensureStudioLoaded();
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> _commitBenchmarkRecord(MusicQualityProbeRecord record) async {
+    await _enqueueStudioMutation<bool>(() async {
+      if (_disposed) return false;
+      final prevJson = _studio.toJsonString();
+      _studio.recordProbe(record);
+      final ok = await _persistStudioOrRollback(prevJson);
+      if (!_disposed) _notify();
+      return ok;
+    });
   }
 
   void _clearResumeAck() => _resumeAckGate.clear();
@@ -268,7 +395,7 @@ class MusicRadioController extends ChangeNotifier {
         final gen = ++_opGen;
         _clearResumeAck();
         _continuation.onBeginContinuousPlay();
-        await _startNewSegment(gen, fastStart: true);
+        await _startNewSegment(gen);
       case MusicPlaybackState.playing:
         final gen = ++_opGen;
         _clearResumeAck();
@@ -340,6 +467,14 @@ class MusicRadioController extends ChangeNotifier {
           }
           return;
         }
+        if (_isBenchmarkSegmentActive) {
+          _continuation.clearExplicitlyStopped();
+          _continuation.disableContinuousRadio();
+          _state = MusicPlaybackState.playing;
+          _notify();
+          await bridge.musicResume();
+          return;
+        }
         _continuation.onResumeActivePlayback(
           isPlayingFavorite: _playingFavoriteId != null,
         );
@@ -370,6 +505,7 @@ class MusicRadioController extends ChangeNotifier {
   /// Always resets [_rollingSessionId] so a manual skip begins a new musical motif.
   Future<void> skipNext() async {
     if (_disposed) return;
+    _clearBenchmarkTracking();
     final gen = ++_opGen;
     _continuation.onSkipNext();
     _clearResumeAck();
@@ -388,42 +524,315 @@ class MusicRadioController extends ChangeNotifier {
         return;
       }
     }
-    await _startNewSegment(gen, continueRolling: false, fastStart: true);
+    await _startNewSegment(gen, continueRolling: false);
   }
 
-  /// Switches curated radio channel and restarts immediately if a session is active.
+  /// Switches FM station and restarts immediately if a session is active.
   Future<void> selectPreset(String presetId) {
-    final nextPreset = RadioPreset.byId(presetId);
+    final nextStation = _studio.stationById(presetId);
     return applyTune(
       MusicTuneConfig(
-        presetId: nextPreset.id,
+        presetId: nextStation.id,
+        stationSnapshot: nextStation,
         durationSecs: _tune.durationSecs,
         rollingContinuation: _tune.rollingContinuation,
-        fastStart: _tune.fastStart,
         renderMode: _tune.renderMode,
       ),
     );
   }
 
-  /// Applies custom tuning (prompt/BPM/lyrics/rolling) and rearranges if playing/active.
-  Future<void> applyTune(MusicTuneConfig nextTune) async {
+  /// Creates a custom FM station on a free frequency and optionally selects it.
+  /// Serialized behind [_studioWriteQueue]; rolls back if disk write fails.
+  Future<FmStation?> createCustomStation({
+    required double frequencyMhz,
+    required String name,
+    required String caption,
+    required int bpm,
+    required int paletteIndex,
+    String keyscale = 'C minor',
+    String timesignature = '4',
+    String defaultLyrics = '',
+    bool select = true,
+  }) async {
+    final created = await _enqueueStudioMutation<FmStation?>(() async {
+      if (_disposed) return null;
+      final prevJson = _studio.toJsonString();
+      final st = _studio.addCustomStation(
+        frequencyMhz: frequencyMhz,
+        name: name,
+        caption: caption,
+        bpm: bpm,
+        paletteIndex: paletteIndex,
+        keyscale: keyscale,
+        timesignature: timesignature,
+        defaultLyrics: defaultLyrics,
+        nowMs: _nowMs(),
+      );
+      if (st == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) return null;
+      return st;
+    });
+    if (created == null || _disposed) return created;
+    if (select) {
+      await selectPreset(created.id);
+    } else {
+      _notify();
+    }
+    return created;
+  }
+
+  /// Saves a user custom FM station inside [_studioWriteQueue].
+  /// Only updates in place if [id] currently exists as a live custom station;
+  /// deleted/unknown/built-in IDs always receive a brand-new `Random.secure()` ID.
+  Future<FmStation?> saveCustomStation({
+    String? id,
+    required double frequencyMhz,
+    required String name,
+    required String caption,
+    required int bpm,
+    required int paletteIndex,
+    String keyscale = 'C minor',
+    String timesignature = '4',
+    String defaultLyrics = '',
+    bool select = false,
+  }) async {
+    final saved = await _enqueueStudioMutation<FmStation?>(() async {
+      if (_disposed) return null;
+      final prevJson = _studio.toJsonString();
+      final st = _studio.saveCustomStation(
+        id: id,
+        frequencyMhz: frequencyMhz,
+        name: name,
+        caption: caption,
+        bpm: bpm,
+        paletteIndex: paletteIndex,
+        keyscale: keyscale,
+        timesignature: timesignature,
+        defaultLyrics: defaultLyrics,
+        nowMs: _nowMs(),
+      );
+      if (st == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) return null;
+      if (_tune.presetId == st.id) {
+        final oldPalette = _tune.station.palette;
+        _tune = _tune.copyWith(stationSnapshot: st);
+        if (oldPalette.key != st.palette.key) {
+          _fromPalette = oldPalette;
+          _paletteEpoch++;
+        }
+      }
+      if (!_disposed) _notify();
+      return st;
+    });
+    if (saved == null || _disposed) return saved;
+    if (select) await selectPreset(saved.id);
+    return saved;
+  }
+
+  /// Edits a built-in override or custom FM station and persists atomically.
+  Future<FmStation?> saveStationEdit({
+    required String id,
+    double? frequencyMhz,
+    String? customName,
+    String? caption,
+    int? bpm,
+    int? paletteIndex,
+    String? defaultLyrics,
+  }) {
+    return _enqueueStudioMutation<FmStation?>(() async {
+      if (_disposed) return null;
+      final prevJson = _studio.toJsonString();
+      final updated = _studio.updateStation(
+        id: id,
+        frequencyMhz: frequencyMhz,
+        customName: customName,
+        caption: caption,
+        bpm: bpm,
+        paletteIndex: paletteIndex,
+        defaultLyrics: defaultLyrics,
+      );
+      if (updated == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return null;
+      }
+      if (_tune.presetId == updated.id) {
+        final oldPalette = _tune.station.palette;
+        _tune = _tune.copyWith(stationSnapshot: updated);
+        if (oldPalette.key != updated.palette.key) {
+          _fromPalette = oldPalette;
+          _paletteEpoch++;
+        }
+      }
+      if (!_disposed) _notify();
+      return updated;
+    });
+  }
+
+  Future<bool> restoreBuiltInStation(String id) {
+    return _enqueueStudioMutation<bool>(() async {
+      if (_disposed) return false;
+      final prevJson = _studio.toJsonString();
+      if (!_studio.restoreDefault(id)) return false;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return false;
+      }
+      final fresh = _studio.stationById(id);
+      if (_tune.presetId == id) {
+        final oldPalette = _tune.station.palette;
+        _tune = _tune.copyWith(stationSnapshot: fresh);
+        if (oldPalette.key != fresh.palette.key) {
+          _fromPalette = oldPalette;
+          _paletteEpoch++;
+        }
+      }
+      if (!_disposed) _notify();
+      return true;
+    });
+  }
+
+  Future<bool> deleteCustomStation(String id) {
+    return _enqueueStudioMutation<bool>(() async {
+      if (_disposed) return false;
+      final prevJson = _studio.toJsonString();
+      if (!_studio.deleteCustomStation(id)) return false;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return false;
+      }
+      if (_tune.presetId == id) {
+        final fallback = _studio.stations.first;
+        _tune = _tune.copyWith(
+          presetId: fallback.id,
+          stationSnapshot: fallback,
+        );
+      }
+      if (!_disposed) _notify();
+      return true;
+    });
+  }
+
+  /// Saves a lyric draft into the notebook and persists atomically.
+  /// Returns `null` when draft limit is reached or disk write fails.
+  Future<LyricDraft?> saveLyricDraft({
+    String? id,
+    required String title,
+    required String rawLyrics,
+  }) {
+    return _enqueueStudioMutation<LyricDraft?>(() async {
+      if (_disposed) return null;
+      final prevJson = _studio.toJsonString();
+      final draft = _studio.saveLyricDraft(
+        id: id,
+        title: title,
+        rawLyrics: rawLyrics,
+        nowMs: _nowMs(),
+      );
+      if (draft == null) return null;
+      if (!await _persistStudioOrRollback(prevJson)) {
+        return null;
+      }
+      if (_tune.activeLyricId == draft.id) {
+        _tune = _tune.copyWith(customLyrics: draft.rawLyrics);
+      }
+      if (!_disposed) _notify();
+      return draft;
+    });
+  }
+
+  /// Resolves a favorite's immutable weak `lyricId` against the live notebook.
+  /// Returns `null` if the referenced draft has been deleted.
+  LyricDraft? lyricForFavorite(MusicFavorite fav) =>
+      _studio.lyricById(fav.lyricId);
+
+  Future<bool> deleteLyricDraft(String id) {
+    return _enqueueStudioMutation<bool>(() async {
+      if (_disposed) return false;
+      final nextJson = _studio.jsonWithoutLyricDraft(id);
+      if (nextJson == null) return false;
+
+      // Single-point atomic transaction: persist studio JSON first, commit
+      // memory only on success. Saved favorites keep `lyricId` as an immutable
+      // weak foreign key (symmetric with `presetId`) resolved via `lyricById`.
+      bool studioSaved = false;
+      try {
+        studioSaved = await bridge.musicSaveStudioJson(nextJson);
+      } catch (_) {
+        studioSaved = false;
+      }
+      if (!studioSaved) return false;
+
+      _studio.deleteLyricDraft(id);
+      if (_tune.activeLyricId == id) {
+        _tune = _tune.copyWith(clearActiveLyricId: true);
+      }
+      if (_activeSegmentMeta?.lyricId == id) {
+        _activeSegmentMeta = _activeSegmentMeta!.clearLyricId();
+      }
+      if (_prebufferedSegmentMeta?.lyricId == id) {
+        _prebufferedSegmentMeta = _prebufferedSegmentMeta!.clearLyricId();
+      }
+      if (!_disposed) _notify();
+      return true;
+    });
+  }
+
+  /// Runs an isolated on-device `256f (10.24s)` speed probe for [mode].
+  /// Never enables endless radio continuation or triggers prebuffering.
+  Future<void> probeRenderMode(
+    MusicRenderMode mode, {
+    MusicTuneConfig? baseTune,
+  }) async {
     if (_disposed) return;
+    final source = baseTune ?? _tune;
+    final resolved = _studio.stationById(source.presetId);
+    _tune = source.copyWith(stationSnapshot: resolved, renderMode: mode);
+    _benchmarkMode = mode;
+    _probeError = null;
+    _benchmarkTimingFromComposing = false;
+    final gen = ++_opGen;
+    _clearBufferState();
+    _continuation.disableContinuousRadio();
+    _cancelWarmupDebounce();
+    await _startNewSegment(
+      gen,
+      continueRolling: false,
+      durationSecsOverride: kProbeSegmentDurationSecs,
+      isProbe: true,
+    );
+  }
+
+  /// Applies custom tuning (prompt/BPM/lyrics/rolling).
+  /// When [startImmediately] is true (e.g. Composer "Generate" / Stationery
+  /// "Save & Sing"), starts generating immediately even from `idle`/`paused`.
+  Future<void> applyTune(
+    MusicTuneConfig nextTune, {
+    bool startImmediately = false,
+  }) async {
+    if (_disposed) return;
+    _clearBenchmarkTracking();
+    final resolvedStation =
+        nextTune.stationSnapshot ?? _studio.stationById(nextTune.presetId);
+    final resolvedTune = nextTune.copyWith(stationSnapshot: resolvedStation);
     final oldPalette = palette;
-    _tune = nextTune;
+    _tune = resolvedTune;
     _resetRollingSession();
-    if (oldPalette.key != nextTune.preset.palette.key) {
+    if (oldPalette.key != resolvedStation.palette.key) {
       _fromPalette = oldPalette;
       _paletteEpoch++;
     }
-    final wasActive = _isSessionActive || _continuation.continuousRadioActive;
+    final shouldStart =
+        startImmediately || _isSessionActive || _continuation.continuousRadioActive;
     final gen = ++_opGen;
     _clearBufferState();
-    _continuation.onApplyTune(wasActive: wasActive);
+    if (shouldStart) {
+      _continuation.onBeginContinuousPlay();
+    } else {
+      _continuation.onApplyTune(wasActive: false);
+    }
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
-    if (wasActive) {
+    if (shouldStart) {
       _cancelWarmupDebounce();
-      await _startNewSegment(gen, continueRolling: false, fastStart: true);
+      await _startNewSegment(gen, continueRolling: false);
     } else {
       _scheduleWarmup();
       _notify();
@@ -478,14 +887,32 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   /// Saves the latest 30 seconds from the native rolling stereo buffer as a WAV clip.
+  /// Prefers [_activeSegmentMeta] so deleting a playing custom station never
+  /// misattributes the saved favorite, and drops deleted `lyricId` references.
   Future<bool> saveCurrentClip({required String title}) async {
     if (_disposed || _favoritesState.savingFavorite) return false;
     final targetSegmentId = _segmentId;
     final targetSeed = _currentSeed;
-    final targetPresetId = _tune.presetId;
-    final targetBpm = _tune.effectiveBpm;
-    final targetCaption = _tune.effectiveCaption;
-    final safeTitle = sanitizeFavoriteTitle(title);
+    final meta = (_activeSegmentMeta != null &&
+            _activeSegmentMeta!.segmentId == targetSegmentId)
+        ? _activeSegmentMeta
+        : null;
+    final targetPresetId = meta?.presetId ?? _tune.presetId;
+    final targetBpm = meta?.bpm ?? _tune.effectiveBpm;
+    final targetCaption = meta?.caption ?? _tune.effectiveCaption;
+    final rawLyricId = meta != null
+        ? meta.lyricId
+        : (_tune.effectiveLyrics.trim().isNotEmpty ? _tune.activeLyricId : null);
+    final targetLyricId =
+        (rawLyricId != null && _studio.lyricById(rawLyricId) != null)
+            ? rawLyricId
+            : null;
+    final stationMissing =
+        meta != null && _studio.findById(meta.presetId) == null;
+    final resolvedTitle = (stationMissing && meta.stationName.isNotEmpty)
+        ? meta.stationName
+        : title;
+    final safeTitle = sanitizeFavoriteTitle(resolvedTitle);
 
     _favoritesState.beginSave();
     _notify();
@@ -497,6 +924,7 @@ class MusicRadioController extends ChangeNotifier {
         bpm: targetBpm,
         caption: targetCaption,
         seconds: 30,
+        lyricId: targetLyricId,
       );
       if (_disposed) return false;
       if (res.ok) {
@@ -543,6 +971,7 @@ class MusicRadioController extends ChangeNotifier {
   /// Plays a saved local WAV favorite clip from the start.
   Future<bool> playFavorite(String id) async {
     if (_disposed || id.trim().isEmpty) return false;
+    _clearBenchmarkTracking();
     final gen = ++_opGen;
     _cancelWarmupDebounce();
     _clearBufferState();
@@ -577,6 +1006,7 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || id.trim().isEmpty) return false;
     final deleted = await bridge.musicDeleteFavorite(id);
     if (_disposed || !deleted) return false;
+    ++_favoritesLoadSeq;
     _favoritesState.unlinkFavorite(id);
     if (_playingFavoriteId == id) {
       await _stopInternal(++_opGen, clearError: true);
@@ -606,6 +1036,9 @@ class MusicRadioController extends ChangeNotifier {
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     _segmentId = '';
+    _activeSegmentMeta = null;
+    _prebufferedSegmentMeta = null;
+    _clearBenchmarkTracking();
     _state = MusicPlaybackState.idle;
     _stage = MusicGenStage.none;
     _stageCurrent = 0;
@@ -625,7 +1058,8 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> _startNewSegment(
     int gen, {
     bool continueRolling = false,
-    bool fastStart = false,
+    double? durationSecsOverride,
+    bool isProbe = false,
   }) async {
     if (_disposed || gen != _opGen) return;
     final seed = _nextSeed++;
@@ -633,20 +1067,36 @@ class MusicRadioController extends ChangeNotifier {
     if (!continueRolling || _rollingSessionId == null) _resetRollingSession();
     final activeSid = _tune.rollingContinuation ? _rollingSessionId : null;
     final shouldContinue = continueRolling && activeSid != null;
-    final reqDuration =
-        (fastStart &&
-            _tune.fastStart &&
-            !continueRolling &&
-            _tune.effectiveDurationSecs > MusicTuneConfig.fastStartDurationSecs)
-        ? MusicTuneConfig.fastStartDurationSecs
-        : _tune.effectiveDurationSecs;
+    final reqDuration = durationSecsOverride ?? _tune.effectiveDurationSecs;
+    if (isProbe) {
+      _benchmarkSegmentId = segId;
+      _benchmarkStartedAtMs = _nowMs();
+      _benchmarkTimingFromComposing = false;
+      _benchmarkRecorded = false;
+    } else if (_benchmarkSegmentId != null) {
+      _clearBenchmarkTracking();
+    }
+    _prebufferedSegmentMeta = null;
     _cancelWarmupDebounce();
     _clearBufferState();
     _continuation.onStartNewSegment();
+    if (isProbe) {
+      _continuation.disableContinuousRadio();
+    }
     _hasInteractedWithNative = true;
     _playingFavoriteId = null;
     _favoriteHasStartedPlaying = false;
     _errorMessage = null;
+    final activeStation = _studio.stationById(_tune.presetId);
+    _activeSegmentMeta = _SegmentMetaSnapshot(
+      segmentId: segId,
+      presetId: activeStation.id,
+      stationName: activeStation.customName ?? '',
+      caption: _tune.effectiveCaption,
+      bpm: _tune.effectiveBpm,
+      lyricId:
+          _tune.effectiveLyrics.trim().isNotEmpty ? _tune.activeLyricId : null,
+    );
     _segmentId = segId;
     _prebuffer.setAwaitingStartSegmentId(segId);
     _currentSeed = seed;
@@ -673,7 +1123,7 @@ class MusicRadioController extends ChangeNotifier {
     );
     if (_disposed || gen != _opGen) return;
     if (res.ok) {
-      _continuation.recordSegmentPlayed(segId);
+      if (!isProbe) _continuation.recordSegmentPlayed(segId);
       _notify();
       return;
     }
@@ -686,6 +1136,9 @@ class MusicRadioController extends ChangeNotifier {
     if (_segmentId == segId) {
       _prebuffer.setAwaitingStartSegmentId(null);
       _continuation.onStartSegmentFailed();
+      if (_benchmarkSegmentId == segId) {
+        _clearBenchmarkTracking(error: 'START_FAILED');
+      }
       _state = MusicPlaybackState.error;
       _errorMessage = 'START_FAILED';
       _notify();
@@ -864,8 +1317,11 @@ class MusicRadioController extends ChangeNotifier {
       _continuation.onRemotePlay(
         bufferingPaused: event.bufferingPaused,
         state: event.state,
-        isPlayingFavorite: _playingFavoriteId != null,
+        isPlayingFavorite: _playingFavoriteId != null || _isBenchmarkSegmentActive,
       );
+      if (_isBenchmarkSegmentActive) {
+        _continuation.disableContinuousRadio();
+      }
       final unhandledIdleRecovery =
           !event.remoteHandled &&
           event.state == MusicPlaybackState.idle &&
@@ -962,6 +1418,13 @@ class MusicRadioController extends ChangeNotifier {
     bool segmentChanged,
     bool wasThermalWaiting,
   ) {
+    // Isolate active 256f benchmark segments from radio continuation & prebuffer.
+    if (_benchmarkSegmentId != null &&
+        (_segmentId == _benchmarkSegmentId ||
+            event.segmentId == _benchmarkSegmentId)) {
+      _notify();
+      return;
+    }
     // R2 P1-4: Sustained critical thermal throttling suppresses the 45 s stall timeout.
     if (!allowAutoPrebuffer && _prebuffer.waitingForLatePrebuffer) {
       _prebuffer.enterThermalRecoveryWait(clearAwaitingStart: false);
@@ -1083,6 +1546,11 @@ class MusicRadioController extends ChangeNotifier {
         (awaitingId == null || event.segmentId == awaitingId);
 
     if (segmentChanged) {
+      if (_prebufferedSegmentMeta != null &&
+          event.segmentId == _prebufferedSegmentMeta!.segmentId) {
+        _activeSegmentMeta = _prebufferedSegmentMeta;
+        _prebufferedSegmentMeta = null;
+      }
       _prebuffer.onSegmentChanged(event.segmentId);
       _lastObservedPosMs = 0;
     }
@@ -1124,6 +1592,37 @@ class MusicRadioController extends ChangeNotifier {
     if (event.state == MusicPlaybackState.error) {
       _clearResumeAck();
       _prebuffer.cancelWait();
+      if (_benchmarkSegmentId != null &&
+          (event.segmentId.isEmpty || event.segmentId == _benchmarkSegmentId)) {
+        _clearBenchmarkTracking(error: event.error ?? 'PROBE_FAILED');
+      }
+    }
+    if (_benchmarkSegmentId != null && event.segmentId == _benchmarkSegmentId) {
+      if (event.state == MusicPlaybackState.generating &&
+          event.stage == MusicGenStage.composingLm &&
+          !_benchmarkTimingFromComposing) {
+        _benchmarkStartedAtMs = _nowMs();
+        _benchmarkTimingFromComposing = true;
+      } else if (event.error == null &&
+          event.renderComplete &&
+          !_benchmarkRecorded &&
+          _benchmarkMode != null &&
+          _benchmarkStartedAtMs != null) {
+        // Mark recorded WITHOUT clearing _benchmarkSegmentId so pause/resume
+        // during the remainder of the probe clip never enables radio continuation.
+        _benchmarkRecorded = true;
+        final elapsedMs = (_nowMs() - _benchmarkStartedAtMs!).clamp(1, 600000);
+        final record = MusicQualityProbeRecord(
+          mode: _benchmarkMode!,
+          elapsedMs: elapsedMs,
+          rtf: elapsedMs / (kProbeSegmentDurationSecs * 1000.0),
+          testedAtMs: _nowMs(),
+        );
+        _probeError = null;
+        unawaited(_commitBenchmarkRecord(record));
+      } else if (segmentChanged || event.state == MusicPlaybackState.idle) {
+        _clearBenchmarkTracking();
+      }
     }
     if (_playingFavoriteId != null && event.segmentId == _playingFavoriteId) {
       if (event.state == MusicPlaybackState.playing) {
@@ -1168,6 +1667,12 @@ class MusicRadioController extends ChangeNotifier {
     final res = await bridge.musicCrossfadeToNext(automatic: true);
     if (_disposed || expectedGen != _opGen) return;
     if (res.ok) {
+      // Promote prebuffered metadata snapshot immediately when crossfade commits.
+      if (_prebufferedSegmentMeta != null &&
+          _prebufferedSegmentMeta!.segmentId == _prebuffer.prebufferedSegmentId) {
+        _activeSegmentMeta = _prebufferedSegmentMeta;
+        _prebufferedSegmentMeta = null;
+      }
       // Keep wait state & prebufferedSegmentId alive until target B emits playing/generating.
       _prebuffer.markCrossfadeStarted();
       _notify();
@@ -1225,6 +1730,16 @@ class MusicRadioController extends ChangeNotifier {
       forSegmentId: forSegmentId,
       nextSegmentId: nextSegId,
     );
+    final prebufStation = _studio.stationById(_tune.presetId);
+    _prebufferedSegmentMeta = _SegmentMetaSnapshot(
+      segmentId: nextSegId,
+      presetId: prebufStation.id,
+      stationName: prebufStation.customName ?? '',
+      caption: _tune.effectiveCaption,
+      bpm: _tune.effectiveBpm,
+      lyricId:
+          _tune.effectiveLyrics.trim().isNotEmpty ? _tune.activeLyricId : null,
+    );
     if (_tune.rollingContinuation && _rollingSessionId == null) {
       _resetRollingSession();
     }
@@ -1280,4 +1795,31 @@ class MusicRadioController extends ChangeNotifier {
     if (_active || _hasInteractedWithNative) unawaited(bridge.musicStop());
     super.dispose();
   }
+}
+
+class _SegmentMetaSnapshot {
+  const _SegmentMetaSnapshot({
+    required this.segmentId,
+    required this.presetId,
+    required this.stationName,
+    required this.caption,
+    required this.bpm,
+    required this.lyricId,
+  });
+
+  final String segmentId;
+  final String presetId;
+  final String stationName;
+  final String caption;
+  final int bpm;
+  final String? lyricId;
+
+  _SegmentMetaSnapshot clearLyricId() => _SegmentMetaSnapshot(
+    segmentId: segmentId,
+    presetId: presetId,
+    stationName: stationName,
+    caption: caption,
+    bpm: bpm,
+    lyricId: null,
+  );
 }
