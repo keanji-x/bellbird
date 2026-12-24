@@ -703,6 +703,7 @@ class AppStrings {
   String get radioStopGeneratingTooltip => _l10n.radioStopGeneratingTooltip;
   String get radioFavoriteTooltip => _l10n.radioFavoriteTooltip;
   String get radioLibraryTooltip => _l10n.radioLibraryTooltip;
+  String get radioTunePromptLabel => _l10n.radioTunePromptLabel;
   String get radioTunePromptHint => _l10n.radioTunePromptHint;
   String get radioTuneBpmLabel => _l10n.radioTuneBpmLabel;
   String get radioTuneRenderModeLabel => _l10n.radioTuneRenderModeLabel;
@@ -724,6 +725,8 @@ class AppStrings {
   String get radioBandDirectoryTitle => _l10n.radioBandDirectoryTitle;
   String get radioStationCreateTitle => _l10n.radioStationCreateTitle;
   String get radioStationEditTitle => _l10n.radioStationEditTitle;
+  String get radioStationEditAction => _l10n.radioStationEditAction;
+  String get radioStationActiveTag => _l10n.radioStationActiveTag;
   String get radioStationCommitAction => _l10n.radioStationCommitAction;
   String get radioStationSaveAction => _l10n.radioStationSaveAction;
   String get radioStationPickFreeFreq => _l10n.radioStationPickFreeFreq;

@@ -301,9 +301,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final stations = _effectiveStations;
     final activeFavId = _effectiveActiveFavId;
     final favState = _effectiveFavState;
-    final danger = pal.isLight
-        ? const Color(0xFFB33A2E)
-        : const Color(0xFFF3B6A5);
+    final danger = pal.danger;
 
     final isSongs = _tabIndex == 0;
     final hasLyricCreate = !isSongs && widget.onCreateLyric != null;
@@ -328,16 +326,6 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
       key: const Key('radio_library_sheet'),
       palette: pal,
       title: s.radioLibraryArchiveTitle,
-      headerExtra: isSongs
-          ? Text(
-              '48 kHz WAV',
-              style: TextStyle(
-                color: pal.iconMuted,
-                fontSize: 11.5,
-                fontFeatures: kTabularNums,
-              ),
-            )
-          : null,
       primaryButtonLabel: primaryLabel,
       primaryButtonKey: primaryKey,
       onPrimaryPressed: primaryAction,
@@ -532,7 +520,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               palette: pal,
               showTopBorder: true,
               title: s.radioRecentCacheEntry(_effectiveRecentTracks.length),
-              trailingText: _recentExpanded ? '−' : '+',
+              trailingText: _recentExpanded ? '−' : null,
               showChevron: !_recentExpanded,
               onTap: () {
                 HapticFeedback.selectionClick();

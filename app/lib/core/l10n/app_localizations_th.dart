@@ -1298,6 +1298,9 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioLibraryTooltip => 'สถานีและรายการโปรด';
 
   @override
+  String get radioTunePromptLabel => 'คำอธิบายเสียง';
+
+  @override
   String get radioTunePromptHint => 'เว้นว่างเพื่อใช้สไตล์ที่สถานีจัดไว้';
 
   @override
@@ -1361,6 +1364,12 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioStationEditTitle => 'แก้ไขสถานี';
+
+  @override
+  String get radioStationEditAction => 'แก้ไข';
+
+  @override
+  String get radioStationActiveTag => 'ใช้อยู่';
 
   @override
   String get radioStationCommitAction => 'บันทึก';

@@ -347,43 +347,68 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
     final examples = hasSource ? s.roleCloneExamples : s.roleDesignExamples;
     return Padding(
       key: const Key('role_prompt_guide'),
-      padding: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.only(top: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             hasSource ? s.roleGuideCloneFormula : s.roleGuideDesignFormula,
-            style: TextStyle(fontSize: 12.5, height: 1.4, color: palette.inkSecondary),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              height: 1.25,
+              letterSpacing: 0.2,
+              color: palette.inkSecondary,
+            ),
           ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final sample in examples)
-                Material(
-                  type: MaterialType.transparency,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: _ctrl.saving ? null : () => _applyExample(sample),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: palette.ink.withValues(alpha: .075),
-                        borderRadius: BorderRadius.circular(14),
+          const SizedBox(height: 2),
+          SizedBox(
+            height: 32,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  for (var i = 0; i < examples.length; i++) ...[
+                    if (i > 0)
+                      Container(
+                        width: 0.8,
+                        height: 13,
+                        margin: const EdgeInsets.symmetric(horizontal: 10),
+                        color: palette.hairline,
                       ),
-                      child: Text(
-                        sample,
-                        style: TextStyle(
-                          fontSize: 13,
-                          height: 1.35,
-                          color: palette.ink.withValues(alpha: .82),
+                    InkWell(
+                      onTap: _ctrl.saving
+                          ? null
+                          : () => _applyExample(examples[i]),
+                      child: Container(
+                        height: 32,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: palette.hairline,
+                              width: 0.8,
+                            ),
+                          ),
+                        ),
+                        child: Text(
+                          examples[i],
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            height: 1.2,
+                            color: palette.inkSecondary,
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ),
-            ],
+                  ],
+                ],
+              ),
+            ),
           ),
         ],
       ),
@@ -410,49 +435,58 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
       if (!widget.catalog.canImport) return const SizedBox.shrink();
       final disabled = _ctrl.busyMedia || _ctrl.saving;
       return Wrap(
-        spacing: 10,
-        runSpacing: 8,
+        spacing: 8,
+        runSpacing: 4,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           TextButton.icon(
             key: const Key('role_record'),
             style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: const Size(0, 38),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               backgroundColor: color.withValues(alpha: 0.14),
               foregroundColor: color,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
             onPressed: disabled ? null : _startRecording,
-            icon: const Icon(Icons.mic_none_rounded, size: 19),
+            icon: const Icon(Icons.mic_none_rounded, size: 18),
             label: Text(
               s.recordVoiceAction,
-              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
             ),
           ),
           TextButton.icon(
             key: const Key('role_import'),
             style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              minimumSize: const Size(0, 38),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               foregroundColor: color.withValues(alpha: 0.9),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
             onPressed: disabled ? null : _import,
-            icon: const Icon(Icons.attach_file_rounded, size: 19),
+            icon: const Icon(Icons.attach_file_rounded, size: 18),
             label: Text(
               _ctrl.picking ? s.importLoadingLabel : s.importAudioVideoLabel,
-              style: const TextStyle(fontSize: 14),
+              style: const TextStyle(fontSize: 13.5),
             ),
           ),
           TextButton.icon(
             key: const Key('role_import_anchor'),
             style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              minimumSize: const Size(0, 38),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               foregroundColor: color.withValues(alpha: 0.9),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             ),
             onPressed: disabled ? null : _importAnchor,
-            icon: const Icon(Icons.audio_file_outlined, size: 19),
-            label: Text(s.importAnchorAction, style: const TextStyle(fontSize: 14)),
+            icon: const Icon(Icons.audio_file_outlined, size: 18),
+            label: Text(
+              s.importAnchorAction,
+              style: const TextStyle(fontSize: 13.5),
+            ),
           ),
         ],
       );
@@ -530,7 +564,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
 
   Widget _previewFooter(AppStrings s, MorandiPalette palette) {
     return Padding(
-      padding: const EdgeInsets.only(top: 18, bottom: 4),
+      padding: const EdgeInsets.only(top: 12, bottom: 2),
       child: Column(
         children: [
           TextButton(
@@ -592,9 +626,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
         _ctrl.recorder.permissionPermanentlyDenied;
     final canSave = _ctrl.canSave(s);
     final readOnly = _ctrl.saving || _ctrl.recorder.active;
-    final errorColor = palette.isLight
-        ? const Color(0xFFB3261E)
-        : const Color(0xFFFFBCAA);
+    final errorColor = palette.danger;
 
     return PopScope<bool>(
       canPop: !_ctrl.dirty && !_ctrl.saving && !_ctrl.recorder.active,
@@ -616,6 +648,10 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
             primaryBusy: _ctrl.saving,
             onPrimaryPressed: canSave ? _save : null,
             maxHeightFactor: 0.92,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 20,
+              vertical: 10,
+            ),
             child: Material(
               type: MaterialType.transparency,
               child: Column(
@@ -632,7 +668,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                     textInputAction: TextInputAction.next,
                     onChanged: (v) => _ctrl.markChanged(name: v),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: 8),
                   BraunEtchedField(
                     palette: palette,
                     fieldKey: const Key('role_prompt'),
@@ -644,8 +680,8 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                         : null,
                     controller: _prompt,
                     readOnly: readOnly,
-                    maxLines: null,
-                    minLines: 2,
+                    maxLines: 3,
+                    minLines: 1,
                     hintText: !_ctrl.hasReferenceMedia
                         ? s.rolePromptDesignHint
                         : s.rolePromptCloneHint,
@@ -653,7 +689,7 @@ class _RoleEditorState extends State<RoleEditor> with WidgetsBindingObserver {
                   ),
                   if (_prompt.text.trim().isEmpty && !_ctrl.recorder.visible)
                     _promptGuide(palette, s),
-                  const SizedBox(height: 14),
+                  const SizedBox(height: 10),
                   _attachment(s),
                   if (message != null)
                     Padding(

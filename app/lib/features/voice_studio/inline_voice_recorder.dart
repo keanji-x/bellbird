@@ -375,14 +375,14 @@ class InlineVoiceRecorderCard extends StatelessWidget {
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
-                      color: const Color(0xFFFF7A6B).withValues(alpha: 0.26),
+                      color: palette.danger.withValues(alpha: 0.26),
                     ),
                     child: Container(
                       width: 7,
                       height: 7,
-                      decoration: const BoxDecoration(
+                      decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: Color(0xFFFF7A6B),
+                        color: palette.danger,
                       ),
                     ),
                   ),

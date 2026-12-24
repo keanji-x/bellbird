@@ -233,6 +233,9 @@ class BraunEtchedRow extends StatelessWidget {
     this.showBottomBorder = true,
     this.contentPadding = const EdgeInsets.symmetric(vertical: 12),
     this.trailingKey,
+    this.titleMaxLines = 2,
+    this.subtitleMaxLines = 2,
+    this.minHeight = 52,
   });
 
   final MorandiPalette palette;
@@ -248,6 +251,9 @@ class BraunEtchedRow extends StatelessWidget {
   final bool showBottomBorder;
   final EdgeInsetsGeometry contentPadding;
   final Key? trailingKey;
+  final int titleMaxLines;
+  final int subtitleMaxLines;
+  final double minHeight;
 
   @override
   Widget build(BuildContext context) {
@@ -264,7 +270,7 @@ class BraunEtchedRow extends StatelessWidget {
         (trailingText != null && trailingText!.isNotEmpty) || showChevron;
 
     final rowContent = ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 52),
+      constraints: BoxConstraints(minHeight: minHeight),
       child: Container(
         decoration: BoxDecoration(border: border),
         padding: contentPadding,
@@ -296,7 +302,7 @@ class BraunEtchedRow extends StatelessWidget {
                     children: [
                       Text(
                         title,
-                        maxLines: 2,
+                        maxLines: titleMaxLines,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: palette.ink,
@@ -309,7 +315,7 @@ class BraunEtchedRow extends StatelessWidget {
                         const SizedBox(height: 3),
                         Text(
                           subtitle!,
-                          maxLines: 2,
+                          maxLines: subtitleMaxLines,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: palette.iconMuted,

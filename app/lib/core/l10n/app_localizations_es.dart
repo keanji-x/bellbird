@@ -1309,6 +1309,9 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioLibraryTooltip => 'Emisoras y favoritos';
 
   @override
+  String get radioTunePromptLabel => 'Descripción sonora';
+
+  @override
   String get radioTunePromptHint =>
       'Déjalo vacío para usar el estilo del canal';
 
@@ -1373,6 +1376,12 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioStationEditTitle => 'Editar emisora';
+
+  @override
+  String get radioStationEditAction => 'Editar';
+
+  @override
+  String get radioStationActiveTag => 'Actual';
 
   @override
   String get radioStationCommitAction => 'Guardar';

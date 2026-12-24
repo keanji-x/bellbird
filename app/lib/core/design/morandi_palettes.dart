@@ -99,6 +99,9 @@ class MorandiPalette {
     this.shadowColor = const Color(0xFF010407),
     this.seamDark = const Color(0xFF02080D),
     this.seamLight = const Color(0x3876828A),
+    this.danger = const Color(0xFFFFB5AB),
+    this.warning = const Color(0xFFF5C989),
+    this.success = const Color(0xFF9DE4B7),
   });
 
   /// Derives a complete shell and optical-crystal palette from a single OKLCH
@@ -142,6 +145,9 @@ class MorandiPalette {
         shadowColor: oklchToColor(0.10, 0.016 * chromaMul, seedHue),
         seamDark: oklchToColor(0.13, 0.018 * chromaMul, seedHue),
         seamLight: oklchToColor(0.60, 0.018 * chromaMul, seedHue, alpha: 0.22),
+        danger: oklchToColor(0.84, 0.115, 28.0),
+        warning: oklchToColor(0.86, 0.095, 76.0),
+        success: oklchToColor(0.86, 0.095, 156.0),
       );
     }
 
@@ -173,6 +179,9 @@ class MorandiPalette {
       shadowColor: oklchToColor(0.30, 0.020 * chromaMul, seedHue),
       seamDark: oklchToColor(0.50, 0.020 * chromaMul, seedHue, alpha: 0.28),
       seamLight: oklchToColor(0.98, 0.008 * chromaMul, seedHue, alpha: 0.72),
+      danger: oklchToColor(0.41, 0.145, 26.0),
+      warning: oklchToColor(0.43, 0.115, 68.0),
+      success: oklchToColor(0.41, 0.115, 158.0),
     );
   }
 
@@ -202,6 +211,9 @@ class MorandiPalette {
   final Color shadowColor;
   final Color seamDark;
   final Color seamLight;
+  final Color danger;
+  final Color warning;
+  final Color success;
 
   Color get surfaceFlat => Color.lerp(surfaceTop, surfaceBottom, 0.36)!;
 
@@ -239,6 +251,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF010407),
     seamDark: Color(0xFF02080D),
     seamLight: Color(0x3876828A),
+    danger: Color(0xFFFFB5AB),
+    warning: Color(0xFFF5C989),
+    success: Color(0xFF9DE4B7),
   );
 
   /// 4 · 暮烟紫 (H=295°, dark, cMul=1.00)
@@ -269,6 +284,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF040307),
     seamDark: Color(0xFF08060E),
     seamLight: Color(0x38817E8A),
+    danger: Color(0xFFFFB5AB),
+    warning: Color(0xFFF5C989),
+    success: Color(0xFF9DE4B7),
   );
 
   /// 3 · 暖檀褐 (H=78°, classic Braun T3 light aluminum, cMul=1.00)
@@ -299,6 +317,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF332D23),
     seamDark: Color(0x476A6257),
     seamLight: Color(0xB8FBF8F3),
+    danger: Color(0xFF881A1B),
+    warning: Color(0xFF714400),
+    success: Color(0xFF005936),
   );
 
   /// 2 · 松石绿 (H=168°, dark, cMul=1.00)
@@ -329,6 +350,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF010403),
     seamDark: Color(0xFF020906),
     seamLight: Color(0x3876847E),
+    danger: Color(0xFFFFB5AB),
+    warning: Color(0xFFF5C989),
+    success: Color(0xFF9DE4B7),
   );
 
   /// 0 · 暮玫瑰 (H=14°, dark, cMul=1.05)
@@ -359,6 +383,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF070202),
     seamDark: Color(0xFF0E0505),
     seamLight: Color(0x388B7C7D),
+    danger: Color(0xFFFFB5AB),
+    warning: Color(0xFFF5C989),
+    success: Color(0xFF9DE4B7),
   );
 
   /// 5 · 焦糖陶土 (H=46°, dark, cMul=1.05)
@@ -389,6 +416,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF070201),
     seamDark: Color(0xFF0D0503),
     seamLight: Color(0x388A7D77),
+    danger: Color(0xFFFFB5AB),
+    warning: Color(0xFFF5C989),
+    success: Color(0xFF9DE4B7),
   );
 
   /// 6 · 陶瓷青白 (H=200°, light ceramic, cMul=0.72)
@@ -419,6 +449,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF263031),
     seamDark: Color(0x475A6666),
     seamLight: Color(0xB8F4FAFA),
+    danger: Color(0xFF881A1B),
+    warning: Color(0xFF714400),
+    success: Color(0xFF005936),
   );
 
   /// 7 · 黛青墨 (H=260°, dark, cMul=0.90)
@@ -449,6 +482,9 @@ class MorandiPalette {
     shadowColor: Color(0xFF020307),
     seamDark: Color(0xFF04070E),
     seamLight: Color(0x387B818A),
+    danger: Color(0xFFFFB5AB),
+    warning: Color(0xFFF5C989),
+    success: Color(0xFF9DE4B7),
   );
 
   /// Neutral model-agnostic default surface used during fresh cold start and
@@ -549,6 +585,9 @@ class MorandiPalette {
       shadowColor: Color.lerp(a.shadowColor, b.shadowColor, ct)!,
       seamDark: Color.lerp(a.seamDark, b.seamDark, ct)!,
       seamLight: Color.lerp(a.seamLight, b.seamLight, ct)!,
+      danger: Color.lerp(a.danger, b.danger, ct)!,
+      warning: Color.lerp(a.warning, b.warning, ct)!,
+      success: Color.lerp(a.success, b.success, ct)!,
     );
   }
 
@@ -581,7 +620,10 @@ class MorandiPalette {
         other.dispWarm == dispWarm &&
         other.shadowColor == shadowColor &&
         other.seamDark == seamDark &&
-        other.seamLight == seamLight;
+        other.seamLight == seamLight &&
+        other.danger == danger &&
+        other.warning == warning &&
+        other.success == success;
   }
 
   @override
@@ -612,6 +654,9 @@ class MorandiPalette {
     shadowColor,
     seamDark,
     seamLight,
+    danger,
+    warning,
+    success,
   ]);
 }
 

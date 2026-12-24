@@ -8,8 +8,7 @@ import '../../core/platform/voice_models.dart';
 
 enum RoleAction { edit, duplicate, exportAnchor, delete }
 
-Color _destructiveColor(MorandiPalette palette) =>
-    palette.isLight ? const Color(0xFFB33A2E) : const Color(0xFFF5B9AD);
+Color _destructiveColor(MorandiPalette palette) => palette.danger;
 
 Future<RoleAction?> showRoleMenu(
   BuildContext context,

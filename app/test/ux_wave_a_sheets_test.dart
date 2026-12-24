@@ -401,14 +401,26 @@ void main() {
           expect(dec?.borderRadius, isNull);
         }
 
-        // Active bar appears only on selected row.
+        // Wave 6D: zero redundant vertical active bar; all voice dots align on one X axis.
         expect(
           find.byKey(const ValueKey('voice_active_bar_custom_1')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(
           find.byKey(const ValueKey('voice_active_bar_natural')),
           findsNothing,
+        );
+        final customText = find.descendant(
+          of: find.byKey(const ValueKey('voice_row_custom_1')),
+          matching: find.text('Night Reader'),
+        );
+        final builtinText = find.descendant(
+          of: find.byKey(const ValueKey('voice_row_natural')),
+          matching: find.text('Natural'),
+        );
+        expect(
+          tester.getTopLeft(customText).dx,
+          closeTo(tester.getTopLeft(builtinText).dx, 0.5),
         );
 
         // Right-aligned glyph X axis matches between custom and built-in rows.

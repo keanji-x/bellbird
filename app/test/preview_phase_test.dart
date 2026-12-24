@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/tts_reading/home_playback_controller.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
-import 'package:bellbird/core/design/braun_speaker_grille.dart';
+import 'package:bellbird/shell/voice_header.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
@@ -26,9 +26,9 @@ Future<void> _toggle(WidgetTester tester) async {
   await tester.pump();
 }
 
-bool _grillePlaying(WidgetTester tester) => tester
-    .widget<BraunTopSpeakerGrille>(find.byType(BraunTopSpeakerGrille))
-    .isPlaying;
+bool _headerPlaying(WidgetTester tester) => tester
+    .widget<VoiceHeader>(find.byType(VoiceHeader))
+    .playing;
 
 void main() {
   final setup = find.byKey(const Key('open_tts_settings_btn'));
@@ -95,7 +95,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(fake.openedTtsSettings, isTrue);
       expect(fake.starts, 1);
-      expect(_grillePlaying(tester), isFalse);
+      expect(_headerPlaying(tester), isFalse);
       expect(retry, findsNothing);
     });
   }
@@ -211,12 +211,12 @@ void main() {
       expect(fake.starts, 1);
       expect(fake.lastPreviewVoiceId, 'speaker_calm');
       expect(fake.lastPreviewRate, 1.0);
-      expect(_grillePlaying(tester), isFalse);
+      expect(_headerPlaying(tester), isFalse);
       await tester.pump(const Duration(milliseconds: 550));
       expect(find.text('正在准备声音'), findsOneWidget);
       fake.emit();
       await tester.pump();
-      expect(_grillePlaying(tester), isTrue);
+      expect(_headerPlaying(tester), isTrue);
       fake.emit(completed: true);
       await tester.pumpAndSettle();
       expect(find.text('重试'), findsNothing);
@@ -262,7 +262,7 @@ void main() {
       fake.emit();
       fake.emit(failed: true, request: first);
       await tester.pump();
-      expect(_grillePlaying(tester), isTrue);
+      expect(_headerPlaying(tester), isTrue);
       await _toggle(tester);
       await tester.pumpAndSettle();
       expect(find.text('重试'), findsNothing);
@@ -281,7 +281,7 @@ void main() {
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pumpAndSettle();
     expect(fake.stopCount, 1);
-    expect(_grillePlaying(tester), isFalse);
+    expect(_headerPlaying(tester), isFalse);
     expect(find.text('重试'), findsNothing);
   });
   testWidgets('Switching during generation preserves the requested start', (
@@ -300,7 +300,7 @@ void main() {
     expect(fake.lastStart, 0);
     fake.emit(request: first);
     await tester.pump();
-    expect(_grillePlaying(tester), isFalse);
+    expect(_headerPlaying(tester), isFalse);
     await _toggle(tester);
     await tester.pumpAndSettle();
     expect(find.text('重试'), findsNothing);
