@@ -8,14 +8,9 @@ import 'dart:math' as math;
 import '../../../core/platform/models/music_platform_models.dart';
 
 /// Explicit playback mode governing rolling continuation and lifecycle rules.
-enum MusicPlaybackMode {
-  radio,
-  lockedOneShot,
-  localPreview,
-}
+enum MusicPlaybackMode { radio, lockedOneShot, localPreview }
 
-/// Immutable compiled track generation plan ready for serialization to Rust
-/// `MusicRequestParams`.
+/// Immutable compiled track generation plan ready for Rust `MusicRequestParams`.
 class MusicTrackPlan {
   const MusicTrackPlan({
     required this.planId,
@@ -41,39 +36,32 @@ class MusicTrackPlan {
     required this.exceedsLyricCapacity,
   });
 
-  final String planId;
+  final String planId, stationId, compiledCaption, compiledLyrics;
+  final String keyscale, timesignature;
   final MusicPlaybackMode mode;
-  final String stationId;
-  final int stationRevision;
-  final String compiledCaption;
-  final String compiledLyrics;
-  final double durationSecs;
-  final int bpm;
-  final String keyscale;
-  final String timesignature;
-  final int seed;
   final MusicRenderMode renderMode;
-  final bool allowRolling;
-  final String? lyricId;
+  final int stationRevision, bpm, seed, estimatedLyricTokens, lyricTokenLimit;
+  final double durationSecs;
+  final bool allowRolling, isVocal, exceedsLyricCapacity;
+  final String? lyricId, lyricTitleSnapshot, lyricsSnapshot;
   final int? lyricRevision;
-  final String? lyricTitleSnapshot;
-  final String? lyricsSnapshot;
-  final bool isVocal;
-  final int estimatedLyricTokens;
-  final int lyricTokenLimit;
-  final bool exceedsLyricCapacity;
 
-  /// Serializes this plan to Rust `MusicRequestParams` JSON.
-  /// Always sends `'language': 'auto'` so multilingual lyrics auto-detect.
+  List<Object?> get _props => [
+    planId, mode, stationId, stationRevision, compiledCaption, compiledLyrics,
+    durationSecs, bpm, keyscale, timesignature, seed, renderMode, allowRolling,
+    lyricId, lyricRevision, lyricTitleSnapshot, lyricsSnapshot, isVocal,
+    estimatedLyricTokens, lyricTokenLimit, exceedsLyricCapacity,
+  ];
+
+  /// Serializes this plan to Rust `MusicRequestParams` JSON (`language=auto`).
   String toRequestJson({
     String? rollingSessionId,
     bool? continueRolling,
     bool warmupOnly = false,
   }) {
     final sid = rollingSessionId?.trim() ?? '';
-    final shouldContinue =
-        allowRolling && (continueRolling ?? allowRolling) && sid.isNotEmpty;
-    final payload = <String, Object?>{
+    final cont = allowRolling && (continueRolling ?? allowRolling) && sid.isNotEmpty;
+    return jsonEncode(<String, Object?>{
       'caption': compiledCaption,
       'lyrics': compiledLyrics,
       'duration_secs': durationSecs,
@@ -83,63 +71,25 @@ class MusicTrackPlan {
       'timesignature': timesignature,
       'language': 'auto',
       'seed': seed < 0 ? 0 : seed,
-      'continue_rolling': shouldContinue,
+      'continue_rolling': cont,
       if (sid.isNotEmpty) 'rolling_session_id': sid,
       if (warmupOnly) 'warmup_only': true,
-    };
-    return jsonEncode(payload);
+    });
   }
 
   @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is MusicTrackPlan &&
-          other.planId == planId &&
-          other.mode == mode &&
-          other.stationId == stationId &&
-          other.stationRevision == stationRevision &&
-          other.compiledCaption == compiledCaption &&
-          other.compiledLyrics == compiledLyrics &&
-          other.durationSecs == durationSecs &&
-          other.bpm == bpm &&
-          other.keyscale == keyscale &&
-          other.timesignature == timesignature &&
-          other.seed == seed &&
-          other.renderMode == renderMode &&
-          other.allowRolling == allowRolling &&
-          other.lyricId == lyricId &&
-          other.lyricRevision == lyricRevision &&
-          other.lyricTitleSnapshot == lyricTitleSnapshot &&
-          other.lyricsSnapshot == lyricsSnapshot &&
-          other.isVocal == isVocal &&
-          other.estimatedLyricTokens == estimatedLyricTokens &&
-          other.lyricTokenLimit == lyricTokenLimit &&
-          other.exceedsLyricCapacity == exceedsLyricCapacity;
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! MusicTrackPlan) return false;
+    final a = _props, b = other._props;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   @override
-  int get hashCode => Object.hashAll([
-    planId,
-    mode,
-    stationId,
-    stationRevision,
-    compiledCaption,
-    compiledLyrics,
-    durationSecs,
-    bpm,
-    keyscale,
-    timesignature,
-    seed,
-    renderMode,
-    allowRolling,
-    lyricId,
-    lyricRevision,
-    lyricTitleSnapshot,
-    lyricsSnapshot,
-    isVocal,
-    estimatedLyricTokens,
-    lyricTokenLimit,
-    exceedsLyricCapacity,
-  ]);
+  int get hashCode => Object.hashAll(_props);
 }
 
 /// Pure, stateless compiler translating neutral station acoustics + optional
@@ -155,62 +105,49 @@ class MusicPromptCompiler {
   static const double defaultMaxVocalDurationSecs = 106.24;
   static const int defaultLyricsMaxTokens = 384;
 
-  static final RegExp _multiSpaceRe = RegExp(r'\s+');
-  static final RegExp _trailingClausePunctRe = RegExp(r'[,;\s]+$');
-  static final RegExp _standaloneInstrumentalClauseRe = RegExp(
+  static final _multiSpaceRe = RegExp(r'\s+');
+  static final _trailingClausePunctRe = RegExp(r'[,;\s]+$');
+  static final _standalonePolarityRe = RegExp(
     r'^(?:(?:purely|strictly|entirely|fully|100%|all)\s+)?instrumental(?:\s+(?:only|track|version))?\.?$|'
     r'^(?:no|without)\s+vocals?\.?$|'
     r'^vocal[\s-]?free\.?$|'
     r'^no\s+singing\.?$',
     caseSensitive: false,
   );
-  static final RegExp _trailingInstrumentalPolarityRe = RegExp(
+  static final _trailingPolarityRe = RegExp(
     r'(?:^|[,;(]\s*)(?:(?:(?:purely|strictly|entirely|fully|100%|all)\s+)?instrumental(?:\s+(?:only|track|version))?|(?:no|without)\s+vocals?|vocal[\s-]?free|no\s+singing)[.)\s]*$',
     caseSensitive: false,
   );
-  static final RegExp _hasVocalCueRe = RegExp(
+  static final _hasVocalCueRe = RegExp(
     r'\b(?:vocals?|singing|singer|sung|voice|choir|rap|rapping|rapper|vocalist)\b',
     caseSensitive: false,
   );
-
-  static final RegExp _sectionTagLineRe = RegExp(
+  static final _sectionTagLineRe = RegExp(
     r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
     caseSensitive: false,
   );
-  static final RegExp _inlineSectionTagRe = RegExp(
+  static final _inlineSectionTagRe = RegExp(
     r'\[(verse|chorus|bridge|outro|instrumental)\]',
     caseSensitive: false,
   );
-  static final RegExp _unicodeLetterOrNumberRe = RegExp(
-    r'[\p{L}\p{N}]',
-    unicode: true,
-  );
-  static final RegExp _cjkAndKanaCharRe = RegExp(
+  static final _letterOrNumRe = RegExp(r'[\p{L}\p{N}]', unicode: true);
+  static final _cjkKanaRe = RegExp(
     r'[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uFF66-\uFF9D]',
   );
-  static final RegExp _seaScriptRunRe = RegExp(
-    r'[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]+',
-  );
-  static final RegExp _unicodeWordRe = RegExp(
-    r"[\p{L}]+(?:['-][\p{L}]+)*",
-    unicode: true,
-  );
-  static final RegExp _unicodeTokenWordRe = RegExp(
+  static final _seaScriptRe = RegExp(r'[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]+');
+  static final _combiningMarkRe = RegExp(r'\p{M}', unicode: true);
+  static final _unicodeWordRe = RegExp(r"[\p{L}]+(?:['-][\p{L}]+)*", unicode: true);
+  static final _unicodeTokenWordRe = RegExp(
     r"[\p{L}\p{N}]+(?:['-][\p{L}\p{N}]+)*",
     unicode: true,
   );
-  static final RegExp _digitRunRe = RegExp(r'[\p{N}]+', unicode: true);
-  static final RegExp _vowelGroupRe = RegExp(
+  static final _digitRunRe = RegExp(r'[\p{N}]+', unicode: true);
+  static final _vowelGroupRe = RegExp(
     r'[aeiouyàáâãäåèéêëìíîïòóôõöøùúûüýÿāăąēĕėęěīĭįōŏőūŭůűаеёиоуыэюяαεηιουωάέήίόύώ]+',
     caseSensitive: false,
   );
-  static final RegExp _latinOrCyrillicOrGreekRe = RegExp(
-    r'[\u0041-\u024F\u0370-\u03FF\u0400-\u04FF]',
-  );
-  static final RegExp _punctRe = RegExp(
-    r'[^\s\p{L}\p{N}\p{M}]',
-    unicode: true,
-  );
+  static final _vowelScriptRe = RegExp(r'[\u0041-\u024F\u0370-\u03FF\u0400-\u04FF]');
+  static final _punctRe = RegExp(r'[^\s\p{L}\p{N}\p{M}]', unicode: true);
 
   static bool _isOpenParen(String ch) => ch == '(' || ch == '\uFF08';
   static bool _isCloseParen(String ch) => ch == ')' || ch == '\uFF09';
@@ -221,58 +158,50 @@ class MusicPromptCompiler {
   /// handling arbitrarily nested `(...)` and `（...）` groups.
   static String stripInstrumentalPolarity(String rawCaption) {
     final trimmed = rawCaption.trim();
-    if (trimmed.isEmpty) return '';
-    return _stripPolarityClauses(trimmed);
+    return trimmed.isEmpty ? '' : _stripPolarityClauses(trimmed);
   }
 
   static String _stripPolarityClauses(String text) {
     final clauses = <String>[];
     final buf = StringBuffer();
-    int depth = 0;
+    var depth = 0;
     for (var i = 0; i < text.length; i++) {
       final ch = text[i];
       if (_isOpenParen(ch)) {
         depth++;
-        buf.write(ch);
-      } else if (_isCloseParen(ch)) {
-        if (depth > 0) depth--;
-        buf.write(ch);
+      } else if (_isCloseParen(ch) && depth > 0) {
+        depth--;
       } else if (depth == 0 && _isClauseSep(ch)) {
         clauses.add(buf.toString());
         buf.clear();
-      } else {
-        buf.write(ch);
+        continue;
       }
+      buf.write(ch);
     }
     clauses.add(buf.toString());
 
     final kept = <String>[];
-    for (final rawClause in clauses) {
-      final cleaned = _cleanBalancedParens(rawClause)
-          .replaceAll(_multiSpaceRe, ' ')
-          .trim();
-      if (cleaned.isEmpty || _standaloneInstrumentalClauseRe.hasMatch(cleaned)) {
-        continue;
+    for (final raw in clauses) {
+      final cleaned = _cleanBalancedParens(raw).replaceAll(_multiSpaceRe, ' ').trim();
+      if (cleaned.isNotEmpty && !_standalonePolarityRe.hasMatch(cleaned)) {
+        kept.add(cleaned);
       }
-      kept.add(cleaned);
     }
     return kept.join(', ');
   }
 
   static String _cleanBalancedParens(String clause) {
     final out = StringBuffer();
-    var i = 0;
-    while (i < clause.length) {
+    for (var i = 0; i < clause.length;) {
       final ch = clause[i];
       if (_isOpenParen(ch)) {
         final closeIdx = _findMatchingCloseParen(clause, i);
         if (closeIdx > i) {
-          final inner = clause.substring(i + 1, closeIdx);
-          final cleanedInner = _stripPolarityClauses(inner);
-          if (cleanedInner.isNotEmpty) {
+          final inner = _stripPolarityClauses(clause.substring(i + 1, closeIdx));
+          if (inner.isNotEmpty) {
             out
               ..write(ch)
-              ..write(cleanedInner)
+              ..write(inner)
               ..write(clause[closeIdx]);
           }
           i = closeIdx + 1;
@@ -286,14 +215,12 @@ class MusicPromptCompiler {
   }
 
   static int _findMatchingCloseParen(String text, int openIndex) {
-    int depth = 1;
+    var depth = 1;
     for (var j = openIndex + 1; j < text.length; j++) {
-      final ch = text[j];
-      if (_isOpenParen(ch)) {
+      if (_isOpenParen(text[j])) {
         depth++;
-      } else if (_isCloseParen(ch)) {
-        depth--;
-        if (depth == 0) return j;
+      } else if (_isCloseParen(text[j]) && --depth == 0) {
+        return j;
       }
     }
     return -1;
@@ -307,28 +234,63 @@ class MusicPromptCompiler {
     final trimmed = baseCaption.trim();
     if (!isVocal) {
       if (trimmed.isEmpty) return 'instrumental';
-      if (_trailingInstrumentalPolarityRe.hasMatch(trimmed)) {
-        return trimmed;
-      }
+      if (_trailingPolarityRe.hasMatch(trimmed)) return trimmed;
       final base = trimmed.replaceAll(_trailingClausePunctRe, '');
       return base.isEmpty ? 'instrumental' : '$base, instrumental';
     }
-
     final cleaned = stripInstrumentalPolarity(trimmed);
-    if (cleaned.isEmpty) {
-      return 'expressive lead vocal, clear singing';
-    }
-    if (_hasVocalCueRe.hasMatch(cleaned)) {
-      return cleaned;
-    }
-    return '$cleaned, expressive lead vocal, clear singing';
+    if (cleaned.isEmpty) return 'expressive lead vocal, clear singing';
+    return _hasVocalCueRe.hasMatch(cleaned)
+        ? cleaned
+        : '$cleaned, expressive lead vocal, clear singing';
   }
 
-  /// Analyzes normalized lyrics for singing syllables, structural cues, and
-  /// whether any actual vocal text exists beyond section tags.
+  /// Single-pass script scanner producing both singing syllables and
+  /// conservative token counts without duplicate regex passes.
+  static ({double syllables, int tokens}) _scanScriptMetrics(String text) {
+    var syllables = 0.0;
+    var tokens = 0;
+    var rest = text.replaceAllMapped(_cjkKanaRe, (_) {
+      syllables += 1.0;
+      tokens += 1;
+      return ' ';
+    });
+    rest = rest.replaceAllMapped(_seaScriptRe, (m) {
+      final run = m.group(0)!;
+      final base = run.replaceAll(_combiningMarkRe, '').length;
+      syllables += math.max(1, (base / 2.0).ceil());
+      tokens += run.length;
+      return ' ';
+    });
+    for (final m in _unicodeTokenWordRe.allMatches(rest)) {
+      final tok = m.group(0)!;
+      tokens += math.max(1, (tok.length / 4.0).ceil());
+      for (final w in _unicodeWordRe.allMatches(tok)) {
+        syllables += _estimateWordSyllables(w.group(0)!);
+      }
+      for (final d in _digitRunRe.allMatches(tok)) {
+        syllables += math.max(1, (d.group(0)!.length + 1) ~/ 2);
+      }
+    }
+    return (syllables: syllables, tokens: tokens);
+  }
+
+  static int _estimateWordSyllables(String word) {
+    final lower = word.toLowerCase();
+    if (!_vowelScriptRe.hasMatch(lower)) {
+      return math.max(1, (lower.length / 2.5).ceil());
+    }
+    if (lower.length <= 3) return 1;
+    var groups = _vowelGroupRe.allMatches(lower).length;
+    if (groups == 0) return math.max(1, (lower.length / 2.5).ceil());
+    if (lower.endsWith('e') && !lower.endsWith('le') && groups > 1) groups--;
+    return math.max(1, groups);
+  }
+
   static ({
     bool hasVocalText,
     double syllables,
+    int bodyTokens,
     int lines,
     int vocalSections,
     int instrumentalBreaks,
@@ -336,137 +298,67 @@ class MusicPromptCompiler {
     int newlines,
     int punctuation,
   })
-  _analyzeLyrics(String normalizedLyrics) {
-    if (normalizedLyrics.isEmpty) {
+  _analyzeLyrics(String normalized) {
+    if (normalized.isEmpty) {
       return (
-        hasVocalText: false,
-        syllables: 0.0,
-        lines: 0,
-        vocalSections: 0,
-        instrumentalBreaks: 0,
-        tags: 0,
-        newlines: 0,
-        punctuation: 0,
+        hasVocalText: false, syllables: 0.0, bodyTokens: 0, lines: 0,
+        vocalSections: 0, instrumentalBreaks: 0, tags: 0,
+        newlines: 0, punctuation: 0,
       );
     }
-    final expanded = normalizedLyrics
-        .replaceAllMapped(
-          _inlineSectionTagRe,
-          (m) => '\n[${m.group(1)!.toLowerCase()}]\n',
-        )
+    final expanded = normalized
+        .replaceAllMapped(_inlineSectionTagRe, (m) => '\n[${m[1]!.toLowerCase()}]\n')
         .trim();
-    final rawLines = expanded.split('\n');
-    int vocalLines = 0;
-    int vocalSections = 0;
-    int instrumentalBreaks = 0;
-    int tags = 0;
-    int punctuation = 0;
-    double syllables = 0.0;
-    bool hasVocalChar = false;
-    bool openSectionHasText = false;
-    bool currentTagIsVocal = false;
-
-    void closeVocalSectionIfPopulated() {
-      if (openSectionHasText) {
-        vocalSections++;
-        openSectionHasText = false;
+    int lines = 0, sections = 0, breaks = 0, tags = 0, punct = 0, bodyTokens = 0;
+    var syllables = 0.0;
+    bool openText = false, tagOpen = false;
+    void closeSection() {
+      if (openText) {
+        sections++;
+        openText = false;
       }
     }
 
-    for (final line in rawLines) {
+    for (final line in expanded.split('\n')) {
       final tagMatch = _sectionTagLineRe.firstMatch(line);
       if (tagMatch != null) {
-        closeVocalSectionIfPopulated();
+        closeSection();
         tags++;
-        final tag = tagMatch.group(1)!.toLowerCase();
-        if (tag == 'instrumental') {
-          instrumentalBreaks++;
-          currentTagIsVocal = false;
+        if (tagMatch[1]!.toLowerCase() == 'instrumental') {
+          breaks++;
+          tagOpen = false;
         } else {
-          currentTagIsVocal = true;
+          tagOpen = true;
         }
         continue;
       }
-      final trimmedLine = line.trim();
-      if (trimmedLine.isEmpty) {
-        if (!currentTagIsVocal) {
-          closeVocalSectionIfPopulated();
-        }
+      final trimmed = line.trim();
+      if (trimmed.isEmpty) {
+        if (!tagOpen) closeSection();
         continue;
       }
-      if (!_unicodeLetterOrNumberRe.hasMatch(trimmedLine)) {
-        punctuation += _punctRe.allMatches(trimmedLine).length;
-        continue;
-      }
-      vocalLines++;
-      hasVocalChar = true;
-      openSectionHasText = true;
-      currentTagIsVocal = false;
-      syllables += _estimateLineSyllables(trimmedLine);
-      punctuation += _punctRe.allMatches(trimmedLine).length;
+      punct += _punctRe.allMatches(trimmed).length;
+      if (!_letterOrNumRe.hasMatch(trimmed)) continue;
+      lines++;
+      openText = true;
+      tagOpen = false;
+      final m = _scanScriptMetrics(trimmed);
+      syllables += m.syllables;
+      bodyTokens += m.tokens;
     }
-    closeVocalSectionIfPopulated();
-
-    final hasVocalText = vocalLines > 0 && hasVocalChar;
-    final effectiveSyllables =
-        hasVocalText && syllables <= 0.0 ? vocalLines.toDouble() : syllables;
+    closeSection();
+    final hasVocal = lines > 0;
     return (
-      hasVocalText: hasVocalText,
-      syllables: effectiveSyllables,
-      lines: vocalLines,
-      vocalSections: vocalSections,
-      instrumentalBreaks: instrumentalBreaks,
+      hasVocalText: hasVocal,
+      syllables: hasVocal && syllables <= 0.0 ? lines.toDouble() : syllables,
+      bodyTokens: bodyTokens,
+      lines: lines,
+      vocalSections: sections,
+      instrumentalBreaks: breaks,
       tags: tags,
-      newlines: '\n'.allMatches(normalizedLyrics).length,
-      punctuation: punctuation,
+      newlines: '\n'.allMatches(normalized).length,
+      punctuation: punct,
     );
-  }
-
-  static double _estimateLineSyllables(String line) {
-    double count = 0.0;
-    // Count CJK, Hiragana, Katakana, halfwidth Katakana, and Hangul once each.
-    count += _cjkAndKanaCharRe.allMatches(line).length;
-    var rest = line.replaceAll(_cjkAndKanaCharRe, ' ');
-
-    // Southeast Asian scripts (Thai, Lao, Myanmar, Khmer): estimate by base
-    // letter count excluding combining marks.
-    rest = rest.replaceAllMapped(_seaScriptRunRe, (match) {
-      final baseChars = match
-          .group(0)!
-          .replaceAll(RegExp(r'\p{M}', unicode: true), '')
-          .length;
-      count += math.max(1, (baseChars / 2.0).ceil());
-      return ' ';
-    });
-
-    // Remaining Unicode words (Latin + accents, Cyrillic/Russian, Greek,
-    // Arabic, Hebrew, Devanagari, etc.).
-    for (final match in _unicodeWordRe.allMatches(rest)) {
-      count += _estimateWordSyllables(match.group(0)!);
-    }
-    rest = rest.replaceAll(_unicodeWordRe, ' ');
-
-    // Digit runs (including non-ASCII Unicode digits).
-    for (final match in _digitRunRe.allMatches(rest)) {
-      final len = match.group(0)!.length;
-      count += math.max(1, (len + 1) ~/ 2);
-    }
-    return count;
-  }
-
-  static int _estimateWordSyllables(String word) {
-    final lower = word.toLowerCase();
-    if (_latinOrCyrillicOrGreekRe.hasMatch(lower)) {
-      if (lower.length <= 3) return 1;
-      var groups = _vowelGroupRe.allMatches(lower).length;
-      if (groups == 0) return math.max(1, (lower.length / 2.5).ceil());
-      if (lower.endsWith('e') && !lower.endsWith('le') && groups > 1) {
-        groups--;
-      }
-      return math.max(1, groups);
-    }
-    // Abjads / other scripts without explicit vowels (e.g. Arabic, Hebrew).
-    return math.max(1, (lower.length / 2.5).ceil());
   }
 
   /// Conservative token estimate aligned against native tokenizer bounds so
@@ -474,152 +366,63 @@ class MusicPromptCompiler {
   static int estimateLyricTokens(String rawLyrics) {
     final normalized = _normalizeLyrics(rawLyrics);
     if (normalized.isEmpty) return 0;
-    final analysis = _analyzeLyrics(normalized);
-    if (!analysis.hasVocalText && analysis.tags == 0) return 0;
-
-    final bodyWithoutTags = normalized
-        .replaceAll(_inlineSectionTagRe, ' ')
-        .trim();
-    final cjkCount = _cjkAndKanaCharRe.allMatches(bodyWithoutTags).length;
-    var rest = bodyWithoutTags.replaceAll(_cjkAndKanaCharRe, ' ');
-
-    int seaTokens = 0;
-    rest = rest.replaceAllMapped(_seaScriptRunRe, (match) {
-      seaTokens += match.group(0)!.length;
-      return ' ';
-    });
-
-    int wordTokens = 0;
-    for (final match in _unicodeTokenWordRe.allMatches(rest)) {
-      wordTokens += math.max(1, (match.group(0)!.length / 4.0).ceil());
-    }
-    const framingOverheadTokens = 16;
-    return framingOverheadTokens +
-        (analysis.tags * 3) +
-        cjkCount +
-        seaTokens +
-        wordTokens +
-        (analysis.newlines / 2.0).ceil() +
-        (analysis.punctuation / 3.0).ceil();
+    final a = _analyzeLyrics(normalized);
+    if (!a.hasVocalText && a.tags == 0) return 0;
+    return 16 +
+        (a.tags * 3) +
+        a.bodyTokens +
+        (a.newlines / 2.0).ceil() +
+        (a.punctuation / 3.0).ceil();
   }
 
-  /// Continuously estimates a legal window-aligned vocal duration in seconds
-  /// from lyric syllables, line/section pacing, BPM, and model capabilities.
+  /// Continuously estimates a legal window-aligned vocal duration in seconds.
   static double estimateVocalDurationSecs({
     required String rawLyrics,
     required int bpm,
     MusicCapabilities? capabilities,
   }) {
-    final (windowFrames, strideFrames) = _resolveWindowGeometry(capabilities);
-    final maxCapSecs = _resolveMaxVocalDurationSecs(capabilities);
-    final minWindowSecs = math.min(
-      _resolveMinVocalWindowSecs(capabilities, windowFrames, strideFrames),
-      maxCapSecs,
-    );
-
-    final normalized = _normalizeLyrics(rawLyrics);
-    final analysis = _analyzeLyrics(normalized);
-    if (!analysis.hasVocalText) {
-      return _roundHundredths(
-        _snapToWindowSecs(
-          minWindowSecs,
-          windowFrames: windowFrames,
-          strideFrames: strideFrames,
-          maxSecs: maxCapSecs,
-        ),
-      );
-    }
-
-    final clampedBpm = bpm.clamp(60, 160);
-    final bpmFactor = (96.0 / clampedBpm).clamp(0.78, 1.32);
-    final singingRateSylPerSec = 3.0 / bpmFactor;
-    final breathSecs =
-        math.max(0, analysis.lines - 1) * 0.55 +
-        math.max(0, analysis.vocalSections - 1) * 1.4 +
-        analysis.instrumentalBreaks * 4.0;
-    const introOutroSecs = 6.0;
-    final rawSecs =
-        introOutroSecs +
-        (analysis.syllables / singingRateSylPerSec) +
-        breathSecs;
-    final clampedTarget = rawSecs.clamp(minWindowSecs, maxCapSecs);
-    return _roundHundredths(
-      _snapToWindowSecs(
-        clampedTarget,
-        windowFrames: windowFrames,
-        strideFrames: strideFrames,
-        maxSecs: maxCapSecs,
-      ),
-    );
-  }
-
-  static (int, int) _resolveWindowGeometry(MusicCapabilities? capabilities) {
-    if (capabilities != null &&
+    final hasGeom = capabilities != null &&
         capabilities.windowFrames > 0 &&
-        capabilities.windowStrideFrames > 0) {
-      return (capabilities.windowFrames, capabilities.windowStrideFrames);
+        capabilities.windowStrideFrames > 0;
+    final winF = hasGeom ? capabilities.windowFrames : defaultWindowFrames;
+    final strF = hasGeom ? capabilities.windowStrideFrames : defaultWindowStrideFrames;
+    final maxSecs = (capabilities != null && capabilities.maxDurationMs > 0)
+        ? math.min(defaultMaxVocalDurationSecs, capabilities.maxDurationMs / 1000.0)
+        : defaultMaxVocalDurationSecs;
+    final recSecs = (capabilities != null && capabilities.recommendedSegmentMs > 0)
+        ? capabilities.recommendedSegmentMs / 1000.0
+        : (winF == defaultWindowFrames && strF == defaultWindowStrideFrames
+              ? defaultMinVocalWindowSecs
+              : defaultInstrumentalDurationSecs);
+    final minSecs = math.min(recSecs, maxSecs);
+
+    final a = _analyzeLyrics(_normalizeLyrics(rawLyrics));
+    double target = minSecs;
+    if (a.hasVocalText) {
+      final rate = 3.0 / (96.0 / bpm.clamp(60, 160)).clamp(0.78, 1.32);
+      final breath = math.max(0, a.lines - 1) * 0.55 +
+          math.max(0, a.vocalSections - 1) * 1.4 +
+          a.instrumentalBreaks * 4.0;
+      target = (6.0 + (a.syllables / rate) + breath).clamp(minSecs, maxSecs);
     }
-    return (defaultWindowFrames, defaultWindowStrideFrames);
+    return _roundHundredths(_snapToWindowSecs(target, winF, strF, maxSecs));
   }
 
-  static double _resolveMaxVocalDurationSecs(MusicCapabilities? capabilities) {
-    if (capabilities != null && capabilities.maxDurationMs > 0) {
-      return math.min(
-        defaultMaxVocalDurationSecs,
-        capabilities.maxDurationMs / 1000.0,
-      );
-    }
-    return defaultMaxVocalDurationSecs;
+  static double _snapToWindowSecs(double target, int winF, int strF, double maxSecs) {
+    final tf = target * framesPerSecond;
+    final k = tf <= winF + 1e-6 ? 1 : 1 + ((tf - winF - 1e-6) / strF).ceil();
+    final cand = (winF + (k - 1) * strF) / framesPerSecond;
+    if (cand <= maxSecs + 1e-6) return cand;
+    final prev = k > 1 ? (winF + (k - 2) * strF) / framesPerSecond : 0.0;
+    return (prev > 0.0 && prev <= maxSecs + 1e-6) ? prev : maxSecs;
   }
 
-  static double _resolveMinVocalWindowSecs(
-    MusicCapabilities? capabilities,
-    int windowFrames,
-    int strideFrames,
-  ) {
-    if (capabilities != null && capabilities.recommendedSegmentMs > 0) {
-      return capabilities.recommendedSegmentMs / 1000.0;
-    }
-    if (windowFrames == defaultWindowFrames &&
-        strideFrames == defaultWindowStrideFrames) {
-      return defaultMinVocalWindowSecs;
-    }
-    return defaultInstrumentalDurationSecs;
-  }
-
-  static double _snapToWindowSecs(
-    double targetSecs, {
-    required int windowFrames,
-    required int strideFrames,
-    required double maxSecs,
-  }) {
-    final targetFrames = targetSecs * framesPerSecond;
-    final k = targetFrames <= windowFrames + 1e-6
-        ? 1
-        : 1 + ((targetFrames - windowFrames - 1e-6) / strideFrames).ceil();
-    final candidateFrames = windowFrames + (k - 1) * strideFrames;
-    final candidateSecs = candidateFrames / framesPerSecond;
-    if (candidateSecs <= maxSecs + 1e-6) {
-      return candidateSecs;
-    }
-    if (k > 1) {
-      final prevFrames = windowFrames + (k - 2) * strideFrames;
-      final prevSecs = prevFrames / framesPerSecond;
-      if (prevSecs <= maxSecs + 1e-6 && prevSecs > 0.0) {
-        return prevSecs;
-      }
-    }
-    return maxSecs;
-  }
-
-  static double _roundHundredths(double value) =>
-      double.parse(value.toStringAsFixed(2));
-
+  static double _roundHundredths(double v) => double.parse(v.toStringAsFixed(2));
   static String _normalizeLyrics(String? raw) =>
       (raw ?? '').replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
 
-  /// Single entry point compiling station acoustics, optional lyrics, playback
-  /// mode, and dynamic model capabilities into an immutable [MusicTrackPlan].
+  /// Single entry point compiling neutral station acoustics, optional lyrics,
+  /// playback mode, and dynamic capabilities into an immutable [MusicTrackPlan].
   static MusicTrackPlan compile({
     String? planId,
     required String stationId,
@@ -639,87 +442,67 @@ class MusicPromptCompiler {
     MusicCapabilities? capabilities,
     double? durationSecsOverride,
   }) {
-    final safeRevision = stationRevision < 1 ? 1 : stationRevision;
+    final safeRev = stationRevision < 1 ? 1 : stationRevision;
     final safeBpm = bpm.clamp(40, 240);
     final safeSeed = seed < 0 ? 0 : seed;
-    final safeKeyscale = keyscale.trim().isNotEmpty ? keyscale.trim() : 'C minor';
-    final safeTimeSig =
-        timesignature.trim().isNotEmpty ? timesignature.trim() : '4';
-
-    final normalizedLyrics = _normalizeLyrics(lyrics);
-    final analysis = _analyzeLyrics(normalizedLyrics);
+    final normLyrics = _normalizeLyrics(lyrics);
+    final analysis = _analyzeLyrics(normLyrics);
     final isVocal = analysis.hasVocalText;
-    final compiledLyrics = isVocal ? normalizedLyrics : '';
-    final compiledCaption = compileCaption(
-      baseCaption: baseCaption,
-      isVocal: isVocal,
-    );
-
-    final double durationSecs;
-    if (durationSecsOverride != null && durationSecsOverride.isFinite) {
-      durationSecs = durationSecsOverride.clamp(2.0, 120.0);
-    } else if (isVocal) {
-      durationSecs = estimateVocalDurationSecs(
-        rawLyrics: compiledLyrics,
-        bpm: safeBpm,
-        capabilities: capabilities,
-      );
-    } else if (capabilities != null && capabilities.recommendedSegmentMs > 0) {
-      durationSecs = _roundHundredths(
-        (capabilities.recommendedSegmentMs / 1000.0).clamp(2.0, 120.0),
-      );
-    } else {
-      durationSecs = defaultInstrumentalDurationSecs;
-    }
-
-    final allowRolling =
-        mode == MusicPlaybackMode.radio && !isVocal && rollingRequested;
-    final tokenLimit =
-        (capabilities != null && capabilities.lyricsMaxTokens > 0)
-            ? capabilities.lyricsMaxTokens
-            : defaultLyricsMaxTokens;
-    final estimatedTokens = isVocal ? estimateLyricTokens(compiledLyrics) : 0;
-    final exceedsCapacity = isVocal && estimatedTokens > tokenLimit;
-
+    final compiledLyrics = isVocal ? normLyrics : '';
+    final durationSecs = (durationSecsOverride != null && durationSecsOverride.isFinite)
+        ? durationSecsOverride.clamp(2.0, 120.0)
+        : isVocal
+        ? estimateVocalDurationSecs(
+            rawLyrics: compiledLyrics,
+            bpm: safeBpm,
+            capabilities: capabilities,
+          )
+        : (capabilities != null && capabilities.recommendedSegmentMs > 0)
+        ? _roundHundredths((capabilities.recommendedSegmentMs / 1000.0).clamp(2.0, 120.0))
+        : defaultInstrumentalDurationSecs;
+    final tokenLimit = (capabilities != null && capabilities.lyricsMaxTokens > 0)
+        ? capabilities.lyricsMaxTokens
+        : defaultLyricsMaxTokens;
+    final estTokens = isVocal
+        ? 16 +
+              (analysis.tags * 3) +
+              analysis.bodyTokens +
+              (analysis.newlines / 2.0).ceil() +
+              (analysis.punctuation / 3.0).ceil()
+        : 0;
     final cleanLyricId = (isVocal && lyricId != null && lyricId.trim().isNotEmpty)
         ? lyricId.trim()
         : null;
-    final cleanLyricRevision = isVocal && cleanLyricId != null
+    final cleanLyricRev = (isVocal && cleanLyricId != null)
         ? ((lyricRevision != null && lyricRevision >= 1) ? lyricRevision : 1)
         : null;
-    final cleanTitleSnapshot =
-        (isVocal &&
-                lyricTitleSnapshot != null &&
-                lyricTitleSnapshot.trim().isNotEmpty)
-            ? lyricTitleSnapshot.trim()
-            : null;
-    final resolvedPlanId = (planId != null && planId.trim().isNotEmpty)
-        ? planId.trim()
-        : '$stationId:r$safeRevision:${mode.name}:'
-              '${cleanLyricId ?? "inst"}:r${cleanLyricRevision ?? 0}:s$safeSeed';
-
+    final cleanTitle = (isVocal && lyricTitleSnapshot != null && lyricTitleSnapshot.trim().isNotEmpty)
+        ? lyricTitleSnapshot.trim()
+        : null;
     return MusicTrackPlan(
-      planId: resolvedPlanId,
+      planId: (planId != null && planId.trim().isNotEmpty)
+          ? planId.trim()
+          : '$stationId:r$safeRev:${mode.name}:${cleanLyricId ?? "inst"}:r${cleanLyricRev ?? 0}:s$safeSeed',
       mode: mode,
       stationId: stationId,
-      stationRevision: safeRevision,
-      compiledCaption: compiledCaption,
+      stationRevision: safeRev,
+      compiledCaption: compileCaption(baseCaption: baseCaption, isVocal: isVocal),
       compiledLyrics: compiledLyrics,
       durationSecs: durationSecs,
       bpm: safeBpm,
-      keyscale: safeKeyscale,
-      timesignature: safeTimeSig,
+      keyscale: keyscale.trim().isNotEmpty ? keyscale.trim() : 'C minor',
+      timesignature: timesignature.trim().isNotEmpty ? timesignature.trim() : '4',
       seed: safeSeed,
       renderMode: renderMode,
-      allowRolling: allowRolling,
+      allowRolling: mode == MusicPlaybackMode.radio && !isVocal && rollingRequested,
       lyricId: cleanLyricId,
-      lyricRevision: cleanLyricRevision,
-      lyricTitleSnapshot: cleanTitleSnapshot,
+      lyricRevision: cleanLyricRev,
+      lyricTitleSnapshot: cleanTitle,
       lyricsSnapshot: isVocal ? compiledLyrics : null,
       isVocal: isVocal,
-      estimatedLyricTokens: estimatedTokens,
+      estimatedLyricTokens: estTokens,
       lyricTokenLimit: tokenLimit,
-      exceedsLyricCapacity: exceedsCapacity,
+      exceedsLyricCapacity: isVocal && estTokens > tokenLimit,
     );
   }
 }
