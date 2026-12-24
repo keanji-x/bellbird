@@ -8,8 +8,10 @@ import '../../core/l10n/app_strings.dart';
 import 'infinity_fm_view_state.dart';
 import 'music_radio_models.dart';
 
-/// Strict 5-button Infinity FM bottom transport deck.
-/// - All buttons use 1.5px Braun `PlayerIcon` symbols and `>= 48dp` tap targets.
+/// Strict symmetric 5-button Infinity FM bottom transport deck:
+/// `[Studio]` · `[⏮ Prev]` · `[▶/⏸ naked 48px]` · `[⏭ Next]` · `[Archive]`.
+/// - All secondary buttons use 1.5px Braun `PlayerIcon` symbols and `>= 48dp` targets.
+/// - Favorite `♡` lives beside the timecode readout for effortless reach.
 /// - Center primary play/pause reuses naked 48px `TransportKey(primary: true)`
 ///   with zero outer circle, zero border, and zero filled background.
 class InfinityFmControls extends StatelessWidget {
@@ -19,9 +21,9 @@ class InfinityFmControls extends StatelessWidget {
     required this.compact,
     required this.viewState,
     required this.onTune,
+    required this.onPrev,
     required this.onSkip,
     required this.onPlayPause,
-    required this.onFavorite,
     required this.onLibrary,
   });
 
@@ -29,9 +31,9 @@ class InfinityFmControls extends StatelessWidget {
   final bool compact;
   final InfinityFmViewState viewState;
   final VoidCallback onTune;
+  final VoidCallback onPrev;
   final VoidCallback onSkip;
   final VoidCallback onPlayPause;
-  final VoidCallback onFavorite;
   final VoidCallback onLibrary;
 
   @override
@@ -85,13 +87,13 @@ class InfinityFmControls extends StatelessWidget {
             ),
             Expanded(
               child: _SecondaryKey(
-                key: const Key('music_skip_btn'),
-                label: s.radioSkipTooltip,
-                symbol: PlayerSymbol.skipNext,
+                key: const Key('music_prev_btn'),
+                label: s.radioPrevTooltip,
+                symbol: PlayerSymbol.skipPrevious,
                 color: secondaryColor,
                 onTap: () {
                   HapticFeedback.selectionClick();
-                  onSkip();
+                  onPrev();
                 },
               ),
             ),
@@ -104,25 +106,21 @@ class InfinityFmControls extends StatelessWidget {
                   icon: playIcon,
                   color: palette.ink,
                   primary: true,
-                  busy: state == MusicPlaybackState.generating,
+                  busy: false,
                   onTap: onPlayPause,
                 ),
               ),
             ),
             Expanded(
               child: _SecondaryKey(
-                key: const Key('music_favorite_btn'),
-                label: s.radioFavoriteTooltip,
-                symbol: viewState.isFavorited
-                    ? PlayerSymbol.heartFilled
-                    : PlayerSymbol.heart,
-                color: viewState.isFavorited ? palette.accent : secondaryColor,
-                onTap: viewState.savingFavorite
-                    ? null
-                    : () {
-                        HapticFeedback.heavyImpact();
-                        onFavorite();
-                      },
+                key: const Key('music_skip_btn'),
+                label: s.radioSkipTooltip,
+                symbol: PlayerSymbol.skipNext,
+                color: secondaryColor,
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  onSkip();
+                },
               ),
             ),
             Expanded(

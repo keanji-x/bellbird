@@ -1559,4 +1559,29 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get crashLoopRetryInit => '重新尝试初始化';
+
+  @override
+  String get radioPrevTooltip => '上一首';
+
+  @override
+  String get radioResumeLastHint => '上次听到 · 轻触原地秒续播';
+
+  @override
+  String radioResumeCacheSubhint(int count) {
+    return '已缓存最近 $count 首 · 拖动点阵可任意回听';
+  }
+
+  @override
+  String radioRecentCacheEntry(int count) {
+    return '最近播放热缓存（$count 首 · 随时补收藏）';
+  }
+
+  @override
+  String get radioPromoteFavoriteTooltip => '补点收藏';
+
+  @override
+  String get radioRollingActiveHint => '同曲乐思延展中 · 正在续写下一段';
+
+  @override
+  String get radioUpNextReady => '下一首已就绪';
 }

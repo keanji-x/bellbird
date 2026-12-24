@@ -513,6 +513,8 @@ class MusicPlaybackEvent {
     this.bufferingPaused = false,
     this.npuReleased = false,
     this.renderComplete = false,
+    this.seekableMs = 0,
+    this.waveformPeaks = const [],
     this.reason,
     this.error,
   });
@@ -542,6 +544,8 @@ class MusicPlaybackEvent {
   final bool bufferingPaused;
   final bool npuReleased;
   final bool renderComplete;
+  final int seekableMs;
+  final List<double> waveformPeaks;
   final String? reason;
   final String? error;
 
@@ -609,8 +613,121 @@ class MusicPlaybackEvent {
       bufferingPaused: map['bufferingPaused'] == true,
       npuReleased: map['npuReleased'] == true,
       renderComplete: map['renderComplete'] == true,
+      seekableMs: parseInt(map['seekableMs']),
+      waveformPeaks: (map['waveformPeaks'] is List)
+          ? (map['waveformPeaks'] as List)
+              .whereType<num>()
+              .map((v) => v.isFinite ? v.toDouble().clamp(0.0, 1.0) : 0.0)
+              .toList(growable: false)
+          : const [],
       reason: (map['reason'] as String?)?.trim(),
       error: error,
+    );
+  }
+}
+
+/// Metadata for a track stored in the local 5-track LRU session ring cache.
+/// Never exposes internal absolute filesystem paths to UI layers.
+class MusicCachedTrack {
+  const MusicCachedTrack({
+    required this.id,
+    required this.title,
+    required this.presetId,
+    required this.seed,
+    this.bpm,
+    required this.caption,
+    required this.durationMs,
+    required this.sizeBytes,
+    required this.createdAtMs,
+    this.lyricId,
+  });
+
+  final String id;
+  final String title;
+  final String presetId;
+  final int seed;
+  final int? bpm;
+  final String caption;
+  final int durationMs;
+  final int sizeBytes;
+  final int createdAtMs;
+  final String? lyricId;
+
+  String get formattedDuration => formatRadioTimecode(durationMs);
+
+  factory MusicCachedTrack.fromMap(Map<dynamic, dynamic> map) {
+    int parseInt(Object? raw) =>
+        raw is num && raw.isFinite ? (raw.toInt() < 0 ? 0 : raw.toInt()) : 0;
+    int? parseNullableInt(Object? raw) =>
+        raw is num && raw.isFinite ? raw.toInt() : null;
+    final rawLyricId = (map['lyricId'] as String?)?.trim();
+    return MusicCachedTrack(
+      id: (map['id'] as String?)?.trim() ?? '',
+      title: sanitizeFavoriteTitle((map['title'] as String?) ?? ''),
+      presetId: (map['presetId'] as String?)?.trim() ?? '',
+      seed: parseInt(map['seed']),
+      bpm: parseNullableInt(map['bpm']),
+      caption: (map['caption'] as String?)?.trim() ?? '',
+      durationMs: parseInt(map['durationMs']),
+      sizeBytes: parseInt(map['sizeBytes']),
+      createdAtMs: parseInt(map['createdAtMs']),
+      lyricId:
+          (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+    );
+  }
+}
+
+/// Persistent session resume snapshot returned by `musicGetSessionHistory`.
+class MusicSessionHistory {
+  const MusicSessionHistory({
+    this.lastTrackId,
+    this.lastPositionMs = 0,
+    this.tracks = const [],
+  });
+
+  final String? lastTrackId;
+  final int lastPositionMs;
+  final List<MusicCachedTrack> tracks;
+
+  MusicCachedTrack? get lastTrack {
+    final id = lastTrackId;
+    if (id == null || id.isEmpty) return null;
+    for (final t in tracks) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
+
+  MusicSessionHistory copyWith({
+    String? lastTrackId,
+    int? lastPositionMs,
+    List<MusicCachedTrack>? tracks,
+  }) {
+    return MusicSessionHistory(
+      lastTrackId: lastTrackId ?? this.lastTrackId,
+      lastPositionMs: lastPositionMs ?? this.lastPositionMs,
+      tracks: tracks ?? this.tracks,
+    );
+  }
+
+  factory MusicSessionHistory.fromMap(Map<dynamic, dynamic> map) {
+    final rawPos = map['lastPositionMs'];
+    final pos = rawPos is num && rawPos.isFinite
+        ? (rawPos.toInt() < 0 ? 0 : rawPos.toInt())
+        : 0;
+    final rawTracks = map['tracks'];
+    final tracks = rawTracks is List
+        ? rawTracks
+            .whereType<Map<dynamic, dynamic>>()
+            .map(MusicCachedTrack.fromMap)
+            .where((t) => t.id.isNotEmpty)
+            .toList(growable: false)
+        : const <MusicCachedTrack>[];
+    final rawLast = (map['lastTrackId'] as String?)?.trim();
+    return MusicSessionHistory(
+      lastTrackId: (rawLast != null && rawLast.isNotEmpty) ? rawLast : null,
+      lastPositionMs: pos,
+      tracks: tracks,
     );
   }
 }

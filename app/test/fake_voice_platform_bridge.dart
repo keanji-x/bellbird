@@ -521,8 +521,10 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> Function(String requestJson, String presetId)? onMusicWarmup;
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicStartCalls = [];
+  final List<String?> musicStartLyricIds = [];
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicPrebufferCalls = [];
+  final List<String?> musicPrebufferLyricIds = [];
   final List<String> musicDeletedFavoriteIds = [];
   final List<String> musicPlayedFavoriteIds = [];
   int musicCrossfadeCount = 0;
@@ -576,6 +578,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   }) async {
     musicStartCalls.add((
       requestJson: requestJson,
@@ -583,6 +586,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       presetId: presetId,
       seed: seed,
     ));
+    musicStartLyricIds.add(lyricId);
     final gate = musicStartGate;
     if (gate != null) return gate.future;
     return musicStartResult;
@@ -594,6 +598,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   }) async {
     musicPrebufferCalls.add((
       requestJson: requestJson,
@@ -601,6 +606,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       presetId: presetId,
       seed: seed,
     ));
+    musicPrebufferLyricIds.add(lyricId);
     final gate = musicPrebufferGate;
     if (gate != null) return gate.future;
     return musicPrebufferResult;
@@ -635,8 +641,70 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     musicStopCount++;
   }
 
+  Completer<MusicPlaybackEvent?>? musicGetStateCompleter;
+
   @override
-  Future<MusicPlaybackEvent?> musicGetState() async => musicState;
+  Future<MusicPlaybackEvent?> musicGetState() async {
+    final c = musicGetStateCompleter;
+    if (c != null) return c.future;
+    return musicState;
+  }
+
+  List<int> musicSeekCalls = [];
+  MusicSessionHistory musicSessionHistory = const MusicSessionHistory();
+  List<({String id, int startPositionMs})> musicPlayedCachedTracks = [];
+  List<String> musicPromotedCachedIds = [];
+  Completer<({bool ok, String code})>? musicPlayCachedCompleter;
+
+  @override
+  Future<bool> musicSeek(int positionMs) async {
+    musicSeekCalls.add(positionMs);
+    return true;
+  }
+
+  @override
+  Future<MusicSessionHistory> musicGetSessionHistory() async =>
+      musicSessionHistory;
+
+  @override
+  Future<({bool ok, String code})> musicPlayCachedTrack(
+    String id, {
+    int startPositionMs = 0,
+  }) async {
+    musicPlayedCachedTracks.add((id: id, startPositionMs: startPositionMs));
+    final pending = musicPlayCachedCompleter;
+    if (pending != null) {
+      return pending.future;
+    }
+    final exists = musicSessionHistory.tracks.any((t) => t.id == id);
+    return (ok: exists, code: exists ? 'OK' : 'NOT_FOUND');
+  }
+
+  @override
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicPromoteCachedToFavorite(String id) async {
+    musicPromotedCachedIds.add(id);
+    final match = musicSessionHistory.tracks
+        .where((t) => t.id == id)
+        .firstOrNull;
+    if (match == null) {
+      return (ok: false, code: 'NOT_FOUND', favorite: null);
+    }
+    final fav = MusicFavorite(
+      id: 'fav_promoted_$id',
+      title: match.title,
+      presetId: match.presetId,
+      seed: match.seed,
+      bpm: match.bpm,
+      caption: match.caption,
+      durationMs: match.durationMs,
+      sizeBytes: match.sizeBytes,
+      createdAtMs: match.createdAtMs,
+      lyricId: match.lyricId,
+    );
+    musicFavorites = [fav, ...musicFavorites];
+    return (ok: true, code: 'OK', favorite: fav);
+  }
 
   @override
   Future<({bool ok, String code, MusicFavorite? favorite})>
@@ -671,9 +739,14 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     return (ok: true, code: 'OK', favorite: fav);
   }
 
+  Completer<List<MusicFavorite>>? musicListFavoritesCompleter;
+
   @override
-  Future<List<MusicFavorite>> musicListFavorites() async =>
-      List<MusicFavorite>.unmodifiable(musicFavorites);
+  Future<List<MusicFavorite>> musicListFavorites() async {
+    final c = musicListFavoritesCompleter;
+    if (c != null) return c.future;
+    return List<MusicFavorite>.unmodifiable(musicFavorites);
+  }
 
   @override
   Future<bool> musicDeleteFavorite(String id) async {

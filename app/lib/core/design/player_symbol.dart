@@ -21,6 +21,7 @@ enum PlayerSymbol {
   back,
   trash,
   sliders,
+  skipPrevious,
   skipNext,
   heart,
   heartFilled,
@@ -352,6 +353,20 @@ class _SymbolPainter extends CustomPainter {
         line(4.0, 17.5, 6.3, 17.5);
         canvas.drawCircle(const Offset(8.5, 17.5), 2.1, stroke);
         line(10.7, 17.5, 20.0, 17.5);
+      case PlayerSymbol.skipPrevious:
+        stroke.strokeWidth = 1.5;
+        line(5.8, 6.0, 5.8, 18.0);
+        canvas.drawPath(
+          Path()
+            ..moveTo(17.8, 6.0)
+            ..quadraticBezierTo(17.8, 4.9, 16.8, 5.5)
+            ..lineTo(8.7, 11.1)
+            ..quadraticBezierTo(7.9, 12.0, 8.7, 12.9)
+            ..lineTo(16.8, 18.5)
+            ..quadraticBezierTo(17.8, 19.1, 17.8, 18.0)
+            ..close(),
+          stroke,
+        );
       case PlayerSymbol.skipNext:
         stroke.strokeWidth = 1.5;
         canvas.drawPath(

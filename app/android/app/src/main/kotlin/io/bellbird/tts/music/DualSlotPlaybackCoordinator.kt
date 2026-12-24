@@ -49,6 +49,8 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var launchingBufferedNext: Boolean = false
     @Volatile var npuReleased: Boolean = false
     @Volatile var renderComplete: Boolean = false
+    @Volatile var seekableMs: Long = 0L
+    @Volatile var waveformPeaks: List<Double> = emptyList()
     @Volatile var lastForegroundEofMs: Long = 0L
     @Volatile var lastError: String? = null
     var explicitlyStopped: Boolean = false
@@ -756,7 +758,7 @@ internal class DualSlotPlaybackCoordinator(
             "durationMs" to durationMs,
             "bufferedNext" to effectiveBufferedNext,
             "bufferedMs" to effectiveBufferedMs,
-            "prebufferSegmentId" to activePrebufferSegmentId,
+            "prebufferSegmentId" to activePrebufferSegmentId.ifBlank { next?.segmentId.orEmpty() },
             "prebufferStage" to prebufferStage,
             "prebufferStageCurrent" to prebufferStageCurrent,
             "prebufferStageTotal" to prebufferStageTotal,
@@ -767,6 +769,8 @@ internal class DualSlotPlaybackCoordinator(
             "thermalLevel" to thermalGate.currentAdvice().levelName,
             "npuReleased" to npuReleased,
             "renderComplete" to renderComplete,
+            "seekableMs" to seekableMs,
+            "waveformPeaks" to waveformPeaks,
             "error" to lastError,
         )
     }

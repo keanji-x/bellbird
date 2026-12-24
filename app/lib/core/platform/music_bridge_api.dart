@@ -17,12 +17,14 @@ abstract class MusicBridgeApi {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   });
   Future<bool> musicPrebufferNext({
     required String requestJson,
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   });
   Future<({bool ok, String code})> musicCrossfadeToNext({
     bool automatic = false,
@@ -31,6 +33,14 @@ abstract class MusicBridgeApi {
   Future<int?> musicResume();
   Future<void> musicStop();
   Future<MusicPlaybackEvent?> musicGetState();
+  Future<bool> musicSeek(int positionMs);
+  Future<MusicSessionHistory> musicGetSessionHistory();
+  Future<({bool ok, String code})> musicPlayCachedTrack(
+    String id, {
+    int startPositionMs = 0,
+  });
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicPromoteCachedToFavorite(String id);
   Future<({bool ok, String code, MusicFavorite? favorite})>
   musicSaveFavoriteWav({
     required String title,
@@ -96,6 +106,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -105,6 +116,8 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'segmentId': segmentId,
           'presetId': presetId,
           'seed': seed,
+          if (lyricId != null && lyricId.trim().isNotEmpty)
+            'lyricId': lyricId.trim(),
         },
       );
       final ok = raw?['ok'] == true;
@@ -121,6 +134,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -130,6 +144,8 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'segmentId': segmentId,
           'presetId': presetId,
           'seed': seed,
+          if (lyricId != null && lyricId.trim().isNotEmpty)
+            'lyricId': lyricId.trim(),
         },
       );
       return raw?['ok'] == true;
@@ -198,6 +214,78 @@ class AndroidMusicBridge implements MusicBridgeApi {
       return raw == null ? null : MusicPlaybackEvent.fromMap(raw);
     } on Exception {
       return null;
+    }
+  }
+
+  @override
+  Future<bool> musicSeek(int positionMs) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicSeek',
+        {'positionMs': positionMs < 0 ? 0 : positionMs},
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  @override
+  Future<MusicSessionHistory> musicGetSessionHistory() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicGetSessionHistory',
+      );
+      return raw == null
+          ? const MusicSessionHistory()
+          : MusicSessionHistory.fromMap(raw);
+    } on Exception {
+      return const MusicSessionHistory();
+    }
+  }
+
+  @override
+  Future<({bool ok, String code})> musicPlayCachedTrack(
+    String id, {
+    int startPositionMs = 0,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicPlayCachedTrack',
+        {
+          'id': id,
+          'startPositionMs': startPositionMs < 0 ? 0 : startPositionMs,
+        },
+      );
+      return (
+        ok: raw?['ok'] == true,
+        code: (raw?['code'] as String?) ?? 'NO_RESULT',
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicPromoteCachedToFavorite(String id) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicPromoteCachedToFavorite',
+        {'id': id},
+      );
+      if (raw == null) {
+        return (ok: false, code: 'NO_RESULT', favorite: null);
+      }
+      final favMap = raw['favorite'];
+      final favorite = favMap is Map ? MusicFavorite.fromMap(favMap) : null;
+      return (
+        ok: raw['ok'] == true,
+        code: (raw['code'] as String?) ?? 'UNKNOWN',
+        favorite: favorite,
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR', favorite: null);
     }
   }
 

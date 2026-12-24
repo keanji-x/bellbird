@@ -210,11 +210,13 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   }) => _music.musicStartSegment(
     requestJson: requestJson,
     segmentId: segmentId,
     presetId: presetId,
     seed: seed,
+    lyricId: lyricId,
   );
   @override
   Future<bool> musicPrebufferNext({
@@ -222,11 +224,13 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String segmentId,
     required String presetId,
     required int seed,
+    String? lyricId,
   }) => _music.musicPrebufferNext(
     requestJson: requestJson,
     segmentId: segmentId,
     presetId: presetId,
     seed: seed,
+    lyricId: lyricId,
   );
   @override
   Future<({bool ok, String code})> musicCrossfadeToNext({
@@ -240,6 +244,20 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> musicStop() => _music.musicStop();
   @override
   Future<MusicPlaybackEvent?> musicGetState() => _music.musicGetState();
+  @override
+  Future<bool> musicSeek(int positionMs) => _music.musicSeek(positionMs);
+  @override
+  Future<MusicSessionHistory> musicGetSessionHistory() =>
+      _music.musicGetSessionHistory();
+  @override
+  Future<({bool ok, String code})> musicPlayCachedTrack(
+    String id, {
+    int startPositionMs = 0,
+  }) => _music.musicPlayCachedTrack(id, startPositionMs: startPositionMs);
+  @override
+  Future<({bool ok, String code, MusicFavorite? favorite})>
+  musicPromoteCachedToFavorite(String id) =>
+      _music.musicPromoteCachedToFavorite(id);
   @override
   Future<({bool ok, String code, MusicFavorite? favorite})>
   musicSaveFavoriteWav({

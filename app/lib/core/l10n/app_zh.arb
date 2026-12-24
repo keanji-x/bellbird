@@ -493,5 +493,12 @@
   "benchmarkMusicResultExplainSlow": "生成 1 秒立体声音乐需 {rtfText} 秒，适合离线生成（段间需等待缓冲）。",
   "crashLoopRecoveryTitle": "上次初始化异常中断，已暂停自动加载",
   "crashLoopCopyReport": "查看诊断报告",
-  "crashLoopRetryInit": "重新尝试初始化"
+  "crashLoopRetryInit": "重新尝试初始化",
+  "radioPrevTooltip": "上一首",
+  "radioResumeLastHint": "上次听到 · 轻触原地秒续播",
+  "radioResumeCacheSubhint": "已缓存最近 {count} 首 · 拖动点阵可任意回听",
+  "radioRecentCacheEntry": "最近播放热缓存（{count} 首 · 随时补收藏）",
+  "radioPromoteFavoriteTooltip": "补点收藏",
+  "radioRollingActiveHint": "同曲乐思延展中 · 正在续写下一段",
+  "radioUpNextReady": "下一首已就绪"
 }

@@ -128,6 +128,38 @@ internal fun pickLocalImportActivationTarget(
  * and optional [activate] under [runDownloadWithOrderedFinalization], and guarantees stop-FGS ->
  * prepare-terminal -> release-token -> dispatch-event -> reply ordering on every exit path.
  */
+internal sealed class ReloadDrainOutcome {
+    object Completed : ReloadDrainOutcome()
+    object DrainFailed : ReloadDrainOutcome()
+    object ReloadFailed : ReloadDrainOutcome()
+}
+
+/**
+ * Pure-JVM hot-reload drain barrier helper.
+ * Guarantees [beginReloadDrain] / [endReloadDrain] are always paired symmetrically
+ * and refuses to invoke [reloadModel] when [stopPreviewAndDrain] fails or times out.
+ */
+internal fun executeModelReloadWithDrain(
+    beginReloadDrain: () -> Unit,
+    stopPreviewAndDrain: () -> Boolean,
+    reloadModel: () -> Boolean,
+    endReloadDrain: () -> Unit,
+): ReloadDrainOutcome {
+    beginReloadDrain()
+    return try {
+        val drained = runCatching { stopPreviewAndDrain() }.getOrDefault(false)
+        if (!drained) {
+            ReloadDrainOutcome.DrainFailed
+        } else if (runCatching { reloadModel() }.getOrDefault(false)) {
+            ReloadDrainOutcome.Completed
+        } else {
+            ReloadDrainOutcome.ReloadFailed
+        }
+    } finally {
+        endReloadDrain()
+    }
+}
+
 internal fun runUnifiedLocalImport(
     downloader: ModelDownloadManager,
     tracker: ActiveDownloadTracker,
@@ -143,6 +175,7 @@ internal fun runUnifiedLocalImport(
     onRejectedSubmit: (block: () -> Unit) -> Boolean = { it(); true },
     cleanupImportedBenchmarks: ((imported: List<String>) -> Unit)? = null,
     onFailureLog: ((code: String) -> Unit)? = null,
+    activationErrorRef: AtomicReference<String?>? = null,
     activate: ((imported: List<String>, switchSeq: Long, emitInitializing: () -> Unit) -> Pair<Boolean, Boolean>)? = null,
     importWork: (
         token: ModelDownloadManager.CancelToken,
@@ -254,6 +287,7 @@ internal fun runUnifiedLocalImport(
             var errorCode = (outcome["errorCode"] as? String).orEmpty()
             var initialized = false
             var requiresRestart = false
+            var activationError: String? = null
             if (importOk) {
                 if (!downloader.sealCommittedIfNotCancelled(token)) {
                     importOk = false
@@ -266,9 +300,15 @@ internal fun runUnifiedLocalImport(
                         initialized = activationOutcome.first
                         requiresRestart = activationOutcome.second
                     }
+                    activationError = activationErrorRef?.get()?.takeIf { it.isNotBlank() }
+                    if (activationError != null) {
+                        importOk = false
+                        errorCode = activationError
+                    }
                 }
             }
             val terminalState = when {
+                activationError != null -> "failed"
                 importOk && initialized -> "completed"
                 errorCode == "CANCELLED" -> "cancelled"
                 else -> "failed"
@@ -352,7 +392,7 @@ internal class ModelsChannelHandler(
     private val appContext: Context,
     private val executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
-    private val stopPreview: () -> Unit = {},
+    private val stopPreview: () -> Boolean = { true },
     private val beginReloadDrain: () -> Unit = {},
     private val endReloadDrain: () -> Unit = {},
     private val downloader: ModelDownloadManager = ModelDownloadManager.shared,
@@ -365,15 +405,12 @@ internal class ModelsChannelHandler(
         private val importSessionSeq = AtomicLong(0L)
     }
 
-    private fun stopAudioAndReloadModel(): Boolean {
-        beginReloadDrain()
-        return try {
-            runCatching { stopPreview() }
-            runCatching { EngineBridge.reloadModel(appContext) }.getOrDefault(false)
-        } finally {
-            endReloadDrain()
-        }
-    }
+    private fun stopAudioAndReloadModel(): ReloadDrainOutcome = executeModelReloadWithDrain(
+        beginReloadDrain = beginReloadDrain,
+        stopPreviewAndDrain = stopPreview,
+        reloadModel = { EngineBridge.reloadModel(appContext) },
+        endReloadDrain = endReloadDrain,
+    )
 
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
     private val pendingImportRef = AtomicReference<PendingReply?>(null)
@@ -413,7 +450,7 @@ internal class ModelsChannelHandler(
         switchSeq: Long,
         removeBenchmarks: Boolean = true,
         emitInitializing: () -> Unit,
-    ): Pair<Boolean, Boolean> {
+    ): Triple<Boolean, Boolean, String?> {
         val preferredTarget = when {
             savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> savedPackId
             isQttsFilename(savedName) -> savedName
@@ -421,7 +458,7 @@ internal class ModelsChannelHandler(
             else -> null
         }
         if (preferredTarget == null) {
-            return false to false
+            return Triple(false, false, null)
         }
         if (removeBenchmarks) {
             if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
@@ -433,17 +470,25 @@ internal class ModelsChannelHandler(
         emitInitializing()
         return modelSwitchCoordinator.runIfLatest(
             requestSeq = switchSeq,
-            onSuperseded = { false to false },
+            onSuperseded = { Triple(false, false, null) },
         ) {
+            val prevPreferred = VoicePreferences.getPreferredLocalModel(appContext)
             VoicePreferences.setPreferredLocalModel(appContext, preferredTarget)
             val wasInitialized = EngineBridge.isInitialized()
-            val loadOk = if (!wasInitialized) {
-                runCatching {
+            val reloadOutcome = if (!wasInitialized) {
+                val ok = runCatching {
                     EngineBridge.ensureInitialized(appContext)
                 }.getOrDefault(false)
+                if (ok) ReloadDrainOutcome.Completed else ReloadDrainOutcome.ReloadFailed
             } else {
                 stopAudioAndReloadModel()
             }
+            if (reloadOutcome == ReloadDrainOutcome.DrainFailed) {
+                VoicePreferences.setPreferredLocalModel(appContext, prevPreferred)
+                val readyNow = EngineBridge.getCachedEngineStatus()["ready"] == true
+                return@runIfLatest Triple(readyNow, false, "RELOAD_DRAIN_TIMEOUT")
+            }
+            val loadOk = reloadOutcome == ReloadDrainOutcome.Completed
             val status = EngineBridge.getCachedEngineStatus()
             val engineReady = status["ready"] == true
             val activeName = status["modelName"] as? String
@@ -490,7 +535,7 @@ internal class ModelsChannelHandler(
                 }
                 else -> loadOk && engineReady
             }
-            active to (engineReady && !active)
+            Triple(active, engineReady && !active, null)
         }
     }
 
@@ -625,6 +670,7 @@ internal class ModelsChannelHandler(
                                         )
                                     },
                                 ) {
+                                    val prevPreferred = VoicePreferences.getPreferredLocalModel(appContext)
                                     VoicePreferences.setPreferredLocalModel(appContext, bbpackId)
                                     val wasInitialized = EngineBridge.isInitialized()
                                     if (!wasInitialized) {
@@ -633,8 +679,18 @@ internal class ModelsChannelHandler(
                                         val cur = EngineBridge.getCachedEngineStatus()
                                         val alreadyActive = cur["modelSourceKey"] == verified.sourceKey &&
                                             cur["modelName"] == verified.manifest.modelFile
-                                        if (!alreadyActive) {
-                                            stopAudioAndReloadModel()
+                                        if (!alreadyActive &&
+                                            stopAudioAndReloadModel() == ReloadDrainOutcome.DrainFailed
+                                        ) {
+                                            VoicePreferences.setPreferredLocalModel(appContext, prevPreferred)
+                                            val readyNow = safeGetEngineStatus(appContext)["ready"] == true
+                                            return@runIfLatest mapOf(
+                                                "ok" to false,
+                                                "code" to "RELOAD_DRAIN_TIMEOUT",
+                                                "selectedFileName" to null,
+                                                "initialized" to readyNow,
+                                                "requiresRestart" to false,
+                                            )
                                         }
                                     }
                                     val status = safeGetEngineStatus(appContext)
@@ -682,6 +738,7 @@ internal class ModelsChannelHandler(
                                     )
                                 },
                             ) {
+                                val prevPreferred = VoicePreferences.getPreferredLocalModel(appContext)
                                 VoicePreferences.setPreferredLocalModel(appContext, fileName)
                                 val expectedStamp = BbpackInstaller.computeLocalQttsStamp(candidateFile).orEmpty()
                                 val wasInitialized = EngineBridge.isInitialized()
@@ -697,8 +754,18 @@ internal class ModelsChannelHandler(
                                         targetFileName = fileName,
                                         expectedStamp = expectedStamp,
                                     )
-                                    if (!alreadyActive) {
-                                        stopAudioAndReloadModel()
+                                    if (!alreadyActive &&
+                                        stopAudioAndReloadModel() == ReloadDrainOutcome.DrainFailed
+                                    ) {
+                                        VoicePreferences.setPreferredLocalModel(appContext, prevPreferred)
+                                        val readyNow = safeGetEngineStatus(appContext)["ready"] == true
+                                        return@runIfLatest mapOf(
+                                            "ok" to false,
+                                            "code" to "RELOAD_DRAIN_TIMEOUT",
+                                            "selectedFileName" to null,
+                                            "initialized" to readyNow,
+                                            "requiresRestart" to false,
+                                        )
                                     }
                                 }
                                 val status = safeGetEngineStatus(appContext)
@@ -960,6 +1027,7 @@ internal class ModelsChannelHandler(
                         )
                         var initialized = EngineBridge.isInitialized()
                         var requiresRestart = false
+                        var switchErrorCode: String? = null
                         if (transfer["ok"] == true) {
                             val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
                             val savedName = (transfer["fileName"] as? String).orEmpty().trim()
@@ -973,10 +1041,12 @@ internal class ModelsChannelHandler(
                             )
                             initialized = switchOutcome.first
                             requiresRestart = switchOutcome.second
+                            switchErrorCode = switchOutcome.third
                         }
-                        val transferOk = transfer["ok"] == true
-                        val transferCode = (transfer["code"] as? String).orEmpty()
+                        val transferOk = transfer["ok"] == true && switchErrorCode == null
+                        val transferCode = switchErrorCode ?: (transfer["code"] as? String).orEmpty()
                         val terminalState = when {
+                            switchErrorCode != null -> "failed"
                             transferOk && initialized -> "completed"
                             transferCode == "CANCELLED" -> "cancelled"
                             else -> "failed"
@@ -989,6 +1059,10 @@ internal class ModelsChannelHandler(
                             requiresRestart = requiresRestart,
                         )
                         val response = HashMap<String, Any?>(transfer).apply {
+                            if (switchErrorCode != null) {
+                                put("ok", false)
+                                put("code", switchErrorCode)
+                            }
                             put("initialized", initialized)
                             put("requiresRestart", requiresRestart)
                         }
@@ -1106,6 +1180,7 @@ internal class ModelsChannelHandler(
         val appVersionCode = DeviceModelGuide.appVersionCode(appContext)
         val hexagonArch = DeviceModelGuide.hardware().hexagonArch
         val dir = modelsDir()
+        val activationErrorRef = AtomicReference<String?>(null)
         runUnifiedLocalImport(
             downloader = downloader,
             tracker = activeDownloadTracker,
@@ -1147,6 +1222,7 @@ internal class ModelsChannelHandler(
                 }.ifEmpty { "UNKNOWN" }
                 Log.w("BellbirdModels", "Local model import failed: code=$safeCode")
             },
+            activationErrorRef = activationErrorRef,
             activate = { imported, switchSeq, emitInitializing ->
                 val target = pickLocalImportActivationTarget(
                     imported = imported,
@@ -1157,13 +1233,15 @@ internal class ModelsChannelHandler(
                     deviceHexagonArch = hexagonArch,
                 )
                 if (target != null) {
-                    activateInstalledTarget(
+                    val outcome = activateInstalledTarget(
                         savedPackId = target.second.orEmpty(),
                         savedName = target.first,
                         switchSeq = switchSeq,
                         removeBenchmarks = false,
                         emitInitializing = emitInitializing,
                     )
+                    activationErrorRef.set(outcome.third)
+                    outcome.first to outcome.second
                 } else {
                     false to false
                 }

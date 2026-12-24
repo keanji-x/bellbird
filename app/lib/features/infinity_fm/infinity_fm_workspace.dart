@@ -58,6 +58,9 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       palette: palette,
       viewState: viewState,
       onOpenTune: onOpenTune,
+      onFavorite: onSaveFavorite,
+      onSeekMs: (ms) => unawaited(controller.seekToMs(ms)),
+      onSelectStation: (station) => unawaited(controller.selectPreset(station.id)),
     );
   }
 
@@ -72,9 +75,9 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       compact: compact,
       viewState: viewState,
       onTune: onOpenTune,
+      onPrev: () => unawaited(controller.skipPrevious()),
       onSkip: () => unawaited(controller.skipNext()),
       onPlayPause: () => unawaited(controller.togglePlayPause()),
-      onFavorite: onSaveFavorite,
       onLibrary: onOpenLibrary,
     );
   }

@@ -703,5 +703,26 @@
   },
   "crashLoopRecoveryTitle": "Initialization stopped unexpectedly last time. Auto-loading is paused.",
   "crashLoopCopyReport": "Open diagnostics",
-  "crashLoopRetryInit": "Retry loading"
+  "crashLoopRetryInit": "Retry loading",
+  "radioPrevTooltip": "Previous",
+  "radioResumeLastHint": "Last heard · Tap to resume instantly",
+  "radioResumeCacheSubhint": "Cached {count} recent · Drag dot matrix to seek",
+  "@radioResumeCacheSubhint": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "radioRecentCacheEntry": "Recent cache ({count} · tap to favorite)",
+  "@radioRecentCacheEntry": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "radioPromoteFavoriteTooltip": "Save to favorites",
+  "radioRollingActiveHint": "Rolling motif · Extending session",
+  "radioUpNextReady": "Next track ready"
 }

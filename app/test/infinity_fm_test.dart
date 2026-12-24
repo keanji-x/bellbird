@@ -1440,7 +1440,8 @@ void main() {
       lazyCtrl.dispose();
       await pumpEventQueue();
       expect(lazyFake.musicEventsController.hasListener, isFalse);
-      expect(lazyFake.musicStopCount, 2);
+      // Wave 3: dispose() detaches listeners without stopping MusicSessionHost.
+      expect(lazyFake.musicStopCount, 1);
     });
 
     test('idle while prebuffering waits for late buffer then auto-crossfades, or restarts on fail/timeout', () async {
@@ -2789,9 +2790,9 @@ void main() {
                   savingFavorite: false,
                 ),
                 onTune: () {},
+                onPrev: () {},
                 onSkip: () {},
                 onPlayPause: () {},
-                onFavorite: () {},
                 onLibrary: () {},
               ),
             ),
@@ -3150,15 +3151,22 @@ void main() {
         );
         expect(icon.size, 48.0);
 
-        // Tap central play -> generating uses refined spinner ring (busy: true, stop icon)
-        // and shows 3-step micro-progress.
+        // Tap central play -> generating stays naked 48px (zero outer spinner ring)
+        // with stop icon and shows 3-step micro-progress.
         await tester.tap(find.byKey(const Key('music_play_btn')));
         await tester.pump();
         final genTransport = tester.widget<TransportKey>(
           find.byKey(const Key('music_play_btn')),
         );
-        expect(genTransport.busy, isTrue);
+        expect(genTransport.busy, isFalse);
         expect(genTransport.icon, Icons.stop_rounded);
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('music_play_btn')),
+            matching: find.byType(CircularProgressIndicator),
+          ),
+          findsNothing,
+        );
         expect(find.byKey(const Key('music_stage_stepper')), findsOneWidget);
         expect(find.text('编曲'), findsOneWidget);
         expect(find.text('渲染'), findsOneWidget);
@@ -3182,7 +3190,7 @@ void main() {
         await tester.pump();
         expect(find.text('00:18'), findsOneWidget);
         expect(find.text('00:18 / 00:30'), findsNothing);
-        expect(find.text('∞ 无极续写中 · 已预缓冲 +30s'), findsOneWidget);
+        expect(find.text('下一首已就绪'), findsOneWidget);
 
         // Open Composer sheet and apply custom tuning (zero duration picker / fastStart).
         await tester.tap(find.byKey(const Key('music_tune_btn')));
@@ -3250,7 +3258,7 @@ void main() {
           ),
         );
         await tester.pump();
-        expect(find.text('∞ 单曲续写中 · 正在续写下一段…'), findsOneWidget);
+        expect(find.text('同曲乐思延展中 · 正在续写下一段'), findsOneWidget);
 
         fake.emitMusicEvent(
           MusicPlaybackEvent(
@@ -5582,9 +5590,9 @@ void main() {
               isPromotedBuffering: promoted,
             ),
             onTune: () {},
+            onPrev: () {},
             onSkip: () {},
             onPlayPause: () {},
-            onFavorite: () {},
             onLibrary: () {},
           ),
         ),
@@ -5595,7 +5603,7 @@ void main() {
         find.byKey(const Key('music_play_btn')),
       );
       expect(promotedBtn.icon, Icons.pause_rounded);
-      expect(promotedBtn.busy, isTrue);
+      expect(promotedBtn.busy, isFalse);
       expect(
         promotedBtn.label,
         AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))
@@ -5607,7 +5615,7 @@ void main() {
         find.byKey(const Key('music_play_btn')),
       );
       expect(coldStartBtn.icon, Icons.stop_rounded);
-      expect(coldStartBtn.busy, isTrue);
+      expect(coldStartBtn.busy, isFalse);
       expect(
         coldStartBtn.label,
         AppStrings.of(tester.element(find.byKey(const Key('music_play_btn'))))

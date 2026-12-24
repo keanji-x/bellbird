@@ -1295,6 +1295,7 @@ void main() {
                   palette: MorandiPalette.slateMist,
                   viewState: ws.viewState,
                   onOpenTune: () {},
+                  onFavorite: () {},
                 ),
               );
             },

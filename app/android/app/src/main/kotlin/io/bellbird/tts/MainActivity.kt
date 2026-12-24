@@ -11,7 +11,9 @@ import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
 import io.bellbird.tts.engine.EngineInitProgress
 import io.bellbird.tts.engine.MonotonicInitEventGate
+import io.bellbird.tts.music.MusicSessionHost
 import io.bellbird.tts.music.StereoMusicPlayer
+import io.bellbird.tts.music.stopForModelReloadUnconditionally
 import io.bellbird.tts.packaging.ActiveDownloadTracker
 import io.bellbird.tts.roles.RoleMedia
 import io.bellbird.tts.roles.VoiceRecorder
@@ -79,6 +81,9 @@ class MainActivity : FlutterActivity() {
     private var downloadProgressUnsubscribe: (() -> Unit)? = null
     private var engineInitEventSink: EventChannel.EventSink? = null
     private var musicEventSink: EventChannel.EventSink? = null
+    private val musicEventEmitter: (Map<String, Any?>) -> Unit = { payload ->
+        musicEventSink?.success(payload)
+    }
     private var initProgressUnsubscribe: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var roleMedia: RoleMedia
@@ -117,9 +122,8 @@ class MainActivity : FlutterActivity() {
         voiceRecorder = VoiceRecorder { payload ->
             recordingEventSink?.success(payload)
         }
-        musicPlayer = StereoMusicPlayer(applicationContext) { payload ->
-            musicEventSink?.success(payload)
-        }
+        musicPlayer = MusicSessionHost.getOrCreate(applicationContext)
+        MusicSessionHost.attachEmitter(musicEventEmitter)
         val musicHandler = MusicChannelHandler(
             activity = this,
             executor = workerExecutor,
@@ -145,13 +149,14 @@ class MainActivity : FlutterActivity() {
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
             stopPreview = {
-                if (!activityDestroyed.get()) {
-                    previewPlayer.stop(emitIdle = true)
-                    musicPlayer.stopAndAwaitStreamsIdle(emitIdle = true)
-                }
+                stopForModelReloadUnconditionally(
+                    activityDestroyed = activityDestroyed.get(),
+                    stopActivityPreview = { previewPlayer.stop(emitIdle = true) },
+                    stopProcessMusic = { MusicSessionHost.stopForModelReload(emitIdle = true) },
+                )
             },
-            beginReloadDrain = { musicPlayer.beginReloadDrain() },
-            endReloadDrain = { musicPlayer.endReloadDrain() },
+            beginReloadDrain = { MusicSessionHost.beginReloadDrain() },
+            endReloadDrain = { MusicSessionHost.endReloadDrain() },
         )
         methodHandlers = listOf(diagnosticsHandler, voicesHandler, modelsHandler, musicHandler)
 
@@ -191,11 +196,13 @@ class MainActivity : FlutterActivity() {
             .setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     musicEventSink = events
+                    MusicSessionHost.attachEmitter(musicEventEmitter)
                     events?.success(musicPlayer.getState())
                 }
 
                 override fun onCancel(arguments: Any?) {
                     musicEventSink = null
+                    MusicSessionHost.detachEmitter(musicEventEmitter)
                 }
             })
 
@@ -314,6 +321,7 @@ class MainActivity : FlutterActivity() {
         initProgressUnsubscribe?.invoke()
         initProgressUnsubscribe = null
         musicEventSink = null
+        MusicSessionHost.detachEmitter(musicEventEmitter)
         engineInitEventSink = null
         for (handler in methodHandlers) {
             handler.onDestroy()

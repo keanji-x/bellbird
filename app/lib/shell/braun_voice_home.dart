@@ -531,19 +531,24 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   Future<void> _openRadioLibrarySheet({int initialTab = 0}) async {
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    await _musicCtrl.loadFavorites();
+    await Future.wait([
+      _musicCtrl.loadFavorites(),
+      _musicCtrl.loadSessionHistory(),
+    ]);
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     await showRadioStationLibrarySheet(
       context: context,
       palette: _musicCtrl.palette,
       listenable: _musicCtrl,
       favorites: _musicCtrl.favorites,
+      recentTracks: _musicCtrl.recentTracks,
       lyrics: _musicCtrl.lyricsNotebook,
       stations: _musicCtrl.stations,
       stationStore: _musicCtrl.studio,
       playingFavoriteId: _musicCtrl.playingFavoriteId,
       playbackState: _musicCtrl.state,
       liveFavorites: () => _musicCtrl.favorites,
+      liveRecentTracks: () => _musicCtrl.recentTracks,
       liveLyrics: () => _musicCtrl.lyricsNotebook,
       liveStations: () => _musicCtrl.stations,
       livePlayingFavoriteId: () => _musicCtrl.playingFavoriteId,
@@ -557,6 +562,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         }
       },
       onDeleteFavorite: _musicCtrl.deleteFavorite,
+      onPlayCachedTrack: (id) => unawaited(_musicCtrl.playCachedTrack(id)),
+      onPromoteCachedToFavorite: _musicCtrl.promoteCachedToFavorite,
       onSelectLyric: (draft) {
         final nextTune = _musicCtrl.tune.copyWith(
           customLyrics: draft.rawLyrics,

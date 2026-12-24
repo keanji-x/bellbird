@@ -493,5 +493,12 @@
   "benchmarkMusicResultExplainSlow": "Genera 1 s de música estéreo en {rtfText} s. Orientado a generación sin conexión con pausas de búfer.",
   "crashLoopRecoveryTitle": "La inicialización anterior se interrumpió. La carga automática está en pausa.",
   "crashLoopCopyReport": "Abrir diagnóstico",
-  "crashLoopRetryInit": "Reintentar carga"
+  "crashLoopRetryInit": "Reintentar carga",
+  "radioPrevTooltip": "Anterior",
+  "radioResumeLastHint": "Última escucha · Toca para reanudar",
+  "radioResumeCacheSubhint": "{count} recientes en caché · Arrastra para saltar",
+  "radioRecentCacheEntry": "Caché reciente ({count} · guardar)",
+  "radioPromoteFavoriteTooltip": "Guardar en favoritos",
+  "radioRollingActiveHint": "Motivo continuo · Extendiendo sesión",
+  "radioUpNextReady": "Siguiente lista"
 }
