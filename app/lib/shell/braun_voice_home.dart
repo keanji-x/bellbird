@@ -16,7 +16,6 @@ import '../core/platform/models/model_benchmark.dart';
 import '../core/platform/models/model_guide_info.dart';
 import '../core/platform/models/reading_setup.dart';
 import '../features/voice_studio/role_api.dart';
-import '../core/platform/bellbird_channels.dart';
 import '../core/platform/tts_platform_channel.dart';
 import '../core/platform/voice_models.dart';
 import '../core/design/morandi_palettes.dart';
@@ -54,9 +53,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   AppLanguageController? _languageController;
   bool _modelsOpenedDuringDeferral = false;
   bool _retryingCrashLoop = false;
-  static const MethodChannel _incomingChannel = MethodChannel(
-    BellbirdChannels.tts,
-  );
 
   @override
   void initState() {
@@ -102,14 +98,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       getLanguageController: () => _effectiveLanguageController,
       onSwitchModel: _openModelSelectionPage,
     );
-    _incomingChannel.setMethodCallHandler(_handleNativeCall);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_musicCoordinator.drainPendingImportedPosters());
-    });
   }
-
-  Future<dynamic> _handleNativeCall(MethodCall call) =>
-      _musicCoordinator.handleNativeCall(call);
 
   AppLanguageController get _effectiveLanguageController {
     final existing = _languageController;
@@ -203,7 +192,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   void dispose() {
     _musicCoordinator.dispose();
     _ttsCoordinator.dispose();
-    _incomingChannel.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     ModelCatalog.activeNotifier.removeListener(_onCatalogChanged);
     _languageController?.removeListener(_onLanguageChanged);
@@ -237,7 +225,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       unawaited(_ctrl.refreshAppLanguage());
       unawaited(_ctrl.refreshSystemTtsStatus());
       unawaited(_modelStore.syncActiveTransfer());
-      unawaited(_musicCoordinator.drainPendingImportedPosters());
     } else if (state == AppLifecycleState.paused && _ctrl.phase.active) {
       unawaited(_ctrl.stopPreview());
     }

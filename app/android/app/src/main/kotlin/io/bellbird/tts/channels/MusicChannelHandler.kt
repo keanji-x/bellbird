@@ -291,9 +291,6 @@ internal class MusicChannelHandler(
                     bridge.launchPosterPicker(result)
                 }
             }
-            "musicConsumePendingImportedPoster" -> {
-                result.success(MusicPosterBridge.consumePendingImportedPoster())
-            }
             else -> return false
         }
         return true

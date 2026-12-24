@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Logger
 
 /**
- * Pure-JVM canonical path, stream-size, URI-scheme, and bounded-queue guards
+ * Pure-JVM canonical path, stream-size, and URI-scheme guards
  * for poster PNG exports, scoped WAV sharing, and offline poster decoding.
  * Prevents path traversal (`../`), symlink escape, OOM, and private-dir exposure.
  */
@@ -223,29 +223,4 @@ object MusicPosterPathGuard {
         } catch (_: Exception) {
             true
         }
-}
-
-/**
- * Thread-safe bounded FIFO queue for pending imported posters so rapid `ACTION_SEND`
- * intents never overwrite each other while a confirmation sheet is open.
- */
-internal class BoundedFifoQueue<T>(private val capacity: Int) {
-    private val lock = Any()
-    private val deque = ArrayDeque<T>()
-
-    fun enqueue(item: T): Boolean = synchronized(lock) {
-        if (deque.size >= capacity) return false
-        deque.addLast(item)
-        true
-    }
-
-    fun poll(): T? = synchronized(lock) {
-        if (deque.isEmpty()) null else deque.removeFirst()
-    }
-
-    fun clear() = synchronized(lock) {
-        deque.clear()
-    }
-
-    fun size(): Int = synchronized(lock) { deque.size }
 }

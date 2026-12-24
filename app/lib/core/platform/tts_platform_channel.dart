@@ -309,9 +309,6 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
   musicPickAndDecodePoster() => _music.musicPickAndDecodePoster();
-  @override
-  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
-  musicConsumePendingImportedPoster() => _music.musicConsumePendingImportedPoster();
 
   // --- DiagnosticsBridgeApi ---
   @override

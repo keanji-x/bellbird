@@ -31,15 +31,13 @@ internal interface DecodedRaster {
 /**
  * Zero-permission Android bridge for exporting/saving Braun radio posters,
  * sharing strictly-scoped temporary copies of `.wav` clips (never exposing
- * private directories or original filenames), picking gallery images via the
- * system Photo Picker, and handling incoming `ACTION_SEND` image share intents.
+ * private directories or original filenames), and picking gallery images via
+ * the system Photo Picker.
  */
 internal class MusicPosterBridge(
     private val activity: Activity,
     @Suppress("UNUSED_PARAMETER") executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
-    private val onPendingImported: () -> Unit = {},
-    private val onImportQueueBusy: () -> Unit = {},
 ) {
     companion object {
         const val CODE_QUEUE_BUSY = "QUEUE_BUSY"
@@ -80,26 +78,6 @@ internal class MusicPosterBridge(
             }
             return launched.get()
         }
-
-        private val pendingQueue = BoundedFifoQueue<Map<String, Any?>>(
-            MusicPosterPathGuard.MAX_PENDING_IMPORTS,
-        )
-
-        /** Enqueues a decoded poster payload in FIFO order (cap 4; never overwrites queued items). */
-        fun enqueuePendingImportedPoster(map: Map<String, Any?>): Boolean =
-            pendingQueue.enqueue(map)
-
-        fun setPendingImportedPoster(map: Map<String, Any?>?) {
-            if (map == null) {
-                pendingQueue.clear()
-            } else {
-                pendingQueue.enqueue(map)
-            }
-        }
-
-        fun consumePendingImportedPoster(): Map<String, Any?>? = pendingQueue.poll()
-
-        fun pendingImportedCount(): Int = pendingQueue.size()
 
         /**
          * Single-open, bounded byte-snapshot, two-pass poster decoder.
@@ -365,50 +343,6 @@ internal class MusicPosterBridge(
             }
         }
         return true
-    }
-
-    /** Handles cold-start or warm-start `ACTION_SEND` image share intents safely off the UI thread. */
-    fun handleIncomingSendIntent(intent: Intent?): Boolean {
-        if (intent == null || intent.action != Intent.ACTION_SEND) return false
-        val type = intent.type.orEmpty()
-        if (!type.startsWith("image/")) return false
-        val streamUri: Uri? = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.extras?.get(Intent.EXTRA_STREAM) as? Uri
-            }
-        } catch (_: Throwable) {
-            null
-        }
-        val uri: Uri = streamUri
-            ?: runCatching {
-                intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
-            }.getOrNull()
-            ?: return false
-        if (!MusicPosterPathGuard.isAllowedImportScheme(uri.scheme)) return false
-
-        // Clear action so configuration changes never re-import the same poster twice.
-        intent.action = null
-        submitDecodeTask(onRejected = { notifyImportQueueBusy() }) {
-            val decoded = decodePosterFromUri(uri)
-            val payload = decoded ?: mapOf("ok" to false, "code" to "DECODE_FAILED")
-            if (enqueuePendingImportedPoster(payload)) {
-                activity.runOnUiThread {
-                    if (!activityDestroyed.get()) onPendingImported()
-                }
-            } else {
-                notifyImportQueueBusy()
-            }
-        }
-        return true
-    }
-
-    private fun notifyImportQueueBusy() {
-        activity.runOnUiThread {
-            if (!activityDestroyed.get()) onImportQueueBusy()
-        }
     }
 
     private fun submitDecodeTask(onRejected: () -> Unit, block: () -> Unit) {

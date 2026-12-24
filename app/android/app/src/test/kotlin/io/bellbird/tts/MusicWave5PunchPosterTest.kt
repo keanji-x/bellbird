@@ -1,6 +1,5 @@
 package io.bellbird.tts
 
-import io.bellbird.tts.music.BoundedFifoQueue
 import io.bellbird.tts.music.BraunPunchCodec
 import io.bellbird.tts.music.BraunPunchOpticalDecoder
 import io.bellbird.tts.music.DecodedRaster
@@ -656,25 +655,12 @@ class MusicWave5PunchPosterTest {
         assertNull(rejectedDim)
         assertTrue(recycledOversized.get())
 
-        // Bounded FIFO queue & URI scheme checks.
+        // URI scheme checks.
         assertTrue(MusicPosterPathGuard.isAllowedImportScheme("content"))
         assertTrue(MusicPosterPathGuard.isAllowedImportScheme("CONTENT"))
         assertFalse(MusicPosterPathGuard.isAllowedImportScheme("file"))
         assertFalse(MusicPosterPathGuard.isAllowedImportScheme("http"))
         assertFalse(MusicPosterPathGuard.isAllowedImportScheme(null))
-
-        val q = BoundedFifoQueue<Int>(capacity = 4)
-        assertTrue(q.enqueue(1))
-        assertTrue(q.enqueue(2))
-        assertTrue(q.enqueue(3))
-        assertTrue(q.enqueue(4))
-        assertFalse(q.enqueue(5))
-        assertEquals(4, q.size())
-        assertEquals(1, q.poll())
-        assertEquals(2, q.poll())
-        assertEquals(3, q.poll())
-        assertEquals(4, q.poll())
-        assertNull(q.poll())
     }
 
     @Test
