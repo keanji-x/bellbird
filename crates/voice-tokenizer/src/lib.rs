@@ -128,13 +128,16 @@ impl<'de> Deserialize<'de> for BoundedMergePair {
     }
 }
 
-pub(crate) fn deserialize_bounded_vocab<'de, D>(
+fn deserialize_bounded_vocab_with_limit<'de, D>(
     deserializer: D,
+    max_entries: usize,
 ) -> Result<HashMap<String, u32>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    struct BoundedVocabVisitor;
+    struct BoundedVocabVisitor {
+        max_entries: usize,
+    }
     impl<'de> Visitor<'de> for BoundedVocabVisitor {
         type Value = HashMap<String, u32>;
 
@@ -143,13 +146,16 @@ where
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let cap = map.size_hint().unwrap_or(0).min(MAX_BPE_VOCAB_ENTRIES);
+            let cap = map.size_hint().unwrap_or(0).min(self.max_entries);
             let mut out = HashMap::with_capacity(cap);
+            let mut entry_count = 0usize;
             let mut total_str_bytes = 0usize;
             while let Some((BoundedTokenStr(k), v)) = map.next_entry::<BoundedTokenStr, u32>()? {
-                if out.len() >= MAX_BPE_VOCAB_ENTRIES {
+                entry_count = entry_count.saturating_add(1);
+                if entry_count > self.max_entries {
                     return Err(de::Error::custom(format!(
-                        "BPE vocab exceeds max entries ({MAX_BPE_VOCAB_ENTRIES})"
+                        "BPE vocab exceeds max entries ({})",
+                        self.max_entries
                     )));
                 }
                 total_str_bytes = total_str_bytes.saturating_add(k.len());
@@ -163,7 +169,16 @@ where
             Ok(out)
         }
     }
-    deserializer.deserialize_map(BoundedVocabVisitor)
+    deserializer.deserialize_map(BoundedVocabVisitor { max_entries })
+}
+
+pub(crate) fn deserialize_bounded_vocab<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_bounded_vocab_with_limit(deserializer, MAX_BPE_VOCAB_ENTRIES)
 }
 
 pub(crate) fn deserialize_bounded_merges<'de, D>(
@@ -228,7 +243,9 @@ pub(crate) fn compile_bpe_merges(
     merges
 }
 
-/// O(N log N) ID-indexed BPE merge matching HuggingFace `tokenizers`: lowest rank, leftmost tie-break.
+/// O(N log N) ID-indexed BPE merge with round-level non-preemption: for the lowest active rank,
+/// merges ALL non-overlapping occurrences left-to-right before enqueueing newly created adjacent
+/// candidate pairs (matching classic GPT-2 BPE round semantics even for inverted merge ranks).
 pub(crate) fn bpe_merge_ids(
     ids: &mut [u32],
     merges: &HashMap<(u32, u32), (u32, u32)>,
@@ -255,40 +272,61 @@ pub(crate) fn bpe_merge_ids(
         }
     }
 
-    while let Some(Reverse((rank, left))) = heap.pop() {
-        if !alive[left] {
-            continue;
-        }
-        let right = next[left];
-        if right == usize::MAX || !alive[right] {
-            continue;
-        }
-        let Some(&(cur_rank, merged_id)) = merges.get(&(ids[left], ids[right])) else {
-            continue;
-        };
-        if cur_rank != rank {
-            continue;
+    let mut merged_in_round: Vec<usize> = Vec::new();
+    let mut deferred: Vec<(u32, usize)> = Vec::new();
+    while let Some(Reverse((round_rank, first_left))) = heap.pop() {
+        merged_in_round.clear();
+        deferred.clear();
+
+        let mut cur_left = first_left;
+        loop {
+            if alive[cur_left] {
+                let right = next[cur_left];
+                if right != usize::MAX && alive[right] {
+                    if let Some(&(cur_rank, merged_id)) = merges.get(&(ids[cur_left], ids[right])) {
+                        if cur_rank == round_rank {
+                            // Merge right into left
+                            ids[cur_left] = merged_id;
+                            alive[right] = false;
+                            let after = next[right];
+                            next[cur_left] = after;
+                            if after != usize::MAX {
+                                prev[after] = cur_left;
+                            }
+                            merged_in_round.push(cur_left);
+                        }
+                    }
+                }
+            }
+            if let Some(&Reverse((next_rank, _))) = heap.peek() {
+                if next_rank == round_rank {
+                    cur_left = heap.pop().unwrap().0 .1;
+                    continue;
+                }
+            }
+            break;
         }
 
-        // Merge right into left
-        ids[left] = merged_id;
-        alive[right] = false;
-        let after = next[right];
-        next[left] = after;
-        if after != usize::MAX {
-            prev[after] = left;
-        }
-
-        let before = prev[left];
-        if before != usize::MAX && alive[before] {
-            if let Some(&(r, _)) = merges.get(&(ids[before], ids[left])) {
-                heap.push(Reverse((r, before)));
+        // Enqueue candidate pairs formed during this round only AFTER all merges of `round_rank` complete.
+        for &left in &merged_in_round {
+            if !alive[left] {
+                continue;
+            }
+            let before = prev[left];
+            if before != usize::MAX && alive[before] {
+                if let Some(&(r, _)) = merges.get(&(ids[before], ids[left])) {
+                    deferred.push((r, before));
+                }
+            }
+            let after = next[left];
+            if after != usize::MAX && alive[after] {
+                if let Some(&(r, _)) = merges.get(&(ids[left], ids[after])) {
+                    deferred.push((r, left));
+                }
             }
         }
-        if after != usize::MAX && alive[after] {
-            if let Some(&(r, _)) = merges.get(&(ids[left], ids[after])) {
-                heap.push(Reverse((r, left)));
-            }
+        for (r, pos) in deferred.drain(..) {
+            heap.push(Reverse((r, pos)));
         }
     }
 
@@ -301,9 +339,37 @@ pub(crate) fn bpe_merge_ids(
     }
 }
 
+fn intern_bpe_symbol(
+    s: &str,
+    sym_to_id: &mut HashMap<String, u32>,
+    sym_vocab_id: &mut Vec<Option<u32>>,
+    intermediate_fallback: &mut HashMap<u32, Vec<u32>>,
+) -> Result<u32, TtsError> {
+    if let Some(&sid) = sym_to_id.get(s) {
+        return Ok(sid);
+    }
+    let sid = u32::try_from(sym_vocab_id.len())
+        .map_err(|_| TtsError::InvalidModel("BPE symbol table exceeds u32".into()))?;
+    let mut fb = Vec::new();
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        if let Some(&csid) = sym_to_id.get(ch.encode_utf8(&mut buf)) {
+            if let Some(cvid) = sym_vocab_id[csid as usize] {
+                fb.push(cvid);
+            }
+        }
+    }
+    sym_to_id.insert(s.to_owned(), sid);
+    sym_vocab_id.push(None);
+    intermediate_fallback.insert(sid, fb);
+    Ok(sid)
+}
+
 pub struct ByteLevelBpeTokenizer {
-    vocab: HashMap<String, u32>,
-    merges: HashMap<(u32, u32), (u32, u32)>, // (id_a, id_b) -> (rank, merged_id)
+    sym_to_id: HashMap<String, u32>,
+    sym_vocab_id: Vec<Option<u32>>, // `Some(vocab_id)` for vocab tokens; `None` for intermediate-only merges
+    merges: HashMap<(u32, u32), (u32, u32)>, // (sym_a, sym_b) -> (rank, merged_sym)
+    intermediate_fallback: HashMap<u32, Vec<u32>>, // per-char vocab IDs for intermediate-only symbols
     byte_to_char: [char; 256],
 }
 
@@ -327,10 +393,50 @@ impl ByteLevelBpeTokenizer {
                 )));
             }
         }
-        let merges = compile_bpe_merges(&parsed.model.vocab, parsed.model.merges);
+        let mut sym_to_id = HashMap::with_capacity(parsed.model.vocab.len());
+        let mut sym_vocab_id = Vec::with_capacity(parsed.model.vocab.len());
+        for (tok, vid) in parsed.model.vocab {
+            let sid = u32::try_from(sym_vocab_id.len())
+                .map_err(|_| TtsError::InvalidModel("BPE symbol table exceeds u32".into()))?;
+            sym_to_id.insert(tok, sid);
+            sym_vocab_id.push(Some(vid));
+        }
+        let mut merges = HashMap::with_capacity(parsed.model.merges.len());
+        let mut intermediate_fallback = HashMap::new();
+        let mut merged = String::new();
+        for (rank, (a, b)) in parsed.model.merges.into_iter().enumerate() {
+            let Ok(rank_u32) = u32::try_from(rank) else {
+                break;
+            };
+            let id_a = intern_bpe_symbol(
+                &a,
+                &mut sym_to_id,
+                &mut sym_vocab_id,
+                &mut intermediate_fallback,
+            )?;
+            let id_b = intern_bpe_symbol(
+                &b,
+                &mut sym_to_id,
+                &mut sym_vocab_id,
+                &mut intermediate_fallback,
+            )?;
+            merged.clear();
+            merged.reserve(a.len() + b.len());
+            merged.push_str(&a);
+            merged.push_str(&b);
+            let id_m = intern_bpe_symbol(
+                &merged,
+                &mut sym_to_id,
+                &mut sym_vocab_id,
+                &mut intermediate_fallback,
+            )?;
+            merges.entry((id_a, id_b)).or_insert((rank_u32, id_m));
+        }
         Ok(Self {
-            vocab: parsed.model.vocab,
+            sym_to_id,
+            sym_vocab_id,
             merges,
+            intermediate_fallback,
             byte_to_char,
         })
     }
@@ -338,8 +444,11 @@ impl ByteLevelBpeTokenizer {
     /// Ensure every token ID in the BPE vocabulary is strictly `< vocab_size` and unique.
     pub fn validate_vocab_bounds(&self, vocab_size: usize) -> Result<(), TtsError> {
         let max_id = u32::try_from(vocab_size).unwrap_or(u32::MAX);
-        let mut seen = HashSet::with_capacity(self.vocab.len());
-        for (tok, &id) in &self.vocab {
+        let mut seen = HashSet::with_capacity(self.sym_vocab_id.len());
+        for (tok, &sid) in &self.sym_to_id {
+            let Some(id) = self.sym_vocab_id[sid as usize] else {
+                continue;
+            };
             if id >= max_id {
                 return Err(TtsError::InvalidModel(format!(
                     "BPE vocab token '{}' id {} exceeds model vocab_size {}",
@@ -356,13 +465,21 @@ impl ByteLevelBpeTokenizer {
         Ok(())
     }
 
-    /// Approximate resident heap bytes owned by the vocabulary and merge tables.
+    /// Approximate resident heap bytes owned by the symbol, vocabulary, and merge tables.
     pub fn heap_bytes(&self) -> u64 {
-        let vocab_str_bytes: usize = self.vocab.keys().map(String::capacity).sum();
-        let vocab_table = self.vocab.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
+        let sym_str_bytes: usize = self.sym_to_id.keys().map(String::capacity).sum();
+        let sym_table = self.sym_to_id.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
+        let vocab_id_vec = self.sym_vocab_id.capacity() * std::mem::size_of::<Option<u32>>();
         let merge_table =
             self.merges.capacity() * (std::mem::size_of::<((u32, u32), (u32, u32))>() + 1);
-        (vocab_str_bytes + vocab_table + merge_table) as u64
+        let fb_vec_bytes: usize = self
+            .intermediate_fallback
+            .values()
+            .map(|v| v.capacity() * std::mem::size_of::<u32>())
+            .sum();
+        let fb_table = self.intermediate_fallback.capacity()
+            * (std::mem::size_of::<(u32, Vec<u32>)>() + 1);
+        (sym_str_bytes + sym_table + vocab_id_vec + merge_table + fb_vec_bytes + fb_table) as u64
     }
 
     /// Encode plain body text strictly via NFC + Qwen2 pre-tokenization + ByteLevel BPE.
@@ -380,9 +497,11 @@ impl ByteLevelBpeTokenizer {
             for &b in piece.as_bytes() {
                 byte_buf.push(self.byte_to_char[b as usize]);
             }
-            if let Some(&id) = self.vocab.get(&byte_buf) {
-                ids.push(id);
-                continue;
+            if let Some(&sid) = self.sym_to_id.get(&byte_buf) {
+                if let Some(vid) = self.sym_vocab_id[sid as usize] {
+                    ids.push(vid);
+                    continue;
+                }
             }
             self.bpe_encode_mapped(&byte_buf, &mut ids);
         }
@@ -390,14 +509,22 @@ impl ByteLevelBpeTokenizer {
     }
 
     fn bpe_encode_mapped(&self, mapped: &str, out: &mut Vec<u32>) {
-        let mut ids: Vec<u32> = Vec::with_capacity(mapped.len());
+        let mut syms: Vec<u32> = Vec::with_capacity(mapped.len());
         let mut buf = [0u8; 4];
         for ch in mapped.chars() {
-            if let Some(&id) = self.vocab.get(ch.encode_utf8(&mut buf)) {
-                ids.push(id);
+            if let Some(&sid) = self.sym_to_id.get(ch.encode_utf8(&mut buf)) {
+                syms.push(sid);
             }
         }
-        bpe_merge_ids(&mut ids, &self.merges, out);
+        let mut merged = Vec::with_capacity(syms.len());
+        bpe_merge_ids(&mut syms, &self.merges, &mut merged);
+        for sid in merged {
+            if let Some(vid) = self.sym_vocab_id[sid as usize] {
+                out.push(vid);
+            } else if let Some(fb) = self.intermediate_fallback.get(&sid) {
+                out.extend_from_slice(fb);
+            }
+        }
     }
 }
 
@@ -799,5 +926,90 @@ mod tests {
         }))
         .unwrap();
         assert!(SentencePieceBpeTokenizer::from_json_bytes(&bad_sp_added).is_err());
+    }
+
+    #[test]
+    fn bpe_round_level_non_preemption_for_inverted_ranks() {
+        let (mut vocab, _) = base_byte_vocab();
+        let tok_aa = 256u32;
+        let tok_aaa = 257u32;
+        vocab.insert("aa".into(), json!(tok_aa));
+        vocab.insert("aaa".into(), json!(tok_aaa));
+        let doc = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": ["aa a", "a a"]
+            }
+        });
+        let tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(
+            serde_json::to_vec(&doc).unwrap().as_slice(),
+        )
+        .expect("parse inverted-rank BPE tokenizer");
+        // Classic GPT-2 BPE merges ALL non-overlapping ("a","a") in one round before ("aa","a") rank 0.
+        assert_eq!(tok.encode_plain_text("aaaa"), vec![tok_aa, tok_aa]);
+        assert_eq!(tok.encode_plain_text("aaa"), vec![tok_aaa]);
+
+        // Direct ID-level regression check for the same inverted-rank round semantics.
+        let mut merges = HashMap::new();
+        merges.insert((10, 1), (0, 11)); // rank 0: (10, 1) -> 11
+        merges.insert((1, 1), (1, 10)); // rank 1: (1, 1) -> 10
+        let mut ids = vec![1u32, 1, 1, 1];
+        let mut out = Vec::new();
+        bpe_merge_ids(&mut ids, &merges, &mut out);
+        assert_eq!(out, vec![10, 10]);
+    }
+
+    #[test]
+    fn byte_level_bpe_preserves_intermediate_merge_symbols_absent_from_vocab() {
+        let (mut vocab, _) = base_byte_vocab();
+        let tok_abc = 256u32;
+        // Intentionally omit "ab" from vocab while keeping "a", "b", "c", and "abc".
+        vocab.insert("abc".into(), json!(tok_abc));
+        let doc = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": ["a b", "ab c"]
+            }
+        });
+        let tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(
+            serde_json::to_vec(&doc).unwrap().as_slice(),
+        )
+        .expect("parse tokenizer with intermediate-only merge symbol");
+        tok.validate_vocab_bounds(257).unwrap();
+        assert_eq!(tok.encode_plain_text("abc"), vec![tok_abc]);
+        // Intermediate symbol absent from vocab falls back cleanly to its base byte tokens.
+        assert_eq!(
+            tok.encode_plain_text("ab"),
+            vec![u32::from(b'a'), u32::from(b'b')]
+        );
+    }
+
+    #[test]
+    fn bounded_vocab_counts_duplicate_json_keys_against_limit() {
+        let mut ok_de = serde_json::Deserializer::from_slice(br#"{"a":0,"a":1,"a":2}"#);
+        let ok_map = deserialize_bounded_vocab_with_limit(&mut ok_de, 3).unwrap();
+        assert_eq!(ok_map.len(), 1);
+
+        let mut err_de = serde_json::Deserializer::from_slice(br#"{"a":0,"a":1,"a":2,"a":3}"#);
+        assert!(deserialize_bounded_vocab_with_limit(&mut err_de, 3).is_err());
+
+        // End-to-end check on ByteLevelBpeTokenizer with MAX_BPE_VOCAB_ENTRIES + 1 duplicate keys.
+        let mut json_buf = String::from(r#"{"model":{"vocab":{"#);
+        for i in 0..=MAX_BPE_VOCAB_ENTRIES {
+            if i > 0 {
+                json_buf.push(',');
+            }
+            json_buf.push_str(r#""a":0"#);
+        }
+        json_buf.push_str(r#"},"merges":[]}}"#);
+        let err = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(json_buf.as_bytes())
+            .err()
+            .expect("duplicate keys exceeding MAX_BPE_VOCAB_ENTRIES must be rejected");
+        assert!(
+            err.to_string().contains("max entries"),
+            "expected max entries rejection, got: {err}"
+        );
     }
 }
