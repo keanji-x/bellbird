@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:bellbird/core/capabilities/model_capabilities.dart';
@@ -6,6 +7,7 @@ import 'package:bellbird/core/platform/models/diagnostic_snapshot.dart';
 import 'package:bellbird/core/platform/models/model_benchmark.dart';
 import 'package:bellbird/core/platform/models/model_guide_info.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/poster/braun_punch_codec.dart';
 import 'package:bellbird/core/platform/models/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
@@ -814,6 +816,130 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     return (ok: true, code: 'OK');
   }
 
+  Future<Map<String, dynamic>?> Function(Map<String, Object?> payload)?
+  onMusicEncodePunchPoster;
+
+  @override
+  Future<Map<String, dynamic>?> musicEncodePunchPoster(
+    Map<String, Object?> payload,
+  ) async {
+    final hook = onMusicEncodePunchPoster;
+    if (hook != null) return hook(payload);
+    return _stubEncodePunchPoster(payload);
+  }
+
+  Map<String, dynamic> _stubEncodePunchPoster(Map<String, Object?> raw) {
+    final isTrack = raw['isTrack'];
+    final isRolling = raw['isRolling'];
+    final usesBuiltinCaption = raw['usesBuiltinCaption'];
+    final paletteIndex = raw['paletteIndex'];
+    final frequencyMhz = raw['frequencyMhz'];
+    final bpm = raw['bpm'];
+    final builtinStationIdx = raw['builtinStationIdx'];
+    final seed = raw['seed'];
+    final title = raw['title'];
+    final stationName = raw['stationName'];
+    final caption = raw['caption'];
+    final lyrics = raw['lyrics'];
+    if (isTrack is! bool ||
+        isRolling is! bool ||
+        usesBuiltinCaption is! bool ||
+        paletteIndex is! int ||
+        frequencyMhz is! num ||
+        !frequencyMhz.isFinite ||
+        bpm is! int ||
+        builtinStationIdx is! int ||
+        seed is! int ||
+        seed < 0 ||
+        seed > 0xFFFFFFFF ||
+        title is! String ||
+        stationName is! String ||
+        caption is! String ||
+        lyrics is! String) {
+      return {'ok': false, 'reason': 'invalidPayload'};
+    }
+    final validBuiltinIdx =
+        builtinStationIdx >= 0 &&
+            builtinStationIdx <= BraunPunchCodec.maxBuiltinStationIdx
+        ? builtinStationIdx
+        : BraunPunchCodec.customStationIdx;
+    if (usesBuiltinCaption &&
+        validBuiltinIdx == BraunPunchCodec.customStationIdx) {
+      return {'ok': false, 'reason': 'invalidPayload'};
+    }
+
+    final cleanTitle = title.trim();
+    final cleanStationName = usesBuiltinCaption ? '' : stationName.trim();
+    final cleanCaption = usesBuiltinCaption ? '' : caption.trim();
+    final cleanLyrics = lyrics.trim();
+
+    bool canFitWithoutLyrics() =>
+        cleanLyrics.isNotEmpty &&
+        _stubEncodePunchPoster({
+          ...raw,
+          'isTrack': false,
+          'lyrics': '',
+        })['ok'] ==
+            true;
+
+    final fieldLimits = [
+      ('title', cleanTitle, BraunPunchCodec.maxTitleChars),
+      ('stationName', cleanStationName, BraunPunchCodec.maxStationNameChars),
+      ('caption', cleanCaption, BraunPunchCodec.maxCaptionChars),
+      ('lyrics', cleanLyrics, BraunPunchCodec.maxLyricsChars),
+    ];
+    for (final (name, value, maxChars) in fieldLimits) {
+      if (value.length > maxChars) {
+        return {
+          'ok': false,
+          'reason': 'fieldTooLong',
+          'fieldName': name,
+          'requiredBytes': value.length,
+          'maxBytes': maxChars,
+          'canFitWithoutLyrics': canFitWithoutLyrics(),
+        };
+      }
+    }
+
+    final byteCount =
+        8 +
+        utf8
+            .encode('$cleanTitle\u0000$cleanStationName\u0000$cleanCaption\u0000$cleanLyrics')
+            .length;
+    PunchTier? tier;
+    for (final candidate in PunchTier.all) {
+      if (byteCount <= candidate.maxPayloadBytes) {
+        tier = candidate;
+        break;
+      }
+    }
+    if (tier == null) {
+      return {
+        'ok': false,
+        'reason': 'compressedTooLarge',
+        'fieldName': null,
+        'requiredBytes': byteCount,
+        'maxBytes': PunchTier.t2.maxPayloadBytes,
+        'canFitWithoutLyrics': canFitWithoutLyrics(),
+      };
+    }
+
+    final bits = Uint8List(tier.cols * tier.rows);
+    for (var y = 0; y < tier.rows; y++) {
+      for (var x = 0; x < tier.cols; x++) {
+        if (!tier.isAnchorCell(x, y)) {
+          bits[y * tier.cols + x] = (x + y) & 1;
+        }
+      }
+    }
+    return {
+      'ok': true,
+      'tierId': tier.id,
+      'bits': bits,
+      'payloadBytes': byteCount,
+      'isDeflated': false,
+    };
+  }
   Future<
     ({
       bool ok,

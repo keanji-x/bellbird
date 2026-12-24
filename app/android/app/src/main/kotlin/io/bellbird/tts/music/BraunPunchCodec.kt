@@ -60,6 +60,8 @@ data class PunchPayload(
     val caption: String,
     val lyrics: String,
 ) {
+    fun withoutLyrics(): PunchPayload = copy(isTrack = false, lyrics = "")
+
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "isTrack" to isTrack,
         "isRolling" to isRolling,
@@ -74,6 +76,57 @@ data class PunchPayload(
         "caption" to caption,
         "lyrics" to lyrics,
     )
+
+    companion object {
+        private fun asExactInt(raw: Any?): Int? = when (raw) {
+            is Byte, is Short, is Int -> (raw as Number).toInt()
+            is Long -> if (raw in Int.MIN_VALUE.toLong()..Int.MAX_VALUE.toLong()) raw.toInt() else null
+            else -> null
+        }
+
+        private fun asUint32Long(raw: Any?): Long? = when (raw) {
+            is Byte, is Short, is Int, is Long -> {
+                val value = (raw as Number).toLong()
+                if (value in 0L..0xFFFFFFFFL) value else null
+            }
+            else -> null
+        }
+
+        private fun asFiniteDouble(raw: Any?): Double? = when (raw) {
+            is Number -> raw.toDouble().takeIf { it.isFinite() }
+            else -> null
+        }
+
+        /** Safely parses a platform-channel map into a [PunchPayload], or `null` if invalid. */
+        fun fromMap(raw: Map<*, *>): PunchPayload? {
+            val isTrack = raw["isTrack"] as? Boolean ?: return null
+            val isRolling = raw["isRolling"] as? Boolean ?: return null
+            val usesBuiltinCaption = raw["usesBuiltinCaption"] as? Boolean ?: return null
+            val paletteIndex = asExactInt(raw["paletteIndex"]) ?: return null
+            val frequencyMhz = asFiniteDouble(raw["frequencyMhz"]) ?: return null
+            val bpm = asExactInt(raw["bpm"]) ?: return null
+            val builtinStationIdx = asExactInt(raw["builtinStationIdx"]) ?: return null
+            val seed = asUint32Long(raw["seed"]) ?: return null
+            val title = raw["title"] as? String ?: return null
+            val stationName = raw["stationName"] as? String ?: return null
+            val caption = raw["caption"] as? String ?: return null
+            val lyrics = raw["lyrics"] as? String ?: return null
+            return PunchPayload(
+                isTrack = isTrack,
+                isRolling = isRolling,
+                usesBuiltinCaption = usesBuiltinCaption,
+                paletteIndex = paletteIndex,
+                frequencyMhz = frequencyMhz,
+                bpm = bpm,
+                builtinStationIdx = builtinStationIdx,
+                seed = seed,
+                title = title,
+                stationName = stationName,
+                caption = caption,
+                lyrics = lyrics,
+            )
+        }
+    }
 }
 
 class PunchMatrix(
@@ -126,6 +179,40 @@ object BraunPunchCodec {
     private const val FLAG_USES_BUILTIN_CAPTION = 0x20
     private const val FLAG_IS_DEFLATED = 0x10
     private const val MASK_SEED_BASE = 0xBB51A347u
+
+    fun encodePayloadMap(raw: Map<*, *>): Map<String, Any?> {
+        val payload = PunchPayload.fromMap(raw)
+            ?: return mapOf("ok" to false, "reason" to "invalidPayload")
+        return try {
+            val matrix = encode(payload)
+            mapOf(
+                "ok" to true,
+                "tierId" to matrix.tier.id,
+                "bits" to matrix.bits,
+                "payloadBytes" to matrix.payloadBytes,
+                "isDeflated" to matrix.isDeflated,
+            )
+        } catch (e: PunchCapacityExceededException) {
+            val canFitWithoutLyrics = payload.lyrics.isNotEmpty() &&
+                runCatching { encode(payload.withoutLyrics()) }.isSuccess
+            mapOf(
+                "ok" to false,
+                "reason" to if (e.reason == PunchExceedReason.FIELD_TOO_LONG) {
+                    "fieldTooLong"
+                } else {
+                    "compressedTooLarge"
+                },
+                "fieldName" to e.fieldName,
+                "requiredBytes" to e.requiredBytes,
+                "maxBytes" to e.maxBytes,
+                "canFitWithoutLyrics" to canFitWithoutLyrics,
+            )
+        } catch (_: PunchDecodeException) {
+            mapOf("ok" to false, "reason" to "invalidPayload")
+        } catch (_: IllegalArgumentException) {
+            mapOf("ok" to false, "reason" to "invalidPayload")
+        }
+    }
 
     fun encode(payload: PunchPayload): PunchMatrix {
         val (packed, isDeflated) = serializePayload(payload)

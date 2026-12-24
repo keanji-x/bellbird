@@ -22,17 +22,22 @@ import 'package:material_ui/material_ui.dart';
 
 import 'fake_voice_platform_bridge.dart';
 
-int _fnv32(Uint8List bytes) {
-  var h = 0x811c9dc5;
-  for (final b in bytes) {
-    h ^= b;
-    h = (h * 0x01000193) & 0xFFFFFFFF;
+PunchMatrix _testMatrix(PunchTier tier, {int payloadBytes = 64}) {
+  final bits = Uint8List(tier.cols * tier.rows);
+  for (var y = 0; y < tier.rows; y++) {
+    for (var x = 0; x < tier.cols; x++) {
+      if (!tier.isAnchorCell(x, y)) {
+        bits[y * tier.cols + x] = (x + y) & 1;
+      }
+    }
   }
-  return h;
+  return PunchMatrix(
+    tier: tier,
+    bits: bits,
+    payloadBytes: payloadBytes,
+    isDeflated: false,
+  );
 }
-
-String _hex(Uint8List bytes) =>
-    bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
 
 Widget _wrapApp(Widget home, {AppLanguageController? lang}) {
   final controller = lang ?? AppLanguageController();
@@ -46,148 +51,64 @@ Widget _wrapApp(Widget home, {AppLanguageController? lang}) {
 }
 
 void main() {
-  group('BraunPunchCodec (Pure-Dart)', () {
-    test('matches shared fixed cross-language golden vectors (T0/T1/T2)', () {
-      final raw = utf8.encode('末班车\u0000夜行电台\u0000温暖毛毡钢琴\u0000路灯拉长影子');
-      final payload = Uint8List.fromList([
-        0x83,
-        0x38,
-        0x20,
-        0xFF,
-        0x00,
-        0x00,
-        0x03,
-        0xE9,
-        ...raw,
-      ]);
-      expect(payload.length, 68);
+  group('BraunPunchCodec (data models & bridge response parsing)', () {
+    test('parseEncodedPunchMatrixResult handles ok, overflow, and errors', () {
+      final bits = _testMatrix(PunchTier.t1).bits;
+      final ok = parseEncodedPunchMatrixResult({
+        'ok': true,
+        'tierId': 1,
+        'bits': bits,
+        'payloadBytes': 150,
+        'isDeflated': true,
+      });
+      expect(ok.matrix, isNotNull);
+      expect(ok.matrix!.tier, PunchTier.t1);
+      expect(ok.matrix!.payloadBytes, 150);
+      expect(ok.matrix!.isDeflated, isTrue);
+      expect(ok.overflow, isNull);
+      expect(ok.errorReason, isNull);
 
-      final expected = <int, ({int len, String head, String tail, int fnv})>{
-        0: (
-          len: 163,
-          head: 'bb51000044d4f9833820ff00',
-          tail: 'c24ade2732dc38d304c49e7d',
-          fnv: 0x5c0fe52b,
-        ),
-        1: (
-          len: 280,
-          head: 'bb510100445ccb833820ff00',
-          tail: '7f2c9665552b71b4c0f35f5d',
-          fnv: 0x857a45dd,
-        ),
-        2: (
-          len: 427,
-          head: 'bb51020044d4bc833820ff00',
-          tail: 'd602882206e7dc70eb849145',
-          fnv: 0x05c96139,
-        ),
-      };
+      final overflow = parseEncodedPunchMatrixResult({
+        'ok': false,
+        'reason': 'fieldTooLong',
+        'fieldName': 'title',
+        'requiredBytes': 85,
+        'maxBytes': 80,
+        'canFitWithoutLyrics': false,
+      });
+      expect(overflow.matrix, isNull);
+      expect(overflow.overflow!.reason, PunchExceedReason.fieldTooLong);
+      expect(overflow.overflow!.fieldName, 'title');
+      expect(overflow.overflow!.requiredBytes, 85);
+      expect(overflow.overflow!.maxBytes, 80);
+      expect(overflow.canFitWithoutLyrics, isFalse);
 
-      for (final tier in PunchTier.all) {
-        final cw = BraunPunchCodec.encodeFrameBytes(tier, payload);
-        final exp = expected[tier.id]!;
-        expect(cw.length, exp.len);
-        expect(_hex(Uint8List.sublistView(cw, 0, 12)), exp.head);
-        expect(_hex(Uint8List.sublistView(cw, cw.length - 12)), exp.tail);
-        expect(_fnv32(cw), exp.fnv);
-      }
-    });
+      final compressed = parseEncodedPunchMatrixResult({
+        'ok': false,
+        'reason': 'compressedTooLarge',
+        'fieldName': null,
+        'requiredBytes': 400,
+        'maxBytes': 324,
+        'canFitWithoutLyrics': true,
+      });
+      expect(compressed.overflow!.reason, PunchExceedReason.compressedTooLarge);
+      expect(compressed.canFitWithoutLyrics, isTrue);
 
-    test('selects T0/T1/T2 tiers cleanly and round-trips accurately', () {
-      const t0Payload = PunchPayload(
-        isTrack: false,
-        isRolling: false,
-        usesBuiltinCaption: true,
-        paletteIndex: 1,
-        frequencyMhz: 88.4,
-        bpm: 84,
-        builtinStationIdx: 0,
-        seed: 0,
-        title: '深夜钢琴',
-        stationName: '深夜钢琴',
-        caption: 'ignored because builtin',
-        lyrics: '',
-      );
-      final m0 = BraunPunchCodec.encode(t0Payload);
-      expect(m0.tier, PunchTier.t0);
-      final d0 = BraunPunchCodec.decodeGrid(m0.tier, m0.bits);
-      expect(d0.title, '深夜钢琴');
-      expect(d0.usesBuiltinCaption, isTrue);
-      expect(d0.caption, isEmpty);
-      expect(d0.builtinStationIdx, 0);
-
-      const t1Payload = PunchPayload(
-        isTrack: true,
-        isRolling: true,
-        usesBuiltinCaption: false,
-        paletteIndex: 3,
-        frequencyMhz: 93.6,
-        bpm: 92,
-        builtinStationIdx: 255,
-        seed: 1001,
-        title: '末班车',
-        stationName: '夜行电台',
-        caption: '温暖毛毡钢琴、黑胶底噪、深夜氛围',
-        lyrics: '[Verse]\n路灯把影子拉得很长\n末班车摇晃过空街角\n[Chorus]\n耳机里循环你的晚安',
-      );
-      final m1 = BraunPunchCodec.encode(t1Payload);
-      expect(m1.tier, PunchTier.t1);
-      final d1 = BraunPunchCodec.decodeGrid(m1.tier, m1.bits);
-      expect(d1, t1Payload);
-
-      const t2Lyrics =
-          '窗外细雨沿着屋檐轻轻滴落\n'
-          '老式收音机飘出微温的磁带声\n'
-          '你转身把伞留在了地铁站出口\n'
-          '路灯把潮湿柏油路染成琥珀色\n'
-          '咖啡杯里的波纹映着城市霓虹\n'
-          '深夜末班车摇晃过安静的桥洞';
-      final t2Payload = PunchPayload(
-        isTrack: true,
-        isRolling: false,
-        usesBuiltinCaption: false,
-        paletteIndex: 4,
-        frequencyMhz: 106.2,
-        bpm: 118,
-        builtinStationIdx: 255,
-        seed: 0x12345678,
-        title: '雨夜归程',
-        stationName: '暮烟电台',
-        caption: 'rainy night electric piano and brushed drums',
-        lyrics: t2Lyrics,
-      );
-      final m2 = BraunPunchCodec.encode(t2Payload);
-      expect(m2.tier, PunchTier.t2);
-      final d2 = BraunPunchCodec.decodeGrid(m2.tier, m2.bits);
-      expect(d2, t2Payload);
-    });
-
-    test('throws PunchCapacityExceeded instead of silently truncating', () {
-      final hugeLyrics = List.generate(
-        60,
-        (i) => '独特的第$i段旋律 ${i * 97 % 1000} abcdefghijklmnop',
-      ).join('\n');
-      final over = PunchPayload(
-        isTrack: true,
-        isRolling: false,
-        usesBuiltinCaption: false,
-        paletteIndex: 0,
-        frequencyMhz: 95.2,
-        bpm: 100,
-        builtinStationIdx: 255,
-        seed: 42,
-        title: '超长诗篇',
-        stationName: '测试台',
-        caption: 'felt piano, ambient hiss',
-        lyrics: hugeLyrics,
+      expect(parseEncodedPunchMatrixResult(null).errorReason, 'channel_error');
+      expect(
+        parseEncodedPunchMatrixResult({'ok': false, 'reason': 'invalidPayload'})
+            .errorReason,
+        'invalidPayload',
       );
       expect(
-        () => BraunPunchCodec.encode(over),
-        throwsA(isA<PunchCapacityExceeded>()),
+        parseEncodedPunchMatrixResult({
+          'ok': true,
+          'tierId': 0,
+          'bits': Uint8List(4),
+          'payloadBytes': 10,
+        }).errorReason,
+        'invalid_response',
       );
-      final measured = BraunPunchCodec.measure(over);
-      expect(measured.tier, isNull);
-      expect(measured.bytes, greaterThan(PunchTier.t2.maxPayloadBytes));
     });
 
     test('resolves free FM frequencies avoiding collisions', () {
@@ -203,81 +124,7 @@ void main() {
       }
     });
 
-    test('rejects 2049/4096 A chars without silent truncation', () {
-      for (final len in [2049, 4096]) {
-        final over = PunchPayload(
-          isTrack: true,
-          isRolling: false,
-          usesBuiltinCaption: false,
-          paletteIndex: 1,
-          frequencyMhz: 93.6,
-          bpm: 92,
-          builtinStationIdx: 255,
-          seed: 7,
-          title: 'long',
-          stationName: 'FM',
-          caption: 'felt piano',
-          lyrics: 'A' * len,
-        );
-        expect(
-          () => BraunPunchCodec.encode(over),
-          throwsA(
-            isA<PunchCapacityExceeded>()
-                .having((e) => e.requiredBytes, 'requiredBytes', len)
-                .having(
-                  (e) => e.maxBytes,
-                  'maxBytes',
-                  BraunPunchCodec.maxLyricsChars,
-                ),
-          ),
-        );
-      }
-      expect(
-        () => BraunPunchCodec.encode(
-          PunchPayload(
-            isTrack: false,
-            isRolling: false,
-            usesBuiltinCaption: false,
-            paletteIndex: 1,
-            frequencyMhz: 93.6,
-            bpm: 92,
-            builtinStationIdx: 255,
-            seed: 0,
-            title: 'T' * 81,
-            stationName: 'FM',
-            caption: 'piano',
-            lyrics: '',
-          ),
-        ),
-        throwsA(isA<PunchCapacityExceeded>()),
-      );
-    });
-
-    test('rejects contradictory builtin flags on encode, decode, and parse', () {
-      const bad = PunchPayload(
-        isTrack: false,
-        isRolling: false,
-        usesBuiltinCaption: true,
-        paletteIndex: 1,
-        frequencyMhz: 93.6,
-        bpm: 92,
-        builtinStationIdx: 255,
-        seed: 0,
-        title: 'bad',
-        stationName: 'FM',
-        caption: 'stereo',
-        lyrics: '',
-      );
-      expect(
-        () => BraunPunchCodec.encode(bad),
-        throwsA(
-          isA<PunchDecodeException>().having(
-            (e) => e.reason,
-            'reason',
-            'contradictory_builtin_flag',
-          ),
-        ),
-      );
+    test('rejects contradictory builtin flags in parseDecodedPunchPayload', () {
       expect(
         parseDecodedPunchPayload({
           'isTrack': false,
@@ -391,7 +238,7 @@ void main() {
           caption: '温暖毛毡钢琴',
           lyrics: '路灯拉长影子\n耳机里循环你的晚安',
         );
-        final matrix = BraunPunchCodec.encode(payload);
+        final matrix = _testMatrix(PunchTier.t1);
         await tester.pumpWidget(
           _wrapApp(
             Center(
@@ -428,7 +275,7 @@ void main() {
         caption: '',
         lyrics: '',
       );
-      final stationMatrix = BraunPunchCodec.encode(stationPayload);
+      final stationMatrix = _testMatrix(PunchTier.t0);
       await tester.pumpWidget(
         _wrapApp(
           Center(
@@ -1162,7 +1009,6 @@ void main() {
         tester.view.devicePixelRatio = 2.0;
         addTearDown(tester.view.reset);
 
-        // Codec reason assertions.
         final tooLongTitle = PunchPayload(
           isTrack: true,
           isRolling: false,
@@ -1176,14 +1022,6 @@ void main() {
           stationName: 'FM',
           caption: 'warm piano',
           lyrics: '短歌词',
-        );
-        expect(
-          () => BraunPunchCodec.encode(tooLongTitle),
-          throwsA(
-            isA<PunchCapacityExceeded>()
-                .having((e) => e.reason, 'reason', PunchExceedReason.fieldTooLong)
-                .having((e) => e.fieldName, 'fieldName', 'title'),
-          ),
         );
 
         final bridge = FakeVoicePlatformBridge();
@@ -1218,6 +1056,121 @@ void main() {
           find.byKey(const Key('radio_share_strip_lyrics_btn')),
           findsNothing,
         );
+      },
+    );
+
+    testWidgets(
+      'share sheet ignores stale async encode responses when toggling lyrics rapidly',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2200);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        final first = Completer<Map<String, dynamic>?>();
+        final second = Completer<Map<String, dynamic>?>();
+        var callCount = 0;
+        final bridge = FakeVoicePlatformBridge()
+          ..onMusicEncodePunchPoster = (_) {
+            callCount++;
+            return callCount == 1 ? first.future : second.future;
+          };
+
+        final payload = PunchPayload(
+          isTrack: true,
+          isRolling: false,
+          usesBuiltinCaption: false,
+          paletteIndex: 1,
+          frequencyMhz: 95.2,
+          bpm: 96,
+          builtinStationIdx: 255,
+          seed: 7,
+          title: '长歌行',
+          stationName: '夜行台',
+          caption: 'felt piano',
+          lyrics: 'L' * (BraunPunchCodec.maxLyricsChars + 1),
+        );
+
+        await tester.pumpWidget(
+          _wrapApp(
+            Builder(
+              builder: (ctx) => ElevatedButton(
+                onPressed: () => showBraunRadioShareSheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  payload: payload,
+                  bridge: bridge,
+                ),
+                child: const Text('open_async'),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.text('open_async'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(
+          find.byKey(const Key('radio_share_encoding_placeholder')),
+          findsOneWidget,
+        );
+
+        // Complete first encode with overflow + canFitWithoutLyrics=true.
+        first.complete({
+          'ok': false,
+          'reason': 'fieldTooLong',
+          'fieldName': 'lyrics',
+          'requiredBytes': 2049,
+          'maxBytes': 2048,
+          'canFitWithoutLyrics': true,
+        });
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('radio_share_strip_lyrics_btn')),
+          findsOneWidget,
+        );
+
+        // Toggle strip lyrics -> triggers second async encode.
+        await tester.tap(find.byKey(const Key('radio_share_strip_lyrics_btn')));
+        await tester.pump();
+        expect(
+          find.byKey(const Key('radio_share_encoding_placeholder')),
+          findsOneWidget,
+        );
+        second.complete({
+          'ok': true,
+          'tierId': 0,
+          'bits': _testMatrix(PunchTier.t0).bits,
+          'payloadBytes': 40,
+          'isDeflated': false,
+        });
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const Key('braun_radio_poster_card')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('radio_share_restore_lyrics_btn')),
+          findsOneWidget,
+        );
+
+        // Stale response test: toggle restore lyrics (3rd call) while a 4th call replaces it.
+        final stale = Completer<Map<String, dynamic>?>();
+        final fresh = Completer<Map<String, dynamic>?>();
+        bridge.onMusicEncodePunchPoster = (_) {
+          callCount++;
+          return callCount == 3 ? stale.future : fresh.future;
+        };
+        await tester.tap(
+          find.byKey(const Key('radio_share_restore_lyrics_btn')),
+        );
+        await tester.pump();
+        // Close sheet before stale completes — must not throw on unmounted State.
+        await tester.tap(find.byKey(const Key('radio_share_close_btn')));
+        await tester.pumpAndSettle();
+        stale.complete({
+          'ok': false,
+          'reason': 'invalidPayload',
+        });
+        await tester.pump();
       },
     );
 
@@ -1309,6 +1262,51 @@ void main() {
           find.byKey(const Key('radio_import_meta_line')),
         );
         expect(trackMeta.data, contains('SEED #4275878552'));
+      },
+    );
+
+    test(
+      'parseEncodedPunchMatrixResult rejects non-finite tierId and wrong-typed reason/fieldName without throwing',
+      () {
+        for (final bad in <Map<String, dynamic>>[
+          {
+            'ok': true,
+            'tierId': double.nan,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': 10,
+          },
+          {
+            'ok': true,
+            'tierId': double.infinity,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': 10,
+          },
+          {
+            'ok': true,
+            'tierId': 0.5,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': 10,
+          },
+          {
+            'ok': true,
+            'tierId': 0,
+            'bits': _testMatrix(PunchTier.t0).bits,
+            'payloadBytes': -1,
+          },
+          {'ok': false, 'reason': 123},
+          {
+            'ok': false,
+            'reason': 'fieldTooLong',
+            'fieldName': 42,
+            'requiredBytes': 100,
+            'maxBytes': 80,
+          },
+        ]) {
+          final parsed = parseEncodedPunchMatrixResult(bad);
+          expect(parsed.matrix, isNull);
+          expect(parsed.overflow, isNull);
+          expect(parsed.errorReason, 'invalid_response');
+        }
       },
     );
   });

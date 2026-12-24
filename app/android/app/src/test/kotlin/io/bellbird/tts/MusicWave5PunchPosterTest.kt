@@ -806,6 +806,173 @@ class MusicWave5PunchPosterTest {
         }
     }
 
+    @Test
+    fun payloadFromMapAndEncodePayloadMapCoverAllTiersErrorsAndSeedZero() {
+        val tierPayloads = listOf(
+            PunchTier.T0 to PunchPayload(
+                isTrack = true,
+                isRolling = false,
+                usesBuiltinCaption = true,
+                paletteIndex = 1,
+                frequencyMhz = 88.4,
+                bpm = 84,
+                builtinStationIdx = 0,
+                seed = 0L,
+                title = "深夜钢琴",
+                stationName = "",
+                caption = "",
+                lyrics = "",
+            ),
+            PunchTier.T1 to PunchPayload(
+                isTrack = true,
+                isRolling = true,
+                usesBuiltinCaption = false,
+                paletteIndex = 3,
+                frequencyMhz = 93.6,
+                bpm = 92,
+                builtinStationIdx = 255,
+                seed = 1001L,
+                title = "末班车",
+                stationName = "夜行电台",
+                caption = "温暖毛毡钢琴、黑胶底噪、深夜氛围",
+                lyrics = "[Verse]\n路灯把影子拉得很长\n末班车摇晃过空街角\n[Chorus]\n耳机里循环你的晚安",
+            ),
+            PunchTier.T2 to PunchPayload(
+                isTrack = true,
+                isRolling = false,
+                usesBuiltinCaption = false,
+                paletteIndex = 4,
+                frequencyMhz = 106.2,
+                bpm = 118,
+                builtinStationIdx = 255,
+                seed = 0xFFFFFFFFL,
+                title = "雨夜归程",
+                stationName = "暮烟电台",
+                caption = "rainy night electric piano and brushed drums",
+                lyrics = "窗外细雨沿着屋檐轻轻滴落\n" +
+                    "老式收音机飘出微温的磁带声\n" +
+                    "你转身把伞留在了地铁站出口\n" +
+                    "路灯把潮湿柏油路染成琥珀色\n" +
+                    "咖啡杯里的波纹映着城市霓虹\n" +
+                    "深夜末班车摇晃过安静的桥洞",
+            ),
+        )
+
+        for ((expectedTier, payload) in tierPayloads) {
+            val map = payload.toMap()
+            val parsed = PunchPayload.fromMap(map)
+            assertEquals(payload, parsed)
+
+            val res = BraunPunchCodec.encodePayloadMap(map)
+            assertEquals(true, res["ok"])
+            assertEquals(expectedTier.id, res["tierId"])
+            val bits = res["bits"] as ByteArray
+            assertEquals(expectedTier.cols * expectedTier.rows, bits.size)
+            assertTrue((res["payloadBytes"] as Int) <= expectedTier.maxPayloadBytes)
+            assertNotNull(res["isDeflated"] as? Boolean)
+
+            val roundTripped = BraunPunchCodec.decodeGrid(expectedTier, bits)
+            assertEquals(payload, roundTripped)
+        }
+
+        // withoutLyrics() clears lyrics and marks recipe as station (isTrack = false).
+        val stripped = tierPayloads[1].second.withoutLyrics()
+        assertFalse(stripped.isTrack)
+        assertEquals("", stripped.lyrics)
+        assertEquals(tierPayloads[1].second.title, stripped.title)
+
+        // seed == 0 arrives safely as Int(0) or Long(0L).
+        val seedIntMap = tierPayloads[0].second.toMap().toMutableMap().apply { this["seed"] = 0 }
+        assertEquals(0L, PunchPayload.fromMap(seedIntMap)?.seed)
+        assertEquals(true, BraunPunchCodec.encodePayloadMap(seedIntMap)["ok"])
+
+        // fieldTooLong on title: canFitWithoutLyrics MUST be false even when lyrics are present.
+        val tooLongTitleMap = tierPayloads[1].second.toMap().toMutableMap().apply {
+            this["title"] = "T".repeat(BraunPunchCodec.MAX_TITLE_CHARS + 5)
+        }
+        val titleRes = BraunPunchCodec.encodePayloadMap(tooLongTitleMap)
+        assertEquals(false, titleRes["ok"])
+        assertEquals("fieldTooLong", titleRes["reason"])
+        assertEquals("title", titleRes["fieldName"])
+        assertEquals(BraunPunchCodec.MAX_TITLE_CHARS + 5, titleRes["requiredBytes"])
+        assertEquals(BraunPunchCodec.MAX_TITLE_CHARS, titleRes["maxBytes"])
+        assertEquals(false, titleRes["canFitWithoutLyrics"])
+
+        // fieldTooLong on lyrics with short metadata: canFitWithoutLyrics MUST be true.
+        val tooLongLyricsMap = tierPayloads[1].second.toMap().toMutableMap().apply {
+            this["lyrics"] = "L".repeat(BraunPunchCodec.MAX_LYRICS_CHARS + 1)
+        }
+        val lyricsRes = BraunPunchCodec.encodePayloadMap(tooLongLyricsMap)
+        assertEquals(false, lyricsRes["ok"])
+        assertEquals("fieldTooLong", lyricsRes["reason"])
+        assertEquals("lyrics", lyricsRes["fieldName"])
+        assertEquals(BraunPunchCodec.MAX_LYRICS_CHARS + 1, lyricsRes["requiredBytes"])
+        assertEquals(BraunPunchCodec.MAX_LYRICS_CHARS, lyricsRes["maxBytes"])
+        assertEquals(true, lyricsRes["canFitWithoutLyrics"])
+
+        // compressedTooLarge with huge unique lyrics & short metadata -> canFitWithoutLyrics == true.
+        val hugeUniqueLyrics = (0 until 60).joinToString("\n") { i ->
+            "独特的第${i}段旋律 ${(i * 97) % 1000} abcdefghijklmnop"
+        }
+        val overLyricsRes = BraunPunchCodec.encodePayloadMap(
+            tierPayloads[1].second.copy(lyrics = hugeUniqueLyrics).toMap(),
+        )
+        assertEquals(false, overLyricsRes["ok"])
+        assertEquals("compressedTooLarge", overLyricsRes["reason"])
+        assertTrue((overLyricsRes["requiredBytes"] as Int) > (overLyricsRes["maxBytes"] as Int))
+        assertEquals(true, overLyricsRes["canFitWithoutLyrics"])
+
+        // compressedTooLarge with empty lyrics & incompressible caption -> canFitWithoutLyrics == false.
+        val pseudoRandom = java.util.Random(42L)
+        val alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#\$%^&*()-_=+[]{}|;:',.<>?/"
+        val incompressibleCaption = (0 until BraunPunchCodec.MAX_CAPTION_CHARS)
+            .map { alphabet[pseudoRandom.nextInt(alphabet.length)] }
+            .joinToString("")
+        val overCaptionRes = BraunPunchCodec.encodePayloadMap(
+            tierPayloads[1].second.copy(caption = incompressibleCaption, lyrics = "").toMap(),
+        )
+        assertEquals(false, overCaptionRes["ok"])
+        assertEquals("compressedTooLarge", overCaptionRes["reason"])
+        assertEquals(false, overCaptionRes["canFitWithoutLyrics"])
+
+        // Contradictory builtin flags -> invalidPayload (never throws out of encodePayloadMap).
+        val contradictory = PunchPayload(
+            isTrack = false,
+            isRolling = false,
+            usesBuiltinCaption = true,
+            paletteIndex = 1,
+            frequencyMhz = 93.6,
+            bpm = 92,
+            builtinStationIdx = BraunPunchCodec.CUSTOM_STATION_IDX,
+            seed = 0L,
+            title = "bad",
+            stationName = "FM",
+            caption = "stereo",
+            lyrics = "",
+        ).toMap()
+        val contradictoryRes = BraunPunchCodec.encodePayloadMap(contradictory)
+        assertEquals(false, contradictoryRes["ok"])
+        assertEquals("invalidPayload", contradictoryRes["reason"])
+
+        // Invalid maps: NaN/Infinity frequency, missing field, wrong types, negative/overflow seed.
+        val base = tierPayloads[0].second.toMap()
+        val invalidMaps = listOf(
+            base - "title",
+            base.toMutableMap().apply { this["frequencyMhz"] = Double.NaN },
+            base.toMutableMap().apply { this["frequencyMhz"] = Double.POSITIVE_INFINITY },
+            base.toMutableMap().apply { this["isTrack"] = "true" },
+            base.toMutableMap().apply { this["bpm"] = 92.5 },
+            base.toMutableMap().apply { this["seed"] = -1L },
+            base.toMutableMap().apply { this["seed"] = 0x1_0000_0000L },
+        )
+        for (invalid in invalidMaps) {
+            assertNull(PunchPayload.fromMap(invalid))
+            val res = BraunPunchCodec.encodePayloadMap(invalid)
+            assertEquals(false, res["ok"])
+            assertEquals("invalidPayload", res["reason"])
+        }
+    }
+
     /** Renders exact chassis + grille geometry mirroring `BraunRadioPoster` & `BraunPunchGrillePainter`. */
     private fun renderPosterBitmap(matrix: PunchMatrix, pal: PaletteColors, width: Int, height: Int): Raster {
         val r = Raster(width, height)

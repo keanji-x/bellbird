@@ -69,6 +69,9 @@ abstract class MusicBridgeApi {
     required String id,
     required String displayTitle,
   });
+  Future<Map<String, dynamic>?> musicEncodePunchPoster(
+    Map<String, Object?> payload,
+  );
   Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
   musicPickAndDecodePoster();
 }
@@ -488,6 +491,20 @@ class AndroidMusicBridge implements MusicBridgeApi {
       rotationDeg: rotRaw is num ? rotRaw.toInt() : null,
       payload: payload,
     );
+  }
+
+  @override
+  Future<Map<String, dynamic>?> musicEncodePunchPoster(
+    Map<String, Object?> payload,
+  ) async {
+    try {
+      return await _channel.invokeMapMethod<String, dynamic>(
+        'musicEncodePunchPoster',
+        payload,
+      );
+    } on Exception {
+      return null;
+    }
   }
 
   @override

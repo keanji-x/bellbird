@@ -3,6 +3,7 @@ package io.bellbird.tts.channels
 import android.app.Activity
 import android.content.Intent
 import io.bellbird.tts.TtsMethodHandler
+import io.bellbird.tts.music.BraunPunchCodec
 import io.bellbird.tts.music.MusicPosterBridge
 import io.bellbird.tts.music.MusicStudioStore
 import io.bellbird.tts.music.StartSegmentOutcome
@@ -289,6 +290,33 @@ internal class MusicChannelHandler(
                     result.success(mapOf("ok" to false, "code" to "UNAVAILABLE"))
                 } else {
                     bridge.launchPosterPicker(result)
+                }
+            }
+            "musicEncodePunchPoster" -> {
+                val args = call.arguments as? Map<*, *>
+                if (args == null) {
+                    result.success(mapOf("ok" to false, "reason" to "invalidPayload"))
+                } else {
+                    val cancelled = mapOf("ok" to false, "reason" to "cancelled")
+                    val replied = AtomicBoolean(false)
+                    fun replyOnce(payload: Map<String, Any?>) {
+                        if (replied.compareAndSet(false, true)) {
+                            result.success(payload)
+                        }
+                    }
+                    executor.submitOrCancel(
+                        isDestroyed = activityDestroyed::get,
+                        onRejected = { replyOnce(cancelled) },
+                    ) {
+                        if (activityDestroyed.get()) {
+                            activity.runOnUiThread { replyOnce(cancelled) }
+                            return@submitOrCancel
+                        }
+                        val encoded = BraunPunchCodec.encodePayloadMap(args)
+                        activity.runOnUiThread {
+                            replyOnce(if (activityDestroyed.get()) cancelled else encoded)
+                        }
+                    }
                 }
             }
             else -> return false
