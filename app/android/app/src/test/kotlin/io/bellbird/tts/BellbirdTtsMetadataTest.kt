@@ -739,6 +739,7 @@ class BellbirdTtsMetadataTest {
         val modelAvailable = AtomicBoolean(false)
         val launches = AtomicInteger(0)
         val firstAttemptDone = CountDownLatch(1)
+        val allowSecondAttempt = CountDownLatch(1)
         val secondAttemptDone = CountDownLatch(1)
 
         val catalog = VoiceCatalog {
@@ -751,6 +752,9 @@ class BellbirdTtsMetadataTest {
             launchAsync = { task ->
                 val attempt = launches.incrementAndGet()
                 Thread({
+                    if (attempt == 2) {
+                        allowSecondAttempt.await(2, TimeUnit.SECONDS)
+                    }
                     task.run()
                     if (attempt == 1) firstAttemptDone.countDown() else secondAttemptDone.countDown()
                 }, "TestRecoveryInit-$attempt").start()
@@ -776,9 +780,15 @@ class BellbirdTtsMetadataTest {
         assertEquals(1, launches.get())
 
         // User installs model-v1 and cooldown elapses -> next metadata callback self-recovers.
+        // Gate the background worker until after the non-blocking snapshot read returns so
+        // 2-core scheduling cannot let refresh() complete before `readCachedVoicesOrTriggerInit` reads snapshot.
         modelAvailable.set(true)
         fakeClockMs.set(3_000L)
-        assertTrue(gate.readCachedVoicesOrTriggerInit(runInit).isEmpty())
+        try {
+            assertTrue(gate.readCachedVoicesOrTriggerInit(runInit).isEmpty())
+        } finally {
+            allowSecondAttempt.countDown()
+        }
         assertTrue("second async init should finish", secondAttemptDone.await(2, TimeUnit.SECONDS))
         assertEquals(2, launches.get())
         assertTrue(gate.initialized)
@@ -794,6 +804,7 @@ class BellbirdTtsMetadataTest {
         val fakeClockMs = AtomicLong(1_000L)
         val modelAvailable = AtomicBoolean(false)
         val launches = AtomicInteger(0)
+        val allowRecovery = CountDownLatch(1)
         val recoveryDone = CountDownLatch(1)
 
         val catalog = VoiceCatalog {
@@ -806,6 +817,7 @@ class BellbirdTtsMetadataTest {
             launchAsync = { task ->
                 launches.incrementAndGet()
                 Thread({
+                    allowRecovery.await(2, TimeUnit.SECONDS)
                     task.run()
                     recoveryDone.countDown()
                 }, "TestDirectFailureRecovery").start()
@@ -826,7 +838,11 @@ class BellbirdTtsMetadataTest {
         // Once cooldown elapses and the model is installed, the next metadata read recovers automatically.
         modelAvailable.set(true)
         fakeClockMs.set(3_000L)
-        assertTrue(gate.readCachedVoicesOrTriggerInit(runInit).isEmpty())
+        try {
+            assertTrue(gate.readCachedVoicesOrTriggerInit(runInit).isEmpty())
+        } finally {
+            allowRecovery.countDown()
+        }
         assertTrue("recovery async init should complete", recoveryDone.await(2, TimeUnit.SECONDS))
         assertEquals(1, launches.get())
         assertTrue(gate.initialized)
