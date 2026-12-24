@@ -2,8 +2,8 @@ import 'dart:async';
 
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/features/models/model_catalog.dart';
-import 'package:bellbird/features/models/model_guide_info.dart';
-import 'package:bellbird/features/tts_reading/reading_setup.dart';
+import 'package:bellbird/core/platform/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/models/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';

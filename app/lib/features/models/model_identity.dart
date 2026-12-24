@@ -260,3 +260,52 @@ Set<String> collectBbpackCandidateIds({
   if (packId != null) ids.add(packId);
   return ids;
 }
+
+/// Pure-Dart privacy-safe model display name resolver.
+///
+/// Official packs resolve against [catalogEntries] via [resolveDisplayName];
+/// user-imported filenames (`private_files`, `external_files`, or unknown
+/// sources) always fall back to [localModelFallback].
+String resolveSafeModelDisplayLabel<T>({
+  required String modelSourceKey,
+  required String modelName,
+  required Iterable<T> catalogEntries,
+  required String Function(T entry) entryIdOf,
+  required Iterable<String> Function(T entry) targetFileNamesOf,
+  required String Function(T entry) displayNameOf,
+  required String localModelFallback,
+}) {
+  final source = modelSourceKey.trim();
+  if (isBbpackSourceKey(source)) {
+    final packId = parseBbpackPackId(source, strict: true);
+    if (packId != null) {
+      for (final entry in catalogEntries) {
+        if (matchesCatalogEntryIdOrTarget(
+          candidateId: packId,
+          entryId: entryIdOf(entry),
+          targetFileNames: targetFileNamesOf(entry),
+        )) {
+          return displayNameOf(entry);
+        }
+      }
+      return packId;
+    }
+    return localModelFallback;
+  }
+  if (source == localApkSourceKey) {
+    final stem = officialBundledModelStem(modelName);
+    if (stem != null) {
+      for (final entry in catalogEntries) {
+        if (matchesCatalogEntryIdOrTarget(
+          candidateId: stem,
+          entryId: entryIdOf(entry),
+        )) {
+          return displayNameOf(entry);
+        }
+      }
+      return stem;
+    }
+    return localModelFallback;
+  }
+  return localModelFallback;
+}

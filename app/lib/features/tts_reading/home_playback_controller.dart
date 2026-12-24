@@ -6,9 +6,9 @@ import 'package:flutter/services.dart' show PlatformException;
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/capabilities/model_capabilities.dart';
-import '../models/model_guide_info.dart';
+import '../../core/platform/models/model_guide_info.dart';
 import 'passage_timeline.dart';
-import 'reading_setup.dart';
+import '../../core/platform/models/reading_setup.dart';
 import '../../core/platform/voice_models.dart';
 import '../voice_studio/role_api.dart';
 import '../../core/platform/tts_platform_channel.dart';

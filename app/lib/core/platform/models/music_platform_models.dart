@@ -1,0 +1,391 @@
+/// Pure-Dart wire DTOs and security sanitization shared by `MusicBridgeApi`,
+/// `AndroidMusicBridge`, `AndroidVoicePlatformBridge`, and Infinity FM models
+/// without pulling in Flutter UI dependencies.
+///
+/// Presentation helpers (`uiStepIndex`, `formatRadioTimecode`,
+/// `formattedDuration`, `formattedSize`) live in
+/// `features/infinity_fm/player/music_radio_models.dart`.
+library;
+
+import 'music_playback_state.dart';
+
+export 'music_playback_state.dart';
+
+/// Semantic quality profile forwarded to `MusicRequestParams` (`quality_profile`).
+/// Model-specific solver & caching hyperparameters live in the bundle manifest.
+enum MusicRenderMode {
+  extreme('fast'),
+  turbo('balanced'),
+  studio('studio');
+
+  const MusicRenderMode(this.qualityProfile);
+
+  final String qualityProfile;
+}
+
+enum MusicGenStage {
+  none,
+  encodingText,
+  composingLm,
+  renderingFlow,
+  decodingAudio,
+  done;
+
+  static MusicGenStage fromWire(String? raw) =>
+      switch (raw?.trim().toLowerCase()) {
+        'encoding_text' || 'encodingtext' => MusicGenStage.encodingText,
+        'composing_lm' || 'composinglm' => MusicGenStage.composingLm,
+        'rendering_flow' || 'renderingflow' => MusicGenStage.renderingFlow,
+        'decoding_audio' || 'decodingaudio' => MusicGenStage.decodingAudio,
+        'done' => MusicGenStage.done,
+        _ => MusicGenStage.none,
+      };
+}
+
+/// Snapshot emitted on `io.bellbird.tts/music_events` or returned by `musicGetState`.
+class MusicPlaybackEvent {
+  const MusicPlaybackEvent({
+    this.state = MusicPlaybackState.idle,
+    this.stage = MusicGenStage.none,
+    this.stageCurrent = 0,
+    this.stageTotal = 0,
+    this.positionMs = 0,
+    this.durationMs = 0,
+    this.bufferedNext = false,
+    this.bufferedMs = 0,
+    this.prebufferStage = MusicGenStage.none,
+    this.prebufferStageCurrent = 0,
+    this.prebufferStageTotal = 0,
+    this.amplitude = 0.0,
+    this.segmentId = '',
+    this.seed = 0,
+    this.presetId = '',
+    this.thermalLevel = 'normal',
+    this.remoteAction,
+    this.remoteHandled = false,
+    this.remoteActionSeq = 0,
+    this.eventSeq = 0,
+    this.prebufferCancelled = false,
+    this.prebufferSegmentId = '',
+    this.bufferingPaused = false,
+    this.promotedBuffering = false,
+    this.npuReleased = false,
+    this.renderComplete = false,
+    this.seekableMs = 0,
+    this.waveformPeaks = const [],
+    this.rollingSessionId = '',
+    this.rollingAccumulatedMs = 0,
+    this.rollingSegmentIndex = 0,
+    this.hasRollingSnapshot = false,
+    this.reason,
+    this.error,
+  });
+
+  final MusicPlaybackState state;
+  final MusicGenStage stage;
+  final int stageCurrent;
+  final int stageTotal;
+  final int positionMs;
+  final int durationMs;
+  final bool bufferedNext;
+  final int bufferedMs;
+  final MusicGenStage prebufferStage;
+  final int prebufferStageCurrent;
+  final int prebufferStageTotal;
+  final double amplitude;
+  final String segmentId;
+  final int seed;
+  final String presetId;
+  final String thermalLevel;
+  final String? remoteAction;
+  final bool remoteHandled;
+  final int remoteActionSeq;
+  final int eventSeq;
+  final bool prebufferCancelled;
+  final String prebufferSegmentId;
+  final bool bufferingPaused;
+  final bool promotedBuffering;
+  final bool npuReleased;
+  final bool renderComplete;
+  final int seekableMs;
+  final List<double> waveformPeaks;
+  final String rollingSessionId;
+  final int rollingAccumulatedMs;
+  final int rollingSegmentIndex;
+
+  /// True when the snapshot carried authoritative native rolling state
+  /// (`rollingSessionId` / `rollingAccumulatedMs` / `rollingSegmentIndex`).
+  final bool hasRollingSnapshot;
+
+  bool get hasAuthoritativeRolling =>
+      hasRollingSnapshot ||
+      rollingSessionId.isNotEmpty ||
+      rollingAccumulatedMs > 0 ||
+      rollingSegmentIndex > 0;
+  final String? reason;
+  final String? error;
+
+  factory MusicPlaybackEvent.fromMap(Map<dynamic, dynamic> map) {
+    int parseInt(Object? raw) {
+      if (raw is num && raw.isFinite) {
+        final value = raw.toInt();
+        return value < 0 ? 0 : value;
+      }
+      return 0;
+    }
+
+    double parseAmp(Object? raw) {
+      if (raw is num && raw.isFinite) {
+        return raw.toDouble().clamp(0.0, 1.0);
+      }
+      return 0.0;
+    }
+
+    String parseThermal(Object? raw) =>
+        switch ((raw as String?)?.trim().toLowerCase()) {
+          'moderate' => 'moderate',
+          'severe' => 'severe',
+          'critical' => 'critical',
+          _ => 'normal',
+        };
+
+    String? parseRemoteAction(Object? raw) =>
+        switch ((raw as String?)?.trim().toLowerCase()) {
+          'skip_next' => 'skip_next',
+          'play' => 'play',
+          'pause' => 'pause',
+          'stop' => 'stop',
+          _ => null,
+        };
+
+    final rawError = map['error'];
+    final error = rawError is String && rawError.trim().isNotEmpty
+        ? rawError.trim()
+        : null;
+
+    return MusicPlaybackEvent(
+      state: MusicPlaybackState.fromWire(map['state'] as String?),
+      stage: MusicGenStage.fromWire(map['stage'] as String?),
+      stageCurrent: parseInt(map['stageCurrent']),
+      stageTotal: parseInt(map['stageTotal']),
+      positionMs: parseInt(map['positionMs']),
+      durationMs: parseInt(map['durationMs']),
+      bufferedNext: map['bufferedNext'] == true,
+      bufferedMs: parseInt(map['bufferedMs']),
+      prebufferStage: MusicGenStage.fromWire(map['prebufferStage'] as String?),
+      prebufferStageCurrent: parseInt(map['prebufferStageCurrent']),
+      prebufferStageTotal: parseInt(map['prebufferStageTotal']),
+      amplitude: parseAmp(map['amplitude']),
+      segmentId: (map['segmentId'] as String?)?.trim() ?? '',
+      seed: parseInt(map['seed']),
+      presetId: (map['presetId'] as String?)?.trim() ?? '',
+      thermalLevel: parseThermal(map['thermalLevel']),
+      remoteAction: parseRemoteAction(map['remoteAction']),
+      remoteHandled: map['remoteHandled'] == true,
+      remoteActionSeq: parseInt(map['remoteActionSeq']),
+      eventSeq: parseInt(map['eventSeq']),
+      prebufferCancelled: map['prebufferCancelled'] == true,
+      prebufferSegmentId: (map['prebufferSegmentId'] as String?)?.trim() ?? '',
+      bufferingPaused: map['bufferingPaused'] == true,
+      promotedBuffering: map['promotedBuffering'] == true,
+      npuReleased: map['npuReleased'] == true,
+      renderComplete: map['renderComplete'] == true,
+      seekableMs: parseInt(map['seekableMs']),
+      waveformPeaks: (map['waveformPeaks'] is List)
+          ? (map['waveformPeaks'] as List)
+              .whereType<num>()
+              .map((v) => v.isFinite ? v.toDouble().clamp(0.0, 1.0) : 0.0)
+              .toList(growable: false)
+          : const [],
+      rollingSessionId: (map['rollingSessionId'] as String?)?.trim() ?? '',
+      rollingAccumulatedMs: parseInt(map['rollingAccumulatedMs']),
+      rollingSegmentIndex: parseInt(map['rollingSegmentIndex']),
+      hasRollingSnapshot:
+          map.containsKey('rollingSessionId') ||
+          map.containsKey('rollingAccumulatedMs') ||
+          map.containsKey('rollingSegmentIndex'),
+      reason: (map['reason'] as String?)?.trim(),
+      error: error,
+    );
+  }
+}
+
+/// Metadata for a track stored in the local 5-track LRU session ring cache.
+/// Never exposes internal absolute filesystem paths to UI layers.
+class MusicCachedTrack {
+  const MusicCachedTrack({
+    required this.id,
+    required this.title,
+    required this.presetId,
+    required this.seed,
+    this.bpm,
+    required this.caption,
+    required this.durationMs,
+    required this.sizeBytes,
+    required this.createdAtMs,
+    this.lyricId,
+  });
+
+  final String id;
+  final String title;
+  final String presetId;
+  final int seed;
+  final int? bpm;
+  final String caption;
+  final int durationMs;
+  final int sizeBytes;
+  final int createdAtMs;
+  final String? lyricId;
+
+  factory MusicCachedTrack.fromMap(Map<dynamic, dynamic> map) {
+    int parseInt(Object? raw) =>
+        raw is num && raw.isFinite ? (raw.toInt() < 0 ? 0 : raw.toInt()) : 0;
+    int? parseNullableInt(Object? raw) =>
+        raw is num && raw.isFinite ? raw.toInt() : null;
+    final rawLyricId = (map['lyricId'] as String?)?.trim();
+    return MusicCachedTrack(
+      id: (map['id'] as String?)?.trim() ?? '',
+      title: sanitizeFavoriteTitle((map['title'] as String?) ?? ''),
+      presetId: (map['presetId'] as String?)?.trim() ?? '',
+      seed: parseInt(map['seed']),
+      bpm: parseNullableInt(map['bpm']),
+      caption: (map['caption'] as String?)?.trim() ?? '',
+      durationMs: parseInt(map['durationMs']),
+      sizeBytes: parseInt(map['sizeBytes']),
+      createdAtMs: parseInt(map['createdAtMs']),
+      lyricId:
+          (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+    );
+  }
+}
+
+/// Persistent session resume snapshot returned by `musicGetSessionHistory`.
+class MusicSessionHistory {
+  const MusicSessionHistory({
+    this.lastTrackId,
+    this.lastPositionMs = 0,
+    this.tracks = const [],
+  });
+
+  final String? lastTrackId;
+  final int lastPositionMs;
+  final List<MusicCachedTrack> tracks;
+
+  MusicCachedTrack? get lastTrack {
+    final id = lastTrackId;
+    if (id == null || id.isEmpty) return null;
+    for (final t in tracks) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
+
+  MusicSessionHistory copyWith({
+    String? lastTrackId,
+    int? lastPositionMs,
+    List<MusicCachedTrack>? tracks,
+  }) {
+    return MusicSessionHistory(
+      lastTrackId: lastTrackId ?? this.lastTrackId,
+      lastPositionMs: lastPositionMs ?? this.lastPositionMs,
+      tracks: tracks ?? this.tracks,
+    );
+  }
+
+  factory MusicSessionHistory.fromMap(Map<dynamic, dynamic> map) {
+    final rawPos = map['lastPositionMs'];
+    final pos = rawPos is num && rawPos.isFinite
+        ? (rawPos.toInt() < 0 ? 0 : rawPos.toInt())
+        : 0;
+    final rawTracks = map['tracks'];
+    final tracks = rawTracks is List
+        ? rawTracks
+            .whereType<Map<dynamic, dynamic>>()
+            .map(MusicCachedTrack.fromMap)
+            .where((t) => t.id.isNotEmpty)
+            .toList(growable: false)
+        : const <MusicCachedTrack>[];
+    final rawLast = (map['lastTrackId'] as String?)?.trim();
+    return MusicSessionHistory(
+      lastTrackId: (rawLast != null && rawLast.isNotEmpty) ? rawLast : null,
+      lastPositionMs: pos,
+      tracks: tracks,
+    );
+  }
+}
+
+/// Metadata for a locally saved 48 kHz stereo WAV clip. Never exposes internal
+/// absolute filesystem paths to UI layers.
+class MusicFavorite {
+  const MusicFavorite({
+    required this.id,
+    required this.title,
+    required this.presetId,
+    required this.seed,
+    this.bpm,
+    required this.caption,
+    required this.durationMs,
+    required this.sizeBytes,
+    required this.createdAtMs,
+    this.lyricId,
+  });
+
+  final String id;
+  final String title;
+  final String presetId;
+  final int seed;
+  final int? bpm;
+  final String caption;
+  final int durationMs;
+  final int sizeBytes;
+  final int createdAtMs;
+
+  /// Optional originating [LyricDraft.id] linking `1 lyric → N songs`.
+  final String? lyricId;
+
+  factory MusicFavorite.fromMap(Map<dynamic, dynamic> map) {
+    int parseInt(Object? raw) {
+      if (raw is num && raw.isFinite) {
+        final v = raw.toInt();
+        return v < 0 ? 0 : v;
+      }
+      return 0;
+    }
+
+    int? parseNullableInt(Object? raw) {
+      if (raw is num && raw.isFinite) return raw.toInt();
+      return null;
+    }
+
+    final rawLyricId = (map['lyricId'] as String?)?.trim();
+    return MusicFavorite(
+      id: (map['id'] as String?)?.trim() ?? '',
+      title: (map['title'] as String?)?.trim() ?? '',
+      presetId: (map['presetId'] as String?)?.trim() ?? '',
+      seed: parseInt(map['seed']),
+      bpm: parseNullableInt(map['bpm']),
+      caption: (map['caption'] as String?)?.trim() ?? '',
+      durationMs: parseInt(map['durationMs']),
+      sizeBytes: parseInt(map['sizeBytes']),
+      createdAtMs: parseInt(map['createdAtMs']),
+      lyricId: (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+    );
+  }
+}
+
+/// Strips path separators, traversal sequences, and control chars so a
+/// favorite clip title can never leak a local filesystem path into the UI.
+String sanitizeFavoriteTitle(String raw) {
+  final cleaned = raw
+      .replaceAll(RegExp(r'[\x00-\x1f\x7f]+'), ' ')
+      .replaceAll('\\', ' ')
+      .trim();
+  if (cleaned.isEmpty) return '';
+  if (cleaned.contains('/')) {
+    return '';
+  }
+  if (cleaned.contains('..')) {
+    return cleaned.replaceAll('..', '').trim();
+  }
+  return cleaned;
+}

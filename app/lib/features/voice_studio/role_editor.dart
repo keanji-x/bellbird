@@ -12,7 +12,7 @@ import '../../core/design/morandi_palettes.dart';
 import 'inline_voice_recorder.dart';
 import 'role_menu.dart';
 import '../../core/design/sheet_container.dart';
-import '../tts_reading/voice_ribbon.dart';
+import '../../core/design/voice_ribbon.dart';
 import 'role_trim.dart';
 
 enum _AttachmentAction { retrim, rerecord, replaceFile, importAnchor }

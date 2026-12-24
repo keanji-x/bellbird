@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/capabilities/model_capabilities.dart';
 import '../../core/platform/voice_models.dart';
-import 'reading_setup.dart';
+import '../../core/platform/models/reading_setup.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/braun_play_button.dart';
 import '../../core/design/player_symbol.dart';

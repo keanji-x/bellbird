@@ -2,10 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import 'model_benchmark.dart';
+import '../../core/platform/models/model_benchmark.dart';
 import '../../core/capabilities/model_capabilities.dart';
 import '../models/model_catalog.dart';
-import '../models/model_guide_info.dart';
+import '../../core/platform/models/model_guide_info.dart';
 import '../models/model_identity.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/platform/tts_platform_channel.dart';

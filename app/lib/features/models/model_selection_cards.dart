@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'model_selection_controller.dart';
 import '../../core/l10n/app_strings.dart';
-import 'model_guide_info.dart';
+import '../../core/platform/models/model_guide_info.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/player_symbol.dart';

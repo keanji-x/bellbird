@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import '../../core/platform/voice_models.dart';
+import '../models/model_info_sheet.dart';
 import '../voice_studio/role_api.dart';
 import '../voice_studio/role_editor.dart';
 import '../voice_studio/role_menu.dart';
@@ -21,6 +22,7 @@ class TtsReadingFlowCoordinator {
     required this.isMounted,
     required this.getContext,
     required this.getLanguageController,
+    required this.onSwitchModel,
   });
 
   final HomePlaybackController controller;
@@ -29,6 +31,7 @@ class TtsReadingFlowCoordinator {
   final bool Function() isMounted;
   final BuildContext Function() getContext;
   final AppLanguageController Function() getLanguageController;
+  final Future<void> Function() onSwitchModel;
 
   bool _disposed = false;
   bool _managingRole = false;
@@ -206,5 +209,21 @@ class TtsReadingFlowCoordinator {
       languageController: getLanguageController(),
       onSelectPassage: controller.selectPassage,
     );
+  }
+
+  Future<void> openModelInfoSheet() async {
+    await controller.voiceLoad;
+    if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
+    final switchModel = await showModelInfoSheet(
+      context: getContext(),
+      palette: controller.currentVoice.palette,
+      voice: controller.currentVoice,
+      engineStatus: controller.engineStatus,
+      capabilities: controller.capabilities,
+      languageController: getLanguageController(),
+    );
+    if (switchModel == true && _alive) {
+      await onSwitchModel();
+    }
   }
 }

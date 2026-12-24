@@ -5,19 +5,30 @@ import 'package:material_ui/material_ui.dart';
 
 import 'model_selection_controller.dart';
 import '../../core/l10n/app_strings.dart';
-import '../diagnostics/model_benchmark.dart';
+import '../../core/platform/models/model_benchmark.dart';
 import '../../core/capabilities/model_capabilities.dart';
 import 'model_catalog.dart';
-import 'model_guide_info.dart';
+import '../../core/platform/models/model_guide_info.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
 import '../../core/design/morandi_palettes.dart';
 import 'model_selection_cards.dart';
 import '../../core/design/player_symbol.dart';
-import '../diagnostics/benchmark_page.dart';
 
 export 'model_selection_controller.dart'
     show resolveCatalogTargetForDevice;
+
+/// Callback injected by the shell to open the benchmark page without coupling
+/// `features/models/` directly to `features/diagnostics/`.
+typedef OpenBenchmarkCallback = Future<void> Function({
+  required String modelName,
+  required String modelSourceKey,
+  required EngineStatus engineStatus,
+  required DeviceModelGuideInfo guide,
+  ModelBenchmarkRecord? initialRecord,
+  String? initialTargetLocalFileStamp,
+  Future<void> Function()? onModelChanged,
+});
 
 /// v4 cardless functionalist model selection page.
 ///
@@ -39,6 +50,7 @@ class ModelSelectionPage extends StatefulWidget {
     this.onRecheck,
     this.onModelReady,
     this.onOpenSettings,
+    this.onOpenBenchmark,
   });
 
   final VoicePlatformBridge bridge;
@@ -51,6 +63,7 @@ class ModelSelectionPage extends StatefulWidget {
   final Future<void> Function()? onRecheck;
   final Future<void> Function()? onModelReady;
   final VoidCallback? onOpenSettings;
+  final OpenBenchmarkCallback? onOpenBenchmark;
 
   @override
   State<ModelSelectionPage> createState() => _ModelSelectionPageState();
@@ -231,24 +244,16 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     ModelBenchmarkRecord? initialRecord,
     String? initialTargetLocalFileStamp,
   }) async {
-    final langController = AppLanguageScope.maybeOf(context);
-    final page = BenchmarkPage(
-      bridge: widget.bridge,
-      palette: widget.palette,
+    final openBenchmark = widget.onOpenBenchmark;
+    if (openBenchmark == null) return;
+    await openBenchmark(
+      modelName: modelName,
+      modelSourceKey: modelSourceKey,
       engineStatus: _controller.engineStatus,
       guide: _controller.guide,
-      initialModelName: modelName,
-      initialModelSourceKey: modelSourceKey,
       initialRecord: initialRecord,
       initialTargetLocalFileStamp: initialTargetLocalFileStamp,
       onModelChanged: _controller.notifyEngineChanged,
-    );
-    await Navigator.of(context).push<ModelBenchmarkRecord?>(
-      MaterialPageRoute(
-        builder: (_) => langController == null
-            ? page
-            : AppLanguageScope(controller: langController, child: page),
-      ),
     );
     if (!mounted) return;
     await Future.wait([
@@ -551,12 +556,16 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           isMusic: activeIsMusic,
           pal: pal,
           onTap: null,
-          benchmarkActionLabel: _benchmarkActionLabel(bench, s),
-          onBenchmarkTap: () => _openBenchmark(
-            modelName: activeName,
-            modelSourceKey: c.engineStatus.modelSourceKey,
-            initialRecord: bench,
-          ),
+          benchmarkActionLabel: widget.onOpenBenchmark == null
+              ? null
+              : _benchmarkActionLabel(bench, s),
+          onBenchmarkTap: widget.onOpenBenchmark == null
+              ? null
+              : () => _openBenchmark(
+                  modelName: activeName,
+                  modelSourceKey: c.engineStatus.modelSourceKey,
+                  initialRecord: bench,
+                ),
         ),
       );
       rows.add(Divider(height: 1, thickness: 0.8, color: hairline));
@@ -594,10 +603,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           onTap: item.compatible
               ? () => _selectInstalledModel(item.fileName)
               : null,
-          benchmarkActionLabel: item.compatible
+          benchmarkActionLabel:
+              (item.compatible && widget.onOpenBenchmark != null)
               ? _benchmarkActionLabel(bench, s)
               : null,
-          onBenchmarkTap: item.compatible
+          onBenchmarkTap: (item.compatible && widget.onOpenBenchmark != null)
               ? () => _openBenchmark(
                     modelName: item.effectiveModelName,
                     modelSourceKey: benchSourceKey,

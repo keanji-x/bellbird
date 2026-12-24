@@ -2,57 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/capabilities/model_capabilities.dart';
-import 'model_catalog.dart';
-import 'model_identity.dart';
+import 'model_display_label.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/player_symbol.dart';
 import '../../core/design/sheet_container.dart';
 
-String _catalogDisplayName(ModelCatalogEntry entry, AppStrings s) =>
-    entry.isComingSoonMusicPlaceholder ? s.modelCapMusicGen : entry.name;
-
-/// Returns a privacy-safe display label for the active model.
-///
-/// Official packs resolve against [ModelCatalog.active] for friendly display
-/// names. User-imported filenames (`private_files`, `external_files`, or
-/// unknown sources) are never surfaced because they may contain personal
-/// information.
-String safeModelDisplayLabel(EngineStatus status, AppStrings s) {
-  final source = status.modelSourceKey.trim();
-  if (isBbpackSourceKey(source)) {
-    final packId = parseBbpackPackId(source, strict: true);
-    if (packId != null) {
-      for (final entry in ModelCatalog.active.models) {
-        if (matchesCatalogEntryIdOrTarget(
-          candidateId: packId,
-          entryId: entry.id,
-          targetFileNames: entry.targets.values.map((t) => t.fileName),
-        )) {
-          return _catalogDisplayName(entry, s);
-        }
-      }
-      return packId;
-    }
-    return s.modelInfoLocalModelFallback;
-  }
-  if (source == localApkSourceKey) {
-    final stem = officialBundledModelStem(status.modelName);
-    if (stem != null) {
-      for (final entry in ModelCatalog.active.models) {
-        if (matchesCatalogEntryIdOrTarget(
-          candidateId: stem,
-          entryId: entry.id,
-        )) {
-          return _catalogDisplayName(entry, s);
-        }
-      }
-      return stem;
-    }
-    return s.modelInfoLocalModelFallback;
-  }
-  return s.modelInfoLocalModelFallback;
-}
+export 'model_display_label.dart' show safeModelDisplayLabel;
 
 /// Shows a restrained Morandi summary sheet for single-voice read-only or
 /// non-TTS models. Returns `true` when the user asks to switch models.

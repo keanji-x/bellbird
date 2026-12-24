@@ -8,10 +8,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:bellbird/core/l10n/app_strings.dart';
-import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
-import 'package:bellbird/features/diagnostics/model_benchmark.dart';
-import 'package:bellbird/features/models/model_guide_info.dart';
-import 'package:bellbird/features/tts_reading/reading_setup.dart';
+import 'package:bellbird/core/platform/models/diagnostic_snapshot.dart';
+import 'package:bellbird/core/platform/models/model_benchmark.dart';
+import 'package:bellbird/core/platform/models/model_guide_info.dart';
+import 'package:bellbird/core/platform/models/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
@@ -1062,6 +1062,15 @@ void main() {
               guide: guide,
               engineStatus: mingActiveStatus,
               onboarding: false,
+              onOpenBenchmark: ({
+                required modelName,
+                required modelSourceKey,
+                required engineStatus,
+                required guide,
+                initialRecord,
+                initialTargetLocalFileStamp,
+                onModelChanged,
+              }) async {},
             ),
           ),
         ),

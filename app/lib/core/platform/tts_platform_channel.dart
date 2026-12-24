@@ -2,11 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
-import '../../features/diagnostics/diagnostic_snapshot.dart';
-import '../../features/diagnostics/model_benchmark.dart';
-import '../../features/infinity_fm/player/music_radio_models.dart';
-import '../../features/models/model_guide_info.dart';
-import '../../features/tts_reading/reading_setup.dart';
+import 'models/diagnostic_snapshot.dart';
+import 'models/model_benchmark.dart';
+import 'models/music_platform_models.dart';
+import 'models/model_guide_info.dart';
+import 'models/reading_setup.dart';
 import 'bellbird_channels.dart';
 import 'diagnostics_bridge_api.dart';
 import 'engine_bridge_api.dart';

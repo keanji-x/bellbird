@@ -8,7 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/features/tts_reading/reading_window.dart';
 import 'package:bellbird/main.dart';
-import 'package:bellbird/features/tts_reading/reading_setup.dart';
+import 'package:bellbird/core/platform/models/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/features/voice_studio/role_api.dart';
