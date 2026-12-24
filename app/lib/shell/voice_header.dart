@@ -4,7 +4,6 @@ import 'package:material_ui/material_ui.dart';
 import '../core/l10n/app_strings.dart';
 import '../core/platform/voice_models.dart';
 import '../core/design/morandi_palettes.dart';
-import '../core/design/braun_speaker_grille.dart';
 import '../core/design/player_symbol.dart';
 
 class VoiceHeader extends StatelessWidget {
@@ -88,28 +87,11 @@ class VoiceHeader extends StatelessWidget {
     final hasAnyAction = showFavorite || showShare || showCreate || showSettings;
     final height = compact ? 108.0 : 128.0;
     final bottomInset = compact ? 12.0 : 16.0;
-    final settingsTop = height - bottomInset - actionWidth;
     return SizedBox(
       height: height,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (!isMusic)
-            RepaintBoundary(
-              child: BraunTopSpeakerGrille(
-                palette: palette,
-                isPlaying: playing,
-                amplitude: amplitude,
-                controlBounds: hasAnyAction
-                    ? Rect.fromLTRB(
-                        rightInset + 12,
-                        settingsTop,
-                        trailingWidth,
-                        settingsTop + actionWidth,
-                      )
-                    : null,
-              ),
-            ),
           Positioned(
             left: leftInset,
             right: rightInset,
@@ -239,7 +221,6 @@ class VoiceHeader extends StatelessWidget {
         modalitySymbol ??
         (isMusic ? PlayerSymbol.music : PlayerSymbol.broadcast);
     final eyebrowStyle = TextStyle(
-      fontFamily: 'monospace',
       fontFeatures: const [FontFeature.tabularFigures()],
       fontSize: 11.5,
       fontWeight: FontWeight.w500,

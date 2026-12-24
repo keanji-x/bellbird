@@ -1244,6 +1244,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioLibraryTooltip => '收藏与电台';
 
   @override
+  String get radioTunePromptLabel => '声音描述';
+
+  @override
   String get radioTunePromptHint => '留空沿用当前频道精选提示词';
 
   @override
@@ -1307,6 +1310,12 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioStationEditTitle => '编辑电台';
+
+  @override
+  String get radioStationEditAction => '编辑';
+
+  @override
+  String get radioStationActiveTag => '当前';
 
   @override
   String get radioStationCommitAction => '刻录';

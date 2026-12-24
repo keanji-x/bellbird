@@ -9,26 +9,14 @@ import '../../core/l10n/app_strings.dart';
 import '../../core/platform/models/model_benchmark.dart';
 import 'benchmark_controller.dart';
 
-/// Shared verdict colors used across `BenchmarkPage` and benchmark widgets.
-const Color benchmarkSmoothColor = Color(0xFFB4E4C9);
-const Color benchmarkMarginalColor = Color(0xFFF0D1A0);
-const Color benchmarkSlowColor = Color(0xFFF3B6A5);
-
-/// Polarity-aware verdict color preserving strong contrast on light shells.
-Color benchmarkTierColorForPalette(BenchmarkTier tier, MorandiPalette pal) {
-  if (pal.isLight) {
-    return switch (tier) {
-      BenchmarkTier.smooth => const Color(0xFF146B43),
-      BenchmarkTier.marginal => const Color(0xFF8C5300),
-      BenchmarkTier.slow => const Color(0xFFA62F24),
+/// Semantic verdict color sourced from [MorandiPalette] status tokens so
+/// every dark and light shell clears WCAG AA contrast.
+Color benchmarkTierColorForPalette(BenchmarkTier tier, MorandiPalette pal) =>
+    switch (tier) {
+      BenchmarkTier.smooth => pal.success,
+      BenchmarkTier.marginal => pal.warning,
+      BenchmarkTier.slow => pal.danger,
     };
-  }
-  return switch (tier) {
-    BenchmarkTier.smooth => benchmarkSmoothColor,
-    BenchmarkTier.marginal => benchmarkMarginalColor,
-    BenchmarkTier.slow => benchmarkSlowColor,
-  };
-}
 
 /// Compact hairline model selector row displaying model name and modality icon.
 class BenchmarkModelPill extends StatelessWidget {
@@ -195,7 +183,6 @@ class BenchmarkRtfRuler extends StatelessWidget {
           value: normalized,
           divisions: 30,
           height: 42,
-          labels: [smoothLabel, marginalLabel, slowLabel],
           activeLabelIndex: activeIdx,
           semanticLabel: 'RTF ${rtf.toStringAsFixed(3)}',
         ),
@@ -209,58 +196,233 @@ class BenchmarkRtfRuler extends StatelessWidget {
               0.0,
               double.infinity,
             );
-            const labelBoxW = 36.0;
-            double leftFor(double val) {
-              final cx = _scaleSideInset + span * (val / _maxScale);
-              return (cx - labelBoxW / 2).clamp(
-                0.0,
-                (width - labelBoxW).clamp(0.0, double.infinity),
-              );
+            final scaler = MediaQuery.textScalerOf(context);
+            final direction = Directionality.of(context);
+            final tickLabels = [
+              '0',
+              threshold.toStringAsFixed(1),
+              '1.0',
+              '1.5+',
+            ];
+            final tickKeys = const [
+              Key('benchmark_tick_0'),
+              Key('benchmark_tick_threshold'),
+              Key('benchmark_tick_1_0'),
+              Key('benchmark_tick_1_5'),
+            ];
+            final tickWidths = <double>[];
+            var tickRowHeight = 16.0;
+            for (final lbl in tickLabels) {
+              final tp = TextPainter(
+                text: TextSpan(text: lbl, style: tickStyle),
+                textDirection: direction,
+                textScaler: scaler,
+                maxLines: 1,
+              )..layout();
+              tickWidths.add(tp.width);
+              if (tp.height > tickRowHeight) tickRowHeight = tp.height;
+              tp.dispose();
             }
 
-            return SizedBox(
-              height: 16,
-              child: Stack(
-                children: [
-                  Positioned(
-                    left: _scaleSideInset,
-                    child: Text(
-                      '0',
-                      key: const Key('benchmark_tick_0'),
-                      style: tickStyle,
-                    ),
+            const minTickGap = 4.0;
+            final minX = _scaleSideInset;
+            final maxX = (width - _scaleSideInset).clamp(minX, double.infinity);
+            final avail = (maxX - minX).clamp(0.0, double.infinity);
+            final maxTickTotal = (avail - 3 * minTickGap).clamp(
+              0.0,
+              double.infinity,
+            );
+            final totalTickW = tickWidths.fold<double>(0.0, (a, b) => a + b);
+            late final List<double> tickSlotW;
+            late final List<double> tickLefts;
+            if (totalTickW > maxTickTotal && totalTickW > 0) {
+              final scale = maxTickTotal / totalTickW;
+              tickSlotW = [for (final w in tickWidths) w * scale];
+              tickLefts = List<double>.filled(4, minX);
+              for (var i = 1; i < 4; i++) {
+                tickLefts[i] =
+                    tickLefts[i - 1] + tickSlotW[i - 1] + minTickGap;
+              }
+            } else {
+              tickSlotW = List<double>.of(tickWidths);
+              tickLefts = [
+                minX,
+                _scaleSideInset +
+                    span * (threshold / _maxScale) -
+                    tickSlotW[1] * 0.5,
+                _scaleSideInset + span * (1.0 / _maxScale) - tickSlotW[2] * 0.5,
+                maxX - tickSlotW[3],
+              ];
+              // Forward pass guarantees left-to-right non-overlap.
+              for (var i = 1; i < 4; i++) {
+                final minStart = tickLefts[i - 1] + tickSlotW[i - 1] + minTickGap;
+                if (tickLefts[i] < minStart) tickLefts[i] = minStart;
+              }
+              // Backward pass clamps right edge and pulls left without overlapping.
+              if (tickLefts[3] + tickSlotW[3] > maxX) {
+                tickLefts[3] = maxX - tickSlotW[3];
+              }
+              for (var i = 2; i >= 0; i--) {
+                final maxEnd = tickLefts[i + 1] - minTickGap;
+                if (tickLefts[i] + tickSlotW[i] > maxEnd) {
+                  tickLefts[i] = (maxEnd - tickSlotW[i]).clamp(
+                    minX,
+                    double.infinity,
+                  );
+                }
+              }
+            }
+
+            final zoneLabels = [smoothLabel, marginalLabel, slowLabel];
+            final zoneCenters = [
+              _scaleSideInset + span * ((threshold * 0.5) / _maxScale),
+              _scaleSideInset +
+                  span * (((threshold + 1.0) * 0.5) / _maxScale),
+              _scaleSideInset + span * (((1.0 + _maxScale) * 0.5) / _maxScale),
+            ];
+            final widths = <double>[];
+            for (var i = 0; i < 3; i++) {
+              final style = TextStyle(
+                fontSize: 10.5,
+                fontWeight: activeIdx == i ? FontWeight.w600 : FontWeight.w400,
+                letterSpacing: 0.2,
+              );
+              final tp = TextPainter(
+                text: TextSpan(text: zoneLabels[i], style: style),
+                textDirection: direction,
+                textScaler: scaler,
+                maxLines: 1,
+              )..layout();
+              widths.add(tp.width);
+              tp.dispose();
+            }
+            const minGap = 6.0;
+            final maxLabelTotal = (avail - 2 * minGap).clamp(
+              0.0,
+              double.infinity,
+            );
+            final totalW = widths[0] + widths[1] + widths[2];
+            late final List<double> slotW;
+            late final List<double> lefts;
+
+            if (totalW > maxLabelTotal && totalW > 0) {
+              // Guaranteed non-overlapping proportional slots when natural text
+              // widths exceed the track (e.g., 320dp @ 1.35x EN/ES/TH).
+              final scale = maxLabelTotal / totalW;
+              slotW = [for (var i = 0; i < 3; i++) widths[i] * scale];
+              lefts = [
+                minX,
+                minX + slotW[0] + minGap,
+                minX + slotW[0] + minGap + slotW[1] + minGap,
+              ];
+            } else {
+              slotW = List<double>.of(widths);
+              lefts = [
+                for (var i = 0; i < 3; i++) zoneCenters[i] - slotW[i] * 0.5,
+              ];
+              // Clamp outer edges inside the ruler bounds first.
+              if (lefts[0] < minX) lefts[0] = minX;
+              if (lefts[2] + slotW[2] > maxX) lefts[2] = maxX - slotW[2];
+              // Resolve left collision (smooth vs marginal).
+              if (lefts[1] < lefts[0] + slotW[0] + minGap) {
+                final overlap = lefts[0] + slotW[0] + minGap - lefts[1];
+                final pullLeft = (lefts[0] - minX).clamp(0.0, overlap);
+                lefts[0] -= pullLeft;
+                lefts[1] += overlap - pullLeft;
+              }
+              // Resolve right collision (marginal vs slow), pulling left slack if needed.
+              if (lefts[1] + slotW[1] + minGap > lefts[2]) {
+                final overlap = lefts[1] + slotW[1] + minGap - lefts[2];
+                final pushRight = (maxX - (lefts[2] + slotW[2])).clamp(
+                  0.0,
+                  overlap,
+                );
+                lefts[2] += pushRight;
+                final rem = overlap - pushRight;
+                lefts[1] -= rem;
+                if (lefts[0] + slotW[0] + minGap > lefts[1]) {
+                  lefts[0] = (lefts[1] - minGap - slotW[0]).clamp(
+                    minX,
+                    double.infinity,
+                  );
+                  if (lefts[1] < lefts[0] + slotW[0] + minGap) {
+                    lefts[1] = lefts[0] + slotW[0] + minGap;
+                  }
+                }
+              }
+            }
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  height: tickRowHeight,
+                  child: Stack(
+                    children: [
+                      for (var i = 0; i < 4; i++)
+                        Positioned(
+                          left: tickLefts[i],
+                          width: tickSlotW[i],
+                          child: Align(
+                            alignment: i == 0
+                                ? Alignment.centerLeft
+                                : i == 3
+                                ? Alignment.centerRight
+                                : Alignment.center,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                tickLabels[i],
+                                key: tickKeys[i],
+                                maxLines: 1,
+                                softWrap: false,
+                                style: tickStyle,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                  Positioned(
-                    left: leftFor(threshold),
-                    width: labelBoxW,
-                    child: Text(
-                      threshold.toStringAsFixed(1),
-                      key: const Key('benchmark_tick_threshold'),
-                      textAlign: TextAlign.center,
-                      style: tickStyle,
-                    ),
+                ),
+                const SizedBox(height: 4),
+                SizedBox(
+                  height: 18,
+                  child: Stack(
+                    children: [
+                      for (var i = 0; i < 3; i++)
+                        Positioned(
+                          left: lefts[i],
+                          width: slotW[i],
+                          child: Align(
+                            alignment: i == 0
+                                ? Alignment.centerLeft
+                                : i == 2
+                                ? Alignment.centerRight
+                                : Alignment.center,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                zoneLabels[i],
+                                maxLines: 1,
+                                softWrap: false,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: activeIdx == i
+                                      ? FontWeight.w600
+                                      : FontWeight.w400,
+                                  letterSpacing: 0.2,
+                                  color: activeIdx == i
+                                      ? pal.ink.withValues(alpha: 0.92)
+                                      : pal.iconMuted,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                  Positioned(
-                    left: leftFor(1.0),
-                    width: labelBoxW,
-                    child: Text(
-                      '1.0',
-                      key: const Key('benchmark_tick_1_0'),
-                      textAlign: TextAlign.center,
-                      style: tickStyle,
-                    ),
-                  ),
-                  Positioned(
-                    right: _scaleSideInset,
-                    child: Text(
-                      '1.5+',
-                      key: const Key('benchmark_tick_1_5'),
-                      textAlign: TextAlign.right,
-                      style: tickStyle,
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             );
           },
         ),

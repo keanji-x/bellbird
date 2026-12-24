@@ -222,9 +222,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
     final s = AppStrings.of(context);
     final p = widget.palette;
     final length = clip.durationMs;
-    final errorColor = p.isLight
-        ? const Color(0xFF93241E)
-        : const Color(0xFFFFC4AC);
+    final errorColor = p.danger;
     final overlayBrightness = p.isLight ? Brightness.dark : Brightness.light;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(

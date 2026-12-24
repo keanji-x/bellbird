@@ -41,6 +41,7 @@ void _drawAxisLabels(
   double Function(int) norm,
   double y,
   Color labelColor,
+  String? fontFamily,
 ) {
   for (final v in labels) {
     final tp = TextPainter(
@@ -49,6 +50,7 @@ void _drawAxisLabels(
         style: TextStyle(
           color: labelColor,
           fontSize: 10.0,
+          fontFamily: fontFamily,
           fontFeatures: kTabularNums,
         ),
       ),
@@ -183,6 +185,7 @@ class BraunFmRuler extends StatelessWidget {
                   stations: stations,
                   activeStationId: activeStationId,
                   occupied: occupiedFrequencies,
+                  fontFamily: DefaultTextStyle.of(context).style.fontFamily,
                 ),
               ),
             ),
@@ -200,6 +203,7 @@ class _FmRulerPainter extends CustomPainter {
     required this.stations,
     required this.activeStationId,
     required this.occupied,
+    this.fontFamily,
   });
 
   final MorandiPalette palette;
@@ -207,6 +211,7 @@ class _FmRulerPainter extends CustomPainter {
   final List<FmStation> stations;
   final String? activeStationId;
   final List<double>? occupied;
+  final String? fontFamily;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -278,6 +283,7 @@ class _FmRulerPainter extends CustomPainter {
       (v) => BraunFmRuler._norm(v.toDouble()),
       32,
       palette.iconMuted,
+      fontFamily,
     );
   }
 
@@ -287,7 +293,8 @@ class _FmRulerPainter extends CustomPainter {
       old.cursorNorm != cursorNorm ||
       old.activeStationId != activeStationId ||
       old.stations != stations ||
-      old.occupied != occupied;
+      old.occupied != occupied ||
+      old.fontFamily != fontFamily;
 }
 
 /// Linear etched tempo ruler (`60 — 160 BPM`).
@@ -340,7 +347,11 @@ class BraunBpmRuler extends StatelessWidget {
             height: 44,
             child: RepaintBoundary(
               child: CustomPaint(
-                painter: _BpmRulerPainter(palette: palette, norm: norm),
+                painter: _BpmRulerPainter(
+                  palette: palette,
+                  norm: norm,
+                  fontFamily: DefaultTextStyle.of(context).style.fontFamily,
+                ),
               ),
             ),
           ),
@@ -351,9 +362,14 @@ class BraunBpmRuler extends StatelessWidget {
 }
 
 class _BpmRulerPainter extends CustomPainter {
-  const _BpmRulerPainter({required this.palette, required this.norm});
+  const _BpmRulerPainter({
+    required this.palette,
+    required this.norm,
+    this.fontFamily,
+  });
   final MorandiPalette palette;
   final double norm;
+  final String? fontFamily;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -388,12 +404,15 @@ class _BpmRulerPainter extends CustomPainter {
           (BraunBpmRuler.maxBpm - BraunBpmRuler.minBpm),
       29,
       palette.iconMuted,
+      fontFamily,
     );
   }
 
   @override
   bool shouldRepaint(_BpmRulerPainter old) =>
-      old.palette != palette || old.norm != norm;
+      old.palette != palette ||
+      old.norm != norm ||
+      old.fontFamily != fontFamily;
 }
 
 /// 8-dot OKLCH chassis palette selector adapted to [MorandiPalette] polarity.
@@ -412,39 +431,58 @@ class BraunPaletteDots extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final palettes = MorandiPalette.allPalettes;
-    return Wrap(
-      spacing: 6,
-      runSpacing: 4,
+    const columns = 4;
+    final rowCount = (palettes.length + columns - 1) ~/ columns;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        for (var i = 0; i < palettes.length; i++)
-          InkWell(
-            key: Key('station_palette_dot_$i'),
-            onTap: () {
-              HapticFeedback.selectionClick();
-              onSelect(i);
-            },
-            borderRadius: BorderRadius.circular(999),
-            child: SizedBox(
-              width: 44,
-              height: 44,
-              child: Center(
-                child: Container(
-                  width: 30,
-                  height: 30,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: palettes[i].surfaceTop,
-                    border: Border.all(
-                      color: i == selectedIndex
-                          ? palette.ink
-                          : palette.hairline,
-                      width: i == selectedIndex ? 1.8 : 0.8,
-                    ),
-                  ),
+        for (var row = 0; row < rowCount; row++) ...[
+          if (row > 0) const SizedBox(height: 4),
+          Row(
+            children: [
+              for (var col = 0; col < columns; col++)
+                Expanded(
+                  child: () {
+                    final i = row * columns + col;
+                    if (i >= palettes.length) {
+                      return const SizedBox(height: 44);
+                    }
+                    final selected = i == selectedIndex;
+                    return Center(
+                      child: InkWell(
+                        key: Key('station_palette_dot_$i'),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          onSelect(i);
+                        },
+                        borderRadius: BorderRadius.circular(999),
+                        child: SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Center(
+                            child: Container(
+                              width: 30,
+                              height: 30,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                color: palettes[i].surfaceTop,
+                                border: Border.all(
+                                  color: selected
+                                      ? palette.ink
+                                      : palette.hairline,
+                                  width: selected ? 1.8 : 0.8,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }(),
                 ),
-              ),
-            ),
+            ],
           ),
+        ],
       ],
     );
   }

@@ -4,7 +4,6 @@ import 'package:bellbird/core/design/braun_linear_scale.dart';
 import 'package:bellbird/core/design/braun_primitives.dart';
 import 'package:bellbird/core/design/braun_script_stage.dart';
 import 'package:bellbird/core/design/braun_signal_triad.dart';
-import 'package:bellbird/core/design/braun_speaker_grille.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/player_symbol.dart';
 import 'package:bellbird/core/design/sheet_container.dart';
@@ -125,7 +124,7 @@ void main() {
         ),
       );
 
-      expect(find.byType(BraunTopSpeakerGrille), findsNothing);
+      expect(find.byType(VoiceHeader), findsOneWidget);
       expect(find.text('ACE-Step'), findsOneWidget);
       expect(find.textContaining('FM 88.4'), findsOneWidget);
       expect(find.text('深夜钢琴'), findsOneWidget);

@@ -519,8 +519,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               key: const Key('system_settings_btn'),
               tooltip: s.systemSettingsTooltip,
               onPressed: widget.onOpenSettings,
-              icon: Icon(
-                Icons.tune_rounded,
+              icon: PlayerIcon(
+                PlayerSymbol.settings,
                 color: pal.inkSecondary,
                 size: 20,
               ),

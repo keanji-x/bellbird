@@ -139,6 +139,9 @@ void main() {
           _expectColorClose(actual.shadowColor, derived.shadowColor, reason: '$key.shadowColor');
           _expectColorClose(actual.seamDark, derived.seamDark, reason: '$key.seamDark');
           _expectColorClose(actual.seamLight, derived.seamLight, reason: '$key.seamLight');
+          _expectColorClose(actual.danger, derived.danger, reason: '$key.danger');
+          _expectColorClose(actual.warning, derived.warning, reason: '$key.warning');
+          _expectColorClose(actual.success, derived.success, reason: '$key.success');
         }
 
         // Index 3 is the sole classic Braun T3 light aluminum oatKhaki.
@@ -171,6 +174,31 @@ void main() {
               _contrastRatio(pal.inkSecondary, stop),
               greaterThanOrEqualTo(4.5),
               reason: '${pal.key} inkSecondary over editorGradient stop $stop',
+            );
+          }
+
+          // Semantic status tokens (danger / warning / success) clear WCAG AA
+          // on every surface stop and sheet background across all 8 palettes.
+          for (final bg in [
+            pal.surfaceTop,
+            pal.surfaceMid,
+            pal.surfaceBottom,
+            pal.sheetBackground,
+          ]) {
+            expect(
+              _contrastRatio(pal.danger, bg),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} danger over $bg',
+            );
+            expect(
+              _contrastRatio(pal.warning, bg),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} warning over $bg',
+            );
+            expect(
+              _contrastRatio(pal.success, bg),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} success over $bg',
             );
           }
 

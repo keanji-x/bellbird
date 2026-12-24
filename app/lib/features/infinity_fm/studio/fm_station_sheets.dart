@@ -115,9 +115,10 @@ class _BandStationRow extends StatelessWidget {
                     '$freqPrefix ${station.formattedFrequency} · ${station.displayName(s)}',
                 subtitle:
                     '${station.bpm} BPM · ${station.isBuiltIn ? s.radioStationBuiltinTag : s.radioStationCustomTag}',
-                trailingText: active ? s.modelActiveTag : null,
+                trailingText: active ? s.radioStationActiveTag : null,
                 isActiveState: active,
                 showBottomBorder: false,
+                titleMaxLines: 1,
                 contentPadding: const EdgeInsets.symmetric(vertical: 8),
                 onTap: onTap,
               ),
@@ -131,9 +132,11 @@ class _BandStationRow extends StatelessWidget {
               constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
               child: Center(
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  padding: const EdgeInsets.only(left: 4, right: 2),
                   child: Text(
-                    '${s.roleActionEdit} ›',
+                    '${s.radioStationEditAction} ›',
+                    maxLines: 1,
+                    softWrap: false,
                     style: TextStyle(
                       color: palette.iconMuted,
                       fontSize: 12.5,

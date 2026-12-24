@@ -196,101 +196,72 @@ class _VoiceSheetRow extends StatelessWidget {
           bottom: BorderSide(color: palette.hairline, width: 0.8),
         ),
       ),
-      child: Stack(
-        children: [
-          if (selected)
-            Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              child: ExcludeSemantics(
-                child: Center(
-                  child: Container(
-                    key: ValueKey('voice_active_bar_${voice.voiceId}'),
-                    width: 2.5,
-                    height: 20,
-                    decoration: BoxDecoration(
-                      color: palette.accent,
-                      borderRadius: BorderRadius.circular(2),
-                    ),
+      child: onManage == null
+          ? Semantics(
+              selected: selected,
+              button: true,
+              hint: hint,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: onTap,
+                  splashColor: palette.ink.withValues(alpha: 0.08),
+                  highlightColor: palette.ink.withValues(alpha: 0.05),
+                  child: Row(
+                    children: [
+                      Expanded(child: leadingAndTitle),
+                      stateGlyph,
+                    ],
                   ),
                 ),
               ),
-            ),
-          onManage == null
-              ? Semantics(
-                  selected: selected,
-                  button: true,
-                  hint: hint,
-                  child: Material(
-                    color: Colors.transparent,
-                    child: InkWell(
-                      onTap: onTap,
-                      splashColor: palette.ink.withValues(alpha: 0.08),
-                      highlightColor: palette.ink.withValues(alpha: 0.05),
-                      child: Padding(
-                        padding: EdgeInsets.only(left: selected ? 10 : 0),
-                        child: Row(
-                          children: [
-                            Expanded(child: leadingAndTitle),
-                            stateGlyph,
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                )
-              : Row(
-                  children: [
-                    Expanded(
-                      child: Semantics(
-                        selected: selected,
-                        button: true,
-                        hint: hint,
-                        child: Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            onTap: onTap,
-                            splashColor: palette.ink.withValues(alpha: 0.08),
-                            highlightColor: palette.ink.withValues(alpha: 0.05),
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 56),
-                              child: Padding(
-                                padding: EdgeInsets.only(
-                                  left: selected ? 10 : 0,
-                                  right: 4,
-                                ),
-                                child: leadingAndTitle,
-                              ),
-                            ),
+            )
+          : Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    selected: selected,
+                    button: true,
+                    hint: hint,
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: onTap,
+                        splashColor: palette.ink.withValues(alpha: 0.08),
+                        highlightColor: palette.ink.withValues(alpha: 0.05),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 56),
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: leadingAndTitle,
                           ),
                         ),
                       ),
                     ),
-                    IconButton(
-                      key: ValueKey('manage_${voice.voiceId}'),
-                      tooltip: s.manageRoleTooltip(title),
-                      onPressed: onManage,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(
-                        width: 48,
-                        height: 56,
-                      ),
-                      icon: _MoreDotsIcon(
-                        color: palette.iconMuted,
-                        size: 18,
-                      ),
-                    ),
-                    ExcludeSemantics(
-                      child: InkWell(
-                        onTap: onTap,
-                        child: stateGlyph,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-        ],
-      ),
+                IconButton(
+                  key: ValueKey('manage_${voice.voiceId}'),
+                  tooltip: s.manageRoleTooltip(title),
+                  onPressed: onManage,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 48,
+                    height: 56,
+                  ),
+                  icon: _MoreDotsIcon(
+                    color: palette.iconMuted,
+                    size: 18,
+                  ),
+                ),
+                ExcludeSemantics(
+                  child: InkWell(
+                    onTap: onTap,
+                    child: stateGlyph,
+                  ),
+                ),
+              ],
+            ),
     );
   }
 }

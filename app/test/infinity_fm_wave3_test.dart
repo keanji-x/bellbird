@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:bellbird/core/design/braun_play_button.dart';
-import 'package:bellbird/core/design/braun_speaker_grille.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_localizations.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
@@ -1210,44 +1209,27 @@ void main() {
         );
       }
 
-      // Music mode VoiceHeader never mounts BraunTopSpeakerGrille; TTS keeps static grille.
-      await tester.pumpWidget(
-        _wrap(
-          child: VoiceHeader(
-            palette: MorandiPalette.slateMist,
-            voice: VoiceItem.placeholder,
-            htpActive: true,
-            compact: false,
-            playing: true,
-            amplitude: 0.8,
-            isMusic: true,
-            onSelect: null,
-            onSettings: () {},
+      // Both Music and TTS VoiceHeader share the clean anodized chassis with zero scheduled frames.
+      for (final isMusic in [true, false]) {
+        await tester.pumpWidget(
+          _wrap(
+            child: VoiceHeader(
+              palette: MorandiPalette.slateMist,
+              voice: VoiceItem.placeholder,
+              htpActive: true,
+              compact: false,
+              playing: true,
+              amplitude: 0.8,
+              isMusic: isMusic,
+              onSelect: null,
+              onSettings: () {},
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byType(BraunTopSpeakerGrille), findsNothing);
-      expect(tester.binding.hasScheduledFrame, isFalse);
-
-      await tester.pumpWidget(
-        _wrap(
-          child: VoiceHeader(
-            palette: MorandiPalette.slateMist,
-            voice: VoiceItem.placeholder,
-            htpActive: true,
-            compact: false,
-            playing: true,
-            amplitude: 0.8,
-            isMusic: false,
-            onSelect: null,
-            onSettings: () {},
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byType(BraunTopSpeakerGrille), findsOneWidget);
-      expect(tester.binding.hasScheduledFrame, isFalse);
+        );
+        await tester.pumpAndSettle();
+        expect(find.byType(VoiceHeader), findsOneWidget);
+        expect(tester.binding.hasScheduledFrame, isFalse);
+      }
     });
 
     testWidgets('disables scrubbing while generating even if seekableMs > 0', (tester) async {
@@ -1361,27 +1343,17 @@ void main() {
           child: StatefulBuilder(
             builder: (ctx, setState) {
               updateHost = setState;
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  BraunTopSpeakerGrille(
-                    palette: MorandiPalette.slateMist,
-                    isPlaying: true,
-                    amplitude: amp,
-                  ),
-                  BraunDotMatrixWave(
-                    palette: MorandiPalette.slateMist,
-                    state: MusicPlaybackState.paused,
-                    progress: prog,
-                    bufferedProgress: 0.9,
-                    amplitude: amp,
-                    peaks: List.filled(48, 0.6),
-                    seekableMs: 28000,
-                    durationMs: 28000,
-                    onScrubPreviewMs: (_) => previewCount++,
-                    onSeekMs: (_) {},
-                  ),
-                ],
+              return BraunDotMatrixWave(
+                palette: MorandiPalette.slateMist,
+                state: MusicPlaybackState.paused,
+                progress: prog,
+                bufferedProgress: 0.9,
+                amplitude: amp,
+                peaks: List.filled(48, 0.6),
+                seekableMs: 28000,
+                durationMs: 28000,
+                onScrubPreviewMs: (_) => previewCount++,
+                onSeekMs: (_) {},
               );
             },
           ),
@@ -1397,22 +1369,12 @@ void main() {
             ),
           )
           .painter!;
-      CustomPainter grillePainter() => tester
-          .widget<CustomPaint>(
-            find.descendant(
-              of: find.byType(BraunTopSpeakerGrille),
-              matching: find.byType(CustomPaint),
-            ),
-          )
-          .painter!;
 
       final waveBefore = wavePainter();
-      final grilleBefore = grillePainter();
       // Amplitude jitter + fresh equal-content peaks list -> zero repaint.
       updateHost(() => amp = 0.95);
       await tester.pump();
       expect(wavePainter().shouldRepaint(waveBefore), isFalse);
-      expect(grillePainter().shouldRepaint(grilleBefore), isFalse);
 
       // Discrete progress change -> repaints dot-matrix wave cleanly.
       final wavePreProg = wavePainter();

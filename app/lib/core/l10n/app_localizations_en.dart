@@ -1298,6 +1298,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioLibraryTooltip => 'Stations & favorites';
 
   @override
+  String get radioTunePromptLabel => 'Sound prompt';
+
+  @override
   String get radioTunePromptHint => 'Leave blank to use channel curation';
 
   @override
@@ -1361,6 +1364,12 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioStationEditTitle => 'Edit Station';
+
+  @override
+  String get radioStationEditAction => 'Edit';
+
+  @override
+  String get radioStationActiveTag => 'Now';
 
   @override
   String get radioStationCommitAction => 'Save';

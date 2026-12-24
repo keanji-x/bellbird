@@ -2463,6 +2463,12 @@ abstract class AppLocalizations {
   /// **'Stations & favorites'**
   String get radioLibraryTooltip;
 
+  /// No description provided for @radioTunePromptLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Sound prompt'**
+  String get radioTunePromptLabel;
+
   /// No description provided for @radioTunePromptHint.
   ///
   /// In en, this message translates to:
@@ -2588,6 +2594,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Edit Station'**
   String get radioStationEditTitle;
+
+  /// No description provided for @radioStationEditAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Edit'**
+  String get radioStationEditAction;
+
+  /// No description provided for @radioStationActiveTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Now'**
+  String get radioStationActiveTag;
 
   /// No description provided for @radioStationCommitAction.
   ///
