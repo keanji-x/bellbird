@@ -972,7 +972,7 @@ void main() {
         '[verse]\nKeep my custom lyrics',
       );
 
-      // Exact legacy factory caption (with extra whitespace/case) migrates to neutral default.
+      // Exact literal legacy factory caption & lyrics migrate to neutral default.
       final legacyFactoryJson = jsonEncode({
         'version': 1,
         'builtInOverrides': {
@@ -980,7 +980,7 @@ void main() {
             'id': 'indie_vocal',
             'frequencyMhz': 107.4,
             'caption':
-                '  Soft indie acoustic ballad with breathy intimate vocal hum,  gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere  ',
+                'soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere',
             'bpm': 96,
             'keyscale': 'D major',
             'timesignature': '4',
@@ -997,6 +997,36 @@ void main() {
         FmStation.byId('indie_vocal').caption,
       );
       expect(factoryStore.stationById('indie_vocal').defaultLyrics, isEmpty);
+
+      // R5: Case/newline-only differences from legacy factory text stay untouched.
+      const caseChangedCaption =
+          'Soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere';
+      const newlineChangedLyrics =
+          '[verse]\r\nSoft light falls across the quiet floor\r\nEvening drifts outside the open door';
+      final diffCaseJson = jsonEncode({
+        'version': 1,
+        'builtInOverrides': {
+          'indie_vocal': {
+            'id': 'indie_vocal',
+            'frequencyMhz': 107.4,
+            'caption': caseChangedCaption,
+            'bpm': 96,
+            'keyscale': 'D major',
+            'timesignature': '4',
+            'defaultLyrics': newlineChangedLyrics,
+            'paletteIndex': 5,
+          },
+        },
+      });
+      final diffCaseStore = FmStationStore()..loadFromJsonString(diffCaseJson);
+      expect(
+        diffCaseStore.stationById('indie_vocal').caption,
+        caseChangedCaption,
+      );
+      expect(
+        diffCaseStore.stationById('indie_vocal').defaultLyrics,
+        newlineChangedLyrics,
+      );
 
       // 2. Parenthetical multi-clause polarity stripping keeps remaining content and injects vocal cue.
       final parenPlan = MusicPromptCompiler.compile(
@@ -1021,6 +1051,19 @@ void main() {
       expect(
         fullWidthParenPlan.compiledCaption,
         'warm jazz（soft drums）, expressive lead vocal, clear singing',
+      );
+
+      // R5: Nested balanced parentheses strip inner polarity while preserving nested phrases.
+      final nestedParenPlan = MusicPromptCompiler.compile(
+        stationId: 'rainy_jazz',
+        baseCaption: 'warm jazz (soft drums, no vocals, piano (muted))',
+        bpm: 92,
+        seed: 23,
+        lyrics: '[verse]\n晚风轻轻吹过窗口',
+      );
+      expect(
+        nestedParenPlan.compiledCaption,
+        'warm jazz (soft drums, piano (muted)), expressive lead vocal, clear singing',
       );
 
       // 3. Plural arrangement phrases stay 100% verbatim.

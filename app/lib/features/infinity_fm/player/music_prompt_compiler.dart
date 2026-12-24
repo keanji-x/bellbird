@@ -155,10 +155,6 @@ class MusicPromptCompiler {
   static const double defaultMaxVocalDurationSecs = 106.24;
   static const int defaultLyricsMaxTokens = 384;
 
-  static final RegExp _innerClauseSplitRe = RegExp(r'[,;，；]+');
-  static final RegExp _parenClauseRe = RegExp(
-    r'([(\uFF08])([^()\uFF08\uFF09]*)([)\uFF09])',
-  );
   static final RegExp _multiSpaceRe = RegExp(r'\s+');
   static final RegExp _trailingClausePunctRe = RegExp(r'[,;\s]+$');
   static final RegExp _standaloneInstrumentalClauseRe = RegExp(
@@ -216,60 +212,91 @@ class MusicPromptCompiler {
     unicode: true,
   );
 
-  /// Strips only standalone instrumental polarity clauses.
-  ///
-  /// Parenthetical groups (`(...)` / `（...）`) are processed first so multi-clause
-  /// groups like `warm jazz (no vocals, soft drums)` become
-  /// `warm jazz (soft drums)` without splitting on inner commas. Top-level
-  /// clauses are then split outside parentheses and dropped only when the whole
-  /// clause is a standalone polarity directive.
+  static bool _isOpenParen(String ch) => ch == '(' || ch == '\uFF08';
+  static bool _isCloseParen(String ch) => ch == ')' || ch == '\uFF09';
+  static bool _isClauseSep(String ch) =>
+      ch == ',' || ch == ';' || ch == '\uFF0C' || ch == '\uFF1B';
+
+  /// Strips only standalone instrumental polarity clauses, recursively
+  /// handling arbitrarily nested `(...)` and `（...）` groups.
   static String stripInstrumentalPolarity(String rawCaption) {
     final trimmed = rawCaption.trim();
     if (trimmed.isEmpty) return '';
+    return _stripPolarityClauses(trimmed);
+  }
 
-    final processed = trimmed.replaceAllMapped(_parenClauseRe, (match) {
-      final open = match.group(1)!;
-      final inner = match.group(2) ?? '';
-      final close = match.group(3)!;
-      final innerKept = <String>[];
-      for (final part in inner.split(_innerClauseSplitRe)) {
-        final cleanPart = part.replaceAll(_multiSpaceRe, ' ').trim();
-        if (cleanPart.isEmpty) continue;
-        if (_standaloneInstrumentalClauseRe.hasMatch(cleanPart)) continue;
-        innerKept.add(cleanPart);
-      }
-      return innerKept.isEmpty ? '' : '$open${innerKept.join(', ')}$close';
-    });
-
-    final topClauses = <String>[];
+  static String _stripPolarityClauses(String text) {
+    final clauses = <String>[];
     final buf = StringBuffer();
-    int parenDepth = 0;
-    for (var i = 0; i < processed.length; i++) {
-      final ch = processed[i];
-      if (ch == '(' || ch == '\uFF08') {
-        parenDepth++;
+    int depth = 0;
+    for (var i = 0; i < text.length; i++) {
+      final ch = text[i];
+      if (_isOpenParen(ch)) {
+        depth++;
         buf.write(ch);
-      } else if (ch == ')' || ch == '\uFF09') {
-        if (parenDepth > 0) parenDepth--;
+      } else if (_isCloseParen(ch)) {
+        if (depth > 0) depth--;
         buf.write(ch);
-      } else if (parenDepth == 0 && (ch == ',' || ch == ';')) {
-        topClauses.add(buf.toString());
+      } else if (depth == 0 && _isClauseSep(ch)) {
+        clauses.add(buf.toString());
         buf.clear();
       } else {
         buf.write(ch);
       }
     }
-    topClauses.add(buf.toString());
+    clauses.add(buf.toString());
 
     final kept = <String>[];
-    for (final rawClause in topClauses) {
-      final clause = rawClause.replaceAll(_multiSpaceRe, ' ').trim();
-      if (clause.isEmpty || _standaloneInstrumentalClauseRe.hasMatch(clause)) {
+    for (final rawClause in clauses) {
+      final cleaned = _cleanBalancedParens(rawClause)
+          .replaceAll(_multiSpaceRe, ' ')
+          .trim();
+      if (cleaned.isEmpty || _standaloneInstrumentalClauseRe.hasMatch(cleaned)) {
         continue;
       }
-      kept.add(clause);
+      kept.add(cleaned);
     }
     return kept.join(', ');
+  }
+
+  static String _cleanBalancedParens(String clause) {
+    final out = StringBuffer();
+    var i = 0;
+    while (i < clause.length) {
+      final ch = clause[i];
+      if (_isOpenParen(ch)) {
+        final closeIdx = _findMatchingCloseParen(clause, i);
+        if (closeIdx > i) {
+          final inner = clause.substring(i + 1, closeIdx);
+          final cleanedInner = _stripPolarityClauses(inner);
+          if (cleanedInner.isNotEmpty) {
+            out
+              ..write(ch)
+              ..write(cleanedInner)
+              ..write(clause[closeIdx]);
+          }
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+      out.write(ch);
+      i++;
+    }
+    return out.toString();
+  }
+
+  static int _findMatchingCloseParen(String text, int openIndex) {
+    int depth = 1;
+    for (var j = openIndex + 1; j < text.length; j++) {
+      final ch = text[j];
+      if (_isOpenParen(ch)) {
+        depth++;
+      } else if (_isCloseParen(ch)) {
+        depth--;
+        if (depth == 0) return j;
+      }
+    }
+    return -1;
   }
 
   /// Compiles a base style caption with exact instrumental or vocal polarity.

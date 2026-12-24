@@ -303,9 +303,6 @@ class FmStation {
   static const String _legacyIndieVocalDefaultLyrics =
       '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door';
 
-  static String _normalizeLegacyCaption(String raw) =>
-      raw.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
-
   static FmStation? fromJson(
     Map<dynamic, dynamic> map, {
     FmStation? fallback,
@@ -354,7 +351,7 @@ class FmStation {
         isLegacySchema &&
         fallback != null &&
         fallback.id == 'indie_vocal' &&
-        _normalizeLegacyCaption(caption) == _legacyIndieVocalCaption) {
+        caption == _legacyIndieVocalCaption) {
       caption = fallback.caption;
     }
     final rawAllowsVocals = map['allowsRandomVocals'];
@@ -373,14 +370,9 @@ class FmStation {
     if (isBuiltIn &&
         isLegacySchema &&
         fallback != null &&
-        fallback.id == 'indie_vocal') {
-      final normalizedDefault = defaultLyrics
-          .replaceAll('\r\n', '\n')
-          .replaceAll('\r', '\n')
-          .trim();
-      if (normalizedDefault == _legacyIndieVocalDefaultLyrics) {
-        defaultLyrics = '';
-      }
+        fallback.id == 'indie_vocal' &&
+        defaultLyrics == _legacyIndieVocalDefaultLyrics) {
+      defaultLyrics = '';
     }
     return FmStation(
       id: id,
