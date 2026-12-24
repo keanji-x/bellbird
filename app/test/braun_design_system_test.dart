@@ -1,0 +1,986 @@
+import 'dart:io';
+
+import 'package:bellbird/core/design/braun_calibration_scale.dart';
+import 'package:bellbird/core/design/braun_crystal_progress_bar.dart';
+import 'package:bellbird/core/design/braun_linear_scale.dart';
+import 'package:bellbird/core/design/braun_primitives.dart';
+import 'package:bellbird/core/design/braun_script_stage.dart';
+import 'package:bellbird/core/design/braun_signal_triad.dart';
+import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/core/design/sheet_container.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+double _contrastRatio(Color a, Color b) {
+  final la = a.computeLuminance();
+  final lb = b.computeLuminance();
+  final hi = la > lb ? la : lb;
+  final lo = la > lb ? lb : la;
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+Color _compositeOver(Color fg, Color bg) => Color.alphaBlend(fg, bg);
+
+void _expectColorClose(Color actual, Color expected, {String? reason}) {
+  final da = ((actual.a - expected.a) * 255).abs();
+  final dr = ((actual.r - expected.r) * 255).abs();
+  final dg = ((actual.g - expected.g) * 255).abs();
+  final db = ((actual.b - expected.b) * 255).abs();
+  expect(
+    da <= 1.0 && dr <= 1.0 && dg <= 1.0 && db <= 1.0,
+    isTrue,
+    reason:
+        '${reason ?? 'color mismatch'}: actual=$actual expected=$expected '
+        '(diff ARGB=($da, $dr, $dg, $db))',
+  );
+}
+
+Widget _wrap(
+  Widget child, {
+  Size size = const Size(390, 844),
+  EdgeInsets padding = EdgeInsets.zero,
+}) {
+  return MaterialApp(
+    home: MediaQuery(
+      data: MediaQueryData(
+        size: size,
+        padding: padding,
+        disableAnimations: true,
+      ),
+      child: Scaffold(body: child),
+    ),
+  );
+}
+
+void main() {
+  group('OKLCH & MorandiPalette registries', () {
+    test('oklchToColor handles extremes, arbitrary hues, and huge chroma', () {
+      final black = oklchToColor(0.0, 0.0, 0.0);
+      final white = oklchToColor(1.0, 0.0, 120.0);
+      expect(black.computeLuminance(), lessThan(0.001));
+      expect(white.computeLuminance(), greaterThan(0.99));
+
+      // Negative and >360 hues match wrapped angle.
+      expect(
+        oklchToColor(0.6, 0.1, -25.0),
+        equals(oklchToColor(0.6, 0.1, 335.0)),
+      );
+      expect(
+        oklchToColor(0.6, 0.1, 410.0),
+        equals(oklchToColor(0.6, 0.1, 50.0)),
+      );
+
+      // Extremely large chroma stays saturated (clamped upper bound 0.5) rather
+      // than collapsing to gray #808080 after 14 bisection steps.
+      final extremeBlue = oklchToColor(0.6, 10000.0, 235.0);
+      expect(extremeBlue.a, equals(1.0));
+      expect(extremeBlue.b, greaterThan(extremeBlue.r + 0.18));
+      expect(extremeBlue, isNot(equals(const Color(0xFF808080))));
+
+      // Non-finite inputs are guarded.
+      expect(
+        oklchToColor(double.nan, double.nan, double.infinity).a,
+        equals(1.0),
+      );
+    });
+
+    test(
+      'braunPalettes (0..7) match MorandiPalette.fromSeed within 1/255 and preserve legacy oatKhaki',
+      () {
+        const specs = [
+          (0, 'slate_mist', '雾海蓝', 235.0, false, 1.00),
+          (1, 'lilac_smoke', '暮烟紫', 295.0, false, 1.00),
+          (2, 'oat_aluminum', '暖檀褐', 78.0, true, 1.00),
+          (3, 'sage_ash', '松石绿', 168.0, false, 1.00),
+          (4, 'dusty_rose', '暮玫瑰', 14.0, false, 1.05),
+          (5, 'terracotta', '焦糖陶土', 46.0, false, 1.05),
+          (6, 'celadon_porcelain', '陶瓷青白', 200.0, true, 0.72),
+          (7, 'indigo_ink', '黛青墨', 260.0, false, 0.90),
+        ];
+
+        expect(MorandiPalette.braunPalettes, hasLength(8));
+        expect(MorandiPalette.orderedFallbacks, hasLength(5));
+
+        for (final (idx, key, name, hue, isLight, cMul) in specs) {
+          final actual = MorandiPalette.braunPalettes[idx];
+          final derived = MorandiPalette.fromSeed(
+            paletteIndex: idx,
+            key: key,
+            name: name,
+            seedHue: hue,
+            isLight: isLight,
+            chromaMul: cMul,
+          );
+          expect(actual.paletteIndex, equals(idx));
+          expect(actual.key, equals(key));
+          expect(actual.name, equals(name));
+          expect(actual.seedHue, equals(hue));
+          expect(actual.isLight, equals(isLight));
+          expect(MorandiPalette.byBraunIndex(idx), same(actual));
+          expect(MorandiPalette.byKey(key), same(actual));
+
+          _expectColorClose(actual.surfaceTop, derived.surfaceTop, reason: '$key.surfaceTop');
+          _expectColorClose(actual.surfaceMid, derived.surfaceMid, reason: '$key.surfaceMid');
+          _expectColorClose(actual.surfaceBottom, derived.surfaceBottom, reason: '$key.surfaceBottom');
+          _expectColorClose(actual.sheetBackground, derived.sheetBackground, reason: '$key.sheetBackground');
+          _expectColorClose(actual.accent, derived.accent, reason: '$key.accent');
+          _expectColorClose(actual.ink, derived.ink, reason: '$key.ink');
+          _expectColorClose(actual.inkSecondary, derived.inkSecondary, reason: '$key.inkSecondary');
+          _expectColorClose(actual.hairline, derived.hairline, reason: '$key.hairline');
+          _expectColorClose(actual.iconMuted, derived.iconMuted, reason: '$key.iconMuted');
+          _expectColorClose(actual.ctaFill, derived.ctaFill, reason: '$key.ctaFill');
+          _expectColorClose(actual.ctaInk, derived.ctaInk, reason: '$key.ctaInk');
+          _expectColorClose(actual.dialBedTop, derived.dialBedTop, reason: '$key.dialBedTop');
+          _expectColorClose(actual.dialBedMid, derived.dialBedMid, reason: '$key.dialBedMid');
+          _expectColorClose(actual.dialBedBot, derived.dialBedBot, reason: '$key.dialBedBot');
+          _expectColorClose(actual.dialInk, derived.dialInk, reason: '$key.dialInk');
+          _expectColorClose(actual.dialNeedle, derived.dialNeedle, reason: '$key.dialNeedle');
+          _expectColorClose(actual.dispCool, derived.dispCool, reason: '$key.dispCool');
+          _expectColorClose(actual.dispWarm, derived.dispWarm, reason: '$key.dispWarm');
+          _expectColorClose(actual.shadowColor, derived.shadowColor, reason: '$key.shadowColor');
+          _expectColorClose(actual.seamDark, derived.seamDark, reason: '$key.seamDark');
+          _expectColorClose(actual.seamLight, derived.seamLight, reason: '$key.seamLight');
+        }
+
+        // Legacy dark oatKhaki remains intact for Wave 5 callers & posters.
+        expect(MorandiPalette.orderedFallbacks[3], same(MorandiPalette.oatKhaki));
+        expect(MorandiPalette.oatKhaki.accent, equals(const Color(0xFFF0D1A0)));
+        expect(MorandiPalette.oatKhaki.isLight, isFalse);
+        expect(MorandiPalette.byKey('oat_khaki'), same(MorandiPalette.oatKhaki));
+        expect(MorandiPalette.forVoiceId('fast_crisp'), same(MorandiPalette.oatKhaki));
+        expect(MorandiPalette.oatKhaki.surfaceTop, equals(const Color(0xFF846E5A)));
+        expect(MorandiPalette.oatKhaki.surfaceBottom, equals(const Color(0xFF302623)));
+
+        // Legacy SheetContainer tint mixing keeps strong ink/muted contrast.
+        for (final tint in [
+          MorandiPalette.oatKhaki.surfaceTop,
+          MorandiPalette.oatKhaki.surfaceFlat,
+          MorandiPalette.oatKhaki.surfaceBottom,
+        ]) {
+          final mixed = Color.lerp(sheetBg, tint, 0.50)!;
+          expect(_contrastRatio(sheetInk, mixed), greaterThanOrEqualTo(4.5));
+          expect(_contrastRatio(sheetMuted, mixed), greaterThanOrEqualTo(4.5));
+        }
+
+        expect(MorandiPalette.byBraunIndex(-1), same(MorandiPalette.slateMist));
+        expect(MorandiPalette.byBraunIndex(99), same(MorandiPalette.slateMist));
+        expect(MorandiPalette.byKey('nonexistent'), isNull);
+      },
+    );
+
+    test(
+      'all 8 braunPalettes pass WCAG AA (>= 4.5:1) including composited context text',
+      () {
+        for (final pal in MorandiPalette.braunPalettes) {
+          expect(_contrastRatio(pal.ink, pal.surfaceMid), greaterThanOrEqualTo(4.5));
+          expect(_contrastRatio(pal.ctaInk, pal.ctaFill), greaterThanOrEqualTo(4.5));
+          expect(_contrastRatio(pal.ink, pal.sheetBackground), greaterThanOrEqualTo(4.5));
+          expect(_contrastRatio(pal.accent, pal.surfaceMid), greaterThanOrEqualTo(4.5));
+          expect(_contrastRatio(pal.iconMuted, pal.surfaceMid), greaterThanOrEqualTo(4.5));
+          expect(_contrastRatio(pal.iconMuted, pal.sheetBackground), greaterThanOrEqualTo(4.5));
+
+          // Alpha-composited BraunScriptStage context lines over all surface stops.
+          for (final bg in [pal.surfaceTop, pal.surfaceMid, pal.surfaceBottom]) {
+            for (final alpha in [0.78, 0.76, 0.72]) {
+              final composited = _compositeOver(pal.ink.withValues(alpha: alpha), bg);
+              expect(
+                _contrastRatio(composited, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: '${pal.key} alpha=$alpha over $bg',
+              );
+            }
+          }
+        }
+      },
+    );
+
+    test('lerp interpolates same-polarity smoothly and avoids gray collapse cross-polarity', () {
+      final d1 = MorandiPalette.slateMist;
+      final d2 = MorandiPalette.dustyRose;
+      final sameMid = MorandiPalette.lerp(d1, d2, 0.5);
+      expect(sameMid.surfaceMid, equals(Color.lerp(d1.surfaceMid, d2.surfaceMid, 0.5)));
+      expect(sameMid.sheetBackground, equals(Color.lerp(d1.sheetBackground, d2.sheetBackground, 0.5)));
+      expect(sameMid.ctaFill, equals(Color.lerp(d1.ctaFill, d2.ctaFill, 0.5)));
+      expect(sameMid.dialBedMid, equals(Color.lerp(d1.dialBedMid, d2.dialBedMid, 0.5)));
+      expect(sameMid.dispCool, equals(Color.lerp(d1.dispCool, d2.dispCool, 0.5)));
+      expect(sameMid.dispWarm, equals(Color.lerp(d1.dispWarm, d2.dispWarm, 0.5)));
+
+      // Cross-polarity dark <-> light switches cleanly without muddy mid-gray.
+      final dark = MorandiPalette.slateMist;
+      final light = MorandiPalette.oatAluminum;
+      final before = MorandiPalette.lerp(dark, light, 0.49);
+      final after = MorandiPalette.lerp(dark, light, 0.50);
+      expect(before, equals(dark));
+      expect(after, equals(light));
+      expect(_contrastRatio(before.ink, before.surfaceMid), greaterThanOrEqualTo(4.5));
+      expect(_contrastRatio(after.ink, after.surfaceMid), greaterThanOrEqualTo(4.5));
+    });
+  });
+
+  group('BraunPrimitives', () {
+    testWidgets('BraunPrimaryButton enforces 48dp height, busy/disabled, and no-underline link', (tester) async {
+      var primaryTaps = 0;
+      var secondaryTaps = 0;
+
+      await tester.pumpWidget(
+        _wrap(
+          BraunPrimaryButton(
+            palette: MorandiPalette.slateMist,
+            label: '保存并唱',
+            buttonKey: const Key('primary'),
+            secondaryLinkLabel: '仅存词稿 ›',
+            secondaryLinkKey: const Key('secondary'),
+            onPressed: () => primaryTaps++,
+            onSecondaryLink: () => secondaryTaps++,
+          ),
+        ),
+      );
+
+      expect(tester.getSize(find.byKey(const Key('primary'))).height, equals(48.0));
+      final linkText = tester.widget<Text>(find.text('仅存词稿 ›'));
+      expect(linkText.style?.decoration, equals(TextDecoration.none));
+
+      await tester.tap(find.byKey(const Key('primary')));
+      await tester.tap(find.byKey(const Key('secondary')));
+      expect(primaryTaps, equals(1));
+      expect(secondaryTaps, equals(1));
+
+      await tester.pumpWidget(
+        _wrap(
+          BraunPrimaryButton(
+            palette: MorandiPalette.oatAluminum,
+            label: '保存并唱',
+            busy: true,
+            buttonKey: const Key('primary'),
+            onPressed: () => primaryTaps++,
+          ),
+        ),
+      );
+      expect(find.text('保存并唱…'), findsOneWidget);
+      await tester.tap(find.byKey(const Key('primary')));
+      expect(primaryTaps, equals(1));
+    });
+
+    testWidgets('BraunEtchedRow enforces accent semantics, hugs right edge at 300dp, and avoids 180dp overflow', (tester) async {
+      const pal = MorandiPalette.slateMist;
+      await tester.pumpWidget(
+        _wrap(
+          Column(
+            children: [
+              SizedBox(
+                width: 300,
+                child: BraunEtchedRow(
+                  key: const Key('row_300'),
+                  palette: pal,
+                  title: '温润男声',
+                  subtitle: '内置 · 舒缓自然',
+                  leadingDotColor: pal.accent,
+                  trailingText: '当前',
+                  trailingKey: const Key('active_trailing'),
+                  isActiveState: true,
+                  onTap: () {},
+                ),
+              ),
+              BraunEtchedRow(
+                palette: pal,
+                title: '性能试测',
+                trailingText: '测速',
+                trailingKey: const Key('nav_trailing'),
+                isActiveState: false,
+                showChevron: true,
+                onTap: () {},
+              ),
+              SizedBox(
+                width: 180,
+                child: BraunEtchedRow(
+                  key: const Key('row_180'),
+                  palette: MorandiPalette.oatAluminum,
+                  title: '非常长的电台名称不能溢出屏幕',
+                  trailingText: '非常长的状态说明文字',
+                  trailingKey: const Key('narrow_trailing'),
+                  showChevron: true,
+                  onTap: () {},
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(tester.widget<Text>(find.byKey(const Key('active_trailing'))).style?.color, equals(pal.accent));
+      expect(tester.widget<Text>(find.byKey(const Key('nav_trailing'))).style?.color, equals(pal.iconMuted));
+      expect(find.text('›'), findsNWidgets(2));
+
+      final row300Rect = tester.getRect(find.byKey(const Key('row_300')));
+      final activeRect = tester.getRect(find.byKey(const Key('active_trailing')));
+      expect((row300Rect.right - activeRect.right).abs(), lessThanOrEqualTo(1.0));
+
+      final row180Rect = tester.getRect(find.byKey(const Key('row_180')));
+      final narrowRect = tester.getRect(find.byKey(const Key('narrow_trailing')));
+      expect(narrowRect.right, lessThanOrEqualTo(row180Rect.right + 0.5));
+    });
+
+    testWidgets('BraunEtchedField hint uses opaque iconMuted; section label & detent bar interact', (tester) async {
+      var sectionActionTapped = 0;
+      String? selectedDetent = 'cn';
+      final controller = TextEditingController();
+      final focusNode = FocusNode();
+      addTearDown(controller.dispose);
+      addTearDown(focusNode.dispose);
+
+      await tester.pumpWidget(
+        _wrap(
+          StatefulBuilder(
+            builder: (context, setState) {
+              return Column(
+                children: [
+                  BraunSectionLabel(
+                    palette: MorandiPalette.oatAluminum,
+                    label: '电台频率',
+                    trailingActionLabel: '+ 新建 ›',
+                    trailingKey: const Key('section_action'),
+                    onTrailingAction: () => sectionActionTapped++,
+                  ),
+                  BraunEtchedField(
+                    palette: MorandiPalette.oatAluminum,
+                    label: '标题',
+                    hintText: '输入标题',
+                    controller: controller,
+                    focusNode: focusNode,
+                    showLeadingBar: true,
+                    fieldKey: const Key('etched_field'),
+                  ),
+                  BraunDetentBar<String>(
+                    palette: MorandiPalette.oatAluminum,
+                    selected: selectedDetent!,
+                    options: const [
+                      BraunDetentOption(value: 'cn', label: '国内源', key: Key('det_cn')),
+                      BraunDetentOption(value: 'intl', label: '国际源', key: Key('det_intl')),
+                    ],
+                    onChanged: (v) => setState(() => selectedDetent = v),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+
+      final tf = tester.widget<TextField>(find.byType(TextField));
+      expect(tf.decoration?.hintStyle?.color, equals(MorandiPalette.oatAluminum.iconMuted));
+      expect(
+        _contrastRatio(
+          tf.decoration!.hintStyle!.color!,
+          MorandiPalette.oatAluminum.sheetBackground,
+        ),
+        greaterThanOrEqualTo(4.5),
+      );
+
+      await tester.tap(find.byKey(const Key('section_action')));
+      expect(sectionActionTapped, equals(1));
+
+      focusNode.requestFocus();
+      await tester.pump();
+      expect(focusNode.hasFocus, isTrue);
+
+      await tester.tap(find.byKey(const Key('det_intl')));
+      await tester.pump();
+      expect(selectedDetent, equals('intl'));
+    });
+  });
+
+  group('BraunSheetScaffold', () {
+    testWidgets('supports dark/light shells, long scrollable content, narrow 180px, and bottom safe inset', (tester) async {
+      var closed = 0;
+      var saved = 0;
+
+      for (final pal in [MorandiPalette.slateMist, MorandiPalette.oatAluminum]) {
+        await tester.pumpWidget(
+          _wrap(
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: BraunSheetScaffold(
+                key: const Key('sheet_root'),
+                palette: pal,
+                title: '写词',
+                closeButtonKey: const Key('sheet_close'),
+                primaryButtonLabel: '保存并唱',
+                primaryButtonKey: const Key('sheet_primary'),
+                secondaryLinkLabel: '仅存词稿 ›',
+                onClose: () => closed++,
+                onPrimaryPressed: () => saved++,
+                child: Column(
+                  children: [
+                    for (var i = 0; i < 40; i++)
+                      SizedBox(height: 32, child: Text('歌词第 $i 行')),
+                  ],
+                ),
+              ),
+            ),
+            size: const Size(390, 600),
+            padding: EdgeInsets.zero,
+          ),
+        );
+        final sheet0 = tester.getRect(find.byKey(const Key('sheet_root')));
+        final btn0 = tester.getRect(find.byKey(const Key('sheet_primary')));
+        final gap0 = sheet0.bottom - btn0.bottom;
+
+        await tester.pumpWidget(
+          _wrap(
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: BraunSheetScaffold(
+                key: const Key('sheet_root'),
+                palette: pal,
+                title: '写词',
+                closeButtonKey: const Key('sheet_close'),
+                primaryButtonLabel: '保存并唱',
+                primaryButtonKey: const Key('sheet_primary'),
+                secondaryLinkLabel: '仅存词稿 ›',
+                onClose: () => closed++,
+                onPrimaryPressed: () => saved++,
+                child: Column(
+                  children: [
+                    for (var i = 0; i < 40; i++)
+                      SizedBox(height: 32, child: Text('歌词第 $i 行')),
+                  ],
+                ),
+              ),
+            ),
+            size: const Size(390, 600),
+            padding: const EdgeInsets.only(bottom: 34),
+          ),
+        );
+
+        expect(tester.getSize(find.byKey(const Key('sheet_close'))), equals(const Size(44, 44)));
+        final sheet34 = tester.getRect(find.byKey(const Key('sheet_root')));
+        final btn34 = tester.getRect(find.byKey(const Key('sheet_primary')));
+        final gap34 = sheet34.bottom - btn34.bottom;
+        expect((gap34 - gap0 - 34.0).abs(), lessThanOrEqualTo(0.5));
+
+        final beforeLastDy = tester.getTopLeft(find.text('歌词第 39 行')).dy;
+        final scrollFinder = find.byType(SingleChildScrollView);
+        await tester.drag(scrollFinder, const Offset(0, -400));
+        await tester.pump();
+        final scrollableState = tester.state<ScrollableState>(
+          find.descendant(of: scrollFinder, matching: find.byType(Scrollable)),
+        );
+        final afterLastDy = tester.getTopLeft(find.text('歌词第 39 行')).dy;
+        final afterBtnBottom = tester.getRect(find.byKey(const Key('sheet_primary'))).bottom;
+        expect(scrollableState.position.pixels, greaterThan(0));
+        expect(afterLastDy, lessThan(beforeLastDy));
+        expect(afterBtnBottom, equals(btn34.bottom));
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byKey(const Key('sheet_close')));
+        await tester.tap(find.byKey(const Key('sheet_primary')));
+      }
+      expect(closed, equals(2));
+      expect(saved, equals(2));
+
+      // Narrow 180px width zero overflow.
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 180,
+            child: BraunSheetScaffold(
+              palette: MorandiPalette.celadonPorcelain,
+              title: '超长抽屉标题防溢出验证',
+              primaryButtonLabel: '保存并唱',
+              secondaryLinkLabel: '仅存词稿 ›',
+              child: Text('正文内容'),
+            ),
+          ),
+          size: const Size(180, 500),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('BraunLinearScale & BraunCalibrationScale', () {
+    testWidgets('uses opaque iconMuted for inactive labels, handles tap/slow-drag/cancel, and checks shouldRepaint', (tester) async {
+      final changes = <double>[];
+      final ends = <double>[];
+
+      await tester.pumpWidget(
+        _wrap(
+          SingleChildScrollView(
+            child: Column(
+              children: [
+                SizedBox(
+                  width: 300,
+                  child: BraunLinearScale(
+                    key: const Key('linear_scale'),
+                    palette: MorandiPalette.oatAluminum,
+                    value: 0.5,
+                    labels: const ['88.0', '98.0', '108.0'],
+                    activeLabelIndex: 1,
+                    onChanged: changes.add,
+                    onChangeEnd: ends.add,
+                  ),
+                ),
+                const SizedBox(height: 800),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      final inactiveLabel = tester.widget<Text>(find.text('88.0'));
+      expect(inactiveLabel.style?.color, equals(MorandiPalette.oatAluminum.iconMuted));
+
+      final rect = tester.getRect(find.byKey(const Key('linear_scale')));
+      // Direct tap commits once.
+      await tester.tapAt(Offset(rect.left + 1, rect.top + 20));
+      expect(changes, equals([0.0]));
+      expect(ends, equals([0.0]));
+
+      // Slow drag (press 200ms then horizontal drag) commits exactly 1 end.
+      changes.clear();
+      ends.clear();
+      final slow = await tester.startGesture(Offset(rect.left + 40, rect.top + 20));
+      await tester.pump(const Duration(milliseconds: 200));
+      await slow.moveBy(const Offset(420, 0));
+      await tester.pump();
+      await slow.up();
+      await tester.pump();
+      expect(changes.last, equals(1.0));
+      expect(ends, equals([1.0]));
+
+      // Post-accept PointerCancelEvent suppresses end; subsequent drag commits once.
+      changes.clear();
+      ends.clear();
+      final cancelledDrag = await tester.startGesture(Offset(rect.left + 60, rect.top + 20));
+      await cancelledDrag.moveBy(const Offset(60, 0));
+      await tester.pump();
+      expect(changes, isNotEmpty);
+      await cancelledDrag.cancel();
+      await tester.pump();
+      expect(ends, isEmpty);
+
+      changes.clear();
+      ends.clear();
+      final normalDrag = await tester.startGesture(Offset(rect.left + 60, rect.top + 20));
+      await normalDrag.moveBy(const Offset(80, 0));
+      await tester.pump();
+      await normalDrag.up();
+      await tester.pump();
+      expect(ends, hasLength(1));
+
+      // Vertical scroll competition cancels horizontal drag without emitting end.
+      changes.clear();
+      ends.clear();
+      await tester.dragFrom(Offset(rect.left + 120, rect.top + 20), const Offset(0, -180));
+      await tester.pump();
+      expect(ends, isEmpty);
+
+      // Field-by-field shouldRepaint.
+      final p1 = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('linear_scale')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(p1.shouldRepaint(p1), isFalse);
+
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 300,
+            child: BraunLinearScale(
+              key: Key('linear_scale'),
+              palette: MorandiPalette.oatAluminum,
+              value: 0.7,
+              divisions: 40,
+            ),
+          ),
+        ),
+      );
+      final pValue = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('linear_scale')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(pValue.shouldRepaint(p1), isTrue);
+
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 300,
+            child: BraunLinearScale(
+              key: Key('linear_scale'),
+              palette: MorandiPalette.slateMist,
+              value: 0.7,
+              divisions: 40,
+            ),
+          ),
+        ),
+      );
+      final pPal = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('linear_scale')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(pPal.shouldRepaint(pValue), isTrue);
+
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 300,
+            child: BraunLinearScale(
+              key: Key('linear_scale'),
+              palette: MorandiPalette.slateMist,
+              value: 0.7,
+              divisions: 20,
+            ),
+          ),
+        ),
+      );
+      final pDiv = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('linear_scale')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(pDiv.shouldRepaint(pPal), isTrue);
+
+      // Compatibility wrapper delegates to BraunLinearScale; narrow 180px safe.
+      await tester.pumpWidget(
+        _wrap(
+          SizedBox(
+            width: 180,
+            child: BraunCalibrationScale(
+              palette: MorandiPalette.sageAsh,
+              targetProgress: 0.64,
+              eyebrowLabel: '正在装载',
+              stageLabels: const ['01 校验', '02 装载', '03 就绪'],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.byKey(const Key('boot_calibration_readout')), findsOneWidget);
+      expect(find.byType(BraunLinearScale), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('BraunScriptStage', () {
+    testWidgets('renders long Chinese lines, high-contrast context lines, and empty states safely', (tester) async {
+      var tapped = 0;
+      await tester.pumpWidget(
+        _wrap(
+          BraunScriptStage(
+            palette: MorandiPalette.dustyRose,
+            metaLabel: '未班车 · 副歌',
+            metaAtTop: true,
+            prevLine: '玻璃窗外霓虹缓缓后退',
+            heroLines: const [
+              '把这首没说完的话留在风里，穿过一整座雨夜霓虹与潮湿站台',
+              '等天亮以前再轻轻唱给你听',
+            ],
+            nextLines: const ['耳机里只剩心跳和雨滴回音', '下一站无人下车'],
+            onTap: () => tapped++,
+          ),
+        ),
+      );
+
+      final prev = tester.widget<Text>(find.text('玻璃窗外霓虹缓缓后退'));
+      final next = tester.widget<Text>(find.text('下一站无人下车'));
+      expect(prev.style!.color!.a, greaterThanOrEqualTo(0.77));
+      expect(next.style!.color!.a, greaterThanOrEqualTo(0.71));
+
+      await tester.tap(find.text('等天亮以前再轻轻唱给你听'));
+      expect(tapped, equals(1));
+
+      await tester.pumpWidget(
+        _wrap(const BraunScriptStage(palette: MorandiPalette.celadonPorcelain)),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('BraunCrystalProgressBar', () {
+    testWidgets('handles tap, slow drag, vertical cancel, narrow 180px, disabled mode, and field-by-field shouldRepaint', (tester) async {
+      final starts = <double>[];
+      final changes = <double>[];
+      final ends = <double>[];
+
+      await tester.pumpWidget(
+        _wrap(
+          SingleChildScrollView(
+            child: Column(
+              children: [
+                SizedBox(
+                  width: 300,
+                  child: BraunCrystalProgressBar(
+                    key: const Key('crystal_bar'),
+                    palette: MorandiPalette.indigoInk,
+                    progress: double.nan,
+                    currentLabel: '00:14',
+                    endLabel: '00:28',
+                    onSeekStart: starts.add,
+                    onSeekChanged: changes.add,
+                    onSeekEnd: ends.add,
+                  ),
+                ),
+                const SizedBox(height: 800),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      final rect = tester.getRect(find.byKey(const Key('crystal_bar')));
+      // 300dp normal width: end timecode hugs right edge.
+      final endRect = tester.getRect(find.text('00:28'));
+      expect((rect.right - endRect.right).abs(), lessThanOrEqualTo(1.0));
+
+      // Direct tap emits exactly 1 start/change/end sequence.
+      await tester.tapAt(Offset(rect.left + 150, rect.bottom - 20));
+      expect(starts, hasLength(1));
+      expect(changes, hasLength(1));
+      expect(ends, hasLength(1));
+
+      // Slow drag (press 200ms then horizontal drag) emits exactly 1 start & 1 end.
+      starts.clear();
+      changes.clear();
+      ends.clear();
+      final slow = await tester.startGesture(Offset(rect.left + 60, rect.bottom - 20));
+      await tester.pump(const Duration(milliseconds: 200));
+      await slow.moveBy(const Offset(500, 0));
+      await tester.pump();
+      await slow.up();
+      await tester.pump();
+      expect(starts, hasLength(1));
+      expect(changes.last, equals(1.0));
+      expect(ends, equals([1.0]));
+
+      // Post-accept PointerCancelEvent suppresses onSeekEnd; subsequent drag commits once.
+      starts.clear();
+      changes.clear();
+      ends.clear();
+      final cancelledSeek = await tester.startGesture(Offset(rect.left + 60, rect.bottom - 20));
+      await cancelledSeek.moveBy(const Offset(60, 0));
+      await tester.pump();
+      expect(changes, isNotEmpty);
+      await cancelledSeek.cancel();
+      await tester.pump();
+      expect(ends, isEmpty);
+
+      starts.clear();
+      changes.clear();
+      ends.clear();
+      final normalSeek = await tester.startGesture(Offset(rect.left + 60, rect.bottom - 20));
+      await normalSeek.moveBy(const Offset(80, 0));
+      await tester.pump();
+      await normalSeek.up();
+      await tester.pump();
+      expect(ends, hasLength(1));
+
+      // Vertical scroll competition cancels without emitting onSeekEnd.
+      starts.clear();
+      changes.clear();
+      ends.clear();
+      await tester.dragFrom(Offset(rect.left + 120, rect.bottom - 20), const Offset(0, -180));
+      await tester.pump();
+      expect(ends, isEmpty);
+
+      // Field-by-field shouldRepaint.
+      final p1 = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('crystal_bar')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(p1.shouldRepaint(p1), isFalse);
+
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 180,
+            child: BraunCrystalProgressBar(
+              key: Key('crystal_bar'),
+              palette: MorandiPalette.indigoInk,
+              progress: 0.72,
+              divisions: 32,
+              currentLabel: '00:20:59.999',
+              endLabel: '01:59:59.999',
+            ),
+          ),
+        ),
+      );
+      expect(tester.takeException(), isNull);
+      final pProg = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('crystal_bar')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(pProg.shouldRepaint(p1), isTrue);
+      // Disabled mode omits GestureDetector.
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('crystal_bar')),
+          matching: find.byType(GestureDetector),
+        ),
+        findsNothing,
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 300,
+            child: BraunCrystalProgressBar(
+              key: Key('crystal_bar'),
+              palette: MorandiPalette.oatAluminum,
+              progress: 0.72,
+              divisions: 32,
+              currentLabel: '00:20',
+              endLabel: '00:28',
+            ),
+          ),
+        ),
+      );
+      final pPal = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('crystal_bar')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(pPal.shouldRepaint(pProg), isTrue);
+
+      await tester.pumpWidget(
+        _wrap(
+          const SizedBox(
+            width: 300,
+            child: BraunCrystalProgressBar(
+              key: Key('crystal_bar'),
+              palette: MorandiPalette.oatAluminum,
+              progress: 0.72,
+              divisions: 16,
+              currentLabel: '00:20',
+              endLabel: '00:28',
+            ),
+          ),
+        ),
+      );
+      final pDiv = tester
+          .widget<CustomPaint>(
+            find.descendant(
+              of: find.byKey(const Key('crystal_bar')),
+              matching: find.byType(CustomPaint),
+            ),
+          )
+          .painter!;
+      expect(pDiv.shouldRepaint(pPal), isTrue);
+    });
+  });
+
+  group('MonotonicProgressLatch & BraunSignalTriad', () {
+    test('latch is strictly monotonic, guards invalid floats, and resets', () {
+      final latch = MonotonicProgressLatch();
+      expect(latch.value, equals(0.0));
+      expect(latch.update(double.nan), equals(0.0));
+      expect(latch.update(double.infinity), equals(0.0));
+      expect(latch.update(-0.5), equals(0.0));
+      expect(latch.update(0.42), equals(0.42));
+      expect(latch.update(0.18), equals(0.42));
+      expect(latch.update(1.8), equals(1.0));
+      expect(latch.update(0.9), equals(1.0));
+      latch.reset();
+      expect(latch.value, equals(0.0));
+    });
+
+    test('triadStatesForProgress maps thresholds accurately', () {
+      expect(
+        triadStatesForProgress(0.0),
+        equals([TriadLedState.active, TriadLedState.idle, TriadLedState.idle]),
+      );
+      expect(
+        triadStatesForProgress(0.30),
+        equals([TriadLedState.done, TriadLedState.active, TriadLedState.idle]),
+      );
+      expect(
+        triadStatesForProgress(0.75),
+        equals([TriadLedState.done, TriadLedState.done, TriadLedState.active]),
+      );
+      expect(
+        triadStatesForProgress(0.99),
+        equals([TriadLedState.done, TriadLedState.done, TriadLedState.done]),
+      );
+      expect(
+        triadStatesForProgress(0.1, allReady: true),
+        equals([TriadLedState.done, TriadLedState.done, TriadLedState.done]),
+      );
+    });
+
+    testWidgets('BraunSignalTriad renders and fires tap callback', (tester) async {
+      var tapped = 0;
+      await tester.pumpWidget(
+        _wrap(
+          BraunSignalTriad(
+            palette: MorandiPalette.sageAsh,
+            states: triadStatesForProgress(0.64),
+            label: '下一首准备中 64%',
+            emphasizeLabel: true,
+            onTap: () => tapped++,
+          ),
+        ),
+      );
+      final label = tester.widget<Text>(find.text('下一首准备中 64%'));
+      expect(label.style?.color, equals(MorandiPalette.sageAsh.accent));
+      await tester.tap(find.text('下一首准备中 64%'));
+      expect(tapped, equals(1));
+    });
+  });
+
+  group('Zero background animation guard', () {
+    test('all core/design files contain no AnimationController, TickerProvider, Ticker, or Timer', () {
+      final dir = Directory('lib/core/design').existsSync()
+          ? Directory('lib/core/design')
+          : Directory('app/lib/core/design');
+      expect(dir.existsSync(), isTrue);
+      final files = dir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.dart'))
+          .toList()
+        ..sort((a, b) => a.path.compareTo(b.path));
+      expect(files, isNotEmpty);
+
+      final forbidden = RegExp(
+        r'\b(AnimationController|TickerProvider|Ticker|Timer)\b',
+      );
+      for (final file in files) {
+        final codeOnly = file
+            .readAsLinesSync()
+            .where((line) => !line.trimLeft().startsWith('//'))
+            .join('\n');
+        expect(
+          forbidden.hasMatch(codeOnly),
+          isFalse,
+          reason: '${file.path} must not contain AnimationController, TickerProvider, Ticker, or Timer',
+        );
+      }
+    });
+  });
+}
