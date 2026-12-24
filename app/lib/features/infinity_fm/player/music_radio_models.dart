@@ -298,6 +298,12 @@ class FmStation {
     r',\s*instrumental$',
     caseSensitive: false,
   );
+  static final RegExp _legacyIndieVocalHumRe = RegExp(
+    r'\s*\bwith\s+breathy\s+intimate\s+vocal\s+hum\b\s*',
+    caseSensitive: false,
+  );
+  static const String _legacyIndieVocalDefaultLyrics =
+      '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door';
 
   static FmStation? fromJson(
     Map<dynamic, dynamic> map, {
@@ -339,6 +345,21 @@ class FmStation {
         caption = fallback.caption;
       }
     }
+    if (isBuiltIn &&
+        fallback != null &&
+        fallback.id == 'indie_vocal' &&
+        _legacyIndieVocalHumRe.hasMatch(caption)) {
+      caption = caption
+          .replaceAll(_legacyIndieVocalHumRe, ' ')
+          .replaceAll(RegExp(r'\s*,\s*,+\s*'), ', ')
+          .replaceAll(RegExp(r'\s+,'), ',')
+          .replaceAll(RegExp(r'^[,\s]+|[,\s]+$'), '')
+          .replaceAll(RegExp(r'\s{2,}'), ' ')
+          .trim();
+      if (caption.isEmpty) {
+        caption = fallback.caption;
+      }
+    }
     final rawAllowsVocals = map['allowsRandomVocals'];
     final allowsRandomVocals = rawAllowsVocals is bool
         ? rawAllowsVocals
@@ -348,6 +369,19 @@ class FmStation {
         rawRevision is num && rawRevision.isFinite && rawRevision.toInt() >= 1
             ? rawRevision.toInt()
             : 1;
+    var defaultLyrics =
+        (map['defaultLyrics'] as String?)?.trim() ??
+        fallback?.defaultLyrics ??
+        '';
+    if (isBuiltIn && fallback != null && fallback.id == 'indie_vocal') {
+      final normalizedDefault = defaultLyrics
+          .replaceAll('\r\n', '\n')
+          .replaceAll('\r', '\n')
+          .trim();
+      if (normalizedDefault == _legacyIndieVocalDefaultLyrics) {
+        defaultLyrics = '';
+      }
+    }
     return FmStation(
       id: id,
       frequencyMhz: isBuiltIn && fallback != null
@@ -363,10 +397,7 @@ class FmStation {
           ((map['timesignature'] as String?)?.trim().isNotEmpty == true)
               ? (map['timesignature'] as String).trim()
               : (fallback?.timesignature ?? '4'),
-      defaultLyrics:
-          (map['defaultLyrics'] as String?)?.trim() ??
-          fallback?.defaultLyrics ??
-          '',
+      defaultLyrics: defaultLyrics,
       paletteIndex: paletteIndex,
       language: 'auto',
       isBuiltIn: isBuiltIn,

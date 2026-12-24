@@ -300,10 +300,9 @@ class AndroidMusicBridge implements MusicBridgeApi {
   @override
   Future<MusicCapabilities?> musicGetCapabilities() async {
     try {
-      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-        'musicGetCapabilities',
-      );
-      return raw == null ? null : MusicCapabilities.fromMap(raw);
+      final raw = await _channel.invokeMethod<Object?>('musicGetCapabilities');
+      if (raw is! Map) return null;
+      return MusicCapabilities.fromMap(raw);
     } on Exception {
       return null;
     }

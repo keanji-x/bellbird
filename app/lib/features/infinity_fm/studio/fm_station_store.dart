@@ -296,8 +296,8 @@ class FmStationStore {
     required String caption,
     required int bpm,
     required int paletteIndex,
-    String keyscale = 'C minor',
-    String timesignature = '4',
+    String? keyscale,
+    String? timesignature,
     String defaultLyrics = '',
     bool? allowsRandomVocals,
     int? nowMs,
@@ -305,6 +305,8 @@ class FmStationStore {
     final cleanName = name.trim();
     final cleanCaption = caption.trim();
     if (cleanName.isEmpty || cleanCaption.isEmpty) return null;
+    final cleanKeyscale = keyscale?.trim() ?? '';
+    final cleanTimeSig = timesignature?.trim() ?? '';
     final existingIdx = (id != null && _safeIdRe.hasMatch(id))
         ? _customStations.indexWhere((s) => s.id == id)
         : -1;
@@ -318,6 +320,9 @@ class FmStationStore {
             cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName,
         caption: cleanCaption,
         bpm: bpm.clamp(40, 240),
+        keyscale: cleanKeyscale.isNotEmpty ? cleanKeyscale : current.keyscale,
+        timesignature:
+            cleanTimeSig.isNotEmpty ? cleanTimeSig : current.timesignature,
         paletteIndex: paletteIndex.abs() % MorandiPalette.allPalettes.length,
         defaultLyrics: defaultLyrics.trim(),
         allowsRandomVocals: allowsRandomVocals ?? current.allowsRandomVocals,
@@ -334,8 +339,8 @@ class FmStationStore {
       caption: cleanCaption,
       bpm: bpm,
       paletteIndex: paletteIndex,
-      keyscale: keyscale,
-      timesignature: timesignature,
+      keyscale: cleanKeyscale.isNotEmpty ? cleanKeyscale : 'C minor',
+      timesignature: cleanTimeSig.isNotEmpty ? cleanTimeSig : '4',
       defaultLyrics: defaultLyrics,
       allowsRandomVocals: allowsRandomVocals ?? true,
       nowMs: nowMs,

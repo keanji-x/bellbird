@@ -570,5 +570,228 @@ void main() {
       expect(plan.compiledLyrics, veryLong);
       expect(plan.lyricsSnapshot, veryLong);
     });
+
+    test('preserves multilingual Unicode lyrics (Russian, Arabic, halfwidth Katakana, Thai, Greek, accented Latin)', () {
+      final samples = <String, String>{
+        'russian': '[verse]\nНочь тихо падает на город\nОгни мерцают в тишине',
+        'arabic': '[verse]\nالليل يسقط بهدوء على المدينة\nالنجوم تلمع فوق البحر',
+        'halfwidth_katakana': '[verse]\nﾖﾙﾉｶｾﾞｶﾞﾌｸ\nﾏﾄﾞﾉｿﾄﾆﾂｷｶﾞﾐｴﾙ',
+        'thai': '[verse]\nสายลมยามค่ำคืนพัดผ่าน\nแสงดาวส่องสว่างบนท้องฟ้า',
+        'greek': '[verse]\nΗ νύχτα πέφτει ήσυχα στην πόλη',
+        'accented_latin': '[verse]\nUn café sous la lumière dorée\nLes souvenirs restent éveillés',
+      };
+      for (final entry in samples.entries) {
+        final plan = MusicPromptCompiler.compile(
+          stationId: 'rainy_jazz',
+          baseCaption: 'warm Rhodes piano',
+          bpm: 92,
+          seed: 12,
+          lyrics: entry.value,
+          capabilities: _aceV7Caps,
+        );
+        expect(plan.isVocal, isTrue, reason: '${entry.key} must be vocal');
+        expect(plan.compiledLyrics, entry.value, reason: '${entry.key} lyrics must be preserved');
+        expect(plan.lyricsSnapshot, entry.value);
+        expect(plan.estimatedLyricTokens, greaterThan(16), reason: '${entry.key} tokens must be > overhead');
+        expect(plan.durationSecs, inInclusiveRange(29.44, 106.24));
+      }
+
+      // Punctuation-only lines after tags stay instrumental.
+      final punctOnly = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano',
+        baseCaption: 'warm piano',
+        bpm: 84,
+        seed: 13,
+        lyrics: '[verse]\n... — !!!',
+      );
+      expect(punctOnly.isVocal, isFalse);
+      expect(punctOnly.compiledLyrics, isEmpty);
+    });
+
+    test('preserves purely instrumental bridge / instrumental only solo arrangement phrases', () {
+      final caption = MusicPromptCompiler.compileCaption(
+        baseCaption:
+            'dreamy rock, purely instrumental bridge, instrumental only solo, purely instrumental intro, no vocals, purely instrumental',
+        isVocal: true,
+      );
+      expect(caption, contains('purely instrumental bridge'));
+      expect(caption, contains('instrumental only solo'));
+      expect(caption, contains('purely instrumental intro'));
+      expect(caption.toLowerCase(), isNot(contains('no vocals')));
+      expect(caption, isNot(contains('purely instrumental,')));
+      expect(caption, endsWith(', expressive lead vocal, clear singing'));
+
+      final instTrailing = MusicPromptCompiler.compileCaption(
+        baseCaption: 'warm guitar, purely instrumental bridge',
+        isVocal: false,
+      );
+      expect(
+        instTrailing,
+        'warm guitar, purely instrumental bridge, instrumental',
+      );
+    });
+
+    test('explicit durationSecsOverride preserves exact precision within [2.0, 120.0]', () {
+      final exact = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano',
+        baseCaption: 'warm piano',
+        bpm: 84,
+        seed: 14,
+        durationSecsOverride: 28.125,
+      );
+      expect(exact.durationSecs, 28.125);
+
+      final clampedHigh = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano',
+        baseCaption: 'warm piano',
+        bpm: 84,
+        seed: 15,
+        durationSecsOverride: 199.75,
+      );
+      expect(clampedHigh.durationSecs, 120.0);
+
+      final clampedLow = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano',
+        baseCaption: 'warm piano',
+        bpm: 84,
+        seed: 16,
+        durationSecsOverride: 0.75,
+      );
+      expect(clampedLow.durationSecs, 2.0);
+    });
+
+    test('same lyrics produce longer duration at 68 BPM than 136 BPM', () {
+      final lyrics = _cjkTextOfLength(110);
+      final slow = MusicPromptCompiler.compile(
+        stationId: 'tea_chamber',
+        baseCaption: 'soft chamber ballad',
+        bpm: 68,
+        seed: 17,
+        lyrics: lyrics,
+        capabilities: _aceV7Caps,
+      );
+      final fast = MusicPromptCompiler.compile(
+        stationId: 'city_pop',
+        baseCaption: 'upbeat city pop',
+        bpm: 136,
+        seed: 17,
+        lyrics: lyrics,
+        capabilities: _aceV7Caps,
+      );
+      expect(slow.durationSecs, greaterThan(fast.durationSecs));
+    });
+
+    test('R2: legacy indie_vocal override migration & custom keyscale/timesignature updates & non-map capabilities', () async {
+      final legacyIndieJson = jsonEncode({
+        'version': 1,
+        'builtInOverrides': {
+          'indie_vocal': {
+            'id': 'indie_vocal',
+            'frequencyMhz': 107.4,
+            'caption':
+                'soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere',
+            'bpm': 96,
+            'keyscale': 'D major',
+            'timesignature': '4',
+            'defaultLyrics':
+                '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door',
+            'paletteIndex': 5,
+          },
+        },
+      });
+      final migratedStore = FmStationStore()..loadFromJsonString(legacyIndieJson);
+      final indie = migratedStore.stationById('indie_vocal');
+      expect(indie.caption, FmStation.byId('indie_vocal').caption);
+      expect(indie.defaultLyrics, isEmpty);
+
+      // User-customized lyrics on indie_vocal must be preserved.
+      final customIndieJson = jsonEncode({
+        'version': 1,
+        'builtInOverrides': {
+          'indie_vocal': {
+            'id': 'indie_vocal',
+            'frequencyMhz': 107.4,
+            'caption': 'custom acoustic room',
+            'bpm': 92,
+            'keyscale': 'D major',
+            'timesignature': '4',
+            'defaultLyrics': '[verse]\nUser custom line',
+            'paletteIndex': 5,
+          },
+        },
+      });
+      final customIndieStore = FmStationStore()
+        ..loadFromJsonString(customIndieJson);
+      final customIndie = customIndieStore.stationById('indie_vocal');
+      expect(customIndie.caption, 'custom acoustic room');
+      expect(customIndie.defaultLyrics, '[verse]\nUser custom line');
+
+      // Custom station saveCustomStation applies keyscale/timesignature and bumps stationRevision.
+      final store = FmStationStore();
+      final created = store.addCustomStation(
+        frequencyMhz: 94.0,
+        name: 'Echoes',
+        caption: 'dreamy tape delay guitar',
+        bpm: 90,
+        keyscale: 'A minor',
+        timesignature: '4',
+        paletteIndex: 2,
+      )!;
+      expect(created.stationRevision, 1);
+
+      // Omitting keyscale/timesignature preserves them without bumping revision.
+      final untouched = store.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 94.0,
+        name: 'Echoes II',
+        caption: 'dreamy tape delay guitar',
+        bpm: 90,
+        paletteIndex: 2,
+      )!;
+      expect(untouched.keyscale, 'A minor');
+      expect(untouched.timesignature, '4');
+      expect(untouched.stationRevision, 1);
+
+      final keyUpdated = store.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 94.0,
+        name: 'Echoes II',
+        caption: 'dreamy tape delay guitar',
+        bpm: 90,
+        keyscale: 'E minor',
+        paletteIndex: 2,
+      )!;
+      expect(keyUpdated.keyscale, 'E minor');
+      expect(keyUpdated.timesignature, '4');
+      expect(keyUpdated.stationRevision, 2);
+
+      final sigUpdated = store.saveCustomStation(
+        id: created.id,
+        frequencyMhz: 94.0,
+        name: 'Echoes II',
+        caption: 'dreamy tape delay guitar',
+        bpm: 90,
+        timesignature: '3',
+        paletteIndex: 2,
+      )!;
+      expect(sigUpdated.keyscale, 'E minor');
+      expect(sigUpdated.timesignature, '3');
+      expect(sigUpdated.stationRevision, 3);
+
+      // Non-Map return values from musicGetCapabilities must return null without TypeError.
+      const channel = MethodChannel(BellbirdChannels.tts);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final bridge = AndroidMusicBridge(channel: channel);
+      for (final badPayload in <Object?>['not-a-map', [1, 2, 3], 42, true]) {
+        messenger.setMockMethodCallHandler(channel, (_) async => badPayload);
+        expect(
+          await bridge.musicGetCapabilities(),
+          isNull,
+          reason: 'payload=$badPayload must return null safely',
+        );
+      }
+    });
   });
 }

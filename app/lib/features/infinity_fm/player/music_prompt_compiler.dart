@@ -158,8 +158,15 @@ class MusicPromptCompiler {
   static final RegExp _clauseSplitRe = RegExp(r'[,;]+');
   static final RegExp _multiSpaceRe = RegExp(r'\s+');
   static final RegExp _trailingClausePunctRe = RegExp(r'[,;\s]+$');
+  static const String _arrangementNouns =
+      r'bridge|solo|intro|outro|break|interlude|section|passage|riff|motif|hook|part|theme|melody|chorus|verse|fill|groove|bed|backing|opening|ending';
+
   static final RegExp _trailingInstrumentalPolarityRe = RegExp(
-    r'(?:^|[,;]\s*)(?:purely\s+instrumental|instrumental\s+only|instrumental\s+track|instrumental\s+version|instrumental|no\s+vocals?|without\s+vocals?|vocal[\s-]?free|no\s+singing)[.\s]*$',
+    '(?:^|[,;]\\s*)(?:purely\\s+instrumental(?!\\s+(?:$_arrangementNouns)\\b)|'
+    'instrumental\\s+only(?!\\s+(?:$_arrangementNouns)\\b)|'
+    'instrumental\\s+track|instrumental\\s+version|'
+    'instrumental(?!\\s+(?:$_arrangementNouns)\\b)|'
+    'no\\s+vocals?|without\\s+vocals?|vocal[\\s-]?free|no\\s+singing)[.\\s]*\$',
     caseSensitive: false,
   );
   static final RegExp _standaloneInstrumentalClauseRe = RegExp(
@@ -167,7 +174,9 @@ class MusicPromptCompiler {
     caseSensitive: false,
   );
   static final RegExp _inlineInstrumentalModifierRe = RegExp(
-    r'\b(?:with\s+)?(?:purely\s+instrumental|instrumental\s+only|no\s+vocals?|without\s+vocals?|vocal[\s-]?free|no\s+singing)\b',
+    '\\b(?:with\\s+)?(?:purely\\s+instrumental(?!\\s+(?:$_arrangementNouns)\\b)|'
+    'instrumental\\s+only(?!\\s+(?:$_arrangementNouns)\\b)|'
+    'no\\s+vocals?|without\\s+vocals?|vocal[\\s-]?free|no\\s+singing)\\b',
     caseSensitive: false,
   );
   static final RegExp _hasVocalCueRe = RegExp(
@@ -183,13 +192,36 @@ class MusicPromptCompiler {
     r'\[(verse|chorus|bridge|outro|instrumental)\]',
     caseSensitive: false,
   );
-  static final RegExp _cjkCharRe = RegExp(
-    r'[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]',
+  static final RegExp _unicodeLetterOrNumberRe = RegExp(
+    r'[\p{L}\p{N}]',
+    unicode: true,
   );
-  static final RegExp _latinWordRe = RegExp(r"[A-Za-z]+(?:['-][A-Za-z]+)*");
-  static final RegExp _digitRunRe = RegExp(r'[0-9]+');
-  static final RegExp _vowelGroupRe = RegExp(r'[aeiouy]+', caseSensitive: false);
-  static final RegExp _punctRe = RegExp(r'[^\s\w\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF]');
+  static final RegExp _cjkAndKanaCharRe = RegExp(
+    r'[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uFF66-\uFF9D]',
+  );
+  static final RegExp _seaScriptRunRe = RegExp(
+    r'[\u0E00-\u0EFF\u1000-\u109F\u1780-\u17FF]+',
+  );
+  static final RegExp _unicodeWordRe = RegExp(
+    r"[\p{L}]+(?:['-][\p{L}]+)*",
+    unicode: true,
+  );
+  static final RegExp _unicodeTokenWordRe = RegExp(
+    r"[\p{L}\p{N}]+(?:['-][\p{L}\p{N}]+)*",
+    unicode: true,
+  );
+  static final RegExp _digitRunRe = RegExp(r'[\p{N}]+', unicode: true);
+  static final RegExp _vowelGroupRe = RegExp(
+    r'[aeiouyàáâãäåèéêëìíîïòóôõöøùúûüýÿāăąēĕėęěīĭįōŏőūŭůűаеёиоуыэюяαεηιουωάέήίόύώ]+',
+    caseSensitive: false,
+  );
+  static final RegExp _latinOrCyrillicOrGreekRe = RegExp(
+    r'[\u0041-\u024F\u0370-\u03FF\u0400-\u04FF]',
+  );
+  static final RegExp _punctRe = RegExp(
+    r'[^\s\p{L}\p{N}\p{M}]',
+    unicode: true,
+  );
 
   /// Strips standalone instrumental polarity directives while preserving
   /// musical arrangement phrases such as `instrumental bridge`,
@@ -281,6 +313,7 @@ class MusicPromptCompiler {
     int tags = 0;
     int punctuation = 0;
     double syllables = 0.0;
+    bool hasVocalChar = false;
     bool openSectionHasText = false;
     bool currentTagIsVocal = false;
 
@@ -312,7 +345,12 @@ class MusicPromptCompiler {
         }
         continue;
       }
+      if (!_unicodeLetterOrNumberRe.hasMatch(trimmedLine)) {
+        punctuation += _punctRe.allMatches(trimmedLine).length;
+        continue;
+      }
       vocalLines++;
+      hasVocalChar = true;
       openSectionHasText = true;
       currentTagIsVocal = false;
       syllables += _estimateLineSyllables(trimmedLine);
@@ -320,10 +358,12 @@ class MusicPromptCompiler {
     }
     closeVocalSectionIfPopulated();
 
-    final hasVocalText = vocalLines > 0 && syllables > 0.0;
+    final hasVocalText = vocalLines > 0 && hasVocalChar;
+    final effectiveSyllables =
+        hasVocalText && syllables <= 0.0 ? vocalLines.toDouble() : syllables;
     return (
       hasVocalText: hasVocalText,
-      syllables: syllables,
+      syllables: effectiveSyllables,
       lines: vocalLines,
       vocalSections: vocalSections,
       instrumentalBreaks: instrumentalBreaks,
@@ -335,26 +375,49 @@ class MusicPromptCompiler {
 
   static double _estimateLineSyllables(String line) {
     double count = 0.0;
-    count += _cjkCharRe.allMatches(line).length;
-    for (final match in _latinWordRe.allMatches(line)) {
-      count += _estimateEnglishWordSyllables(match.group(0)!);
+    // Count CJK, Hiragana, Katakana, halfwidth Katakana, and Hangul once each.
+    count += _cjkAndKanaCharRe.allMatches(line).length;
+    var rest = line.replaceAll(_cjkAndKanaCharRe, ' ');
+
+    // Southeast Asian scripts (Thai, Lao, Myanmar, Khmer): estimate by base
+    // letter count excluding combining marks.
+    rest = rest.replaceAllMapped(_seaScriptRunRe, (match) {
+      final baseChars = match
+          .group(0)!
+          .replaceAll(RegExp(r'\p{M}', unicode: true), '')
+          .length;
+      count += math.max(1, (baseChars / 2.0).ceil());
+      return ' ';
+    });
+
+    // Remaining Unicode words (Latin + accents, Cyrillic/Russian, Greek,
+    // Arabic, Hebrew, Devanagari, etc.).
+    for (final match in _unicodeWordRe.allMatches(rest)) {
+      count += _estimateWordSyllables(match.group(0)!);
     }
-    for (final match in _digitRunRe.allMatches(line)) {
+    rest = rest.replaceAll(_unicodeWordRe, ' ');
+
+    // Digit runs (including non-ASCII Unicode digits).
+    for (final match in _digitRunRe.allMatches(rest)) {
       final len = match.group(0)!.length;
       count += math.max(1, (len + 1) ~/ 2);
     }
     return count;
   }
 
-  static int _estimateEnglishWordSyllables(String word) {
+  static int _estimateWordSyllables(String word) {
     final lower = word.toLowerCase();
-    if (lower.length <= 3) return 1;
-    var groups = _vowelGroupRe.allMatches(lower).length;
-    if (groups == 0) return 1;
-    if (lower.endsWith('e') && !lower.endsWith('le') && groups > 1) {
-      groups--;
+    if (_latinOrCyrillicOrGreekRe.hasMatch(lower)) {
+      if (lower.length <= 3) return 1;
+      var groups = _vowelGroupRe.allMatches(lower).length;
+      if (groups == 0) return math.max(1, (lower.length / 2.5).ceil());
+      if (lower.endsWith('e') && !lower.endsWith('le') && groups > 1) {
+        groups--;
+      }
+      return math.max(1, groups);
     }
-    return math.max(1, groups);
+    // Abjads / other scripts without explicit vowels (e.g. Arabic, Hebrew).
+    return math.max(1, (lower.length / 2.5).ceil());
   }
 
   /// Conservative token estimate aligned against native tokenizer bounds so
@@ -368,17 +431,24 @@ class MusicPromptCompiler {
     final bodyWithoutTags = normalized
         .replaceAll(_inlineSectionTagRe, ' ')
         .trim();
-    final cjkCount = _cjkCharRe.allMatches(bodyWithoutTags).length;
+    final cjkCount = _cjkAndKanaCharRe.allMatches(bodyWithoutTags).length;
+    var rest = bodyWithoutTags.replaceAll(_cjkAndKanaCharRe, ' ');
+
+    int seaTokens = 0;
+    rest = rest.replaceAllMapped(_seaScriptRunRe, (match) {
+      seaTokens += match.group(0)!.length;
+      return ' ';
+    });
+
     int wordTokens = 0;
-    for (final match in RegExp(r"[A-Za-z0-9]+(?:['-][A-Za-z0-9]+)*").allMatches(
-      bodyWithoutTags,
-    )) {
+    for (final match in _unicodeTokenWordRe.allMatches(rest)) {
       wordTokens += math.max(1, (match.group(0)!.length / 4.0).ceil());
     }
     const framingOverheadTokens = 16;
     return framingOverheadTokens +
         (analysis.tags * 3) +
         cjkCount +
+        seaTokens +
         wordTokens +
         (analysis.newlines / 2.0).ceil() +
         (analysis.punctuation / 3.0).ceil();
@@ -538,7 +608,7 @@ class MusicPromptCompiler {
 
     final double durationSecs;
     if (durationSecsOverride != null && durationSecsOverride.isFinite) {
-      durationSecs = _roundHundredths(durationSecsOverride.clamp(2.0, 120.0));
+      durationSecs = durationSecsOverride.clamp(2.0, 120.0);
     } else if (isVocal) {
       durationSecs = estimateVocalDurationSecs(
         rawLyrics: compiledLyrics,
