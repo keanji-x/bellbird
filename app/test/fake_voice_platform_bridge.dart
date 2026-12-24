@@ -691,6 +691,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   Completer<MusicPlaybackEvent?>? musicGetStateCompleter;
+  MusicCapabilities? musicCapabilities;
+  final List<bool> musicSaveFavoriteFullSegments = <bool>[];
 
   @override
   Future<MusicPlaybackEvent?> musicGetState() async {
@@ -698,6 +700,9 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     if (c != null) return c.future;
     return musicState;
   }
+
+  @override
+  Future<MusicCapabilities?> musicGetCapabilities() async => musicCapabilities;
 
   List<int> musicSeekCalls = [];
   MusicSessionHistory musicSessionHistory = const MusicSessionHistory();
@@ -766,8 +771,10 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    bool fullSegment = false,
   }) async {
     musicSaveFavoriteCount++;
+    musicSaveFavoriteFullSegments.add(fullSegment);
     final gate = musicSaveFavoriteGate;
     if (gate != null) await gate.future;
     if (!musicSaveFavoriteOk) {

@@ -910,7 +910,7 @@ void main() {
       final indieStation = FmStation.defaultStations.firstWhere(
         (st) => st.id == 'indie_vocal',
       );
-      // 1. Default vocal resume (isVocal: true, lyricId: null) keeps preset defaultLyrics.
+      // 1. Default vocal resume (isVocal: true, lyricId: null) stays empty on neutralized stations.
       final fakeDefault = FakeVoicePlatformBridge(
         engineStatus: const EngineStatus(
           ready: true,
@@ -939,14 +939,14 @@ void main() {
       await ctrlDefault.activate();
       expect(ctrlDefault.resumeCandidate?.id, 'trk_indie');
       final vsBefore = InfinityFmViewState.fromController(ctrlDefault);
-      expect(vsBefore.activeTrackLyrics, indieStation.defaultLyrics);
-      expect(vsBefore.activeTrackLyrics, isNotEmpty);
+      expect(indieStation.defaultLyrics, isEmpty);
+      expect(vsBefore.activeTrackLyrics, isEmpty);
 
       await ctrlDefault.togglePlayPause();
       expect(ctrlDefault.resumeCandidate, isNull);
       expect(ctrlDefault.playingCachedId, 'trk_indie');
       final vsAfter = InfinityFmViewState.fromController(ctrlDefault);
-      expect(vsAfter.activeTrackLyrics, indieStation.defaultLyrics);
+      expect(vsAfter.activeTrackLyrics, isEmpty);
       ctrlDefault.dispose();
 
       // 2. Custom lyric resume resolves from lyricsNotebook and survives togglePlayPause.

@@ -69,7 +69,10 @@ void main() {
       );
       final decoded = jsonDecode(tune.toRequestJson(seed: 2048))
           as Map<String, dynamic>;
-      expect(decoded['caption'], 'soft saxophone over midnight rain');
+      expect(
+        decoded['caption'],
+        'soft saxophone over midnight rain, instrumental',
+      );
       expect(decoded['lyrics'], '');
       expect(decoded['duration_secs'], 30.0);
       expect(decoded['quality_profile'], 'fast');
@@ -146,7 +149,7 @@ void main() {
               as Map<String, dynamic>;
       expect(
         fallbackJson['caption'],
-        FmStation.byId('lofi_piano').caption,
+        '${FmStation.byId('lofi_piano').caption}, instrumental',
       );
       expect(fallbackJson['duration_secs'], 28.16);
       expect(fallbackJson['bpm'], 84);
@@ -229,13 +232,27 @@ void main() {
       expect(unknownThermal.remoteAction, isNull);
     });
 
-    test('MusicTuneConfig distinguishes null vs explicit empty customLyrics', () {
+    test('MusicTuneConfig neutral defaultStations have empty defaultLyrics and compile polarity cleanly', () {
       const keepDefault = MusicTuneConfig(presetId: 'indie_vocal');
-      expect(keepDefault.effectiveLyrics, isNotEmpty);
+      expect(keepDefault.effectiveLyrics, '');
+      final defaultJson =
+          jsonDecode(keepDefault.toRequestJson(seed: 1))
+              as Map<String, dynamic>;
+      expect(defaultJson['lyrics'], '');
       expect(
-        jsonDecode(keepDefault.toRequestJson(seed: 1))['lyrics'],
-        FmStation.byId('indie_vocal').defaultLyrics,
+        defaultJson['caption'],
+        '${FmStation.byId('indie_vocal').caption}, instrumental',
       );
+
+      const withLyrics = MusicTuneConfig(
+        presetId: 'indie_vocal',
+        customLyrics: '[verse]\nSoft light falls across the floor',
+      );
+      expect(withLyrics.effectiveLyrics, contains('Soft light falls'));
+      final vocalJson =
+          jsonDecode(withLyrics.toRequestJson(seed: 2)) as Map<String, dynamic>;
+      expect(vocalJson['lyrics'], withLyrics.effectiveLyrics);
+      expect(vocalJson['caption'], contains('expressive lead vocal'));
 
       const forceInstrumental = MusicTuneConfig(
         presetId: 'indie_vocal',
@@ -243,7 +260,7 @@ void main() {
       );
       expect(forceInstrumental.effectiveLyrics, '');
       expect(
-        jsonDecode(forceInstrumental.toRequestJson(seed: 2))['lyrics'],
+        jsonDecode(forceInstrumental.toRequestJson(seed: 3))['lyrics'],
         '',
       );
     });
@@ -1306,7 +1323,10 @@ void main() {
       expect(fake.musicStartCalls.length, 2);
       final req = jsonDecode(fake.musicStartCalls.last.requestJson)
           as Map<String, dynamic>;
-      expect(req['caption'], 'warm analog sunset synthwave');
+      expect(
+        req['caption'],
+        'warm analog sunset synthwave, expressive lead vocal, clear singing',
+      );
       expect(req['bpm'], 118);
       expect(req['lyrics'], 'Neon lights fade slow');
 

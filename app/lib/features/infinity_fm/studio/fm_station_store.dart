@@ -70,10 +70,14 @@ class FmStationStore {
     Map<String, FmStation>? builtInOverrides,
     List<FmStation>? customStations,
     List<LyricDraft>? userLyrics,
+    Set<String>? builtInLyricsInRadioPool,
     Map<MusicRenderMode, MusicQualityProbeRecord>? probeRecords,
   }) : _builtInOverrides = Map<String, FmStation>.of(builtInOverrides ?? {}),
        _customStations = List<FmStation>.of(customStations ?? const []),
        _userLyrics = List<LyricDraft>.of(userLyrics ?? const []),
+       _builtInLyricsInRadioPool = Set<String>.of(
+         builtInLyricsInRadioPool ?? const <String>{},
+       ),
        _probeRecords = Map<MusicRenderMode, MusicQualityProbeRecord>.of(
          probeRecords ?? {},
        );
@@ -89,7 +93,18 @@ class FmStationStore {
   final Map<String, FmStation> _builtInOverrides;
   final List<FmStation> _customStations;
   final List<LyricDraft> _userLyrics;
+  final Set<String> _builtInLyricsInRadioPool;
   final Map<MusicRenderMode, MusicQualityProbeRecord> _probeRecords;
+
+  static bool _stationAudioChanged(FmStation before, FmStation after) =>
+      before.caption != after.caption ||
+      before.bpm != after.bpm ||
+      before.keyscale != after.keyscale ||
+      before.timesignature != after.timesignature ||
+      before.allowsRandomVocals != after.allowsRandomVocals;
+
+  static String _normalizeLyricText(String raw) =>
+      raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
 
   String _nextCustomStationId() {
     String candidate = generateSecureStudioId('fm_');
@@ -143,7 +158,10 @@ class FmStationStore {
       ..sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
     return List<LyricDraft>.unmodifiable([
       ...userSorted,
-      ...LyricDraft.builtInSamples,
+      for (final sample in LyricDraft.builtInSamples)
+        _builtInLyricsInRadioPool.contains(sample.id)
+            ? sample.copyWith(inRadioPool: true)
+            : sample,
     ]);
   }
 
@@ -180,7 +198,11 @@ class FmStationStore {
       if (draft.id == id) return draft;
     }
     for (final sample in LyricDraft.builtInSamples) {
-      if (sample.id == id) return sample;
+      if (sample.id == id) {
+        return _builtInLyricsInRadioPool.contains(sample.id)
+            ? sample.copyWith(inRadioPool: true)
+            : sample;
+      }
     }
     return null;
   }
@@ -233,6 +255,7 @@ class FmStationStore {
     String keyscale = 'C minor',
     String timesignature = '4',
     String defaultLyrics = '',
+    bool allowsRandomVocals = true,
     int? nowMs,
   }) {
     if (isCustomStationLimitReached) return null;
@@ -255,6 +278,8 @@ class FmStationStore {
       defaultLyrics: defaultLyrics.trim(),
       paletteIndex: paletteIndex.abs() % MorandiPalette.allPalettes.length,
       isBuiltIn: false,
+      allowsRandomVocals: allowsRandomVocals,
+      stationRevision: 1,
     );
     _customStations.add(station);
     return station;
@@ -274,6 +299,7 @@ class FmStationStore {
     String keyscale = 'C minor',
     String timesignature = '4',
     String defaultLyrics = '',
+    bool? allowsRandomVocals,
     int? nowMs,
   }) {
     final cleanName = name.trim();
@@ -286,7 +312,7 @@ class FmStationStore {
       final snapped = snapFrequency(frequencyMhz);
       if (isFrequencyOccupied(snapped, excludeStationId: id)) return null;
       final current = _customStations[existingIdx];
-      final updated = current.copyWith(
+      final candidate = current.copyWith(
         frequencyMhz: snapped,
         customName:
             cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName,
@@ -294,7 +320,11 @@ class FmStationStore {
         bpm: bpm.clamp(40, 240),
         paletteIndex: paletteIndex.abs() % MorandiPalette.allPalettes.length,
         defaultLyrics: defaultLyrics.trim(),
+        allowsRandomVocals: allowsRandomVocals ?? current.allowsRandomVocals,
       );
+      final updated = _stationAudioChanged(current, candidate)
+          ? candidate.copyWith(stationRevision: current.stationRevision + 1)
+          : candidate;
       _customStations[existingIdx] = updated;
       return updated;
     }
@@ -307,6 +337,7 @@ class FmStationStore {
       keyscale: keyscale,
       timesignature: timesignature,
       defaultLyrics: defaultLyrics,
+      allowsRandomVocals: allowsRandomVocals ?? true,
       nowMs: nowMs,
     );
   }
@@ -314,6 +345,8 @@ class FmStationStore {
   /// Updates either a built-in station (persisting an override while keeping
   /// its official frequency) or a live custom station (including moving to a
   /// free frequency). Blank caption preserves a live station's existing caption.
+  /// Automatically increments [FmStation.stationRevision] when acoustic fields
+  /// (`caption`, `bpm`, `keyscale`, `timesignature`, `allowsRandomVocals`) change.
   /// If [id] is neither a built-in nor a live custom station (e.g. stale edit
   /// for a deleted custom station), delegates to [saveCustomStation] to mint a
   /// fresh `Random.secure()` ID with conflict and limit checks.
@@ -323,10 +356,19 @@ class FmStationStore {
     String? customName,
     String? caption,
     int? bpm,
+    String? keyscale,
+    String? timesignature,
     int? paletteIndex,
     String? defaultLyrics,
+    bool? allowsRandomVocals,
   }) {
     String keepCaption(String? next, String existing) {
+      if (next == null) return existing;
+      final trimmed = next.trim();
+      return trimmed.isNotEmpty ? trimmed : existing;
+    }
+
+    String keepNonEmpty(String? next, String existing) {
       if (next == null) return existing;
       final trimmed = next.trim();
       return trimmed.isNotEmpty ? trimmed : existing;
@@ -336,19 +378,25 @@ class FmStationStore {
     if (isDef) {
       final base = stationById(id);
       final cleanName = customName?.trim();
-      final updated = base.copyWith(
+      final candidate = base.copyWith(
         customName: (cleanName != null && cleanName.isNotEmpty)
             ? (cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName)
             : base.customName,
         caption: keepCaption(caption, base.caption),
         bpm: bpm?.clamp(40, 240) ?? base.bpm,
+        keyscale: keepNonEmpty(keyscale, base.keyscale),
+        timesignature: keepNonEmpty(timesignature, base.timesignature),
         paletteIndex: paletteIndex != null
             ? paletteIndex.abs() % MorandiPalette.allPalettes.length
             : base.paletteIndex,
         defaultLyrics: defaultLyrics != null
             ? defaultLyrics.trim()
             : base.defaultLyrics,
+        allowsRandomVocals: allowsRandomVocals ?? base.allowsRandomVocals,
       );
+      final updated = _stationAudioChanged(base, candidate)
+          ? candidate.copyWith(stationRevision: base.stationRevision + 1)
+          : candidate;
       _builtInOverrides[id] = updated;
       return updated;
     }
@@ -360,8 +408,15 @@ class FmStationStore {
         name: customName ?? '',
         caption: caption ?? '',
         bpm: bpm ?? FmStation.defaultStations.first.bpm,
+        keyscale: keyscale?.trim().isNotEmpty == true
+            ? keyscale!.trim()
+            : 'C minor',
+        timesignature: timesignature?.trim().isNotEmpty == true
+            ? timesignature!.trim()
+            : '4',
         paletteIndex: paletteIndex ?? 0,
         defaultLyrics: defaultLyrics ?? '',
+        allowsRandomVocals: allowsRandomVocals,
       );
     }
     final current = _customStations[idx];
@@ -370,20 +425,26 @@ class FmStationStore {
         : current.frequencyMhz;
     if (isFrequencyOccupied(nextFreq, excludeStationId: id)) return null;
     final cleanName = customName?.trim();
-    final updated = current.copyWith(
+    final candidate = current.copyWith(
       frequencyMhz: nextFreq,
       customName: (cleanName != null && cleanName.isNotEmpty)
           ? (cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName)
           : current.customName,
       caption: keepCaption(caption, current.caption),
       bpm: bpm?.clamp(40, 240) ?? current.bpm,
+      keyscale: keepNonEmpty(keyscale, current.keyscale),
+      timesignature: keepNonEmpty(timesignature, current.timesignature),
       paletteIndex: paletteIndex != null
           ? paletteIndex.abs() % MorandiPalette.allPalettes.length
           : current.paletteIndex,
       defaultLyrics: defaultLyrics != null
           ? defaultLyrics.trim()
           : current.defaultLyrics,
+      allowsRandomVocals: allowsRandomVocals ?? current.allowsRandomVocals,
     );
+    final updated = _stationAudioChanged(current, candidate)
+        ? candidate.copyWith(stationRevision: current.stationRevision + 1)
+        : candidate;
     _customStations[idx] = updated;
     return updated;
   }
@@ -416,10 +477,15 @@ class FmStationStore {
         ? _userLyrics.indexWhere((d) => d.id == id)
         : -1;
     if (existingIdx >= 0) {
-      final updated = _userLyrics[existingIdx].copyWith(
+      final current = _userLyrics[existingIdx];
+      final textChanged =
+          _normalizeLyricText(current.rawLyrics) !=
+          _normalizeLyricText(cleanLyrics);
+      final updated = current.copyWith(
         title: cappedTitle,
         rawLyrics: cleanLyrics,
         updatedAtMs: ts,
+        revision: textChanged ? current.revision + 1 : current.revision,
       );
       _userLyrics[existingIdx] = updated;
       return updated;
@@ -434,9 +500,31 @@ class FmStationStore {
       rawLyrics: cleanLyrics,
       isBuiltIn: false,
       updatedAtMs: ts,
+      inRadioPool: false,
+      revision: 1,
     );
     _userLyrics.insert(0, created);
     return created;
+  }
+
+  /// Explicitly toggles whether a user draft or built-in lyric sample may be
+  /// sampled into the radio pool. Completely decoupled from pinning/favorites
+  /// and never bumps [LyricDraft.revision].
+  bool setLyricInRadioPool(String id, bool enabled) {
+    final userIdx = _userLyrics.indexWhere((d) => d.id == id);
+    if (userIdx >= 0) {
+      final current = _userLyrics[userIdx];
+      _userLyrics[userIdx] = current.copyWith(inRadioPool: enabled);
+      return true;
+    }
+    final isBuiltInSample = LyricDraft.builtInSamples.any((s) => s.id == id);
+    if (!isBuiltInSample) return false;
+    if (enabled) {
+      _builtInLyricsInRadioPool.add(id);
+    } else {
+      _builtInLyricsInRadioPool.remove(id);
+    }
+    return true;
   }
 
   bool deleteLyricDraft(String id) {
@@ -460,6 +548,9 @@ class FmStationStore {
         for (final d in _userLyrics)
           if (d.id != excludeLyricId) d.toJson(),
       ],
+      if (_builtInLyricsInRadioPool.isNotEmpty)
+        'builtInLyricsInRadioPool':
+            _builtInLyricsInRadioPool.toList()..sort(),
       'probes': <String, Object?>{
         for (final e in _probeRecords.entries) e.key.name: e.value.toJson(),
       },
@@ -485,6 +576,7 @@ class FmStationStore {
       _builtInOverrides.clear();
       _customStations.clear();
       _userLyrics.clear();
+      _builtInLyricsInRadioPool.clear();
       _probeRecords.clear();
 
       final rawOverrides = decoded['builtInOverrides'];
@@ -564,6 +656,21 @@ class FmStationStore {
             _userLyrics.add(draft);
           } catch (_) {
             // Skip malformed single draft without dropping others.
+          }
+        }
+      }
+
+      final builtInSampleIds = <String>{
+        for (final s in LyricDraft.builtInSamples) s.id,
+      };
+      final rawPool = decoded['builtInLyricsInRadioPool'];
+      if (rawPool is List) {
+        for (final item in rawPool) {
+          if (item is String) {
+            final clean = item.trim();
+            if (builtInSampleIds.contains(clean)) {
+              _builtInLyricsInRadioPool.add(clean);
+            }
           }
         }
       }

@@ -44,6 +44,7 @@ abstract class MusicBridgeApi {
   Future<int?> musicResume();
   Future<void> musicStop();
   Future<MusicPlaybackEvent?> musicGetState();
+  Future<MusicCapabilities?> musicGetCapabilities();
   Future<bool> musicSeek(int positionMs);
   Future<MusicSessionHistory> musicGetSessionHistory();
   Future<({bool ok, String code})> musicPlayCachedTrack(
@@ -62,6 +63,7 @@ abstract class MusicBridgeApi {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    bool fullSegment = false,
   });
   Future<List<MusicFavorite>> musicListFavorites();
   Future<bool> musicDeleteFavorite(String id);
@@ -296,6 +298,18 @@ class AndroidMusicBridge implements MusicBridgeApi {
   }
 
   @override
+  Future<MusicCapabilities?> musicGetCapabilities() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicGetCapabilities',
+      );
+      return raw == null ? null : MusicCapabilities.fromMap(raw);
+    } on Exception {
+      return null;
+    }
+  }
+
+  @override
   Future<bool> musicSeek(int positionMs) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -379,6 +393,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    bool fullSegment = false,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -392,6 +407,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'seconds': seconds.clamp(1, 30),
           if (lyricId != null && lyricId.trim().isNotEmpty)
             'lyricId': lyricId.trim(),
+          'fullSegment': fullSegment,
         },
       );
       if (raw == null) {
