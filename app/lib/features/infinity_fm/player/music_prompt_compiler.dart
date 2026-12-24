@@ -155,8 +155,10 @@ class MusicPromptCompiler {
   static const double defaultMaxVocalDurationSecs = 106.24;
   static const int defaultLyricsMaxTokens = 384;
 
-  static final RegExp _clauseSplitRe = RegExp(r'[,;]+');
-  static final RegExp _parenClauseRe = RegExp(r'\(([^()]*)\)');
+  static final RegExp _innerClauseSplitRe = RegExp(r'[,;，；]+');
+  static final RegExp _parenClauseRe = RegExp(
+    r'([(\uFF08])([^()\uFF08\uFF09]*)([)\uFF09])',
+  );
   static final RegExp _multiSpaceRe = RegExp(r'\s+');
   static final RegExp _trailingClausePunctRe = RegExp(r'[,;\s]+$');
   static final RegExp _standaloneInstrumentalClauseRe = RegExp(
@@ -214,36 +216,54 @@ class MusicPromptCompiler {
     unicode: true,
   );
 
-  /// Strips only standalone instrumental polarity clauses (delimited by `,`,
-  /// `;`, or parentheses). Any clause containing additional arrangement words
-  /// such as `purely instrumental guitar solo`, `warm instrumental acoustic
-  /// bridge`, or `instrumental intro` is preserved verbatim.
+  /// Strips only standalone instrumental polarity clauses.
+  ///
+  /// Parenthetical groups (`(...)` / `（...）`) are processed first so multi-clause
+  /// groups like `warm jazz (no vocals, soft drums)` become
+  /// `warm jazz (soft drums)` without splitting on inner commas. Top-level
+  /// clauses are then split outside parentheses and dropped only when the whole
+  /// clause is a standalone polarity directive.
   static String stripInstrumentalPolarity(String rawCaption) {
     final trimmed = rawCaption.trim();
     if (trimmed.isEmpty) return '';
-    final kept = <String>[];
-    for (final rawClause in trimmed.split(_clauseSplitRe)) {
-      var clause = rawClause.replaceAll(_multiSpaceRe, ' ').trim();
-      if (clause.isEmpty) continue;
-      if (_standaloneInstrumentalClauseRe.hasMatch(clause)) continue;
-      if (_parenClauseRe.hasMatch(clause)) {
-        clause = clause
-            .replaceAllMapped(_parenClauseRe, (match) {
-              final inner = match.group(1) ?? '';
-              final innerKept = <String>[];
-              for (final part in inner.split(_clauseSplitRe)) {
-                final cleanPart = part.replaceAll(_multiSpaceRe, ' ').trim();
-                if (cleanPart.isEmpty) continue;
-                if (_standaloneInstrumentalClauseRe.hasMatch(cleanPart)) {
-                  continue;
-                }
-                innerKept.add(cleanPart);
-              }
-              return innerKept.isEmpty ? '' : '(${innerKept.join(', ')})';
-            })
-            .replaceAll(_multiSpaceRe, ' ')
-            .trim();
+
+    final processed = trimmed.replaceAllMapped(_parenClauseRe, (match) {
+      final open = match.group(1)!;
+      final inner = match.group(2) ?? '';
+      final close = match.group(3)!;
+      final innerKept = <String>[];
+      for (final part in inner.split(_innerClauseSplitRe)) {
+        final cleanPart = part.replaceAll(_multiSpaceRe, ' ').trim();
+        if (cleanPart.isEmpty) continue;
+        if (_standaloneInstrumentalClauseRe.hasMatch(cleanPart)) continue;
+        innerKept.add(cleanPart);
       }
+      return innerKept.isEmpty ? '' : '$open${innerKept.join(', ')}$close';
+    });
+
+    final topClauses = <String>[];
+    final buf = StringBuffer();
+    int parenDepth = 0;
+    for (var i = 0; i < processed.length; i++) {
+      final ch = processed[i];
+      if (ch == '(' || ch == '\uFF08') {
+        parenDepth++;
+        buf.write(ch);
+      } else if (ch == ')' || ch == '\uFF09') {
+        if (parenDepth > 0) parenDepth--;
+        buf.write(ch);
+      } else if (parenDepth == 0 && (ch == ',' || ch == ';')) {
+        topClauses.add(buf.toString());
+        buf.clear();
+      } else {
+        buf.write(ch);
+      }
+    }
+    topClauses.add(buf.toString());
+
+    final kept = <String>[];
+    for (final rawClause in topClauses) {
+      final clause = rawClause.replaceAll(_multiSpaceRe, ' ').trim();
       if (clause.isEmpty || _standaloneInstrumentalClauseRe.hasMatch(clause)) {
         continue;
       }

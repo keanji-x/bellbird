@@ -298,12 +298,13 @@ class FmStation {
     r',\s*instrumental$',
     caseSensitive: false,
   );
-  static final RegExp _legacyIndieVocalHumRe = RegExp(
-    r'\s*\bwith\s+breathy\s+intimate\s+vocal\s+hum\b\s*',
-    caseSensitive: false,
-  );
+  static const String _legacyIndieVocalCaption =
+      'soft indie acoustic ballad with breathy intimate vocal hum, gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere';
   static const String _legacyIndieVocalDefaultLyrics =
       '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door';
+
+  static String _normalizeLegacyCaption(String raw) =>
+      raw.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
 
   static FmStation? fromJson(
     Map<dynamic, dynamic> map, {
@@ -353,17 +354,8 @@ class FmStation {
         isLegacySchema &&
         fallback != null &&
         fallback.id == 'indie_vocal' &&
-        _legacyIndieVocalHumRe.hasMatch(caption)) {
-      caption = caption
-          .replaceAll(_legacyIndieVocalHumRe, ' ')
-          .replaceAll(RegExp(r'\s*,\s*,+\s*'), ', ')
-          .replaceAll(RegExp(r'\s+,'), ',')
-          .replaceAll(RegExp(r'^[,\s]+|[,\s]+$'), '')
-          .replaceAll(RegExp(r'\s{2,}'), ' ')
-          .trim();
-      if (caption.isEmpty) {
-        caption = fallback.caption;
-      }
+        _normalizeLegacyCaption(caption) == _legacyIndieVocalCaption) {
+      caption = fallback.caption;
     }
     final rawAllowsVocals = map['allowsRandomVocals'];
     final allowsRandomVocals = rawAllowsVocals is bool

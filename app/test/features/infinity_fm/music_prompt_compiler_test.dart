@@ -945,5 +945,94 @@ void main() {
       expect(revReEdited, greaterThan(revAfterRestore));
       expect(revReloaded.hasBuiltInOverride('lofi_piano'), isTrue);
     });
+
+    test('R4: exact-only legacy indie_vocal migration, paren multi-clause stripping, and plural arrangement phrases', () {
+      // 1. Legacy indie_vocal with custom caption containing the substring must stay verbatim.
+      const customLegacyCaption =
+          'late night tape ballad with breathy intimate vocal hum, rainy window';
+      final legacyCustomJson = jsonEncode({
+        'version': 1,
+        'builtInOverrides': {
+          'indie_vocal': {
+            'id': 'indie_vocal',
+            'frequencyMhz': 107.4,
+            'caption': customLegacyCaption,
+            'bpm': 90,
+            'keyscale': 'D major',
+            'timesignature': '4',
+            'defaultLyrics': '[verse]\nKeep my custom lyrics',
+            'paletteIndex': 5,
+          },
+        },
+      });
+      final customStore = FmStationStore()..loadFromJsonString(legacyCustomJson);
+      expect(customStore.stationById('indie_vocal').caption, customLegacyCaption);
+      expect(
+        customStore.stationById('indie_vocal').defaultLyrics,
+        '[verse]\nKeep my custom lyrics',
+      );
+
+      // Exact legacy factory caption (with extra whitespace/case) migrates to neutral default.
+      final legacyFactoryJson = jsonEncode({
+        'version': 1,
+        'builtInOverrides': {
+          'indie_vocal': {
+            'id': 'indie_vocal',
+            'frequencyMhz': 107.4,
+            'caption':
+                '  Soft indie acoustic ballad with breathy intimate vocal hum,  gentle strummed acoustic guitar, subtle warm upright bass, delicate room reverb, dreamy twilight atmosphere  ',
+            'bpm': 96,
+            'keyscale': 'D major',
+            'timesignature': '4',
+            'defaultLyrics':
+                '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door',
+            'paletteIndex': 5,
+          },
+        },
+      });
+      final factoryStore = FmStationStore()
+        ..loadFromJsonString(legacyFactoryJson);
+      expect(
+        factoryStore.stationById('indie_vocal').caption,
+        FmStation.byId('indie_vocal').caption,
+      );
+      expect(factoryStore.stationById('indie_vocal').defaultLyrics, isEmpty);
+
+      // 2. Parenthetical multi-clause polarity stripping keeps remaining content and injects vocal cue.
+      final parenPlan = MusicPromptCompiler.compile(
+        stationId: 'rainy_jazz',
+        baseCaption: 'warm jazz (no vocals, soft drums)',
+        bpm: 92,
+        seed: 21,
+        lyrics: '[verse]\n晚风轻轻吹过窗口',
+      );
+      expect(
+        parenPlan.compiledCaption,
+        'warm jazz (soft drums), expressive lead vocal, clear singing',
+      );
+
+      final fullWidthParenPlan = MusicPromptCompiler.compile(
+        stationId: 'rainy_jazz',
+        baseCaption: 'warm jazz（no vocals，soft drums）',
+        bpm: 92,
+        seed: 22,
+        lyrics: '[verse]\n晚风轻轻吹过窗口',
+      );
+      expect(
+        fullWidthParenPlan.compiledCaption,
+        'warm jazz（soft drums）, expressive lead vocal, clear singing',
+      );
+
+      // 3. Plural arrangement phrases stay 100% verbatim.
+      final pluralCaption = MusicPromptCompiler.compileCaption(
+        baseCaption:
+            'dreamy indie, purely instrumental guitar solos, warm instrumental bridges, no vocals',
+        isVocal: true,
+      );
+      expect(
+        pluralCaption,
+        'dreamy indie, purely instrumental guitar solos, warm instrumental bridges, expressive lead vocal, clear singing',
+      );
+    });
   });
 }
