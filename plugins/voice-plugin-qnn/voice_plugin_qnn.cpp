@@ -304,16 +304,23 @@ int32_t resolve_bundle_paths(
             return VOICE_ACCEL_ERR_INVALID;
         }
         if (out->aux_path.empty() && voice_qnn::manifest_declares_subgraph(bundle_dir, sg + ".b4") == 1) {
-            const std::string sibling = sg + ".b4.ctx.onnx";
-            size_t b4_seq = 0;
-            if (out->pf16_path.empty() ||
-                !voice_qnn::verify_precompiled_bundle_manifest(
-                    bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg + ".b4",
-                    sibling, "", &manifest_err, &b4_seq) ||
-                b4_seq != out->manifest_lm_max_seq) {
-                VOICE_QNN_LOGW("%s: skipping invalid B4 sibling (%s)", sg.c_str(), manifest_err.c_str());
+            if (!voice_qnn::arch_enables_b4_sibling(
+                    probed_arch, std::getenv("VOICE_QNN_ALLOW_V73_B4"))) {
+                VOICE_QNN_LOGI(
+                    "%s: skipping B4 sibling on qnn-htp-v%u (Issue #213; set VOICE_QNN_ALLOW_V73_B4=1 to override)",
+                    sg.c_str(), static_cast<unsigned>(probed_arch));
             } else {
-                out->b4_path = join_path(bundle_dir, sibling);
+                const std::string sibling = sg + ".b4.ctx.onnx";
+                size_t b4_seq = 0;
+                if (out->pf16_path.empty() ||
+                    !voice_qnn::verify_precompiled_bundle_manifest(
+                        bundle_dir, model_fp, "qnn", std::string(info.target_tag), sg + ".b4",
+                        sibling, "", &manifest_err, &b4_seq) ||
+                    b4_seq != out->manifest_lm_max_seq) {
+                    VOICE_QNN_LOGW("%s: skipping invalid B4 sibling (%s)", sg.c_str(), manifest_err.c_str());
+                } else {
+                    out->b4_path = join_path(bundle_dir, sibling);
+                }
             }
         }
         return VOICE_ACCEL_OK;

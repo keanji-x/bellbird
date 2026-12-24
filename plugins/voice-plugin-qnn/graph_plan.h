@@ -287,6 +287,22 @@ inline bool subgraph_uses_htp_shared(
     return true;
 }
 
+// Skip shared B=4 sibling subgraphs (`*.b4.ctx.onnx`) by default on Hexagon v73 (SM8550):
+// Real-device 5-way ablation on Xiaomi 13 Ultra (Issue #213) proved `m=1` + `pf16` run cleanly
+// on `qnn-htp-v73`, while loading the `.b4` sibling triggers a CDSP SSR (`QNN error 1007`) on
+// first BaseLM execute. `VOICE_QNN_ALLOW_V73_B4=1` explicitly re-enables B=4 for A/B testing;
+// v75+ (SM8650/SM8750/SM8850/SM8950) remain enabled unconditionally.
+inline bool arch_enables_b4_sibling(
+    uint16_t    hexagon_arch,
+    const char* allow_v73_b4_env
+) noexcept {
+    if (hexagon_arch == 73u) {
+        bool parsed = false;
+        return parse_env_bool_flag(allow_v73_b4_env, &parsed) && parsed;
+    }
+    return true;
+}
+
 // Detect QNN HTP FastRPC `memRegister` mapping exhaustion (`QNN error handle: 8003`).
 inline bool is_qnn_mem_register_error(const char* msg) noexcept {
     if (msg == nullptr) {

@@ -2803,6 +2803,23 @@ int main() {
         assert(voice_qnn::kv_pair_valid_rows_f16_finite(nullptr, heads_total, run_seq, 0u, head_dim));
     }
 
+    // arch_enables_b4_sibling (Issue #213): skip B=4 by default on Hexagon v73 (SM8550),
+    // allow explicit opt-in via VOICE_QNN_ALLOW_V73_B4=1, keep v75+ enabled unconditionally.
+    {
+        assert(!voice_qnn::arch_enables_b4_sibling(73u, nullptr));
+        assert(!voice_qnn::arch_enables_b4_sibling(73u, ""));
+        assert(!voice_qnn::arch_enables_b4_sibling(73u, "0"));
+        assert(!voice_qnn::arch_enables_b4_sibling(73u, "false"));
+        assert(!voice_qnn::arch_enables_b4_sibling(73u, "invalid"));
+        assert(voice_qnn::arch_enables_b4_sibling(73u, "1"));
+        assert(voice_qnn::arch_enables_b4_sibling(73u, "true"));
+        assert(voice_qnn::arch_enables_b4_sibling(75u, nullptr));
+        assert(voice_qnn::arch_enables_b4_sibling(75u, "0"));
+        assert(voice_qnn::arch_enables_b4_sibling(79u, nullptr));
+        assert(voice_qnn::arch_enables_b4_sibling(81u, nullptr));
+        assert(voice_qnn::arch_enables_b4_sibling(85u, nullptr));
+    }
+
     // Cleanup temp files
     std::error_code rm_ec;
     std::filesystem::remove_all(tmp, rm_ec);
