@@ -245,7 +245,6 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &host_profile,
         cache,
         fp,
-        true,
         false,
         &AccelOffloadConfig {
             policy: AccelPolicy::Hybrid {
@@ -268,7 +267,6 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &host_profile,
         cache,
         fp,
-        true,
         false,
         &AccelOffloadConfig {
             policy: AccelPolicy::Hybrid {
@@ -288,7 +286,6 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
         &qcom_profile,
         cache,
         fp,
-        true,
         false,
         &AccelOffloadConfig {
             policy: AccelPolicy::Auto,
@@ -1516,14 +1513,14 @@ fn multi_plugin_discovery_falls_through_enforces_auth_and_four_iron_laws() {
 
     // 1. Denied policy -> ZERO dlopen (qnn_abort must NOT be touched!), returns CpuOnly.
     let denied_profile = DeviceProfile::probe().with_npu(NpuCapability::denied("detect_only_soc"));
-    let b_denied = resolve_voxcpm_accel_bundle(&denied_profile, &dir, fp, true, false, &cfg, None);
+    let b_denied = resolve_voxcpm_accel_bundle(&denied_profile, &dir, fp, false, &cfg, None);
     assert_eq!(b_denied.profile, ExecutionProfile::CpuOnly);
     assert!(b_denied.loc_dit_b1.is_none());
 
     // 2. Non-Qualcomm AllowSelfProbe -> skips qnn BEFORE dlopen (no abort!), tries litert (open fails -> falls through!),
     //    commits vulkan! Verifies `locenc.b4` is NOT bound without `locenc.b1`, and partial LM stays Hybrid.
     let mtk_profile = DeviceProfile::probe().with_npu(NpuCapability::allow_self_probe("mediatek"));
-    let b_mtk = resolve_voxcpm_accel_bundle(&mtk_profile, &dir, fp, true, false, &cfg, None);
+    let b_mtk = resolve_voxcpm_accel_bundle(&mtk_profile, &dir, fp, false, &cfg, None);
     assert_eq!(
         b_mtk.profile,
         ExecutionProfile::HybridAccel(AccelTarget::from_tag("vulkan:mali").unwrap())
@@ -1614,7 +1611,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return ""; }}
         let qnn_profile =
             DeviceProfile::probe().with_npu(NpuCapability::qualcomm(79, fastrpc));
         let bundle =
-            resolve_voxcpm_accel_bundle(&qnn_profile, &dir, [0x22; 16], true, false, &cfg, None);
+            resolve_voxcpm_accel_bundle(&qnn_profile, &dir, [0x22; 16], false, &cfg, None);
         assert_eq!(bundle.profile, ExecutionProfile::CpuOnly);
         assert!(
             !canary.exists(),
@@ -1890,7 +1887,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
 
     // 1. Explicit CLI dual-dir (`--plugin-dir plugin/`, `--repack-dir repack/`):
     //    MUST pass `plugin/` as cache_dir so QNN finds `plugin/voxcpm2.locdit.b1.ctx.onnx`!
-    let b_cli = resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg);
+    let b_cli = resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, false, &cfg);
     assert_eq!(
         b_cli.profile,
         ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v79").unwrap()),
@@ -1904,7 +1901,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         ..cfg.clone()
     };
     let b_empty_dir =
-        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg_empty_graph_dir);
+        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, false, &cfg_empty_graph_dir);
     assert_eq!(
         b_empty_dir.profile,
         ExecutionProfile::CpuOnly,
@@ -1915,7 +1912,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         ..cfg.clone()
     };
     let b_empty_str =
-        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, true, false, &cfg_empty_str);
+        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, false, &cfg_empty_str);
     assert_eq!(
         b_empty_str.profile,
         ExecutionProfile::CpuOnly,
@@ -1929,7 +1926,6 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         &profile,
         &repack_dir,
         fp,
-        true,
         false,
         &cfg,
         Some(&staged),
@@ -2312,7 +2308,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &AccelOffloadConfig {
             policy: AccelPolicy::CpuOnly,
@@ -2355,7 +2350,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &base_cfg(AccelPolicy::Auto),
         None,
@@ -2371,7 +2365,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &base_cfg(AccelPolicy::Hybrid {
             prefer_batch4: false,
@@ -2395,7 +2388,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &base_cfg(AccelPolicy::Auto),
         None,
@@ -2412,7 +2404,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &base_cfg(AccelPolicy::FullAccel),
         None,
@@ -2432,7 +2423,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &base_cfg(AccelPolicy::Auto),
         None,
@@ -2454,7 +2444,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         &profile,
         &outer_cache,
         fp,
-        true,
         false,
         &base_cfg(AccelPolicy::Auto),
         None,
@@ -2479,7 +2468,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
         initial_perf_hint: PerfHint::Balanced,
     };
     let b_no_leak =
-        resolve_voxcpm_accel_bundle(&profile, &outer_cache, fp, true, false, &cfg_iso, None);
+        resolve_voxcpm_accel_bundle(&profile, &outer_cache, fp, false, &cfg_iso, None);
     assert_eq!(b_no_leak.profile, ExecutionProfile::HybridAccel(target_v79));
     assert!(
         b_no_leak.loc_dit_b4.is_none(),
@@ -2489,7 +2478,7 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
     // Now place `voxcpm2.locdit.b4.ctx.onnx` inside `backend_iso` -> detected!
     std::fs::write(backend_iso.join("voxcpm2.locdit.b4.ctx.onnx"), b"iso-b4").unwrap();
     let b_iso_hit =
-        resolve_voxcpm_accel_bundle(&profile, &outer_cache, fp, true, false, &cfg_iso, None);
+        resolve_voxcpm_accel_bundle(&profile, &outer_cache, fp, false, &cfg_iso, None);
     assert_eq!(b_iso_hit.profile, ExecutionProfile::HybridAccel(target_v79));
     assert!(
         b_iso_hit.loc_dit_b4.is_some(),
@@ -2617,7 +2606,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
             &profile,
             &outer_cache,
             fp,
-            true,
             false,
             &make_cfg(policy),
             None,
@@ -2651,7 +2639,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
                 &profile,
                 &outer_cache,
                 fp,
-                true,
                 false,
                 &make_cfg(policy),
                 None,
@@ -2684,7 +2671,6 @@ const char* voice_accel_last_error_v3(void* a) {{ (void)a; return "mock"; }}
             &profile,
             &outer_cache,
             fp,
-            true,
             false,
             &make_cfg(policy),
             None,
@@ -2747,7 +2733,6 @@ fn speculative_bundle_resolve_returns_local_catalog_for_cpu_only() {
         &denied_profile,
         Path::new("."),
         [0u8; 16],
-        true,
         false,
         &cfg,
         None,

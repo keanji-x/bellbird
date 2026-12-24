@@ -341,7 +341,6 @@ pub fn run(args: &[String]) -> Result<Value> {
                         &profile,
                         cache_dir,
                         container.model_fingerprint,
-                        dims.is_v2,
                         dims.dit_mean_mode,
                         &opts.accel,
                     );
@@ -364,11 +363,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                     let p = engine.dims.patch_size;
                     let d = engine.dims.feat_dim;
                     let pd = p * d;
-                    let mu_dim = if engine.dims.is_v2 {
-                        2 * engine.dims.dit_hidden_size
-                    } else {
-                        engine.dims.dit_hidden_size
-                    };
+                    let mu_dim = 2 * engine.dims.dit_hidden_size;
                     let mu: Vec<f32> = (0..mu_dim)
                         .map(|i| (((i * 31) % 251) as f32 - 125.0) / 125.0)
                         .collect();

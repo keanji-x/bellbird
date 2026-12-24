@@ -77,14 +77,22 @@ mod tests {
     fn shared_voice_service_tts_registrations_resolve_voxcpm_and_ming() {
         for mode in [OutputMode::Contract, OutputMode::Native] {
             let regs = voice_engine::tts_registrations(mode);
-            for arch in ["voxcpm15", "voxcpm2", "ming_dense"] {
+            for arch in ["voxcpm2", "ming_dense"] {
                 let matches = regs
                     .iter()
                     .filter(|entry| entry.factory().supports_arch(arch))
                     .count();
                 assert_eq!(matches, 1, "expected exactly 1 registration for {arch}");
             }
-            for rejected in ["", "qwen3_tts", "unknown_arch", "mock"] {
+            for rejected in [
+                "",
+                "voxcpm15",
+                "voxcpm1.5",
+                "voxcpm-1.5",
+                "qwen3_tts",
+                "unknown_arch",
+                "mock",
+            ] {
                 assert!(
                     regs.iter().all(|entry| !entry.factory().supports_arch(rejected)),
                     "unexpected registration match for {rejected}"

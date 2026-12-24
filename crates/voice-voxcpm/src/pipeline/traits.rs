@@ -20,7 +20,7 @@ use voice_runtime::{
     LoadedModel, MemoryFootprint, ModelFactory, ModelLoadRequest, NpuPolicy, ResidencyState,
 };
 
-use crate::accel::{resolve_voxcpm_accel_bundle_with_publish, VoxCpmHtpBundle};
+use crate::accel::resolve_voxcpm_accel_bundle_with_publish;
 use crate::engine::VoxCpm15Engine;
 
 use super::anchor::VoiceAnchorMode;
@@ -33,33 +33,22 @@ pub const VOXCPM2_SUPPORTED_LANGUAGES: &[&str] = &[
     "nl", "hi", "ms", "tl", "sv", "da", "fi", "no", "el", "he", "sw", "my", "km", "lo",
 ];
 
-/// Canonical BCP-47 primary language codes natively supported by VoxCPM 1.5.
-pub const VOXCPM15_SUPPORTED_LANGUAGES: &[&str] = &["zh", "en"];
-
 impl VoicePipeline for VoxCpm15Pipeline {
     fn output_sample_rate(&self) -> u32 {
         self.output_hz
     }
 
     fn supported_languages(&self) -> &'static [&'static str] {
-        if self.load_stats.dims.is_v2 {
-            VOXCPM2_SUPPORTED_LANGUAGES
-        } else {
-            VOXCPM15_SUPPORTED_LANGUAGES
-        }
+        VOXCPM2_SUPPORTED_LANGUAGES
     }
 
     fn pipeline_name(&self) -> &'static str {
-        if self.load_stats.dims.is_v2 {
-            "voxcpm2-48khz-kleidiai"
-        } else {
-            "voxcpm-1.5-44khz-kleidiai"
-        }
+        "voxcpm2-48khz-kleidiai"
     }
 
     fn list_voices(&self) -> Vec<VoiceInfo> {
         let mut out = self.voices.clone();
-        if self.load_stats.dims.is_v2 && self.has_audio_encoder {
+        if self.has_audio_encoder {
             let customs = self.custom_voices.read().unwrap_or_else(|e| e.into_inner());
             for meta in customs.iter() {
                 out.push(VoiceInfo {
@@ -119,10 +108,7 @@ impl VoicePipeline for VoxCpm15Pipeline {
     }
 
     fn style_control(&self) -> Option<&dyn StyleControlPipeline> {
-        self.load_stats
-            .dims
-            .is_v2
-            .then_some(self as &dyn StyleControlPipeline)
+        Some(self as &dyn StyleControlPipeline)
     }
 
     fn batch_synthesis(&self) -> Option<&dyn BatchSynthesisPipeline> {
@@ -234,11 +220,7 @@ impl StyleControlPipeline for VoxCpm15Pipeline {
         cancel: CancelToken,
         thermal: ThermalLevel,
     ) -> Result<Box<dyn PcmStream>, TtsError> {
-        let clean_ctrl = if self.load_stats.dims.is_v2 {
-            voice_models::style::sanitize_control_prompt(&control_prompt)
-        } else {
-            None
-        };
+        let clean_ctrl = voice_models::style::sanitize_control_prompt(&control_prompt);
         let is_custom = is_valid_custom_voice_id(&req.voice_id);
         let anchor_mode = if clean_ctrl.is_some() && !is_custom {
             VoiceAnchorMode::VoiceDesignPreview
@@ -257,9 +239,6 @@ impl StyleControlPipeline for VoxCpm15Pipeline {
 
 impl BatchSynthesisPipeline for VoxCpm15Pipeline {
     fn supports_batch4(&self) -> bool {
-        if !self.load_stats.dims.is_v2 {
-            return false;
-        }
         let guard = self.prepared.read().unwrap_or_else(|e| e.into_inner());
         let Some(resident) = guard.as_ref() else {
             return false;
@@ -317,9 +296,6 @@ impl PipelineDiagnostics for VoxCpm15Pipeline {
     }
 
     fn public_self_check(&self, thermal: ThermalLevel) -> Result<Box<dyn PcmStream>, TtsError> {
-        if !self.load_stats.dims.is_v2 {
-            return Err(TtsError::InvalidModel("self-check requires VoxCPM2".into()));
-        }
         self.synthesize_stream_inner(
             SynthesisRequest {
                 text: PUBLIC_SELF_CHECK_TEXT.into(),
@@ -360,7 +336,7 @@ impl LoadedModel for VoxCpm15Pipeline {
     }
 
     fn arch(&self) -> &str {
-        "voxcpm15"
+        "voxcpm2"
     }
 
     fn npu_policy(&self) -> NpuPolicy {
@@ -412,20 +388,15 @@ impl LoadedModel for VoxCpm15Pipeline {
             }
             self.residency_epoch.load(Ordering::Acquire)
         };
-        let fresh_bundle = if self.load_stats.dims.is_v2 {
-            resolve_voxcpm_accel_bundle_with_publish(
-                &self.profile,
-                &self.cache_dir,
-                self.container.model_fingerprint,
-                true,
-                self.load_stats.dims.dit_mean_mode,
-                &self.accel_cfg,
-                self.staged_backends.as_deref(),
-                false,
-            )
-        } else {
-            VoxCpmHtpBundle::cpu_only()
-        };
+        let fresh_bundle = resolve_voxcpm_accel_bundle_with_publish(
+            &self.profile,
+            &self.cache_dir,
+            self.container.model_fingerprint,
+            self.load_stats.dims.dit_mean_mode,
+            &self.accel_cfg,
+            self.staged_backends.as_deref(),
+            false,
+        );
         let fresh_health = Arc::clone(&fresh_bundle.health);
         let fresh = PreparedVox::try_new(
             (Arc::clone(&self.container), Arc::clone(&self.repack), fresh_health),
@@ -485,7 +456,7 @@ impl LoadedModel for VoxCpm15Pipeline {
     }
 }
 
-/// [`ModelFactory`] loading `voxcpm15` / `voxcpm2` `.qtts` containers into [`VoxCpm15Pipeline`].
+/// [`ModelFactory`] loading `voxcpm2` `.qtts` containers into [`VoxCpm15Pipeline`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VoxCpmModelFactory {
     pub native_output: bool,
@@ -543,7 +514,7 @@ impl ModelFactory for VoxCpmModelFactory {
 mod language_tests {
     use std::collections::BTreeSet;
 
-    use super::{VOXCPM15_SUPPORTED_LANGUAGES, VOXCPM2_SUPPORTED_LANGUAGES};
+    use super::VOXCPM2_SUPPORTED_LANGUAGES;
 
     #[test]
     fn voxcpm_supported_languages_are_all_registered() {
@@ -556,15 +527,6 @@ mod language_tests {
             assert!(
                 voice_models::language_registry::is_registered_language(code),
                 "VoxCPM2 declares unregistered language `{code}`"
-            );
-        }
-        assert_eq!(VOXCPM15_SUPPORTED_LANGUAGES, &["zh", "en"]);
-        let mut seen_15 = BTreeSet::new();
-        for &code in VOXCPM15_SUPPORTED_LANGUAGES {
-            assert!(seen_15.insert(code), "duplicate VoxCPM 1.5 language `{code}`");
-            assert!(
-                voice_models::language_registry::is_registered_language(code),
-                "VoxCPM 1.5 declares unregistered language `{code}`"
             );
         }
     }

@@ -190,7 +190,6 @@ pub(crate) fn run_bench_vox2_batch(args: &[String]) {
         &profile,
         &repack_dir,
         container.model_fingerprint,
-        dims_preview.is_v2,
         dims_preview.dit_mean_mode,
         &accel_cfg,
     );
@@ -426,11 +425,7 @@ pub(crate) fn run_bench_vox2_batch(args: &[String]) {
         write_wav_pcm16_mono(wav_path, native_sr, &pcm_f32).expect("write WAV file");
     }
 
-    let model_label = if vox.dims.is_v2 {
-        "VoxCPM2"
-    } else {
-        "VoxCPM 1.5"
-    };
+    let model_label = "VoxCPM2";
     let bench_hdr = format_vox2_benchmark_header(
         model_label,
         vox.backend_name(),

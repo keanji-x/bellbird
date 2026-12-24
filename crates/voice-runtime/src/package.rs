@@ -217,15 +217,14 @@ pub enum ModelArch {
 impl ModelArch {
     pub fn from_arch_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5" | "voxcpm" | "voxcpm2" | "voxcpm2.0"
-            | "voxcpm-2" => Self::VoxCpm15,
+            "voxcpm" | "voxcpm2" | "voxcpm2.0" | "voxcpm-2" => Self::VoxCpm15,
             other => Self::Unknown(other.to_owned()),
         }
     }
 
     pub fn as_str(&self) -> &str {
         match self {
-            Self::VoxCpm15 => "voxcpm15",
+            Self::VoxCpm15 => "voxcpm2",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -267,7 +266,7 @@ impl QttsMetadata {
         self.model_arch.as_str()
     }
 
-    /// Detect the typed model architecture family (`voxcpm15`, or unknown/retired).
+    /// Detect the typed model architecture family (`voxcpm2`, or unknown/retired).
     pub fn arch(&self) -> ModelArch {
         ModelArch::from_arch_str(&self.model_arch)
     }
@@ -562,7 +561,7 @@ impl WeightPackage {
         })
     }
 
-    /// Open architecture string from package metadata (e.g. `"voxcpm15"`, `"ming_dense"`, `"ace_step"`).
+    /// Open architecture string from package metadata (e.g. `"voxcpm2"`, `"ming_dense"`, `"ace_step"`).
     pub fn arch_str(&self) -> &str {
         self.metadata.arch_str()
     }
@@ -1408,20 +1407,31 @@ mod tests {
     }
 
     #[test]
-    fn metadata_parses_voxcpm15_with_embedded_config() {
+    fn metadata_parses_voxcpm2_and_treats_retired_voxcpm15_as_unknown() {
         let vox_json = r#"{
-            "model_arch": "voxcpm15",
-            "model_id": "openbmb/VoxCPM1.5",
-            "preset": "voxcpm-1.5",
-            "sample_rate": 44100,
+            "model_arch": "voxcpm2",
+            "model_id": "openbmb/VoxCPM2",
+            "preset": "voxcpm2",
+            "sample_rate": 48000,
             "frame_rate_hz": 6.25,
             "num_codebooks": 0,
-            "model_config": { "architecture": "voxcpm", "patch_size": 4 }
+            "model_config": { "architecture": "voxcpm2", "patch_size": 4 }
         }"#;
-        let meta: QttsMetadata = serde_json::from_str(vox_json).expect("parse voxcpm meta");
+        let meta: QttsMetadata = serde_json::from_str(vox_json).expect("parse voxcpm2 meta");
         assert_eq!(meta.arch(), ModelArch::VoxCpm15);
-        assert_eq!(meta.sample_rate, 44100);
+        assert_eq!(meta.sample_rate, 48000);
         assert_eq!(meta.model_config["patch_size"], 4);
+
+        for alias in ["voxcpm2", "voxcpm2.0", "voxcpm-2", "voxcpm"] {
+            assert_eq!(ModelArch::from_arch_str(alias), ModelArch::VoxCpm15, "alias={alias}");
+        }
+        for retired in ["voxcpm15", "voxcpm1.5", "voxcpm-1.5", "VOXCPM15"] {
+            assert_eq!(
+                ModelArch::from_arch_str(retired),
+                ModelArch::Unknown(retired.to_ascii_lowercase()),
+                "retired={retired}"
+            );
+        }
     }
 
     #[test]

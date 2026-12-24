@@ -175,7 +175,7 @@ pub(super) fn try_reencode_anchor_waveform(
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
     }
-    if !dims.is_v2 || pcm_native.is_empty() || !pcm_native.iter().all(|v| v.is_finite()) {
+    if pcm_native.is_empty() || !pcm_native.iter().all(|v| v.is_finite()) {
         return Ok(None);
     }
     let pcm_i16: Vec<i16> = pcm_native
@@ -310,10 +310,8 @@ pub(super) struct ColdAnchorCandidate {
 
 /// Configuration for [`select_cold_anchor_candidate_with`].
 pub(super) struct ColdAnchorSelection {
-    pub(super) is_v2: bool,
     pub(super) pd: usize,
     pub(super) base_seed: u64,
-    pub(super) max_lock_patches: usize,
     pub(super) policy: ColdAnchorPolicy,
     pub(super) use_encoder: bool,
 }
@@ -331,10 +329,8 @@ where
     FEnc: FnMut(&[f32]) -> Result<Option<Vec<Vec<f32>>>, TtsError>,
 {
     let ColdAnchorSelection {
-        is_v2,
         pd,
         base_seed,
-        max_lock_patches,
         policy,
         use_encoder,
     } = *spec;
@@ -351,9 +347,7 @@ where
             return Err(TtsError::Cancelled);
         }
 
-        let v15_incomplete = !is_v2 && (!stopped || emitted_patches > max_lock_patches);
         if ref_patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
-            || v15_incomplete
             || !ref_patches
                 .iter()
                 .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
@@ -391,7 +385,7 @@ where
                 )
             });
             if health.is_healthy {
-                if is_v2 && use_encoder {
+                if use_encoder {
                     match reencode_fn(&pcm)? {
                         Some(reencoded) => {
                             diagnostics::log(|| {
@@ -484,7 +478,7 @@ where
     if policy == ColdAnchorPolicy::RequireHealthy
         && (!chosen.health.is_healthy
             || chosen.pcm.is_none()
-            || (is_v2 && use_encoder && !chosen.encoder_normalized))
+            || (use_encoder && !chosen.encoder_normalized))
     {
         return Err(TtsError::Internal("no healthy voice design anchor".into()));
     }
@@ -509,13 +503,8 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
 ) -> Result<ColdAnchorOutput, TtsError> {
     let pd = env.eng.dims.patch_size * env.eng.dims.feat_dim;
     // Cap VoxCPM2 AR generation directly at `max_lock_patches` (30) so cold-start anchoring
-    // never wastes AR steps on tail patches that would be truncated anyway. On VoxCPM 1.5 the
-    // prompt pairs `ref_text` with full utterance latents, so allow `+1` to detect overflow.
-    let lock_max_len = if env.eng.dims.is_v2 {
-        req.max_lock_patches
-    } else {
-        req.max_lock_patches + 1
-    };
+    // never wastes AR steps on tail patches that would be truncated anyway.
+    let lock_max_len = req.max_lock_patches;
 
     let ColdAnchorCandidate {
         patches: mut chosen_patches,
@@ -525,10 +514,8 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
         encoder_normalized,
     } = select_cold_anchor_candidate_with(
         &ColdAnchorSelection {
-            is_v2: env.eng.dims.is_v2,
             pd,
             base_seed: req.base_seed,
-            max_lock_patches: req.max_lock_patches,
             policy: req.policy,
             use_encoder: env.has_audio_encoder,
         },

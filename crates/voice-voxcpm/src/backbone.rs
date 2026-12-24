@@ -192,8 +192,8 @@ impl<'a> MiniCpmBackbone<'a> {
         };
         Ok(Self {
             observed: match prefix {
-                "base_lm" if dims.is_v2 => Some(Op::P0),
-                "residual_lm" if dims.is_v2 => Some(Op::Res),
+                "base_lm" => Some(Op::P0),
+                "residual_lm" => Some(Op::Res),
                 _ => None,
             },
             layers,

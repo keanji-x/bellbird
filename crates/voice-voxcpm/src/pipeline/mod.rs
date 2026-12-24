@@ -38,7 +38,7 @@ pub(crate) use pause_policy::effective_pause_scale_rate;
 pub(crate) use pause_policy::select_sentence_control_for_mode;
 use resident::{ensure_prompt_embeds_cached, BuiltinAnchorGate, EmbedCacheCtx, PreparedVox};
 use stream_driver::StreamJob;
-use super::accel::{resolve_voxcpm_accel_bundle, VoxCpmHtpBundle};
+use super::accel::resolve_voxcpm_accel_bundle;
 use super::audio_vae_encoder::AudioVaeEncoder;
 use super::voice_cache::save_vcache;
 use super::{prompt_cache_key, VoxCpm15Dims, VoxCpm15Engine, VoxCpmSharedCache, VoxCpmVoicePrompt};
@@ -197,19 +197,14 @@ impl VoxCpm15Pipeline {
             }
         }
         let htp_perf_hint = accel_cfg.initial_perf_hint;
-        let htp_bundle = if dims_preview.is_v2 {
-            resolve_voxcpm_accel_bundle(
-                &profile,
-                cache_dir,
-                container.model_fingerprint,
-                true,
-                dims_preview.dit_mean_mode,
-                &accel_cfg,
-                staged_backends.as_deref(),
-            )
-        } else {
-            VoxCpmHtpBundle::cpu_only()
-        };
+        let htp_bundle = resolve_voxcpm_accel_bundle(
+            &profile,
+            cache_dir,
+            container.model_fingerprint,
+            dims_preview.dit_mean_mode,
+            &accel_cfg,
+            staged_backends.as_deref(),
+        );
         let npu_only = container
             .metadata
             .model_config
@@ -218,8 +213,7 @@ impl VoxCpm15Pipeline {
             == Some(true);
         let htp_health = Arc::clone(&htp_bundle.health);
         // Fail fast: verify full AudioVAE encoder weights before enabling persistent cloning/design.
-        let has_audio_encoder =
-            dims_preview.is_v2 && AudioVaeEncoder::load(&container, &dims_preview).is_ok();
+        let has_audio_encoder = AudioVaeEncoder::load(&container, &dims_preview).is_ok();
         let mut voices = container.voices();
         let prepared = PreparedVox::try_new(
             (Arc::clone(&container), Arc::clone(&repack), htp_health),
@@ -236,14 +230,9 @@ impl VoxCpm15Pipeline {
         )?;
         let dims = prepared.borrow_dependent().dims.clone();
         if voices.is_empty() {
-            let display_name = if dims.is_v2 {
-                "VoxCPM2 默认音色 (48kHz)"
-            } else {
-                "VoxCPM 1.5 默认音色 (44.1kHz)"
-            };
             voices.push(VoiceInfo {
                 voice_id: "voxcpm_default".into(),
-                display_name: display_name.into(),
+                display_name: "VoxCPM2 默认音色 (48kHz)".into(),
                 language_tag: "zh-CN".into(),
                 preview_text: "夜色如墨，风穿过青石长街，远处的灯笼在雨雾里轻轻摇晃。".into(),
             });
@@ -342,7 +331,7 @@ impl VoxCpm15Pipeline {
 
         let dir_opt = voices_dir.read().unwrap_or_else(|e| e.into_inner()).clone();
         // If a canonical built-in WAV already exists on disk, compile/rebuild from it (L2 -> AudioVaeEncoder).
-        if eng.dims.is_v2 && has_audio_encoder {
+        if has_audio_encoder {
             if let Some(ref dir) = dir_opt {
                 if let Ok(Some(anchor)) = load_builtin_anchor_wav(dir, &voice.voice_id) {
                     let ref_patches = compile_anchor_wav_to_v2_patches(
@@ -391,13 +380,7 @@ impl VoxCpm15Pipeline {
         }
 
         let ref_text = canonical_anchor_text(voice);
-        let max_lock_patches = if eng.dims.is_v2 {
-            super::VOXCPM2_REF_PREFIX_MAX_PATCHES
-        } else if eng.execution_profile().offloads_lm() {
-            36
-        } else {
-            64
-        };
+        let max_lock_patches = super::VOXCPM2_REF_PREFIX_MAX_PATCHES;
         let t_anchor = Instant::now();
         let ColdAnchorOutput {
             patches: ref_patches,
@@ -430,11 +413,7 @@ impl VoxCpm15Pipeline {
         }
         let vp = VoxCpmVoicePrompt {
             origin: AnchorOrigin::ColdGen,
-            prompt_text: if eng.dims.is_v2 {
-                String::new()
-            } else {
-                ref_text.clone()
-            },
+            prompt_text: String::new(),
             prompt_patches: ref_patches,
             cached_feat_embeds: Some(cached_embeds),
         };
@@ -456,7 +435,7 @@ impl VoxCpm15Pipeline {
 
         // Only persist a built-in anchor WAV when encoder-rebuildable on VoxCPM2 with healthy PCM.
         let mut persisted = false;
-        if eng.dims.is_v2 && has_audio_encoder && encoder_normalized {
+        if has_audio_encoder && encoder_normalized {
             if let (Some(dir), Some(pcm_i16)) = (dir_opt, pcm_i16_opt) {
                 if is_valid_builtin_anchor_id(&voice.voice_id)
                     && !voice_models::voice_store::builtin_anchors_dir(&dir)
@@ -602,14 +581,9 @@ impl VoxCpm15Pipeline {
             ProsodyControlIntent::ManualOverride(c)
             | ProsodyControlIntent::FollowSettings {
                 fallback_control: c,
-            } => {
-                if self.load_stats.dims.is_v2 {
-                    c.as_deref()
-                        .and_then(voice_models::style::sanitize_control_prompt)
-                } else {
-                    None
-                }
-            }
+            } => c
+                .as_deref()
+                .and_then(voice_models::style::sanitize_control_prompt),
         };
         static STREAM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let _stream_id = STREAM_SEQ.fetch_add(1, Ordering::Relaxed);

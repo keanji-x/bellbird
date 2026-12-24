@@ -419,27 +419,24 @@ fn cold_start_voice_design_encodes_control_without_inflating_target_text_len() {
     // VoxCPM2 cold start injects `[control_tokens..., target_tokens...]` while keeping
     // `target_text_len` equal to the spoken text length only.
     let (v2_tokens, v2_text_len) =
-        super::super::encode_cold_start_prompt_tokens(&tok, true, "你好", Some("甜美"));
+        super::super::encode_cold_start_prompt_tokens(&tok, "你好", Some("甜美"));
     assert_eq!(v2_text_len, after_text_len);
     assert_eq!(v2_tokens.len(), control_tokens.len() + after_tokens.len());
     assert_eq!(&v2_tokens[..control_tokens.len()], &control_tokens[..]);
     assert_eq!(&v2_tokens[control_tokens.len()..], &after_tokens[..]);
 
-    // VoxCPM 1.5 MUST ignore style_control and match plain `encode_tts_prompt`.
     let plain = tok.encode_tts_prompt("你好");
-    let v15 = super::super::encode_cold_start_prompt_tokens(&tok, false, "你好", Some("甜美"));
-    assert_eq!(v15, plain);
 
     // Empty sentence with non-empty style_control still yields `target_text_len == 0`
     // so `is_empty_prompt_tokens` rejects it cleanly.
     let (empty_tokens, empty_len) =
-        super::super::encode_cold_start_prompt_tokens(&tok, true, "", Some("甜美"));
+        super::super::encode_cold_start_prompt_tokens(&tok, "", Some("甜美"));
     assert_eq!(empty_len, 0);
     assert!(super::super::is_empty_prompt_tokens(&empty_tokens, empty_len));
 
     // Punctuation-only control sanitizes to empty and falls back to plain prompt.
     let blank_ctrl =
-        super::super::encode_cold_start_prompt_tokens(&tok, true, "你好", Some(" () "));
+        super::super::encode_cold_start_prompt_tokens(&tok, "你好", Some(" () "));
     assert_eq!(blank_ctrl, plain);
 }
 
@@ -514,10 +511,8 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     let mut gen_calls = 0usize;
     let mut decode_calls = 0usize;
     let req_spec = ColdAnchorSelection {
-        is_v2: true,
         pd,
         base_seed: 42,
-        max_lock_patches: 30,
         policy: ColdAnchorPolicy::RequireHealthy,
         use_encoder: true,
     };
@@ -587,14 +582,9 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     let decode_err = select_cold_anchor_candidate_with(
         &ColdAnchorSelection {
             use_encoder: false,
-            ..ColdAnchorSelection {
-                is_v2: req_spec.is_v2,
-                pd: req_spec.pd,
-                base_seed: req_spec.base_seed,
-                max_lock_patches: req_spec.max_lock_patches,
-                policy: req_spec.policy,
-                use_encoder: req_spec.use_encoder,
-            }
+            pd: req_spec.pd,
+            base_seed: req_spec.base_seed,
+            policy: req_spec.policy,
         },
         &cancel,
         |_| Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true)),
@@ -608,10 +598,8 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     // 5. FailOpen preserves built-in fallback when decode fails on first attempt.
     let fail_open = select_cold_anchor_candidate_with(
         &ColdAnchorSelection {
-            is_v2: true,
             pd,
             base_seed: 42,
-            max_lock_patches: 30,
             policy: ColdAnchorPolicy::FailOpen,
             use_encoder: true,
         },
@@ -811,29 +799,24 @@ fn prefill_bounds_guard_htp_and_cpu_max_seq_without_control_cap_inflation() {
 #[test]
 fn effective_pause_scale_rate_detects_fast_and_brisk_controls_and_honors_speech_rate() {
     // Explicit speech_rate away from 1.0 (both slow 0.8x and fast 1.5x/2.0x) is NEVER overridden.
-    assert!((effective_pause_scale_rate(0.8, true, Some("语速很快，紧凑利落")) - 0.8).abs() < 1e-6);
-    assert!((effective_pause_scale_rate(0.8, true, Some("fast")) - 0.8).abs() < 1e-6);
-    assert!((effective_pause_scale_rate(2.0, true, None) - 2.0).abs() < 1e-6);
-    assert!((effective_pause_scale_rate(1.5, true, Some("温柔舒缓")) - 1.5).abs() < 1e-6);
-    assert!((effective_pause_scale_rate(1.5, false, Some("语速很快")) - 1.5).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(0.8, Some("语速很快，紧凑利落")) - 0.8).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(0.8, Some("fast")) - 0.8).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(2.0, None) - 2.0).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(1.5, Some("温柔舒缓")) - 1.5).abs() < 1e-6);
 
     // VoxCPM2 native 1.0x fast-pace control cues tighten inter-sentence pauses.
     assert!(
-        (effective_pause_scale_rate(1.0, true, Some("语速很快，紧凑利落")) - 1.30).abs()
-            < 1e-6
+        (effective_pause_scale_rate(1.0, Some("语速很快，紧凑利落")) - 1.30).abs() < 1e-6
     );
-    assert!((effective_pause_scale_rate(1.0, true, Some("fast_crisp")) - 1.30).abs() < 1e-6);
-    assert!((effective_pause_scale_rate(1.0, true, Some("fast pace")) - 1.30).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(1.0, Some("fast_crisp")) - 1.30).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(1.0, Some("fast pace")) - 1.30).abs() < 1e-6);
 
     // Mild/brisk cues take precedence over substring matches (e.g. `"slightly faster"` -> 1.15).
+    assert!((effective_pause_scale_rate(1.0, Some("slightly faster")) - 1.15).abs() < 1e-6);
     assert!(
-        (effective_pause_scale_rate(1.0, true, Some("slightly faster")) - 1.15).abs() < 1e-6
+        (effective_pause_scale_rate(1.0, Some("语速偏快，自然流畅")) - 1.15).abs() < 1e-6
     );
-    assert!(
-        (effective_pause_scale_rate(1.0, true, Some("语速偏快，自然流畅")) - 1.15).abs()
-            < 1e-6
-    );
-    assert!((effective_pause_scale_rate(1.0, true, Some("brisk pace")) - 1.15).abs() < 1e-6);
+    assert!((effective_pause_scale_rate(1.0, Some("brisk pace")) - 1.15).abs() < 1e-6);
 
     // Negation, slow cues, and non-word substrings (`breakfast`/`steadfast`) keep 1.0x pauses.
     for no_boost in [
@@ -857,20 +840,16 @@ fn effective_pause_scale_rate_detects_fast_and_brisk_controls_and_honors_speech_
         "steadfast voice",
     ] {
         assert!(
-            (effective_pause_scale_rate(1.0, true, Some(no_boost)) - 1.0).abs() < 1e-6,
+            (effective_pause_scale_rate(1.0, Some(no_boost)) - 1.0).abs() < 1e-6,
             "prompt `{no_boost}` should NOT boost pause rate"
         );
     }
 
-    // Neutral prompts and VoxCPM 1.5 keep 1.0x unscaled pauses.
-    assert!((effective_pause_scale_rate(1.0, true, None) - 1.0).abs() < 1e-6);
-    assert!(
-        (effective_pause_scale_rate(1.0, false, Some("语速很快，紧凑利落")) - 1.0).abs()
-            < 1e-6
-    );
+    // Neutral prompts keep 1.0x unscaled pauses.
+    assert!((effective_pause_scale_rate(1.0, None) - 1.0).abs() < 1e-6);
 
     // End-to-end pause scaling with fast-pace control tightens 180 ms below 140 ms.
-    let fast_rate = effective_pause_scale_rate(1.0, true, Some("语速很快，紧凑利落"));
+    let fast_rate = effective_pause_scale_rate(1.0, Some("语速很快，紧凑利落"));
     let fast_pause = voice_dsp::scale_pause_ms(180, fast_rate);
     assert!((100..140).contains(&fast_pause), "fast_pause={fast_pause}");
 }
@@ -1032,7 +1011,6 @@ fn load_builtin_anchors_populates_shared_cache_without_polluting_custom_voices()
         shared: &shared,
         patch_size: 4,
         feat_dim: 64,
-        is_v2: true,
     };
     let loaded = load_builtin_anchors_into_cache(&dir, &cache_env);
     assert_eq!(loaded, 1);
@@ -1229,9 +1207,8 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
         .map(|i| ((i as f32 * 0.04).sin() * 12000.0) as i16)
         .collect();
 
-    // 1. Fail fast when encoder is absent or not VoxCPM2.
-    let make_store = |is_v2, has_audio_encoder| VoiceStoreEnv {
-        is_v2,
+    // 1. Fail fast when encoder is absent.
+    let make_store = |has_audio_encoder| VoiceStoreEnv {
         has_audio_encoder,
         sample_rate: 48_000,
         patch_size: 4,
@@ -1250,17 +1227,15 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
         control_prompt: "沉稳男声",
         language_tag: None,
     };
-    for (is_v2, has_enc) in [(false, true), (true, false)] {
-        assert!(matches!(
-            create_voice_from_style_impl(
-                &make_store(is_v2, has_enc),
-                &req_role,
-                &cancel,
-                |_, _, _| unreachable!("must fail before synthesis"),
-            ),
-            Err(TtsError::InvalidModel(_))
-        ));
-    }
+    assert!(matches!(
+        create_voice_from_style_impl(
+            &make_store(false),
+            &req_role,
+            &cancel,
+            |_, _, _| unreachable!("must fail before synthesis"),
+        ),
+        Err(TtsError::InvalidModel(_))
+    ));
 
     // 2. Missing dir / empty prompt / cancel / bad patches all fail fast with zero disk files.
     let missing_dir = std::sync::RwLock::new(None);
@@ -1268,7 +1243,7 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
         create_voice_from_style_impl(
             &VoiceStoreEnv {
                 voices_dir: &missing_dir,
-                ..make_store(true, true)
+                ..make_store(true)
             },
             &req_role,
             &cancel,
@@ -1280,7 +1255,7 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
     pre_cancel.cancel();
     assert_eq!(
         create_voice_from_style_impl(
-            &make_store(true, true),
+            &make_store(true),
             &req_role,
             &pre_cancel,
             |_, _, _| unreachable!(),
@@ -1292,7 +1267,7 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
 
     // 3. Valid creation writes canonical 48 kHz WAV + L2 .vcache + L1 prompt.
     let meta = create_voice_from_style_impl(
-        &make_store(true, true),
+        &make_store(true),
         &DesignedVoiceReq {
             display_name: "冷启动角色",
             control_prompt: "沉稳磁性中年男声",
@@ -1318,7 +1293,6 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
         shared: &fresh_shared,
         patch_size: 4,
         feat_dim: 64,
-        is_v2: true,
     };
     assert_eq!(
         load_custom_voices_into_cache(&dir, &fresh_env, &fresh_customs, &fresh_digests),
@@ -1343,7 +1317,6 @@ fn voice_design_anchor_persists_wav_and_vcache_and_fails_fast_on_errors() {
             shared: fresh_env.shared,
             patch_size: fresh_env.patch_size,
             feat_dim: fresh_env.feat_dim,
-            is_v2: fresh_env.is_v2,
         }
     };
     assert_eq!(
@@ -1363,8 +1336,10 @@ fn voxcpm_model_factory_arch_matching_and_parked_recovery_fail_fast() {
     use voice_runtime::ModelFactory;
 
     let factory = VoxCpmModelFactory::contract();
-    assert!(factory.supports_arch("voxcpm15"));
     assert!(factory.supports_arch("voxcpm2"));
+    assert!(!factory.supports_arch("voxcpm15"));
+    assert!(!factory.supports_arch("voxcpm1.5"));
+    assert!(!factory.supports_arch("voxcpm-1.5"));
     assert!(!factory.supports_arch("unknown_arch"));
     assert!(!factory.supports_arch("mock"));
 
@@ -1556,4 +1531,114 @@ fn pcm_health_and_silence_watchdog_catch_nan_and_dead_htp_silence() {
     assert!(voiced_wd.observe(1, 1e-5).is_ok());
     assert!(voiced_wd.observe(16, 0.0).is_ok());
     assert!(voiced_wd.finish().is_ok());
+}
+
+#[test]
+fn retired_voxcpm15_qtts_is_rejected_and_voxcpm2_dims_parse() {
+    use std::io::Write;
+    use voice_contract::ModelSource;
+    use voice_runtime::package::{crc32_ieee, QttsContainer};
+
+    fn write_dims_test_qtts(meta_json: &str) -> std::path::PathBuf {
+        let meta = meta_json.as_bytes();
+        let name = "base_lm.embed_tokens.weight";
+        let shape = [32u64, 16, 0, 0];
+        let vals = vec![0.0f32; 32 * 16];
+        let align64 = |n: usize| (n + 63) & !63;
+        let meta_off = 128usize;
+        let index_off = align64(meta_off + meta.len());
+        let mut index = Vec::new();
+        index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        index.extend_from_slice(name.as_bytes());
+        let data_base = align64(index_off + index.len() + 56);
+        index.extend_from_slice(&0u16.to_le_bytes()); // module
+        index.extend_from_slice(&0u16.to_le_bytes()); // dtype F32
+        index.extend_from_slice(&0u16.to_le_bytes()); // group_size
+        index.extend_from_slice(&2u16.to_le_bytes()); // ndim
+        for d in shape {
+            index.extend_from_slice(&d.to_le_bytes());
+        }
+        index.extend_from_slice(&(data_base as u64).to_le_bytes());
+        index.extend_from_slice(&((vals.len() * 4) as u64).to_le_bytes());
+        let total_len = data_base + align64(vals.len() * 4);
+        let mut buf = vec![0u8; total_len];
+        buf[0..8].copy_from_slice(b"QTTS0001");
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&(meta_off as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        buf[80..88].copy_from_slice(&(index_off as u64).to_le_bytes());
+        buf[88..96].copy_from_slice(&(index.len() as u64).to_le_bytes());
+        buf[96..100].copy_from_slice(&1u32.to_le_bytes());
+        let header_crc = crc32_ieee(&buf[0..100]);
+        buf[100..104].copy_from_slice(&header_crc.to_le_bytes());
+        buf[meta_off..meta_off + meta.len()].copy_from_slice(meta);
+        buf[index_off..index_off + index.len()].copy_from_slice(&index);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "bellbird_dims_retire_test_{}_{}.qtts",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&buf).unwrap();
+        path
+    }
+
+    let make_meta = |model_arch: &str, cfg_arch: &str| {
+        format!(
+            r#"{{
+                "model_arch": "{model_arch}",
+                "model_id": "test",
+                "preset": "test",
+                "sample_rate": 48000,
+                "frame_rate_hz": 6.25,
+                "num_codebooks": 0,
+                "model_config": {{
+                    "architecture": "{cfg_arch}",
+                    "residual_lm_num_layers": 1,
+                    "lm_config": {{
+                        "hidden_size": 16,
+                        "intermediate_size": 32,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 2,
+                        "kv_channels": 8,
+                        "num_hidden_layers": 1,
+                        "vocab_size": 32
+                    }},
+                    "encoder_config": {{"hidden_dim": 16, "ffn_dim": 32, "num_heads": 2, "kv_channels": 8, "num_layers": 1}},
+                    "dit_config": {{"hidden_dim": 16, "ffn_dim": 32, "num_heads": 2, "kv_channels": 8, "num_layers": 1}},
+                    "audio_vae_config": {{"sample_rate": 16000, "out_sample_rate": 48000, "encoder_rates": [2,5,8,8], "decoder_rates": [8,6,5,2,2,2]}}
+                }}
+            }}"#
+        )
+    };
+
+    for (model_arch, cfg_arch) in [
+        ("voxcpm15", "voxcpm"),
+        ("voxcpm1.5", "voxcpm"),
+        ("voxcpm-1.5", "voxcpm"),
+        ("voxcpm2", "voxcpm15"),
+        ("voxcpm", "voxcpm"),
+    ] {
+        let path = write_dims_test_qtts(&make_meta(model_arch, cfg_arch));
+        let container =
+            QttsContainer::open(&ModelSource::FilePath(path.to_string_lossy().into())).unwrap();
+        let err = VoxCpm15Dims::from_qtts(&container).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        match err {
+            TtsError::InvalidModel(msg) => assert!(
+                msg.contains("VoxCPM 1.5 is retired"),
+                "unexpected message for ({model_arch}, {cfg_arch}): {msg}"
+            ),
+            other => panic!("expected InvalidModel for ({model_arch}, {cfg_arch}), got {other:?}"),
+        }
+    }
+
+    let ok_path = write_dims_test_qtts(&make_meta("voxcpm2", "voxcpm2"));
+    let ok_container =
+        QttsContainer::open(&ModelSource::FilePath(ok_path.to_string_lossy().into())).unwrap();
+    let dims = VoxCpm15Dims::from_qtts(&ok_container).expect("valid VoxCPM2 dims must parse");
+    let _ = std::fs::remove_file(&ok_path);
+    assert_eq!(dims.sample_rate, 48_000);
+    assert_eq!(dims.hidden_size, 16);
 }

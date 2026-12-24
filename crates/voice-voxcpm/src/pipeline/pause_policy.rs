@@ -47,10 +47,9 @@ fn has_ascii_phrase(lower: &str, w1: &str, w2: &str) -> bool {
 ///   `语速极快`, `紧凑`, `fast`), and matches ASCII words/phrases cleanly.
 pub(crate) fn effective_pause_scale_rate(
     speech_rate: f32,
-    is_v2: bool,
     control_prompt: Option<&str>,
 ) -> f32 {
-    if !speech_rate.is_finite() || !is_v2 || (speech_rate - 1.0).abs() >= 0.05 {
+    if !speech_rate.is_finite() || (speech_rate - 1.0).abs() >= 0.05 {
         return speech_rate;
     }
     let Some(ctrl) = control_prompt.map(str::trim).filter(|s| !s.is_empty()) else {

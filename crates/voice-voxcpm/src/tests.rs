@@ -137,7 +137,7 @@ fn streaming_resampler_44100_to_24000_preserves_sine_and_length() {
     // Stream in 7056-sample patches (160ms VoxCPM patches)
     let mut r = StreamingResampler::new(in_sr, out_sr);
     let mut out = Vec::new();
-    for chunk in sig.chunks(VOXCPM15_DEFAULT_PATCH_SAMPLES) {
+    for chunk in sig.chunks(7056) {
         out.extend_from_slice(&r.push(chunk, false));
     }
     out.extend_from_slice(&r.push(&[], true));

@@ -1488,10 +1488,10 @@ mod tests {
     fn service_tts_registrations_cover_enabled_backends() {
         for mode in [OutputMode::Contract, OutputMode::Native] {
             let regs = tts_registrations(mode);
-            for arch in ["ming_dense", "voxcpm2", "voxcpm15", "mock"] {
+            for arch in ["ming_dense", "voxcpm2", "voxcpm15", "voxcpm1.5", "voxcpm-1.5", "mock"] {
                 let expected = match arch {
                     "ming_dense" => usize::from(cfg!(feature = "ming")),
-                    "voxcpm2" | "voxcpm15" => usize::from(cfg!(feature = "voxcpm")),
+                    "voxcpm2" => usize::from(cfg!(feature = "voxcpm")),
                     _ => 0,
                 };
                 let count = regs

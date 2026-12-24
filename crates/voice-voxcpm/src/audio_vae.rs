@@ -785,7 +785,7 @@ impl AudioVaeStreamState {
     }
 }
 
-/// Zero-copy `VoxCPM 1.5` 44.1 kHz Causal `AudioVAE` Decoder (`[7, 7, 6, 3, 2]` = `1764×`).
+/// Zero-copy `VoxCPM2` 48 kHz Causal `AudioVAE` Decoder (`[8, 6, 5, 2, 2, 2]` = `1920×`).
 pub struct AudioVaeDecoder<'a> {
     pub sample_rate: u32,
     pub latent_dim: usize,
@@ -1067,7 +1067,7 @@ impl<'a> AudioVaeDecoder<'a> {
             );
         }
 
-        // model.2..: 5 (v1.5) or 6 (v2) CausalDecoderBlocks
+        // model.2..: 6 CausalDecoderBlocks (VoxCPM2)
         for (bi, blk) in self.blocks.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);

@@ -150,16 +150,13 @@ impl<'a> VoxCpm15Engine<'a> {
             // Target tokens all have feat_mask == 0 => skip FSQ & zero feat_embed half.
             let lm_hidden = prefill_out[(seq_len - 1) * h..seq_len * h].to_vec();
             let mut res_in = vec![0.0f32; seq_len * h];
-            if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
-                let mut cat_buf = vec![0.0f32; seq_len * 2 * h];
-                for i in 0..seq_len {
-                    cat_buf[i * 2 * h..i * 2 * h + h]
-                        .copy_from_slice(&prefill_out[i * h..(i + 1) * h]);
-                }
-                fusion_proj.forward(&cpu, seq_len, &cat_buf, &mut res_in);
-            } else {
-                res_in.copy_from_slice(&prefill_out);
+            let mut cat_buf = vec![0.0f32; seq_len * 2 * h];
+            for i in 0..seq_len {
+                cat_buf[i * 2 * h..i * 2 * h + h]
+                    .copy_from_slice(&prefill_out[i * h..(i + 1) * h]);
             }
+            self.fusion_concat_proj
+                .forward(&cpu, seq_len, &cat_buf, &mut res_in);
             let mut res_out = vec![0.0f32; seq_len * h];
             ext_lm.prefill_res(
                 &res_in,
@@ -294,27 +291,17 @@ impl<'a> VoxCpm15Engine<'a> {
         }
         let lm_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
 
-        if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
-            let mut cat_buf = vec![0.0f32; prefill_len * 2 * h];
-            for pos_idx in 0..prefill_len {
-                let dst = &mut cat_buf[pos_idx * 2 * h..(pos_idx + 1) * 2 * h];
-                dst[..h].copy_from_slice(&hidden[pos_idx * h..(pos_idx + 1) * h]);
-                if (1..1 + ref_len).contains(&pos_idx) {
-                    let a = pos_idx - 1;
-                    dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
-                }
-            }
-            fusion_proj.forward(&cpu, prefill_len, &cat_buf, &mut hidden);
-        } else {
-            for a in 0..ref_len {
-                let pos_idx = 1 + a;
-                let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
-                let feat = &prompt_feat_embeds[a * h..(a + 1) * h];
-                for j in 0..h {
-                    row[j] += feat[j];
-                }
+        let mut cat_buf = vec![0.0f32; prefill_len * 2 * h];
+        for pos_idx in 0..prefill_len {
+            let dst = &mut cat_buf[pos_idx * 2 * h..(pos_idx + 1) * 2 * h];
+            dst[..h].copy_from_slice(&hidden[pos_idx * h..(pos_idx + 1) * h]);
+            if (1..1 + ref_len).contains(&pos_idx) {
+                let a = pos_idx - 1;
+                dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
             }
         }
+        self.fusion_concat_proj
+            .forward(&cpu, prefill_len, &cat_buf, &mut hidden);
         if let Some(ext_lm) = ext_lm {
             let mut prefill_out = vec![0.0f32; prefill_len * h];
             ext_lm.prefill_res(
@@ -371,11 +358,7 @@ impl<'a> VoxCpm15Engine<'a> {
         cfg: &VoxCpmGenerateConfig,
         cancel: &CancelToken,
     ) -> Result<Option<PrefilledSentence>, TtsError> {
-        if let (true, true, Some(pr)) = (
-            self.dims.is_v2,
-            cfg.use_ref_audio_prefix_cache,
-            active_prompt,
-        ) {
+        if let (true, Some(pr)) = (cfg.use_ref_audio_prefix_cache, active_prompt) {
             if !pr.prompt_patches.is_empty() {
                 return self.prefill_sentence_ref_isolated(ctx, sentence, pr, cfg, cancel);
             }
@@ -399,7 +382,6 @@ impl<'a> VoxCpm15Engine<'a> {
         } else {
             encode_cold_start_prompt_tokens(
                 &self.tokenizer,
-                self.dims.is_v2,
                 sentence,
                 cfg.style_control.as_deref(),
             )
@@ -534,30 +516,18 @@ impl<'a> VoxCpm15Engine<'a> {
         }
         let lm_hidden = hidden[(prefill_len - 1) * h..prefill_len * h].to_vec();
 
-        // Residual LM prefill:
-        // - VoxCPM2: `fusion_concat_proj(cat(enc_outputs, feat_mask * feat_embed))`
-        // - VoxCPM 1.5: `enc_outputs + feat_mask * feat_embed`
-        if let Some(fusion_proj) = self.fusion_concat_proj.as_ref() {
-            let mut cat_buf = vec![0.0f32; prefill_len * 2 * h];
-            for pos_idx in 0..prefill_len {
-                let dst = &mut cat_buf[pos_idx * 2 * h..(pos_idx + 1) * 2 * h];
-                dst[..h].copy_from_slice(&hidden[pos_idx * h..(pos_idx + 1) * h]);
-                if pos_idx >= text_prefill_len {
-                    let a = pos_idx - text_prefill_len;
-                    dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
-                }
-            }
-            fusion_proj.forward(&cpu, prefill_len, &cat_buf, &mut hidden);
-        } else if audio_prompt_len > 0 {
-            for a in 0..audio_prompt_len {
-                let pos_idx = text_prefill_len + a;
-                let row = &mut hidden[pos_idx * h..(pos_idx + 1) * h];
-                let feat = &prompt_feat_embeds[a * h..(a + 1) * h];
-                for j in 0..h {
-                    row[j] += feat[j];
-                }
+        // Residual LM prefill (VoxCPM2): `fusion_concat_proj(cat(enc_outputs, feat_mask * feat_embed))`
+        let mut cat_buf = vec![0.0f32; prefill_len * 2 * h];
+        for pos_idx in 0..prefill_len {
+            let dst = &mut cat_buf[pos_idx * 2 * h..(pos_idx + 1) * 2 * h];
+            dst[..h].copy_from_slice(&hidden[pos_idx * h..(pos_idx + 1) * h]);
+            if pos_idx >= text_prefill_len {
+                let a = pos_idx - text_prefill_len;
+                dst[h..2 * h].copy_from_slice(&prompt_feat_embeds[a * h..(a + 1) * h]);
             }
         }
+        self.fusion_concat_proj
+            .forward(&cpu, prefill_len, &cat_buf, &mut hidden);
         if let Some(ext_lm) = ext_lm {
             let mut prefill_out = vec![0.0f32; prefill_len * h];
             ext_lm.prefill_res(
@@ -644,30 +614,26 @@ pub(crate) fn resolve_ref_controlled_prompt_tokens(
     }
 }
 
-/// Encode cold-start (no `active_prompt`) text tokens for VoxCPM.
+/// Encode cold-start (no `active_prompt`) text tokens for VoxCPM2.
 ///
-/// On VoxCPM2 (`is_v2 == true`), when `style_control` sanitizes and tokenizes to non-empty
-/// control tokens, formats VoxCPM2's native Voice Design sequence `[({control}), text..., 101]`
-/// while returning only the spoken `target_text_len` so `effective_max_len` and badcase ratios
-/// are never inflated by control tokens.
+/// When `style_control` sanitizes and tokenizes to non-empty control tokens, formats VoxCPM2's
+/// native Voice Design sequence `[({control}), text..., 101]` while returning only the spoken
+/// `target_text_len` so `effective_max_len` and badcase ratios are never inflated by control tokens.
 pub(crate) fn encode_cold_start_prompt_tokens(
     tokenizer: &VoxCpmTokenizer,
-    is_v2: bool,
     sentence: &str,
     style_control: Option<&str>,
 ) -> (Vec<u32>, usize) {
-    if is_v2 {
-        if let Some(raw) = style_control {
-            let control_tokens = tokenizer.encode_control_tag(raw);
-            if !control_tokens.is_empty() {
-                let (target_tokens, target_text_len) =
-                    tokenizer.encode_tts_prompt_after_control(sentence);
-                let mut prompt_tokens =
-                    Vec::with_capacity(control_tokens.len() + target_tokens.len());
-                prompt_tokens.extend_from_slice(&control_tokens);
-                prompt_tokens.extend_from_slice(&target_tokens);
-                return (prompt_tokens, target_text_len);
-            }
+    if let Some(raw) = style_control {
+        let control_tokens = tokenizer.encode_control_tag(raw);
+        if !control_tokens.is_empty() {
+            let (target_tokens, target_text_len) =
+                tokenizer.encode_tts_prompt_after_control(sentence);
+            let mut prompt_tokens =
+                Vec::with_capacity(control_tokens.len() + target_tokens.len());
+            prompt_tokens.extend_from_slice(&control_tokens);
+            prompt_tokens.extend_from_slice(&target_tokens);
+            return (prompt_tokens, target_text_len);
         }
     }
     tokenizer.encode_tts_prompt(sentence)

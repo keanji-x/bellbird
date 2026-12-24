@@ -246,7 +246,6 @@ fn run_native_48k(
         &profile,
         Path::new(repack_dir),
         container.model_fingerprint,
-        true,
         dims.dit_mean_mode,
         &accel_cfg,
         None,

@@ -1,4 +1,4 @@
-//! VoxCPM 1.5 / 2 model configuration & dimension schema parsed from `.qtts`.
+//! VoxCPM2 model configuration & dimension schema parsed from `.qtts`.
 
 use voice_contract::TtsError;
 use voice_runtime::package::QttsContainer;
@@ -7,9 +7,24 @@ use crate::{
     DEFAULT_RMS_EPS, DEFAULT_ROPE_THETA, VOXCPM15_DEFAULT_FEAT_DIM, VOXCPM15_DEFAULT_PATCH_SIZE,
 };
 
+const RETIRED_V15_MSG: &str = "VoxCPM 1.5 is retired; please use VoxCPM2 or Ming 3.0";
+
+fn is_retired_v15_arch(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "voxcpm15" | "voxcpm1.5" | "voxcpm-1.5"
+    )
+}
+
+fn is_voxcpm2_arch(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "voxcpm2" | "voxcpm2.0" | "voxcpm-2"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct VoxCpm15Dims {
-    pub is_v2: bool,
     pub residual_lm_no_rope: bool,
     pub hidden_size: usize,
     pub intermediate_size: usize,
@@ -64,19 +79,22 @@ impl VoxCpm15Dims {
         let dit = &cfg["dit_config"];
         let vae = &cfg["audio_vae_config"];
 
-        let is_v2 = cfg["architecture"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("voxcpm2"))
-            || container.metadata.model_arch.eq_ignore_ascii_case("voxcpm2")
+        if is_retired_v15_arch(&container.metadata.model_arch)
+            || cfg["architecture"].as_str().is_some_and(is_retired_v15_arch)
+        {
+            return Err(TtsError::InvalidModel(RETIRED_V15_MSG.into()));
+        }
+
+        let has_v2_marker = cfg["architecture"].as_str().is_some_and(is_voxcpm2_arch)
+            || is_voxcpm2_arch(&container.metadata.model_arch)
             || container.tensor_bytes("fusion_concat_proj.weight").is_some();
+        if !has_v2_marker {
+            return Err(TtsError::InvalidModel(RETIRED_V15_MSG.into()));
+        }
         let residual_lm_no_rope = cfg["residual_lm_no_rope"].as_bool().unwrap_or(false);
 
-        let hidden_size = lm["hidden_size"]
-            .as_u64()
-            .unwrap_or(if is_v2 { 2048 } else { 1024 }) as usize;
-        let intermediate_size = lm["intermediate_size"]
-            .as_u64()
-            .unwrap_or(if is_v2 { 6144 } else { 4096 }) as usize;
+        let hidden_size = lm["hidden_size"].as_u64().unwrap_or(2048) as usize;
+        let intermediate_size = lm["intermediate_size"].as_u64().unwrap_or(6144) as usize;
         let num_heads = lm["num_attention_heads"].as_u64().unwrap_or(16) as usize;
         let num_kv_heads = lm["num_key_value_heads"].as_u64().unwrap_or(2) as usize;
         let head_dim = lm["kv_channels"]
@@ -118,16 +136,10 @@ impl VoxCpm15Dims {
             .map(|v| v as usize)
             .unwrap_or(head_dim);
 
-        let base_lm_layers = lm["num_hidden_layers"]
-            .as_u64()
-            .unwrap_or(if is_v2 { 28 } else { 24 }) as usize;
+        let base_lm_layers = lm["num_hidden_layers"].as_u64().unwrap_or(28) as usize;
         let residual_lm_layers = cfg["residual_lm_num_layers"].as_u64().unwrap_or(8) as usize;
-        let encoder_layers = enc["num_layers"]
-            .as_u64()
-            .unwrap_or(if is_v2 { 12 } else { 8 }) as usize;
-        let dit_layers = dit["num_layers"]
-            .as_u64()
-            .unwrap_or(if is_v2 { 12 } else { 8 }) as usize;
+        let encoder_layers = enc["num_layers"].as_u64().unwrap_or(12) as usize;
+        let dit_layers = dit["num_layers"].as_u64().unwrap_or(12) as usize;
         let vocab_size = lm["vocab_size"].as_u64().unwrap_or(73448) as usize;
         let rms_norm_eps = lm["rms_norm_eps"]
             .as_f64()
@@ -213,7 +225,7 @@ impl VoxCpm15Dims {
             .unwrap_or(VOXCPM15_DEFAULT_FEAT_DIM as u64) as usize;
         let fsq_latent_dim = cfg["scalar_quantization_latent_dim"]
             .as_u64()
-            .unwrap_or(if is_v2 { 512 } else { 256 }) as usize;
+            .unwrap_or(512) as usize;
         let fsq_scale = cfg["scalar_quantization_scale"].as_f64().unwrap_or(9.0) as f32;
         let dit_mean_mode = dit["mean_mode"]
             .as_bool()
@@ -234,7 +246,7 @@ impl VoxCpm15Dims {
         let encode_sample_rate = vae["sample_rate"]
             .as_u64()
             .map(|v| v as u32)
-            .unwrap_or(if is_v2 { 16_000 } else { sample_rate })
+            .unwrap_or(16_000)
             .max(8_000);
         let encoder_dim = vae["encoder_dim"].as_u64().unwrap_or(128) as usize;
         let encoder_rates: Vec<usize> = vae["encoder_rates"]
@@ -245,13 +257,7 @@ impl VoxCpm15Dims {
                     .collect()
             })
             .filter(|v: &Vec<usize>| !v.is_empty())
-            .unwrap_or_else(|| {
-                if is_v2 {
-                    vec![2, 5, 8, 8]
-                } else {
-                    vec![2, 3, 6, 7, 7]
-                }
-            });
+            .unwrap_or_else(|| vec![2, 5, 8, 8]);
         let encoder_hop_length = encoder_rates
             .iter()
             .try_fold(1usize, |n, &stride| {
@@ -279,13 +285,7 @@ impl VoxCpm15Dims {
                     .collect()
             })
             .filter(|v: &Vec<usize>| !v.is_empty())
-            .unwrap_or_else(|| {
-                if is_v2 {
-                    vec![8, 6, 5, 2, 2, 2]
-                } else {
-                    vec![7, 7, 6, 3, 2]
-                }
-            });
+            .unwrap_or_else(|| vec![8, 6, 5, 2, 2, 2]);
         let hop_length = decoder_rates
             .iter()
             .try_fold(1usize, |n, &stride| {
@@ -314,7 +314,6 @@ impl VoxCpm15Dims {
         }
 
         Ok(Self {
-            is_v2,
             residual_lm_no_rope,
             hidden_size,
             intermediate_size,

@@ -31,7 +31,6 @@ pub fn resolve_voxcpm_accel_bundle(
     profile: &DeviceProfile,
     cache_dir: &Path,
     model_fp: [u8; 16],
-    is_v2: bool,
     dit_mean_mode: bool,
     config: &AccelOffloadConfig,
     android_staged_backends: Option<&[(String, std::path::PathBuf)]>,
@@ -40,7 +39,6 @@ pub fn resolve_voxcpm_accel_bundle(
         profile,
         cache_dir,
         model_fp,
-        is_v2,
         dit_mean_mode,
         config,
         android_staged_backends,
@@ -55,7 +53,6 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
     profile: &DeviceProfile,
     cache_dir: &Path,
     model_fp: [u8; 16],
-    is_v2: bool,
     dit_mean_mode: bool,
     config: &AccelOffloadConfig,
     android_staged_backends: Option<&[(String, std::path::PathBuf)]>,
@@ -96,8 +93,8 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
     }
 
     let init_perf = config.initial_perf_hint;
-    let prefix = if is_v2 { "voxcpm2" } else { "voxcpm15" };
-    let locdit_b1_id = format!("{prefix}.locdit.b1");
+    const PREFIX: &str = "voxcpm2";
+    let locdit_b1_id = format!("{PREFIX}.locdit.b1");
 
     struct CommittedPlugin {
         backend: PluginAccelBackend,
@@ -342,9 +339,9 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         }
     };
 
-    let locdit_b4_id = format!("{prefix}.locdit.b4");
-    let locenc_b1_id = format!("{prefix}.locenc.b1");
-    let locenc_b4_id = format!("{prefix}.locenc.b4");
+    let locdit_b4_id = format!("{PREFIX}.locdit.b4");
+    let locenc_b1_id = format!("{PREFIX}.locenc.b1");
+    let locenc_b4_id = format!("{PREFIX}.locenc.b4");
 
     let hal_allows_w4a16 = if lib.info().backend_id == "qnn" {
         profile
@@ -449,8 +446,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
             let has_enc_b1_in_bundle = in_bundle(&locenc_b1_id);
             let loc_enc_b1 = try_open_loc_enc_b1(has_enc_b1_in_bundle);
 
-            let has_all_lm = is_v2
-                && native_w4a16
+            let has_all_lm = native_w4a16
                 && loc_enc_b1.is_some()
                 && in_bundle("voxcpm2.base_lm.p0")
                 && in_bundle("voxcpm2.base_lm.p1")
@@ -465,8 +461,8 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
                 finish_full(ep_after_lm, loc_enc_b1, lm_backbone)
             } else {
                 // FullAccel not selected or failed -> fall back to Hybrid B4 if present in bundle, else Hybrid B1.
-                let has_b4 = is_v2 && in_bundle(&locdit_b4_id);
-                let has_enc_b4 = is_v2 && in_bundle(&locenc_b4_id);
+                let has_b4 = in_bundle(&locdit_b4_id);
+                let has_enc_b4 = in_bundle(&locenc_b4_id);
                 let (dit_b4, enc_b4) = try_open_b4(has_b4, has_enc_b4, loc_enc_b1.is_some());
                 (ep_after_lm, dit_b4, loc_enc_b1, enc_b4, None)
             }
@@ -477,16 +473,15 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         } => {
             let loc_enc_b1 =
                 try_open_loc_enc_b1(offload_encoder && in_bundle_or_unmanaged(&locenc_b1_id));
-            let want_dit_b4 = is_v2 && prefer_batch4 && in_bundle_or_unmanaged(&locdit_b4_id);
+            let want_dit_b4 = prefer_batch4 && in_bundle_or_unmanaged(&locdit_b4_id);
             let want_enc_b4 =
-                is_v2 && prefer_batch4 && offload_encoder && in_bundle_or_unmanaged(&locenc_b4_id);
+                prefer_batch4 && offload_encoder && in_bundle_or_unmanaged(&locenc_b4_id);
             let (dit_b4, enc_b4) = try_open_b4(want_dit_b4, want_enc_b4, loc_enc_b1.is_some());
             (ep, dit_b4, loc_enc_b1, enc_b4, None)
         }
         AccelPolicy::FullAccel => {
             let loc_enc_b1 = try_open_loc_enc_b1(in_bundle_or_unmanaged(&locenc_b1_id));
-            let lm_available = is_v2
-                && native_w4a16
+            let lm_available = native_w4a16
                 && loc_enc_b1.is_some()
                 && in_bundle_or_unmanaged("voxcpm2.base_lm.p0")
                 && in_bundle_or_unmanaged("voxcpm2.base_lm.p1")
@@ -518,7 +513,6 @@ pub fn resolve_voxcpm_htp_bundle(
     profile: &DeviceProfile,
     cache_dir: &Path,
     model_fp: [u8; 16],
-    is_v2: bool,
     dit_mean_mode: bool,
     config: &AccelOffloadConfig,
 ) -> VoxCpmHtpBundle {
@@ -526,7 +520,6 @@ pub fn resolve_voxcpm_htp_bundle(
         profile,
         cache_dir,
         model_fp,
-        is_v2,
         dit_mean_mode,
         config,
         None,

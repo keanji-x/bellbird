@@ -63,14 +63,6 @@ private val LEGACY_MANAGED_HTP_GRAPHS: Set<String> = setOf(
     "voxcpm2.res_lm.ctx.onnx",
     "voxcpm2.res_lm.pf16.ctx.onnx",
     "voxcpm2.res_lm.ctx_qnn.bin",
-    "voxcpm15.locdit.b1.onnx",
-    "voxcpm15.locdit.b1.ctx.onnx",
-    "voxcpm15.locdit.b4.onnx",
-    "voxcpm15.locdit.b4.ctx.onnx",
-    "voxcpm15.locenc.b1.onnx",
-    "voxcpm15.locenc.b1.ctx.onnx",
-    "voxcpm15.locenc.b4.onnx",
-    "voxcpm15.locenc.b4.ctx.onnx",
 )
 
 internal fun isValidBackendId(name: String): Boolean = BACKEND_ID_REGEX.matches(name)

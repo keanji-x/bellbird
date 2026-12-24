@@ -539,7 +539,6 @@ pub(super) struct VoxCpmLocDiT<'a> {
     pub(super) patch_size: usize,
     pub(super) feat_dim: usize,
     pub(super) dit_mean_mode: bool,
-    pub(super) is_v2: bool,
 }
 
 impl<'a> VoxCpmLocDiT<'a> {
@@ -604,12 +603,11 @@ impl<'a> VoxCpmLocDiT<'a> {
             patch_size: dims.patch_size,
             feat_dim: dims.feat_dim,
             dit_mean_mode: dims.dit_mean_mode,
-            is_v2: dims.is_v2,
         })
     }
 
     /// Solve one patch `[P, D]` using Euler CFG-Zero* with batched `CFG=2`
-    /// (`m = 18` for VoxCPM 1.5, `m = 22` for VoxCPM2), starting from deterministic host `init_noise`.
+    /// (`m = 22` for VoxCPM2), starting from deterministic host `init_noise`.
     pub(super) fn sample_patch_with_noise(
         &self,
         backend: &impl Q4ComputeBackend,
@@ -632,9 +630,9 @@ impl<'a> VoxCpmLocDiT<'a> {
         let p = self.patch_size;
         let d = self.feat_dim;
         let pd = p * d;
-        let prefix_tokens = if self.is_v2 { 3 } else { 1 }; // v2: [mu_lm, mu_res, t]; v1.5: [mu + t]
-        let seq_len = prefix_tokens + p + p; // 11 (v2) or 9 (v1.5)
-        let expected_mu = if self.is_v2 { 2 * h } else { h };
+        const PREFIX_TOKENS: usize = 3; // [mu_lm, mu_res, t]
+        let seq_len = PREFIX_TOKENS + p + p; // 11
+        let expected_mu = 2 * h;
         if mu.len() != expected_mu || prefix_cond.len() != pd || init_noise.len() != pd || out_patch.len() != pd {
             return Err(TtsError::InvalidArgument(
                 "VoxCPM LocDiT input/output shape mismatch".into(),
@@ -690,31 +688,21 @@ impl<'a> VoxCpmLocDiT<'a> {
 
                 let b0 = 0;
                 let b1 = seq_len * h;
-                if self.is_v2 {
-                    // VoxCPM2 local_dit_v2.py:
-                    // Branch 0 (cond):   [mu_0(H), mu_1(H), t_e(H), cond_emb(P*H), x_emb(P*H)]
-                    // Branch 1 (uncond): [0(2*H),           t_e(H), cond_emb(P*H), x_emb(P*H)]
-                    seq[b0..b0 + 2 * h].copy_from_slice(&mu[..2 * h]);
-                    seq[b0 + 2 * h..b0 + 3 * h].copy_from_slice(t_emb);
-                    seq[b1..b1 + 2 * h].fill(0.0);
-                    seq[b1 + 2 * h..b1 + 3 * h].copy_from_slice(t_emb);
-                } else {
-                    // VoxCPM 1.5:
-                    // Branch 0 (cond):   [mu + t_e, cond_emb(4), x_emb(4)]
-                    // Branch 1 (uncond): [0  + t_e, cond_emb(4), x_emb(4)]
-                    for i in 0..h {
-                        seq[b0 + i] = mu[i] + t_emb[i];
-                        seq[b1 + i] = t_emb[i];
-                    }
-                }
-                let cond_off = prefix_tokens * h;
-                let x_off = (prefix_tokens + p) * h;
+                // VoxCPM2 local_dit_v2.py:
+                // Branch 0 (cond):   [mu_0(H), mu_1(H), t_e(H), cond_emb(P*H), x_emb(P*H)]
+                // Branch 1 (uncond): [0(2*H),           t_e(H), cond_emb(P*H), x_emb(P*H)]
+                seq[b0..b0 + 2 * h].copy_from_slice(&mu[..2 * h]);
+                seq[b0 + 2 * h..b0 + 3 * h].copy_from_slice(t_emb);
+                seq[b1..b1 + 2 * h].fill(0.0);
+                seq[b1 + 2 * h..b1 + 3 * h].copy_from_slice(t_emb);
+                let cond_off = PREFIX_TOKENS * h;
+                let x_off = (PREFIX_TOKENS + p) * h;
                 seq[b0 + cond_off..b0 + x_off].copy_from_slice(cond_emb);
                 seq[b0 + x_off..b0 + seq_len * h].copy_from_slice(x_emb);
                 seq[b1 + cond_off..b1 + x_off].copy_from_slice(cond_emb);
                 seq[b1 + x_off..b1 + seq_len * h].copy_from_slice(x_emb);
 
-                // Run bidirectional MiniCPM-4 DiT with m = 2 * seq_len (18 or 22)!
+                // Run bidirectional MiniCPM-4 DiT with m = 2 * seq_len (22)!
                 self.decoder.forward_bidirectional(
                     backend,
                     rope,
@@ -760,8 +748,8 @@ pub(super) struct LocDiTBuffers {
 }
 
 impl LocDiTBuffers {
-    pub(super) fn new(h: usize, p: usize, d: usize, is_v2: bool) -> Self {
-        let seq_len = (if is_v2 { 3 } else { 1 }) + p + p;
+    pub(super) fn new(h: usize, p: usize, d: usize) -> Self {
+        let seq_len = 3 + p + p;
         Self {
             sin_buf: vec![0.0f32; h],
             time_tmp: vec![0.0f32; h],

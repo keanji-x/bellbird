@@ -1,4 +1,4 @@
-//! End-to-end **VoxCPM 1.5 / 2** (`44.1 kHz` / `48 kHz`) model crate.
+//! End-to-end **VoxCPM2** (`48 kHz`) model crate.
 //!
 //! Architecture (100% faithful to `OpenBMB/VoxCPM`, reusing `voice-hal`, `voice-nn`,
 //! `voice-dsp`, and `voice-tokenizer` primitives):
@@ -54,7 +54,6 @@ pub use shared_cache::{VoxCpmSharedCache, VoxCpmVoicePrompt};
 pub use tokenizer::VoxCpmTokenizer;
 pub use voice_nn::{LongRopeTable, Snake1dParams};
 
-pub const VOXCPM15_SAMPLE_RATE: u32 = 44_100;
 pub const VOXCPM15_AUDIO_START_TOKEN: u32 = 101;
 pub const VOXCPM15_AUDIO_END_TOKEN: u32 = 102;
 pub const VOXCPM2_REF_AUDIO_START_TOKEN: u32 = 103;
@@ -64,9 +63,6 @@ pub const VOXCPM2_REF_AUDIO_END_TOKEN: u32 = 104;
 pub const VOXCPM2_REF_PREFIX_MAX_PATCHES: usize = 30;
 pub const VOXCPM15_DEFAULT_PATCH_SIZE: usize = 4;
 pub const VOXCPM15_DEFAULT_FEAT_DIM: usize = 64;
-pub const VOXCPM15_DEFAULT_HOP_LENGTH: usize = 1764;
-pub const VOXCPM15_DEFAULT_PATCH_SAMPLES: usize =
-    VOXCPM15_DEFAULT_PATCH_SIZE * VOXCPM15_DEFAULT_HOP_LENGTH; // 7056 @ 44.1kHz
 
 const DEFAULT_RMS_EPS: f32 = 1e-5;
 const DEFAULT_ROPE_THETA: f32 = 10_000.0;
