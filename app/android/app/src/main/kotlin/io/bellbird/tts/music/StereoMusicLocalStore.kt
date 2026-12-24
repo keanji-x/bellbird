@@ -267,10 +267,15 @@ internal fun StereoMusicPlayer.runRecordTrackFeedback(id: String, source: String
     }
 }
 
+internal data class SaveFavoriteOutcome(
+    val favorite: MusicFavoriteMeta?,
+    val code: String,
+)
+
 private sealed class SaveFavoriteSource {
     data class PromoteCached(val cachedId: String) : SaveFavoriteSource()
     data class SavePcm(val pcm: ByteArray) : SaveFavoriteSource()
-    object Unavailable : SaveFavoriteSource()
+    data class Unavailable(val code: String) : SaveFavoriteSource()
 }
 
 internal fun StereoMusicPlayer.runSaveFavoriteWav(
@@ -282,43 +287,96 @@ internal fun StereoMusicPlayer.runSaveFavoriteWav(
     seconds: Int = 30,
     lyricId: String? = null,
     fullSegment: Boolean = false,
-): MusicFavoriteMeta? {
+    expectedSegmentId: String? = null,
+): SaveFavoriteOutcome {
+    val cleanTarget = if (expectedSegmentId != null) {
+        expectedSegmentId.trim().takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
+            ?: return SaveFavoriteOutcome(null, "INVALID_TARGET")
+    } else null
+    if (cleanTarget != null) {
+        if (backgroundCacheProducer.activeSegmentId() == cleanTarget) {
+            return SaveFavoriteOutcome(null, "NOT_READY")
+        }
+        if (sessionCache.hasValidAsset(cleanTarget)) {
+            val saved = sessionCache.promoteToFavorite(cleanTarget, favorites, titleOverride = title)
+            return if (saved != null) SaveFavoriteOutcome(saved, "OK")
+            else SaveFavoriteOutcome(null, "WRITE_FAILED")
+        }
+    }
     val source = synchronized(stateLock) {
-        if (destroyed.get()) {
-            SaveFavoriteSource.Unavailable
-        } else {
-            val activeId = slotCoord.activeSegmentId
-            if (slotCoord.activeTrackSource == "cached" && activeId.isNotBlank()) {
-                SaveFavoriteSource.PromoteCached(activeId)
-            } else if (fullSegment) {
-                val currentPlayGen = genGuard.currentPlayback()
-                val fgHandle = slotCoord.activeForegroundHandle
-                val fgIncomplete = fgHandle != null &&
-                    fgHandle.segment.segmentId == activeId &&
-                    (!fgHandle.segment.isEof() || fgHandle.segment.isError() || fgHandle.segment.isCancelled())
-                if (slotCoord.state == "generating" || slotCoord.state == "error" || fgIncomplete) {
-                    SaveFavoriteSource.Unavailable
-                } else {
-                    val segPcm = activeSeekBuffer.snapshotCompleteBytesForSegment(
-                        playGen = currentPlayGen,
-                        currentPlayGen = currentPlayGen,
-                        segmentId = activeId,
-                    )
-                    if (segPcm.isNotEmpty()) SaveFavoriteSource.SavePcm(segPcm) else SaveFavoriteSource.Unavailable
+        when {
+            destroyed.get() -> SaveFavoriteSource.Unavailable("DESTROYED")
+            cleanTarget != null -> {
+                val bufNext = slotCoord.bufferedNext
+                val live = sequenceOf(slotCoord.activeForegroundHandle, slotCoord.activePrebufferHandle)
+                    .firstOrNull { it != null && it.segment.segmentId == cleanTarget }
+                when {
+                    bufNext?.segmentId == cleanTarget && bufNext.pcm.isNotEmpty() ->
+                        SaveFavoriteSource.SavePcm(bufNext.pcm.copyOf())
+                    live != null && (live.segment.isError() || live.segment.isCancelled()) ->
+                        SaveFavoriteSource.Unavailable("STREAM_FAILED")
+                    live != null && !live.segment.isEof() ->
+                        SaveFavoriteSource.Unavailable("NOT_READY")
+                    live != null -> {
+                        val bytes = if (activeSeekBuffer.activeSegmentId() == cleanTarget) {
+                            activeSeekBuffer.snapshotBytesForSegment(cleanTarget)
+                        } else {
+                            live.seekBuffer.snapshotBytes()
+                        }
+                        if (bytes.size >= StereoCrossfadeMixer.FRAME_BYTES) SaveFavoriteSource.SavePcm(bytes)
+                        else SaveFavoriteSource.Unavailable("EMPTY_BUFFER")
+                    }
+                    slotCoord.activeSegmentId == cleanTarget -> when {
+                        slotCoord.activeTrackSource == "cached" -> SaveFavoriteSource.PromoteCached(cleanTarget)
+                        slotCoord.state == "error" -> SaveFavoriteSource.Unavailable("STREAM_FAILED")
+                        else -> {
+                            val pg = genGuard.currentPlayback()
+                            val segPcm = activeSeekBuffer.snapshotCompleteBytesForSegment(pg, pg, cleanTarget)
+                            if (segPcm.isNotEmpty()) SaveFavoriteSource.SavePcm(segPcm)
+                            else SaveFavoriteSource.Unavailable("NOT_READY")
+                        }
+                    }
+                    else -> SaveFavoriteSource.Unavailable("NOT_FOUND")
                 }
-            } else {
-                val clip = rolling.snapshotLastSeconds(seconds.coerceIn(1, RollingStereoPcmBuffer.DEFAULT_SECONDS))
-                if (clip.isNotEmpty()) SaveFavoriteSource.SavePcm(clip) else SaveFavoriteSource.Unavailable
+            }
+            else -> {
+                val activeId = slotCoord.activeSegmentId
+                if (slotCoord.activeTrackSource == "cached" && activeId.isNotBlank()) {
+                    SaveFavoriteSource.PromoteCached(activeId)
+                } else if (fullSegment) {
+                    val pg = genGuard.currentPlayback()
+                    val fgHandle = slotCoord.activeForegroundHandle
+                    val fgIncomplete = fgHandle != null &&
+                        fgHandle.segment.segmentId == activeId &&
+                        (!fgHandle.segment.isEof() || fgHandle.segment.isError() || fgHandle.segment.isCancelled())
+                    if (slotCoord.state == "generating" || slotCoord.state == "error" || fgIncomplete) {
+                        SaveFavoriteSource.Unavailable("EMPTY_BUFFER")
+                    } else {
+                        val segPcm = activeSeekBuffer.snapshotCompleteBytesForSegment(pg, pg, activeId)
+                        if (segPcm.isNotEmpty()) SaveFavoriteSource.SavePcm(segPcm)
+                        else SaveFavoriteSource.Unavailable("EMPTY_BUFFER")
+                    }
+                } else {
+                    val clip = rolling.snapshotLastSeconds(seconds.coerceIn(1, RollingStereoPcmBuffer.DEFAULT_SECONDS))
+                    if (clip.isNotEmpty()) SaveFavoriteSource.SavePcm(clip)
+                    else SaveFavoriteSource.Unavailable("EMPTY_BUFFER")
+                }
             }
         }
     }
     return when (source) {
-        is SaveFavoriteSource.PromoteCached ->
-            sessionCache.promoteToFavorite(source.cachedId, favorites, titleOverride = title)
-        is SaveFavoriteSource.SavePcm -> runCatching {
-            favorites.saveFavorite(source.pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
-        }.getOrNull()
-        SaveFavoriteSource.Unavailable -> null
+        is SaveFavoriteSource.PromoteCached -> {
+            val saved = sessionCache.promoteToFavorite(source.cachedId, favorites, titleOverride = title)
+            if (saved != null) SaveFavoriteOutcome(saved, "OK")
+            else SaveFavoriteOutcome(null, if (cleanTarget != null) "WRITE_FAILED" else "NOT_FOUND")
+        }
+        is SaveFavoriteSource.SavePcm -> {
+            val saved = runCatching {
+                favorites.saveFavorite(source.pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
+            }.getOrNull()
+            if (saved != null) SaveFavoriteOutcome(saved, "OK") else SaveFavoriteOutcome(null, "WRITE_FAILED")
+        }
+        is SaveFavoriteSource.Unavailable -> SaveFavoriteOutcome(null, source.code)
     }
 }
 

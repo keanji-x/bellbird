@@ -226,6 +226,7 @@ internal class MusicSessionCache(
 ) {
     companion object {
         const val MAX_CACHED_TRACKS = 24
+        const val MAX_PINNED_ASSETS = 6
         const val MAX_TOTAL_BYTES = 140L * 1024L * 1024L
         const val MIN_CACHED_DURATION_MS = 10_000L
         const val MAX_STAGED_WAV_BYTES = 24L * 1024L * 1024L
@@ -300,6 +301,40 @@ internal class MusicSessionCache(
     }
 
     private val lock = Any()
+    private val maxPinnedAssets = minOf(MAX_PINNED_ASSETS, maxTracks.coerceAtLeast(1))
+    private val pinnedIds = LinkedHashSet<String>()
+
+    fun pinAsset(id: String): Boolean = synchronized(lock) {
+        val safeId = sanitizeId(id) ?: return false
+        if (!hasValidAssetLocked(safeId)) return false
+        if (safeId in pinnedIds) return true
+        while (pinnedIds.size >= maxPinnedAssets) {
+            val it = pinnedIds.iterator()
+            it.next()
+            it.remove()
+        }
+        pinnedIds.add(safeId)
+    }
+
+    fun unpinAsset(id: String): Boolean = synchronized(lock) {
+        sanitizeId(id)?.let { pinnedIds.remove(it) } ?: false
+    }
+
+    fun isPinned(id: String): Boolean = synchronized(lock) {
+        sanitizeId(id)?.let { it in pinnedIds } ?: false
+    }
+
+    fun pinnedIdsSnapshot(): Set<String> = synchronized(lock) { LinkedHashSet(pinnedIds) }
+
+    fun hasValidAsset(id: String): Boolean = synchronized(lock) { hasValidAssetLocked(id) }
+
+    private fun hasValidAssetLocked(id: String): Boolean {
+        val safeId = sanitizeId(id) ?: return false
+        if (!rootDir.exists() || !rootDir.isDirectory || isSymlink(rootDir)) return false
+        if (readHistoryLocked().tracks.none { it.id == safeId }) return false
+        val wav = File(rootDir, "$safeId.wav")
+        return wav.parentFile == rootDir && isValidWavFile(wav, maxBytes = MAX_STAGED_WAV_BYTES)
+    }
 
     private fun isSymlink(file: File): Boolean = isSymlinkFile(file)
 
@@ -337,8 +372,12 @@ internal class MusicSessionCache(
 
     private fun partitionForRetention(
         tracks: List<CachedTrackMeta>,
+        activePins: LinkedHashSet<String> = pinnedIds,
     ): Pair<List<CachedTrackMeta>, List<CachedTrackMeta>> {
-        val sorted = tracks.sortedWith(
+        val byId = tracks.associateBy { it.id }
+        val pinOrder = activePins.toList().asReversed().mapNotNull { byId[it] }.take(maxPinnedAssets)
+        val pinnedSet = pinOrder.mapTo(HashSet()) { it.id }
+        val unpinned = tracks.filterNot { it.id in pinnedSet }.sortedWith(
             compareBy<CachedTrackMeta>(
                 { if (it.stats.earlySkipCount > 0) 1 else 0 },
                 { it.stats.earlySkipCount },
@@ -349,10 +388,8 @@ internal class MusicSessionCache(
         val kept = ArrayList<CachedTrackMeta>()
         val evicted = ArrayList<CachedTrackMeta>()
         var keptBytes = 0L
-        for (meta in sorted) {
-            val fitsCount = kept.size < maxTracks
-            val fitsBytes = kept.isEmpty() || (keptBytes + meta.sizeBytes <= maxTotalBytes)
-            if (fitsCount && fitsBytes) {
+        for (meta in pinOrder + unpinned) {
+            if (kept.size < maxTracks && keptBytes + meta.sizeBytes <= maxTotalBytes) {
                 kept.add(meta)
                 keptBytes += meta.sizeBytes
             } else {
@@ -601,6 +638,18 @@ internal class MusicSessionCache(
      * and deletes any evicted track WAV files safely. Short clips below [minDurationMs] are
      * rejected so fragments never pollute the endless radio replay pool.
      */
+    fun recordProducedAsset(
+        pcm: ByteArray, title: String, presetId: String, seed: Long, bpm: Int?, caption: String,
+        id: String = "trk_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}",
+        createdAtMs: Long = System.currentTimeMillis(), lastAccessedAtMs: Long = createdAtMs,
+        lyricId: String? = null, isVocal: Boolean = false, keyscale: String = "",
+        pin: Boolean = true, shouldCommit: () -> Boolean = { true },
+    ): CachedTrackMeta? = recordTrack(
+        pcm, title, presetId, seed, bpm, caption, id, createdAtMs, lastAccessedAtMs,
+        lyricId, isVocal, keyscale, positionMs = 0L, playedMs = -1L,
+        updateCursor = false, enforceMinDuration = false, pinOnCommit = pin, shouldCommit = shouldCommit,
+    )
+
     fun recordTrack(
         pcm: ByteArray,
         title: String,
@@ -617,13 +666,16 @@ internal class MusicSessionCache(
         positionMs: Long = 0L,
         playedMs: Long = -1L,
         updateCursor: Boolean = true,
+        enforceMinDuration: Boolean = true,
+        pinOnCommit: Boolean = false,
+        shouldCommit: () -> Boolean = { true },
     ): CachedTrackMeta? = synchronized(lock) {
         if (pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return null
         val safeId = sanitizeId(id) ?: return null
         if (isProbeSegmentId(safeId)) return null
         val alignedLen = (pcm.size / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
         val durationMs = bytesToDurationMs(alignedLen.toLong())
-        if (durationMs < minDurationMs) return null
+        if (enforceMinDuration && durationMs < minDurationMs) return null
         if (playedMs >= 0L && !meetsCacheListenGate(playedMs, durationMs, minDurationMs)) return null
         val alignedPcm = if (alignedLen == pcm.size) pcm else pcm.copyOf(alignedLen)
         val safeLyricId = sanitizeId(lyricId)
@@ -642,6 +694,10 @@ internal class MusicSessionCache(
                 tmpFile.outputStream().use { out ->
                     StereoWavWriter.writeTo(out, alignedPcm)
                     out.fd.sync()
+                }
+                if (tmpFile.length() > maxTotalBytes || !shouldCommit()) {
+                    if (!isSymlink(tmpFile)) runCatching { tmpFile.delete() }
+                    return@runCatching null
                 }
                 if (hadPreviousWav) {
                     check(!isSymlink(wavFile)) { "unsafe existing session wav" }
@@ -677,12 +733,23 @@ internal class MusicSessionCache(
                         if (existing.id != meta.id) add(existing)
                     }
                 }
-                val (kept, evicted) = partitionForRetention(merged)
-                val candidateLastId = if (updateCursor) meta.id else (prev.lastTrackId ?: meta.id)
-                val nextLastId = if (kept.any { it.id == candidateLastId }) {
-                    candidateLastId
-                } else {
-                    kept.firstOrNull()?.id
+                val effectivePins = LinkedHashSet(pinnedIds)
+                if (pinOnCommit) {
+                    effectivePins.remove(safeId)
+                    while (effectivePins.size >= maxPinnedAssets) {
+                        val it = effectivePins.iterator()
+                        it.next()
+                        it.remove()
+                    }
+                    effectivePins.add(safeId)
+                }
+                val (kept, evicted) = partitionForRetention(merged, effectivePins)
+                check(kept.any { it.id == meta.id }) { "new entry exceeded retention bounds" }
+                val candidateLastId = if (updateCursor) meta.id else prev.lastTrackId
+                val nextLastId = when {
+                    candidateLastId != null && kept.any { it.id == candidateLastId } -> candidateLastId
+                    updateCursor -> kept.firstOrNull()?.id
+                    else -> null
                 }
                 val nextLastPos = if (updateCursor && nextLastId == meta.id) {
                     positionMs.coerceIn(0L, durationMs)
@@ -692,6 +759,11 @@ internal class MusicSessionCache(
                     0L
                 }
                 writeSessionLocked(nextLastId, nextLastPos, kept)
+                val survivingIds = kept.mapTo(HashSet()) { it.id }
+                pinnedIds.clear()
+                for (pid in effectivePins) {
+                    if (pid in survivingIds) pinnedIds.add(pid)
+                }
                 if (movedToBackup) {
                     runCatching { backupFile.delete() }
                 }
@@ -767,15 +839,24 @@ internal class MusicSessionCache(
     }
 
     /** Removes a track entry from `session.json` first and deletes its WAV safely. */
-    fun removeTrack(id: String): Boolean = synchronized(lock) {
+    fun removeTrack(id: String): Boolean = synchronized(lock) { removeTrackLocked(id) }
+
+    /** Atomically checks `!isPinned(id)` and removes the track under the same lock. */
+    fun removeTrackIfUnpinned(id: String): Boolean = synchronized(lock) {
         val safeId = sanitizeId(id) ?: return false
-        runCatching {
+        if (safeId in pinnedIds) false else removeTrackLocked(safeId)
+    }
+
+    private fun removeTrackLocked(id: String): Boolean {
+        val safeId = sanitizeId(id) ?: return false
+        return runCatching {
             val prev = readHistoryLocked()
             val remaining = prev.tracks.filterNot { it.id == safeId }
             if (remaining.size == prev.tracks.size) return@runCatching false
-            val nextLastId = if (prev.lastTrackId == safeId) remaining.firstOrNull()?.id else prev.lastTrackId
+            val nextLastId = if (prev.lastTrackId == safeId) null else prev.lastTrackId
             val nextLastPos = if (prev.lastTrackId == safeId) 0L else prev.lastPositionMs
             writeSessionLocked(nextLastId, nextLastPos, remaining)
+            pinnedIds.remove(safeId)
             val wav = File(rootDir, "$safeId.wav")
             if (wav.parentFile == rootDir && wav.exists() && !isSymlink(wav)) {
                 runCatching { wav.delete() }
@@ -868,8 +949,8 @@ internal class MusicSessionCache(
                 stats = meta.stats,
             )
         }.getOrNull() ?: return null
-        // Remove duplicate cached copy only after favorite commit succeeded.
-        removeTrack(id)
+        // Atomically skip removal if a concurrent pinAsset pinned this cached copy.
+        removeTrackIfUnpinned(id)
         return saved
     }
 }

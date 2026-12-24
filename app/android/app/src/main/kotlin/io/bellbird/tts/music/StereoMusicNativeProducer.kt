@@ -72,6 +72,7 @@ internal fun StereoMusicPlayer.runWarmup(requestJson: String, presetId: String) 
             !destroyed.get() &&
                 !reloadDrainGate.isDraining() &&
                 slotCoord.state == "idle" &&
+                !backgroundCacheProducer.isActive() &&
                 !thermalGate.currentAdvice().perfDegraded
         },
         cancelFn = { tokenSlot.cancel() },
@@ -89,6 +90,7 @@ internal fun StereoMusicPlayer.runWarmup(requestJson: String, presetId: String) 
                 !destroyed.get() &&
                     !reloadDrainGate.isDraining() &&
                     slotCoord.state == "idle" &&
+                    !backgroundCacheProducer.isActive() &&
                     !thermalGate.currentAdvice().perfDegraded &&
                     warmupCoord.isCurrent(ticket)
             }
@@ -293,6 +295,7 @@ internal fun StereoMusicPlayer.runStartSegment(
         myProducerGen = prg
         fgHandle = handle
     }
+    backgroundCacheProducer.cancel(reason = "superseded")
     pushState(expectedPlaybackGen = myPlayGen)
 
     // All foreground generation calls are serialized on genExecutor.
@@ -517,6 +520,7 @@ internal fun StereoMusicPlayer.runPrebufferNext(
         return
     }
     if (quad == null) return
+    backgroundCacheProducer.cancel(reason = "superseded")
     val myPlayGen = quad[0] as Long
     val myPrebufGen = quad[1] as Long
     val task = quad[2] as PrebufferTaskState

@@ -224,7 +224,7 @@ class MusicEventApplier {
     MusicPlaybackEvent event, {
     required bool fromReplay,
   }) {
-    if (_isDisposed() || !_isActive()) return;
+    if (_isDisposed() || !_isActive() || event.productionJobEvent) return;
     if (resumeAckGate.bufferIfInFlight(event, fromReplay: fromReplay)) return;
     final isOneShot = event.remoteAction != null || event.prebufferCancelled;
     final seqCheck = reattach.acceptLiveEventSeq(

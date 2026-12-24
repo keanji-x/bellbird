@@ -66,6 +66,19 @@ internal class MusicChannelHandler(
                     result.success(mapOf("ok" to true, "code" to "OK"))
                 }
             }
+            "musicRenderToCache" -> {
+                val out = musicPlayer.renderToCache(
+                    call.argument<String>("requestJson").orEmpty(), call.argument<String>("segmentId").orEmpty(),
+                    call.argument<String>("presetId").orEmpty(), call.argument<Number>("seed")?.toLong() ?: 0L,
+                    call.argument<String>("lyricId"), call.argument<String>("jobId"),
+                    call.argument<Number>("sessionEpoch")?.toLong() ?: 0L,
+                )
+                result.success(mapOf("ok" to out.ok, "code" to out.code, "jobId" to out.jobId, "segmentId" to out.segmentId, "sessionEpoch" to out.sessionEpoch))
+            }
+            "musicCancelBackgroundJob" -> {
+                val cancelled = musicPlayer.cancelBackgroundJob(call.argument<String>("jobId"), call.argument<Number>("minSessionEpoch")?.toLong() ?: 0L)
+                result.success(mapOf("ok" to true, "code" to "OK", "cancelled" to cancelled))
+            }
             "musicCrossfadeToNext" -> {
                 val automatic = call.argument<Boolean>("automatic") ?: false
                 val (ok, code) = musicPlayer.crossfadeToNext(automatic = automatic)
@@ -188,17 +201,18 @@ internal class MusicChannelHandler(
                 val seconds = (call.argument<Number>("seconds")?.toInt() ?: 30).coerceIn(1, 30)
                 val lyricId = call.argument<String>("lyricId")
                 val fullSegment = call.argument<Boolean>("fullSegment") ?: false
+                val expectedSegmentId = call.argument<String>("expectedSegmentId")
                 executor.submitOrCancel(
                     isDestroyed = activityDestroyed::get,
                     onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
                 ) {
-                    val saved = musicPlayer.saveFavoriteWav(
-                        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment,
+                    val res = musicPlayer.saveFavoriteWav(
+                        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment, expectedSegmentId,
                     )
-                    val payload = if (saved != null) {
-                        mapOf("ok" to true, "code" to "OK", "favorite" to saved.toMap())
-                    } else {
-                        mapOf("ok" to false, "code" to "EMPTY_BUFFER")
+                    val payload = buildMap<String, Any?> {
+                        put("ok", res.favorite != null)
+                        put("code", res.code)
+                        if (res.favorite != null) put("favorite", res.favorite.toMap())
                     }
                     activity.runOnUiThread { result.success(payload) }
                 }

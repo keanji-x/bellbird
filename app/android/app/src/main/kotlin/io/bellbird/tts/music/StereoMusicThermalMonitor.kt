@@ -144,6 +144,9 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
             "ev=thermal t_ms=${BellbirdPerfLog.nowMs()} os=$osStatus$batPart$effPart"
         }
     }
+    if (decision.isCritical) {
+        backgroundCacheProducer.cancel(reason = "thermal_critical")
+    }
     if (!emitUpdate) return
     val cancelledTask = decision.cancelledTask
     if (cancelledTask != null) {

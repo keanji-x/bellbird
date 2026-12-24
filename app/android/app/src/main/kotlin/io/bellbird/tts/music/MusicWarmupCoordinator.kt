@@ -245,8 +245,10 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
         shouldAbort: () -> Boolean,
         timeoutMs: Long = DEFAULT_START_JOIN_TIMEOUT_MS,
         pollMs: Long = 10L,
+        cancelOnAbort: Boolean = true,
     ): WarmupJoinResult {
         val (ticketsToAwait, activeToCancel) = synchronized(lock) {
+            if (shouldAbort()) return WarmupJoinResult.ABORTED
             if (inFlight.isEmpty()) return@synchronized emptyList<WarmupTicket>() to null
             val curActive = active
             val toCancel = if (curActive != null && curActive.presetId != presetId) curActive else null
@@ -262,8 +264,10 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
         for (ticket in ticketsToAwait) {
             while (ticket.done.count > 0L) {
                 if (shouldAbort()) {
-                    for (t in ticketsToAwait) {
-                        t.cancel()
+                    if (cancelOnAbort) {
+                        for (t in ticketsToAwait) {
+                            t.cancel()
+                        }
                     }
                     return WarmupJoinResult.ABORTED
                 }
@@ -277,8 +281,10 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
                 val finished = try {
                     ticket.done.await(minOf(pollNs, leftNs), TimeUnit.NANOSECONDS)
                 } catch (_: InterruptedException) {
-                    for (t in ticketsToAwait) {
-                        t.cancel()
+                    if (cancelOnAbort) {
+                        for (t in ticketsToAwait) {
+                            t.cancel()
+                        }
                     }
                     Thread.currentThread().interrupt()
                     return WarmupJoinResult.ABORTED
