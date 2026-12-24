@@ -79,17 +79,41 @@ pub(crate) fn npu_decoder_fallback_specs(meta: &config::NpuDecoderMeta) -> Resul
         ),
     );
     let b4_c = meta.front.output_shape[1];
-    let mut tail_ins = BTreeMap::new();
-    for s in &meta.tail.strips {
-        tail_ins.insert(s.input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, s.b4_hi - s.b4_lo])?);
+    let tail_out = BTreeMap::from([(meta.tail.output.clone(), to_u32(&meta.tail.output_shape)?)]);
+    if let Some(ref mk) = meta.tail.micro_kernel {
+        let lo_w = meta.tail.strips[0].b4_hi - meta.tail.strips[0].b4_lo;
+        let mid_w = meta.tail.strips[1].b4_hi - meta.tail.strips[1].b4_lo;
+        let hi_last = meta.tail.strips.last().ok_or_else(|| invalid("empty tail strips"))?;
+        let hi_w = hi_last.b4_hi - hi_last.b4_lo;
+        map.insert(
+            mk.lo_subgraph.clone(),
+            make_spec(
+                BTreeMap::from([(mk.x_input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, lo_w])?)]),
+                tail_out.clone(),
+            ),
+        );
+        let mut mid_ins = BTreeMap::from([(
+            mk.x_input.clone(),
+            to_u32(&[1, b4_c, meta.tail.stft_frames, mid_w])?,
+        )]);
+        for si in &mk.snake_inputs {
+            mid_ins.insert(si.name.clone(), to_u32(&[1, 1, 1, si.len])?);
+        }
+        map.insert(mk.mid_subgraph.clone(), make_spec(mid_ins, tail_out.clone()));
+        map.insert(
+            mk.hi_subgraph.clone(),
+            make_spec(
+                BTreeMap::from([(mk.x_input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, hi_w])?)]),
+                tail_out,
+            ),
+        );
+    } else {
+        let mut tail_ins = BTreeMap::new();
+        for s in &meta.tail.strips {
+            tail_ins.insert(s.input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, s.b4_hi - s.b4_lo])?);
+        }
+        map.insert(meta.tail.subgraph.clone(), make_spec(tail_ins, tail_out));
     }
-    map.insert(
-        meta.tail.subgraph.clone(),
-        make_spec(
-            tail_ins,
-            BTreeMap::from([(meta.tail.output.clone(), to_u32(&meta.tail.output_shape)?)]),
-        ),
-    );
     Ok(map)
 }
 
@@ -212,7 +236,7 @@ struct RecurrentSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct KvPairAppendSpec { seq_len: usize, taps_dim: usize, head_dim: usize }
+struct KvPairAppendSpec { seq_len: usize, max_seq_len: usize, taps_dim: usize, head_dim: usize }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KvPairSpec {
@@ -306,7 +330,7 @@ fn validate_recurrent_spec(
     Ok(RecurrentSpec { hidden_dim: h, ctrl_dim: cw, capacity: cap, gdn_shape, valid_ns, verify_n, verify_tap_cols, verify_trace_shape })
 }
 
-fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: bool) -> Result<KvPairSpec, TtsError> {
+fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: bool, max_append_seq: usize) -> Result<KvPairSpec, TtsError> {
     let get_in = |k: &str| s.inputs.get(k).ok_or_else(|| invalid(format!("kv_pair missing input {k}")));
     let (h, c, k, v) = (get_in("hidden_in")?, get_in("ctrl_in")?, get_in("k_in")?, get_in("v_in")?);
     let h_out = s.outputs.get("hidden_out").ok_or_else(|| invalid("kv_pair missing hidden_out"))?;
@@ -335,7 +359,10 @@ fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: boo
                 if t.len() != 2 || r.len() != 2 || kn.len() != 4 || vn != kn || t[0] != 1 || r[0] != 1 || t[1] == 0 || r[1] != k[3] || kn[0] != k[0] || kn[1] != k[1] || kn[2] != 1 || kn[3] != k[3] || t[0] > k[2] {
                     return Err(invalid("invalid kv_pair append tensor shape (requires seq_len=1, head_dim=256)"));
                 }
-                Some(KvPairAppendSpec { seq_len: 1, taps_dim: t[1] as usize, head_dim: r[1] as usize })
+                if max_append_seq == 0 || max_append_seq > k[2] as usize {
+                    return Err(invalid(format!("invalid kv_pair max_append_seq={max_append_seq} for capacity={}", k[2])));
+                }
+                Some(KvPairAppendSpec { seq_len: 1, max_seq_len: max_append_seq, taps_dim: t[1] as usize, head_dim: r[1] as usize })
             }
             _ => None,
         }
@@ -491,6 +518,53 @@ pub fn select_decoder_perf_hint(is_background: bool, thermal: ThermalLevel) -> P
     select_decoder_perf_hint_with_env(
         is_background,
         thermal,
+        env_global.as_deref(),
+        env_dec.as_deref(),
+    )
+}
+
+/// Pure env-parameterized `PerfHint` policy for the NPU vocoder tail stage.
+///
+/// For `ace-v6` micro-kernels (`is_micro_kernel == true`), returns `PerfHint::Burst` on
+/// `thermal_level <= 1` (`None`/`Light`) to avoid HTP DVFS jitter on ~4.5 ms kernels, stepping
+/// down to `PerfHint::Balanced` on `thermal_level >= 2` (`Moderate`/`Severe`/`Critical`).
+/// For `ace-v5` monolithic `dec_tail`, delegates to [`select_decoder_perf_hint_with_env`].
+pub fn select_decoder_tail_perf_hint_with_env(
+    is_micro_kernel: bool,
+    thermal_level: u8,
+    env_global: Option<&str>,
+    env_dec: Option<&str>,
+) -> PerfHint {
+    if !is_micro_kernel {
+        return select_decoder_perf_hint_with_env(
+            false,
+            ThermalLevel::from(thermal_level),
+            env_global,
+            env_dec,
+        );
+    }
+    if let Some(raw) = env_dec.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(p) = PerfHint::from_str_name(raw) {
+            return p;
+        }
+    }
+    if let Some(raw) = env_global.map(str::trim).filter(|s| !s.is_empty()) {
+        return PerfHint::from_str_name(raw).unwrap_or(PerfHint::Burst);
+    }
+    if thermal_level <= 1 {
+        PerfHint::Burst
+    } else {
+        PerfHint::Balanced
+    }
+}
+
+/// Resolve NPU vocoder tail `PerfHint` using live `ACE_PERF_HINT` / `ACE_DEC_PERF_HINT` env vars.
+pub fn select_decoder_tail_perf_hint(is_micro_kernel: bool, thermal_level: u8) -> PerfHint {
+    let env_global = std::env::var("ACE_PERF_HINT").ok();
+    let env_dec = std::env::var("ACE_DEC_PERF_HINT").ok();
+    select_decoder_tail_perf_hint_with_env(
+        is_micro_kernel,
+        thermal_level,
         env_global.as_deref(),
         env_dec.as_deref(),
     )
@@ -821,8 +895,17 @@ impl Flash {
         )
     }
 
+    /// Return the maximum batch append sequence length supported by an active `KvPairStateful`
+    /// subgraph (`Some(1)` for `ace-v5`, `Some(16)` for `ace-v6`, `None` if append unavailable).
+    pub fn kv_pair_max_append_seq(&self, id: &str) -> Result<Option<usize>, TtsError> {
+        let graphs = self.active_graphs()?.ok_or_else(|| invalid("graph not active"))?;
+        let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
+        let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
+        Ok(spec.append.as_ref().map(|a| a.max_seq_len))
+    }
+
     /// Execute the append sibling of a `KvPairStateful` subgraph (sends empty output slice `&mut []`).
-    /// Fails fast before calling FFI when `.append.ctx.onnx` is missing, shadowed by `.v8`, or shape-mismatched.
+    /// Fails fast before calling FFI when append siblings are missing, shadowed by `.v8`, or shape-mismatched.
     #[allow(clippy::too_many_arguments)]
     pub fn run_kv_pair_append(
         &self, id: &str, taps_in: &[f32], rope_in: &[f32], n: usize,
@@ -832,11 +915,11 @@ impl Flash {
         let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
         let a = spec.append.as_ref().ok_or_else(|| invalid(format!("{id}: append sibling unavailable or shadowed")))?;
-        if n == 0 || n != a.seq_len || pos.checked_add(n).is_none_or(|e| e > spec.max_seq)
+        if n == 0 || n > a.max_seq_len || pos.checked_add(n).is_none_or(|e| e > spec.max_seq)
             || taps_in.len() != n.checked_mul(a.taps_dim).ok_or_else(|| invalid("taps overflow"))?
             || rope_in.len() != n.checked_mul(a.head_dim).ok_or_else(|| invalid("rope overflow"))?
         {
-            return Err(invalid(format!("{id}: kv_pair append mismatch (n={n}, exp={}, pos={pos})", a.seq_len)));
+            return Err(invalid(format!("{id}: kv_pair append mismatch (n={n}, max={}, pos={pos})", a.max_seq_len)));
         }
         let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
         params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;
@@ -847,8 +930,9 @@ impl Flash {
         )
     }
 
-    /// Commit `m` tap rows (`m % append_seq == 0`) to a `KvPairStateful` slot using `dspark_append_rope`.
-    /// Validates `m`, divisibility, capacity, and append sibling availability before issuing any FFI call.
+    /// Commit `m` tap rows to a `KvPairStateful` slot using `dspark_append_rope`.
+    /// When batch append siblings are loaded (`max_seq_len > 1`), chunks `m` by `max_seq_len`;
+    /// otherwise preserves exact `step = append_seq` divisibility (`ace-v5`).
     pub fn append_kv_pair_rows(
         &self, id: &str, slot: u8, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken,
     ) -> Result<(), TtsError> {
@@ -856,23 +940,35 @@ impl Flash {
         let g = graphs.get(id).ok_or_else(|| invalid("graph not active"))?;
         let spec = g.kv_pair.as_ref().ok_or_else(|| invalid("graph is not kv_pair stateful"))?;
         let a = spec.append.as_ref().ok_or_else(|| invalid(format!("{id}: append sibling unavailable or shadowed")))?;
-        if m == 0 || !m.is_multiple_of(a.seq_len) || pos.checked_add(m).is_none_or(|e| e > spec.max_seq)
+        let max_step = a.max_seq_len;
+        if m == 0
+            || (max_step == 1 && !m.is_multiple_of(a.seq_len))
+            || pos.checked_add(m).is_none_or(|e| e > spec.max_seq)
             || taps.len() != m.checked_mul(a.taps_dim).ok_or_else(|| invalid("taps overflow"))?
         {
-            return Err(invalid(format!("{id}: invalid append_kv_pair_rows m={m} append_seq={} pos={pos}", a.seq_len)));
+            return Err(invalid(format!(
+                "{id}: invalid append_kv_pair_rows m={m} append_seq={} max_seq_len={max_step} pos={pos}",
+                a.seq_len
+            )));
         }
-        let step = a.seq_len;
         let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
-        for off in (0..m).step_by(step) {
+        let mut off = 0usize;
+        while off < m {
             if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-            let rope = dspark::dspark_append_rope(pos + off, step)?;
-            let row = &taps[off * a.taps_dim..(off + step) * a.taps_dim];
+            let chunk = if max_step > 1 {
+                (m - off).min(max_step)
+            } else {
+                a.seq_len
+            };
+            let rope = dspark::dspark_append_rope(pos + off, chunk)?;
+            let row = &taps[off * a.taps_dim..(off + chunk) * a.taps_dim];
             params.seq_pos = config::pack_recurrent_seq_pos(slot, pos + off)?;
             g.handle.run_guarded(
                 id,
-                &[TensorIn::new(c"taps_in", row, 2, [step as u32, a.taps_dim as u32, 0, 0]), TensorIn::new(c"rope_in", &rope, 2, [step as u32, a.head_dim as u32, 0, 0])],
+                &[TensorIn::new(c"taps_in", row, 2, [chunk as u32, a.taps_dim as u32, 0, 0]), TensorIn::new(c"rope_in", &rope, 2, [chunk as u32, a.head_dim as u32, 0, 0])],
                 &mut [], &params, cancel,
             )?;
+            off += chunk;
         }
         Ok(())
     }
@@ -925,8 +1021,17 @@ impl LoadedModel for Flash {
             let dir = if self.flat_layout { self.bundle_dir.clone() } else { self.bundle_dir.join(name) };
             let has_pf16 = file_nonempty(&dir.join(format!("{name}.pf16.ctx.onnx")));
             let has_v8 = file_nonempty(&dir.join(format!("{name}.v8.ctx.onnx")));
-            // Mirrors plugin sibling precedence: `.v8.ctx.onnx` shadows `.append.ctx.onnx`.
+            // Mirrors plugin sibling precedence: `.v8.ctx.onnx` shadows `.append*.ctx.onnx`.
             let has_append = !has_v8 && file_nonempty(&dir.join(format!("{name}.append.ctx.onnx")));
+            let mut max_append_seq = 1usize;
+            if has_append {
+                if file_nonempty(&dir.join(format!("{name}.append4.ctx.onnx"))) {
+                    max_append_seq = max_append_seq.max(4);
+                }
+                if file_nonempty(&dir.join(format!("{name}.append16.ctx.onnx"))) {
+                    max_append_seq = max_append_seq.max(16);
+                }
+            }
             let cfg_pf = self.expected_recurrent.map_or(1, |e| e.prefill);
             let is_rec = ["gdn_in", "k_in", "v_in"].iter().all(|k| s.inputs.contains_key(*k));
             let is_kv_pair = !is_rec && s.inputs.contains_key("k_in") && s.inputs.contains_key("v_in");
@@ -936,7 +1041,7 @@ impl LoadedModel for Flash {
                 (Vec::new(), None, Vec::new(), Some(validate_recurrent_spec(s, exp.capacity, exp.hidden, exp.ctrl_w, eff_pf, has_v8)?), None, eff_pf)
             } else if is_kv_pair {
                 let exp_cap = self.expected_recurrent.map(|e| e.capacity);
-                (Vec::new(), None, Vec::new(), None, Some(parse_kv_pair_spec(s, exp_cap, has_append)?), 1)
+                (Vec::new(), None, Vec::new(), None, Some(parse_kv_pair_spec(s, exp_cap, has_append, max_append_seq)?), 1)
             } else {
                 let eff_pf = resolve_prefill_chunk(has_pf16, pf_seq_len(s.pf_inputs.as_ref(), None), cfg_pf);
                 let parsed_in = Shape::parse_all(&s.inputs)?;

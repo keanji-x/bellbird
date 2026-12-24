@@ -1030,6 +1030,23 @@ inline constexpr bool kv_pair_outputs_valid(bool is_append, const VoiceTensorOut
     return is_append ? (n_out == 0u) : (n_out == 1u && outputs != nullptr);
 }
 
+// Return the smallest index i such that sorted_seqs[i] >= m, or static_cast<size_t>(-1)
+// if m == 0, sorted_seqs is empty, or m exceeds sorted_seqs.back().
+inline size_t select_kv_pair_append_index(
+    const std::vector<size_t>& sorted_seqs,
+    size_t                     m
+) noexcept {
+    if (m == 0u || sorted_seqs.empty()) {
+        return static_cast<size_t>(-1);
+    }
+    for (size_t i = 0u; i < sorted_seqs.size(); ++i) {
+        if (sorted_seqs[i] >= m) {
+            return i;
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
 inline bool try_commit_kv_pair_append_step(
     uint32_t*       valid_len,
     uint32_t        pos,

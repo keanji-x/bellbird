@@ -42,10 +42,23 @@ pub struct DsparkMeta {
     #[serde(default)]
     pub append_seq: Option<usize>,
     #[serde(default)]
+    pub append_seqs: Option<Vec<usize>>,
+    #[serde(default)]
     pub markov_asset: Option<String>,
 }
 
 impl DsparkMeta {
+    pub fn supported_append_seqs(&self) -> Vec<usize> {
+        match &self.append_seqs {
+            Some(seqs) => {
+                let mut out = seqs.clone();
+                out.sort_unstable();
+                out
+            }
+            None => vec![self.append_seq.unwrap_or(1)],
+        }
+    }
+
     pub fn validate(&self, capacity: usize) -> Result<(), TtsError> {
         if self.block_size != 8 || self.verify_n != 8 || self.verify_n > capacity {
             return Err(invalid(format!("unsupported dspark block_size={} verify_n={} for capacity={capacity} (requires 8/8)", self.block_size, self.verify_n)));
@@ -54,8 +67,30 @@ impl DsparkMeta {
             return Err(invalid("unsupported dspark architecture dims (requires layers=5 kv_heads=2 head_dim=256 width=2048)"));
         }
         dspark_ctrl_width(capacity, self.block_size)?;
-        if self.append_seq.unwrap_or(1) != 1 {
+        let base_append = self.append_seq.unwrap_or(1);
+        if base_append != 1 {
             return Err(invalid(format!("unsupported dspark append_seq={:?} (requires 1 for partial commits)", self.append_seq)));
+        }
+        if let Some(ref seqs) = self.append_seqs {
+            if seqs.is_empty() {
+                return Err(invalid("dspark append_seqs must not be empty"));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for &s in seqs {
+                if s == 0 || s > capacity {
+                    return Err(invalid(format!(
+                        "dspark append_seqs entry {s} out of range 1..={capacity}"
+                    )));
+                }
+                if !seen.insert(s) {
+                    return Err(invalid(format!("duplicate dspark append_seqs entry {s}")));
+                }
+            }
+            if !seen.contains(&base_append) {
+                return Err(invalid(format!(
+                    "dspark append_seqs {seqs:?} must contain append_seq={base_append}"
+                )));
+            }
         }
         if let Some(ref name) = self.markov_asset {
             if name.is_empty() || name.contains("..") || name.contains('/') || name.contains('\\') {
@@ -339,6 +374,137 @@ pub struct NpuDecoderStripMeta {
     pub out_hi: usize,
 }
 
+/// One Snake activation input descriptor mapped into `mid_snake_f32_le_b64` for `dec_tail_mid`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderSnakeInputMeta {
+    pub name: String,
+    pub row: usize,
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// Optional 3-subgraph micro-kernel contract (`dec_tail_{lo,mid,hi}`) in `ace_bundle.npu_decoder.tail`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NpuDecoderMicroKernelMeta {
+    pub lo_subgraph: String,
+    pub mid_subgraph: String,
+    pub hi_subgraph: String,
+    pub x_input: String,
+    pub snake_table_shape: [usize; 3],
+    pub snake_inputs: Vec<NpuDecoderSnakeInputMeta>,
+    pub mid_snake_f32_le_b64: String,
+}
+
+impl NpuDecoderMicroKernelMeta {
+    /// Strictly decode `mid_snake_f32_le_b64` into `[rows, 2, cols]` finite f32 values.
+    pub fn decode_snake_table(&self) -> Result<Vec<f32>, TtsError> {
+        let [rows, pair, cols] = self.snake_table_shape;
+        let expected_elems = rows
+            .checked_mul(pair)
+            .and_then(|v| v.checked_mul(cols))
+            .ok_or_else(|| invalid("npu_decoder micro_kernel snake_table_shape overflow"))?;
+        let expected_bytes = expected_elems
+            .checked_mul(4)
+            .ok_or_else(|| invalid("npu_decoder micro_kernel snake byte length overflow"))?;
+        let expected_b64_len = expected_bytes
+            .checked_add(2)
+            .map(|v| (v / 3) * 4)
+            .ok_or_else(|| invalid("npu_decoder micro_kernel base64 length overflow"))?;
+        if self.mid_snake_f32_le_b64.len() != expected_b64_len {
+            return Err(invalid(format!(
+                "npu_decoder micro_kernel mid_snake_f32_le_b64 len {} != expected {expected_b64_len}",
+                self.mid_snake_f32_le_b64.len()
+            )));
+        }
+        let values = decode_base64_f32_le(&self.mid_snake_f32_le_b64)?;
+        if values.len() != expected_elems {
+            return Err(invalid(format!(
+                "npu_decoder micro_kernel decoded {} floats != expected {expected_elems}",
+                values.len()
+            )));
+        }
+        Ok(values)
+    }
+}
+
+/// Strict zero-dependency RFC 4648 base64 decoder returning little-endian finite `f32` values.
+///
+/// Rejects non-alphabet characters (including whitespace), invalid length, misplaced padding,
+/// non-zero trailing pad bits, byte counts not divisible by 4, and any NaN/Inf decoded float.
+pub fn decode_base64_f32_le(b64: &str) -> Result<Vec<f32>, TtsError> {
+    #[inline]
+    fn b64_val(b: u8) -> Result<u8, TtsError> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(invalid("invalid character in base64 payload")),
+        }
+    }
+
+    let bytes = b64.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err(invalid("base64 payload must be non-empty with length divisible by 4"));
+    }
+    let n_groups = bytes.len() / 4;
+    let pad = if bytes[bytes.len() - 1] == b'=' {
+        if bytes[bytes.len() - 2] == b'=' { 2usize } else { 1usize }
+    } else {
+        0usize
+    };
+    let raw_len = n_groups * 3 - pad;
+    if !raw_len.is_multiple_of(4) || raw_len / 4 > MAX_TENSOR_LEN {
+        return Err(invalid(format!("decoded base64 byte length {raw_len} invalid for f32 array")));
+    }
+
+    let mut raw = Vec::with_capacity(raw_len);
+    for g in 0..n_groups {
+        let i = g * 4;
+        let is_last = g + 1 == n_groups;
+        let (c0, c1, c2, c3) = (bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+        if !is_last || pad == 0 {
+            if c0 == b'=' || c1 == b'=' || c2 == b'=' || c3 == b'=' {
+                return Err(invalid("unexpected '=' padding in base64 payload"));
+            }
+            let (v0, v1, v2, v3) = (b64_val(c0)?, b64_val(c1)?, b64_val(c2)?, b64_val(c3)?);
+            raw.push((v0 << 2) | (v1 >> 4));
+            raw.push((v1 << 4) | (v2 >> 2));
+            raw.push((v2 << 6) | v3);
+        } else if pad == 1 {
+            if c0 == b'=' || c1 == b'=' || c2 == b'=' {
+                return Err(invalid("malformed '=' padding in base64 payload"));
+            }
+            let (v0, v1, v2) = (b64_val(c0)?, b64_val(c1)?, b64_val(c2)?);
+            if (v2 & 0x03) != 0 {
+                return Err(invalid("non-zero trailing pad bits in base64 payload"));
+            }
+            raw.push((v0 << 2) | (v1 >> 4));
+            raw.push((v1 << 4) | (v2 >> 2));
+        } else {
+            if c0 == b'=' || c1 == b'=' {
+                return Err(invalid("malformed '==' padding in base64 payload"));
+            }
+            let (v0, v1) = (b64_val(c0)?, b64_val(c1)?);
+            if (v1 & 0x0F) != 0 {
+                return Err(invalid("non-zero trailing pad bits in base64 payload"));
+            }
+            raw.push((v0 << 2) | (v1 >> 4));
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    for &chunk in raw.as_chunks::<4>().0 {
+        let val = f32::from_le_bytes(chunk);
+        if !val.is_finite() {
+            return Err(invalid("non-finite f32 value in decoded base64 payload"));
+        }
+        out.push(val);
+    }
+    Ok(out)
+}
+
 /// Metadata for `dec_tail` (Stage 3: 16 frequency strips -> complex STFT) in `ace_bundle.npu_decoder`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct NpuDecoderTailMeta {
@@ -351,6 +517,8 @@ pub struct NpuDecoderTailMeta {
     pub num_strips: usize,
     pub b4_freq_bins: usize,
     pub strips: Vec<NpuDecoderStripMeta>,
+    #[serde(default)]
+    pub micro_kernel: Option<NpuDecoderMicroKernelMeta>,
 }
 
 /// Optional V79 NPU FP16 vocoder contract declared in `ace_bundle.npu_decoder`.
@@ -384,16 +552,26 @@ fn check_tensor_elems(label: &str, dims: &[usize]) -> Result<usize, TtsError> {
 }
 
 impl NpuDecoderMeta {
-    /// Subgraph IDs `[pre, front, tail]` for the 3rd resident NPU group.
-    pub fn subgraph_ids(&self) -> [&str; 3] {
-        [
-            self.pre.subgraph.as_str(),
-            self.front.subgraph.as_str(),
-            self.tail.subgraph.as_str(),
-        ]
+    /// Subgraph IDs for the 3rd resident NPU group:
+    /// `[pre, front, lo, mid, hi]` for `ace-v6` micro-kernels, or `[pre, front, tail]` for `ace-v5`.
+    pub fn subgraph_ids(&self) -> Vec<&str> {
+        match &self.tail.micro_kernel {
+            Some(mk) => vec![
+                self.pre.subgraph.as_str(),
+                self.front.subgraph.as_str(),
+                mk.lo_subgraph.as_str(),
+                mk.mid_subgraph.as_str(),
+                mk.hi_subgraph.as_str(),
+            ],
+            None => vec![
+                self.pre.subgraph.as_str(),
+                self.front.subgraph.as_str(),
+                self.tail.subgraph.as_str(),
+            ],
+        }
     }
 
-    /// Return `true` if all three compiled NPU decoder subgraphs and their audit files exist.
+    /// Return `true` if all compiled NPU decoder subgraphs and their audit files exist.
     pub fn has_bundle_files(&self, bundle_dir: &Path, flat_layout: bool) -> bool {
         self.subgraph_ids().iter().all(|id| {
             let (audit, ctx) = if flat_layout {
@@ -410,7 +588,7 @@ impl NpuDecoderMeta {
     pub fn validate(&self) -> Result<(), TtsError> {
         self.validate_structural()?;
 
-        // Enforce exact ace-v5 schema v1 geometry (fail closed on drifted halos, widths, or strips).
+        // Enforce exact pre/front v1 geometry (fail closed on drifted halos or widths).
         if self.pre.frames != 128
             || self.pre.halo_frames != 2
             || self.pre.stride_frames != 124
@@ -440,6 +618,10 @@ impl NpuDecoderMeta {
                 self.front.input_shape,
                 self.front.output_shape
             )));
+        }
+        if self.tail.micro_kernel.is_some() {
+            // Micro-kernel mode (ace-v6) is fully validated by `validate_structural`.
+            return Ok(());
         }
         if self.tail.stft_frames != 64
             || self.tail.halo_stft != 9
@@ -592,6 +774,7 @@ impl NpuDecoderMeta {
 
         // Validate Stage 3: tail.
         let tail = &self.tail;
+        crate::validate_subgraph_id(&tail.subgraph)?;
         check_tensor_name("tail.output", &tail.output)?;
         if tail.stft_frames == 0 || tail.halo_stft.saturating_mul(2) >= tail.stft_frames {
             return Err(invalid(format!(
@@ -606,56 +789,166 @@ impl NpuDecoderMeta {
                 tail.stride_stft
             )));
         }
-        if tail.output_shape != [1, 2, tail.stft_frames, self.freq_bins] {
-            return Err(invalid(format!(
-                "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {}]",
-                tail.output_shape, tail.stft_frames, self.freq_bins
-            )));
-        }
-        check_tensor_elems("tail.output", &tail.output_shape)?;
-        if tail.b4_freq_bins == 0
-            || tail.num_strips == 0
-            || tail.num_strips > 16
-            || tail.strips.len() != tail.num_strips
-        {
-            return Err(invalid(format!(
-                "invalid npu_decoder.tail strips: num_strips={} len={} b4_freq_bins={}",
-                tail.num_strips,
-                tail.strips.len(),
-                tail.b4_freq_bins
-            )));
-        }
         let b4_c = front.output_shape[1];
-        let mut prev_out_hi = 0usize;
-        let mut seen_names = std::collections::BTreeSet::new();
-        for (idx, s) in tail.strips.iter().enumerate() {
-            check_tensor_name(&format!("tail.strips[{idx}].input"), &s.input)?;
-            if !seen_names.insert(s.input.as_str()) {
-                return Err(invalid(format!("duplicate npu_decoder tail strip input: {:?}", s.input)));
-            }
-            if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
+        if let Some(ref mk) = tail.micro_kernel {
+            if tail.b4_freq_bins == 0
+                || tail.num_strips < 3
+                || tail.num_strips > 16
+                || tail.strips.len() != tail.num_strips
+            {
                 return Err(invalid(format!(
-                    "invalid strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
-                    s.b4_lo, s.b4_hi, tail.b4_freq_bins
+                    "invalid npu_decoder micro_kernel strips: num_strips={} len={} b4_freq_bins={}",
+                    tail.num_strips,
+                    tail.strips.len(),
+                    tail.b4_freq_bins
                 )));
             }
-            if s.out_lo != prev_out_hi || s.out_lo >= s.out_hi || s.out_hi > self.freq_bins {
+            check_tensor_name("tail.micro_kernel.x_input", &mk.x_input)?;
+            let strip_out_w = tail.strips[0].out_hi.saturating_sub(tail.strips[0].out_lo);
+            if strip_out_w == 0 {
+                return Err(invalid("npu_decoder micro_kernel strip output width must be > 0"));
+            }
+            if tail.output_shape != [1, 2, tail.stft_frames, strip_out_w] {
                 return Err(invalid(format!(
-                    "invalid/overlapping strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, max {})",
-                    s.out_lo, s.out_hi, self.freq_bins
+                    "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {strip_out_w}]",
+                    tail.output_shape, tail.stft_frames
                 )));
             }
-            check_tensor_elems(
-                &format!("tail.strips[{idx}]"),
-                &[1, b4_c, tail.stft_frames, s.b4_hi - s.b4_lo],
-            )?;
-            prev_out_hi = s.out_hi;
-        }
-        if prev_out_hi != self.freq_bins {
-            return Err(invalid(format!(
-                "npu_decoder tail strips end at {prev_out_hi} != freq_bins={}",
-                self.freq_bins
-            )));
+            check_tensor_elems("tail.output", &tail.output_shape)?;
+            let mut prev_out_hi = 0usize;
+            let mut mid_b4_w: Option<usize> = None;
+            for (idx, s) in tail.strips.iter().enumerate() {
+                if s.input != mk.x_input {
+                    return Err(invalid(format!(
+                        "npu_decoder micro_kernel strip[{idx}].input {:?} != x_input {:?}",
+                        s.input, mk.x_input
+                    )));
+                }
+                if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
+                    return Err(invalid(format!(
+                        "invalid micro_kernel strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
+                        s.b4_lo, s.b4_hi, tail.b4_freq_bins
+                    )));
+                }
+                let w = s.b4_hi - s.b4_lo;
+                if idx > 0 && idx + 1 < tail.num_strips {
+                    match mid_b4_w {
+                        None => mid_b4_w = Some(w),
+                        Some(exp) if exp != w => {
+                            return Err(invalid(format!(
+                                "npu_decoder micro_kernel interior strip[{idx}] b4 width {w} != {exp}"
+                            )));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if s.out_lo != prev_out_hi
+                    || s.out_lo >= s.out_hi
+                    || s.out_hi > self.freq_bins
+                    || s.out_hi - s.out_lo != strip_out_w
+                {
+                    return Err(invalid(format!(
+                        "invalid micro_kernel strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, width {strip_out_w}, max {})",
+                        s.out_lo, s.out_hi, self.freq_bins
+                    )));
+                }
+                check_tensor_elems(&format!("tail.strips[{idx}]"), &[1, b4_c, tail.stft_frames, w])?;
+                prev_out_hi = s.out_hi;
+            }
+            if prev_out_hi != self.freq_bins {
+                return Err(invalid(format!(
+                    "npu_decoder micro_kernel strips end at {prev_out_hi} != freq_bins={}",
+                    self.freq_bins
+                )));
+            }
+            let [rows, pair, cols] = mk.snake_table_shape;
+            if rows != tail.num_strips - 2 || pair != 2 || cols == 0 || cols > 4096 {
+                return Err(invalid(format!(
+                    "invalid npu_decoder micro_kernel snake_table_shape={:?} (expected [{}, 2, 1..=4096])",
+                    mk.snake_table_shape,
+                    tail.num_strips - 2
+                )));
+            }
+            if mk.snake_inputs.is_empty() {
+                return Err(invalid("npu_decoder micro_kernel snake_inputs must not be empty"));
+            }
+            let mut seen_snake = std::collections::BTreeSet::new();
+            for (idx, si) in mk.snake_inputs.iter().enumerate() {
+                check_tensor_name(&format!("tail.micro_kernel.snake_inputs[{idx}].name"), &si.name)?;
+                if si.name == mk.x_input {
+                    return Err(invalid(format!(
+                        "npu_decoder micro_kernel snake_inputs[{idx}].name {:?} collides with x_input",
+                        si.name
+                    )));
+                }
+                if !seen_snake.insert(si.name.as_str()) {
+                    return Err(invalid(format!(
+                        "duplicate npu_decoder micro_kernel snake input: {:?}",
+                        si.name
+                    )));
+                }
+                if si.row >= 2
+                    || si.len == 0
+                    || si.offset.checked_add(si.len).is_none_or(|end| end > cols)
+                {
+                    return Err(invalid(format!(
+                        "invalid npu_decoder micro_kernel snake_inputs[{idx}]: row={} offset={} len={} (cols={cols})",
+                        si.row, si.offset, si.len
+                    )));
+                }
+            }
+            mk.decode_snake_table()?;
+        } else {
+            if tail.output_shape != [1, 2, tail.stft_frames, self.freq_bins] {
+                return Err(invalid(format!(
+                    "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {}]",
+                    tail.output_shape, tail.stft_frames, self.freq_bins
+                )));
+            }
+            check_tensor_elems("tail.output", &tail.output_shape)?;
+            if tail.b4_freq_bins == 0
+                || tail.num_strips == 0
+                || tail.num_strips > 16
+                || tail.strips.len() != tail.num_strips
+            {
+                return Err(invalid(format!(
+                    "invalid npu_decoder.tail strips: num_strips={} len={} b4_freq_bins={}",
+                    tail.num_strips,
+                    tail.strips.len(),
+                    tail.b4_freq_bins
+                )));
+            }
+            let mut prev_out_hi = 0usize;
+            let mut seen_names = std::collections::BTreeSet::new();
+            for (idx, s) in tail.strips.iter().enumerate() {
+                check_tensor_name(&format!("tail.strips[{idx}].input"), &s.input)?;
+                if !seen_names.insert(s.input.as_str()) {
+                    return Err(invalid(format!("duplicate npu_decoder tail strip input: {:?}", s.input)));
+                }
+                if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
+                    return Err(invalid(format!(
+                        "invalid strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
+                        s.b4_lo, s.b4_hi, tail.b4_freq_bins
+                    )));
+                }
+                if s.out_lo != prev_out_hi || s.out_lo >= s.out_hi || s.out_hi > self.freq_bins {
+                    return Err(invalid(format!(
+                        "invalid/overlapping strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, max {})",
+                        s.out_lo, s.out_hi, self.freq_bins
+                    )));
+                }
+                check_tensor_elems(
+                    &format!("tail.strips[{idx}]"),
+                    &[1, b4_c, tail.stft_frames, s.b4_hi - s.b4_lo],
+                )?;
+                prev_out_hi = s.out_hi;
+            }
+            if prev_out_hi != self.freq_bins {
+                return Err(invalid(format!(
+                    "npu_decoder tail strips end at {prev_out_hi} != freq_bins={}",
+                    self.freq_bins
+                )));
+            }
         }
         Ok(())
     }
@@ -1420,5 +1713,182 @@ mod tests {
         v4_cfg.npu_decoder = None;
         assert_eq!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
         assert!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, Some("npu")).is_err());
+    }
+
+    fn encode_b64_std(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+            out.push(TABLE[b0 >> 2] as char);
+            out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[b2 & 0x3F] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn encode_f32_le_b64(vals: &[f32]) -> String {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        encode_b64_std(&raw)
+    }
+
+    #[test]
+    fn decode_base64_f32_le_strict_rejections() {
+        let vals = [1.0f32, -2.5, 0.25, 3.125, 0.0];
+        let b64 = encode_f32_le_b64(&vals);
+        assert_eq!(decode_base64_f32_le(&b64).unwrap(), vals);
+
+        // 1-pad case (8 raw bytes -> 12 chars with '=')
+        let two = [1.5f32, -0.5];
+        let b64_two = encode_f32_le_b64(&two);
+        assert!(b64_two.ends_with('=') && !b64_two.ends_with("=="));
+        assert_eq!(decode_base64_f32_le(&b64_two).unwrap(), two);
+        // Flip a trailing pad bit inside the last non-'=' char -> must fail.
+        let mut bad_pad = b64_two.clone().into_bytes();
+        let idx = bad_pad.len() - 2;
+        assert_eq!(bad_pad[idx], b'8'); // value 60 (bottom 2 bits == 00)
+        bad_pad[idx] = b'9'; // value 61 (bottom 2 bits == 01 -> non-zero pad bit)
+        assert!(decode_base64_f32_le(std::str::from_utf8(&bad_pad).unwrap()).is_err());
+
+        // 2-pad case (4 raw bytes -> 8 chars with "==")
+        let one = [42.0f32];
+        let b64_one = encode_f32_le_b64(&one);
+        assert!(b64_one.ends_with("=="));
+        assert_eq!(decode_base64_f32_le(&b64_one).unwrap(), one);
+        let mut bad_pad2 = b64_one.clone().into_bytes();
+        let idx2 = bad_pad2.len() - 3;
+        assert_eq!(bad_pad2[idx2], b'g'); // value 32 (bottom 4 bits == 0000)
+        bad_pad2[idx2] = b'h'; // value 33 (bottom 4 bits == 0001 -> non-zero pad bit)
+        assert!(decode_base64_f32_le(std::str::from_utf8(&bad_pad2).unwrap()).is_err());
+
+        // Invalid chars, whitespace, bad length, misplaced '=', non-4-byte raw, NaN/Inf.
+        assert!(decode_base64_f32_le("").is_err());
+        assert!(decode_base64_f32_le("AAA").is_err());
+        assert!(decode_base64_f32_le("AA A").is_err());
+        assert!(decode_base64_f32_le("AA$A").is_err());
+        assert!(decode_base64_f32_le("AA==").is_err()); // 1 raw byte (not divisible by 4)
+        assert!(decode_base64_f32_le("A=AA").is_err());
+        assert!(decode_base64_f32_le("AAAA==AA").is_err());
+        assert!(decode_base64_f32_le(&encode_f32_le_b64(&[f32::NAN])).is_err());
+        assert!(decode_base64_f32_le(&encode_f32_le_b64(&[f32::INFINITY])).is_err());
+        assert!(decode_base64_f32_le(&encode_f32_le_b64(&[f32::NEG_INFINITY])).is_err());
+    }
+
+    #[test]
+    fn parses_validates_ace_v6_micro_kernel_and_dspark_append_seqs() {
+        let fp = "0123456789abcdef0123456789abcdef";
+        let snake_vals: Vec<f32> = (0..(14 * 2 * 238)).map(|i| (i as f32) * 0.001).collect();
+        let snake_b64 = encode_f32_le_b64(&snake_vals);
+        let mk_json = format!(
+            r#"{{
+                "lo_subgraph": "dec_tail_lo",
+                "mid_subgraph": "dec_tail_mid",
+                "hi_subgraph": "dec_tail_hi",
+                "x_input": "x",
+                "snake_table_shape": [14, 2, 238],
+                "snake_inputs": [
+                    {{"name": "a5_in", "row": 0, "offset": 0, "len": 14}},
+                    {{"name": "b5_in", "row": 1, "offset": 0, "len": 14}},
+                    {{"name": "a5_c1", "row": 0, "offset": 14, "len": 12}},
+                    {{"name": "b5_c1", "row": 1, "offset": 14, "len": 12}},
+                    {{"name": "a6_in", "row": 0, "offset": 26, "len": 38}},
+                    {{"name": "b6_in", "row": 1, "offset": 26, "len": 38}},
+                    {{"name": "a6_c1", "row": 0, "offset": 64, "len": 36}},
+                    {{"name": "b6_c1", "row": 1, "offset": 64, "len": 36}},
+                    {{"name": "a7_in", "row": 0, "offset": 100, "len": 70}},
+                    {{"name": "b7_in", "row": 1, "offset": 100, "len": 70}},
+                    {{"name": "a7_c1", "row": 0, "offset": 170, "len": 68}},
+                    {{"name": "b7_c1", "row": 1, "offset": 170, "len": 68}}
+                ],
+                "mid_snake_f32_le_b64": "{snake_b64}"
+            }}"#
+        );
+        let full = format!(
+            r#"{{
+                "model_fp": "{fp}",
+                "target_tag": "qnn:v79",
+                "compile_options": {{"htp_arch": "v79", "lm_max_seq": 1152}},
+                "ace_bundle": {{
+                    "varlen": true, "capacity": 1152, "frames": 256,
+                    "prompt_max": 256, "lyrics_max": 384, "text_budget": 510,
+                    "dit_seq": 768, "prefill": 16,
+                    "dspark": {{"block_size": 8, "verify_n": 8, "append_seq": 1, "append_seqs": [1, 4, 16]}},
+                    "npu_decoder": {{
+                        "schema_version": 1, "sample_rate": 48000, "stft_scale": 4, "freq_bins": 2048,
+                        "pre": {{"subgraph": "dec_pre", "input": "latent", "output": "pre_out", "input_shape": [128, 128], "output_shape": [2, 1024, 128, 8], "frames": 128, "halo_frames": 2, "stride_frames": 124}},
+                        "front": {{"subgraph": "dec_front", "input": "side_in", "output": "b4_out", "input_shape": [1, 1024, 64, 8], "output_shape": [1, 512, 256, 128], "frames": 64, "halo_frames": 5, "stride_frames": 54}},
+                        "tail": {{
+                            "subgraph": "dec_tail_mid", "output": "spectrum", "output_shape": [1, 2, 80, 128],
+                            "stft_frames": 80, "halo_stft": 9, "stride_stft": 62, "num_strips": 16, "b4_freq_bins": 128,
+                            "strips": [
+                                {{"input": "x", "b4_lo": 0, "b4_hi": 11, "out_lo": 0, "out_hi": 128}},
+                                {{"input": "x", "b4_lo": 5, "b4_hi": 19, "out_lo": 128, "out_hi": 256}},
+                                {{"input": "x", "b4_lo": 13, "b4_hi": 27, "out_lo": 256, "out_hi": 384}},
+                                {{"input": "x", "b4_lo": 21, "b4_hi": 35, "out_lo": 384, "out_hi": 512}},
+                                {{"input": "x", "b4_lo": 29, "b4_hi": 43, "out_lo": 512, "out_hi": 640}},
+                                {{"input": "x", "b4_lo": 37, "b4_hi": 51, "out_lo": 640, "out_hi": 768}},
+                                {{"input": "x", "b4_lo": 45, "b4_hi": 59, "out_lo": 768, "out_hi": 896}},
+                                {{"input": "x", "b4_lo": 53, "b4_hi": 67, "out_lo": 896, "out_hi": 1024}},
+                                {{"input": "x", "b4_lo": 61, "b4_hi": 75, "out_lo": 1024, "out_hi": 1152}},
+                                {{"input": "x", "b4_lo": 69, "b4_hi": 83, "out_lo": 1152, "out_hi": 1280}},
+                                {{"input": "x", "b4_lo": 77, "b4_hi": 91, "out_lo": 1280, "out_hi": 1408}},
+                                {{"input": "x", "b4_lo": 85, "b4_hi": 99, "out_lo": 1408, "out_hi": 1536}},
+                                {{"input": "x", "b4_lo": 93, "b4_hi": 107, "out_lo": 1536, "out_hi": 1664}},
+                                {{"input": "x", "b4_lo": 101, "b4_hi": 115, "out_lo": 1664, "out_hi": 1792}},
+                                {{"input": "x", "b4_lo": 109, "b4_hi": 123, "out_lo": 1792, "out_hi": 1920}},
+                                {{"input": "x", "b4_lo": 117, "b4_hi": 128, "out_lo": 1920, "out_hi": 2048}}
+                            ],
+                            "micro_kernel": {mk_json}
+                        }}
+                    }}
+                }}
+            }}"#
+        );
+        let cfg = AceConfig::from_manifest_json(&full).unwrap();
+        let meta = cfg.npu_decoder.as_ref().unwrap();
+        assert_eq!(
+            meta.subgraph_ids(),
+            vec!["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"]
+        );
+        assert_eq!(cfg.dspark.as_ref().unwrap().supported_append_seqs(), vec![1, 4, 16]);
+        let mut nan_snake = snake_vals.clone();
+        nan_snake[0] = f32::NAN;
+        let nan_b64 = encode_f32_le_b64(&nan_snake);
+
+        // Micro-kernel and append_seqs negative cases.
+        for bad in [
+            full.replace(r#""lo_subgraph": "dec_tail_lo""#, r#""lo_subgraph": "dec_tail_mid""#),
+            full.replace(r#""hi_subgraph": "dec_tail_hi""#, r#""hi_subgraph": "dec_pre""#),
+            full.replace(r#""output_shape": [1, 2, 80, 128]"#, r#""output_shape": [1, 2, 80, 2048]"#),
+            full.replace(r#""b4_lo": 13, "b4_hi": 27"#, r#""b4_lo": 14, "b4_hi": 27"#),
+            full.replace(r#""name": "a5_in""#, r#""name": "x""#),
+            full.replace(r#""name": "b5_in""#, r#""name": "a5_in""#),
+            full.replace(r#""row": 1, "offset": 0, "len": 14"#, r#""row": 2, "offset": 0, "len": 14"#),
+            full.replace(r#""offset": 170, "len": 68"#, r#""offset": 171, "len": 68"#),
+            full.replace(r#""snake_table_shape": [14, 2, 238]"#, r#""snake_table_shape": [13, 2, 238]"#),
+            full.replace(&snake_b64, "AAAA"),
+            full.replace(&snake_b64, &nan_b64),
+            full.replace(r#""append_seqs": [1, 4, 16]"#, r#""append_seqs": []"#),
+            full.replace(r#""append_seqs": [1, 4, 16]"#, r#""append_seqs": [4, 16]"#),
+            full.replace(r#""append_seqs": [1, 4, 16]"#, r#""append_seqs": [1, 4, 4]"#),
+            full.replace(r#""append_seqs": [1, 4, 16]"#, r#""append_seqs": [0, 1, 4]"#),
+            full.replace(r#""append_seqs": [1, 4, 16]"#, r#""append_seqs": [1, 1153]"#),
+        ] {
+            assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err for mutation");
+        }
     }
 }

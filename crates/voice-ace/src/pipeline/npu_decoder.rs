@@ -47,6 +47,10 @@ pub(crate) trait NpuVocoderRunner {
     fn outputs_preverified_finite(&self) -> bool {
         false
     }
+
+    /// Optional per-stage `PerfHint` override hook (e.g., `Burst` for `ace-v6` micro-kernel tail
+    /// and `Balanced` for `dec_pre`/`dec_front`).
+    fn set_perf_hint(&self, _hint: voice_runtime::PerfHint) {}
 }
 
 impl NpuVocoderRunner for Flash {
@@ -71,6 +75,10 @@ impl NpuVocoderRunner for Flash {
 
     fn outputs_preverified_finite(&self) -> bool {
         true
+    }
+
+    fn set_perf_hint(&self, hint: voice_runtime::PerfHint) {
+        Flash::set_perf_hint(self, hint);
     }
 }
 
@@ -502,6 +510,7 @@ pub(crate) struct NpuAceDecoder {
     pre_in: Vec<f32>,
     front_in: Vec<f32>,
     strip_bufs: Vec<Vec<f32>>,
+    mid_snake_table: Vec<f32>,
     out_buf: Vec<f32>,
     spec_pool: Vec<Vec<f32>>,
     max_spec_elems: usize,
@@ -520,18 +529,21 @@ pub(crate) struct NpuAceDecoder {
     remaining_skip_samples: usize,
     emitted_samples: usize,
     finished: bool,
+    front_perf: Option<voice_runtime::PerfHint>,
+    tail_perf: Option<voice_runtime::PerfHint>,
     seg_id: u64,
     push_count: usize,
     cum_perf: crate::perf::NpuDecPushPerf,
 }
 
 /// Hard aggregate worst-case byte budget for [`NpuAceDecoder`] covering input scratch
-/// (~29.3 MiB), shared `out_buf` (64 MiB), pipelined `spec_pool` (4 x 2 MiB = 8 MiB), and bounded
-/// stereo circular halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319f = ~159.5 MiB) -> ~272.8 MiB on ace-v5.
+/// (~29.3-34.1 MiB), shared `out_buf` (64 MiB), pipelined `spec_pool` (4 x 2-2.5 MiB), and bounded
+/// stereo circular halo rings (`pre`: 191f = ~11.9 MiB, `b4`: 319-335f = ~159.5-167.5 MiB).
 pub(crate) const MAX_NPU_DECODER_SCRATCH_BYTES: usize = 320 * 1024 * 1024;
 
 /// Compute the conservative steady-state byte footprint of an [`NpuAceDecoder`] instance for
-/// `meta` (input scratch + shared output buffer + `spec_pool` + stereo circular halo rings).
+/// `meta` (input scratch + shared output buffer + `spec_pool` + stereo circular halo rings +
+/// pre-decoded micro-kernel Snake table).
 pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u64> {
     let pre_c = meta.pre.output_shape[1];
     let pre_w = meta.pre.output_shape[3];
@@ -547,9 +559,21 @@ pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u6
         let se = b4_c.checked_mul(meta.tail.stft_frames)?.checked_mul(strip_w)?;
         scratch_elems = scratch_elems.checked_add(se)?;
     }
+    let snake_elems = match &meta.tail.micro_kernel {
+        Some(mk) => {
+            let [r, p, c] = mk.snake_table_shape;
+            r.checked_mul(p)?.checked_mul(c)?
+        }
+        None => 0,
+    };
+    let tail_out_w = if meta.tail.micro_kernel.is_some() {
+        meta.tail.output_shape[3]
+    } else {
+        meta.freq_bins
+    };
     let pre_out_elems = ACE_CHANNELS.checked_mul(pre_c)?.checked_mul(meta.pre.frames)?.checked_mul(pre_w)?;
     let front_out_elems = b4_c.checked_mul(b4_t)?.checked_mul(b4_w)?;
-    let tail_out_elems = ACE_CHANNELS.checked_mul(meta.tail.stft_frames)?.checked_mul(meta.freq_bins)?;
+    let tail_out_elems = ACE_CHANNELS.checked_mul(meta.tail.stft_frames)?.checked_mul(tail_out_w)?;
     let out_elems = pre_out_elems.max(front_out_elems).max(tail_out_elems);
     let spec_elems = ACE_CHANNELS
         .checked_mul(2)?
@@ -562,6 +586,7 @@ pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u6
     let b4_ring_elems = ACE_CHANNELS.checked_mul(b4_ring_cap)?.checked_mul(b4_c)?.checked_mul(b4_w)?;
 
     let total_elems = (scratch_elems as u64)
+        .checked_add(snake_elems as u64)?
         .checked_add(out_elems as u64)?
         .checked_add(spec_elems as u64)?
         .checked_add(pre_ring_elems as u64)?
@@ -634,9 +659,18 @@ impl NpuAceDecoder {
                 .ok_or_else(|| invalid("NPU vocoder scratch buffer element count overflow"))?;
             strip_elems_list.push(se);
         }
+        let mid_snake_table = match &meta.tail.micro_kernel {
+            Some(mk) => mk.decode_snake_table()?,
+            None => Vec::new(),
+        };
+        let tail_out_w = if meta.tail.micro_kernel.is_some() {
+            meta.tail.output_shape[3]
+        } else {
+            meta.freq_bins
+        };
         let pre_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, pre_c, meta.pre.frames, pre_w], "pre_out")?;
         let front_out_elems = Self::checked_scratch_elems(&[b4_c, b4_t, b4_w], "front_out")?;
-        let tail_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, meta.tail.stft_frames, meta.freq_bins], "tail_out")?;
+        let tail_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, meta.tail.stft_frames, tail_out_w], "tail_out")?;
         let max_out_elems = pre_out_elems.max(front_out_elems).max(tail_out_elems);
         let max_spec_elems = Self::checked_scratch_elems(
             &[ACE_CHANNELS, 2, meta.tail.stft_frames, meta.freq_bins],
@@ -670,6 +704,7 @@ impl NpuAceDecoder {
             pre_in,
             front_in,
             strip_bufs,
+            mid_snake_table,
             out_buf,
             spec_pool,
             max_spec_elems,
@@ -694,6 +729,8 @@ impl NpuAceDecoder {
             remaining_skip_samples: 0,
             emitted_samples: 0,
             finished: false,
+            front_perf: None,
+            tail_perf: None,
             seg_id: 0,
             push_count: 0,
             cum_perf: crate::perf::NpuDecPushPerf::default(),
@@ -751,6 +788,15 @@ impl NpuAceDecoder {
 
     pub(crate) fn set_seg_id(&mut self, seg_id: u64) {
         self.seg_id = seg_id;
+    }
+
+    pub(crate) fn set_stage_perf_hints(
+        &mut self,
+        front_perf: voice_runtime::PerfHint,
+        tail_perf: voice_runtime::PerfHint,
+    ) {
+        self.front_perf = Some(front_perf);
+        self.tail_perf = Some(tail_perf);
     }
 
     pub(crate) fn set_initial_skip_samples(&mut self, skip_samples: usize) {
@@ -952,9 +998,37 @@ impl NpuAceDecoder {
         let tail_stride = self.meta.tail.stride_stft;
         let freq_bins = self.meta.freq_bins;
         let base_stft = self.base_lat * self.meta.stft_scale;
-        let expected_tail_out = ACE_CHANNELS * tail_t * freq_bins;
+        let is_micro = self.meta.tail.micro_kernel.is_some();
+        let strip_out_w = if is_micro { self.meta.tail.output_shape[3] } else { freq_bins };
+        let expected_tail_out = ACE_CHANNELS * tail_t * strip_out_w;
         let preverified = runner.outputs_preverified_finite();
 
+        // Switch to `tail_perf` for the tail drain and always restore `front_perf` on exit
+        // (including error, cancel, or unwind).
+        struct TailPerfGuard<'a> {
+            runner: &'a dyn NpuVocoderRunner,
+            restore: Option<voice_runtime::PerfHint>,
+        }
+        impl Drop for TailPerfGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(hint) = self.restore {
+                    self.runner.set_perf_hint(hint);
+                }
+            }
+        }
+        let _perf_guard = match (self.front_perf, self.tail_perf) {
+            (Some(fp), Some(tp)) if fp != tp => {
+                runner.set_perf_hint(tp);
+                Some(TailPerfGuard { runner, restore: Some(fp) })
+            }
+            (_, Some(tp)) => {
+                runner.set_perf_hint(tp);
+                None
+            }
+            _ => None,
+        };
+
+        const STACK_IN_CAP: usize = 32;
         while !self.tail_done && self.tail_next_start < self.front_valid_end {
             if !self.front_done && self.tail_next_start + tail_t > self.front_valid_end {
                 break;
@@ -984,7 +1058,7 @@ impl NpuAceDecoder {
             if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_alloc) {
                 p.tail_alloc_us += crate::perf::elapsed_us(t0);
             }
-            let src_plane = tail_t * freq_bins;
+            let src_plane = tail_t * strip_out_w;
 
             for side in 0..ACE_CHANNELS {
                 if cancel.is_cancelled() {
@@ -1000,46 +1074,133 @@ impl NpuAceDecoder {
                 if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_sl) {
                     p.tail_slice_us += crate::perf::elapsed_us(t0);
                 }
-                let inputs: Vec<(&str, &[f32])> = self
-                    .meta
-                    .tail
-                    .strips
-                    .iter()
-                    .zip(&self.strip_bufs)
-                    .map(|(s, buf)| (s.input.as_str(), buf.as_slice()))
-                    .collect();
-                let t_npu = perf.as_ref().map(|_| std::time::Instant::now());
-                let written = runner.run_multi_into(
-                    &self.meta.tail.subgraph,
-                    &inputs,
-                    &mut self.out_buf[..expected_tail_out],
-                    cancel,
-                )?;
-                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_npu) {
-                    p.tail_n += 1;
-                    p.tail_npu_us += crate::perf::elapsed_us(t0);
-                }
-                let side_spec = &self.out_buf[..written];
-                let t_ver = perf.as_ref().map(|_| std::time::Instant::now());
-                Self::verify_output(
-                    &self.meta.tail.subgraph,
-                    side_spec,
-                    expected_tail_out,
-                    preverified,
-                )?;
-                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_ver) {
-                    p.tail_ver_us += crate::perf::elapsed_us(t0);
-                }
+                let mut stack_inputs: [(&str, &[f32]); STACK_IN_CAP] = [("", &[]); STACK_IN_CAP];
+                let mut heap_inputs: Vec<(&str, &[f32])> = Vec::new();
+                if let Some(ref mk) = self.meta.tail.micro_kernel {
+                    let num_strips = self.meta.tail.strips.len();
+                    let snake_cols = mk.snake_table_shape[2];
+                    let snake_table = self.mid_snake_table.as_slice();
+                    let need_heap = 1 + mk.snake_inputs.len() > STACK_IN_CAP;
+                    if need_heap {
+                        heap_inputs.reserve(1 + mk.snake_inputs.len());
+                    }
+                    for k in 0..num_strips {
+                        if cancel.is_cancelled() {
+                            return Err(TtsError::Cancelled);
+                        }
+                        let strip = &self.meta.tail.strips[k];
+                        let x_pair = (mk.x_input.as_str(), self.strip_bufs[k].as_slice());
+                        let (sg_id, inputs_slice): (&str, &[(&str, &[f32])]) = if k == 0 {
+                            stack_inputs[0] = x_pair;
+                            (mk.lo_subgraph.as_str(), &stack_inputs[..1])
+                        } else if k == num_strips - 1 {
+                            stack_inputs[0] = x_pair;
+                            (mk.hi_subgraph.as_str(), &stack_inputs[..1])
+                        } else {
+                            let r_idx = k - 1;
+                            let slice = if !need_heap {
+                                stack_inputs[0] = x_pair;
+                                for (i, si) in mk.snake_inputs.iter().enumerate() {
+                                    let base = (r_idx * 2 + si.row) * snake_cols + si.offset;
+                                    stack_inputs[1 + i] = (
+                                        si.name.as_str(),
+                                        &snake_table[base..base + si.len],
+                                    );
+                                }
+                                &stack_inputs[..1 + mk.snake_inputs.len()]
+                            } else {
+                                heap_inputs.clear();
+                                heap_inputs.push(x_pair);
+                                for si in &mk.snake_inputs {
+                                    let base = (r_idx * 2 + si.row) * snake_cols + si.offset;
+                                    heap_inputs.push((
+                                        si.name.as_str(),
+                                        &snake_table[base..base + si.len],
+                                    ));
+                                }
+                                heap_inputs.as_slice()
+                            };
+                            (mk.mid_subgraph.as_str(), slice)
+                        };
+                        let t_npu = perf.as_ref().map(|_| std::time::Instant::now());
+                        let written = runner.run_multi_into(
+                            sg_id,
+                            inputs_slice,
+                            &mut self.out_buf[..expected_tail_out],
+                            cancel,
+                        )?;
+                        if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_npu) {
+                            p.tail_n += 1;
+                            p.tail_npu_us += crate::perf::elapsed_us(t0);
+                        }
+                        let side_spec = &self.out_buf[..written];
+                        let t_ver = perf.as_ref().map(|_| std::time::Instant::now());
+                        Self::verify_output(sg_id, side_spec, expected_tail_out, preverified)?;
+                        if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_ver) {
+                            p.tail_ver_us += crate::perf::elapsed_us(t0);
+                        }
+                        let t_dr = perf.as_ref().map(|_| std::time::Instant::now());
+                        for part in 0..2 {
+                            let src_part_off = part * src_plane;
+                            let dst_part_off = (side * 2 + part) * chunk_plane;
+                            for dt in 0..valid_t {
+                                let s0 = src_part_off + (local_t_lo + dt) * strip_out_w;
+                                let d0 = dst_part_off + dt * freq_bins + strip.out_lo;
+                                spec_buf[d0..d0 + strip_out_w]
+                                    .copy_from_slice(&side_spec[s0..s0 + strip_out_w]);
+                            }
+                        }
+                        if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_dr) {
+                            p.tail_drain_us += crate::perf::elapsed_us(t0);
+                        }
+                    }
+                } else {
+                    let n_strips = self.meta.tail.strips.len();
+                    let inputs_slice: &[(&str, &[f32])] = if n_strips <= STACK_IN_CAP {
+                        for (i, (s, buf)) in self.meta.tail.strips.iter().zip(&self.strip_bufs).enumerate() {
+                            stack_inputs[i] = (s.input.as_str(), buf.as_slice());
+                        }
+                        &stack_inputs[..n_strips]
+                    } else {
+                        heap_inputs.clear();
+                        for (s, buf) in self.meta.tail.strips.iter().zip(&self.strip_bufs) {
+                            heap_inputs.push((s.input.as_str(), buf.as_slice()));
+                        }
+                        heap_inputs.as_slice()
+                    };
+                    let t_npu = perf.as_ref().map(|_| std::time::Instant::now());
+                    let written = runner.run_multi_into(
+                        &self.meta.tail.subgraph,
+                        inputs_slice,
+                        &mut self.out_buf[..expected_tail_out],
+                        cancel,
+                    )?;
+                    if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_npu) {
+                        p.tail_n += 1;
+                        p.tail_npu_us += crate::perf::elapsed_us(t0);
+                    }
+                    let side_spec = &self.out_buf[..written];
+                    let t_ver = perf.as_ref().map(|_| std::time::Instant::now());
+                    Self::verify_output(
+                        &self.meta.tail.subgraph,
+                        side_spec,
+                        expected_tail_out,
+                        preverified,
+                    )?;
+                    if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_ver) {
+                        p.tail_ver_us += crate::perf::elapsed_us(t0);
+                    }
 
-                let t_dr = perf.as_ref().map(|_| std::time::Instant::now());
-                for part in 0..2 {
-                    let src_off = part * src_plane + local_t_lo * freq_bins;
-                    let dst_off = (side * 2 + part) * chunk_plane;
-                    spec_buf[dst_off..dst_off + chunk_plane]
-                        .copy_from_slice(&side_spec[src_off..src_off + chunk_plane]);
-                }
-                if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_dr) {
-                    p.tail_drain_us += crate::perf::elapsed_us(t0);
+                    let t_dr = perf.as_ref().map(|_| std::time::Instant::now());
+                    for part in 0..2 {
+                        let src_off = part * src_plane + local_t_lo * freq_bins;
+                        let dst_off = (side * 2 + part) * chunk_plane;
+                        spec_buf[dst_off..dst_off + chunk_plane]
+                            .copy_from_slice(&side_spec[src_off..src_off + chunk_plane]);
+                    }
+                    if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_dr) {
+                        p.tail_drain_us += crate::perf::elapsed_us(t0);
+                    }
                 }
             }
 
@@ -1584,6 +1745,7 @@ mod tests {
                     NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 5, out_lo: 0, out_hi: 1024 },
                     NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 3, b4_hi: 8, out_lo: 1024, out_hi: 2048 },
                 ],
+                micro_kernel: None,
             },
         }
     }
@@ -2120,6 +2282,7 @@ mod tests {
                     NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 2, out_lo: 0, out_hi: 1024 },
                     NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 2, b4_hi: 4, out_lo: 1024, out_hi: 2048 },
                 ],
+                micro_kernel: None,
             },
         };
         struct ZeroRunner {
@@ -2237,6 +2400,7 @@ mod tests {
                     NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 5, out_lo: 0, out_hi: 1024 },
                     NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 3, b4_hi: 8, out_lo: 1024, out_hi: 2048 },
                 ],
+                micro_kernel: None,
             },
         };
         let total_lat = 200usize;
@@ -2425,5 +2589,282 @@ mod tests {
         .unwrap_err();
         assert!(matches!(inline_err, TtsError::Cancelled));
         assert_eq!(inline_calls, 1);
+    }
+
+    #[test]
+    fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use voice_runtime::PerfHint;
+
+        let snake_rows = 2usize;
+        let snake_cols = 4usize;
+        let snake_table: Vec<f32> = (0..(snake_rows * 2 * snake_cols))
+            .map(|i| 0.5 + (i as f32) * 0.1)
+            .collect();
+        let mut raw = Vec::with_capacity(snake_table.len() * 4);
+        for &v in &snake_table {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut snake_b64 = String::new();
+        for ch in raw.chunks(3) {
+            let (a, b, c) = (ch[0] as usize, *ch.get(1).unwrap_or(&0) as usize, *ch.get(2).unwrap_or(&0) as usize);
+            snake_b64.push(TBL[a >> 2] as char);
+            snake_b64.push(TBL[((a & 3) << 4) | (b >> 4)] as char);
+            snake_b64.push(if ch.len() > 1 { TBL[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+            snake_b64.push(if ch.len() > 2 { TBL[c & 63] as char } else { '=' });
+        }
+
+        // 4 strips covering freq_bins=2048 with strip_out_w=512 (lo, mid0, mid1, hi).
+        let meta = NpuDecoderMeta {
+            schema_version: 1,
+            sample_rate: 48_000,
+            stft_scale: 4,
+            freq_bins: 2048,
+            pre: NpuDecoderPreMeta {
+                subgraph: "dec_pre".into(),
+                input: "latent".into(),
+                output: "pre_out".into(),
+                input_shape: [16, LATENT_DIM],
+                output_shape: [2, 2, 16, 4],
+                frames: 16,
+                halo_frames: 2,
+                stride_frames: 12,
+            },
+            front: NpuDecoderFrontMeta {
+                subgraph: "dec_front".into(),
+                input: "side_in".into(),
+                output: "b4_out".into(),
+                input_shape: [1, 2, 8, 4],
+                output_shape: [1, 2, 32, 8],
+                frames: 8,
+                halo_frames: 1,
+                stride_frames: 6,
+            },
+            tail: NpuDecoderTailMeta {
+                subgraph: "dec_tail_mid".into(),
+                output: "spectrum".into(),
+                output_shape: [1, 2, 20, 512],
+                stft_frames: 20,
+                halo_stft: 2,
+                stride_stft: 16,
+                num_strips: 4,
+                b4_freq_bins: 8,
+                strips: vec![
+                    NpuDecoderStripMeta { input: "x".into(), b4_lo: 0, b4_hi: 2, out_lo: 0, out_hi: 512 },
+                    NpuDecoderStripMeta { input: "x".into(), b4_lo: 2, b4_hi: 4, out_lo: 512, out_hi: 1024 },
+                    NpuDecoderStripMeta { input: "x".into(), b4_lo: 4, b4_hi: 6, out_lo: 1024, out_hi: 1536 },
+                    NpuDecoderStripMeta { input: "x".into(), b4_lo: 6, b4_hi: 8, out_lo: 1536, out_hi: 2048 },
+                ],
+                micro_kernel: Some(crate::config::NpuDecoderMicroKernelMeta {
+                    lo_subgraph: "dec_tail_lo".into(),
+                    mid_subgraph: "dec_tail_mid".into(),
+                    hi_subgraph: "dec_tail_hi".into(),
+                    x_input: "x".into(),
+                    snake_table_shape: [2, 2, 4],
+                    snake_inputs: vec![
+                        crate::config::NpuDecoderSnakeInputMeta { name: "a".into(), row: 0, offset: 0, len: 2 },
+                        crate::config::NpuDecoderSnakeInputMeta { name: "b".into(), row: 1, offset: 2, len: 2 },
+                    ],
+                    mid_snake_f32_le_b64: snake_b64,
+                }),
+            },
+        };
+
+        struct MicroRunner {
+            snake_table: Vec<f32>,
+            tail_calls: AtomicUsize,
+            tail_perfs: std::sync::Mutex<Vec<(String, PerfHint)>>,
+            cur_perf: std::sync::Mutex<PerfHint>,
+            cancel_on_strip: Option<(usize, CancelToken)>,
+            nan_on_mid: bool,
+        }
+        impl MicroRunner {
+            fn monolithic_spec(&self, latents: &[f32]) -> Vec<f32> {
+                let n_lat = latents.len() / LATENT_DIM;
+                let total_stft = n_lat * 4;
+                let mut spec = vec![0.0f32; 2 * 2 * total_stft * 2048];
+                for side in 0..2 {
+                    let s_sign = if side == 0 { 1.0f32 } else { -0.7f32 };
+                    for k in 0..4 {
+                        let scale_k = match k {
+                            0 => 1.0f32,
+                            3 => 1.3f32,
+                            _ => {
+                                let r = k - 1;
+                                let a0 = self.snake_table[(r * 2) * 4];
+                                let b0 = self.snake_table[(r * 2 + 1) * 4 + 2];
+                                a0 + b0
+                            }
+                        };
+                        let out_lo = k * 512;
+                        for part in 0..2 {
+                            for ts in 0..total_stft {
+                                let t_lat = ts / 4;
+                                let val = latents[t_lat * LATENT_DIM + k] * s_sign * scale_k * (if part == 0 { 0.5 } else { -0.25 });
+                                for f in 0..8 {
+                                    spec[((side * 2 + part) * total_stft + ts) * 2048 + out_lo + f] = val;
+                                }
+                            }
+                        }
+                    }
+                }
+                spec
+            }
+        }
+        impl NpuVocoderRunner for MicroRunner {
+            fn set_perf_hint(&self, hint: PerfHint) {
+                *self.cur_perf.lock().unwrap() = hint;
+            }
+            fn run_multi(&self, id: &str, inputs: &[(&str, &[f32])], _cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
+                if id == "dec_pre" {
+                    let lat = inputs[0].1;
+                    let mut out = vec![0.0f32; 2 * 2 * 16 * 4];
+                    for side in 0..2 {
+                        let s_sign = if side == 0 { 1.0f32 } else { -0.7f32 };
+                        for t in 0..16 {
+                            for w in 0..4 {
+                                out[((side * 2) * 16 + t) * 4 + w] = lat[t * LATENT_DIM + w] * s_sign;
+                            }
+                        }
+                    }
+                    Ok(out)
+                } else if id == "dec_front" {
+                    let x = inputs[0].1;
+                    let mut out = vec![0.0f32; 2 * 32 * 8];
+                    for t in 0..8 {
+                        for s in 0..4 {
+                            for w in 0..8 {
+                                let c = w / 2;
+                                out[(t * 4 + s) * 8 + w] = x[t * 4 + c];
+                            }
+                        }
+                    }
+                    Ok(out)
+                } else {
+                    let call_idx = self.tail_calls.fetch_add(1, Ordering::Relaxed);
+                    self.tail_perfs.lock().unwrap().push((id.to_string(), *self.cur_perf.lock().unwrap()));
+                    if let Some((target_idx, ref tok)) = self.cancel_on_strip {
+                        if call_idx == target_idx {
+                            tok.cancel();
+                        }
+                    }
+                    if self.nan_on_mid && id == "dec_tail_mid" {
+                        return Ok(vec![f32::NAN; 2 * 20 * 512]);
+                    }
+                    let x = inputs.iter().find(|(n, _)| *n == "x").unwrap().1;
+                    let scale_k = match id {
+                        "dec_tail_lo" => { assert_eq!(inputs.len(), 1); 1.0f32 }
+                        "dec_tail_hi" => { assert_eq!(inputs.len(), 1); 1.3f32 }
+                        "dec_tail_mid" => {
+                            assert_eq!(inputs.len(), 3);
+                            let a = inputs.iter().find(|(n, _)| *n == "a").unwrap().1;
+                            let b = inputs.iter().find(|(n, _)| *n == "b").unwrap().1;
+                            assert_eq!((a.len(), b.len()), (2, 2));
+                            a[0] + b[0]
+                        }
+                        _ => panic!("unexpected {id}"),
+                    };
+                    let mut out = vec![0.0f32; 2 * 20 * 512];
+                    for part in 0..2 {
+                        let p_scale = if part == 0 { 0.5 } else { -0.25 };
+                        for ts in 0..20 {
+                            let v = x[ts * 2] * scale_k * p_scale;
+                            for f in 0..8 {
+                                out[(part * 20 + ts) * 512 + f] = v;
+                            }
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+        }
+
+        let total_lat = 40usize;
+        let latents: Vec<f32> = (0..total_lat * LATENT_DIM)
+            .map(|i| ((i as f32 * 0.11).sin()) * 0.4)
+            .collect();
+        let runner = MicroRunner {
+            snake_table: snake_table.clone(),
+            tail_calls: 0.into(),
+            tail_perfs: std::sync::Mutex::new(Vec::new()),
+            cur_perf: std::sync::Mutex::new(PerfHint::Balanced),
+            cancel_on_strip: None,
+            nan_on_mid: false,
+        };
+        let mono_spec = runner.monolithic_spec(&latents);
+        let mut mono_istft = StreamingStereoIstft::new();
+        let mut mono_pcm = Vec::new();
+        mono_istft
+            .push_stft_frames(&mono_spec, total_lat * 4, true, &mut |c| mono_pcm.extend_from_slice(c))
+            .unwrap();
+
+        // Streaming parity + Burst tail perf switching & Balanced restore.
+        let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+        dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
+        let mut got_pcm = Vec::new();
+        let cancel = CancelToken::new();
+        for end in [16usize, 32, total_lat] {
+            dec.push_finalized_latents(&runner, &latents[..end * LATENT_DIM], end == total_lat, &cancel, &mut |c| got_pcm.extend_from_slice(c))
+                .unwrap();
+        }
+        assert_eq!(got_pcm.len(), mono_pcm.len());
+        let max_err = got_pcm.iter().zip(&mono_pcm).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "micro-kernel max_err={max_err}");
+        assert_eq!(*runner.cur_perf.lock().unwrap(), PerfHint::Balanced);
+        assert!(runner.tail_perfs.lock().unwrap().iter().all(|(_, p)| *p == PerfHint::Burst));
+        assert!(runner.tail_perfs.lock().unwrap().iter().any(|(id, _)| id == "dec_tail_lo"));
+        assert!(runner.tail_perfs.lock().unwrap().iter().any(|(id, _)| id == "dec_tail_mid"));
+        assert!(runner.tail_perfs.lock().unwrap().iter().any(|(id, _)| id == "dec_tail_hi"));
+
+        // Thermal step-down keeps tail at Balanced.
+        let bal_runner = MicroRunner {
+            snake_table: snake_table.clone(), tail_calls: 0.into(),
+            tail_perfs: std::sync::Mutex::new(Vec::new()),
+            cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: false,
+        };
+        let mut bal_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+        bal_dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Balanced);
+        bal_dec.push_finalized_latents(&bal_runner, &latents, true, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert!(bal_runner.tail_perfs.lock().unwrap().iter().all(|(_, p)| *p == PerfHint::Balanced));
+
+        // Rolling skip emits exact suffix.
+        let skip_samples = 12 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+        let skip_runner = MicroRunner {
+            snake_table: snake_table.clone(), tail_calls: 0.into(),
+            tail_perfs: std::sync::Mutex::new(Vec::new()),
+            cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: false,
+        };
+        let mut skip_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), skip_samples).unwrap();
+        let mut skip_pcm = Vec::new();
+        skip_dec.push_finalized_latents(&skip_runner, &latents, true, &CancelToken::new(), &mut |c| skip_pcm.extend_from_slice(c)).unwrap();
+        assert_eq!(skip_pcm.len(), mono_pcm.len() - skip_samples);
+        let skip_err = skip_pcm.iter().zip(&mono_pcm[skip_samples..]).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
+        assert!(skip_err < 1e-5, "micro-kernel skip max_err={skip_err}");
+
+        // Cancel mid-strip stops promptly AND restores front_perf via RAII guard.
+        let tok = CancelToken::new();
+        let c_runner = MicroRunner {
+            snake_table: snake_table.clone(), tail_calls: 0.into(),
+            tail_perfs: std::sync::Mutex::new(Vec::new()),
+            cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: Some((1, tok.clone())), nan_on_mid: false,
+        };
+        let mut c_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+        c_dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
+        let err = c_dec.push_finalized_latents(&c_runner, &latents, true, &tok, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, TtsError::Cancelled));
+        assert_eq!(*c_runner.cur_perf.lock().unwrap(), PerfHint::Balanced);
+        assert_eq!(c_runner.tail_calls.load(Ordering::Relaxed), 2);
+
+        // Non-finite mid output fails closed AND restores front_perf via RAII guard.
+        let nan_runner = MicroRunner {
+            snake_table, tail_calls: 0.into(),
+            tail_perfs: std::sync::Mutex::new(Vec::new()),
+            cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: true,
+        };
+        let mut nan_dec = NpuAceDecoder::new_with_structural_validation(meta, 0).unwrap();
+        nan_dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
+        assert!(nan_dec.push_finalized_latents(&nan_runner, &latents, true, &CancelToken::new(), &mut |_| {}).is_err());
+        assert_eq!(*nan_runner.cur_perf.lock().unwrap(), PerfHint::Balanced);
     }
 }

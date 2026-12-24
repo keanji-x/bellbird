@@ -2675,6 +2675,93 @@ int main() {
                "ev=qnn_stat t_ms=1610 sg=ace_lm.p0 role=pri init_perf=1 perf=2 calls=1 ovr=0 run_ms=0.75 bnd_ms=0.25 htp_shared=ok");
     }
 
+    // ace-v6 batch KV append selector and multi-seq spec inference (n = 1, 4, 16)
+    {
+        const std::vector<size_t> v6_seqs{1u, 4u, 16u};
+        const size_t kNoMatch = static_cast<size_t>(-1);
+        assert(voice_qnn::select_kv_pair_append_index({}, 1u) == kNoMatch);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 0u) == kNoMatch);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 1u) == 0u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 2u) == 1u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 3u) == 1u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 4u) == 1u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 5u) == 2u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 15u) == 2u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 16u) == 2u);
+        assert(voice_qnn::select_kv_pair_append_index(v6_seqs, 17u) == kNoMatch);
+
+        // Single-seq ace-v5 fallback only matches m == 1.
+        const std::vector<size_t> v5_seqs{1u};
+        assert(voice_qnn::select_kv_pair_append_index(v5_seqs, 1u) == 0u);
+        assert(voice_qnn::select_kv_pair_append_index(v5_seqs, 2u) == kNoMatch);
+
+        // infer_kv_pair_append_spec accepts seq_len = 1, 4, 16 matching primary dims.
+        voice_qnn::KvPairSpec primary{};
+        primary.seq_len = 8u;
+        primary.hidden_dim = 2048u;
+        primary.ctrl_dim = 1536u;
+        primary.layers = 5u;
+        primary.kv_heads = 2u;
+        primary.max_seq = 1152u;
+        primary.head_dim = 256u;
+
+        auto make_td = [](const std::string& name, std::vector<int64_t> sh, bool f16) {
+            voice_qnn::TensorDesc d;
+            d.name = name;
+            d.is_tensor = true;
+            d.is_float16 = f16;
+            d.is_float32 = !f16;
+            d.shape = std::move(sh);
+            return d;
+        };
+        for (int64_t seq : {1LL, 4LL, 16LL}) {
+            std::vector<voice_qnn::TensorDesc> ins{
+                make_td("taps_in", {seq, 10240}, true),
+                make_td("rope_in", {seq, 256}, false),
+            };
+            std::vector<voice_qnn::TensorDesc> outs{
+                make_td("k_new", {5, 2, seq, 256}, true),
+                make_td("v_new", {5, 2, seq, 256}, true),
+            };
+            voice_qnn::KvPairAppendSpec spec{};
+            std::string err;
+            assert(voice_qnn::infer_kv_pair_append_spec(primary, ins, outs, &spec, &err));
+            assert(spec.seq_len == static_cast<size_t>(seq));
+            assert(spec.taps_dim == 10240u && spec.layers == 5u && spec.kv_heads == 2u && spec.head_dim == 256u);
+        }
+
+        // Error cases: rope seq mismatch, k_new seq mismatch, seq > max_seq, zero seq.
+        std::string err;
+        voice_qnn::KvPairAppendSpec bad_spec{};
+        assert(!voice_qnn::infer_kv_pair_append_spec(
+            primary,
+            {make_td("taps_in", {4, 10240}, true), make_td("rope_in", {1, 256}, false)},
+            {make_td("k_new", {5, 2, 4, 256}, true), make_td("v_new", {5, 2, 4, 256}, true)},
+            &bad_spec, &err));
+        assert(!voice_qnn::infer_kv_pair_append_spec(
+            primary,
+            {make_td("taps_in", {16, 10240}, true), make_td("rope_in", {16, 256}, false)},
+            {make_td("k_new", {5, 2, 4, 256}, true), make_td("v_new", {5, 2, 4, 256}, true)},
+            &bad_spec, &err));
+        assert(!voice_qnn::infer_kv_pair_append_spec(
+            primary,
+            {make_td("taps_in", {1153, 10240}, true), make_td("rope_in", {1153, 256}, false)},
+            {make_td("k_new", {5, 2, 1153, 256}, true), make_td("v_new", {5, 2, 1153, 256}, true)},
+            &bad_spec, &err));
+        assert(!voice_qnn::infer_kv_pair_append_spec(
+            primary,
+            {make_td("taps_in", {0, 10240}, true), make_td("rope_in", {0, 256}, false)},
+            {make_td("k_new", {5, 2, 0, 256}, true), make_td("v_new", {5, 2, 0, 256}, true)},
+            &bad_spec, &err));
+
+        // Partial commit advances valid_len by m (not padded run_seq).
+        uint32_t valid_len = 10u;
+        const std::vector<uint16_t> finite_kv(5u * 2u * 4u * 256u, 0x3C00u);
+        assert(voice_qnn::try_commit_kv_pair_append_step(
+            &valid_len, 10u, 3u, finite_kv.data(), finite_kv.data(), finite_kv.size()));
+        assert(valid_len == 13u);
+    }
+
     // Cleanup temp files
     std::error_code rm_ec;
     std::filesystem::remove_all(tmp, rm_ec);

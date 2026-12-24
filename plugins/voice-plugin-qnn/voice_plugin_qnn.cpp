@@ -233,6 +233,7 @@ struct ResolvedBundlePaths {
     std::string pf16_path;
     std::string b4_path;
     std::string aux_path;
+    std::vector<std::string> append_paths;
     bool aux_is_v8 = false;
     bool aux_is_append = false;
     bool is_precompiled = false;
@@ -278,15 +279,22 @@ int32_t resolve_bundle_paths(
         }
         std::vector<std::string> extra_optional;
         const std::string v8_name = sg + ".v8.ctx.onnx";
-        const std::string app_name = sg + ".append.ctx.onnx";
         if (const std::string v8_cand = join_path(bundle_dir, v8_name); file_nonempty(v8_cand)) {
             out->aux_path = v8_cand;
             out->aux_is_v8 = true;
             extra_optional.push_back(v8_name);
-        } else if (const std::string app_cand = join_path(bundle_dir, app_name); file_nonempty(app_cand)) {
-            out->aux_path = app_cand;
-            out->aux_is_append = true;
-            extra_optional.push_back(app_name);
+        } else {
+            for (const char* suffix : {".append.ctx.onnx", ".append4.ctx.onnx", ".append16.ctx.onnx"}) {
+                const std::string app_name = sg + suffix;
+                if (const std::string app_cand = join_path(bundle_dir, app_name); file_nonempty(app_cand)) {
+                    out->append_paths.push_back(app_cand);
+                    extra_optional.push_back(app_name);
+                }
+            }
+            if (!out->append_paths.empty()) {
+                out->aux_is_append = true;
+                out->aux_path = out->append_paths[0];
+            }
         }
         std::string manifest_err;
         if (!voice_qnn::verify_precompiled_bundle_manifest(
@@ -685,25 +693,53 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             htp_shared_enabled = group.htp_shared_enabled;
 
             if (has_aux && paths.aux_is_append) {
+                const size_t n_app = paths.append_paths.size();
+                if (n_app == 0u || n_app > 3u) {
+                    set_global_error("voice_accel_open_v3(" + sg + "): unsupported append sibling count=" +
+                                     std::to_string(n_app));
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                const bool app_has_pf = (n_app >= 2u);
+                const bool app_has_b4 = (n_app >= 3u);
+                voice_qnn::SharedSessionGroup<std::unique_ptr<Ort::Session>> app_group{};
                 try {
-                    h->aux_session = voice_qnn::open_standalone_session(
-                        [&](bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
+                    const bool app_ok = voice_qnn::try_open_shared_session_group_fail_closed(
+                        app_has_pf,
+                        app_has_b4,
+                        &g_share_group_dangling,
+                        [&](voice_qnn::SharedSessionRole role,
+                            bool share_ctx,
+                            bool stop_share,
+                            bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
+                            size_t idx = 0u;
+                            if (role == voice_qnn::SharedSessionRole::Prefill) idx = 1u;
+                            else if (role == voice_qnn::SharedSessionRole::Batch4) idx = 2u;
                             return open_ort_session(
-                                paths.aux_path.c_str(), /*share_ctx=*/false, /*stop_share=*/false, use_htp_shared);
+                                paths.append_paths[idx].c_str(),
+                                share_ctx,
+                                stop_share,
+                                use_htp_shared);
                         },
-                        &append_htp_shared_enabled,
                         [&](const char* msg) {
                             VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
                         },
+                        &app_group,
                         voice_qnn::kv_pair_append_uses_htp_shared());
+                    if (!app_ok || app_group.m1 == nullptr ||
+                        (app_has_pf && app_group.pf16 == nullptr) ||
+                        (app_has_b4 && app_group.b4 == nullptr)) {
+                        VOICE_QNN_LOGW("%s: mandatory append session group failed", sg.c_str());
+                        set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session group failed");
+                        return VOICE_ACCEL_ERR_RUNTIME;
+                    }
+                    append_htp_shared_enabled = app_group.htp_shared_enabled;
+                    h->append_sessions.reserve(n_app);
+                    h->append_sessions.push_back(std::move(app_group.m1));
+                    if (app_has_pf) h->append_sessions.push_back(std::move(app_group.pf16));
+                    if (app_has_b4) h->append_sessions.push_back(std::move(app_group.b4));
                 } catch (...) {
-                    VOICE_QNN_LOGW("%s: mandatory append session failed", sg.c_str());
-                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session failed");
-                    return VOICE_ACCEL_ERR_RUNTIME;
-                }
-                if (h->aux_session == nullptr) {
-                    VOICE_QNN_LOGW("%s: mandatory append session failed", sg.c_str());
-                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session failed");
+                    VOICE_QNN_LOGW("%s: mandatory append session group failed", sg.c_str());
+                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session group failed");
                     return VOICE_ACCEL_ERR_RUNTIME;
                 }
             }
@@ -759,7 +795,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         }
 
         const char* aux_tag = "off";
-        if (h->aux_session != nullptr) {
+        if (h->aux_session != nullptr || !h->append_sessions.empty()) {
             aux_tag = paths.aux_is_v8 ? "v8" : (paths.aux_is_append ? "append" : "off");
         } else if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv && (*kv)->b4) {
             aux_tag = "b4";
