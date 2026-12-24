@@ -600,7 +600,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 5, dit_cache: 4,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -670,7 +670,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
 
     // cfg.dspark.is_some() without ace.dspark.markov_blob fails fast before loading LM shards.
     let ds_cfg = AceConfig {
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         ..cfg.clone()
     };
     opened.lock().unwrap().clear();
@@ -709,7 +709,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         frames: fb_frames,
         dit_seq: budget + 2 + fb_frames,
         tokens: fb_frames,
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         short_dit: None, npu_decoder: None,
         ..cfg
     };
@@ -1120,7 +1120,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta {
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
-            width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
+            width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
         }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
@@ -1679,7 +1679,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -1882,7 +1882,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -2028,7 +2028,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
@@ -3222,7 +3222,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta {
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
-            width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None,
+            width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
         }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
@@ -3728,6 +3728,7 @@ fn synth_test_npu_decoder_meta() -> crate::config::NpuDecoderMeta {
                 crate::config::NpuDecoderStripMeta { input: "x_14".into(), b4_lo: 109, b4_hi: 123, out_lo: 1792, out_hi: 1920 },
                 crate::config::NpuDecoderStripMeta { input: "x_15".into(), b4_lo: 117, b4_hi: 128, out_lo: 1920, out_hi: 2048 },
             ],
+            micro_kernel: None,
         },
     }
 }
@@ -4489,7 +4490,7 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
-        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
         short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);

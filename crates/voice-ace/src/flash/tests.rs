@@ -632,6 +632,7 @@ fn select_decoder_perf_hint_and_fallback_specs_contract() {
             subgraph: "dec_tail".into(), output: "spectrum".into(), output_shape: [1, 2, 16, 2048],
             stft_frames: 16, halo_stft: 2, stride_stft: 12, num_strips: 1, b4_freq_bins: 8,
             strips: vec![config::NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 8, out_lo: 0, out_hi: 2048 }],
+            micro_kernel: None,
         },
     };
     let fb = npu_decoder_fallback_specs(&meta).unwrap();
@@ -647,4 +648,166 @@ fn select_decoder_perf_hint_and_fallback_specs_contract() {
     // Mismatched inputs in audit.json must fail closed.
     std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"inputs":{"latent":[8,128]}}"#).unwrap();
     assert!(Flash::from_backend_with_specs(be, &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).is_err());
+}
+
+#[test]
+fn select_decoder_tail_perf_hint_and_micro_kernel_fallback_specs() {
+    // Micro-kernel (ace-v6): Burst on Normal/Light (0/1), Balanced on Moderate+ (2..=4).
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 0, None, None), PerfHint::Burst);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 1, None, None), PerfHint::Burst);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 2, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 3, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 4, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 0, Some("eco"), None), PerfHint::Eco);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(true, 3, Some("eco"), Some("burst")), PerfHint::Burst);
+    // Monolithic (ace-v5): delegates to select_decoder_perf_hint_with_env (Balanced).
+    assert_eq!(select_decoder_tail_perf_hint_with_env(false, 0, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(false, 1, None, None), PerfHint::Balanced);
+    assert_eq!(select_decoder_tail_perf_hint_with_env(false, 3, None, None), PerfHint::Balanced);
+
+    // Build a 4-strip micro-kernel metadata and verify 5 fallback specs + 12 [1,1,1,len] snake inputs.
+    let snake_table = vec![0.25f32; 2 * 2 * 238];
+    let mut raw = Vec::with_capacity(snake_table.len() * 4);
+    for &v in &snake_table {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for ch in raw.chunks(3) {
+        let (a, b, c) = (ch[0] as usize, *ch.get(1).unwrap_or(&0) as usize, *ch.get(2).unwrap_or(&0) as usize);
+        b64.push(TBL[a >> 2] as char);
+        b64.push(TBL[((a & 3) << 4) | (b >> 4)] as char);
+        b64.push(if ch.len() > 1 { TBL[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+        b64.push(if ch.len() > 2 { TBL[c & 63] as char } else { '=' });
+    }
+    let meta = config::NpuDecoderMeta {
+        schema_version: 1, sample_rate: 48_000, stft_scale: 4, freq_bins: 2048,
+        pre: config::NpuDecoderPreMeta {
+            subgraph: "dec_pre".into(), input: "latent".into(), output: "pre_out".into(),
+            input_shape: [16, config::LATENT_DIM], output_shape: [2, 2, 16, 4],
+            frames: 16, halo_frames: 2, stride_frames: 12,
+        },
+        front: config::NpuDecoderFrontMeta {
+            subgraph: "dec_front".into(), input: "side_in".into(), output: "b4_out".into(),
+            input_shape: [1, 2, 8, 4], output_shape: [1, 2, 32, 16],
+            frames: 8, halo_frames: 1, stride_frames: 6,
+        },
+        tail: config::NpuDecoderTailMeta {
+            subgraph: "dec_tail_mid".into(), output: "spectrum".into(), output_shape: [1, 2, 20, 512],
+            stft_frames: 20, halo_stft: 2, stride_stft: 16, num_strips: 4, b4_freq_bins: 16,
+            strips: vec![
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 0, b4_hi: 5, out_lo: 0, out_hi: 512 },
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 3, b4_hi: 9, out_lo: 512, out_hi: 1024 },
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 7, b4_hi: 13, out_lo: 1024, out_hi: 1536 },
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 11, b4_hi: 16, out_lo: 1536, out_hi: 2048 },
+            ],
+            micro_kernel: Some(config::NpuDecoderMicroKernelMeta {
+                lo_subgraph: "dec_tail_lo".into(),
+                mid_subgraph: "dec_tail_mid".into(),
+                hi_subgraph: "dec_tail_hi".into(),
+                x_input: "x".into(),
+                snake_table_shape: [2, 2, 238],
+                snake_inputs: vec![
+                    config::NpuDecoderSnakeInputMeta { name: "a5_in".into(), row: 0, offset: 0, len: 14 },
+                    config::NpuDecoderSnakeInputMeta { name: "b5_in".into(), row: 1, offset: 0, len: 14 },
+                    config::NpuDecoderSnakeInputMeta { name: "a5_c1".into(), row: 0, offset: 14, len: 12 },
+                    config::NpuDecoderSnakeInputMeta { name: "b5_c1".into(), row: 1, offset: 14, len: 12 },
+                    config::NpuDecoderSnakeInputMeta { name: "a6_in".into(), row: 0, offset: 26, len: 38 },
+                    config::NpuDecoderSnakeInputMeta { name: "b6_in".into(), row: 1, offset: 26, len: 38 },
+                    config::NpuDecoderSnakeInputMeta { name: "a6_c1".into(), row: 0, offset: 64, len: 36 },
+                    config::NpuDecoderSnakeInputMeta { name: "b6_c1".into(), row: 1, offset: 64, len: 36 },
+                    config::NpuDecoderSnakeInputMeta { name: "a7_in".into(), row: 0, offset: 100, len: 70 },
+                    config::NpuDecoderSnakeInputMeta { name: "b7_in".into(), row: 1, offset: 100, len: 70 },
+                    config::NpuDecoderSnakeInputMeta { name: "a7_c1".into(), row: 0, offset: 170, len: 68 },
+                    config::NpuDecoderSnakeInputMeta { name: "b7_c1".into(), row: 1, offset: 170, len: 68 },
+                ],
+                mid_snake_f32_le_b64: b64,
+            }),
+        },
+    };
+    meta.validate_structural().unwrap();
+    let fb = npu_decoder_fallback_specs(&meta).unwrap();
+    assert_eq!(fb.len(), 5);
+    assert_eq!(fb["dec_tail_lo"].inputs["x"], vec![1, 2, 20, 5]);
+    assert_eq!(fb["dec_tail_lo"].inputs.len(), 1);
+    assert_eq!(fb["dec_tail_mid"].inputs["x"], vec![1, 2, 20, 6]);
+    assert_eq!(fb["dec_tail_mid"].inputs.len(), 13);
+    assert_eq!(fb["dec_tail_mid"].inputs["a5_in"], vec![1, 1, 1, 14]);
+    assert_eq!(fb["dec_tail_mid"].inputs["b7_c1"], vec![1, 1, 1, 68]);
+    assert_eq!(fb["dec_tail_hi"].inputs["x"], vec![1, 2, 20, 5]);
+    assert_eq!(fb["dec_tail_hi"].inputs.len(), 1);
+    assert_eq!(fb["dec_tail_mid"].outputs["spectrum"], vec![1, 2, 20, 512]);
+}
+
+#[test]
+fn append_kv_pair_rows_batches_with_max_seq_len_16_vs_v5_step_1() {
+    struct RecSg {
+        h: Arc<AccelBackendHealth>,
+        info: voice_hal::plugin_abi::AccelInfo,
+        chunks: Arc<Mutex<Vec<(u32, u32)>>>,
+    }
+    impl CompiledSubgraph for RecSg {
+        fn subgraph_id(&self) -> &str { "dspark_draft" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], p: &AccelRunParams) -> Result<(), String> {
+            assert!(outs.is_empty());
+            self.chunks.lock().unwrap().push((p.seq_pos & 0x00FF_FFFF, ins[0].dims[0]));
+            Ok(())
+        }
+    }
+    struct RecBe { h: Arc<AccelBackendHealth>, chunks: Arc<Mutex<Vec<(u32, u32)>>> }
+    impl AccelBackend for RecBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(RecSg { h: self.h.clone(), info, chunks: self.chunks.clone() }))
+        }
+    }
+
+    let tmp = TempTestDir::new("batch_append");
+    let kp_dir = tmp.0.join("dspark_draft");
+    std::fs::create_dir_all(&kp_dir).unwrap();
+    std::fs::write(kp_dir.join("audit.json"), format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,4],"ctrl_in":[8,384],"k_in":[5,2,64,256],"v_in":[5,2,64,256]}},"outputs":{{"hidden_out":[8,4]}},"append_inputs":{{"taps_in":[1,8],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#
+    )).unwrap();
+    std::fs::write(kp_dir.join("dspark_draft.append.ctx.onnx"), b"a1").unwrap();
+    let exp = ExpectedRecurrent { capacity: 64, hidden: 4, ctrl_w: 128, prefill: 1 };
+
+    // ace-v5: only .append.ctx.onnx -> max_seq_len == 1.
+    let chunks_v5 = Arc::new(Mutex::new(Vec::new()));
+    let be_v5 = Arc::new(RecBe { h: Arc::new(AccelBackendHealth::new()), chunks: chunks_v5.clone() });
+    let f_v5 = Flash::from_backend(be_v5, &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    f_v5.activate_npu().unwrap();
+    assert_eq!(f_v5.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(1));
+    f_v5.append_kv_pair_rows("dspark_draft", 0, 2, &[0.0; 5 * 8], 5, &CancelToken::new()).unwrap();
+    assert_eq!(*chunks_v5.lock().unwrap(), vec![(2, 1), (3, 1), (4, 1), (5, 1), (6, 1)]);
+
+    // ace-v6: .append + .append4 + .append16 -> max_seq_len == 16.
+    std::fs::write(kp_dir.join("dspark_draft.append4.ctx.onnx"), b"a4").unwrap();
+    std::fs::write(kp_dir.join("dspark_draft.append16.ctx.onnx"), b"a16").unwrap();
+    let chunks_v6 = Arc::new(Mutex::new(Vec::new()));
+    let be_v6 = Arc::new(RecBe { h: Arc::new(AccelBackendHealth::new()), chunks: chunks_v6.clone() });
+    let f_v6 = Flash::from_backend(be_v6, &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    f_v6.activate_npu().unwrap();
+    assert_eq!(f_v6.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(16));
+
+    for (m, expected_chunks) in [
+        (1usize, vec![(0, 1)]),
+        (3, vec![(0, 3)]),
+        (4, vec![(0, 4)]),
+        (5, vec![(0, 5)]),
+        (8, vec![(0, 8)]),
+        (16, vec![(0, 16)]),
+        (20, vec![(0, 16), (16, 4)]),
+    ] {
+        chunks_v6.lock().unwrap().clear();
+        f_v6.append_kv_pair_rows("dspark_draft", 0, 0, &vec![0.0; m * 8], m, &CancelToken::new()).unwrap();
+        assert_eq!(*chunks_v6.lock().unwrap(), expected_chunks, "m={m}");
+    }
+    assert!(f_v6.run_kv_pair_append("dspark_draft", &[0.0; 17 * 8], &[0.0; 17 * 256], 17, 0, 0, &CancelToken::new()).is_err());
+    assert!(f_v6.append_kv_pair_rows("dspark_draft", 0, 50, &[0.0; 15 * 8], 15, &CancelToken::new()).is_err());
 }

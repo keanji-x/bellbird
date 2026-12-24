@@ -24,22 +24,53 @@ int32_t init_kv_pair_executor(
     }
 
     if (aux_is_append) {
-        if (h->aux_session == nullptr) {
-            if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): mandatory append session missing";
+        if (h->append_sessions.empty()) {
+            if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): mandatory append sessions missing";
             return VOICE_ACCEL_ERR_RUNTIME;
         }
         std::string a_err;
         try {
-            std::vector<voice_qnn::TensorDesc> a_in_descs;
-            std::vector<voice_qnn::TensorDesc> a_out_descs;
-            reflect_session_io(*h->aux_session, &a_in_descs, &a_out_descs);
-            voice_qnn::KvPairAppendSpec a_spec;
-            if (!voice_qnn::infer_kv_pair_append_spec(bank->spec, a_in_descs, a_out_descs, &a_spec, &a_err)) {
-                VOICE_QNN_LOGW("%s: invalid kv_pair append session (%s)", sg.c_str(), a_err.c_str());
-                if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): " + a_err;
-                return VOICE_ACCEL_ERR_INVALID;
+            bank->append_entries.reserve(h->append_sessions.size());
+            for (const auto& sess : h->append_sessions) {
+                if (sess == nullptr) {
+                    if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): null kv_pair append session";
+                    return VOICE_ACCEL_ERR_RUNTIME;
+                }
+                std::vector<voice_qnn::TensorDesc> a_in_descs;
+                std::vector<voice_qnn::TensorDesc> a_out_descs;
+                reflect_session_io(*sess, &a_in_descs, &a_out_descs);
+                voice_qnn::KvPairAppendSpec a_spec;
+                if (!voice_qnn::infer_kv_pair_append_spec(bank->spec, a_in_descs, a_out_descs, &a_spec, &a_err)) {
+                    VOICE_QNN_LOGW("%s: invalid kv_pair append session (%s)", sg.c_str(), a_err.c_str());
+                    if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): " + a_err;
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                bank->append_entries.push_back(KvPairAppendEntry{a_spec.seq_len, sess.get(), a_spec, 0xFFu});
             }
-            bank->append_spec = a_spec;
+            std::sort(
+                bank->append_entries.begin(),
+                bank->append_entries.end(),
+                [](const KvPairAppendEntry& lhs, const KvPairAppendEntry& rhs) {
+                    return lhs.seq_len < rhs.seq_len;
+                });
+            const auto& base = bank->append_entries.front().spec;
+            bank->append_sorted_seqs.reserve(bank->append_entries.size());
+            for (size_t i = 0u; i < bank->append_entries.size(); ++i) {
+                const auto& cur = bank->append_entries[i].spec;
+                if (i > 0u && bank->append_entries[i - 1u].seq_len == cur.seq_len) {
+                    if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): duplicate kv_pair append seq_len=" +
+                                            std::to_string(cur.seq_len);
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                if (cur.layers != base.layers || cur.kv_heads != base.kv_heads ||
+                    cur.head_dim != base.head_dim || cur.taps_dim != base.taps_dim) {
+                    if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): kv_pair append sibling shape mismatch";
+                    return VOICE_ACCEL_ERR_INVALID;
+                }
+                bank->append_sorted_seqs.push_back(cur.seq_len);
+            }
+            bank->append_spec = base;
+            bank->max_append_seq = bank->append_entries.back().seq_len;
             bank->has_append = true;
         } catch (...) {
             VOICE_QNN_LOGW("%s: failed reflecting kv_pair append session", sg.c_str());
@@ -48,6 +79,7 @@ int32_t init_kv_pair_executor(
         }
     } else {
         h->aux_session.reset();
+        h->append_sessions.clear();
     }
 
     try_init_htp_shared(*h->session, htp_shared_enabled, sg.c_str(), "primary",
@@ -96,16 +128,18 @@ int32_t init_kv_pair_executor(
     if (bank->has_append) {
         const bool use_append_shared =
             voice_qnn::kv_pair_append_uses_htp_shared() && append_htp_shared_enabled;
-        if (use_append_shared) {
-            try_init_htp_shared(*h->aux_session, true, sg.c_str(), "append",
+        if (use_append_shared && !h->append_sessions.empty()) {
+            try_init_htp_shared(*h->append_sessions[0], true, sg.c_str(), "append",
                                 &bank->append_shared_mem_info, &bank->append_shared_alloc);
         }
         const auto& a = bank->append_spec;
-        size_t t1 = 0u, t2 = 0u, kv_new_cap = 0u, taps_cap = 0u;
+        const size_t max_s = bank->max_append_seq;
+        size_t t1 = 0u, t2 = 0u, kv_new_cap = 0u, taps_cap = 0u, rope_cap = 0u;
         if (!checked_mul_size(a.layers, a.kv_heads, &t1) ||
-            !checked_mul_size(t1, a.seq_len, &t2) ||
+            !checked_mul_size(t1, max_s, &t2) ||
             !checked_mul_size(t2, a.head_dim, &kv_new_cap) ||
-            !checked_mul_size(a.seq_len, a.taps_dim, &taps_cap)) {
+            !checked_mul_size(max_s, a.taps_dim, &taps_cap) ||
+            !checked_mul_size(max_s, a.head_dim, &rope_cap)) {
             if (err_out) *err_out = "voice_accel_open_v3(" + sg + "): kv_pair append buffer overflow";
             return VOICE_ACCEL_ERR_INVALID;
         }
@@ -113,6 +147,7 @@ int32_t init_kv_pair_executor(
         bank->k_new_buf.assign_zero(append_buf_alloc, kv_new_cap);
         bank->v_new_buf.assign_zero(append_buf_alloc, kv_new_cap);
         bank->taps_f16_buf.assign_zero(append_buf_alloc, taps_cap);
+        bank->rope_stage_buf.assign(rope_cap, 0.0f);
     }
 
     h->state = std::move(bank);
@@ -248,7 +283,7 @@ int32_t run_kv_pair_stateful(
     }
 
     if (taps_in && rope_in) {
-        if (!bank.has_append || !h->aux_session) {
+        if (!bank.has_append || bank.append_entries.empty()) {
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_UNSUP, "kv_pair append sibling not loaded");
         }
         if (!voice_qnn::kv_pair_outputs_valid(true, outputs, n_out)) {
@@ -256,16 +291,24 @@ int32_t run_kv_pair_stateful(
         }
         const auto& a = bank.append_spec;
         if (taps_in->rank != 2u || rope_in->rank != 2u ||
-            taps_in->dims[0] != a.seq_len || taps_in->dims[1] != a.taps_dim ||
-            rope_in->dims[0] != a.seq_len || rope_in->dims[1] != a.head_dim) {
+            taps_in->dims[0] == 0u ||
+            taps_in->dims[0] > bank.max_append_seq ||
+            taps_in->dims[1] != a.taps_dim ||
+            rope_in->dims[0] != taps_in->dims[0] ||
+            rope_in->dims[1] != a.head_dim) {
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append tensor shape mismatch");
         }
-        if (static_cast<size_t>(pos) > spec.max_seq - a.seq_len) {
-            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append pos+n exceeds max_seq");
+        const size_t m = static_cast<size_t>(taps_in->dims[0]);
+        if (m > spec.max_seq || static_cast<size_t>(pos) > spec.max_seq - m) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append pos+m exceeds max_seq");
         }
-        const size_t taps_elems = a.seq_len * a.taps_dim;
-        const size_t rope_elems = a.seq_len * a.head_dim;
-        if (!all_finite(taps_in->data, taps_elems) || !all_finite(rope_in->data, rope_elems)) {
+        const size_t entry_idx = voice_qnn::select_kv_pair_append_index(bank.append_sorted_seqs, m);
+        if (entry_idx >= bank.append_entries.size() || bank.append_entries[entry_idx].session == nullptr) {
+            return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append no matching sibling");
+        }
+        const size_t taps_valid_elems = m * a.taps_dim;
+        const size_t rope_valid_elems = m * a.head_dim;
+        if (!all_finite(taps_in->data, taps_valid_elems) || !all_finite(rope_in->data, rope_valid_elems)) {
             return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "non-finite kv_pair append input");
         }
         std::lock_guard<std::mutex> lock(h->run_mu);
@@ -275,21 +318,40 @@ int32_t run_kv_pair_stateful(
             return set_handle_error(h, VOICE_ACCEL_ERR_INVALID, "non-contiguous kv_pair append pos=" + std::to_string(pos));
         }
         if (int32_t rc = ensure_slot(slot, false); rc != VOICE_ACCEL_OK) return rc;
+        auto& entry = bank.append_entries[entry_idx];
+        const size_t run_seq = entry.seq_len;
+        const size_t taps_run_elems = run_seq * a.taps_dim;
+        const size_t rope_run_elems = run_seq * a.head_dim;
         try {
-            if (!voice_qnn::convert_f32_to_f16_checked(taps_in->data, bank.taps_f16_buf.data(), taps_elems)) {
+            if (!voice_qnn::convert_f32_to_f16_checked(taps_in->data, bank.taps_f16_buf.data(), taps_valid_elems)) {
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_INVALID, "kv_pair append taps_in overflows FP16");
             }
-            const std::array<int64_t, 2> sh_t{static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.taps_dim)};
-            const std::array<int64_t, 2> sh_r{static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.head_dim)};
+            if (taps_run_elems > taps_valid_elems) {
+                std::memset(
+                    bank.taps_f16_buf.data() + taps_valid_elems,
+                    0,
+                    (taps_run_elems - taps_valid_elems) * sizeof(uint16_t));
+            }
+            float* rope_ptr = const_cast<float*>(rope_in->data);
+            if (m < run_seq) {
+                std::memcpy(bank.rope_stage_buf.data(), rope_in->data, rope_valid_elems * sizeof(float));
+                std::memset(
+                    bank.rope_stage_buf.data() + rope_valid_elems,
+                    0,
+                    (rope_run_elems - rope_valid_elems) * sizeof(float));
+                rope_ptr = bank.rope_stage_buf.data();
+            }
+            const std::array<int64_t, 2> sh_t{static_cast<int64_t>(run_seq), static_cast<int64_t>(a.taps_dim)};
+            const std::array<int64_t, 2> sh_r{static_cast<int64_t>(run_seq), static_cast<int64_t>(a.head_dim)};
             const std::array<int64_t, 4> sh_kn{
                 static_cast<int64_t>(a.layers), static_cast<int64_t>(a.kv_heads),
-                static_cast<int64_t>(a.seq_len), static_cast<int64_t>(a.head_dim)};
-            const size_t kv_new_elems = a.layers * a.kv_heads * a.seq_len * a.head_dim;
+                static_cast<int64_t>(run_seq), static_cast<int64_t>(a.head_dim)};
+            const size_t kv_new_elems = a.layers * a.kv_heads * run_seq * a.head_dim;
             static constexpr const char* kInNames[2] = {"taps_in", "rope_in"};
             static constexpr const char* kOutNames[2] = {"k_new", "v_new"};
             std::array<Ort::Value, 2> in_vals{
-                append_f16_tensor(bank.taps_f16_buf, taps_elems, sh_t.data(), 2),
-                Ort::Value::CreateTensor<float>(h->mem_info, const_cast<float*>(rope_in->data), rope_elems, sh_r.data(), 2),
+                append_f16_tensor(bank.taps_f16_buf, taps_run_elems, sh_t.data(), 2),
+                Ort::Value::CreateTensor<float>(h->mem_info, rope_ptr, rope_run_elems, sh_r.data(), 2),
             };
             std::array<Ort::Value, 2> out_vals{
                 append_f16_tensor(bank.k_new_buf, kv_new_elems, sh_kn.data(), 4),
@@ -297,28 +359,36 @@ int32_t run_kv_pair_stateful(
             };
             ++h->aux_calls;
             bool used_ovr = false;
+            const uint32_t last_perf = (entry.last_perf == 0xFFu)
+                                           ? h->initial_perf_hint
+                                           : static_cast<uint32_t>(entry.last_perf);
             const auto run_t0 = SteadyClock::now();
-            h->aux_session->Run(select_run_opts(h, h->aux_last_perf_hint, params->perf_hint, &used_ovr),
-                                kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
+            entry.session->Run(select_run_opts(h, last_perf, params->perf_hint, &used_ovr),
+                               kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
             timer.record_run_role(2u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
-            h->aux_last_perf_hint = params->perf_hint;
-            if (!voice_qnn::try_commit_kv_pair_append_step(
-                    &slot.valid_len, pos, static_cast<uint32_t>(a.seq_len),
-                    bank.k_new_buf.data(), bank.v_new_buf.data(), kv_new_elems)) {
+            entry.last_perf = static_cast<uint8_t>(params->perf_hint);
+            const size_t rows = a.layers * a.kv_heads;
+            if (!voice_qnn::kv_pair_valid_rows_f16_finite(
+                    bank.k_new_buf.data(), rows, run_seq, m, a.head_dim) ||
+                !voice_qnn::kv_pair_valid_rows_f16_finite(
+                    bank.v_new_buf.data(), rows, run_seq, m, a.head_dim)) {
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair append k_new/v_new");
             }
             if (pos == 0u) {
                 slot.k_buf.zero();
                 slot.v_buf.zero();
             }
-            const size_t row_u16 = a.seq_len * a.head_dim;
-            const size_t rows = a.layers * a.kv_heads;
+            const size_t src_stride = run_seq * a.head_dim;
+            const size_t dst_stride = spec.max_seq * a.head_dim;
+            const size_t copy_u16 = m * a.head_dim;
+            const size_t pos_off = static_cast<size_t>(pos) * a.head_dim;
             for (size_t r = 0; r < rows; ++r) {
-                const size_t src_off = r * row_u16;
-                const size_t dst_off = (r * spec.max_seq + pos) * a.head_dim;
-                std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
-                std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, row_u16 * sizeof(uint16_t));
+                const size_t src_off = r * src_stride;
+                const size_t dst_off = r * dst_stride + pos_off;
+                std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, copy_u16 * sizeof(uint16_t));
+                std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, copy_u16 * sizeof(uint16_t));
             }
+            slot.valid_len = pos + static_cast<uint32_t>(m);
             clear_handle_error(h);
             return VOICE_ACCEL_OK;
         } catch (const std::exception& e) {

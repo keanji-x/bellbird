@@ -1030,6 +1030,55 @@ inline constexpr bool kv_pair_outputs_valid(bool is_append, const VoiceTensorOut
     return is_append ? (n_out == 0u) : (n_out == 1u && outputs != nullptr);
 }
 
+// Return the smallest index i such that sorted_seqs[i] >= m, or static_cast<size_t>(-1)
+// if m == 0, sorted_seqs is empty, or m exceeds sorted_seqs.back().
+inline size_t select_kv_pair_append_index(
+    const std::vector<size_t>& sorted_seqs,
+    size_t                     m
+) noexcept {
+    if (m == 0u || sorted_seqs.empty()) {
+        return static_cast<size_t>(-1);
+    }
+    for (size_t i = 0u; i < sorted_seqs.size(); ++i) {
+        if (sorted_seqs[i] >= m) {
+            return i;
+        }
+    }
+    return static_cast<size_t>(-1);
+}
+
+inline bool kv_pair_valid_rows_f16_finite(
+    const uint16_t* buf,
+    size_t          heads_total,
+    size_t          run_seq,
+    size_t          valid_rows,
+    size_t          head_dim
+) noexcept {
+    if (valid_rows > run_seq) {
+        return false;
+    }
+    if (head_dim > 0u && run_seq > std::numeric_limits<size_t>::max() / head_dim) {
+        return false;
+    }
+    const size_t src_stride = run_seq * head_dim;
+    if (heads_total > 0u && src_stride > std::numeric_limits<size_t>::max() / heads_total) {
+        return false;
+    }
+    const size_t valid_elems = valid_rows * head_dim;
+    if (heads_total == 0u || valid_elems == 0u) {
+        return true;
+    }
+    if (buf == nullptr) {
+        return false;
+    }
+    for (size_t lh = 0u; lh < heads_total; ++lh) {
+        if (!all_f16_finite(buf + lh * src_stride, valid_elems)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 inline bool try_commit_kv_pair_append_step(
     uint32_t*       valid_len,
     uint32_t        pos,

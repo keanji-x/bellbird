@@ -557,11 +557,21 @@ struct KvPairSlot {
     }
 };
 
+struct KvPairAppendEntry {
+    size_t                      seq_len = 0u;
+    Ort::Session*               session = nullptr;
+    voice_qnn::KvPairAppendSpec spec{};
+    uint8_t                     last_perf = 0xFFu;
+};
+
 struct KvPairState {
     static constexpr size_t kMaxSlots = voice_qnn::kRecurrentMaxSlots;
     voice_qnn::KvPairSpec spec;
     bool has_append = false;
     voice_qnn::KvPairAppendSpec append_spec;
+    size_t max_append_seq = 0u;
+    std::vector<KvPairAppendEntry> append_entries;
+    std::vector<size_t> append_sorted_seqs;
     OrtMemoryInfo* shared_mem_info = nullptr;
     OrtAllocator* shared_alloc = nullptr;
     OrtMemoryInfo* append_shared_mem_info = nullptr;
@@ -570,12 +580,14 @@ struct KvPairState {
     RecurrentBuf k_new_buf;
     RecurrentBuf v_new_buf;
     RecurrentBuf taps_f16_buf;
+    std::vector<float> rope_stage_buf;
 
     ~KvPairState() {
         for (auto& s : slots) s.release();
         k_new_buf.release();
         v_new_buf.release();
         taps_f16_buf.release();
+        rope_stage_buf.clear();
         release_htp_shared(append_shared_mem_info, append_shared_alloc);
         release_htp_shared(shared_mem_info, shared_alloc);
     }
@@ -612,6 +624,7 @@ struct QnnPluginHandle {
     std::unique_ptr<Ort::Session> session;
     std::unique_ptr<Ort::Session> lm_pf16_session;
     std::unique_ptr<Ort::Session> aux_session;
+    std::vector<std::unique_ptr<Ort::Session>> append_sessions;
     Ort::MemoryInfo mem_info{nullptr};
     uint32_t initial_perf_hint = 0u;
     uint32_t session_last_perf_hint = 0u;

@@ -30,7 +30,7 @@ use super::{
     AceDecoderBackend, AceMusicPipeline, AceStreamHooks, ActiveNpuDecoderBytesGuard,
     GeneratedSongInfo, MusicProgress, MusicRequest, MusicStage, StageTimings,
 };
-use crate::select_decoder_perf_hint;
+use crate::{select_decoder_perf_hint, select_decoder_tail_perf_hint};
 
 struct GpuDrainBridge<'scope, 'a> {
     // Implicit unwind drop order: close `pcm_rx` first to unblock any stalled `pcm_tx.send`,
@@ -466,6 +466,7 @@ impl AceMusicPipeline {
                             skip_opt: Option<usize>,
                             total_samples: usize,
                             dec_perf: voice_runtime::PerfHint,
+                            tail_perf: voice_runtime::PerfHint,
                             cancel: &CancelToken,
                             on_prog: &mut dyn FnMut(MusicProgress),
                             on_pcm: &mut dyn FnMut(&[f32]),
@@ -487,6 +488,7 @@ impl AceMusicPipeline {
                                 } => {
                                     flash.set_perf_hint(dec_perf);
                                     let mut dec = decoder.borrow_mut();
+                                    dec.set_stage_perf_hints(dec_perf, tail_perf);
                                     if let Some(skip) = skip_opt {
                                         if !skip_applied.get() {
                                             dec.set_initial_skip_samples(skip);
@@ -803,13 +805,19 @@ impl AceMusicPipeline {
                                 } else {
                                     None
                                 };
-                                let dec_perf = select_decoder_perf_hint(req.is_background, self.current_thermal());
+                                let cur_th = self.current_thermal();
+                                let dec_perf = select_decoder_perf_hint(req.is_background, cur_th);
+                                let tail_perf = select_decoder_tail_perf_hint(
+                                    npu_meta_opt.as_ref().is_some_and(|m| m.tail.micro_kernel.is_some()),
+                                    cur_th as u8,
+                                );
                                 if let Err(err) = stream_out.push_window(
                                     &retained[..lm_tokens.len() * LATENT_DIM],
                                     true,
                                     skip_opt,
                                     target_samples_cell.get(),
                                     dec_perf,
+                                    tail_perf,
                                     cancel,
                                     &mut *on_progress,
                                     &mut *on_pcm_chunk,
@@ -878,13 +886,19 @@ impl AceMusicPipeline {
                             } else {
                                 None
                             };
-                            let dec_perf = select_decoder_perf_hint(req.is_background, self.current_thermal());
+                            let cur_th = self.current_thermal();
+                            let dec_perf = select_decoder_perf_hint(req.is_background, cur_th);
+                            let tail_perf = select_decoder_tail_perf_hint(
+                                npu_meta_opt.as_ref().is_some_and(|m| m.tail.micro_kernel.is_some()),
+                                cur_th as u8,
+                            );
                             if let Err(err) = stream_out.push_window(
                                 &retained[..finalized_frames * LATENT_DIM],
                                 is_final,
                                 skip_opt,
                                 target_samples_cell.get(),
                                 dec_perf,
+                                tail_perf,
                                 cancel,
                                 *prog_cell.borrow_mut(),
                                 *pcm_cell.borrow_mut(),
@@ -1075,10 +1089,13 @@ impl AceMusicPipeline {
             })?;
             let flow_ms = t_flow_only.elapsed().as_secs_f64() * 1000.0;
 
-            let dec_perf = select_decoder_perf_hint(req.is_background, self.current_thermal());
+            let cur_th = self.current_thermal();
+            let dec_perf = select_decoder_perf_hint(req.is_background, cur_th);
+            let tail_perf = select_decoder_tail_perf_hint(npu_meta.tail.micro_kernel.is_some(), cur_th as u8);
             let dec_ids = npu_meta.subgraph_ids();
             let mut npu_dec = NpuAceDecoder::new(npu_meta.clone(), initial_skip_samples)?;
             npu_dec.set_seg_id(seg_id);
+            npu_dec.set_stage_perf_hints(dec_perf, tail_perf);
             let _npu_dec_bytes_guard = ActiveNpuDecoderBytesGuard::acquire(
                 &self.active_npu_decoder_bytes,
                 npu_dec.estimated_rss_bytes(),
