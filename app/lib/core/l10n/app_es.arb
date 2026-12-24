@@ -536,5 +536,18 @@
   "radioPosterRollingBadge": "∞ ROLLING",
   "radioPosterOnAirBadge": "ON AIR",
   "settingsImportPosterTitle": "Importar póster de radio",
-  "settingsImportPosterSubtitle": "Decodificar desde tu galería"
+  "settingsImportPosterSubtitle": "Decodificar desde tu galería",
+  "radioWriteSongTitle": "Escribir una canción",
+  "radioStartSingingAction": "Cantar ahora",
+  "radioGuideVerseHint": "Describe la escena y el ánimo…",
+  "radioGuideChorusHint": "El estribillo principal…",
+  "radioAddVerseAction": "+ Añadir estrofa",
+  "radioAddChorusAction": "+ Añadir estribillo",
+  "radioOnboardingPickTitle": "Elige una emisora",
+  "radioOnboardingSelectedTag": "Elegida",
+  "radioOnboardingLoadStation": "Cargar emisora",
+  "radioTuningWriteSongAction": "Escribir una canción",
+  "radioTuningSkipAction": "Omitir",
+  "radioThermalCooldownBlocked": "Equipo caliente · Enfriando",
+  "radioThermalSwitchCached": "Cambiar a emisora en caché"
 }

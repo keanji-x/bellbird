@@ -8,8 +8,8 @@ import '../library/radio_library_sheet.dart';
 import '../poster/braun_punch_codec.dart';
 import '../poster/braun_radio_import_sheet.dart';
 import '../poster/braun_radio_share_sheet.dart';
-import '../studio/fm_station_sheets.dart';
 import '../studio/lyric_stationery_sheet.dart';
+import '../studio/lyrics_notebook.dart';
 import '../studio/radio_tune_sheet.dart';
 import 'music_radio_controller.dart';
 import 'music_radio_models.dart';
@@ -99,55 +99,7 @@ class InfinityFmFlowCoordinator {
     await controller.applyTune(nextTune, startImmediately: true);
   }
 
-  Future<void> openBandDirectory() async {
-    if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
-    await showFmBandDirectorySheet(
-      context: getContext(),
-      palette: controller.palette,
-      stations: controller.stations,
-      activeStationId: controller.station.id,
-      languageController: getLanguageController(),
-      onSelect: (st) => unawaited(controller.selectPreset(st.id)),
-      onEdit: (st) => unawaited(_editStationFromDirectory(st)),
-    );
-  }
-
-  Future<void> _editStationFromDirectory(FmStation st) async {
-    if (!_alive) return;
-    final res = await showFmStationEditorSheet(
-      context: getContext(),
-      palette: st.palette,
-      allStations: controller.stations,
-      existingStation: st,
-      hasBuiltInOverride: controller.studio.hasBuiltInOverride(st.id),
-      onShareStation: () => unawaited(_shareStationPoster(st)),
-      languageController: getLanguageController(),
-    );
-    if (!_alive || res == null) return;
-    if (res is FmStationSaved) {
-      final saved = await controller.saveStationEdit(
-        id: st.id,
-        frequencyMhz: res.frequencyMhz,
-        customName: res.name,
-        caption: res.caption,
-        bpm: res.bpm,
-        paletteIndex: res.paletteIndex,
-      );
-      if (saved == null && _alive) {
-        showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
-      }
-    } else if (res is FmStationRestored) {
-      final ok = await controller.restoreBuiltInStation(st.id);
-      if (!ok && _alive) {
-        showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
-      }
-    } else if (res is FmStationDeleted) {
-      final ok = await controller.deleteCustomStation(st.id);
-      if (!ok && _alive) {
-        showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
-      }
-    }
-  }
+  Future<void> openBandDirectory() => openTuneSheet();
 
   Future<void> openLibrarySheet({int initialTab = 0}) async {
     if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
@@ -205,21 +157,33 @@ class InfinityFmFlowCoordinator {
     );
   }
 
+  Future<void> openWriteSongSheet() async {
+    if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
+    await _createLyricFromLibrary();
+  }
+
   Future<void> _createLyricFromLibrary() async {
     if (!_alive) return;
+    LyricDraft? persistedDraft;
     final res = await showLyricStationerySheet(
       context: getContext(),
       palette: controller.palette,
       initialTitle: '',
       initialRawLyrics: '',
       languageController: getLanguageController(),
+      onSaveDraft: (draftResult) async {
+        if (!_alive || draftResult.rawLyrics.isEmpty) return true;
+        final saved = await controller.saveLyricDraft(
+          title: draftResult.title,
+          rawLyrics: draftResult.rawLyrics,
+        );
+        if (saved == null) return false;
+        persistedDraft = saved;
+        return true;
+      },
     );
     if (!_alive || res == null || res.rawLyrics.isEmpty) return;
-    final draft = await controller.saveLyricDraft(
-      title: res.title,
-      rawLyrics: res.rawLyrics,
-    );
-    if (!_alive) return;
+    final draft = persistedDraft;
     if (draft == null) {
       showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
       return;

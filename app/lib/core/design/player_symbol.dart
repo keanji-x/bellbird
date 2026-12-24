@@ -28,6 +28,7 @@ enum PlayerSymbol {
   musicList,
   share,
   importPoster,
+  pin,
 }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
@@ -95,6 +96,7 @@ class _SymbolPainter extends CustomPainter {
         _paintControls(canvas, stroke);
       case PlayerSymbol.share:
       case PlayerSymbol.importPoster:
+      case PlayerSymbol.pin:
         _paintPosterShare(canvas, stroke);
     }
     canvas.restore();
@@ -526,6 +528,27 @@ class _SymbolPainter extends CustomPainter {
             canvas.drawCircle(Offset(px, py), 0.9, dot);
           }
         }
+      case PlayerSymbol.pin:
+        stroke.strokeWidth = 1.5;
+        canvas.save();
+        canvas.translate(12.0, 12.0);
+        canvas.rotate(math.pi / 4);
+        // Flat top cap bar
+        _line(canvas, stroke, -3.6, -7.8, 3.6, -7.8);
+        // Tapered Braun geometric push-pin body and shoulder flange
+        canvas.drawPath(
+          Path()
+            ..moveTo(-2.5, -7.8)
+            ..lineTo(-2.1, -1.8)
+            ..lineTo(-4.8, 0.9)
+            ..lineTo(4.8, 0.9)
+            ..lineTo(2.1, -1.8)
+            ..lineTo(2.5, -7.8),
+          stroke,
+        );
+        // Pin needle tip
+        _line(canvas, stroke, 0.0, 0.9, 0.0, 8.6);
+        canvas.restore();
       default:
         break;
     }

@@ -1709,4 +1709,43 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get settingsImportPosterSubtitle => '从系统相册识图还原';
+
+  @override
+  String get radioWriteSongTitle => '写一首歌';
+
+  @override
+  String get radioStartSingingAction => '开始唱';
+
+  @override
+  String get radioGuideVerseHint => '铺陈画面与情绪…';
+
+  @override
+  String get radioGuideChorusHint => '最想唱出的高潮…';
+
+  @override
+  String get radioAddVerseAction => '+ 添加主歌';
+
+  @override
+  String get radioAddChorusAction => '+ 添加副歌';
+
+  @override
+  String get radioOnboardingPickTitle => '先挑一个频段';
+
+  @override
+  String get radioOnboardingSelectedTag => '已选';
+
+  @override
+  String get radioOnboardingLoadStation => '加载频段';
+
+  @override
+  String get radioTuningWriteSongAction => '尝试写一首歌';
+
+  @override
+  String get radioTuningSkipAction => '跳过';
+
+  @override
+  String get radioThermalCooldownBlocked => '机身偏热 · 等待降温';
+
+  @override
+  String get radioThermalSwitchCached => '切换到本地有曲频段';
 }

@@ -60,6 +60,7 @@ class BraunSignalTriad extends StatelessWidget {
     this.labelKey,
     this.onTap,
     this.emphasizeLabel = false,
+    this.colorOverride,
   }) : assert(states.length == 3);
 
   final MorandiPalette palette;
@@ -68,8 +69,10 @@ class BraunSignalTriad extends StatelessWidget {
   final Key? labelKey;
   final VoidCallback? onTap;
   final bool emphasizeLabel;
+  final Color? colorOverride;
 
   Widget _buildLed(TriadLedState state) {
+    final activeColor = colorOverride ?? palette.accent;
     final Color fill;
     final List<BoxShadow> glow;
     switch (state) {
@@ -77,19 +80,19 @@ class BraunSignalTriad extends StatelessWidget {
         fill = palette.ink.withValues(alpha: palette.isLight ? 0.14 : 0.16);
         glow = const [];
       case TriadLedState.active:
-        fill = palette.accent.withValues(alpha: 0.72);
+        fill = activeColor.withValues(alpha: 0.72);
         glow = [
           BoxShadow(
-            color: palette.accent.withValues(alpha: 0.35),
+            color: activeColor.withValues(alpha: 0.35),
             blurRadius: 4,
             spreadRadius: 0.4,
           ),
         ];
       case TriadLedState.done:
-        fill = palette.accent;
+        fill = activeColor;
         glow = [
           BoxShadow(
-            color: palette.accent.withValues(alpha: 0.45),
+            color: activeColor.withValues(alpha: 0.45),
             blurRadius: 5,
             spreadRadius: 0.5,
           ),
@@ -132,7 +135,9 @@ class BraunSignalTriad extends StatelessWidget {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                color: emphasizeLabel ? palette.accent : palette.inkSecondary,
+                color: emphasizeLabel
+                    ? (colorOverride ?? palette.accent)
+                    : palette.inkSecondary,
                 fontSize: 12.5,
                 fontWeight: emphasizeLabel ? FontWeight.w600 : FontWeight.w500,
                 fontFeatures: const [FontFeature.tabularFigures()],

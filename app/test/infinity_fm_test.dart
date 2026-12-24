@@ -3201,8 +3201,11 @@ void main() {
           ),
           findsNothing,
         );
-        expect(find.byKey(const Key('music_stage_stepper')), findsOneWidget);
-        expect(find.text('编曲'), findsOneWidget);
+        // Cold generating renders pure 4-act tuning choreography without crystal bar or engineering stage text.
+        expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+        expect(find.byKey(const Key('music_crystal_progress_bar')), findsNothing);
+        expect(find.byKey(const Key('music_stage_stepper')), findsNothing);
+        expect(find.text('编曲'), findsNothing);
         expect(find.text('渲染'), findsNothing);
         expect(find.text('解码'), findsNothing);
 
@@ -3238,18 +3241,20 @@ void main() {
           find.byKey(const Key('radio_tune_caption_field')),
           'rainy rooftop rhodes chords',
         );
-        // Open Band Directory via frequency readout and select indie_vocal.
-        await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
-        expect(find.byKey(const Key('fm_band_directory_sheet')), findsOneWidget);
-        await tester.ensureVisible(
-          find.byKey(const Key('fm_band_station_indie_vocal')),
+        // Select indie_vocal (107.4 MHz) directly on the unified FM ruler inside radio_tune_sheet.
+        final rulerFinder = find.byKey(const Key('radio_fm_ruler'));
+        final rulerRect = tester.getRect(rulerFinder);
+        const indieNorm = (107.4 - 88.0) / 20.0;
+        await tester.tapAt(
+          Offset(
+            rulerRect.left + 8.0 + (rulerRect.width - 16.0) * indieNorm,
+            rulerRect.center.dy,
+          ),
         );
         await tester.pump();
-        await tester.tap(find.byKey(const Key('fm_band_station_indie_vocal')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 400));
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(find.byKey(const Key('fm_band_directory_sheet')), findsNothing);
+        expect(find.textContaining('FM 107.4'), findsOneWidget);
         // Switch render mode across the 3-stop detent toggle and enable rolling mode.
         await tester.ensureVisible(
           find.byKey(const Key('radio_tune_render_studio')),
@@ -3384,10 +3389,15 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
 
-        // Switch station via Band Directory without touching render/rolling controls.
-        await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('fm_band_station_rainy_jazz')));
+        // Switch station to rainy_jazz (91.8 MHz) directly on the unified FM ruler.
+        final rulerRect = tester.getRect(find.byKey(const Key('radio_fm_ruler')));
+        const jazzNorm = (91.8 - 88.0) / 20.0;
+        await tester.tapAt(
+          Offset(
+            rulerRect.left + 8.0 + (rulerRect.width - 16.0) * jazzNorm,
+            rulerRect.center.dy,
+          ),
+        );
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
         await tester.pumpAndSettle();
@@ -3535,7 +3545,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
 
-          // Generating state (with active percentage in en/es/zh @ 320dp x 1.35x)
+          // Cold generating shows pure 4-act tuning choreography (zero verbose stage % text or crystal bar)
           await tester.tap(find.byKey(const Key('music_play_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 200));
@@ -3553,7 +3563,9 @@ void main() {
           );
           await tester.pump();
           await tester.pump();
-          expect(find.textContaining('48%'), findsOneWidget);
+          expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+          expect(find.byKey(const Key('music_crystal_progress_bar')), findsNothing);
+          expect(find.textContaining('48%'), findsNothing);
           expect(tester.takeException(), isNull);
           fake.emitMusicEvent(
             MusicPlaybackEvent(
@@ -3568,7 +3580,8 @@ void main() {
           );
           await tester.pump();
           await tester.pump();
-          expect(find.textContaining('50%'), findsOneWidget);
+          expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+          expect(find.textContaining('50%'), findsNothing);
           expect(tester.takeException(), isNull);
           fake.emitMusicEvent(
             MusicPlaybackEvent(
@@ -3583,7 +3596,8 @@ void main() {
           );
           await tester.pump();
           await tester.pump();
-          expect(find.textContaining('87%'), findsOneWidget);
+          expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+          expect(find.textContaining('87%'), findsNothing);
           expect(tester.takeException(), isNull);
 
           // Composer sheet (verify zero overflow across detent toggles & stationery entry)

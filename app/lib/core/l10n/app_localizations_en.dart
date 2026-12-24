@@ -1779,4 +1779,43 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get settingsImportPosterSubtitle => 'Decode recipe from photo library';
+
+  @override
+  String get radioWriteSongTitle => 'Write a song';
+
+  @override
+  String get radioStartSingingAction => 'Start singing';
+
+  @override
+  String get radioGuideVerseHint => 'Set the scene and mood…';
+
+  @override
+  String get radioGuideChorusHint => 'The hook you want sung…';
+
+  @override
+  String get radioAddVerseAction => '+ Add verse';
+
+  @override
+  String get radioAddChorusAction => '+ Add chorus';
+
+  @override
+  String get radioOnboardingPickTitle => 'Pick a station first';
+
+  @override
+  String get radioOnboardingSelectedTag => 'Selected';
+
+  @override
+  String get radioOnboardingLoadStation => 'Load station';
+
+  @override
+  String get radioTuningWriteSongAction => 'Try writing a song';
+
+  @override
+  String get radioTuningSkipAction => 'Skip';
+
+  @override
+  String get radioThermalCooldownBlocked => 'Device warm · Cooling down';
+
+  @override
+  String get radioThermalSwitchCached => 'Switch to cached station';
 }

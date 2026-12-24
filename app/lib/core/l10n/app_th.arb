@@ -536,5 +536,18 @@
   "radioPosterRollingBadge": "∞ ROLLING",
   "radioPosterOnAirBadge": "ON AIR",
   "settingsImportPosterTitle": "นำเข้าโปสเตอร์วิทยุ",
-  "settingsImportPosterSubtitle": "ถอดรหัสสูตรจากคลังรูปภาพ"
+  "settingsImportPosterSubtitle": "ถอดรหัสสูตรจากคลังรูปภาพ",
+  "radioWriteSongTitle": "แต่งเพลง",
+  "radioStartSingingAction": "เริ่มร้อง",
+  "radioGuideVerseHint": "วางฉากและอารมณ์…",
+  "radioGuideChorusHint": "ท่อนเด่นที่อยากให้ร้อง…",
+  "radioAddVerseAction": "+ เพิ่มเวิร์ส",
+  "radioAddChorusAction": "+ เพิ่มฮุก",
+  "radioOnboardingPickTitle": "เลือกคลื่นก่อน",
+  "radioOnboardingSelectedTag": "เลือกแล้ว",
+  "radioOnboardingLoadStation": "โหลดคลื่น",
+  "radioTuningWriteSongAction": "ลองแต่งเพลง",
+  "radioTuningSkipAction": "ข้าม",
+  "radioThermalCooldownBlocked": "เครื่องร้อน · รอให้เย็นลง",
+  "radioThermalSwitchCached": "สลับไปคลื่นที่มีเพลงในเครื่อง"
 }

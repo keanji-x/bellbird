@@ -757,7 +757,9 @@ void main() {
         await tester.tap(
           find.byKey(const Key('radio_library_import_poster_btn')),
         );
-        await tester.pumpAndSettle();
+        for (var i = 0; i < 8; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
         expect(find.text('第二台'), findsOneWidget);
         await tester.tap(find.byKey(const Key('radio_import_save_only_btn')));
         for (var i = 0; i < 6; i++) {

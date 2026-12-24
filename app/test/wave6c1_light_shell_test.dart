@@ -237,11 +237,11 @@ void main() {
         _expectNoLegacyDarkColors(tester, 'radio_tune_sheet');
         expect(tester.takeException(), isNull);
 
-        // Open band directory -> edit active station -> verify sheet palette updates.
+        // Tap active station header directly inside unified radio_tune_sheet
+        // -> opens station editor -> verify sheet palette updates.
         await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('fm_band_edit_lofi_piano')));
-        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('fm_station_editor_sheet')), findsOneWidget);
         await tester.tap(find.byKey(const Key('fm_station_commit_btn')));
         await tester.pumpAndSettle();
         final updatedScaffold = tester.widget<BraunSheetScaffold>(
