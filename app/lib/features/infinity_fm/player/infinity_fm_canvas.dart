@@ -367,10 +367,21 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
               ),
             ),
           );
-        } else if (isRadioPlaying && _vs.bufferedNext) {
+        } else if (isRadioPlaying &&
+            (_vs.bufferedNext ||
+                (!_vs.prebuffering &&
+                    _vs.stagedReplayReady &&
+                    (_vs.upNextSource == 'favorite' ||
+                        _vs.upNextSource == 'cached')))) {
           final readyLabel = _vs.rollingContinuation
               ? s.radioRollingUpNextReadyTap(bufferedSecs)
               : s.radioUpNextReadyTap;
+          final sourceGlyph = switch (_vs.upNextSource) {
+            'favorite' => '♥',
+            'cached' => '↺',
+            'fresh' => '✦',
+            _ => null,
+          };
           statusWidget = Semantics(
             button: true,
             liveRegion: true,
@@ -399,19 +410,50 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                     ),
                     child: Center(
                       widthFactor: 1.0,
-                      child: Text(
-                        readyLabel,
-                        key: const Key('music_status_text'),
-                        textAlign: TextAlign.center,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: pal.accent.withValues(alpha: 0.94),
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 0.25,
-                        ),
-                      ),
+                      child: sourceGlyph == null
+                          ? Text(
+                              readyLabel,
+                              key: const Key('music_status_text'),
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: pal.accent.withValues(alpha: 0.94),
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.25,
+                              ),
+                            )
+                          : Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  sourceGlyph,
+                                  key: const Key('music_up_next_source_badge'),
+                                  style: TextStyle(
+                                    color: pal.accent.withValues(alpha: 0.85),
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    readyLabel,
+                                    key: const Key('music_status_text'),
+                                    textAlign: TextAlign.center,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: pal.accent.withValues(alpha: 0.94),
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      letterSpacing: 0.25,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                     ),
                   ),
                 ),
@@ -437,21 +479,59 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
               : (_vs.rollingContinuation
                     ? s.radioRollingActiveHint
                     : s.radioStatusPlayingPreparing);
+          final stagedGlyph = _vs.stagedReplayReady
+              ? switch (_vs.upNextSource) {
+                  'favorite' => '♥',
+                  'cached' => '↺',
+                  _ => null,
+                }
+              : null;
           statusWidget = Semantics(
             liveRegion: true,
-            child: Text(
-              label,
-              key: const Key('music_up_next_preparing_text'),
-              textAlign: TextAlign.center,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: pal.inkSecondary.withValues(alpha: 0.88),
-                fontSize: 12.5,
-                letterSpacing: 0.25,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
+            child: stagedGlyph == null
+                ? Text(
+                    label,
+                    key: const Key('music_up_next_preparing_text'),
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: pal.inkSecondary.withValues(alpha: 0.88),
+                      fontSize: 12.5,
+                      letterSpacing: 0.25,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  )
+                : Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        stagedGlyph,
+                        key: const Key('music_up_next_source_badge'),
+                        style: TextStyle(
+                          color: pal.accent.withValues(alpha: 0.85),
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          label,
+                          key: const Key('music_up_next_preparing_text'),
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: pal.inkSecondary.withValues(alpha: 0.88),
+                            fontSize: 12.5,
+                            letterSpacing: 0.25,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
           );
         } else {
           final text = _vs.rollingContinuation

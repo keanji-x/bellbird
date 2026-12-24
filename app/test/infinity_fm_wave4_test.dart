@@ -167,6 +167,32 @@ void main() {
       expect(find.byKey(const Key('music_rolling_extended_text')), findsOneWidget);
       expect(find.text('已无缝延展 5 段'), findsOneWidget);
 
+      // P2-3: Pure Replay ready (no bufferedNext / no prebuffering) shows ♥ / ↺ source badge.
+      await tester.pumpWidget(
+        _wrap(
+          locale: const Locale('zh'),
+          child: InfinityFmCanvas(
+            palette: MorandiPalette.slateMist,
+            viewState: InfinityFmViewState(
+              station: FmStation.defaultStations.first,
+              tune: const MusicTuneConfig(),
+              state: MusicPlaybackState.playing,
+              bufferedNext: false,
+              prebuffering: false,
+              stagedReplayReady: true,
+              upNextSource: 'cached',
+              positionMs: 8000,
+              durationMs: 29440,
+              seekableMs: 29440,
+            ),
+            onOpenTune: () {},
+            onFavorite: () {},
+          ),
+        ),
+      );
+      expect(find.byKey(const Key('music_up_next_source_badge')), findsOneWidget);
+      expect(find.text('↺'), findsOneWidget);
+
       // Single rolling segment hides extended badge.
       await tester.pumpWidget(
         _wrap(

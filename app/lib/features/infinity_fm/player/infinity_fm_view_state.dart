@@ -22,6 +22,8 @@ class InfinityFmViewState {
     this.waveformPeaks = const [],
     this.bufferedNext = false,
     this.bufferedMs = 0,
+    this.stagedReplayReady = false,
+    this.upNextSource,
     this.prebuffering = false,
     this.amplitude = 0.0,
     this.playingFavoriteId,
@@ -61,6 +63,8 @@ class InfinityFmViewState {
       waveformPeaks: controller.waveformPeaks,
       bufferedNext: controller.bufferedNext,
       bufferedMs: controller.bufferedMs,
+      stagedReplayReady: controller.stagedReplayReady,
+      upNextSource: controller.upNextSource,
       prebuffering: controller.prebuffering,
       amplitude: controller.amplitude,
       playingFavoriteId: controller.playingFavoriteId,
@@ -98,6 +102,8 @@ class InfinityFmViewState {
   final List<double> waveformPeaks;
   final bool bufferedNext;
   final int bufferedMs;
+  final bool stagedReplayReady;
+  final String? upNextSource;
   final bool prebuffering;
   final double amplitude;
   final String? playingFavoriteId;

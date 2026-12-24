@@ -85,6 +85,8 @@ enum PostApplyContinuationAction {
   thermalRecoverPrebuffer,
   thermalRecoverArmTimer,
   idleCrossfade,
+  idleReplayHandoff,
+  idleCriticalLocalFallback,
   idleWait,
   idleStartNew,
   lateWaitCrossfade,
@@ -99,6 +101,7 @@ PostApplyContinuationAction decidePostApplyContinuation({
   required bool continuousRadioActive,
   required bool isPlayingFavorite,
   required bool bufferedNext,
+  bool hasStagedReplay = false,
   required bool prebuffering,
   required bool isContinuingForCurrent,
   required MusicPlaybackState state,
@@ -131,10 +134,16 @@ PostApplyContinuationAction decidePostApplyContinuation({
           ? PostApplyContinuationAction.ignore
           : PostApplyContinuationAction.idleCrossfade;
     }
+    if (hasStagedReplay) {
+      return PostApplyContinuationAction.idleReplayHandoff;
+    }
+    if (!allowAutoPrebuffer) {
+      return PostApplyContinuationAction.idleCriticalLocalFallback;
+    }
     if (isContinuingForCurrent) {
       return PostApplyContinuationAction.ignore;
     }
-    return (prebuffering || !allowAutoPrebuffer)
+    return prebuffering
         ? PostApplyContinuationAction.idleWait
         : PostApplyContinuationAction.idleStartNew;
   }
@@ -209,14 +218,25 @@ PrebufferHydrationAction resolvePrebufferHydration({
   return PrebufferHydrationAction.none;
 }
 
-enum RestoredSessionKind { favorite, probe, continuous, none }
+enum RestoredSessionKind { cachedSingle, favorite, probe, continuous, none }
 
 RestoredSessionKind classifyRestoredSession({
   required String activeSegmentId,
   required String resolvedPresetId,
   required bool matchesSavedFavorite,
+  String activeTrackSource = '',
+  bool? activeContinuousRadio,
 }) {
-  if (resolvedPresetId == 'favorite' || matchesSavedFavorite) {
+  final isCachedSingle =
+      activeTrackSource == 'cached' && activeContinuousRadio == false;
+  if (isCachedSingle) {
+    return RestoredSessionKind.cachedSingle;
+  }
+  final isFavorite =
+      (activeTrackSource == 'favorite' && activeContinuousRadio == false) ||
+      (activeContinuousRadio != true &&
+          (resolvedPresetId == 'favorite' || matchesSavedFavorite));
+  if (isFavorite) {
     return RestoredSessionKind.favorite;
   }
   if (activeSegmentId.startsWith('probe_')) {

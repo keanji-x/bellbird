@@ -14,6 +14,7 @@ internal enum class TrackTransitionStyle {
     ALBUM_BREATHING_GAP,
     ROLLING_SHORT_SPLICE,
     MANUAL_SKIP_CROSSFADE,
+    HARMONIC_SOFT_BLEND,
 }
 
 internal fun resolveTrackTransitionStyle(
@@ -21,11 +22,13 @@ internal fun resolveTrackTransitionStyle(
     fromRollingSessionId: String,
     toHasRollingReference: Boolean,
     toRollingSessionId: String,
+    preferredStyle: TrackTransitionStyle? = null,
 ): TrackTransitionStyle = when {
     manualSkip -> TrackTransitionStyle.MANUAL_SKIP_CROSSFADE
     toHasRollingReference &&
         fromRollingSessionId.isNotEmpty() &&
         fromRollingSessionId == toRollingSessionId -> TrackTransitionStyle.ROLLING_SHORT_SPLICE
+    preferredStyle == TrackTransitionStyle.HARMONIC_SOFT_BLEND -> TrackTransitionStyle.HARMONIC_SOFT_BLEND
     else -> TrackTransitionStyle.ALBUM_BREATHING_GAP
 }
 
@@ -173,6 +176,7 @@ private fun executeTrackTransition(
     headFadeFrames: Int,
     rollingSpliceFrames: Int,
     manualSkipFadeFrames: Int,
+    harmonicSoftBlendFrames: Int = StereoCrossfadeMixer.HARMONIC_SOFT_BLEND_FRAMES,
     isCurrent: () -> Boolean,
     awaitIfPaused: () -> Unit,
     isSeekInterrupted: () -> Boolean,
@@ -376,6 +380,67 @@ private fun executeTrackTransition(
                         ChunkWriteStatus.SKIP_INTERRUPTED,
                         ChunkWriteStatus.COMPLETED,
                         -> {
+                            onRawRollingChunk(headB, 0, blended.size)
+                            return TransitionResult(blended.size, false, false, style, overlapBytes = blended.size)
+                        }
+                    }
+                }
+            }
+            return TransitionResult(0, false, false, style)
+        }
+        TrackTransitionStyle.HARMONIC_SOFT_BLEND -> {
+            val maxBlendBytes = harmonicSoftBlendFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
+            val blendLen = minOf(safeTailLen, safeCandLen, maxBlendBytes)
+            val prefixLen = safeTailLen - blendLen
+            if (prefixLen > 0) {
+                when (writeTransitionDataStatus(
+                    tailA,
+                    0,
+                    prefixLen,
+                    stepBytes,
+                    isCurrent,
+                    awaitIfPaused,
+                    isSeekInterrupted,
+                    isSkipInterrupted,
+                    writeRawChunk,
+                    onChunkWritten = { _, written -> onTailProgress(written) },
+                )) {
+                    ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                    ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                    ChunkWriteStatus.SEEK_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, seekInterrupted = true)
+                    ChunkWriteStatus.SKIP_INTERRUPTED ->
+                        return TransitionResult(0, false, false, style, skipInterrupted = true)
+                    ChunkWriteStatus.COMPLETED -> Unit
+                }
+            }
+            if (blendLen > 0) {
+                val srcTail = tailA.copyOfRange(prefixLen, safeTailLen)
+                val headB = candidatePcm.copyOfRange(0, blendLen)
+                val blended = StereoCrossfadeMixer.crossfadeBytes(srcTail, headB, maxFrames = harmonicSoftBlendFrames)
+                if (blended.isNotEmpty()) {
+                    when (writeTransitionDataStatus(
+                        blended,
+                        0,
+                        blended.size,
+                        stepBytes,
+                        isCurrent,
+                        awaitIfPaused,
+                        isSeekInterrupted,
+                        isSkipInterrupted,
+                        writeTransitionChunk,
+                        onChunkWritten = { off, written ->
+                            onRawRollingChunk(srcTail, off, written)
+                            onTailProgress(written)
+                        },
+                    )) {
+                        ChunkWriteStatus.FAILED -> return TransitionResult(0, true, false, style)
+                        ChunkWriteStatus.ABORTED -> return TransitionResult(0, false, true, style)
+                        ChunkWriteStatus.SEEK_INTERRUPTED ->
+                            return TransitionResult(0, false, false, style, seekInterrupted = true)
+                        ChunkWriteStatus.SKIP_INTERRUPTED ->
+                            return TransitionResult(0, false, false, style, skipInterrupted = true)
+                        ChunkWriteStatus.COMPLETED -> {
                             onRawRollingChunk(headB, 0, blended.size)
                             return TransitionResult(blended.size, false, false, style, overlapBytes = blended.size)
                         }
@@ -798,6 +863,7 @@ internal fun runStreamingSegmentLoop(
     consumeCrossfadeTrigger: (() -> CrossfadeTrigger)? = null,
     takeBufferedNext: () -> BufferedMusicSegment?,
     takeStreamingHandoff: () -> StreamProducerHandle? = { null },
+    takeStagedReplay: () -> BufferedMusicSegment? = { null },
     restoreBufferedNext: (BufferedMusicSegment) -> Unit = {},
     restoreStreamingHandoff: (StreamProducerHandle) -> Unit = {},
     writeChunk: (data: ByteArray, offset: Int, len: Int) -> Int,
@@ -883,6 +949,7 @@ internal fun runStreamingSegmentLoop(
             fromRollingSessionId = seg.rollingSessionId,
             toHasRollingReference = candidate.hasRollingReference,
             toRollingSessionId = candidate.rollingSessionId,
+            preferredStyle = candidate.preferredTransitionStyle,
         )
         val res = executeTrackTransition(
             style = style,
@@ -942,6 +1009,7 @@ internal fun runStreamingSegmentLoop(
             StereoCrossfadeMixer.FRAME_BYTES
         val headBytes: ByteArray = when (style) {
             TrackTransitionStyle.ALBUM_BREATHING_GAP -> ByteArray(0)
+            TrackTransitionStyle.HARMONIC_SOFT_BLEND -> ByteArray(0)
             TrackTransitionStyle.ROLLING_SHORT_SPLICE -> {
                 val maxBlend = rollingSpliceFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
                 val headRes = readStreamingHeadBytes(
@@ -1056,6 +1124,12 @@ internal fun runStreamingSegmentLoop(
             val promoted = takeStreamingHandoff()
             if (promoted != null) {
                 val out = performStreamingTransition(promoted, isManual)
+                if (out != null) return out
+                continue
+            }
+            val staged = takeStagedReplay()
+            if (staged != null) {
+                val out = performTransition(staged, isManual)
                 if (out != null) return out
                 continue
             }
@@ -1175,6 +1249,12 @@ internal fun runStreamingSegmentLoop(
                 if (out != null) return out
                 continue
             }
+            val staged = takeStagedReplay()
+            if (staged != null) {
+                val out = performTransition(staged, manualSkip = false)
+                if (out != null) return out
+                continue
+            }
             if (tailLen > 0) {
                 if (!flushTailFront(alignedStep)) {
                     return StreamingLoopOutcome(null, 0, true, null)
@@ -1258,6 +1338,7 @@ internal fun runBufferedSegmentLoop(
                     fromRollingSessionId = activeSeg.rollingSessionId,
                     toHasRollingReference = candidate.hasRollingReference,
                     toRollingSessionId = candidate.rollingSessionId,
+                    preferredStyle = candidate.preferredTransitionStyle,
                 )
                 val remainLen = (pcm.size - offset).coerceAtLeast(0)
                 val sliceLen = if (isManual) {
@@ -1327,6 +1408,7 @@ internal fun runBufferedSegmentLoop(
                     StereoCrossfadeMixer.FRAME_BYTES
                 val headBytes: ByteArray = when (style) {
                     TrackTransitionStyle.ALBUM_BREATHING_GAP -> ByteArray(0)
+                    TrackTransitionStyle.HARMONIC_SOFT_BLEND -> ByteArray(0)
                     TrackTransitionStyle.ROLLING_SHORT_SPLICE -> {
                         val maxBlend = rollingSpliceFrames.coerceAtLeast(0) * StereoCrossfadeMixer.FRAME_BYTES
                         val headRes = readStreamingHeadBytes(
@@ -1449,6 +1531,7 @@ internal fun resolveStreamingLoopExit(
     pauseSignal: PauseCrossfadeSignal,
     takeBufferedNext: () -> BufferedMusicSegment?,
     takeStreamingHandoff: () -> StreamProducerHandle? = { null },
+    takeStagedReplay: () -> BufferedMusicSegment? = { null },
     tryEagerPromoteToBuffering: () -> StreamProducerHandle? = { null },
     onMarkExiting: () -> Unit = {},
     onEmitIdle: () -> Unit,
@@ -1476,6 +1559,10 @@ internal fun resolveStreamingLoopExit(
         return@synchronized StreamingExitAction.HandOffToStreaming(promoted)
     }
     if (allowNaturalHandoff) {
+        val staged = takeStagedReplay()
+        if (staged != null) {
+            return@synchronized StreamingExitAction.HandOffToBuffered(staged)
+        }
         val eager = tryEagerPromoteToBuffering()
         if (eager != null) {
             return@synchronized StreamingExitAction.PromotedToBuffering(eager)

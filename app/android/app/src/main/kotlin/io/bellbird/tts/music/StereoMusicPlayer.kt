@@ -570,6 +570,8 @@ internal class StereoMusicPlayer(
         val bpm: Int?,
         val caption: String,
         val lyricId: String?,
+        val isVocal: Boolean = false,
+        val keyscale: String = "",
     )
 
     private fun parseMetaFromRequest(
@@ -581,6 +583,8 @@ internal class StereoMusicPlayer(
     ): TrackMetaSnapshot {
         val obj = runCatching { io.bellbird.tts.speech.VoicePreferences.parseJsonObject(requestJson) }.getOrNull()
         val caption = (obj?.get("caption") as? String).orEmpty().take(512)
+        val lyrics = (obj?.get("lyrics") as? String).orEmpty().trim()
+        val keyscale = (obj?.get("keyscale") as? String).orEmpty().trim().take(32)
         val bpm = when (val raw = obj?.get("bpm")) {
             is Number -> raw.toInt()
             is String -> raw.toIntOrNull()
@@ -594,6 +598,8 @@ internal class StereoMusicPlayer(
             bpm = bpm,
             caption = caption,
             lyricId = lyricId,
+            isVocal = lyrics.isNotEmpty(),
+            keyscale = keyscale,
         )
     }
 
@@ -602,9 +608,15 @@ internal class StereoMusicPlayer(
         pcm: ByteArray,
         meta: TrackMetaSnapshot,
         positionMs: Long = 0L,
+        playedMs: Long = -1L,
         updateCursor: Boolean = true,
     ) {
-        if (segmentId.isBlank() || !MusicSessionCache.isSafeId(segmentId)) return
+        if (segmentId.isBlank() ||
+            !MusicSessionCache.isSafeId(segmentId) ||
+            MusicSessionCache.isProbeSegmentId(segmentId)
+        ) {
+            return
+        }
         if (pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return
         val copy = pcm.copyOf()
         runCatching {
@@ -619,7 +631,10 @@ internal class StereoMusicPlayer(
                         caption = meta.caption,
                         id = segmentId,
                         lyricId = meta.lyricId,
+                        isVocal = meta.isVocal,
+                        keyscale = meta.keyscale,
                         positionMs = positionMs,
+                        playedMs = playedMs,
                         updateCursor = updateCursor,
                     )
                 }
@@ -973,6 +988,7 @@ internal class StereoMusicPlayer(
             prebufferNpuHandoff.wakeAll()
             cancelAllHandlesLocked()
             slotCoord.clearPrebufferLocked()
+            slotCoord.clearStagedReplayLocked()
             slotCoord.bufferingPaused = false
             slotCoord.promotedBuffering = false
             slotCoord.launchingBufferedNext = false
@@ -988,6 +1004,10 @@ internal class StereoMusicPlayer(
             slotCoord.activeSegmentId = segmentId
             slotCoord.activePresetId = presetId
             slotCoord.activeSeed = seed
+            slotCoord.markActiveTrackMetaLocked(
+                source = "fresh",
+                continuousRadio = !MusicSessionCache.isProbeSegmentId(segmentId),
+            )
             slotCoord.lastError = null
             slotCoord.beginRollingOrResetLocked(rollingSessionId)
             slotCoord.state = "generating"
@@ -1090,39 +1110,18 @@ internal class StereoMusicPlayer(
                     ) { !isProducerCurrent() }
                 },
                 onEof = {
-                    var completedSnapshot: Triple<String, ByteArray, TrackMetaSnapshot>? = null
-                    var completedCursor = StreamEofCacheCursor(positionMs = 0L, updateCursor = false)
                     val updateDur = synchronized(stateLock) {
                         if (isProducerCurrent()) {
                             slotCoord.durationMs = streamingSeg.exactDurationMs
                             slotCoord.renderComplete = true
                             refreshPeaksLocked(myPlayGen, streamingSeg.segmentId)
-                            val snapMeta = segmentMetaById[streamingSeg.segmentId]
-                            if (snapMeta != null) {
-                                val snapBytes = activeSeekBuffer.snapshotBytesForSegment(streamingSeg.segmentId)
-                                if (snapBytes.size >= StereoCrossfadeMixer.FRAME_BYTES) {
-                                    completedSnapshot = Triple(streamingSeg.segmentId, snapBytes, snapMeta)
-                                    completedCursor = resolveStreamEofCacheCursor(
-                                        activeSegmentId = slotCoord.activeSegmentId,
-                                        streamSegmentId = streamingSeg.segmentId,
-                                        currentPositionMs = slotCoord.positionMs,
-                                    )
-                                }
-                            }
                             true
                         } else {
                             false
                         }
                     }
-                    completedSnapshot?.let { (id, pcm, m) ->
-                        recordActiveTrackToCacheAsync(
-                            id,
-                            pcm,
-                            m,
-                            positionMs = completedCursor.positionMs,
-                            updateCursor = completedCursor.updateCursor,
-                        )
-                    }
+                    // Archiving happens solely in playTrackLoop exit using actual written audio
+                    // frames + complete-generation gate (never on render EOF alone).
                     if (updateDur) pushState(expectedPlaybackGen = myPlayGen)
                 },
                 onError = { code ->
@@ -1657,6 +1656,9 @@ internal class StereoMusicPlayer(
                                         hasRollingReference = hasRollingRef,
                                         rollingSessionId = rollingSessionId,
                                     )
+                                    // Fresh won the race: release any redundant staged replay copy
+                                    // while preserving any unpublished Replay handoff identity.
+                                    slotCoord.clearStagedReplayLocked(clearHandoff = false)
                                     committedBuffered = true
                                 } else {
                                     emptyBuffered = true
@@ -1667,14 +1669,9 @@ internal class StereoMusicPlayer(
                             handle.segment.cancel()
                         }
                     }
-                    promotedCompletedSnap?.let { (id, pcm, m) ->
-                        recordActiveTrackToCacheAsync(
-                            id,
-                            pcm,
-                            m,
-                            positionMs = promotedCompletedCursor.positionMs,
-                            updateCursor = promotedCompletedCursor.updateCursor,
-                        )
+                    promotedCompletedSnap?.let { _ ->
+                        // Promoted streams archive solely on playTrackLoop exit using actual
+                        // AudioTrack-written frames + complete-generation gate.
                     }
                     when {
                         launchPromotedOnEof -> launchEagerPromotedForeground(handle, stopPoller = {})
@@ -1797,6 +1794,7 @@ internal class StereoMusicPlayer(
             warmupCoord.cancelActive()
             cancelAllHandlesLocked()
             slotCoord.clearPrebufferLocked()
+            slotCoord.clearStagedReplayLocked()
             slotCoord.bufferingPaused = false
             slotCoord.promotedBuffering = false
             slotCoord.launchingBufferedNext = false
@@ -1872,11 +1870,8 @@ internal class StereoMusicPlayer(
 
     fun getSessionHistory(): Map<String, Any?> = sessionCache.loadHistory().toMap()
 
-    fun loadCachedTrackPcm(id: String): Pair<CachedTrackMeta, ByteArray>? {
-        val meta = sessionCache.trackMeta(id) ?: return null
-        val pcm = sessionCache.loadTrackPcm(id) ?: return null
-        return meta to pcm
-    }
+    fun loadCachedTrackPcm(id: String): Pair<CachedTrackMeta, ByteArray>? =
+        sessionCache.loadTrackPcmBounded(id, MusicSessionCache.MAX_STAGED_WAV_BYTES)
 
     fun touchCachedTrack(id: String) {
         if (id.isNotBlank()) {
@@ -1886,6 +1881,94 @@ internal class StereoMusicPlayer(
 
     fun promoteCachedToFavorite(id: String): MusicFavoriteMeta? =
         sessionCache.promoteToFavorite(id, favorites)
+
+    /**
+     * Stages a local favorite or cached track into the independent [DualSlotPlaybackCoordinator.stagedReplayNext]
+     * slot on `cacheExecutor` (outside `stateLock`). Validates `isSafeId`, non-symlink,
+     * RIFF/WAVE header, 4-byte alignment, and `<= 24 MiB` before committing under `stateLock`
+     * with `stageGen`, `playGen`, `activePresetId`, `!destroyed`, and `!explicitlyStopped` guards.
+     */
+    fun stageLocalNext(
+        id: String,
+        source: String,
+        presetId: String,
+        transitionStyleWire: String = "ALBUM_BREATHING_GAP",
+    ): Boolean {
+        val cleanId = id.trim()
+        val cleanSource = source.trim().lowercase()
+        if (!MusicSessionCache.isSafeId(cleanId)) return false
+        if (cleanSource != "favorite" && cleanSource != "cached") return false
+        val style = when (transitionStyleWire.trim().uppercase()) {
+            "HARMONIC_SOFT_BLEND" -> TrackTransitionStyle.HARMONIC_SOFT_BLEND
+            else -> TrackTransitionStyle.ALBUM_BREATHING_GAP
+        }
+        val reservation = synchronized(stateLock) {
+            slotCoord.beginStageLocalNextLocked(expectedPresetId = presetId)
+        } ?: return false
+        return submitSafe(cacheExecutor) {
+            val loaded: Pair<Long, ByteArray>? = if (cleanSource == "favorite") {
+                val meta = favorites.listFavorites().firstOrNull { it.id == cleanId }
+                val pcm = if (meta != null) {
+                    favorites.loadFavoritePcmBounded(cleanId, MusicSessionCache.MAX_STAGED_WAV_BYTES)
+                } else {
+                    null
+                }
+                if (meta != null && pcm != null) meta.seed to pcm else null
+            } else {
+                sessionCache.loadTrackPcmBounded(cleanId, MusicSessionCache.MAX_STAGED_WAV_BYTES)
+                    ?.let { (meta, pcm) -> meta.seed to pcm }
+            }
+            if (loaded == null) {
+                val failed = synchronized(stateLock) {
+                    slotCoord.failStageLocalNextLocked(reservation, failedSegmentId = cleanId)
+                }
+                if (failed) {
+                    pushState(expectedPlaybackGen = reservation.playGen)
+                }
+                return@submitSafe
+            }
+            val (seed, pcm) = loaded
+            val seg = BufferedMusicSegment(
+                segmentId = cleanId,
+                presetId = reservation.presetId,
+                seed = seed,
+                pcm = pcm,
+                sourceKind = cleanSource,
+                preferredTransitionStyle = style,
+            )
+            val committed = synchronized(stateLock) {
+                slotCoord.commitStagedReplayLocked(
+                    reservation = reservation,
+                    segment = seg,
+                    source = cleanSource,
+                    transitionStyle = style,
+                )
+            }
+            if (committed) {
+                pushState(expectedPlaybackGen = reservation.playGen)
+            }
+        }
+    }
+
+    /** Records discrete listening feedback (`complete`, `replay`, `early_skip`) asynchronously on `cacheExecutor`. */
+    fun recordTrackFeedback(id: String, source: String, event: String): Boolean {
+        val cleanId = id.trim()
+        val cleanEvent = event.trim().lowercase()
+        if (!MusicSessionCache.isSafeId(cleanId)) return false
+        if (cleanEvent != "complete" && cleanEvent != "replay" && cleanEvent != "early_skip") return false
+        val cleanSource = source.trim().lowercase()
+        return submitSafe(cacheExecutor) {
+            when (cleanSource) {
+                "favorite" -> favorites.recordFeedback(cleanId, cleanEvent)
+                "cached" -> sessionCache.recordFeedback(cleanId, cleanEvent)
+                else -> {
+                    if (!sessionCache.recordFeedback(cleanId, cleanEvent)) {
+                        favorites.recordFeedback(cleanId, cleanEvent)
+                    }
+                }
+            }
+        }
+    }
 
     /** Acquires a ref-counted hot-reload drain/reload barrier (pair with [endReloadDrain] in `finally`). */
     fun beginReloadDrain() {
@@ -1931,6 +2014,16 @@ internal class StereoMusicPlayer(
         seconds: Int = 30,
         lyricId: String? = null,
     ): MusicFavoriteMeta? {
+        val activeCachedId = synchronized(stateLock) {
+            if (slotCoord.activeTrackSource == "cached" && slotCoord.activeSegmentId.isNotBlank()) {
+                slotCoord.activeSegmentId
+            } else {
+                null
+            }
+        }
+        if (activeCachedId != null) {
+            return sessionCache.promoteToFavorite(activeCachedId, favorites, titleOverride = title)
+        }
         val pcm = rolling.snapshotLastSeconds(seconds)
         if (pcm.isEmpty()) return null
         return runCatching {
@@ -1957,6 +2050,7 @@ internal class StereoMusicPlayer(
         warmupCoord.cancelActive()
         cancelAllHandlesLocked()
         slotCoord.clearPrebufferLocked()
+        slotCoord.clearStagedReplayLocked()
         slotCoord.bufferingPaused = false
         slotCoord.promotedBuffering = false
         slotCoord.npuReleased = false
@@ -1978,14 +2072,13 @@ internal class StereoMusicPlayer(
         myPlayGen
     }
 
-    fun loadFavoritePcm(id: String): ByteArray? {
-        val wav = favorites.favoriteFile(id) ?: return null
-        val bytes = runCatching { wav.readBytes() }.getOrNull() ?: return null
-        if (bytes.size <= StereoWavWriter.HEADER_BYTES) return null
-        val pcmLen = ((bytes.size - StereoWavWriter.HEADER_BYTES) / StereoCrossfadeMixer.FRAME_BYTES) *
-            StereoCrossfadeMixer.FRAME_BYTES
-        if (pcmLen <= 0) return null
-        return bytes.copyOfRange(StereoWavWriter.HEADER_BYTES, StereoWavWriter.HEADER_BYTES + pcmLen)
+    fun loadFavoritePcm(id: String): ByteArray? =
+        favorites.loadFavoritePcmBounded(id, MusicSessionCache.MAX_STAGED_WAV_BYTES)
+
+    fun loadFavoriteMetaAndPcm(id: String): Pair<MusicFavoriteMeta, ByteArray>? {
+        val meta = favorites.listFavorites().firstOrNull { it.id == id } ?: return null
+        val pcm = favorites.loadFavoritePcmBounded(id, MusicSessionCache.MAX_STAGED_WAV_BYTES) ?: return null
+        return meta to pcm
     }
 
     /** Commit a pre-loaded favorite or cached PCM clip only if [reservedGen] is still active. */
@@ -1996,11 +2089,20 @@ internal class StereoMusicPlayer(
         presetId: String = "favorite",
         seed: Long = 0L,
         startPositionMs: Long = 0L,
+        sourceKind: String = "favorite",
+        continuousRadio: Boolean = false,
     ): Boolean {
         if (reservedGen <= 0L || pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return false
         val alignedLen = (pcm.size / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
         val alignedPcm = if (alignedLen == pcm.size) pcm else pcm.copyOf(alignedLen)
-        val seg = BufferedMusicSegment(segmentId = segmentId, presetId = presetId, seed = seed, pcm = alignedPcm)
+        val seg = BufferedMusicSegment(
+            segmentId = segmentId,
+            presetId = presetId,
+            seed = seed,
+            pcm = alignedPcm,
+            sourceKind = sourceKind,
+            continuousRadio = continuousRadio,
+        )
         val maxOffset = (alignedLen - StereoCrossfadeMixer.FRAME_BYTES).coerceAtLeast(0)
         val rawOffset = (startPositionMs.coerceAtLeast(0L) *
             StereoCrossfadeMixer.SAMPLE_RATE.toLong() *
@@ -2013,6 +2115,8 @@ internal class StereoMusicPlayer(
                 false
             } else {
                 slotCoord.explicitlyStopped = false
+                slotCoord.activeTrackSource = sourceKind
+                slotCoord.activeContinuousRadio = continuousRadio
                 resetSeekBufferLocked(reservedGen, segmentId, alignedPcm)
                 slotCoord.positionMs = bytesToDurationMs(alignedOffset.toLong())
                 submitIfNotDestroyed(destroyed, playExecutor) {
@@ -2022,11 +2126,25 @@ internal class StereoMusicPlayer(
         }
     }
 
-    fun playFavorite(id: String): Boolean {
+    fun playFavorite(
+        id: String,
+        presetId: String? = null,
+        continuousRadio: Boolean = false,
+    ): Boolean {
         val reservedGen = reservePlaybackGeneration()
         if (reservedGen <= 0L) return false
-        val pcm = loadFavoritePcm(id) ?: return false
-        return playPcmForGeneration(reservedGen, id, pcm)
+        val loaded = loadFavoriteMetaAndPcm(id) ?: return false
+        val resolvedPreset = presetId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: loaded.first.presetId.ifBlank { "favorite" }
+        return playPcmForGeneration(
+            reservedGen = reservedGen,
+            segmentId = id,
+            pcm = loaded.second,
+            presetId = resolvedPreset,
+            seed = loaded.first.seed,
+            sourceKind = "favorite",
+            continuousRadio = continuousRadio,
+        )
     }
 
     fun destroy() {
@@ -2045,6 +2163,7 @@ internal class StereoMusicPlayer(
             warmupCoord.clearWarmed()
             cancelAllHandlesLocked()
             slotCoord.clearPrebufferLocked()
+            slotCoord.clearStagedReplayLocked()
             slotCoord.bufferingPaused = false
             slotCoord.promotedBuffering = false
             rolling.clear()
@@ -2713,6 +2832,10 @@ internal class StereoMusicPlayer(
         startTrackInitially: Boolean,
     ) {
         val stepBytes = StereoCrossfadeMixer.SAMPLE_RATE / 50 * StereoCrossfadeMixer.FRAME_BYTES // 20 ms
+        val loopCrossfadeBytes = maxOf(
+            StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+            StereoCrossfadeMixer.HARMONIC_SOFT_BLEND_BYTES,
+        )
         var writeFailed = false
         var current: ActivePlayItem? = initialItem
         var needInitialPlay = startTrackInitially
@@ -2752,9 +2875,15 @@ internal class StereoMusicPlayer(
                                 slotCoord.launchingBufferedNext = false
                                 slotCoord.promotedBuffering = false
                                 slotCoord.npuReleased = handle.npuReleased
+                                val isSameActiveTrack = slotCoord.activeSegmentId == streaming.segmentId
                                 slotCoord.activeSegmentId = streaming.segmentId
                                 slotCoord.activePresetId = streaming.presetId
                                 slotCoord.activeSeed = streaming.seed
+                                slotCoord.markActiveTrackMetaLocked(
+                                    source = "fresh",
+                                    continuousRadio = true,
+                                    incrementInstance = !isSameActiveTrack,
+                                )
                                 slotCoord.durationMs = streaming.exactDurationMs
                                 slotCoord.positionMs = bytesToDurationMs(item.initialPlayedBytes)
                                 slotCoord.state = nextState
@@ -2770,6 +2899,7 @@ internal class StereoMusicPlayer(
                         }
                         return
                     }
+                    var maxStreamPlayedMs = bytesToDurationMs(item.initialPlayedBytes)
                     pushState(expectedPlaybackGen = myPlayGen)
                     BellbirdPerfLog.emit {
                         "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=start role=fg${segField(streaming.segmentId)} gap_ms=-1 buf_ms=${streaming.appendedDurationMs}"
@@ -2791,23 +2921,73 @@ internal class StereoMusicPlayer(
                         totalFadeFrames = StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
                         initialCursor = if (item.applyHeadFadeIn) 0 else StereoCrossfadeMixer.ALBUM_HEAD_FADE_FRAMES,
                     )
+                    var actualStreamListenedBytes = 0L
+                    var streamingArchived = false
+                    fun tryArchiveStreamingFresh(actualListenedMs: Long) {
+                        if (streamingArchived ||
+                            !streaming.isEof() ||
+                            streaming.isCancelled() ||
+                            streaming.isError() ||
+                            MusicSessionCache.isProbeSegmentId(streaming.segmentId) ||
+                            !genGuard.isPlaybackCurrent(myPlayGen)
+                        ) {
+                            return
+                        }
+                        if (!MusicSessionCache.meetsCacheListenGate(
+                                playedMs = actualListenedMs,
+                                durationMs = streaming.exactDurationMs,
+                                minDurationMs = MusicSessionCache.MIN_CACHED_DURATION_MS,
+                            )
+                        ) {
+                            return
+                        }
+                        var snap: Triple<String, ByteArray, TrackMetaSnapshot>? = null
+                        synchronized(stateLock) {
+                            val meta = segmentMetaById.remove(streaming.segmentId)
+                            if (meta != null && activeSeekBuffer.activeSegmentId() == streaming.segmentId) {
+                                val bytes = activeSeekBuffer.snapshotBytesForSegment(streaming.segmentId)
+                                if (bytes.size >= StereoCrossfadeMixer.FRAME_BYTES) {
+                                    snap = Triple(streaming.segmentId, bytes, meta)
+                                }
+                            }
+                        }
+                        snap?.let { (id, pcm, m) ->
+                            streamingArchived = true
+                            recordActiveTrackToCacheAsync(
+                                segmentId = id,
+                                pcm = pcm,
+                                meta = m,
+                                positionMs = actualListenedMs,
+                                playedMs = actualListenedMs,
+                                updateCursor = true,
+                            )
+                        }
+                    }
                     val writeTransitionChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
+                        val w = writeChunkExact(track, data, off, len, myPlayGen, recordInRolling = false)
+                        if (w > 0) actualStreamListenedBytes += w.toLong()
+                        w
+                    }
+                    // Head fade-in writes are counted once by writeStreamingChunk below (no double counting).
+                    val writeHeadFadeChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
                         writeChunkExact(track, data, off, len, myPlayGen, recordInRolling = false)
                     }
                     val writeStreamingChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
-                        headFadeIn.write(
+                        val w = headFadeIn.write(
                             data = data,
                             off = off,
                             len = len,
-                            writeFaded = writeTransitionChunk,
+                            writeFaded = writeHeadFadeChunk,
                             writeRaw = { d, o, l -> writeChunkExact(track, d, o, l, myPlayGen) },
                             onRawWrittenForFaded = recordRawInRolling,
                         )
+                        if (w > 0) actualStreamListenedBytes += w.toLong()
+                        w
                     }
                     val outcome = runStreamingSegmentLoop(
                         seg = streaming,
                         stepBytes = stepBytes,
-                        crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+                        crossfadeBytes = loopCrossfadeBytes,
                         initialPlayedBytes = item.initialPlayedBytes,
                         isCurrent = { genGuard.isPlaybackCurrent(myPlayGen) },
                         awaitIfPaused = {
@@ -2855,13 +3035,23 @@ internal class StereoMusicPlayer(
                                 )
                             }
                         },
+                        takeStagedReplay = {
+                            synchronized(stateLock) {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    return@synchronized null
+                                }
+                                slotCoord.popStagedReplayForEofGapFillLocked()
+                            }
+                        },
                         restoreBufferedNext = { candidate ->
                             synchronized(stateLock) {
                                 if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
                                     return@synchronized
                                 }
                                 slotCoord.transitionInProgress = false
-                                if (slotCoord.bufferedNext == null) {
+                                if (candidate.isLocalReplay) {
+                                    slotCoord.restoreStagedReplayLocked(candidate)
+                                } else if (slotCoord.bufferedNext == null) {
                                     slotCoord.bufferedNext = candidate
                                 }
                             }
@@ -2881,6 +3071,7 @@ internal class StereoMusicPlayer(
                         writeTransitionChunk = writeTransitionChunk,
                         onRawRollingChunk = recordRawInRolling,
                         onProgress = { posMs, durMs ->
+                            if (posMs > maxStreamPlayedMs) maxStreamPlayedMs = posMs
                             val updated = synchronized(stateLock) {
                                 if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
                                     slotCoord.positionMs = posMs
@@ -2909,6 +3100,7 @@ internal class StereoMusicPlayer(
                                     lastCursorPersistMs = now
                                     persistCursorAsync(streaming.segmentId, posMs)
                                 }
+                                tryArchiveStreamingFresh(bytesToDurationMs(actualStreamListenedBytes))
                                 if (now - lastEmitMs >= 120L) {
                                     lastEmitMs = now
                                     pushState(expectedPlaybackGen = myPlayGen)
@@ -2918,6 +3110,11 @@ internal class StereoMusicPlayer(
                         onStartCrossfade = { startCrossfadeIfAllowed(track, myPlayGen) },
                     )
                     writeFailed = outcome.writeFailed
+                    // Archive Fresh streaming segment ONLY once (in-flight or on exit)
+                    // strictly when generation completed cleanly and real written frames >= gate.
+                    if (!writeFailed) {
+                        tryArchiveStreamingFresh(bytesToDurationMs(actualStreamListenedBytes))
+                    }
                     if (!writeFailed && outcome.completedNaturally) {
                         BellbirdPerfLog.emit {
                             "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=eof role=fg${segField(streaming.segmentId)} gap_ms=-1 buf_ms=${streaming.appendedDurationMs}"
@@ -3001,6 +3198,13 @@ internal class StereoMusicPlayer(
                                     )
                                 }
                             },
+                            takeStagedReplay = {
+                                if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
+                                    null
+                                } else {
+                                    slotCoord.popStagedReplayForEofGapFillLocked()
+                                }
+                            },
                             tryEagerPromoteToBuffering = {
                                 if (destroyed.get() || !genGuard.isPlaybackCurrent(myPlayGen)) {
                                     null
@@ -3069,7 +3273,7 @@ internal class StereoMusicPlayer(
                             false
                         } else {
                             resetSeekBufferLocked(myPlayGen, activeSeg.segmentId, activeSeg.pcm)
-                            if (item.isPrebuffered) {
+                            if (item.isPrebuffered && activeSeg.sourceKind == "fresh") {
                                 prebufMetaToCache = segmentMetaById[activeSeg.segmentId]
                             }
                             attachTrackItemLocked(track, myPlayGen, shouldStartTrack) { nextState ->
@@ -3089,10 +3293,14 @@ internal class StereoMusicPlayer(
                                 }
                                 slotCoord.launchingBufferedNext = false
                                 slotCoord.promotedBuffering = false
-                                slotCoord.npuReleased = item.isPrebuffered
+                                slotCoord.npuReleased = item.isPrebuffered || activeSeg.isLocalReplay
                                 slotCoord.activeSegmentId = activeSeg.segmentId
                                 slotCoord.activePresetId = activeSeg.presetId
                                 slotCoord.activeSeed = activeSeg.seed
+                                slotCoord.markActiveTrackMetaLocked(
+                                    source = activeSeg.sourceKind,
+                                    continuousRadio = activeSeg.continuousRadio,
+                                )
                                 slotCoord.durationMs = activeSeg.durationMs
                                 slotCoord.positionMs = bytesToDurationMs(item.offset.toLong())
                                 slotCoord.state = nextState
@@ -3101,14 +3309,39 @@ internal class StereoMusicPlayer(
                         }
                     }
                     if (!stillCurrent) return
-                    prebufMetaToCache?.let { m ->
-                        recordActiveTrackToCacheAsync(
-                            activeSeg.segmentId,
-                            activeSeg.pcm,
-                            m,
-                            positionMs = bytesToDurationMs(item.offset.toLong()),
-                            updateCursor = true,
-                        )
+                    var maxPlayedMs = bytesToDurationMs(item.offset.toLong())
+                    var actualBufferedListenedBytes = 0L
+                    var bufferedArchived = false
+                    fun tryArchiveBufferedFresh(actualListenedMs: Long, cursorPosMs: Long) {
+                        if (bufferedArchived ||
+                            activeSeg.sourceKind != "fresh" ||
+                            MusicSessionCache.isProbeSegmentId(activeSeg.segmentId) ||
+                            !genGuard.isPlaybackCurrent(myPlayGen)
+                        ) {
+                            return
+                        }
+                        if (!MusicSessionCache.meetsCacheListenGate(
+                                playedMs = actualListenedMs,
+                                durationMs = activeSeg.durationMs,
+                                minDurationMs = MusicSessionCache.MIN_CACHED_DURATION_MS,
+                            )
+                        ) {
+                            return
+                        }
+                        val metaToArchive = synchronized(stateLock) {
+                            if (prebufMetaToCache != null) segmentMetaById.remove(activeSeg.segmentId) else null
+                        }
+                        metaToArchive?.let { m ->
+                            bufferedArchived = true
+                            recordActiveTrackToCacheAsync(
+                                activeSeg.segmentId,
+                                activeSeg.pcm,
+                                m,
+                                positionMs = cursorPosMs,
+                                playedMs = actualListenedMs,
+                                updateCursor = true,
+                            )
+                        }
                     }
                     pushState(expectedPlaybackGen = myPlayGen)
                     BellbirdPerfLog.emit {
@@ -3124,13 +3357,15 @@ internal class StereoMusicPlayer(
                         }
                     }
                     val writeTransitionChunk: (ByteArray, Int, Int) -> Int = { data, off, len ->
-                        writeChunkExact(track, data, off, len, myPlayGen, recordInRolling = false)
+                        val w = writeChunkExact(track, data, off, len, myPlayGen, recordInRolling = false)
+                        if (w > 0) actualBufferedListenedBytes += w.toLong()
+                        w
                     }
                     val outcome = runBufferedSegmentLoop(
                         activeSeg = activeSeg,
                         startOffset = item.offset,
                         stepBytes = stepBytes,
-                        crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+                        crossfadeBytes = loopCrossfadeBytes,
                         isCurrent = { genGuard.isPlaybackCurrent(myPlayGen) },
                         awaitIfPaused = {
                             pauseSignal.awaitIfPaused {
@@ -3157,7 +3392,8 @@ internal class StereoMusicPlayer(
                                     slotCoord.bufferedNext != null ||
                                         slotCoord.pendingStreamingHandoff != null ||
                                         slotCoord.isPrebufferReadyForStreamingHandoffLocked() ||
-                                        slotCoord.canPromoteRollingUnEofForSpliceLocked(activeSeg.rollingSessionId)
+                                        slotCoord.canPromoteRollingUnEofForSpliceLocked(activeSeg.rollingSessionId) ||
+                                        slotCoord.hasEligibleStagedReplayLocked()
                                 }
                             }
                         },
@@ -3171,12 +3407,17 @@ internal class StereoMusicPlayer(
                                     slotCoord.bufferedNext = null
                                     b to null
                                 } else {
-                                    null to slotCoord.takeOrPromoteStreamingHandoffLocked(
+                                    val streamNext = slotCoord.takeOrPromoteStreamingHandoffLocked(
                                         myPlayGen = myPlayGen,
                                         allowPromoteFromPrebuffer = true,
                                         fromRollingSessionId = activeSeg.rollingSessionId,
                                         allowRollingUnEofSplice = true,
                                     )
+                                    if (streamNext != null) {
+                                        null to streamNext
+                                    } else {
+                                        slotCoord.popStagedReplayForEofGapFillLocked() to null
+                                    }
                                 }
                             }
                         },
@@ -3186,8 +3427,12 @@ internal class StereoMusicPlayer(
                                     return@synchronized
                                 }
                                 slotCoord.transitionInProgress = false
-                                if (candidate != null && slotCoord.bufferedNext == null) {
-                                    slotCoord.bufferedNext = candidate
+                                if (candidate != null) {
+                                    if (candidate.isLocalReplay) {
+                                        slotCoord.restoreStagedReplayLocked(candidate)
+                                    } else if (slotCoord.bufferedNext == null) {
+                                        slotCoord.bufferedNext = candidate
+                                    }
                                 }
                                 if (pendingHandoff != null &&
                                     !pendingHandoff.isCancelled &&
@@ -3197,10 +3442,15 @@ internal class StereoMusicPlayer(
                                 }
                             }
                         },
-                        writeChunk = { data, off, len -> writeChunkExact(track, data, off, len, myPlayGen) },
+                        writeChunk = { data, off, len ->
+                            val w = writeChunkExact(track, data, off, len, myPlayGen)
+                            if (w > 0) actualBufferedListenedBytes += w.toLong()
+                            w
+                        },
                         writeTransitionChunk = writeTransitionChunk,
                         onRawRollingChunk = recordRawInRolling,
                         onProgress = { posMs ->
+                            if (posMs > maxPlayedMs) maxPlayedMs = posMs
                             val posUpdated = synchronized(stateLock) {
                                 if (!destroyed.get() && genGuard.isPlaybackCurrent(myPlayGen)) {
                                     slotCoord.positionMs = posMs
@@ -3215,6 +3465,10 @@ internal class StereoMusicPlayer(
                                     lastCursorPersistMs = now
                                     persistCursorAsync(activeSeg.segmentId, posMs)
                                 }
+                                tryArchiveBufferedFresh(
+                                    actualListenedMs = bytesToDurationMs(actualBufferedListenedBytes),
+                                    cursorPosMs = posMs,
+                                )
                                 if (now - lastEmitMs >= 120L) {
                                     lastEmitMs = now
                                     pushState(expectedPlaybackGen = myPlayGen)
@@ -3224,6 +3478,13 @@ internal class StereoMusicPlayer(
                         onStartCrossfade = { startCrossfadeIfAllowed(track, myPlayGen) },
                     )
                     writeFailed = outcome.writeFailed
+                    // Archive completed/listened Fresh prebuffered segments ONLY once (in-flight or on exit).
+                    if (!writeFailed) {
+                        tryArchiveBufferedFresh(
+                            actualListenedMs = bytesToDurationMs(actualBufferedListenedBytes),
+                            cursorPosMs = maxPlayedMs,
+                        )
+                    }
                     if (!writeFailed && outcome.completedNaturally) {
                         BellbirdPerfLog.emit {
                             "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=eof role=buf${segField(activeSeg.segmentId)} gap_ms=-1 buf_ms=${activeSeg.durationMs}"
@@ -3314,17 +3575,30 @@ internal class StereoMusicPlayer(
                                             ),
                                         )
                                     } else {
-                                        val eager = if (!crossed && !pauseSignal.paused) {
-                                            slotCoord.tryEagerPromoteToBufferingLocked()
+                                        val staged = if (!crossed && !pauseSignal.paused) {
+                                            slotCoord.popStagedReplayForEofGapFillLocked()
                                         } else {
                                             null
                                         }
-                                        if (eager != null) {
-                                            slotCoord.transitionInProgress = false
-                                            eagerPromoted = eager
+                                        if (staged != null) {
+                                            nextItem = ActivePlayItem.Buffered(
+                                                staged,
+                                                0,
+                                                isPrebuffered = true,
+                                            )
                                         } else {
-                                            slotCoord.playLoopExiting = true
-                                            slotCoord.transitionInProgress = false
+                                            val eager = if (!crossed && !pauseSignal.paused) {
+                                                slotCoord.tryEagerPromoteToBufferingLocked()
+                                            } else {
+                                                null
+                                            }
+                                            if (eager != null) {
+                                                slotCoord.transitionInProgress = false
+                                                eagerPromoted = eager
+                                            } else {
+                                                slotCoord.playLoopExiting = true
+                                                slotCoord.transitionInProgress = false
+                                            }
                                         }
                                     }
                                 }

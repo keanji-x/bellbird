@@ -29,6 +29,17 @@ abstract class MusicBridgeApi {
   Future<({bool ok, String code})> musicCrossfadeToNext({
     bool automatic = false,
   });
+  Future<bool> musicStageLocalNext({
+    required String id,
+    required String source,
+    required String presetId,
+    String transitionStyle = 'ALBUM_BREATHING_GAP',
+  });
+  Future<bool> musicRecordTrackFeedback({
+    required String id,
+    required String source,
+    required String event,
+  });
   Future<void> musicPause();
   Future<int?> musicResume();
   Future<void> musicStop();
@@ -38,6 +49,7 @@ abstract class MusicBridgeApi {
   Future<({bool ok, String code})> musicPlayCachedTrack(
     String id, {
     int startPositionMs = 0,
+    bool continuousRadio = false,
   });
   Future<({bool ok, String code, MusicFavorite? favorite})>
   musicPromoteCachedToFavorite(String id);
@@ -53,7 +65,11 @@ abstract class MusicBridgeApi {
   });
   Future<List<MusicFavorite>> musicListFavorites();
   Future<bool> musicDeleteFavorite(String id);
-  Future<({bool ok, String code})> musicPlayFavorite(String id);
+  Future<({bool ok, String code})> musicPlayFavorite(
+    String id, {
+    String? presetId,
+    bool continuousRadio = false,
+  });
   Future<String?> musicLoadStudioJson();
   Future<bool> musicSaveStudioJson(String json);
   Future<({bool ok, String code})> musicSharePosterPng(
@@ -191,6 +207,50 @@ class AndroidMusicBridge implements MusicBridgeApi {
   }
 
   @override
+  Future<bool> musicStageLocalNext({
+    required String id,
+    required String source,
+    required String presetId,
+    String transitionStyle = 'ALBUM_BREATHING_GAP',
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicStageLocalNext',
+        {
+          'id': id,
+          'source': source,
+          'presetId': presetId,
+          'transitionStyle': transitionStyle,
+        },
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> musicRecordTrackFeedback({
+    required String id,
+    required String source,
+    required String event,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicRecordTrackFeedback',
+        {
+          'id': id,
+          'source': source,
+          'event': event,
+        },
+      );
+      return raw?['ok'] == true;
+    } on Exception {
+      return false;
+    }
+  }
+
+  @override
   Future<void> musicPause() async {
     try {
       await _channel.invokeMethod<void>('musicPause');
@@ -266,6 +326,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
   Future<({bool ok, String code})> musicPlayCachedTrack(
     String id, {
     int startPositionMs = 0,
+    bool continuousRadio = false,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -273,6 +334,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
         {
           'id': id,
           'startPositionMs': startPositionMs < 0 ? 0 : startPositionMs,
+          if (continuousRadio) 'continuousRadio': true,
         },
       );
       return (
@@ -378,11 +440,20 @@ class AndroidMusicBridge implements MusicBridgeApi {
   }
 
   @override
-  Future<({bool ok, String code})> musicPlayFavorite(String id) async {
+  Future<({bool ok, String code})> musicPlayFavorite(
+    String id, {
+    String? presetId,
+    bool continuousRadio = false,
+  }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
         'musicPlayFavorite',
-        {'id': id},
+        {
+          'id': id,
+          if (presetId != null && presetId.trim().isNotEmpty)
+            'presetId': presetId.trim(),
+          if (continuousRadio) 'continuousRadio': true,
+        },
       );
       return (
         ok: raw?['ok'] == true,

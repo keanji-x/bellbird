@@ -89,7 +89,7 @@ class MusicWave3SessionTest {
     fun sessionCache_enforcesFiveTrackLruAndCursorPersistence() {
         val root = Files.createTempDirectory("bellbird_cache_test").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val pcm = makeStereoPcm(250)
             for (i in 1..6) {
                 val meta = cache.recordTrack(
@@ -129,7 +129,7 @@ class MusicWave3SessionTest {
         val root = Files.createTempDirectory("bellbird_cache_sec").toFile()
         val favRoot = Files.createTempDirectory("bellbird_fav_sec").toFile()
         try {
-            val cache = MusicSessionCache(root)
+            val cache = MusicSessionCache(root, minDurationMs = 0L)
             val favorites = MusicFavoritesStore(favRoot)
             val pcm = makeStereoPcm(200)
 
@@ -395,7 +395,7 @@ class MusicWave3SessionTest {
         val root = Files.createTempDirectory("bellbird_lru_test").toFile()
         val favRoot = Files.createTempDirectory("bellbird_lru_fav").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val favorites = MusicFavoritesStore(favRoot)
             val pcm = makeStereoPcm(200)
             for (i in 1..5) {
@@ -622,7 +622,7 @@ class MusicWave3SessionTest {
     fun p2_3_sessionCache_writeFailureRollsBackWavAndPreservesOriginalHistory() {
         val root = Files.createTempDirectory("bellbird_cache_rollback").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val originalPcm = makeStereoPcm(200, amplitude = 4000)
             val replacementPcm = makeStereoPcm(200, amplitude = 15000)
             assertNotNull(
@@ -832,7 +832,7 @@ class MusicWave3SessionTest {
         val root = Files.createTempDirectory("bellbird_cache_sym").toFile()
         val outside = Files.createTempDirectory("bellbird_cache_outside").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val pcm = makeStereoPcm(200)
             val danglingTarget = File(outside, "should_not_exist.json")
             val danglingTmp = File(root, "${MusicSessionCache.SESSION_FILE_NAME}.tmp")
@@ -889,6 +889,7 @@ class MusicWave3SessionTest {
             val cache = MusicSessionCache(
                 rootDir = root,
                 maxTracks = 5,
+                minDurationMs = 0L,
                 renameFile = { src, dst ->
                     if (failRestore.get() && src.name == "seg_orig.wav.bak" && dst.name == "seg_orig.wav") {
                         false
@@ -959,7 +960,7 @@ class MusicWave3SessionTest {
         val root = Files.createTempDirectory("bellbird_cache_bak_recover").toFile()
         val outside = Files.createTempDirectory("bellbird_cache_bak_outside").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val pcm = makeStereoPcm(200, amplitude = 5000)
 
             assertNotNull(
@@ -1047,7 +1048,7 @@ class MusicWave3SessionTest {
         val root = Files.createTempDirectory("bellbird_wav_bak_recover").toFile()
         val outside = Files.createTempDirectory("bellbird_wav_bak_outside").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val pcm1 = makeStereoPcm(200, amplitude = 5000)
             val pcm2 = makeStereoPcm(200, amplitude = 11000)
 
@@ -1132,7 +1133,7 @@ class MusicWave3SessionTest {
     fun r7_p2_sessionCache_restoresIntactBackupOverCorrupt10ByteOrInvalidHeaderWav() {
         val root = Files.createTempDirectory("bellbird_wav_bak_r7").toFile()
         try {
-            val cache = MusicSessionCache(root, maxTracks = 5)
+            val cache = MusicSessionCache(root, maxTracks = 5, minDurationMs = 0L)
             val pcm = makeStereoPcm(200, amplitude = 7500)
             assertNotNull(
                 cache.recordTrack(

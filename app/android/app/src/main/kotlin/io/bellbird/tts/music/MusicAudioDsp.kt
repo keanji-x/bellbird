@@ -36,6 +36,10 @@ internal object StereoCrossfadeMixer {
     const val MANUAL_SKIP_FADE_FRAMES = (SAMPLE_RATE * 0.25).toInt()
     const val MANUAL_SKIP_FADE_BYTES = MANUAL_SKIP_FADE_FRAMES * FRAME_BYTES
 
+    /** 1.5 s gentle equal-power blend for same-station instrumental transitions. */
+    const val HARMONIC_SOFT_BLEND_FRAMES = (SAMPLE_RATE * 1.5).toInt()
+    const val HARMONIC_SOFT_BLEND_BYTES = HARMONIC_SOFT_BLEND_FRAMES * FRAME_BYTES
+
     /**
      * Blend the tail of [tailA] with the head of [headB] using equal-power `cos/sin` curves.
      * Automatically shortens the blend window when either input is shorter than [maxFrames].

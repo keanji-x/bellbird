@@ -77,6 +77,17 @@ class MusicPlaybackEvent {
     this.rollingAccumulatedMs = 0,
     this.rollingSegmentIndex = 0,
     this.hasRollingSnapshot = false,
+    this.stagedReplayReady = false,
+    this.stagedReplayState = 'idle',
+    this.stagedReplayGen = 0,
+    this.stagedReplaySource = '',
+    this.stagedReplayTrackId = '',
+    this.stagedReplayHandoff = false,
+    this.handoffTargetSegmentId = '',
+    this.handoffTargetSource = '',
+    this.activeTrackSource = '',
+    this.playbackInstanceId = 0,
+    this.activeContinuousRadio,
     this.reason,
     this.error,
   });
@@ -116,6 +127,19 @@ class MusicPlaybackEvent {
   /// True when the snapshot carried authoritative native rolling state
   /// (`rollingSessionId` / `rollingAccumulatedMs` / `rollingSegmentIndex`).
   final bool hasRollingSnapshot;
+
+  /// Read-only H-EARS local replay staging slot snapshot.
+  final bool stagedReplayReady;
+  final String stagedReplayState;
+  final int stagedReplayGen;
+  final String stagedReplaySource;
+  final String stagedReplayTrackId;
+  final bool stagedReplayHandoff;
+  final String handoffTargetSegmentId;
+  final String handoffTargetSource;
+  final String activeTrackSource;
+  final int playbackInstanceId;
+  final bool? activeContinuousRadio;
 
   bool get hasAuthoritativeRolling =>
       hasRollingSnapshot ||
@@ -204,13 +228,63 @@ class MusicPlaybackEvent {
           map.containsKey('rollingSessionId') ||
           map.containsKey('rollingAccumulatedMs') ||
           map.containsKey('rollingSegmentIndex'),
+      stagedReplayReady: map['stagedReplayReady'] == true,
+      stagedReplayState:
+          (map['stagedReplayState'] as String?)?.trim().toLowerCase() ?? 'idle',
+      stagedReplayGen: parseInt(map['stagedReplayGen']),
+      stagedReplaySource: (map['stagedReplaySource'] as String?)?.trim() ?? '',
+      stagedReplayTrackId:
+          (map['stagedReplaySegmentId'] as String?)?.trim().isNotEmpty == true
+              ? (map['stagedReplaySegmentId'] as String).trim()
+              : (map['stagedReplayTrackId'] as String?)?.trim() ?? '',
+      stagedReplayHandoff: map['stagedReplayHandoff'] == true,
+      handoffTargetSegmentId:
+          (map['handoffTargetSegmentId'] as String?)?.trim() ?? '',
+      handoffTargetSource:
+          (map['handoffTargetSource'] as String?)?.trim() ?? '',
+      activeTrackSource: (map['activeTrackSource'] as String?)?.trim() ?? '',
+      playbackInstanceId: parseInt(map['playbackInstanceId']),
+      activeContinuousRadio: map['continuousRadioMode'] is bool
+          ? map['continuousRadioMode'] as bool
+          : (map['activeContinuousRadio'] is bool
+                ? map['activeContinuousRadio'] as bool
+                : null),
       reason: (map['reason'] as String?)?.trim(),
       error: error,
     );
   }
 }
 
-/// Metadata for a track stored in the local 5-track LRU session ring cache.
+/// Lightweight track listening feedback counters persisted alongside WAV sidecars.
+class MusicTrackStats {
+  const MusicTrackStats({
+    this.completeCount = 0,
+    this.replayCount = 0,
+    this.earlySkipCount = 0,
+    this.lastPlayedAtMs = 0,
+  });
+
+  final int completeCount;
+  final int replayCount;
+  final int earlySkipCount;
+  final int lastPlayedAtMs;
+
+  static const MusicTrackStats empty = MusicTrackStats();
+
+  factory MusicTrackStats.fromMap(Object? raw) {
+    if (raw is! Map<dynamic, dynamic>) return empty;
+    int parseInt(Object? v) =>
+        v is num && v.isFinite ? (v.toInt() < 0 ? 0 : v.toInt()) : 0;
+    return MusicTrackStats(
+      completeCount: parseInt(raw['completeCount']),
+      replayCount: parseInt(raw['replayCount']),
+      earlySkipCount: parseInt(raw['earlySkipCount']),
+      lastPlayedAtMs: parseInt(raw['lastPlayedAtMs']),
+    );
+  }
+}
+
+/// Metadata for a track stored in the local LRU session ring cache.
 /// Never exposes internal absolute filesystem paths to UI layers.
 class MusicCachedTrack {
   const MusicCachedTrack({
@@ -223,7 +297,12 @@ class MusicCachedTrack {
     required this.durationMs,
     required this.sizeBytes,
     required this.createdAtMs,
+    this.lastAccessedAtMs = 0,
     this.lyricId,
+    this.isVocal = false,
+    this.keyscale = '',
+    this.canonicalId = '',
+    this.stats = MusicTrackStats.empty,
   });
 
   final String id;
@@ -235,7 +314,12 @@ class MusicCachedTrack {
   final int durationMs;
   final int sizeBytes;
   final int createdAtMs;
+  final int lastAccessedAtMs;
   final String? lyricId;
+  final bool isVocal;
+  final String keyscale;
+  final String canonicalId;
+  final MusicTrackStats stats;
 
   factory MusicCachedTrack.fromMap(Map<dynamic, dynamic> map) {
     int parseInt(Object? raw) =>
@@ -243,6 +327,8 @@ class MusicCachedTrack {
     int? parseNullableInt(Object? raw) =>
         raw is num && raw.isFinite ? raw.toInt() : null;
     final rawLyricId = (map['lyricId'] as String?)?.trim();
+    final created = parseInt(map['createdAtMs']);
+    final lastAccessed = parseInt(map['lastAccessedAtMs']);
     return MusicCachedTrack(
       id: (map['id'] as String?)?.trim() ?? '',
       title: sanitizeFavoriteTitle((map['title'] as String?) ?? ''),
@@ -252,9 +338,14 @@ class MusicCachedTrack {
       caption: (map['caption'] as String?)?.trim() ?? '',
       durationMs: parseInt(map['durationMs']),
       sizeBytes: parseInt(map['sizeBytes']),
-      createdAtMs: parseInt(map['createdAtMs']),
+      createdAtMs: created,
+      lastAccessedAtMs: lastAccessed > 0 ? lastAccessed : created,
       lyricId:
           (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+      isVocal: map['isVocal'] == true,
+      keyscale: (map['keyscale'] as String?)?.trim() ?? '',
+      canonicalId: (map['canonicalId'] as String?)?.trim() ?? '',
+      stats: MusicTrackStats.fromMap(map['stats']),
     );
   }
 }
@@ -328,6 +419,10 @@ class MusicFavorite {
     required this.sizeBytes,
     required this.createdAtMs,
     this.lyricId,
+    this.isVocal,
+    this.keyscale = '',
+    this.canonicalId = '',
+    this.stats = MusicTrackStats.empty,
   });
 
   final String id;
@@ -342,6 +437,12 @@ class MusicFavorite {
 
   /// Optional originating [LyricDraft.id] linking `1 lyric → N songs`.
   final String? lyricId;
+
+  /// Optional metadata used by H-EARS scheduler; null defaults via station/lyric.
+  final bool? isVocal;
+  final String keyscale;
+  final String canonicalId;
+  final MusicTrackStats stats;
 
   factory MusicFavorite.fromMap(Map<dynamic, dynamic> map) {
     int parseInt(Object? raw) {
@@ -358,6 +459,10 @@ class MusicFavorite {
     }
 
     final rawLyricId = (map['lyricId'] as String?)?.trim();
+    final rawIsVocal = map['isVocal'];
+    final bool? isVocal = rawIsVocal is bool
+        ? rawIsVocal
+        : (rawLyricId != null && rawLyricId.isNotEmpty ? true : null);
     return MusicFavorite(
       id: (map['id'] as String?)?.trim() ?? '',
       title: (map['title'] as String?)?.trim() ?? '',
@@ -369,6 +474,10 @@ class MusicFavorite {
       sizeBytes: parseInt(map['sizeBytes']),
       createdAtMs: parseInt(map['createdAtMs']),
       lyricId: (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+      isVocal: isVocal,
+      keyscale: (map['keyscale'] as String?)?.trim() ?? '',
+      canonicalId: (map['canonicalId'] as String?)?.trim() ?? '',
+      stats: MusicTrackStats.fromMap(map['stats']),
     );
   }
 }

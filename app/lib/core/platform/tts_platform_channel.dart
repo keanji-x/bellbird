@@ -237,6 +237,28 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     bool automatic = false,
   }) => _music.musicCrossfadeToNext(automatic: automatic);
   @override
+  Future<bool> musicStageLocalNext({
+    required String id,
+    required String source,
+    required String presetId,
+    String transitionStyle = 'ALBUM_BREATHING_GAP',
+  }) => _music.musicStageLocalNext(
+    id: id,
+    source: source,
+    presetId: presetId,
+    transitionStyle: transitionStyle,
+  );
+  @override
+  Future<bool> musicRecordTrackFeedback({
+    required String id,
+    required String source,
+    required String event,
+  }) => _music.musicRecordTrackFeedback(
+    id: id,
+    source: source,
+    event: event,
+  );
+  @override
   Future<void> musicPause() => _music.musicPause();
   @override
   Future<int?> musicResume() => _music.musicResume();
@@ -253,7 +275,12 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   Future<({bool ok, String code})> musicPlayCachedTrack(
     String id, {
     int startPositionMs = 0,
-  }) => _music.musicPlayCachedTrack(id, startPositionMs: startPositionMs);
+    bool continuousRadio = false,
+  }) => _music.musicPlayCachedTrack(
+    id,
+    startPositionMs: startPositionMs,
+    continuousRadio: continuousRadio,
+  );
   @override
   Future<({bool ok, String code, MusicFavorite? favorite})>
   musicPromoteCachedToFavorite(String id) =>
@@ -283,8 +310,15 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<bool> musicDeleteFavorite(String id) => _music.musicDeleteFavorite(id);
   @override
-  Future<({bool ok, String code})> musicPlayFavorite(String id) =>
-      _music.musicPlayFavorite(id);
+  Future<({bool ok, String code})> musicPlayFavorite(
+    String id, {
+    String? presetId,
+    bool continuousRadio = false,
+  }) => _music.musicPlayFavorite(
+    id,
+    presetId: presetId,
+    continuousRadio: continuousRadio,
+  );
   @override
   Future<String?> musicLoadStudioJson() => _music.musicLoadStudioJson();
   @override

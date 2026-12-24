@@ -21,6 +21,9 @@ bool isMusicEventForCurrentSession({
   required String? playingFavoriteId,
   String incomingRollingSessionId = '',
   String currentRollingSessionId = '',
+  String? stagedReplayTrackId,
+  String? handoffReplaySegmentId,
+  String? handoffTargetSegmentId,
   bool isStrictlyNewerEventSeq = false,
 }) {
   if (prebufferCancelled &&
@@ -50,7 +53,16 @@ bool isMusicEventForCurrentSession({
     return true;
   }
   return incomingSegmentId == currentSegmentId ||
-      incomingSegmentId == prebufferedSegmentId;
+      incomingSegmentId == prebufferedSegmentId ||
+      (stagedReplayTrackId != null &&
+          stagedReplayTrackId.isNotEmpty &&
+          incomingSegmentId == stagedReplayTrackId) ||
+      (handoffReplaySegmentId != null &&
+          handoffReplaySegmentId.isNotEmpty &&
+          incomingSegmentId == handoffReplaySegmentId) ||
+      (handoffTargetSegmentId != null &&
+          handoffTargetSegmentId.isNotEmpty &&
+          incomingSegmentId == handoffTargetSegmentId);
 }
 
 /// Progress fraction of the current segment at which automatic background

@@ -471,7 +471,10 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 1);
 
       // Severe: no early trigger during generating or at 50%; triggers at 70%.
-      await ctrl.skipNext();
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano'),
+        startImmediately: true,
+      );
       final sevSeg = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -507,7 +510,10 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 2);
 
       // Critical: never triggers even with npuReleased=true at 95%.
-      await ctrl.skipNext();
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano'),
+        startImmediately: true,
+      );
       final critSeg = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -1979,7 +1985,10 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 1);
 
       // Severe -> 70% threshold.
-      await ctrl.skipNext();
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano'),
+        startImmediately: true,
+      );
       final seg2 = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -2007,7 +2016,10 @@ void main() {
       expect(fake.musicPrebufferCalls.length, 2);
 
       // Critical -> pauses auto-prebuffer even at 90%.
-      await ctrl.skipNext();
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano'),
+        startImmediately: true,
+      );
       final seg3 = fake.musicStartCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -3093,7 +3105,7 @@ void main() {
           MusicFavorite(
             id: 'fav_seed_1',
             title: '深夜钢琴 · 00:30',
-            presetId: 'lofi_piano',
+            presetId: 'rainy_jazz',
             seed: 404,
             bpm: 84,
             caption: 'lofi piano',
@@ -3464,7 +3476,7 @@ void main() {
             MusicFavorite(
               id: 'fav_overflow_1',
               title: 'Late-Night Piano Session With Very Long Title',
-              presetId: 'lofi_piano',
+              presetId: 'tea_chamber',
               seed: 1024,
               bpm: 84,
               caption: 'warm lofi piano',

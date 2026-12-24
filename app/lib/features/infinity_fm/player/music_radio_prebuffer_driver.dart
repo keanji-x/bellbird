@@ -26,6 +26,13 @@ class MusicRadioPrebufferDriver {
     required this._isDisposed,
     required this._currentTune,
     required this._buildMeta,
+    required this._currentPlayTurnId,
+    required this._onReleaseScheduleTurn,
+    required this._onScheduleNextForTurn,
+    required this._hasStagedReplay,
+    required this._onIdleReplayHandoff,
+    required this._onCriticalLocalFallback,
+    required this._onRefillReplayIfCritical,
   });
 
   final VoicePlatformBridge bridge;
@@ -44,6 +51,14 @@ class MusicRadioPrebufferDriver {
     required String? rollingSessionId,
   })
   _buildMeta;
+  final int Function() _currentPlayTurnId;
+  final void Function() _onReleaseScheduleTurn;
+  final bool Function(String forSegmentId, {String eventPrebufferSegmentId})
+  _onScheduleNextForTurn;
+  final bool Function() _hasStagedReplay;
+  final void Function() _onIdleReplayHandoff;
+  final bool Function() _onCriticalLocalFallback;
+  final void Function() _onRefillReplayIfCritical;
 
   bool get allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -66,6 +81,7 @@ class MusicRadioPrebufferDriver {
       continuousRadioActive: continuation.continuousRadioActive,
       isPlayingFavorite: snap.playingFavoriteId != null,
       bufferedNext: prebuffer.bufferedNext,
+      hasStagedReplay: _hasStagedReplay(),
       prebuffering: prebuffer.prebuffering,
       isContinuingForCurrent: prebuffer.isContinuingFor(snap.segmentId),
       state: snap.state,
@@ -76,6 +92,14 @@ class MusicRadioPrebufferDriver {
       case PostApplyContinuationAction.ignore:
         return;
       case PostApplyContinuationAction.notifyOnly:
+        if (!isBenchmarkSegment &&
+            !allowAutoPrebuffer &&
+            snap.playingFavoriteId == null &&
+            continuation.continuousRadioActive &&
+            !continuation.bufferingPaused &&
+            snap.isPlaying) {
+          _onRefillReplayIfCritical();
+        }
         _onNotify();
         return;
       case PostApplyContinuationAction.enterThermalRecovery:
@@ -96,6 +120,12 @@ class MusicRadioPrebufferDriver {
         prebuffer.setContinuingForSegmentId(snap.segmentId);
         enterLateWait();
         unawaited(crossfadeOrRestart(_currentOpGen()));
+      case PostApplyContinuationAction.idleReplayHandoff:
+        _onIdleReplayHandoff();
+      case PostApplyContinuationAction.idleCriticalLocalFallback:
+        if (!_onCriticalLocalFallback()) {
+          enterLateWait();
+        }
       case PostApplyContinuationAction.idleWait:
         enterLateWait();
       case PostApplyContinuationAction.idleStartNew:
@@ -123,10 +153,21 @@ class MusicRadioPrebufferDriver {
                 positionMs: snap.positionMs,
                 durationMs: snap.durationMs,
                 triggerRatio: prebufferTriggerRatio,
+                playTurnId: _currentPlayTurnId(),
               )) {
-            triggerPrebuffer(event.segmentId);
+            _onScheduleNextForTurn(
+              event.segmentId,
+              eventPrebufferSegmentId: event.prebufferSegmentId,
+            );
           }
         }
+    }
+    if (!allowAutoPrebuffer &&
+        snap.playingFavoriteId == null &&
+        continuation.continuousRadioActive &&
+        !continuation.bufferingPaused &&
+        snap.isPlaying) {
+      _onRefillReplayIfCritical();
     }
     _onNotify();
   }
@@ -176,6 +217,11 @@ class MusicRadioPrebufferDriver {
       currentSegmentId: snap.segmentId,
       reason: event.reason,
     );
+    if (outcome.matchesPending &&
+        (event.reason != 'error' ||
+            outcome.retryCount <= MusicPrebufferState.maxPrebufferErrorRetries)) {
+      _onReleaseScheduleTurn();
+    }
     switch (decidePrebufferCancelAction(
       allowAutoPrebuffer: allowAutoPrebuffer,
       waitingForLatePrebuffer: prebuffer.waitingForLatePrebuffer,
@@ -222,8 +268,7 @@ class MusicRadioPrebufferDriver {
     )) {
       return false;
     }
-    triggerPrebuffer(segmentId);
-    return true;
+    return _onScheduleNextForTurn(segmentId, eventPrebufferSegmentId: '');
   }
 
   Future<void> crossfadeOrRestart(int expectedGen) async {
@@ -266,6 +311,7 @@ class MusicRadioPrebufferDriver {
     final myPrebufGen = prebuffer.beginPrebuffer(
       forSegmentId: forSegmentId,
       nextSegmentId: nextSegId,
+      playTurnId: _currentPlayTurnId(),
     );
     if (tune.rollingContinuation && rolling.sessionId == null) {
       rolling.resetSession(enabled: true);

@@ -76,11 +76,16 @@ class MusicRollingState {
   int get accumulatedMs => _accumulatedMs;
   int get segmentCount => _segmentCount;
   int get currentSeed => _currentSeed;
+  int get nextSeed => _nextSeed;
   SegmentMetaSnapshot? get activeMeta => _activeMeta;
   SegmentMetaSnapshot? get prebufferedMeta => _prebufferedMeta;
 
   void setCurrentSeed(int seed) {
     _currentSeed = seed;
+  }
+
+  void setNextSeed(int seed) {
+    _nextSeed = seed;
   }
 
   void setActiveMeta(SegmentMetaSnapshot? meta) {

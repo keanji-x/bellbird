@@ -530,8 +530,17 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<String?> musicPrebufferLyricIds = [];
   final List<String> musicDeletedFavoriteIds = [];
   final List<String> musicPlayedFavoriteIds = [];
+  final List<({String id, String? presetId, bool continuousRadio})>
+  musicPlayedFavoriteDetails = [];
   int musicCrossfadeCount = 0;
   final List<bool> musicCrossfadeAutomaticCalls = [];
+  final List<
+    ({String id, String source, String presetId, String transitionStyle})
+  >
+  musicStageLocalNextCalls = [];
+  bool musicStageLocalNextResult = true;
+  final List<({String id, String source, String event})> musicFeedbackCalls =
+      [];
   int musicPauseCount = 0;
   int musicResumeCount = 0;
   int? musicResumeEventSeq;
@@ -638,6 +647,32 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
+  Future<bool> musicStageLocalNext({
+    required String id,
+    required String source,
+    required String presetId,
+    String transitionStyle = 'ALBUM_BREATHING_GAP',
+  }) async {
+    musicStageLocalNextCalls.add((
+      id: id,
+      source: source,
+      presetId: presetId,
+      transitionStyle: transitionStyle,
+    ));
+    return musicStageLocalNextResult;
+  }
+
+  @override
+  Future<bool> musicRecordTrackFeedback({
+    required String id,
+    required String source,
+    required String event,
+  }) async {
+    musicFeedbackCalls.add((id: id, source: source, event: event));
+    return true;
+  }
+
+  @override
   Future<void> musicPause() async {
     musicPauseCount++;
   }
@@ -684,6 +719,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Future<({bool ok, String code})> musicPlayCachedTrack(
     String id, {
     int startPositionMs = 0,
+    bool continuousRadio = false,
   }) async {
     musicPlayedCachedTracks.add((id: id, startPositionMs: startPositionMs));
     final pending = musicPlayCachedCompleter;
@@ -771,8 +807,17 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<({bool ok, String code})> musicPlayFavorite(String id) async {
+  Future<({bool ok, String code})> musicPlayFavorite(
+    String id, {
+    String? presetId,
+    bool continuousRadio = false,
+  }) async {
     musicPlayedFavoriteIds.add(id);
+    musicPlayedFavoriteDetails.add((
+      id: id,
+      presetId: presetId,
+      continuousRadio: continuousRadio,
+    ));
     final gate = musicPlayFavoriteGate;
     if (gate != null) return gate.future;
     return musicPlayFavoriteResult;
