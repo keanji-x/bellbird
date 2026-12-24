@@ -11,7 +11,7 @@ name = "bellbird_detect"
 crate-type = ["cdylib"]
 
 [dependencies]
-voice-hal = { path = "../../../crates/voice-hal", features = ["device-probe"] }
+voice-probe = { path = "../../../crates/voice-probe" }
 
 [profile.release]
 opt-level = "z"

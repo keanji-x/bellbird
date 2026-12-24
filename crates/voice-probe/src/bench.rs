@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use crate::arena::StaticArena;
-use crate::kleidiai::{KleidiCpuBackend, RepackedQ4Matrix};
-use crate::quant::{CanonicalQ4G32, DEFAULT_GROUP_SIZE};
-use crate::thread_pool::{ClusterRole, ClusterThreadPool};
-use crate::topology::DeviceProfile;
+use voice_hal::arena::StaticArena;
+use voice_hal::kleidiai::{KleidiCpuBackend, RepackedQ4Matrix};
+use voice_hal::quant::{CanonicalQ4G32, DEFAULT_GROUP_SIZE};
+use voice_hal::thread_pool::{ClusterRole, ClusterThreadPool};
+use voice_hal::topology::DeviceProfile;
 
 use super::KleidiBenchReport;
 
@@ -41,7 +41,7 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
         return KleidiBenchReport {
             status: "timeout".to_string(),
             isa_tier: profile.isa_tier.cache_tag().to_string(),
-            has_arm_kernels: crate::kleidiai::has_arm_kleidiai_kernels(),
+            has_arm_kernels: voice_hal::kleidiai::has_arm_kleidiai_kernels(),
             threads,
             n: N,
             k: K,
@@ -56,7 +56,7 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
         return KleidiBenchReport {
             status: "timeout".to_string(),
             isa_tier: profile.isa_tier.cache_tag().to_string(),
-            has_arm_kernels: crate::kleidiai::has_arm_kleidiai_kernels(),
+            has_arm_kernels: voice_hal::kleidiai::has_arm_kleidiai_kernels(),
             threads,
             n: N,
             k: K,
@@ -118,7 +118,7 @@ pub fn probe_kleidiai_microbench(budget_ms: u64) -> KleidiBenchReport {
     KleidiBenchReport {
         status,
         isa_tier: profile.isa_tier.cache_tag().to_string(),
-        has_arm_kernels: crate::kleidiai::has_arm_kleidiai_kernels(),
+        has_arm_kernels: voice_hal::kleidiai::has_arm_kleidiai_kernels(),
         threads,
         n: N,
         k: K,

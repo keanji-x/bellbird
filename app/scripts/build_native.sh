@@ -52,8 +52,6 @@ if [[ -n "${TMPDIR:-}" ]]; then
 fi
 for _flag in \
   "-C" \
-  "link-arg=-Wl,-soname,libvoice_engine.so" \
-  "-C" \
   "link-arg=-Wl,-z,max-page-size=16384" \
   "-C" \
   "link-arg=-Wl,--build-id=sha1"; do

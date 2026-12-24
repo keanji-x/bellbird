@@ -223,7 +223,7 @@ Fetch the latest `crates/voice-hal/soc_registry.toml` (raw URL: `https://raw.git
 
 ```bash
 python3 scripts/gen_soc_arches_header.py --check
-cargo test -p voice-hal --features device-probe
+cargo test -p voice-probe
 git diff --exit-code -- crates/voice-contract/
 ```
 
@@ -261,6 +261,6 @@ git diff --exit-code -- crates/voice-contract/
 
 - [ ] Report is 100% sanitized (zero IMEI / Android ID / serial / MAC / local host paths).
 - [ ] `crates/voice-contract/` has 0 diff.
-- [ ] `gen_soc_arches_header.py --check` and `cargo test -p voice-hal --features device-probe` passed (if `soc_registry.toml` was edited).
+- [ ] `gen_soc_arches_header.py --check` and `cargo test -p voice-probe` passed (if `soc_registry.toml` was edited).
 - [ ] Any temporary `/data/local/tmp/bellbird-probe-*` directory on the phone was removed.
 - [ ] User explicitly approved every external submission (`gh issue create`, `git push`, `gh pr create`).

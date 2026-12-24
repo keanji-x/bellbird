@@ -21,6 +21,8 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    emit_rerun_for_kleidiai(&manifest_dir, &manifest_dir.join("third_party/kleidiai/kai"));
+
     generate_soc_registry(&manifest_dir.join("soc_registry.toml"), &out_dir.join("soc_registry_gen.rs"));
 
     let kai_root = manifest_dir.join("third_party/kleidiai");
@@ -117,6 +119,34 @@ fn main() {
             .file(csrc_dir.join("snake_beta.c"))
             .file(csrc_dir.join("q8_i8mm_kernel.c"));
         portable.compile("voice_hal_kleidiai_portable");
+    }
+}
+
+fn emit_rerun_for_kleidiai(manifest_dir: &Path, kai_dir: &Path) {
+    let mut files = Vec::new();
+    collect_source_files(kai_dir, &mut files);
+    files.sort();
+    for path in files {
+        let rel = path.strip_prefix(manifest_dir).unwrap_or(&path);
+        println!("cargo:rerun-if-changed={}", rel.display());
+    }
+}
+
+fn collect_source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|e| panic!("failed to read entry in {}: {e}", dir.display()))
+            .path();
+        if path.is_dir() {
+            collect_source_files(&path, out);
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("c" | "S" | "h")
+        ) {
+            out.push(path);
+        }
     }
 }
 

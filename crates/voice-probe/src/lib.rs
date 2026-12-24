@@ -1,6 +1,6 @@
 //! Shared hardware & sandbox capability probe report (`schema_version = 1`).
 //!
-//! Compiled ONLY when the `device-probe` Cargo feature is enabled (`voice-cli` and
+//! Lives in the standalone leaf crate `voice-probe` (used by `voice-cli` and
 //! `Bellbird-Detect.apk`), never inside production `libvoice_engine.so`.
 //!
 //! Design invariants:
@@ -24,10 +24,10 @@ mod vulkan;
 #[cfg(target_os = "android")]
 use std::ffi::{c_void, CString};
 
-use crate::soc_registry::{
+use voice_hal::soc_registry::{
     authorize_accel, resolve_soc_identity, AccelAuthPolicy, SocIdentityResolution,
 };
-use crate::topology::{
+use voice_hal::topology::{
     probe_raw_core_signals, read_android_sysprop, ClusterKind, CoreRawSignals, DeviceProfile,
     OwnedSocSignals,
 };

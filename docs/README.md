@@ -30,7 +30,7 @@ python3 scripts/gen_soc_arches_header.py --check
 python3 scripts/release_catalog.py --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo test -p voice-hal --features device-probe
+cargo test -p voice-probe
 PYTHONPATH=tools/qtts-packer pytest -q \
   tools/qtts-packer/tests \
   tools/qnn-locdit-export/test_compile_htp_offline.py \

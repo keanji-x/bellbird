@@ -36,11 +36,10 @@ All pull requests are expected to uphold these project invariants (enforced auto
 # 1. Verify soc_registry.toml -> voice_soc_arches.h sync
 python3 scripts/gen_soc_arches_header.py --check
 
-# 2. Rust lint & tests (including device-probe feature)
+# 2. Rust lint & tests (including voice-probe leaf crate)
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p voice-hal --features device-probe --all-targets -- -D warnings
 cargo test --workspace -- --test-threads=2
-cargo test -p voice-hal --features device-probe -- --test-threads=2
+cargo test -p voice-probe -- --test-threads=2
 
 # 3. Python tests
 PYTHONPATH=tools/qtts-packer pytest -q \
@@ -53,7 +52,7 @@ PYTHONPATH=tools/qtts-packer pytest -q \
 cargo run -p voice-cli -- verify-plugin target/plugins/host/libvoice_plugin_template.so --execute --json
 ```
 
-If you modify `tools/detect-app/` or `crates/voice-hal/src/probe_report.rs`, also run `./tools/detect-app/build.sh` (which runs automatically in the `Android Detect APK` GitHub Actions workflow).
+If you modify `tools/detect-app/` or `crates/voice-probe/`, also run `./tools/detect-app/build.sh` (which runs automatically in the `Android Detect APK` GitHub Actions workflow).
 
 ---
 
