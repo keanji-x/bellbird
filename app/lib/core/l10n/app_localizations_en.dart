@@ -80,13 +80,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get modelInfoSwitchModelBtn => 'Switch Model';
 
   @override
-  String get musicCanvasTitle => 'Music Studio';
-
-  @override
-  String get musicCanvasSubtitle =>
-      'Adaptive canvas ready for on-device music models.';
-
-  @override
   String get chooseRoleHint => 'Choose role';
 
   @override
@@ -115,9 +108,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get modelAvailableSection => 'Available';
-
-  @override
-  String get modelCapTts => 'Text to speech';
 
   @override
   String get modelCapVoiceClone => 'Voice cloning';
@@ -185,9 +175,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get modelRecheckingLabel => 'Checking…';
-
-  @override
-  String get modelDownloadingLabel => 'Downloading…';
 
   @override
   String get modelStageDownload => 'Download';
@@ -364,10 +351,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get modelSelectFailedSnack =>
       'Could not select model. Check that the file exists.';
-
-  @override
-  String get modelGuideBrowserFallbackSnack =>
-      'Couldn\'t open browser — download link copied';
 
   @override
   String get modelGuideStillMissingSnack =>
@@ -1257,11 +1240,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioStatusPaused => 'Paused · tap to resume';
 
   @override
-  String radioStatusPlayingBuffered(int bufferedSecs) {
-    return '∞ Endless mode · Buffered +${bufferedSecs}s';
-  }
-
-  @override
   String get radioStatusPlayingPreparing => '∞ Endless mode · Preparing next…';
 
   @override
@@ -1307,9 +1285,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioTuneBpmLabel => 'Tempo (BPM)';
 
   @override
-  String get radioTuneRenderModeLabel => 'Render quality';
-
-  @override
   String get radioComposerTitle => 'Composer';
 
   @override
@@ -1322,16 +1297,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioBpmAutoTag => 'Auto';
 
   @override
-  String get radioPlayModeLabel => 'Playback mode';
-
-  @override
   String get radioPlayModeRadio => 'Radio flow';
 
   @override
   String get radioPlayModeRolling => '∞ Endless track';
-
-  @override
-  String get radioAutoTailHint => 'Auto-framed by engine';
 
   @override
   String get radioQualityI => 'I Fast';
@@ -1510,13 +1479,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get radioInstrumentalTag => 'Instrumental';
-
-  @override
   String get radioBackToInstrumental => 'Back to instrumental (keep drafts)';
-
-  @override
-  String get radioSwitchAction => 'Switch';
 
   @override
   String get radioShowAllSongs => 'Show all';
@@ -1526,15 +1489,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioStudioSaveFailed => 'Could not save; previous state restored';
-
-  @override
-  String radioStatusRollingBuffered(int bufferedSecs) {
-    return '∞ Rolling track · Buffered +${bufferedSecs}s';
-  }
-
-  @override
-  String get radioStatusRollingPreparing =>
-      '∞ Rolling track · Continuing motif…';
 
   @override
   String get radioThermalSevereHint =>
@@ -1549,11 +1503,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioFavoritePlayFailed => 'Could not play saved clip';
-
-  @override
-  String radioTotalSegments(int count) {
-    return 'Segment $count';
-  }
 
   @override
   String get benchmarkMusicIdleHeading => 'Measure music flow on device';
@@ -1666,9 +1615,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioRollingActiveHint => 'Rolling motif · Extending session';
 
   @override
-  String get radioUpNextReady => 'Next track ready';
-
-  @override
   String radioRollingExtendedCount(int count) {
     return 'Extended $count segments';
   }
@@ -1702,9 +1648,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioShareStationTitle => 'Share Custom Radio';
-
-  @override
-  String get radioShareCloseAction => 'Close';
 
   @override
   String get radioShareActionPoster => 'Share poster';
@@ -1772,9 +1715,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioShareWavFailedSnack => 'Could not share .wav clip';
-
-  @override
-  String get radioImportDecodingHint => 'Reading perforated grille…';
 
   @override
   String get radioImportFailedSnack =>

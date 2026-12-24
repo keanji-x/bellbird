@@ -267,7 +267,6 @@ void main() {
 
     final fake = FakeVoicePlatformBridge(
       systemDefaultTts: true,
-      speechRate: 1.25,
     );
     await tester.pumpWidget(
       MaterialApp(

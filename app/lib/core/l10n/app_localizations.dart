@@ -225,18 +225,6 @@ abstract class AppLocalizations {
   /// **'Switch Model'**
   String get modelInfoSwitchModelBtn;
 
-  /// No description provided for @musicCanvasTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Music Studio'**
-  String get musicCanvasTitle;
-
-  /// No description provided for @musicCanvasSubtitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Adaptive canvas ready for on-device music models.'**
-  String get musicCanvasSubtitle;
-
   /// No description provided for @chooseRoleHint.
   ///
   /// In en, this message translates to:
@@ -290,12 +278,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Available'**
   String get modelAvailableSection;
-
-  /// No description provided for @modelCapTts.
-  ///
-  /// In en, this message translates to:
-  /// **'Text to speech'**
-  String get modelCapTts;
 
   /// No description provided for @modelCapVoiceClone.
   ///
@@ -428,12 +410,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Checking…'**
   String get modelRecheckingLabel;
-
-  /// No description provided for @modelDownloadingLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Downloading…'**
-  String get modelDownloadingLabel;
 
   /// No description provided for @modelStageDownload.
   ///
@@ -746,12 +722,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not select model. Check that the file exists.'**
   String get modelSelectFailedSnack;
-
-  /// No description provided for @modelGuideBrowserFallbackSnack.
-  ///
-  /// In en, this message translates to:
-  /// **'Couldn\'t open browser — download link copied'**
-  String get modelGuideBrowserFallbackSnack;
 
   /// No description provided for @modelGuideStillMissingSnack.
   ///
@@ -2385,12 +2355,6 @@ abstract class AppLocalizations {
   /// **'Paused · tap to resume'**
   String get radioStatusPaused;
 
-  /// No description provided for @radioStatusPlayingBuffered.
-  ///
-  /// In en, this message translates to:
-  /// **'∞ Endless mode · Buffered +{bufferedSecs}s'**
-  String radioStatusPlayingBuffered(int bufferedSecs);
-
   /// No description provided for @radioStatusPlayingPreparing.
   ///
   /// In en, this message translates to:
@@ -2481,12 +2445,6 @@ abstract class AppLocalizations {
   /// **'Tempo (BPM)'**
   String get radioTuneBpmLabel;
 
-  /// No description provided for @radioTuneRenderModeLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Render quality'**
-  String get radioTuneRenderModeLabel;
-
   /// No description provided for @radioComposerTitle.
   ///
   /// In en, this message translates to:
@@ -2511,12 +2469,6 @@ abstract class AppLocalizations {
   /// **'Auto'**
   String get radioBpmAutoTag;
 
-  /// No description provided for @radioPlayModeLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Playback mode'**
-  String get radioPlayModeLabel;
-
   /// No description provided for @radioPlayModeRadio.
   ///
   /// In en, this message translates to:
@@ -2528,12 +2480,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'∞ Endless track'**
   String get radioPlayModeRolling;
-
-  /// No description provided for @radioAutoTailHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Auto-framed by engine'**
-  String get radioAutoTailHint;
 
   /// No description provided for @radioQualityI.
   ///
@@ -2865,23 +2811,11 @@ abstract class AppLocalizations {
   /// **'“{title}”'**
   String radioLyricOriginTag(String title);
 
-  /// No description provided for @radioInstrumentalTag.
-  ///
-  /// In en, this message translates to:
-  /// **'Instrumental'**
-  String get radioInstrumentalTag;
-
   /// No description provided for @radioBackToInstrumental.
   ///
   /// In en, this message translates to:
   /// **'Back to instrumental (keep drafts)'**
   String get radioBackToInstrumental;
-
-  /// No description provided for @radioSwitchAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Switch'**
-  String get radioSwitchAction;
 
   /// No description provided for @radioShowAllSongs.
   ///
@@ -2900,18 +2834,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not save; previous state restored'**
   String get radioStudioSaveFailed;
-
-  /// No description provided for @radioStatusRollingBuffered.
-  ///
-  /// In en, this message translates to:
-  /// **'∞ Rolling track · Buffered +{bufferedSecs}s'**
-  String radioStatusRollingBuffered(int bufferedSecs);
-
-  /// No description provided for @radioStatusRollingPreparing.
-  ///
-  /// In en, this message translates to:
-  /// **'∞ Rolling track · Continuing motif…'**
-  String get radioStatusRollingPreparing;
 
   /// No description provided for @radioThermalSevereHint.
   ///
@@ -2936,12 +2858,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not play saved clip'**
   String get radioFavoritePlayFailed;
-
-  /// No description provided for @radioTotalSegments.
-  ///
-  /// In en, this message translates to:
-  /// **'Segment {count}'**
-  String radioTotalSegments(int count);
 
   /// No description provided for @benchmarkMusicIdleHeading.
   ///
@@ -3135,12 +3051,6 @@ abstract class AppLocalizations {
   /// **'Rolling motif · Extending session'**
   String get radioRollingActiveHint;
 
-  /// No description provided for @radioUpNextReady.
-  ///
-  /// In en, this message translates to:
-  /// **'Next track ready'**
-  String get radioUpNextReady;
-
   /// No description provided for @radioRollingExtendedCount.
   ///
   /// In en, this message translates to:
@@ -3194,12 +3104,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Share Custom Radio'**
   String get radioShareStationTitle;
-
-  /// No description provided for @radioShareCloseAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Close'**
-  String get radioShareCloseAction;
 
   /// No description provided for @radioShareActionPoster.
   ///
@@ -3312,12 +3216,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Could not share .wav clip'**
   String get radioShareWavFailedSnack;
-
-  /// No description provided for @radioImportDecodingHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Reading perforated grille…'**
-  String get radioImportDecodingHint;
 
   /// No description provided for @radioImportFailedSnack.
   ///

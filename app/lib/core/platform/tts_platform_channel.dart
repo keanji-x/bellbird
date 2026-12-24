@@ -167,10 +167,6 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   Future<void> setDefaultVoiceId(String voiceId) =>
       _tts.setDefaultVoiceId(voiceId);
   @override
-  Future<double> getSpeechRate() => _tts.getSpeechRate();
-  @override
-  Future<void> setSpeechRate(double rate) => _tts.setSpeechRate(rate);
-  @override
   Future<void> startPreview({
     required int requestId,
     String? controlPrompt,

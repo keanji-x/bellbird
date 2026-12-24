@@ -45,7 +45,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   FakeVoicePlatformBridge({
     this.systemDefaultTts = false,
     this.defaultVoiceId = 'speaker_warm',
-    this.speechRate = 1.0,
     this.appLanguage = 'system',
     this.autoPlay = true,
     this.initialization,
@@ -82,7 +81,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   bool openedGeneral = false;
   SettingsDestination destination = SettingsDestination.tts;
   String defaultVoiceId;
-  double speechRate;
   String appLanguage;
   String? cachedPaletteKey;
   String? cachedTitle;
@@ -424,14 +422,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   @override
   Future<void> setDefaultVoiceId(String voiceId) async {
     defaultVoiceId = voiceId;
-  }
-
-  @override
-  Future<double> getSpeechRate() async => speechRate;
-
-  @override
-  Future<void> setSpeechRate(double rate) async {
-    speechRate = rate;
   }
 
   @override

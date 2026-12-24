@@ -79,12 +79,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get modelInfoSwitchModelBtn => '切换模型';
 
   @override
-  String get musicCanvasTitle => '音乐创作台';
-
-  @override
-  String get musicCanvasSubtitle => '自适应画布已就绪，接入端侧音乐模型后在此呈现波形与词曲。';
-
-  @override
   String get chooseRoleHint => '选择角色';
 
   @override
@@ -112,9 +106,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get modelAvailableSection => '可获取';
-
-  @override
-  String get modelCapTts => '文字转语音';
 
   @override
   String get modelCapVoiceClone => '音色克隆';
@@ -182,9 +173,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get modelRecheckingLabel => '正在检测…';
-
-  @override
-  String get modelDownloadingLabel => '正在下载…';
 
   @override
   String get modelStageDownload => '下载';
@@ -345,9 +333,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get modelSelectFailedSnack => '无法切换该模型，请确认文件存在';
-
-  @override
-  String get modelGuideBrowserFallbackSnack => '未能打开系统浏览器，已复制下载链接';
 
   @override
   String get modelGuideStillMissingSnack => '仍未检测到可用模型，请确认已完成安装';
@@ -1203,11 +1188,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioStatusPaused => '已暂停 · 点击继续';
 
   @override
-  String radioStatusPlayingBuffered(int bufferedSecs) {
-    return '∞ 无极续写中 · 已预缓冲 +${bufferedSecs}s';
-  }
-
-  @override
   String get radioStatusPlayingPreparing => '∞ 无极续写中 · 正在准备下一段…';
 
   @override
@@ -1253,9 +1233,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioTuneBpmLabel => '速度（BPM）';
 
   @override
-  String get radioTuneRenderModeLabel => '渲染精细度';
-
-  @override
   String get radioComposerTitle => '创作台';
 
   @override
@@ -1268,16 +1245,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioBpmAutoTag => '自动';
 
   @override
-  String get radioPlayModeLabel => '播放形态';
-
-  @override
   String get radioPlayModeRadio => '电台连播';
 
   @override
   String get radioPlayModeRolling => '∞ 无限续写';
-
-  @override
-  String get radioAutoTailHint => '时长由引擎自动完整收尾';
 
   @override
   String get radioQualityI => 'I 极速';
@@ -1451,13 +1422,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get radioInstrumentalTag => '纯器乐';
-
-  @override
   String get radioBackToInstrumental => '切回纯器乐（保留以上词稿）';
-
-  @override
-  String get radioSwitchAction => '切换';
 
   @override
   String get radioShowAllSongs => '显示全部';
@@ -1467,14 +1432,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioStudioSaveFailed => '保存失败，已恢复之前内容';
-
-  @override
-  String radioStatusRollingBuffered(int bufferedSecs) {
-    return '∞ 单曲续写中 · 已预缓冲 +${bufferedSecs}s';
-  }
-
-  @override
-  String get radioStatusRollingPreparing => '∞ 单曲续写中 · 正在续写下一段…';
 
   @override
   String get radioThermalSevereHint => '机身偏热 · 已放缓下一段预缓冲';
@@ -1487,11 +1444,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioFavoritePlayFailed => '无法播放该收藏片段';
-
-  @override
-  String radioTotalSegments(int count) {
-    return '第 $count 段';
-  }
 
   @override
   String get benchmarkMusicIdleHeading => '测试端侧音乐续写速度';
@@ -1601,9 +1553,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioRollingActiveHint => '同曲乐思延展中 · 正在续写下一段';
 
   @override
-  String get radioUpNextReady => '下一首已就绪';
-
-  @override
   String radioRollingExtendedCount(int count) {
     return '已无缝延展 $count 段';
   }
@@ -1637,9 +1586,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioShareStationTitle => '分享自建收音机';
-
-  @override
-  String get radioShareCloseAction => '关闭';
 
   @override
   String get radioShareActionPoster => '分享海报';
@@ -1702,9 +1648,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioShareWavFailedSnack => '分享 .wav 音频失败';
-
-  @override
-  String get radioImportDecodingHint => '正在读取穿孔网罩…';
 
   @override
   String get radioImportFailedSnack => '未在该图片中识别到有效的 Bellbird 穿孔配方';

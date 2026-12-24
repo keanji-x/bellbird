@@ -35,8 +35,6 @@
   "modelInfoSingleVoiceCloningUnavailableNote": "This model includes 1 built-in voice. Role management is currently unavailable for this session; switch models or retry later.",
   "modelInfoMusicNote": "This model generates music offline and cannot be set as a system TTS engine.",
   "modelInfoSwitchModelBtn": "Switch Model",
-  "musicCanvasTitle": "Music Studio",
-  "musicCanvasSubtitle": "Adaptive canvas ready for on-device music models.",
   "chooseRoleHint": "Choose role",
   "chooseVoiceHint": "Choose voice",
   "missingModelDefaultError": "No built-in model (.qtts) found",
@@ -53,7 +51,6 @@
   "modelManageSubtitle": "Switch or get on-device models.",
   "modelInstalledSection": "Installed",
   "modelAvailableSection": "Available",
-  "modelCapTts": "Text to speech",
   "modelCapVoiceClone": "Voice cloning",
   "modelCapMusicGen": "Music generation",
   "modelComingSoon": "Coming soon",
@@ -76,7 +73,6 @@
   "modelImportFolderBtn": "Import Model from Folder",
   "modelRecheckLink": "Already installed? Recheck",
   "modelRecheckingLabel": "Checking…",
-  "modelDownloadingLabel": "Downloading…",
   "modelStageDownload": "Download",
   "modelStageExtractVerify": "Verify & Extract",
   "modelStageInit": "Load Engine",
@@ -143,7 +139,6 @@
   "modelSelectedRestartSnack": "Selected as default model; restart app to switch",
   "modelSelectedActiveSnack": "Model switched",
   "modelSelectFailedSnack": "Could not select model. Check that the file exists.",
-  "modelGuideBrowserFallbackSnack": "Couldn't open browser — download link copied",
   "modelGuideStillMissingSnack": "No compatible model found yet. Check your installation.",
   "chipUnknownFallbackName": "this chipset",
   "chipUnsupportedTitle": "Chipset not yet supported",
@@ -528,14 +523,6 @@
   "radioStageDecode": "Decode",
   "radioStatusIdle": "Tap play to start endless radio",
   "radioStatusPaused": "Paused · tap to resume",
-  "radioStatusPlayingBuffered": "∞ Endless mode · Buffered +{bufferedSecs}s",
-  "@radioStatusPlayingBuffered": {
-    "placeholders": {
-      "bufferedSecs": {
-        "type": "int"
-      }
-    }
-  },
   "radioStatusPlayingPreparing": "∞ Endless mode · Preparing next…",
   "radioStatusPlayingFavorite": "Playing saved WAV clip",
   "radioStatusSavedClip": "Saved latest 30s to local WAV",
@@ -551,15 +538,12 @@
   "radioTunePromptLabel": "Sound prompt",
   "radioTunePromptHint": "Leave blank to use channel curation",
   "radioTuneBpmLabel": "Tempo (BPM)",
-  "radioTuneRenderModeLabel": "Render quality",
   "radioComposerTitle": "Composer",
   "radioComposerGenerate": "Generate",
   "radioFmFrequencyLabel": "Frequency",
   "radioBpmAutoTag": "Auto",
-  "radioPlayModeLabel": "Playback mode",
   "radioPlayModeRadio": "Radio flow",
   "radioPlayModeRolling": "∞ Endless track",
-  "radioAutoTailHint": "Auto-framed by engine",
   "radioQualityI": "I Fast",
   "radioQualityII": "II Balanced",
   "radioQualityIII": "III Studio",
@@ -636,33 +620,14 @@
       }
     }
   },
-  "radioInstrumentalTag": "Instrumental",
   "radioBackToInstrumental": "Back to instrumental (keep drafts)",
-  "radioSwitchAction": "Switch",
   "radioShowAllSongs": "Show all",
   "radioPlayingTag": "Playing",
   "radioStudioSaveFailed": "Could not save; previous state restored",
-  "radioStatusRollingBuffered": "∞ Rolling track · Buffered +{bufferedSecs}s",
-  "@radioStatusRollingBuffered": {
-    "placeholders": {
-      "bufferedSecs": {
-        "type": "int"
-      }
-    }
-  },
-  "radioStatusRollingPreparing": "∞ Rolling track · Continuing motif…",
   "radioThermalSevereHint": "Device warm · pacing next segment gently",
   "radioThermalCriticalHint": "Device hot · prebuffer paused to cool down",
   "radioDeleteFavoriteTooltip": "Delete saved clip",
   "radioFavoritePlayFailed": "Could not play saved clip",
-  "radioTotalSegments": "Segment {count}",
-  "@radioTotalSegments": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "benchmarkMusicIdleHeading": "Measure music flow on device",
   "benchmarkMusicRtfDefinition": "Music RTF: seconds to generate 1 second of 48 kHz stereo audio. With 30% double-buffering, ≤ 0.70 enables seamless endless radio playback on this device.",
   "benchmarkMusicIdleMeta": "Runs a public 10s instrumental preset · Offline",
@@ -730,7 +695,6 @@
   },
   "radioPromoteFavoriteTooltip": "Save to favorites",
   "radioRollingActiveHint": "Rolling motif · Extending session",
-  "radioUpNextReady": "Next track ready",
   "radioRollingExtendedCount": "Extended {count} segments",
   "@radioRollingExtendedCount": {
     "placeholders": {
@@ -768,7 +732,6 @@
   "radioImportPosterTooltip": "Import radio poster",
   "radioShareTrackTitle": "Send a Portable Radio",
   "radioShareStationTitle": "Share Custom Radio",
-  "radioShareCloseAction": "Close",
   "radioShareActionPoster": "Share poster",
   "radioShareActionSaveGallery": "Save to gallery",
   "radioShareActionWav": "Share .wav",
@@ -800,7 +763,6 @@
   "radioShareSavedFallbackSnack": "Opened share sheet to save poster",
   "radioShareFailedSnack": "Could not export radio poster",
   "radioShareWavFailedSnack": "Could not share .wav clip",
-  "radioImportDecodingHint": "Reading perforated grille…",
   "radioImportFailedSnack": "No valid Bellbird radio grille found in that image",
   "radioImportQueueBusySnack": "Import queue is busy — please try again in a moment",
   "radioImportConfirmTitle": "Punch Recipe Decoded",

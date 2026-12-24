@@ -42,14 +42,6 @@ internal class VoicesChannelHandler(
                 }
                 result.success(null)
             }
-            "getSpeechRate" -> {
-                result.success(VoicePreferences.getSpeechRate(appContext).toDouble())
-            }
-            "setSpeechRate" -> {
-                val rate = call.argument<Double>("rate")?.toFloat() ?: 1.0f
-                VoicePreferences.setSpeechRate(appContext, rate)
-                result.success(null)
-            }
             "getAppLanguage" -> {
                 result.success(VoicePreferences.getAppLanguage(appContext))
             }

@@ -336,11 +336,6 @@ class AppStrings {
     _ => _l10n.radioPresetDefault,
   };
 
-  String radioClipMeta({required String duration, int? bpm, required int seed}) {
-    final bpmPart = bpm != null ? '$bpm BPM · ' : '';
-    return '$duration · ${bpmPart}Seed $seed';
-  }
-
   String benchmarkMusicResultExplain(String rtfText, double rtf) =>
       rtf <= 0.70
       ? _l10n.benchmarkMusicResultExplainSmooth(rtfText)
@@ -363,8 +358,6 @@ class AppStrings {
   String get modelInfoSingleVoiceCloningUnavailableNote => _l10n.modelInfoSingleVoiceCloningUnavailableNote;
   String get modelInfoMusicNote => _l10n.modelInfoMusicNote;
   String get modelInfoSwitchModelBtn => _l10n.modelInfoSwitchModelBtn;
-  String get musicCanvasTitle => _l10n.musicCanvasTitle;
-  String get musicCanvasSubtitle => _l10n.musicCanvasSubtitle;
   String get chooseRoleHint => _l10n.chooseRoleHint;
   String get chooseVoiceHint => _l10n.chooseVoiceHint;
   String get missingModelDefaultError => _l10n.missingModelDefaultError;
@@ -373,7 +366,6 @@ class AppStrings {
   String get modelManageSubtitle => _l10n.modelManageSubtitle;
   String get modelInstalledSection => _l10n.modelInstalledSection;
   String get modelAvailableSection => _l10n.modelAvailableSection;
-  String get modelCapTts => _l10n.modelCapTts;
   String get modelCapVoiceClone => _l10n.modelCapVoiceClone;
   String get modelCapMusicGen => _l10n.modelCapMusicGen;
   String get modelComingSoon => _l10n.modelComingSoon;
@@ -396,7 +388,6 @@ class AppStrings {
   String get modelImportFolderBtn => _l10n.modelImportFolderBtn;
   String get modelRecheckLink => _l10n.modelRecheckLink;
   String get modelRecheckingLabel => _l10n.modelRecheckingLabel;
-  String get modelDownloadingLabel => _l10n.modelDownloadingLabel;
   String get modelStageDownload => _l10n.modelStageDownload;
   String get modelStageExtractVerify => _l10n.modelStageExtractVerify;
   String get modelStageInit => _l10n.modelStageInit;
@@ -439,7 +430,6 @@ class AppStrings {
   String get modelSelectedRestartSnack => _l10n.modelSelectedRestartSnack;
   String get modelSelectedActiveSnack => _l10n.modelSelectedActiveSnack;
   String get modelSelectFailedSnack => _l10n.modelSelectFailedSnack;
-  String get modelGuideBrowserFallbackSnack => _l10n.modelGuideBrowserFallbackSnack;
   String get modelGuideStillMissingSnack => _l10n.modelGuideStillMissingSnack;
   String get chipUnknownFallbackName => _l10n.chipUnknownFallbackName;
   String get chipUnsupportedTitle => _l10n.chipUnsupportedTitle;
@@ -690,7 +680,6 @@ class AppStrings {
   String get radioStageDecode => _l10n.radioStageDecode;
   String get radioStatusIdle => _l10n.radioStatusIdle;
   String get radioStatusPaused => _l10n.radioStatusPaused;
-  String radioStatusPlayingBuffered(int bufferedSecs) => _l10n.radioStatusPlayingBuffered(bufferedSecs);
   String get radioStatusPlayingPreparing => _l10n.radioStatusPlayingPreparing;
   String get radioStatusPlayingFavorite => _l10n.radioStatusPlayingFavorite;
   String get radioStatusSavedClip => _l10n.radioStatusSavedClip;
@@ -706,15 +695,12 @@ class AppStrings {
   String get radioTunePromptLabel => _l10n.radioTunePromptLabel;
   String get radioTunePromptHint => _l10n.radioTunePromptHint;
   String get radioTuneBpmLabel => _l10n.radioTuneBpmLabel;
-  String get radioTuneRenderModeLabel => _l10n.radioTuneRenderModeLabel;
   String get radioComposerTitle => _l10n.radioComposerTitle;
   String get radioComposerGenerate => _l10n.radioComposerGenerate;
   String get radioFmFrequencyLabel => _l10n.radioFmFrequencyLabel;
   String get radioBpmAutoTag => _l10n.radioBpmAutoTag;
-  String get radioPlayModeLabel => _l10n.radioPlayModeLabel;
   String get radioPlayModeRadio => _l10n.radioPlayModeRadio;
   String get radioPlayModeRolling => _l10n.radioPlayModeRolling;
-  String get radioAutoTailHint => _l10n.radioAutoTailHint;
   String get radioQualityI => _l10n.radioQualityI;
   String get radioQualityII => _l10n.radioQualityII;
   String get radioQualityIII => _l10n.radioQualityIII;
@@ -770,19 +756,14 @@ class AppStrings {
   String get radioLyricNoSongsYet => _l10n.radioLyricNoSongsYet;
   String get radioLyricBuiltinHint => _l10n.radioLyricBuiltinHint;
   String radioLyricOriginTag(String title) => _l10n.radioLyricOriginTag(title);
-  String get radioInstrumentalTag => _l10n.radioInstrumentalTag;
   String get radioBackToInstrumental => _l10n.radioBackToInstrumental;
-  String get radioSwitchAction => _l10n.radioSwitchAction;
   String get radioShowAllSongs => _l10n.radioShowAllSongs;
   String get radioPlayingTag => _l10n.radioPlayingTag;
   String get radioStudioSaveFailed => _l10n.radioStudioSaveFailed;
-  String radioStatusRollingBuffered(int bufferedSecs) => _l10n.radioStatusRollingBuffered(bufferedSecs);
-  String get radioStatusRollingPreparing => _l10n.radioStatusRollingPreparing;
   String get radioThermalSevereHint => _l10n.radioThermalSevereHint;
   String get radioThermalCriticalHint => _l10n.radioThermalCriticalHint;
   String get radioDeleteFavoriteTooltip => _l10n.radioDeleteFavoriteTooltip;
   String get radioFavoritePlayFailed => _l10n.radioFavoritePlayFailed;
-  String radioTotalSegments(int count) => _l10n.radioTotalSegments(count);
   String get benchmarkMusicIdleHeading => _l10n.benchmarkMusicIdleHeading;
   String get benchmarkMusicRtfDefinition => _l10n.benchmarkMusicRtfDefinition;
   String get benchmarkMusicIdleMeta => _l10n.benchmarkMusicIdleMeta;
@@ -795,7 +776,6 @@ class AppStrings {
   String radioRecentCacheEntry(int count) => _l10n.radioRecentCacheEntry(count);
   String get radioPromoteFavoriteTooltip => _l10n.radioPromoteFavoriteTooltip;
   String get radioRollingActiveHint => _l10n.radioRollingActiveHint;
-  String get radioUpNextReady => _l10n.radioUpNextReady;
   String radioRollingExtendedCount(int count) => _l10n.radioRollingExtendedCount(count);
   String radioUpNextPreparingPct(int pct) => _l10n.radioUpNextPreparingPct(pct);
   String radioUpNextPreparingStage(String stage) => _l10n.radioUpNextPreparingStage(stage);
@@ -805,7 +785,6 @@ class AppStrings {
   String get radioImportPosterTooltip => _l10n.radioImportPosterTooltip;
   String get radioShareTrackTitle => _l10n.radioShareTrackTitle;
   String get radioShareStationTitle => _l10n.radioShareStationTitle;
-  String get radioShareCloseAction => _l10n.radioShareCloseAction;
   String get radioShareActionPoster => _l10n.radioShareActionPoster;
   String get radioShareActionSaveGallery => _l10n.radioShareActionSaveGallery;
   String get radioShareActionWav => _l10n.radioShareActionWav;
@@ -829,7 +808,6 @@ class AppStrings {
   String get radioShareSavedFallbackSnack => _l10n.radioShareSavedFallbackSnack;
   String get radioShareFailedSnack => _l10n.radioShareFailedSnack;
   String get radioShareWavFailedSnack => _l10n.radioShareWavFailedSnack;
-  String get radioImportDecodingHint => _l10n.radioImportDecodingHint;
   String get radioImportFailedSnack => _l10n.radioImportFailedSnack;
   String get radioImportQueueBusySnack => _l10n.radioImportQueueBusySnack;
   String get radioImportConfirmTitle => _l10n.radioImportConfirmTitle;

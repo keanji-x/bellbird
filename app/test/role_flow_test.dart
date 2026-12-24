@@ -129,7 +129,7 @@ void main() {
   testWidgets('Role failure keeps edit and settings without a speed fallback', (
     tester,
   ) async {
-    final bridge = FakeVoicePlatformBridge(speechRate: 1.5);
+    final bridge = FakeVoicePlatformBridge();
     await tester.pumpWidget(
       MaterialApp(
         home: BraunVoiceHome(bridge: bridge, roleApi: _FailedCatalog()),
@@ -142,7 +142,6 @@ void main() {
     await tester.tap(find.byKey(const Key('play_pause_btn')));
     await tester.pump();
     expect(bridge.lastPreviewRate, 1.0);
-    expect(bridge.speechRate, 1.5);
   });
 
   testWidgets('Replacing a file keeps the prior selection until confirmation', (
