@@ -80,12 +80,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get modelInfoSwitchModelBtn => 'เปลี่ยนโมเดล';
 
   @override
-  String get musicCanvasTitle => 'สตูดิโอดนตรี';
-
-  @override
-  String get musicCanvasSubtitle => 'พื้นที่พร้อมสำหรับโมเดลสร้างเพลงบนอุปกรณ์';
-
-  @override
   String get chooseRoleHint => 'เลือกบทบาท';
 
   @override
@@ -114,9 +108,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get modelAvailableSection => 'พร้อมดาวน์โหลด';
-
-  @override
-  String get modelCapTts => 'อ่านออกเสียงข้อความ';
 
   @override
   String get modelCapVoiceClone => 'โคลนเสียง';
@@ -184,9 +175,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get modelRecheckingLabel => 'กำลังตรวจสอบ…';
-
-  @override
-  String get modelDownloadingLabel => 'กำลังดาวน์โหลด…';
 
   @override
   String get modelStageDownload => 'ดาวน์โหลด';
@@ -361,10 +349,6 @@ class AppLocalizationsTh extends AppLocalizations {
   @override
   String get modelSelectFailedSnack =>
       'ไม่สามารถเลือกโมเดลได้ กรุณาตรวจสอบว่าไฟล์ยังมีอยู่';
-
-  @override
-  String get modelGuideBrowserFallbackSnack =>
-      'เปิดเบราว์เซอร์ไม่ได้ — คัดลอกลิงก์ดาวน์โหลดแล้ว';
 
   @override
   String get modelGuideStillMissingSnack =>
@@ -1255,11 +1239,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioStatusPaused => 'หยุดชั่วคราว · แตะเพื่อเล่นต่อ';
 
   @override
-  String radioStatusPlayingBuffered(int bufferedSecs) {
-    return '∞ โหมดต่อเนื่อง · บัฟเฟอร์ +$bufferedSecs วินาที';
-  }
-
-  @override
   String get radioStatusPlayingPreparing =>
       '∞ โหมดต่อเนื่อง · กำลังเตรียมช่วงถัดไป…';
 
@@ -1307,9 +1286,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioTuneBpmLabel => 'จังหวะ (BPM)';
 
   @override
-  String get radioTuneRenderModeLabel => 'คุณภาพเรนเดอร์';
-
-  @override
   String get radioComposerTitle => 'สตูดิโอ';
 
   @override
@@ -1322,16 +1298,10 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioBpmAutoTag => 'อัตโนมัติ';
 
   @override
-  String get radioPlayModeLabel => 'รูปแบบการเล่น';
-
-  @override
   String get radioPlayModeRadio => 'วิทยุต่อเนื่อง';
 
   @override
   String get radioPlayModeRolling => '∞ ต่อเพลงไม่สิ้นสุด';
-
-  @override
-  String get radioAutoTailHint => 'จัดการความยาวอัตโนมัติ';
 
   @override
   String get radioQualityI => 'I เร็ว';
@@ -1508,13 +1478,7 @@ class AppLocalizationsTh extends AppLocalizations {
   }
 
   @override
-  String get radioInstrumentalTag => 'บรรเลง';
-
-  @override
   String get radioBackToInstrumental => 'กลับเป็นเพลงบรรเลง (เก็บเนื้อเพลงไว้)';
-
-  @override
-  String get radioSwitchAction => 'สลับ';
 
   @override
   String get radioShowAllSongs => 'ทั้งหมด';
@@ -1524,14 +1488,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioStudioSaveFailed => 'บันทึกไม่สำเร็จ กู้คืนค่าเดิมแล้ว';
-
-  @override
-  String radioStatusRollingBuffered(int bufferedSecs) {
-    return '∞ เพลงต่อเนื่อง · บัฟเฟอร์ +$bufferedSecs วินาที';
-  }
-
-  @override
-  String get radioStatusRollingPreparing => '∞ เพลงต่อเนื่อง · กำลังต่อทำนอง…';
 
   @override
   String get radioThermalSevereHint =>
@@ -1546,11 +1502,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioFavoritePlayFailed => 'ไม่สามารถเล่นคลิปที่บันทึกได้';
-
-  @override
-  String radioTotalSegments(int count) {
-    return 'ช่วงที่ $count';
-  }
 
   @override
   String get benchmarkMusicIdleHeading => 'วัดความลื่นไหลของดนตรีบนอุปกรณ์';
@@ -1663,9 +1614,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioRollingActiveHint => 'ทำนองต่อเนื่อง · กำลังต่อช่วงถัดไป';
 
   @override
-  String get radioUpNextReady => 'เพลงถัดไปพร้อมแล้ว';
-
-  @override
   String radioRollingExtendedCount(int count) {
     return 'ต่อทำนองไร้รอยต่อ $count ช่วง';
   }
@@ -1699,9 +1647,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioShareStationTitle => 'แชร์คลื่นวิทยุที่สร้างเอง';
-
-  @override
-  String get radioShareCloseAction => 'ปิด';
 
   @override
   String get radioShareActionPoster => 'แชร์โปสเตอร์';
@@ -1769,9 +1714,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioShareWavFailedSnack => 'ไม่สามารถแชร์ไฟล์ .wav ได้';
-
-  @override
-  String get radioImportDecodingHint => 'กำลังอ่านตะแกรงรูเจาะ…';
 
   @override
   String get radioImportFailedSnack =>

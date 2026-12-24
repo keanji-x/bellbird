@@ -17,7 +17,6 @@ import java.util.UUID
 object VoicePreferences {
     private const val PREF_NAME = "bellbird_voice_prefs"
     private const val KEY_DEFAULT_VOICE_ID = "default_voice_id"
-    private const val KEY_SPEECH_RATE = "speech_rate"
     private const val KEY_DEFAULT_STYLE_PRESET_ID = "default_style_preset_id"
     private const val KEY_CUSTOM_STYLE_PRESETS_JSON = "custom_style_presets_json"
     private const val KEY_LAST_MODEL_SOURCE_KEY = "last_model_source_key"
@@ -68,13 +67,6 @@ object VoicePreferences {
 
     fun setDefaultVoiceId(context: Context, voiceId: String) {
         prefs(context).edit().putString(KEY_DEFAULT_VOICE_ID, voiceId).apply()
-    }
-
-    fun getSpeechRate(context: Context): Float =
-        prefs(context).getFloat(KEY_SPEECH_RATE, 1.0f).coerceIn(0.5f, 2.5f)
-
-    fun setSpeechRate(context: Context, rate: Float) {
-        prefs(context).edit().putFloat(KEY_SPEECH_RATE, rate.coerceIn(0.5f, 2.5f)).apply()
     }
 
     internal data class AppLanguageResolution(

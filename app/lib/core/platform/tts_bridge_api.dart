@@ -11,8 +11,6 @@ abstract class TtsBridgeApi {
   Future<List<VoiceItem>> listVoices();
   Future<String> getDefaultVoiceId();
   Future<void> setDefaultVoiceId(String voiceId);
-  Future<double> getSpeechRate();
-  Future<void> setSpeechRate(double rate);
   Future<void> startPreview({
     required int requestId,
     String? controlPrompt,
@@ -74,24 +72,6 @@ class AndroidTtsBridge implements TtsBridgeApi {
       });
     } on MissingPluginException {
       // No-op on non-Android hosts
-    }
-  }
-
-  @override
-  Future<double> getSpeechRate() async {
-    try {
-      return (await _channel.invokeMethod<double>('getSpeechRate')) ?? 1.0;
-    } on Exception {
-      return 1.0;
-    }
-  }
-
-  @override
-  Future<void> setSpeechRate(double rate) async {
-    try {
-      await _channel.invokeMethod<void>('setSpeechRate', {'rate': rate});
-    } on MissingPluginException {
-      // No-op
     }
   }
 

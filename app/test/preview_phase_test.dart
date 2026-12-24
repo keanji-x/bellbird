@@ -195,7 +195,6 @@ void main() {
       final fake = FakeVoicePlatformBridge(
         initialization: ready.future,
         defaultVoiceId: 'speaker_calm',
-        speechRate: 1.5,
         autoPlay: false,
       );
       await _mount(tester, fake);
