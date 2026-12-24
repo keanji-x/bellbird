@@ -5,7 +5,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class WarmupTicket(
-    val key: String,
+    @Volatile var key: String,
     val presetId: String,
     @Volatile var modelGeneration: Long,
     private val cancelFn: () -> Unit,
@@ -126,6 +126,16 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
         synchronized(lock) {
             if (active === ticket && ticket.modelGeneration <= 0L) {
                 ticket.modelGeneration = modelGeneration
+            }
+        }
+    }
+
+    /** Updates an active cold-start ticket's key once duration resolution runs after init. */
+    fun resolveAlignedKey(ticket: WarmupTicket, alignedKey: String) {
+        if (alignedKey.isBlank()) return
+        synchronized(lock) {
+            if (active === ticket && !ticket.cancelled.get()) {
+                ticket.key = alignedKey
             }
         }
     }

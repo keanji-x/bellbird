@@ -93,6 +93,14 @@ pub trait AceMusicRunner: Send + Sync {
     fn decoder_supports_256(&self) -> bool {
         false
     }
+
+    fn recommended_segment_duration_ms(&self) -> u32 {
+        0
+    }
+
+    fn resolve_segment_duration_ms(&self, _prompt: &crate::frontend::SongPrompt) -> u32 {
+        0
+    }
 }
 
 impl AceMusicRunner for AceMusicPipeline {
@@ -120,6 +128,14 @@ impl AceMusicRunner for AceMusicPipeline {
     fn decoder_supports_256(&self) -> bool {
         AceMusicPipeline::decoder_supports_256(self)
     }
+
+    fn recommended_segment_duration_ms(&self) -> u32 {
+        AceMusicPipeline::recommended_segment_duration_ms(self)
+    }
+
+    fn resolve_segment_duration_ms(&self, prompt: &crate::frontend::SongPrompt) -> u32 {
+        AceMusicPipeline::resolve_segment_duration_ms(self, prompt)
+    }
 }
 
 /// Runtime-managed ACE Music model holding a staged [`AceMusicPipeline`] and health state.
@@ -146,6 +162,14 @@ impl AceLoadedModel {
 
     pub fn pipeline(&self) -> &Arc<AceMusicPipeline> {
         &self.pipeline
+    }
+
+    pub fn recommended_segment_duration_ms(&self) -> u32 {
+        self.pipeline.recommended_segment_duration_ms()
+    }
+
+    pub fn resolve_segment_duration_ms(&self, prompt: &crate::frontend::SongPrompt) -> u32 {
+        self.pipeline.resolve_segment_duration_ms(prompt)
     }
 
     pub fn mark_unhealthy(&self) {

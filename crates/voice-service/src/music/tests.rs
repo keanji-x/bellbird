@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use crate::ffi::{
     bellbird_model_modality, bellbird_music_get_progress, bellbird_music_open_self_check,
-    bellbird_music_open_stream, bellbird_music_read_pcm_into, bellbird_music_stream_free,
-    VoiceChunkMeta, VoiceStatus,
+    bellbird_music_open_stream, bellbird_music_read_pcm_into,
+    bellbird_music_recommended_duration_ms, bellbird_music_resolve_duration_ms,
+    bellbird_music_stream_free, VoiceChunkMeta, VoiceStatus,
 };
 use crate::{
     current_engine, is_htp_active, list_voices, output_sample_rate, runtime, unload_model,
@@ -166,6 +167,11 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
     }
 
     assert_eq!(bellbird_model_modality(), ModelModality::Music as u8);
+    assert_eq!(bellbird_music_recommended_duration_ms(), 0);
+    unsafe {
+        let req = CString::new(r#"{"caption":"lofi","duration_secs":28.16}"#).unwrap();
+        assert_eq!(bellbird_music_resolve_duration_ms(req.as_ptr()), 0);
+    }
     assert_eq!(output_sample_rate(), MUSIC_SAMPLE_RATE);
     assert!(is_htp_active());
     assert!(list_voices().is_empty());
@@ -223,7 +229,87 @@ fn music_modality_routing_alignment_progress_cancel_and_self_check() {
     // Unload clears DEFAULT_MUSIC_SLOT cleanly.
     unload_model(handle_id).unwrap();
     assert_eq!(bellbird_model_modality(), ModelModality::Unknown as u8);
+    assert_eq!(bellbird_music_recommended_duration_ms(), 0);
     assert_eq!(output_sample_rate(), 0);
+
+    // Verify bellbird_music_recommended_duration_ms and bellbird_music_resolve_duration_ms
+    // delegate to the active music binding and fail closed on invalid/duplicate-key/non-default JSON.
+    struct FixedDurationRunner(u32);
+    impl MusicRunner for FixedDurationRunner {
+        fn run_streaming(
+            &self,
+            _: &MusicRequestParams,
+            _: &CancelToken,
+            _: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            Ok(None)
+        }
+        fn recommended_duration_ms(&self) -> u32 {
+            self.0
+        }
+        fn resolve_duration_ms(&self, params: &MusicRequestParams) -> u32 {
+            if params.lyrics.len() > 200 {
+                28_160
+            } else {
+                self.0
+            }
+        }
+    }
+    unsafe {
+        assert_eq!(bellbird_music_resolve_duration_ms(ptr::null()), 0);
+    }
+    for expected in [28_160u32, 29_440u32] {
+        let dur_model = Arc::new(DummyMusicModel { healthy: AtomicBool::new(true) });
+        let dur_prot = runtime().register_protected(Arc::clone(&dur_model) as Arc<dyn LoadedModel>).unwrap();
+        let dur_handle = dur_prot.handle();
+        {
+            let mut slot = DEFAULT_MUSIC_SLOT.write().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(DefaultMusicBinding {
+                protected: dur_prot,
+                model: Arc::clone(&dur_model) as Arc<dyn LoadedModel>,
+                runner: Arc::new(FixedDurationRunner(expected)),
+                rolling_anchor: Arc::new(Mutex::new(RollingAnchorStore::default())),
+                thermal: runtime().thermal().clone(),
+                source: ModelSourceKey::Path("ace_dur_test.qtts".into()),
+                active_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            });
+        }
+        assert_eq!(bellbird_music_recommended_duration_ms(), expected);
+        unsafe {
+            let def_req = CString::new(r#"{"caption":"lofi","duration_secs":28.16}"#).unwrap();
+            assert_eq!(bellbird_music_resolve_duration_ms(def_req.as_ptr()), expected);
+
+            let long_lyrics = "a".repeat(220);
+            let long_req = CString::new(format!(
+                r#"{{"caption":"lofi","lyrics":"{long_lyrics}","duration_secs":28.16}}"#
+            ))
+            .unwrap();
+            assert_eq!(bellbird_music_resolve_duration_ms(long_req.as_ptr()), 28_160);
+
+            for bad_or_non_default in [
+                r#"{"caption":"lofi","duration_secs":28.15}"#,
+                r#"{"caption":"lofi","duration_secs":28.17}"#,
+                r#"{"caption":"lofi","duration_secs":10.0}"#,
+                r#"{"caption":"lofi","duration_secs":5.12}"#,
+                r#"{"caption":"lofi","duration_secs":28.16,"duration_secs":28.16}"#,
+                r#"{"caption":"lofi","duration_secs":"28.16"}"#,
+                r#"{malformed"#,
+            ] {
+                let c = CString::new(bad_or_non_default).unwrap();
+                assert_eq!(
+                    bellbird_music_resolve_duration_ms(c.as_ptr()),
+                    0,
+                    "input={bad_or_non_default}"
+                );
+            }
+        }
+        unload_model(dur_handle).unwrap();
+        assert_eq!(bellbird_music_recommended_duration_ms(), 0);
+        unsafe {
+            let def_req = CString::new(r#"{"caption":"lofi","duration_secs":28.16}"#).unwrap();
+            assert_eq!(bellbird_music_resolve_duration_ms(def_req.as_ptr()), 0);
+        }
+    }
 
     // Cancellation test with waiting worker.
     let cancel_model = Arc::new(DummyMusicModel { healthy: AtomicBool::new(true) });

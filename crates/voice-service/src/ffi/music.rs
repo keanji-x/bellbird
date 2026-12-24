@@ -9,12 +9,47 @@ use super::{cstr_to_string, map_err, VoiceChunkMeta, VoiceStatus};
 use crate::music::{
     parse_music_request_json, BellbirdMusicProgress, MusicStreamHandle, MUSIC_FRAME_BYTES,
 };
-use crate::{active_modality, open_music_self_check, open_music_stream};
+use crate::{
+    active_modality, music_recommended_duration_ms, music_resolve_duration_ms,
+    open_music_self_check, open_music_stream,
+};
 
 /// Return the active model modality: `0 = Unknown`, `1 = Tts`, `2 = Music`.
 #[no_mangle]
 pub extern "C" fn bellbird_model_modality() -> u8 {
     active_modality() as u8
+}
+
+/// Return the recommended default radio segment duration in ms for the active music model,
+/// or `0` when the active model is not music.
+#[no_mangle]
+pub extern "C" fn bellbird_music_recommended_duration_ms() -> u32 {
+    music_recommended_duration_ms()
+}
+
+/// Resolve the aligned segment duration in ms for a specific music request JSON,
+/// returning `0` when the request is invalid, contains duplicate keys, is non-default,
+/// or no music model is active.
+///
+/// # Safety
+/// - `request_json` must be a valid non-null NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_music_resolve_duration_ms(request_json: *const c_char) -> u32 {
+    if request_json.is_null() {
+        return 0;
+    }
+    if std::ffi::CStr::from_ptr(request_json).to_bytes().len()
+        > crate::music::MAX_MUSIC_REQUEST_JSON_BYTES
+    {
+        return 0;
+    }
+    let Ok(json) = cstr_to_string(request_json) else {
+        return 0;
+    };
+    let Ok(params) = parse_music_request_json(&json) else {
+        return 0;
+    };
+    music_resolve_duration_ms(&params)
 }
 
 /// Open a pull-mode 48 kHz stereo music generation stream from a validated JSON request.

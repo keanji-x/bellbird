@@ -189,6 +189,8 @@ typedef struct BellbirdMusicProgress {
 } BellbirdMusicProgress;
 
 uint8_t bellbird_model_modality(void);
+uint32_t bellbird_music_recommended_duration_ms(void);
+uint32_t bellbird_music_resolve_duration_ms(const char* request_json);
 VoiceStatus bellbird_music_open_stream(
     const char* request_json,
     const VoiceCancelToken* cancel_token,

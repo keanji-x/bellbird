@@ -9,7 +9,7 @@ use crate::{
     frontend::PreparedSong,
     invalid, wall_ms,
 };
-use super::{flow, AceMusicPipeline, MusicProgress, MusicStage, ROLLING_REDO_FRAMES};
+use super::{flow, AceMusicPipeline, MusicProgress, MusicStage};
 
 pub(super) const TEXT_COND_CACHE_CAP: usize = 4;
 
@@ -102,8 +102,8 @@ pub(super) fn choose_flow_group(
         if resolved_reference.is_none() {
             return true;
         }
-        let sd_redo = flow::window_overlap(sd.frames).min(ROLLING_REDO_FRAMES);
-        let long_redo = flow::window_overlap(cfg.frames).min(ROLLING_REDO_FRAMES);
+        let sd_redo = flow::window_overlap(sd.frames).min(flow::window_redo(sd.frames));
+        let long_redo = flow::window_overlap(cfg.frames).min(flow::window_redo(cfg.frames));
         let short_ref = resolve_effective_reference(resolved_reference, tok_len, sd.frames, sd_redo);
         let long_ref = resolve_effective_reference(resolved_reference, tok_len, cfg.frames, long_redo);
         matches!((short_ref, long_ref), (None, None))

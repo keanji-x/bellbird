@@ -1308,6 +1308,39 @@ static int validate_int_array_len(JNIEnv* env, jintArray arr, jsize min_len) {
 }
 
 JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicRecommendedDurationMs(
+    JNIEnv* env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    return (jlong)bellbird_music_recommended_duration_ms();
+}
+
+JNIEXPORT jlong JNICALL
+Java_io_bellbird_tts_EngineBridge_nativeMusicResolveDurationMs(
+    JNIEnv* env,
+    jclass clazz,
+    jstring j_request_json
+) {
+    (void)clazz;
+    if (!j_request_json || (*env)->ExceptionCheck(env)) {
+        return 0;
+    }
+    char* req_json = jstring_to_utf8(env, j_request_json);
+    if (!req_json || (*env)->ExceptionCheck(env)) {
+        free(req_json);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+        }
+        return 0;
+    }
+    uint32_t ms = bellbird_music_resolve_duration_ms(req_json);
+    free(req_json);
+    return (jlong)ms;
+}
+
+JNIEXPORT jlong JNICALL
 Java_io_bellbird_tts_EngineBridge_nativeMusicOpenStream(
     JNIEnv* env,
     jclass clazz,

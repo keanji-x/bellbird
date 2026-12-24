@@ -1239,15 +1239,15 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
         }
     }
 
-    // 7.2s -> 180 frames (> 72 window). Window 3 finalizes 136 frames >= 128 -> GPU decode #1
-    // starts BEFORE Window 4 LM runs (prefix_len + 152).
+    // 8.0s -> 200 frames (> 72 window). With ov16/redo8, Window 3 ends at 184 and finalizes
+    // 176 frames >= 128 -> GPU decode #1 starts BEFORE Window 4 LM runs (prefix_len + 184).
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "intra song stream".into(), lyrics: "".into(), duration_secs: 7.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "intra song stream".into(), lyrics: "".into(), duration_secs: 8.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
     let prefix_len = prepare_song(&req.prompt, assets.tokenizer(), assets.special_tokens(), &cfg, cap).unwrap().lm_prefix_ids.len();
-    let threshold_pos = prefix_len + 152;
+    let threshold_pos = prefix_len + 184;
 
     let max_draft_stream = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let saw_early_decode = Arc::new(AtomicBool::new(false));
@@ -1276,8 +1276,8 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
         &CancelToken::new(),
         &mut AceStreamHooks::new(&mut noop_prog, &mut on_pcm),
     ).unwrap();
-    assert_eq!(stream_info.frames, 180);
-    assert_eq!(stream_pcm.len(), 180 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+    assert_eq!(stream_info.frames, 200);
+    assert_eq!(stream_pcm.len(), 200 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
     assert!(saw_early_decode.load(Ordering::SeqCst), "expected Window 3 GPU decode BEFORE Window 4 LM ran");
 
     // Compare bit-for-bit against monolithic path (dual_residency_enabled = false).
@@ -1781,7 +1781,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
     }
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "on step drain".into(), lyrics: "".into(), duration_secs: 7.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "on step drain".into(), lyrics: "".into(), duration_secs: 8.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1794,8 +1794,8 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         Arc::new(WaitBe {
             health: Arc::new(AccelBackendHealth::new()),
             gate: gate.clone(),
-            threshold_pos: prefix_len + 152,
-            last_pos: prefix_len + 168,
+            threshold_pos: prefix_len + 184,
+            last_pos: prefix_len + 208,
             hit_last_pos: hit_last_pos.clone(),
             drained: drained_before_window_end.clone(),
         }),
@@ -1809,7 +1809,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         }
     };
     let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut AceStreamHooks::new(&mut noop_prog, &mut on_pcm)).unwrap();
-    assert_eq!(info.frames, 180);
+    assert_eq!(info.frames, 220);
     assert!(
         drained_before_window_end.load(Ordering::SeqCst),
         "expected GPU PCM chunk to drain inside DsparkSession::step_until before last LM round"
@@ -1888,7 +1888,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
 
-    // 1. frames=256, ref=128, overlap=32, target=520 (20.8s): streaming == monolithic bit-for-bit.
+    // 1. frames=256, ref=128, overlap=16, redo=8, target=520 (20.8s): streaming == monolithic bit-for-bit.
     let mut ref_128 = vec![0.0f32; 128 * LATENT_DIM];
     for (i, v) in ref_128.iter_mut().enumerate() { *v = ((i % 13) as f32) * 0.01; }
     let req = MusicRequest {
@@ -1916,7 +1916,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     assert_eq!(s_song.latents, m_song.latents);
     assert_eq!(s_song.pcm_stereo, m_song.pcm_stereo);
 
-    // 2. Oversized ref=255 (frames=256, overlap=32, target=520) parity:
+    // 2. Oversized ref=255 (frames=256, overlap=16, redo=8, target=520) parity:
     //    (a) without EOS: BOTH streaming and monolithic keep 255 frames and match bit-for-bit.
     let ref_255 = vec![0.02f32; 255 * LATENT_DIM];
     let full_ref_req = MusicRequest {
@@ -4267,4 +4267,285 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
     assert!(err.to_string().contains("unhealthy"), "expected unhealthy error, got: {err}");
     // Must NOT silently flip triple_residency_enabled to false when propagating Unhealthy.
     assert!(pipe.resident.lock().unwrap().triple_residency_enabled);
+}
+
+#[test]
+fn ov16_redo8_window_coverage_for_704f_and_736f() {
+    assert_eq!(flow::window_overlap(256), 16);
+    assert_eq!(flow::window_redo(256), 8);
+    assert_eq!(flow::window_overlap(72), 16);
+    assert_eq!(flow::window_redo(72), 8);
+    assert_eq!(flow::window_overlap(16), 8);
+    assert_eq!(flow::window_redo(16), 8);
+    assert_eq!(flow::window_overlap(768), 256);
+    assert_eq!(flow::window_redo(768), 16);
+
+    let simulate_windows = |frames: usize, total: usize| -> Vec<(usize, usize, usize, usize)> {
+        let max_ov = flow::window_overlap(frames);
+        let redo_cap = flow::window_redo(frames);
+        let mut rendered = 0usize;
+        let mut out = Vec::new();
+        while rendered < total {
+            let ov = rendered.min(max_ov);
+            let start = rendered - ov;
+            let end = (start + frames).min(total);
+            let redo = ov.min(redo_cap);
+            let finalized = if end == total { total } else { end.saturating_sub(redo_cap) };
+            out.push((start, end, redo, finalized));
+            rendered = end;
+        }
+        out
+    };
+
+    // 704f (28.16s): 3 windows [0..256, 240..496, 480..704], finalized [248, 488, 704].
+    assert_eq!(
+        simulate_windows(256, 704),
+        vec![(0, 256, 0, 248), (240, 496, 8, 488), (480, 704, 8, 704)]
+    );
+    // 736f (29.44s): 3 exact full 256f windows [0..256, 240..496, 480..736], finalized [248, 488, 736].
+    assert_eq!(
+        simulate_windows(256, 736),
+        vec![(0, 256, 0, 248), (240, 496, 8, 488), (480, 736, 8, 736)]
+    );
+    // >256f keeps legacy ov256/redo16 behavior.
+    assert_eq!(
+        simulate_windows(768, 1024),
+        vec![(0, 768, 0, 752), (512, 1024, 16, 1024)]
+    );
+}
+
+#[test]
+fn recommended_segment_duration_ms_aligns_npu_vs_vulkan() {
+    let tmp = crate::TempTestDir::new("pipe_rec_dur");
+    let (cap, pmax, lmax, budget, fp) = (1152, 128, 128, 250, [0x77; 16]);
+    let assets_256 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("m256.qtts"), cap, 256, pmax, lmax, budget, fp,
+    ));
+    let mk_cfg = |frames: usize, short_dit: Option<crate::config::ShortDitMeta>| AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None,
+        render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    let meta = synth_test_npu_decoder_meta();
+    let be = Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) });
+    let dec = Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+
+    // NPU + cfg.frames == 256 -> 29,440 ms (736f).
+    let npu_256 = Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_256.clone(), tmp.0.clone(), mk_cfg(256, None), be.clone(), meta.clone(),
+    ));
+    assert_eq!(npu_256.recommended_segment_duration_ms(), 29_440);
+    assert_eq!(AceLoadedModel::new(npu_256, "ace-v5").recommended_segment_duration_ms(), 29_440);
+
+    // NPU + short_dit.frames == 256 while cfg.frames == 768 -> 28,160 ms (unequal-width short group).
+    let sd_256 = crate::config::ShortDitMeta { frames: 256, dit_seq: budget + 2 + 256, text_budget: None };
+    let npu_sd256 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_256.clone(), tmp.0.clone(), mk_cfg(768, Some(sd_256)), be.clone(), meta.clone(),
+    );
+    assert_eq!(npu_sd256.recommended_segment_duration_ms(), 28_160);
+
+    // NPU + non-256 frames -> 28,160 ms (704f fallback).
+    let npu_768 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_256.clone(), tmp.0.clone(), mk_cfg(768, None), be.clone(), meta,
+    );
+    assert_eq!(npu_768.recommended_segment_duration_ms(), 28_160);
+
+    // External/Vulkan + 256f -> 28,160 ms (704f = 3x256f/224s Vulkan blocks).
+    let ext_256 = Arc::new(AceMusicPipeline::with_backend_and_decoder(
+        assets_256, tmp.0.clone(), mk_cfg(256, None), be, dec,
+    ));
+    assert_eq!(ext_256.recommended_segment_duration_ms(), 28_160);
+    assert_eq!(AceLoadedModel::new(ext_256, "ace-v4").recommended_segment_duration_ms(), 28_160);
+}
+
+#[test]
+fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
+    let tmp = crate::TempTestDir::new("pipe_resolve_dur");
+    let (cap, pmax, lmax, budget, fp) = (1152, 128, 128, 250, [0x78; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("m256.qtts"), cap, 256, pmax, lmax, budget, fp,
+    ));
+    let mk_cfg = |frames: usize, short_dit: Option<crate::config::ShortDitMeta>| AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None,
+        render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    let meta = synth_test_npu_decoder_meta();
+    let be = Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) });
+    let dec = Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0))));
+    let cfg_256 = mk_cfg(256, None);
+    let npu_256 = Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
+        assets.clone(), tmp.0.clone(), cfg_256.clone(), be.clone(), meta.clone(),
+    ));
+    let npu_loaded = AceLoadedModel::new(npu_256.clone(), "ace-v5");
+    let sd_256 = crate::config::ShortDitMeta { frames: 256, dit_seq: budget + 2 + 256, text_budget: None };
+    let npu_sd256 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets.clone(), tmp.0.clone(), mk_cfg(768, Some(sd_256)), be.clone(), meta,
+    );
+    let ext_256 = AceMusicPipeline::with_backend_and_decoder(
+        assets.clone(), tmp.0.clone(), cfg_256.clone(), be, dec,
+    );
+
+    let short_prompt = SongPrompt {
+        caption: "warm lofi".into(),
+        lyrics: String::new(),
+        duration_secs: 28.16,
+        bpm: Some(90),
+        keyscale: Some("C major".into()),
+        timesignature: Some("4/4".into()),
+        language: None,
+    };
+    // Normal lyrics on NPU cfg.frames=256, cap=1152 -> 29,440 ms (736f).
+    assert_eq!(npu_256.resolve_segment_duration_ms(&short_prompt), 29_440);
+    assert_eq!(npu_loaded.resolve_segment_duration_ms(&short_prompt), 29_440);
+
+    // Build long lyrics whose LM prefix lands strictly in (1152 - 736, 1152 - 704] = (416, 448].
+    let max_frames = cfg_256.capacity.min(cfg_256.frames.saturating_mul(16)).max(cfg_256.frames);
+    let mut long_prompt = short_prompt.clone();
+    long_prompt.lyrics = "a".repeat(120);
+    loop {
+        let prep_704 = prepare_song(&long_prompt, assets.tokenizer(), assets.special_tokens(), &cfg_256, max_frames).unwrap();
+        let prefix_len = prep_704.lm_prefix_ids.len();
+        if prefix_len + 736 > cap {
+            assert!(prefix_len + 704 <= cap, "prefix_len={prefix_len} exceeded 704f budget");
+            assert_eq!(prep_704.target_frames, 704);
+            break;
+        }
+        long_prompt.lyrics.push('a');
+    }
+    let mut long_736 = long_prompt.clone();
+    long_736.duration_secs = 29.44;
+    assert!(prepare_song(&long_736, assets.tokenizer(), assets.special_tokens(), &cfg_256, max_frames).is_err());
+    assert_eq!(npu_256.resolve_segment_duration_ms(&long_prompt), 28_160);
+    assert_eq!(npu_loaded.resolve_segment_duration_ms(&long_prompt), 28_160);
+
+    // cfg.frames=768 + short_dit.frames=256 -> stays 28,160 ms even for short lyrics.
+    assert_eq!(npu_sd256.resolve_segment_duration_ms(&short_prompt), 28_160);
+
+    // Vulkan/external backend -> stays 28,160 ms.
+    assert_eq!(ext_256.resolve_segment_duration_ms(&short_prompt), 28_160);
+
+    // Explicit non-default durations -> returns 0 (leave caller duration unchanged).
+    for non_default in [28.15f32, 28.17, 10.0, 5.12] {
+        let mut custom = short_prompt.clone();
+        custom.duration_secs = non_default;
+        assert_eq!(npu_256.resolve_segment_duration_ms(&custom), 0, "duration_secs={non_default}");
+        assert_eq!(ext_256.resolve_segment_duration_ms(&custom), 0, "duration_secs={non_default}");
+    }
+}
+
+#[test]
+fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ParitySg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        tail_calls: Arc<AtomicUsize>,
+    }
+    impl CompiledSubgraph for ParitySg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            if self.id == "tail" { self.tail_calls.fetch_add(1, Ordering::SeqCst); }
+            for o in outs {
+                o.data.fill(0.0);
+                match o.name.to_str().unwrap_or("") {
+                    "y" if self.id == "head_raw" => {
+                        for r in 0..(o.data.len() / LM_VOCAB) { o.data[r * LM_VOCAB + 2] = 10.0; }
+                    }
+                    "y" if self.id == "tail" => o.data.fill(0.05),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+    struct ParityBe { health: Arc<AccelBackendHealth>, tail_calls: Arc<AtomicUsize> }
+    impl AccelBackend for ParityBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(ParitySg { id: id.to_string(), health: self.health.clone(), info, tail_calls: self.tail_calls.clone() }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("pipe_ov16_736f");
+    let (cap, frames, pmax, lmax, budget, fp) = (1152, 256, 128, 128, 250, [0x66; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+        &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+    ));
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp),
+        dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), markov_asset: None }),
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    write_dspark_test_audits(&tmp.0, &cfg);
+
+    // 29.44s = 736f -> exactly 3 windows * 2 NFE (dit_steps=1 + RK2) = 6 tail calls.
+    let req = MusicRequest {
+        prompt: SongPrompt { caption: "ov16 736f".into(), lyrics: "".into(), duration_secs: 29.44, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
+    };
+    let s_tails = Arc::new(AtomicUsize::new(0));
+    let m_tails = Arc::new(AtomicUsize::new(0));
+    let s_pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets.clone(), tmp.0.clone(), cfg.clone(),
+        Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: s_tails.clone() }),
+        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+    );
+    let m_pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets.clone(), tmp.0.clone(), cfg.clone(),
+        Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: m_tails.clone() }),
+        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+    );
+    m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
+    let s_song = s_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+    let m_song = m_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert_eq!(s_song.frames, 736);
+    assert_eq!((s_tails.load(Ordering::SeqCst), m_tails.load(Ordering::SeqCst)), (6, 6));
+    assert_eq!(s_song.music_tokens, m_song.music_tokens);
+    assert_eq!(s_song.latents, m_song.latents);
+    assert_eq!(s_song.pcm_stereo, m_song.pcm_stereo);
+
+    // Rolling Latent with redo=8: ref_64 + 736f -> 3 windows (64->304, 288->544, 528->736).
+    let mut ref_64 = vec![0.0f32; 64 * LATENT_DIM];
+    for (i, v) in ref_64.iter_mut().enumerate() { *v = ((i % 11) as f32) * 0.01; }
+    let mut roll_req = req;
+    roll_req.initial_reference_latents = Some(ref_64);
+    let rs_tails = Arc::new(AtomicUsize::new(0));
+    let rm_tails = Arc::new(AtomicUsize::new(0));
+    let rs_pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets.clone(), tmp.0.clone(), cfg.clone(),
+        Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: rs_tails.clone() }),
+        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+    );
+    let rm_pipe = AceMusicPipeline::with_backend_and_decoder(
+        assets, tmp.0.clone(), cfg,
+        Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: rm_tails.clone() }),
+        Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+    );
+    rm_pipe.resident.lock().unwrap().dual_residency_enabled = false;
+    let rs_song = rs_pipe.generate_song(&roll_req, &CancelToken::new(), &mut |_| {}).unwrap();
+    let rm_song = rm_pipe.generate_song(&roll_req, &CancelToken::new(), &mut |_| {}).unwrap();
+    assert_eq!(rs_song.frames, 736);
+    assert_eq!((rs_tails.load(Ordering::SeqCst), rm_tails.load(Ordering::SeqCst)), (6, 6));
+    assert_eq!(rs_song.pcm_stereo.len(), (736 - 64) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS);
+    assert_eq!(rs_song.music_tokens, rm_song.music_tokens);
+    assert_eq!(rs_song.latents, rm_song.latents);
+    assert_eq!(rs_song.pcm_stereo, rm_song.pcm_stereo);
 }

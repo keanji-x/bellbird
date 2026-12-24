@@ -579,10 +579,14 @@ internal class StereoMusicPlayer(
 
     fun warmup(requestJson: String, presetId: String) {
         if (requestJson.isBlank()) return
+        val (alignedWarmupJson, _) = resolveAlignedRequestDuration(
+            requestJson = requestJson,
+            resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
+        )
         val initialModelGen = EngineBridge.currentSnapshot()?.generation ?: 0L
         val tokenSlot = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree)
         val ticket = warmupCoord.tryBegin(
-            requestJson = requestJson,
+            requestJson = alignedWarmupJson,
             presetId = presetId,
             modelGeneration = initialModelGen,
             canStart = {
@@ -624,6 +628,11 @@ internal class StereoMusicPlayer(
                     outcome = "not_music"
                     return@WarmupRunnable
                 }
+                val (postInitAlignedJson, _) = resolveAlignedRequestDuration(
+                    requestJson = requestJson,
+                    resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
+                )
+                warmupCoord.resolveAlignedKey(ticket, postInitAlignedJson)
                 val cancelledCheck = {
                     destroyed.get() ||
                         ticket.cancelled.get() ||
@@ -647,7 +656,7 @@ internal class StereoMusicPlayer(
                             return@withTryPermit
                         }
                         val statusOut = IntArray(1)
-                        val warmupNativeJson = withIsBackgroundFlag(requestJson, isBackground = true)
+                        val warmupNativeJson = withIsBackgroundFlag(postInitAlignedJson, isBackground = true)
                         streamPtr = EngineBridge.openMusicStream(
                             requestJson = warmupNativeJson,
                             cancelTokenPtr = cancelPtr,
@@ -722,13 +731,16 @@ internal class StereoMusicPlayer(
     fun startSegment(requestJson: String, segmentId: String, presetId: String, seed: Long): StartSegmentOutcome {
         val myPlayGen: Long
         val myProducerGen: Long
-        val estimatedMs = parseEstimatedDurationMs(requestJson)
+        val initialEstimatedMs = resolveAlignedRequestDuration(
+            requestJson = requestJson,
+            resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
+        ).second
         val hasRollingRef = parseContinueRolling(requestJson)
         val streamingSeg = StreamingMusicSegment(
             segmentId = segmentId,
             presetId = presetId,
             seed = seed,
-            estimatedDurationMs = estimatedMs,
+            estimatedDurationMs = initialEstimatedMs,
             hasRollingReference = hasRollingRef,
         )
         val fgHandle: StreamProducerHandle
@@ -832,7 +844,7 @@ internal class StereoMusicPlayer(
                 isCurrent = isProducerCurrent,
                 produce = {
                     streamIntoSegment(
-                        requestJson = requestJson,
+                        rawRequestJson = requestJson,
                         handle = fgHandle,
                         expectedPlaybackGen = myPlayGen,
                         expectedProducerGen = myProducerGen,
@@ -894,7 +906,10 @@ internal class StereoMusicPlayer(
     fun prebufferNext(requestJson: String, segmentId: String, presetId: String, seed: Long) {
         var rejectedImmediately: PrebufferTaskState? = null
         var rejectedReason = "error"
-        val estimatedMs = parseEstimatedDurationMs(requestJson)
+        val initialEstimatedMs = resolveAlignedRequestDuration(
+            requestJson = requestJson,
+            resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
+        ).second
         val hasRollingRef = parseContinueRolling(requestJson)
         val quad = synchronized(stateLock) {
             fun rejectLocked(reason: String): Array<Any>? {
@@ -950,7 +965,7 @@ internal class StereoMusicPlayer(
                         segmentId = segmentId,
                         presetId = presetId,
                         seed = seed,
-                        estimatedDurationMs = estimatedMs,
+                        estimatedDurationMs = initialEstimatedMs,
                         hasRollingReference = hasRollingRef,
                     )
                     val h = StreamProducerHandle(
@@ -1089,161 +1104,197 @@ internal class StereoMusicPlayer(
                 -> Unit
             }
             var postPermitThermalRejectReason: String? = null
-            val startGateCoord = StartGateCoordinator(
-                estimatedDurationMs = handle.segment.estimatedDurationMs,
-                hasRollingReference = handle.segment.hasRollingReference,
-                streamStartMs = SystemClock.elapsedRealtime(),
-                nowMs = SystemClock::elapsedRealtime,
-                autoDetectChunk256 = true,
-            )
-
-            fun dispatchPromotedOrBackgroundGate(
-                openedNow: Boolean,
-                onNpuReleasedNow: Boolean,
-                eof: Boolean,
-                stopPoller: () -> Unit,
-            ) {
-                val decision = synchronized(stateLock) {
-                    slotCoord.evaluateGateEventLocked(
-                        handle = handle,
-                        openedNow = openedNow,
-                        onNpuReleasedNow = onNpuReleasedNow,
-                        eof = eof,
-                    )
-                }
-                when (decision.kind) {
-                    DualSlotPlaybackCoordinator.GateDispatchKind.LAUNCH_FOREGROUND ->
-                        launchEagerPromotedForeground(handle, stopPoller)
-                    DualSlotPlaybackCoordinator.GateDispatchKind.READY_IN_BG -> {
-                        stopPoller()
-                        pushState(
-                            expectedPlaybackGen = myPlayGen,
-                            expectedPrebufferGen = myPrebufGen,
-                        )
-                    }
-                    DualSlotPlaybackCoordinator.GateDispatchKind.PUSH_FG_NPU_RELEASED ->
-                        pushState(expectedPlaybackGen = decision.fgPlayGen)
-                    DualSlotPlaybackCoordinator.GateDispatchKind.NONE -> Unit
-                }
-            }
 
             val outcome = try {
-                runNativeMusicStream(
-                    requestJson = requestJson,
-                    tokenSlot = handle.tokenSlot,
-                    streamSlot = handle.streamSlot,
-                    emitProgress = false,
-                    expectedPlaybackGen = null,
-                    requireGeneratingForProgress = false,
-                    isBackgroundPrebuffer = true,
-                    preOpenThermalReject = {
-                        // R4 P2-2: Re-check thermal gate right after acquiring NPU permit, before openMusicStream.
-                        synchronized(stateLock) {
-                            if (handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()) ||
-                                handle.promotedToForeground
-                            ) {
-                                null
-                            } else {
-                                val advice = thermalGate.currentAdvice()
-                                prebufferThermalRejectionReason(
-                                    allowPrebuffer = advice.allowPrebuffer,
-                                    levelName = advice.levelName,
-                                    playerState = slotCoord.state,
-                                    positionMs = slotCoord.positionMs,
-                                    durationMs = slotCoord.durationMs,
-                                )?.also { postPermitThermalRejectReason = it }
+                if (isHandleStale()) {
+                    NativeStreamOutcome.Aborted
+                } else {
+                    val initAndResolved = ensureInitializedAndResolveMusicRequest(
+                        rawRequestJson = requestJson,
+                        ensureInitialized = { EngineBridge.ensureInitialized(appContext) },
+                        isMusicActive = EngineBridge::isMusicModalityActive,
+                        currentModelGeneration = { EngineBridge.currentSnapshot()?.generation ?: 0L },
+                        resolveDurationMs = EngineBridge::musicResolveDurationMs,
+                    )
+                    if (initAndResolved == null) {
+                        NativeStreamOutcome.Failed("MUSIC_ENGINE_NOT_READY")
+                    } else if (isHandleStale()) {
+                        NativeStreamOutcome.Aborted
+                    } else {
+                        val (resolved, snapshotGen) = initAndResolved
+                        val durationPushGen = synchronized(stateLock) {
+                            refreshHandleEstimatedDurationLocked(
+                                handle = handle,
+                                resolvedDurationMs = resolved.estimatedDurationMs,
+                                destroyed = destroyed.get(),
+                                genGuard = genGuard,
+                                currentProducerGen = producerGen.get(),
+                                slotCoord = slotCoord,
+                            )
+                        }
+                        if (durationPushGen == null) {
+                            NativeStreamOutcome.Aborted
+                        } else {
+                            if (durationPushGen > 0L) {
+                                pushState(expectedPlaybackGen = durationPushGen, onlyIfGenerating = true)
                             }
-                        }
-                    },
-                    prebufferHeartbeat = { hbStage, hbCur, hbTot ->
-                        val decision = synchronized(stateLock) {
-                            slotCoord.applyPrebufferHeartbeatLocked(handle, hbStage, hbCur, hbTot)
-                        }
-                        when (decision.kind) {
-                            DualSlotPlaybackCoordinator.HeartbeatDispatchKind.PUSH_BG -> pushState(
-                                expectedPlaybackGen = myPlayGen,
-                                expectedPrebufferGen = myPrebufGen,
+                            val startGateCoord = StartGateCoordinator(
+                                estimatedDurationMs = resolved.estimatedDurationMs,
+                                hasRollingReference = handle.segment.hasRollingReference,
+                                streamStartMs = SystemClock.elapsedRealtime(),
+                                nowMs = SystemClock::elapsedRealtime,
+                                autoDetectChunk256 = true,
                             )
-                            DualSlotPlaybackCoordinator.HeartbeatDispatchKind.PUSH_FG -> pushState(
-                                expectedPlaybackGen = decision.fgPlayGen,
-                                onlyIfGenerating = true,
-                            )
-                            DualSlotPlaybackCoordinator.HeartbeatDispatchKind.NONE -> Unit
-                        }
-                    },
-                    isStale = isHandleStale,
-                    onNpuActive = startGateCoord::onNpuActive,
-                    onDecoderChunkMode = startGateCoord::onDecoderChunkMode,
-                    onProgressSample = startGateCoord::onProgress,
-                    onNpuReleased = { stopPoller ->
-                        handle.npuReleased = true
-                        val openedNow = if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
-                            startGateCoord.onNpuReleased(
-                                npuReleased = handle.npuReleased,
-                                onOpened = {
-                                    handle.startGateOpened = true
-                                    BellbirdPerfLog.emit {
-                                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=${handle.segment.appendedDurationMs}"
+
+                            fun dispatchPromotedOrBackgroundGate(
+                                openedNow: Boolean,
+                                onNpuReleasedNow: Boolean,
+                                eof: Boolean,
+                                stopPoller: () -> Unit,
+                            ) {
+                                val decision = synchronized(stateLock) {
+                                    slotCoord.evaluateGateEventLocked(
+                                        handle = handle,
+                                        openedNow = openedNow,
+                                        onNpuReleasedNow = onNpuReleasedNow,
+                                        eof = eof,
+                                    )
+                                }
+                                when (decision.kind) {
+                                    DualSlotPlaybackCoordinator.GateDispatchKind.LAUNCH_FOREGROUND ->
+                                        launchEagerPromotedForeground(handle, stopPoller)
+                                    DualSlotPlaybackCoordinator.GateDispatchKind.READY_IN_BG -> {
+                                        stopPoller()
+                                        pushState(
+                                            expectedPlaybackGen = myPlayGen,
+                                            expectedPrebufferGen = myPrebufGen,
+                                        )
+                                    }
+                                    DualSlotPlaybackCoordinator.GateDispatchKind.PUSH_FG_NPU_RELEASED ->
+                                        pushState(expectedPlaybackGen = decision.fgPlayGen)
+                                    DualSlotPlaybackCoordinator.GateDispatchKind.NONE -> Unit
+                                }
+                            }
+                            runNativeMusicStream(
+                                requestJson = resolved.requestJson,
+                                expectedSnapshotGen = snapshotGen,
+                                tokenSlot = handle.tokenSlot,
+                                streamSlot = handle.streamSlot,
+                                emitProgress = false,
+                                expectedPlaybackGen = null,
+                                requireGeneratingForProgress = false,
+                                isBackgroundPrebuffer = true,
+                                preOpenThermalReject = {
+                                    // R4 P2-2: Re-check thermal gate right after acquiring NPU permit, before openMusicStream.
+                                    synchronized(stateLock) {
+                                        if (handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()) ||
+                                            handle.promotedToForeground
+                                        ) {
+                                            null
+                                        } else {
+                                            val advice = thermalGate.currentAdvice()
+                                            prebufferThermalRejectionReason(
+                                                allowPrebuffer = advice.allowPrebuffer,
+                                                levelName = advice.levelName,
+                                                playerState = slotCoord.state,
+                                                positionMs = slotCoord.positionMs,
+                                                durationMs = slotCoord.durationMs,
+                                            )?.also { postPermitThermalRejectReason = it }
+                                        }
+                                    }
+                                },
+                                prebufferHeartbeat = { hbStage, hbCur, hbTot ->
+                                    val decision = synchronized(stateLock) {
+                                        slotCoord.applyPrebufferHeartbeatLocked(handle, hbStage, hbCur, hbTot)
+                                    }
+                                    when (decision.kind) {
+                                        DualSlotPlaybackCoordinator.HeartbeatDispatchKind.PUSH_BG -> pushState(
+                                            expectedPlaybackGen = myPlayGen,
+                                            expectedPrebufferGen = myPrebufGen,
+                                        )
+                                        DualSlotPlaybackCoordinator.HeartbeatDispatchKind.PUSH_FG -> pushState(
+                                            expectedPlaybackGen = decision.fgPlayGen,
+                                            onlyIfGenerating = true,
+                                        )
+                                        DualSlotPlaybackCoordinator.HeartbeatDispatchKind.NONE -> Unit
+                                    }
+                                },
+                                isStale = isHandleStale,
+                                onNpuActive = startGateCoord::onNpuActive,
+                                onDecoderChunkMode = startGateCoord::onDecoderChunkMode,
+                                onProgressSample = startGateCoord::onProgress,
+                                onNpuReleased = { stopPoller ->
+                                    handle.npuReleased = true
+                                    val openedNow = if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
+                                        startGateCoord.onNpuReleased(
+                                            npuReleased = handle.npuReleased,
+                                            onOpened = {
+                                                handle.startGateOpened = true
+                                                BellbirdPerfLog.emit {
+                                                    "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=${handle.segment.appendedDurationMs}"
+                                                }
+                                            },
+                                        )
+                                    } else {
+                                        false
+                                    }
+                                    dispatchPromotedOrBackgroundGate(
+                                        openedNow = openedNow,
+                                        onNpuReleasedNow = true,
+                                        eof = false,
+                                        stopPoller = stopPoller,
+                                    )
+                                },
+                                onChunk = { tmp, n, readStartMs, readEndMs, eof, stopPoller ->
+                                    val wasFirstChunk = !handle.segment.hasFirstChunk && n > 0
+                                    handle.segment.append(tmp, 0, n)
+                                    val appendedMs = handle.segment.appendedDurationMs
+                                    if (wasFirstChunk) {
+                                        BellbirdPerfLog.emit {
+                                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=first_chunk role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=$appendedMs"
+                                        }
+                                    }
+                                    if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
+                                        val openedNow = if (!eof || handle.awaitingForegroundStart) {
+                                            startGateCoord.onChunk(
+                                                readStartMs = readStartMs,
+                                                readEndMs = readEndMs,
+                                                appendedTotalMs = appendedMs,
+                                                eof = eof,
+                                                npuReleased = handle.npuReleased,
+                                                onOpened = {
+                                                    handle.startGateOpened = true
+                                                    BellbirdPerfLog.emit {
+                                                        "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=$appendedMs"
+                                                    }
+                                                },
+                                            )
+                                        } else {
+                                            startGateCoord.recordChunk(
+                                                readStartMs = readStartMs,
+                                                readEndMs = readEndMs,
+                                                appendedTotalMs = appendedMs,
+                                            )
+                                            false
+                                        }
+                                        dispatchPromotedOrBackgroundGate(
+                                            openedNow = openedNow,
+                                            onNpuReleasedNow = false,
+                                            eof = eof,
+                                            stopPoller = stopPoller,
+                                        )
+                                    } else {
+                                        startGateCoord.recordChunk(
+                                            readStartMs = readStartMs,
+                                            readEndMs = readEndMs,
+                                            appendedTotalMs = appendedMs,
+                                        )
                                     }
                                 },
                             )
-                        } else {
-                            false
                         }
-                        dispatchPromotedOrBackgroundGate(
-                            openedNow = openedNow,
-                            onNpuReleasedNow = true,
-                            eof = false,
-                            stopPoller = stopPoller,
-                        )
-                    },
-                    onChunk = { tmp, n, readStartMs, readEndMs, eof, stopPoller ->
-                        val wasFirstChunk = !handle.segment.hasFirstChunk && n > 0
-                        handle.segment.append(tmp, 0, n)
-                        val appendedMs = handle.segment.appendedDurationMs
-                        if (wasFirstChunk) {
-                            BellbirdPerfLog.emit {
-                                "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=first_chunk role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=$appendedMs"
-                            }
-                        }
-                        if (!handle.promotedToForeground || handle.awaitingForegroundStart) {
-                            val openedNow = if (!eof || handle.awaitingForegroundStart) {
-                                startGateCoord.onChunk(
-                                    readStartMs = readStartMs,
-                                    readEndMs = readEndMs,
-                                    appendedTotalMs = appendedMs,
-                                    eof = eof,
-                                    npuReleased = handle.npuReleased,
-                                    onOpened = {
-                                        handle.startGateOpened = true
-                                        BellbirdPerfLog.emit {
-                                            "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=bg${segField(handle.segment.segmentId)} gap_ms=-1 buf_ms=$appendedMs"
-                                        }
-                                    },
-                                )
-                            } else {
-                                startGateCoord.recordChunk(
-                                    readStartMs = readStartMs,
-                                    readEndMs = readEndMs,
-                                    appendedTotalMs = appendedMs,
-                                )
-                                false
-                            }
-                            dispatchPromotedOrBackgroundGate(
-                                openedNow = openedNow,
-                                onNpuReleasedNow = false,
-                                eof = eof,
-                                stopPoller = stopPoller,
-                            )
-                        } else {
-                            startGateCoord.recordChunk(
-                                readStartMs = readStartMs,
-                                readEndMs = readEndMs,
-                                appendedTotalMs = appendedMs,
-                            )
-                        }
-                    },
-                )
+                    }
+                }
             } catch (t: Throwable) {
                 NativeStreamOutcome.Failed("MUSIC_PRODUCER_FAILED:${t::class.simpleName ?: "Throwable"}")
             }
@@ -1629,6 +1680,7 @@ internal class StereoMusicPlayer(
      */
     private fun runNativeMusicStream(
         requestJson: String,
+        expectedSnapshotGen: Long,
         tokenSlot: NativeCancelTokenSlot,
         streamSlot: ActiveStreamSlot,
         emitProgress: Boolean,
@@ -1647,15 +1699,7 @@ internal class StereoMusicPlayer(
         onEof: (readStartMs: Long, readEndMs: Long, stopPoller: () -> Unit) -> Unit = { _, _, _ -> },
         onError: (errorCode: String) -> Unit = {},
     ): NativeStreamOutcome {
-        if (!EngineBridge.ensureInitialized(appContext)) {
-            onError("MUSIC_ENGINE_NOT_READY")
-            return NativeStreamOutcome.Failed("MUSIC_ENGINE_NOT_READY")
-        }
-        val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
-        if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) {
-            onError("MUSIC_ENGINE_NOT_READY")
-            return NativeStreamOutcome.Failed("MUSIC_ENGINE_NOT_READY")
-        }
+        val snapshotGen = expectedSnapshotGen
         // R3 P1-2: Wait for this player's own cancelled prebuffer to finish unwinding native open/init
         // so user skips (or a replacement prebuffer) never trip the 1,500 ms external-caller NPU_BUSY timeout.
         // Distinguish internal handoff timeout ("PREBUFFER_HANDOFF_TIMEOUT") from external "NPU_BUSY".
@@ -1894,16 +1938,39 @@ internal class StereoMusicPlayer(
     }
 
     private fun streamIntoSegment(
-        requestJson: String,
+        rawRequestJson: String,
         handle: StreamProducerHandle,
         expectedPlaybackGen: Long,
         expectedProducerGen: Long,
         onFirstChunk: () -> Unit,
         isStale: () -> Boolean,
     ): String? {
+        if (isStale()) return null
+        val initAndResolved = ensureInitializedAndResolveMusicRequest(
+            rawRequestJson = rawRequestJson,
+            ensureInitialized = { EngineBridge.ensureInitialized(appContext) },
+            isMusicActive = EngineBridge::isMusicModalityActive,
+            currentModelGeneration = { EngineBridge.currentSnapshot()?.generation ?: 0L },
+            resolveDurationMs = EngineBridge::musicResolveDurationMs,
+        ) ?: return "MUSIC_ENGINE_NOT_READY"
+        if (isStale()) return null
+        val (resolved, snapshotGen) = initAndResolved
         val seg = handle.segment
+        val durationPushGen = synchronized(stateLock) {
+            refreshHandleEstimatedDurationLocked(
+                handle = handle,
+                resolvedDurationMs = resolved.estimatedDurationMs,
+                destroyed = destroyed.get(),
+                genGuard = genGuard,
+                currentProducerGen = producerGen.get(),
+                slotCoord = slotCoord,
+            )
+        } ?: return null
+        if (durationPushGen > 0L) {
+            pushState(expectedPlaybackGen = durationPushGen, onlyIfGenerating = true)
+        }
         val startGateCoord = StartGateCoordinator(
-            estimatedDurationMs = seg.estimatedDurationMs,
+            estimatedDurationMs = resolved.estimatedDurationMs,
             hasRollingReference = seg.hasRollingReference,
             streamStartMs = SystemClock.elapsedRealtime(),
             nowMs = SystemClock::elapsedRealtime,
@@ -1933,7 +2000,8 @@ internal class StereoMusicPlayer(
             }
         }
         val outcome = runNativeMusicStream(
-            requestJson = requestJson,
+            requestJson = resolved.requestJson,
+            expectedSnapshotGen = snapshotGen,
             tokenSlot = handle.tokenSlot,
             streamSlot = handle.streamSlot,
             emitProgress = true,

@@ -715,6 +715,28 @@ pub fn active_modality() -> ModelModality {
     }
 }
 
+/// Recommended default radio segment duration in ms for the active music model (`0` when not music).
+pub fn music_recommended_duration_ms() -> u32 {
+    DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |b| b.runner.recommended_duration_ms())
+}
+
+/// Resolve the aligned segment duration in ms for a validated music request against the active
+/// music model (`0` when not music or when `duration_secs` is not the exact default `28.16`).
+pub fn music_resolve_duration_ms(params: &MusicRequestParams) -> u32 {
+    if !params.duration_secs.is_finite() || (params.duration_secs - 28.16f32).abs() > 1e-4 {
+        return 0;
+    }
+    DEFAULT_MUSIC_SLOT
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |b| b.runner.resolve_duration_ms(params))
+}
+
 /// Output PCM sample rate of the active model (`48_000` for music, pipeline rate for TTS, `0` if uninitialized).
 pub fn output_sample_rate() -> u32 {
     if DEFAULT_MUSIC_SLOT

@@ -4,6 +4,7 @@ import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
 import io.bellbird.tts.music.isLmActiveProgress
 import io.bellbird.tts.music.parseContinueRolling
+import io.bellbird.tts.music.resolveAlignedRequestDuration
 import io.bellbird.tts.music.shouldDispatchSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -481,11 +482,11 @@ class StreamingStartGateTest {
 
     @Test
     fun aceV3FastMultiWindowStreamingSimulatesAll8BlocksWithZeroUnderrun() {
-        // Exact discrete 256f/32ov/16lock 30s (750f) simulation matching Astra's scenario:
+        // Exact discrete 256f/16ov/8lock 30s (750f) simulation:
         // onNpuActive=2s, windowNpu=10s (windows ready at 12s, 22s, 32s, 42s), Vulkan block=3.5s.
         val totalDurationMs = 30_000L
         val winReadyMs = longArrayOf(12_000L, 22_000L, 32_000L, 42_000L)
-        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 3, 3)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2, 3)
         val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 27_200L, 30_000L)
         val blockDecodeMs = 3_500L
 
@@ -565,12 +566,13 @@ class StreamingStartGateTest {
     }
 
     @Test
-    fun aceV3CrossWindowNpuStallDoesNotShrinkEstWindowNpuMsOrOpenAt35s() {
-        // Exact Astra R3 timeline: 30s (750f), onNpuActive=2s, window=13.5s, block=3.0s
-        // Arrivals: 18.5 / 21.5 / 32 / 35 / 45.5 / 48.5 / 59 / 62s.
+    fun aceV3CrossWindowNpuStallDoesNotShrinkEstWindowNpuMsOrOpenAtBlock4() {
+        // Under ov16/redo8 (b6 unlocks on w2, b7 on w3), use window=15.5s so opening at
+        // Block 4 (39.0s) genuinely underruns b7 (67.0s - 39.0s = 28.0s >= 27.2s available):
+        // onNpuActive=2s, window=15.5s (windows ready at 17.5 / 33.0 / 48.5 / 64.0s), block=3.0s.
         val totalDurationMs = 30_000L
-        val winReadyMs = longArrayOf(15_500L, 29_000L, 42_500L, 56_000L)
-        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 3, 3)
+        val winReadyMs = longArrayOf(17_500L, 33_000L, 48_500L, 64_000L)
+        val blockUnlockWin = intArrayOf(0, 0, 1, 1, 2, 2, 2, 3)
         val blockAudioAfter = longArrayOf(4_160L, 8_000L, 11_840L, 15_680L, 19_520L, 23_360L, 27_200L, 30_000L)
         val blockDecodeMs = 3_000L
 
@@ -597,12 +599,12 @@ class StreamingStartGateTest {
                 openAudioMs = audioMs
             }
             if (i == 3) {
-                assertFalse("Must NOT prematurely open at 35s (Block 4)", gate.isOpened)
+                assertFalse("Must NOT prematurely open at 39s (Block 4)", gate.isOpened)
             }
         }
 
         assertEquals(1, openCount)
-        assertTrue("Gate must open before EOF", openTimeMs > 35_000L && openTimeMs < arrivals.last().first)
+        assertTrue("Gate must open before EOF", openTimeMs > 39_000L && openTimeMs < arrivals.last().first)
 
         // Verify zero underrun across all 8 discrete block arrivals through 62s EOF.
         var availableBeforeBlock = openAudioMs
@@ -1071,7 +1073,9 @@ class StreamingStartGateTest {
         stallAtAudioMs: Long = -1L,
         stallDurationMs: Long = 0L,
     ): Triple<Int, Long, List<Pair<Long, Long>>> {
-        val blockUnlockWin = intArrayOf(1, 2, 2)
+        // Under ov16/redo8 on 704f (fin=[248, 488, 704]), Vulkan 256f unlocks BOTH chunk 0 (256f)
+        // and chunk 1 (480f) on window 1!
+        val blockUnlockWin = intArrayOf(1, 1, 2)
         val blockAudioAfter = longArrayOf(9_280L, 18_240L, totalDurationMs)
         val coord = StartGateCoordinator(
             estimatedDurationMs = totalDurationMs,
@@ -1093,7 +1097,7 @@ class StreamingStartGateTest {
                 events.add(Event(p.timeMs, "poll", poll = p))
             }
         } else if (reportWin1Progress) {
-            events.add(Event(winReadyMs[1], "poll", poll = ProgressPoll(winReadyMs[1], stageCode = 1L, stageCurrent = 480L)))
+            events.add(Event(winReadyMs[1], "poll", poll = ProgressPoll(winReadyMs[1], stageCode = 1L, stageCurrent = 496L)))
         }
         var gpuFreeMs = 0L
         val blockStarts = LongArray(blockAudioAfter.size)
@@ -1216,7 +1220,8 @@ class StreamingStartGateTest {
 
     @Test
     fun vocoder256f704fSlowGpuWaitsForBlock1WithZeroUnderrun() {
-        // Slow GPU 8.0s/block -> blk0 arrives at 29.0s, NPU releases at 31.0s -> waits for blk1 (39.0s).
+        // Under ov16/redo8, blk1 unlocks on window 1 (21s) so it starts immediately at 29.0s -> 37.0s
+        // (2s faster than ov32/redo16 where blk1 waited for window 2 at 31s -> 39s).
         val (blk8, open8, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
@@ -1226,7 +1231,7 @@ class StreamingStartGateTest {
             reportWin1Progress = true,
         )
         assertEquals(1, blk8)
-        assertEquals(39_000L, open8)
+        assertEquals(37_000L, open8)
 
         // Very slow GPU 10.0s/block -> blk0 arrives at 29.0s (after NPU release at 28.0s) -> waits for blk1 (39.0s).
         val (blk10, open10, _) = runSliced256Simulation(
@@ -1278,9 +1283,9 @@ class StreamingStartGateTest {
 
     @Test
     fun vocoder256fUnevenWindowsSlowGpuNeverUnderruns() {
-        // Astra R1 P1 #4 exact counterexample: [10000, 19000, 34000], 10s GPU.
-        // Previously linear winFrac guessed win1=23500 -> GPU=5500 -> opened at 34000 and starved at 43280!
-        // With observed win1 timestamp (19000): GPU=10000 -> waits safely for blk1 (44000).
+        // Uneven windows [10000, 19000, 34000], 10s GPU.
+        // Under ov16/redo8, blk1 unlocks on window 1 (19s) so it completes at 39s (5s faster than 44s!)
+        // with zero underrun (blk2 completes at 49s, consumed=10s < 18.24s).
         val (blkObs, openObs, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
@@ -1291,9 +1296,9 @@ class StreamingStartGateTest {
             reportWin1Progress = true,
         )
         assertEquals(1, blkObs)
-        assertEquals(44_000L, openObs)
+        assertEquals(39_000L, openObs)
 
-        // Without observed win1 timestamp: refuses linear extrapolation and waits safely for blk1 (44000).
+        // Without observed win1 timestamp: refuses linear extrapolation and waits safely for blk1 (39000).
         val (blkUnobs, openUnobs, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
@@ -1304,17 +1309,12 @@ class StreamingStartGateTest {
             reportWin1Progress = false,
         )
         assertEquals(1, blkUnobs)
-        assertEquals(44_000L, openUnobs)
+        assertEquals(39_000L, openUnobs)
     }
 
     @Test
     fun vocoder256fDelayedPollCounterexampleNeverUnderruns() {
-        // Astra R2 P1 exact counterexample: [10000, 19000, 34000], 10s/blk, explicit 256,
-        // delayed poller sees LM current=570 at 23000ms.
-        // Previously using 23000ms as GPU start estimated 6000ms instead of 10000ms -> 720ms underrun!
-
-        // Case 1: With prior pre-unlock LM poll at 18000ms (current=450 <= 480) -> lower bound 18000ms
-        // estimates 11000ms GPU (>= true 10000ms) -> waits safely for blk1 (44000ms) with 0 underrun.
+        // Case 1: With prior pre-unlock LM poll at 18000ms (current=450 <= 496) -> waits safely for blk1 (39000ms).
         val (blkWithPre, openWithPre, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
@@ -1328,10 +1328,9 @@ class StreamingStartGateTest {
             ),
         )
         assertEquals(1, blkWithPre)
-        assertEquals(44_000L, openWithPre)
+        assertEquals(39_000L, openWithPre)
 
-        // Case 2: With prior pre-unlock RenderingFlow poll at 18500ms (10/18 < 2/3) -> lower bound 18500ms
-        // estimates 10500ms GPU (>= true 10000ms) -> waits safely for blk1 (44000ms) with 0 underrun.
+        // Case 2: With prior pre-unlock RenderingFlow poll at 18500ms (10/18 < 2/3) -> waits safely for blk1 (39000ms).
         val (blkFlowPre, openFlowPre, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
@@ -1345,10 +1344,10 @@ class StreamingStartGateTest {
             ),
         )
         assertEquals(1, blkFlowPre)
-        assertEquals(44_000L, openFlowPre)
+        assertEquals(39_000L, openFlowPre)
 
         // Case 3: Without ANY prior pre-unlock poll (only delayed LM current=570 at 23000ms):
-        // refuses to guess from 23000ms -> waits safely for blk1 (44000ms) with 0 underrun.
+        // refuses to guess from 23000ms -> waits safely for blk1 (39000ms) with 0 underrun.
         val (blkNoPre, openNoPre, _) = runSliced256Simulation(
             totalDurationMs = 28_160L,
             onNpuActiveMs = 1_000L,
@@ -1361,7 +1360,7 @@ class StreamingStartGateTest {
             ),
         )
         assertEquals(1, blkNoPre)
-        assertEquals(44_000L, openNoPre)
+        assertEquals(39_000L, openNoPre)
     }
 
     @Test
@@ -1569,23 +1568,32 @@ class StreamingStartGateTest {
     )
 
     /**
-     * Exact ace-v5 NpuAceDecoder streaming tile schedule for 704f (28,160 ms, 3 windows [240, 464, 704]):
-     *   - pre:   128f, halo 2, stride 124 -> finalized 126 / 374 / 704
-     *   - front: 64f,  halo 5, stride 54 (x4 STFT) -> 113 / 329 / 704 latent (452 / 1316 / 2816 STFT)
-     *   - tail:  64,   halo 9, stride 46 -> cumulative 9 / 28 / 61 tiles, 423 / 1297 / 2816 emitted STFT
-     *   - center crop 2048 samples at 48 kHz (hop=480) -> 4187.33 ms / 12927.33 ms / 28160.00 ms
+     * Exact ace-v5 NpuAceDecoder streaming tile schedule under `ov16/redo8`:
+     *   - 704f (28,160 ms): window finalized locks `[248, 488, 704]`
+     *   - 736f (29,440 ms): window finalized locks `[248, 488, 736]`
+     *   - pre:   128f, halo 2, stride 124
+     *   - front: 64f,  halo 5, stride 54 (x4 STFT)
+     *   - tail:  64,   halo 9, stride 46
+     *   - center crop 2048 samples at 48 kHz (hop=480)
+     *   - optional `skipFrames` mirrors `NpuAceDecoder::apply_skip_decode_base` (halo_latents = 14)
      */
     private fun buildRealAceV5TileArrivals(
         winNpuEndMs: LongArray,
         preMs: Long,
         frontPairMs: Long,
         tailPairMs: Long,
+        availByWin: IntArray = intArrayOf(248, 488, 704),
+        skipFrames: Int = 0,
     ): List<AceV5TileEvent> {
-        val availByWin = intArrayOf(240, 464, 704)
+        require(availByWin.size == winNpuEndMs.size)
+        val haloLatents = 14 // pre_halo(2) + front_halo(5) + ceil(tail_halo(9)/4)(3) + 4
+        val baseLat = if (skipFrames > 0) (skipFrames - haloLatents).coerceAtLeast(0) else 0
+        val baseStft = baseLat * 4
+        val skipSamples = (skipFrames - baseLat).coerceAtLeast(0).toLong() * 1920L * 2L
         val events = ArrayList<AceV5TileEvent>()
-        var preNext = 0; var preValid = 0; var preDone = false
-        var frontNext = 0; var frontValid = 0; var frontDone = false
-        var tailNext = 0; var tailDone = false
+        var preNext = baseLat; var preValid = baseLat; var preDone = false
+        var frontNext = baseLat; var frontValid = baseStft; var frontDone = false
+        var tailNext = baseStft; var tailDone = false
         var emittedStft = 0
         var cumTiles = 0
 
@@ -1611,11 +1619,12 @@ class StreamingStartGateTest {
                         if (!frontDone && tailNext + 64 > frontValid) break
                         t += tailPairMs
                         val isTailLast = frontDone && tailNext + 64 >= frontValid
-                        val localTLo = if (tailNext == 0) 0 else 9
+                        val localTLo = if (tailNext == baseStft) 0 else 9
                         val localTHi = if (isTailLast) frontValid - tailNext else 55
                         emittedStft += (localTHi - localTLo)
-                        val totalSamples = emittedStft.toLong() * 480L - (if (isTailLast) 0L else 2048L)
-                        val audioMs = totalSamples / 48L
+                        val decodedSamples = emittedStft.toLong() * 480L * 2L - (if (isTailLast) 0L else 4096L)
+                        val emittedSamples = (decodedSamples - skipSamples).coerceAtLeast(0L)
+                        val audioMs = emittedSamples / 96L // 48 kHz * 2 ch = 96 samples/ms
                         cumTiles++
                         events.add(AceV5TileEvent(wIdx, cumTiles, t, audioMs, isTailLast))
                         if (isTailLast) tailDone = true else tailNext += 46
@@ -1632,9 +1641,12 @@ class StreamingStartGateTest {
         autoDetect: Boolean = true,
         streamStartMs: Long = 1_000L,
         npuActiveMs: Long = 1_000L,
+        estimatedDurationMs: Long = 28_160L,
+        hasRollingReference: Boolean = false,
     ): Pair<Long, Long> {
         val gate = StreamingStartGate(
-            estimatedDurationMs = 28_160L,
+            estimatedDurationMs = estimatedDurationMs,
+            hasRollingReference = hasRollingReference,
             streamStartMs = streamStartMs,
             autoDetectChunk256 = autoDetect,
         )
@@ -1649,16 +1661,18 @@ class StreamingStartGateTest {
         var prevReadyMs = streamStartMs
         for (ev in events) {
             var firstSlice = true
-            while (appendedMs < ev.audioMs) {
+            while (appendedMs < ev.audioMs || (ev.isFinal && appendedMs == 0L)) {
                 val readStart = if (firstSlice) prevReadyMs else ev.readyMs
                 firstSlice = false
                 appendedMs = (appendedMs + 200L).coerceAtMost(ev.audioMs)
                 val eof = ev.isFinal && appendedMs >= ev.audioMs
+                // Keep npuReleased strictly false until final NPU decode EOF.
                 if (gate.onReadResult(readStart, ev.readyMs, appendedMs, eof = eof, npuReleased = eof)) {
                     openCount++
                     openTimeMs = ev.readyMs
                     openAudioMs = appendedMs
                 }
+                if (eof) break
             }
             prevReadyMs = ev.readyMs
         }
@@ -1688,7 +1702,7 @@ class StreamingStartGateTest {
             frontPairMs = 260L,
             tailPairMs = 90L,
         )
-        // Verify exact ace-v5 cumulative tile counts and cropped audio durations per window.
+        // Verify exact ace-v5 ov16/redo8 cumulative tile counts and cropped audio durations per window.
         val afterW0 = events.last { it.windowIdx == 0 }
         val afterW1 = events.last { it.windowIdx == 1 }
         val afterW2 = events.last { it.windowIdx == 2 }
@@ -1760,5 +1774,163 @@ class StreamingStartGateTest {
             tailPairMs = 80L,
         )
         replayAceV5With200msReads(extreme, explicitFalse = true)
+    }
+
+    @Test
+    fun ov16Redo8ConstantsAnd736fAllNpuTileCadenceReplays() {
+        assertEquals(16, StreamingStartGate.WINDOW_OVERLAP)
+        assertEquals(8, StreamingStartGate.WINDOW_LOCK_MARGIN)
+
+        val locks736 = intArrayOf(248, 488, 736)
+
+        // (a) Cold and warm 736f (29,440 ms) real ace-v5 NPU tile cadence replays (npuReleased=false until EOF).
+        val cold736 = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(6_500L, 14_500L, 22_500L),
+            preMs = 130L,
+            frontPairMs = 260L,
+            tailPairMs = 90L,
+            availByWin = locks736,
+        )
+        assertEquals(9, cold736.last { it.windowIdx == 0 }.cumTiles)
+        assertEquals(28, cold736.last { it.windowIdx == 1 }.cumTiles)
+        assertEquals(29_440L, cold736.last().audioMs)
+        val (coldOpenMs, _) = replayAceV5With200msReads(
+            events = cold736,
+            explicitFalse = true,
+            estimatedDurationMs = 29_440L,
+        )
+        assertTrue(
+            "Cold 736f All-NPU must open pre-EOF (open=${coldOpenMs}ms, eof=${cold736.last().readyMs}ms)",
+            coldOpenMs < cold736.last().readyMs,
+        )
+
+        val warm736 = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(8_500L, 19_000L, 29_500L),
+            preMs = 160L,
+            frontPairMs = 340L,
+            tailPairMs = 110L,
+            availByWin = locks736,
+        )
+        assertEquals(29_440L, warm736.last().audioMs)
+        val (warmOpenMs, _) = replayAceV5With200msReads(
+            events = warm736,
+            explicitFalse = true,
+            estimatedDurationMs = 29_440L,
+        )
+        assertTrue(
+            "Warm 736f All-NPU must open pre-EOF (open=${warmOpenMs}ms, eof=${warm736.last().readyMs}ms)",
+            warmOpenMs < warm736.last().readyMs,
+        )
+
+        // (b) Slow final window 736f All-NPU replay has 0 underrun.
+        val slowWin2 = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(6_500L, 14_500L, 38_000L),
+            preMs = 130L,
+            frontPairMs = 260L,
+            tailPairMs = 90L,
+            availByWin = locks736,
+        )
+        assertEquals(29_440L, slowWin2.last().audioMs)
+        replayAceV5With200msReads(
+            events = slowWin2,
+            explicitFalse = true,
+            estimatedDurationMs = 29_440L,
+        )
+
+        // (c) Rolling Latent 736f replay (skipFrames=64 -> rendered starts at 64,
+        //     window ends [304, 544, 736], finalized locks [296, 536, 736],
+        //     exact playable EOF = (736 - 64) * 40 = 26,880 ms) waits for EOF with 0 underrun.
+        val rollingLocks736 = intArrayOf(296, 536, 736)
+        val rolling736 = buildRealAceV5TileArrivals(
+            winNpuEndMs = longArrayOf(6_500L, 14_500L, 22_500L),
+            preMs = 130L,
+            frontPairMs = 260L,
+            tailPairMs = 90L,
+            availByWin = rollingLocks736,
+            skipFrames = 64,
+        )
+        assertEquals(9, rolling736.count { it.windowIdx == 0 })
+        assertEquals(19, rolling736.count { it.windowIdx == 1 })
+        assertEquals(32, rolling736.count { it.windowIdx == 2 })
+        assertEquals(60, rolling736.size)
+        assertEquals(3_627L, rolling736.last { it.windowIdx == 0 }.audioMs)
+        assertEquals(12_367L, rolling736.last { it.windowIdx == 1 }.audioMs)
+        assertEquals(26_880L, rolling736.last().audioMs)
+        val (rollingOpenMs, rollingOpenAudioMs) = replayAceV5With200msReads(
+            events = rolling736,
+            explicitFalse = true,
+            estimatedDurationMs = 29_440L,
+            hasRollingReference = true,
+        )
+        assertEquals("Rolling 736f must wait cleanly until EOF", rolling736.last().readyMs, rollingOpenMs)
+        assertEquals(26_880L, rollingOpenAudioMs)
+    }
+
+    @Test
+    fun resolveAlignedRequestDurationRewritesOnlyDefault2816Requests() {
+        val base = """{"caption":"warm \"lofi\"","duration_secs":28.16,"seed":18446744073709551615,"continue_rolling":false}"""
+        val (npuJson, npuMs) = resolveAlignedRequestDuration(base, 29_440L)
+        assertEquals(29_440L, npuMs)
+        assertTrue(npuJson.contains("\"duration_secs\":29.44"))
+        assertTrue(npuJson.contains("\"seed\":18446744073709551615"))
+        assertTrue(npuJson.contains("\"caption\":\"warm \\\"lofi\\\"\""))
+
+        // Scientific notation equal to 28.16 within 1e-6 is accepted.
+        val sci = """{"caption":"x","duration_secs":2.816e1,"seed":7}"""
+        assertEquals(
+            """{"caption":"x","duration_secs":29.44,"seed":7}""" to 29_440L,
+            resolveAlignedRequestDuration(sci, 29_440L),
+        )
+
+        // Strict equality: 28.15, 28.17, 28.1601, 28.13, 28.19 MUST remain untouched.
+        for ((dur, expectedMs) in listOf(
+            "28.15" to 28_150L,
+            "28.17" to 28_170L,
+            "28.1601" to 28_160L,
+            "28.13" to 28_130L,
+            "28.19" to 28_190L,
+        )) {
+            val req = """{"duration_secs":$dur}"""
+            assertEquals(req to expectedMs, resolveAlignedRequestDuration(req, 29_440L))
+        }
+
+        // Non-numeric values (quoted string, boolean, null) and missing key MUST remain untouched.
+        for (req in listOf(
+            """{"caption":"x","duration_secs":"28.16"}""",
+            """{"caption":"x","duration_secs":true}""",
+            """{"caption":"x","duration_secs":null}""",
+            """{"caption":"x"}""",
+        )) {
+            assertEquals(req, resolveAlignedRequestDuration(req, 29_440L).first)
+        }
+
+        // Duplicate top-level "duration_secs" keys MUST stay untouched so serde_json rejects them.
+        val dup = """{"caption":"x","duration_secs":28.16,"duration_secs":28.16}"""
+        assertEquals(dup, resolveAlignedRequestDuration(dup, 29_440L).first)
+
+        // When resolved duration is 28,160 ms, 0 ms, or anything other than 29,440 ms, stay untouched.
+        assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 28_160L))
+        assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 0L))
+        assertEquals(base to 28_160L, resolveAlignedRequestDuration(base, 30_000L))
+
+        // Explicit self-check (10.0), fast-start (5.12), and custom (60.0) are never altered.
+        for ((dur, expectedMs) in listOf("10.0" to 10_000L, "5.12" to 5_120L, "60.0" to 60_000L)) {
+            val req = """{"caption":"x","duration_secs":$dur,"seed":42}"""
+            assertEquals(req to expectedMs, resolveAlignedRequestDuration(req, 29_440L))
+        }
+
+        // Nested key must remain untouched while top-level default is rewritten.
+        val nested = """{"meta":{"duration_secs":28.16},"duration_secs":28.16,"seed":18446744073709551615}"""
+        val (nestedOut, nestedMs) = resolveAlignedRequestDuration(nested, 29_440L)
+        assertEquals(29_440L, nestedMs)
+        assertEquals(
+            """{"meta":{"duration_secs":28.16},"duration_secs":29.44,"seed":18446744073709551615}""",
+            nestedOut,
+        )
+
+        // Malformed JSON and trailing tokens fail closed without throwing.
+        assertEquals("{bad" to 0L, resolveAlignedRequestDuration("{bad", 29_440L))
+        val trailing = """{"duration_secs":28.16} garbage"""
+        assertEquals(trailing, resolveAlignedRequestDuration(trailing, 29_440L).first)
     }
 }
