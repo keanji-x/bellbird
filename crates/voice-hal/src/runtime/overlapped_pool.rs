@@ -1,4 +1,11 @@
-//! Generation-scoped persistent CPU worker pool with optional overlapped caller execution.
+//! Asynchronous CPU||NPU overlap worker pool (`OverlappedWorkerPool`).
+//!
+//! Orthogonal contract with the sibling L0 pool:
+//! - [`OverlappedWorkerPool`]: asynchronous CPU||NPU overlap pool (`dispatch` +
+//!   `dispatch_overlapped`) for concurrent non-blocking stages (e.g. `voice-ace::dspark`).
+//! - [`ClusterThreadPool`](crate::runtime::thread_pool::ClusterThreadPool): synchronous
+//!   data-parallel compute pool (`parallel_for` / `run_team` / `parallel_chunks_mut`) for
+//!   SIMD/KleidiAI/DSP kernels (`voice-hal::cpu`, `voice-dsp`, `voice-voxcpm`, `voice-ming`).
 //!
 //! Designed for heterogeneous CPU/NPU pipelines (for example overlapping CPU state rollback
 //! or post-processing with an NPU subgraph dispatch on the calling thread):
