@@ -33,6 +33,7 @@ class MusicRadioPrebufferDriver {
     required this._onIdleReplayHandoff,
     required this._onCriticalLocalFallback,
     required this._onRefillReplayIfCritical,
+    this._compilePrebufferPlan,
   });
 
   final VoicePlatformBridge bridge;
@@ -59,6 +60,13 @@ class MusicRadioPrebufferDriver {
   final void Function() _onIdleReplayHandoff;
   final bool Function() _onCriticalLocalFallback;
   final void Function() _onRefillReplayIfCritical;
+  final MusicTrackPlan Function({
+    required String segmentId,
+    required int seed,
+    required String? rollingSessionId,
+    required bool continueRolling,
+  })?
+  _compilePrebufferPlan;
 
   bool get allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -317,18 +325,43 @@ class MusicRadioPrebufferDriver {
       rolling.resetSession(enabled: true);
     }
     final activeSid = tune.rollingContinuation ? rolling.sessionId : null;
-    final meta = _buildMeta(segmentId: nextSegId, rollingSessionId: activeSid);
+    final plan = _compilePrebufferPlan?.call(
+      segmentId: nextSegId,
+      seed: nextSeed,
+      rollingSessionId: activeSid,
+      continueRolling: activeSid != null,
+    );
+    final reqRollingSid = plan != null
+        ? (plan.allowRolling ? activeSid : null)
+        : activeSid;
+    final rawMeta = _buildMeta(segmentId: nextSegId, rollingSessionId: reqRollingSid);
+    final meta = plan != null
+        ? SegmentMetaSnapshot(
+            segmentId: nextSegId,
+            presetId: plan.stationId,
+            stationName: rawMeta.stationName,
+            caption: rawMeta.caption,
+            bpm: plan.bpm,
+            lyricId: plan.lyricId,
+            rollingSessionId: reqRollingSid,
+          )
+        : rawMeta;
     rolling.setPrebufferedMeta(meta);
     unawaited(
       bridge
           .musicPrebufferNext(
-            requestJson: tune.toRequestJson(
-              seed: nextSeed,
-              rollingSessionId: activeSid,
-              continueRolling: activeSid != null,
-            ),
+            requestJson: plan != null
+                ? plan.toRequestJson(
+                    rollingSessionId: reqRollingSid,
+                    continueRolling: plan.allowRolling && reqRollingSid != null,
+                  )
+                : tune.toRequestJson(
+                    seed: nextSeed,
+                    rollingSessionId: activeSid,
+                    continueRolling: activeSid != null,
+                  ),
             segmentId: nextSegId,
-            presetId: tune.presetId,
+            presetId: plan?.stationId ?? tune.presetId,
             seed: nextSeed,
             lyricId: meta.lyricId,
           )

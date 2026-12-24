@@ -44,6 +44,23 @@ class MusicCapabilities {
 
   static const int _maxInt32 = 0x7FFFFFFF;
 
+  /// Conservative all-NPU fallback capability snapshot used before native
+  /// `musicGetCapabilities()` returns or on older hosts.
+  static const MusicCapabilities defaultAllNpu = MusicCapabilities(
+    capacity: 3072,
+    windowFrames: 256,
+    windowOverlapFrames: 16,
+    windowStrideFrames: 240,
+    recommendedSegmentMs: 29440,
+    maxDurationMs: 115840,
+    promptMaxTokens: 256,
+    lyricsMaxTokens: 384,
+    textBudgetTokens: 510,
+    shortDitTextBudgetTokens: 126,
+    usesNpuDecoder: true,
+    supportsIntraSongStreaming: true,
+  );
+
   /// Parses a wire map returned by `musicGetCapabilities`.
   ///
   /// Returns `null` when any required field is missing, has an unexpected type,
