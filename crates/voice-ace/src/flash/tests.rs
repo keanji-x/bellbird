@@ -635,7 +635,11 @@ fn select_decoder_perf_hint_and_fallback_specs_contract() {
             micro_kernel: None,
         },
     };
-    let fb = npu_decoder_fallback_specs(&meta).unwrap();
+    let fb: BTreeMap<String, FallbackSpec> = npu_decoder_fallback_specs(&meta)
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (k, FallbackSpec::Strict(v)))
+        .collect();
     let tmp = TempTestDir::new("npu_audit_fb");
     // Metrics-only audit.json (exact ace-v5 format, no inputs/outputs/source_sha256).
     std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"subgraph":"dec_pre","vtcm_mb":8,"opt_mode":"3"}"#).unwrap();
@@ -810,4 +814,168 @@ fn append_kv_pair_rows_batches_with_max_seq_len_16_vs_v5_step_1() {
     }
     assert!(f_v6.run_kv_pair_append("dspark_draft", &[0.0; 17 * 8], &[0.0; 17 * 256], 17, 0, 0, &CancelToken::new()).is_err());
     assert!(f_v6.append_kv_pair_rows("dspark_draft", 0, 50, &[0.0; 15 * 8], 15, &CancelToken::new()).is_err());
+}
+
+#[test]
+fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
+    type IoLog = Arc<Mutex<Vec<(String, Vec<u32>, String, Vec<u32>)>>>;
+    struct IoSpySg {
+        h: Arc<AccelBackendHealth>,
+        info: voice_hal::plugin_abi::AccelInfo,
+        io_log: IoLog,
+    }
+    impl CompiledSubgraph for IoSpySg {
+        fn subgraph_id(&self) -> &str { "head_raw" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            self.io_log.lock().unwrap().push((
+                ins[0].name.to_string_lossy().into_owned(),
+                ins[0].dims[..ins[0].rank as usize].to_vec(),
+                outs[0].name.to_string_lossy().into_owned(),
+                outs[0].dims[..outs[0].rank as usize].to_vec(),
+            ));
+            outs[0].data.fill(0.0);
+            Ok(())
+        }
+    }
+    struct IoSpyBe { h: Arc<AccelBackendHealth>, io_log: IoLog }
+    impl AccelBackend for IoSpyBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = voice_hal::plugin_abi::AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(IoSpySg { h: self.h.clone(), info, io_log: self.io_log.clone() }))
+        }
+    }
+
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: 64, frames: 256, prefill: 16, prompt_len: 16, lyrics_len: 16,
+        dit_seq: 384, loop_depth: 1, dit_steps: 6, dit_cache: 1, tokens: 64,
+        varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 126,
+        flat_layout: true, model_fp: Some([0x42; 16]),
+        dspark: Some(config::DsparkMeta {
+            block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: config::LM_WIDTH,
+            append_seq: Some(1), append_seqs: Some(vec![1, 4, 16]), markov_asset: None,
+        }),
+        short_dit: None, npu_decoder: None,
+        render_profiles: RenderProfiles::default(), solver_override: None,
+    };
+    let fb = bundle_fallback_specs(&cfg).unwrap();
+    assert!(matches!(fb.get("head_raw"), Some(FallbackSpec::MetadataOnly(_))));
+    let io_log = Arc::new(Mutex::new(Vec::new()));
+    let be = Arc::new(IoSpyBe { h: Arc::new(AccelBackendHealth::new()), io_log: io_log.clone() });
+    let cancel = CancelToken::new();
+
+    // 1. Metadata-only head_raw.audit.json + head_raw.v8.ctx.onnx supports n=1 and n=8 with "x" -> "y".
+    let tmp_v6 = TempTestDir::new("head_raw_v6");
+    let v6_audit = r#"{
+        "subgraph": "head_raw",
+        "target": "v79",
+        "soc_model": 69,
+        "vtcm_mb": 8,
+        "quant": "w4a16",
+        "opt_mode": "3",
+        "fp16_precision": true,
+        "ir_version": 10,
+        "ep_context_nodes": 1,
+        "shared_bin": "head_raw.v8.ctx_qnn.bin",
+        "bin_bytes": 38490112,
+        "compile_s": 6.33,
+        "peak_rss_mib": 2259.5
+    }"#;
+    std::fs::write(tmp_v6.0.join("head_raw.audit.json"), v6_audit).unwrap();
+    std::fs::write(tmp_v6.0.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
+    let f_v6 = Flash::from_backend_with_specs(
+        be.clone(), &tmp_v6.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
+    ).unwrap();
+    f_v6.activate_npu().unwrap();
+    assert!(f_v6.supports_input_len("head_raw", config::LM_WIDTH));
+    assert!(f_v6.supports_input_len("head_raw", 8 * config::LM_WIDTH));
+    let out1 = f_v6.run("head_raw", &vec![0.0; config::LM_WIDTH], &cancel).unwrap();
+    let out8 = f_v6.run("head_raw", &vec![0.0; 8 * config::LM_WIDTH], &cancel).unwrap();
+    assert_eq!(out1.len(), config::LM_VOCAB);
+    assert_eq!(out8.len(), 8 * config::LM_VOCAB);
+    assert_eq!(
+        *io_log.lock().unwrap(),
+        vec![
+            ("x".into(), vec![1, config::LM_WIDTH as u32], "y".into(), vec![1, config::LM_VOCAB as u32]),
+            ("x".into(), vec![8, config::LM_WIDTH as u32], "y".into(), vec![8, config::LM_VOCAB as u32]),
+        ]
+    );
+
+    // 2. Metadata-only head_raw.audit.json WITHOUT head_raw.v8.ctx.onnx must NOT advertise 8 * LM_WIDTH.
+    let tmp_n1 = TempTestDir::new("head_raw_v6_n1");
+    std::fs::write(tmp_n1.0.join("head_raw.audit.json"), v6_audit).unwrap();
+    let f_n1 = Flash::from_backend_with_specs(
+        be.clone(), &tmp_n1.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
+    ).unwrap();
+    f_n1.activate_npu().unwrap();
+    assert!(f_n1.supports_input_len("head_raw", config::LM_WIDTH));
+    assert!(!f_n1.supports_input_len("head_raw", 8 * config::LM_WIDTH));
+    assert!(f_n1.run("head_raw", &vec![0.0; 8 * config::LM_WIDTH], &cancel).is_err());
+
+    // 3. Full ace-v5 head_raw.audit.json with qout_4_dq_4 preserves its exact output tensor names.
+    io_log.lock().unwrap().clear();
+    let tmp_v5 = TempTestDir::new("head_raw_v5");
+    let v5_audit = format!(
+        r#"{{"target":"v79","source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,2048]}},"outputs":{{"qout_4_dq_4":[1,32768]}},"v8_inputs":{{"x":[8,2048]}},"v8_outputs":{{"qout_4_dq_4":[8,32768]}}}}"#
+    );
+    std::fs::write(tmp_v5.0.join("head_raw.audit.json"), &v5_audit).unwrap();
+    std::fs::write(tmp_v5.0.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
+    let f_v5 = Flash::from_backend_with_specs(
+        be.clone(), &tmp_v5.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
+    ).unwrap();
+    f_v5.activate_npu().unwrap();
+    assert_eq!(f_v5.run("head_raw", &vec![0.0; config::LM_WIDTH], &cancel).unwrap().len(), config::LM_VOCAB);
+    assert_eq!(f_v5.run("head_raw", &vec![0.0; 8 * config::LM_WIDTH], &cancel).unwrap().len(), 8 * config::LM_VOCAB);
+    assert_eq!(
+        *io_log.lock().unwrap(),
+        vec![
+            ("x".into(), vec![1, 2048], "qout_4_dq_4".into(), vec![1, 32768]),
+            ("x".into(), vec![8, 2048], "qout_4_dq_4".into(), vec![8, 32768]),
+        ]
+    );
+
+    // 4. Optional valid source_sha256 string is preserved on metadata-only audits; non-flat with model_fp succeeds.
+    let tmp_nonflat = TempTestDir::new("head_raw_nonflat");
+    let nf_dir = tmp_nonflat.0.join("head_raw");
+    std::fs::create_dir_all(&nf_dir).unwrap();
+    let sha_audit = format!(r#"{{"subgraph":"head_raw","source_sha256":"{ZERO_SHA}","quant":"w4a16"}}"#);
+    std::fs::write(nf_dir.join("audit.json"), &sha_audit).unwrap();
+    let f_nf = Flash::from_backend_with_specs(
+        be.clone(), &tmp_nonflat.0, &["head_raw"], PerfHint::Burst, None, false, Some([0x42; 16]), None, Some(&fb),
+    ).unwrap();
+    assert_eq!(f_nf.catalog["head_raw"].source_sha256, ZERO_SHA);
+
+    // 5. Fail-closed negative cases: partial I/O, wrong/non-string subgraph, non-object JSON, non-string sha, unbound non-flat.
+    let tmp_bad = TempTestDir::new("head_raw_bad");
+    for bad in [
+        r#"{"subgraph":"head_raw","inputs":{"x":[1,2048]}}"#,
+        r#"{"subgraph":"head_raw","v8_inputs":{"x":[8,2048]}}"#,
+        r#"{"subgraph":"head_raw","inputs":null}"#,
+        r#"{"subgraph":"music0","quant":"w4a16"}"#,
+        r#"{"subgraph":123,"quant":"w4a16"}"#,
+        r#"{"subgraph":"head_raw","source_sha256":123}"#,
+        r#"[]"#,
+        r#""head_raw""#,
+        r#"42"#,
+    ] {
+        std::fs::write(tmp_bad.0.join("head_raw.audit.json"), bad).unwrap();
+        let res = Flash::from_backend_with_specs(
+            be.clone(), &tmp_bad.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
+        );
+        assert!(matches!(res, Err(TtsError::InvalidModel(_))), "expected InvalidModel for {bad}");
+    }
+
+    // Unbound non-flat metadata-only audit must fail closed even with a valid source_sha256 string.
+    let res_unbound = Flash::from_backend_with_specs(
+        be, &tmp_nonflat.0, &["head_raw"], PerfHint::Burst, None, false, None, None, Some(&fb),
+    );
+    assert!(matches!(res_unbound, Err(TtsError::InvalidModel(_))));
 }

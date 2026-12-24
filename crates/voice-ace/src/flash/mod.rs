@@ -42,6 +42,60 @@ pub(crate) struct Spec {
     #[serde(default)] append_outputs: Option<BTreeMap<String, Vec<u32>>>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum FallbackSpec {
+    Strict(Spec),
+    MetadataOnly(Spec),
+}
+
+const IO_SPEC_KEYS: &[&str] = &[
+    "inputs",
+    "outputs",
+    "pf_inputs",
+    "pf_outputs",
+    "pf8_inputs",
+    "pf8_outputs",
+    "v8_inputs",
+    "v8_outputs",
+    "append_inputs",
+    "append_outputs",
+];
+
+/// Build fallback subgraph I/O specs for bundle subgraphs whose `audit.json` may omit I/O fields.
+pub(crate) fn bundle_fallback_specs(cfg: &AceConfig) -> Result<BTreeMap<String, FallbackSpec>, TtsError> {
+    let mut map = BTreeMap::new();
+    if let Some(ref meta) = cfg.npu_decoder {
+        for (id, spec) in npu_decoder_fallback_specs(meta)? {
+            map.insert(id, FallbackSpec::Strict(spec));
+        }
+    }
+    if let Some(ref dspark) = cfg.dspark {
+        if map.contains_key("head_raw") {
+            return Err(invalid("duplicate fallback spec for subgraph head_raw"));
+        }
+        let width = u32::try_from(dspark.width).map_err(|_| invalid("dspark width exceeds u32"))?;
+        let verify_n = u32::try_from(dspark.verify_n).map_err(|_| invalid("dspark verify_n exceeds u32"))?;
+        let vocab = u32::try_from(config::LM_VOCAB).map_err(|_| invalid("LM_VOCAB exceeds u32"))?;
+        map.insert(
+            "head_raw".to_string(),
+            FallbackSpec::MetadataOnly(Spec {
+                source_sha256: String::new(),
+                inputs: BTreeMap::from([("x".to_string(), vec![1, width])]),
+                outputs: BTreeMap::from([("y".to_string(), vec![1, vocab])]),
+                pf_inputs: None,
+                pf_outputs: None,
+                pf8_inputs: None,
+                pf8_outputs: None,
+                v8_inputs: Some(BTreeMap::from([("x".to_string(), vec![verify_n, width])])),
+                v8_outputs: Some(BTreeMap::from([("y".to_string(), vec![verify_n, vocab])])),
+                append_inputs: None,
+                append_outputs: None,
+            }),
+        );
+    }
+    Ok(map)
+}
+
 /// Build authoritative subgraph I/O `Spec`s for `dec_pre`, `dec_front`, and `dec_tail`
 /// directly from a validated [`config::NpuDecoderMeta`].
 pub(crate) fn npu_decoder_fallback_specs(meta: &config::NpuDecoderMeta) -> Result<BTreeMap<String, Spec>, TtsError> {
@@ -630,8 +684,8 @@ impl Flash {
     pub fn open_with_dirs_perf(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets, perf: PerfHint) -> Result<Self, TtsError> {
         cfg.verify_against_assets(assets)?;
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
-        let fallback = cfg.npu_decoder.as_ref().map(npu_decoder_fallback_specs).transpose()?;
-        Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())), fallback.as_ref())
+        let fallback = bundle_fallback_specs(cfg)?;
+        Self::open_inner_with_specs(runtime_dir, bundle_dir, ids, cfg.target_arch()?, perf, Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())), Some(&fallback))
     }
     pub fn instance_id(&self) -> u64 { self.instance_id }
     pub fn perf_hint(&self) -> PerfHint { perf_from_u8(self.perf.load(Ordering::Acquire)) }
@@ -646,7 +700,7 @@ impl Flash {
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
-    fn open_inner_with_specs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, Spec>>) -> Result<Self, TtsError> {
+    fn open_inner_with_specs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, FallbackSpec>>) -> Result<Self, TtsError> {
         let library = AccelPluginLibrary::load_qnn_for_arch(runtime_dir, arch).map_err(TtsError::Internal)?;
         let target = AccelTarget::from_tag(&format!("qnn:v{arch}")).ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
         let backend = PluginAccelBackend::new(Arc::new(library), runtime_dir.to_owned(), target, Arc::new(AccelBackendHealth::new()));
@@ -658,38 +712,67 @@ impl Flash {
         Self::from_backend_with_specs(backend, bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, None)
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_backend_with_specs(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, Spec>>) -> Result<Self, TtsError> {
+    pub(crate) fn from_backend_with_specs(backend: Arc<dyn AccelBackend>, bundle_dir: &Path, ids: &[&str], perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, FallbackSpec>>) -> Result<Self, TtsError> {
         let mut catalog = BTreeMap::new();
         for &id in ids {
             validate_subgraph_id(id)?;
             let audit_path = if flat_layout { bundle_dir.join(format!("{id}.audit.json")) } else { bundle_dir.join(id).join("audit.json") };
             let bytes = std::fs::read(&audit_path).map_err(|e| invalid(format!("read audit for subgraph {id}: {e}")))?;
-            let spec = if let Some(fb) = fallback_specs.and_then(|m| m.get(id)) {
-                let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?;
-                if !val.is_object() {
-                    return Err(invalid(format!("audit for subgraph {id} must be a JSON object")));
+            let spec = match fallback_specs.and_then(|m| m.get(id)) {
+                Some(FallbackSpec::Strict(fb)) => {
+                    let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?;
+                    if !val.is_object() {
+                        return Err(invalid(format!("audit for subgraph {id} must be a JSON object")));
+                    }
+                    if let Some(raw_in) = val.get("inputs") {
+                        let parsed: BTreeMap<String, Vec<u32>> = serde_json::from_value(raw_in.clone())
+                            .map_err(|e| invalid(format!("parse field inputs for subgraph {id}: {e}")))?;
+                        if parsed != fb.inputs {
+                            return Err(invalid(format!("field inputs mismatch for subgraph {id} vs manifest npu_decoder")));
+                        }
+                    }
+                    if let Some(raw_out) = val.get("outputs") {
+                        let parsed: BTreeMap<String, Vec<u32>> = serde_json::from_value(raw_out.clone())
+                            .map_err(|e| invalid(format!("parse field outputs for subgraph {id}: {e}")))?;
+                        if parsed != fb.outputs {
+                            return Err(invalid(format!("field outputs mismatch for subgraph {id} vs manifest npu_decoder")));
+                        }
+                    }
+                    let mut resolved = fb.clone();
+                    if let Some(sha) = val.get("source_sha256").and_then(serde_json::Value::as_str) {
+                        resolved.source_sha256 = sha.to_string();
+                    }
+                    resolved
                 }
-                if let Some(raw_in) = val.get("inputs") {
-                    let parsed: BTreeMap<String, Vec<u32>> = serde_json::from_value(raw_in.clone())
-                        .map_err(|e| invalid(format!("parse field inputs for subgraph {id}: {e}")))?;
-                    if parsed != fb.inputs {
-                        return Err(invalid(format!("field inputs mismatch for subgraph {id} vs manifest npu_decoder")));
+                Some(FallbackSpec::MetadataOnly(fb)) => {
+                    let val: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?;
+                    if !val.is_object() {
+                        return Err(invalid(format!("audit for subgraph {id} must be a JSON object")));
+                    }
+                    if IO_SPEC_KEYS.iter().any(|k| val.get(*k).is_some()) {
+                        serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?
+                    } else {
+                        if !(flat_layout || cfg_model_fp.is_some()) {
+                            return Err(invalid(format!("metadata-only audit for subgraph {id} requires flat_layout or bound model_fp")));
+                        }
+                        if let Some(raw_sub) = val.get("subgraph") {
+                            if raw_sub.as_str() != Some(id) {
+                                return Err(invalid(format!("audit subgraph mismatch for {id}: {raw_sub}")));
+                            }
+                        }
+                        let mut resolved = fb.clone();
+                        if let Some(raw_sha) = val.get("source_sha256") {
+                            resolved.source_sha256 = raw_sha
+                                .as_str()
+                                .ok_or_else(|| invalid(format!("invalid source_sha256 for subgraph {id}")))?
+                                .to_string();
+                        }
+                        resolved
                     }
                 }
-                if let Some(raw_out) = val.get("outputs") {
-                    let parsed: BTreeMap<String, Vec<u32>> = serde_json::from_value(raw_out.clone())
-                        .map_err(|e| invalid(format!("parse field outputs for subgraph {id}: {e}")))?;
-                    if parsed != fb.outputs {
-                        return Err(invalid(format!("field outputs mismatch for subgraph {id} vs manifest npu_decoder")));
-                    }
+                None => {
+                    serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?
                 }
-                let mut resolved = fb.clone();
-                if let Some(sha) = val.get("source_sha256").and_then(serde_json::Value::as_str) {
-                    resolved.source_sha256 = sha.to_string();
-                }
-                resolved
-            } else {
-                serde_json::from_slice(&bytes).map_err(|e| invalid(format!("parse audit for subgraph {id}: {e}")))?
             };
             catalog.insert(id.to_string(), spec);
         }
