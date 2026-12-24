@@ -8,10 +8,7 @@ use std::{
     time::Duration,
 };
 use voice_contract::{CancelToken, TtsError};
-use crate::{
-    audio::{LatentDecoder, StreamingLatentDecoder},
-    wall_ms,
-};
+use crate::audio::{LatentDecoder, StreamingLatentDecoder};
 
 pub(super) type LatentStreamMsg = (Vec<f32>, bool, Option<usize>);
 
@@ -181,16 +178,37 @@ pub(super) struct PrioritizedDecoder {
     pub(super) inner: Arc<dyn LatentDecoder>,
     pub(super) gate: Arc<GpuDecodeGate>,
     pub(super) ticket: u64,
+    pub(super) seg_id: u64,
     pub(super) cancel: CancelToken,
     pub(super) local_cancel: CancelToken,
 }
 
 impl LatentDecoder for PrioritizedDecoder {
     fn decode_128(&self, latents_128x128: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError> {
-        let _guard = self
+        let prof = crate::perf::enabled();
+        let t_wait = prof.then(std::time::Instant::now);
+        let guard = self
             .gate
             .acquire(self.ticket, &self.cancel, &self.local_cancel)?;
-        self.inner.decode_128(latents_128x128, spectrum_out)?;
+        let wait_us = t_wait.map_or(0, crate::perf::elapsed_us);
+        let t_run = prof.then(std::time::Instant::now);
+        let res = self.inner.decode_128(latents_128x128, spectrum_out);
+        let run_us = t_run.map_or(0, crate::perf::elapsed_us);
+        drop(guard);
+        if prof {
+            let ticket = self.ticket;
+            let seg_id = self.seg_id;
+            let ok = u8::from(res.is_ok());
+            crate::perf::emit(|| {
+                format!(
+                    "ev=gpu_blk t_ms={} seg={seg_id} blk=128 ticket={ticket} wait_ms={:.2} run_ms={:.2} ok={ok}",
+                    crate::perf::mono_ms(),
+                    crate::perf::us_to_ms(wait_us),
+                    crate::perf::us_to_ms(run_us),
+                )
+            });
+        }
+        res?;
         if self.cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -202,10 +220,30 @@ impl LatentDecoder for PrioritizedDecoder {
     }
 
     fn decode_256(&self, latents_256x128: &[f32], spectrum_out: &mut [f32]) -> Result<(), TtsError> {
-        let _guard = self
+        let prof = crate::perf::enabled();
+        let t_wait = prof.then(std::time::Instant::now);
+        let guard = self
             .gate
             .acquire(self.ticket, &self.cancel, &self.local_cancel)?;
-        self.inner.decode_256(latents_256x128, spectrum_out)?;
+        let wait_us = t_wait.map_or(0, crate::perf::elapsed_us);
+        let t_run = prof.then(std::time::Instant::now);
+        let res = self.inner.decode_256(latents_256x128, spectrum_out);
+        let run_us = t_run.map_or(0, crate::perf::elapsed_us);
+        drop(guard);
+        if prof {
+            let ticket = self.ticket;
+            let seg_id = self.seg_id;
+            let ok = u8::from(res.is_ok());
+            crate::perf::emit(|| {
+                format!(
+                    "ev=gpu_blk t_ms={} seg={seg_id} blk=256 ticket={ticket} wait_ms={:.2} run_ms={:.2} ok={ok}",
+                    crate::perf::mono_ms(),
+                    crate::perf::us_to_ms(wait_us),
+                    crate::perf::us_to_ms(run_us),
+                )
+            });
+        }
+        res?;
         if self.cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
@@ -220,6 +258,7 @@ pub(super) fn run_gpu_decode_worker<F>(
     worker_dec: Arc<dyn LatentDecoder>,
     worker_gate: Arc<GpuDecodeGate>,
     worker_ticket: u64,
+    seg_id: u64,
     worker_cancel: CancelToken,
     local_cancel: CancelToken,
     mode_256_flag: Option<Arc<std::sync::atomic::AtomicU8>>,
@@ -232,6 +271,7 @@ where
         inner: worker_dec,
         gate: worker_gate.clone(),
         ticket: worker_ticket,
+        seg_id,
         cancel: worker_cancel.clone(),
         local_cancel: local_cancel.clone(),
     });
@@ -306,12 +346,12 @@ where
                         // Yield ready reservation while backpressured on blocking PCM send
                         // so background decoding is not starved.
                         drop(ready_res.take());
-                        let ts = wall_ms();
+                        let ts = std::time::Instant::now();
                         if pcm_tx.send(returned).is_err() {
                             send_aborted = true;
                             local_cancel.cancel();
                         }
-                        send_wait_ms += wall_ms() - ts;
+                        send_wait_ms += ts.elapsed().as_secs_f64() * 1000.0;
                         if !send_aborted
                             && !worker_cancel.is_cancelled()
                             && !local_cancel.is_cancelled()
@@ -326,7 +366,7 @@ where
                 }
             }
         };
-        let td = wall_ms();
+        let td = std::time::Instant::now();
         let res = stream_dec.push_finalized_latents(
             &finalized,
             is_final,
@@ -336,7 +376,7 @@ where
         );
         drop(on_chunk);
         // Exclude channel backpressure wait from GPU compute decode_ms.
-        worker_decode_ms += (wall_ms() - td - send_wait_ms).max(0.0);
+        worker_decode_ms += (td.elapsed().as_secs_f64() * 1000.0 - send_wait_ms).max(0.0);
         if let Err(err) = res {
             drop(ready_res.take());
             if !send_aborted {

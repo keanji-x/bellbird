@@ -1,4 +1,133 @@
-//! Optional, numerical-only measurements. No strings from a request enter the log.
+//! Model-agnostic, syntactic Zero-PII `BellbirdPerf v2` telemetry narrow waist.
+//! L2 is intentionally blind to individual model/layer schemas while blocking paths,
+//! filenames, MAC addresses, raw error strings, and oversized tokens at the boundary.
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub const MAX_KV_LINE_BYTES: usize = 512;
+pub const MAX_CAPTURE_LINES: usize = 512;
+/// 32 KiB capture cap keeps the full `## Bellbird diagnostics v2` report comfortably under
+/// GitHub's 64 KiB issue/comment limit while full long-run captures use ADB `logcat`.
+pub const MAX_CAPTURE_BYTES: usize = 32 * 1024;
+
+const HEAD_RESERVE_BYTES: usize = 8 * 1024;
+const TRUNC_MARKER_RESERVE_BYTES: usize = 48;
+const MAX_KEY_BYTES: usize = 24;
+const MAX_VAL_BYTES: usize = 32;
+
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURE_GEN: AtomicU64 = AtomicU64::new(0);
+
+struct CaptureRing {
+    active: bool,
+    session_gen: u64,
+    head: Vec<String>,
+    head_bytes: usize,
+    head_sealed: bool,
+    tail: VecDeque<String>,
+    tail_bytes: usize,
+    dropped: u64,
+}
+
+impl CaptureRing {
+    fn clear(&mut self) {
+        self.head.clear();
+        self.head_bytes = 0;
+        self.head_sealed = false;
+        self.tail.clear();
+        self.tail_bytes = 0;
+        self.dropped = 0;
+    }
+
+    fn total_lines(&self) -> usize {
+        self.head.len() + self.tail.len() + usize::from(self.dropped > 0)
+    }
+
+    fn push(&mut self, line: &str) {
+        let len = line.len();
+        if len > MAX_KV_LINE_BYTES {
+            return;
+        }
+        // Pin early session events (e.g. `qnn_open`, `vk_open`, `seg_start`) in the head bucket
+        // until the 8 KiB head reserve fills, then roll subsequent lines in the tail FIFO ring.
+        if !self.head_sealed {
+            let add = len + usize::from(!self.head.is_empty());
+            if self.head_bytes + add <= HEAD_RESERVE_BYTES && self.head.len() < MAX_CAPTURE_LINES / 2 {
+                self.head_bytes += add;
+                self.head.push(line.to_owned());
+                return;
+            }
+            self.head_sealed = true;
+        }
+
+        // Exact tail wire budget guarantees `head + [trunc_marker] + tail <= MAX_CAPTURE_BYTES`.
+        let head_wire = if self.head.is_empty() { 0 } else { self.head_bytes + 1 };
+        let marker_wire = if self.dropped > 0 { TRUNC_MARKER_RESERVE_BYTES } else { 0 };
+        let max_tail_bytes = MAX_CAPTURE_BYTES.saturating_sub(head_wire + marker_wire);
+        if len > max_tail_bytes {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+
+        loop {
+            let sep = usize::from(!self.tail.is_empty());
+            let marker_now = if self.dropped > 0 { TRUNC_MARKER_RESERVE_BYTES } else { 0 };
+            let budget = MAX_CAPTURE_BYTES.saturating_sub(head_wire + marker_now);
+            if self.total_lines() < MAX_CAPTURE_LINES && self.tail_bytes + sep + len <= budget {
+                break;
+            }
+            if let Some(oldest) = self.tail.pop_front() {
+                self.tail_bytes = if self.tail.is_empty() {
+                    0
+                } else {
+                    self.tail_bytes.saturating_sub(oldest.len() + 1)
+                };
+                self.dropped = self.dropped.saturating_add(1);
+            } else {
+                self.dropped = self.dropped.saturating_add(1);
+                return;
+            }
+        }
+        let sep = usize::from(!self.tail.is_empty());
+        self.tail_bytes += sep + len;
+        self.tail.push_back(line.to_owned());
+    }
+
+    fn drain(&mut self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.total_lines());
+        out.append(&mut self.head);
+        if self.dropped > 0 {
+            out.push(format!("ev=trace_truncated dropped={}", self.dropped));
+        }
+        out.extend(self.tail.drain(..));
+        self.head_bytes = 0;
+        self.head_sealed = false;
+        self.tail_bytes = 0;
+        self.dropped = 0;
+        out
+    }
+}
+
+fn capture_ring() -> &'static Mutex<CaptureRing> {
+    static RING: OnceLock<Mutex<CaptureRing>> = OnceLock::new();
+    RING.get_or_init(|| {
+        Mutex::new(CaptureRing {
+            active: false,
+            session_gen: 0,
+            head: Vec::new(),
+            head_bytes: 0,
+            head_sealed: false,
+            tail: VecDeque::new(),
+            tail_bytes: 0,
+            dropped: 0,
+        })
+    })
+}
 
 #[cfg(target_os = "android")]
 mod android {
@@ -14,69 +143,465 @@ mod android {
         // SAFETY: TAG is a static NUL-terminated string. Default priority is INFO.
         unsafe { __android_log_is_loggable(DEBUG, TAG.as_ptr().cast(), 4) != 0 }
     }
-    pub(super) fn write(line: String) {
+    pub(super) fn write(line: &str) {
         if let Ok(message) = CString::new(line) {
             // SAFETY: both strings remain live through this synchronous call.
-            unsafe {
-                __android_log_write(DEBUG, TAG.as_ptr().cast(), message.as_ptr());
-            }
+            unsafe { __android_log_write(DEBUG, TAG.as_ptr().cast(), message.as_ptr()); }
         }
     }
 }
 
 fn env_profile_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var_os("VOICE_PROFILE").as_deref() == Some(std::ffi::OsStr::new("1"))
     })
 }
 
-pub fn enabled() -> bool {
-    #[cfg(target_os = "android")]
-    if android::enabled() {
-        return true;
-    }
-    env_profile_enabled()
+#[inline]
+fn write_stderr_fallible(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
+/// Process-wide timestamp in milliseconds (`CLOCK_BOOTTIME` on Android/Linux so L0–L3 share
+/// one clock domain with zero sleep-induced drift; `CLOCK_MONOTONIC` on other Unix platforms).
+#[inline]
+pub fn mono_ms() -> u64 {
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        const CLOCK_ID: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: valid writable pointer to stack-allocated timespec.
+        if unsafe { libc::clock_gettime(CLOCK_ID, &mut ts) } == 0 {
+            let secs = ts.tv_sec.max(0) as u64;
+            let nsecs = ts.tv_nsec.max(0) as u64;
+            return secs.saturating_mul(1000).saturating_add(nsecs / 1_000_000);
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        EPOCH.get_or_init(Instant::now).elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+}
+
+/// Process-wide monotonic run/segment identifier starting at 1.
+#[inline]
+pub fn next_run_id() -> u64 {
+    NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+fn is_ident(raw: &str, min_len: usize, max_len: usize) -> bool {
+    let b = raw.as_bytes();
+    b.len() >= min_len
+        && b.len() <= max_len
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+#[inline]
+fn is_forbidden_pii_key(key: &str) -> bool {
+    matches!(
+        key,
+        "text" | "prompt" | "lyrics" | "path" | "file" | "filename" | "imei" | "meid"
+            | "serial" | "serialno" | "android_id" | "mac" | "user" | "username" | "home"
+            | "hostname" | "message" | "error_msg"
+    )
+}
+
+#[inline]
+fn is_hex_mac_like(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 17 || (b[2] != b'-' && b[2] != b':') {
+        return false;
+    }
+    let sep = b[2];
+    b.iter().enumerate().all(|(i, &c)| {
+        if i % 3 == 2 { c == sep } else { c.is_ascii_hexdigit() }
+    })
+}
+
+#[inline]
+fn has_blocked_file_ext(raw: &str) -> bool {
+    let Some((_, ext)) = raw.rsplit_once('.') else { return false };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "mp4" | "txt" | "md" | "pdf"
+            | "doc" | "docx" | "json" | "log" | "csv" | "zip" | "apk" | "jpg" | "png"
+            | "onnx" | "qtts" | "so"
+    )
+}
+
+#[inline]
+fn is_valid_number(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let body = b.strip_prefix(b"-").unwrap_or(b);
+    if body.is_empty() || b.len() > 24 {
+        return false;
+    }
+    let (mut dot, mut pre, mut post) = (false, 0usize, 0usize);
+    for &c in body {
+        if c.is_ascii_digit() {
+            if dot { post += 1; } else { pre += 1; }
+        } else if c == b'.' && !dot {
+            dot = true;
+        } else {
+            return false;
+        }
+    }
+    pre > 0 && (!dot || post > 0)
+}
+
+#[inline]
+fn is_valid_target(raw: &str) -> bool {
+    let Some((lhs, rhs)) = raw.split_once(':') else { return false };
+    !lhs.is_empty()
+        && !rhs.is_empty()
+        && raw.len() <= MAX_VAL_BYTES
+        && !is_hex_mac_like(raw)
+        && lhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && rhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+}
+
+#[inline]
+fn is_valid_value(key: &str, val: &str) -> bool {
+    if val.is_empty() || val.len() > MAX_VAL_BYTES || is_hex_mac_like(val) {
+        return false;
+    }
+    if is_valid_number(val) {
+        return true;
+    }
+    if key == "target" && val.contains(':') {
+        return is_valid_target(val);
+    }
+    if val.starts_with('.') || val.ends_with('.') || val.contains("..") || has_blocked_file_ext(val) {
+        return false;
+    }
+    val.bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+/// Sanitize a short machine-readable label to `[A-Za-z0-9_-]{1,32}` (matches
+/// `tools/resident/summarize.py`); returns `"custom"` otherwise.
+#[inline]
+pub fn sanitize_label(raw: &str) -> &str {
+    let ok = !raw.is_empty()
+        && raw.len() <= MAX_VAL_BYTES
+        && !is_hex_mac_like(raw)
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok { raw } else { "custom" }
+}
+
+/// Model-agnostic syntactic Zero-PII gate for `BellbirdPerf v2` `key=value` lines.
+///
+/// Enforces: `1..=512` printable ASCII bytes, no `/`, `\`, control chars, or double spaces;
+/// leading `ev=<ident>` (`[a-z][a-z0-9_]{1,23}`); every subsequent token `<key>=<val>` where
+/// `key` is `[a-z][a-z0-9_]{0,23}` (excluding `ev` and explicit PII keys) and `val` is a finite
+/// number, a safe short `[A-Za-z0-9_.-]{1,32}` label (no `..`, no MAC, no media/doc extensions),
+/// or `target=<backend>:<arch>`.
+pub fn validate_kv_line(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_KV_LINE_BYTES {
+        return false;
+    }
+    if !bytes.iter().all(|&b| (0x20..=0x7E).contains(&b) && b != b'/' && b != b'\\') {
+        return false;
+    }
+    let mut tokens = line.split(' ');
+    let Some(first) = tokens.next() else { return false };
+    let Some(("ev", ev)) = first.split_once('=') else { return false };
+    if !is_ident(ev, 2, MAX_KEY_BYTES) {
+        return false;
+    }
+    for token in tokens {
+        let Some((key, val)) = token.split_once('=') else { return false };
+        if key == "ev" || !is_ident(key, 1, MAX_KEY_BYTES) || is_forbidden_pii_key(key) {
+            return false;
+        }
+        if !is_valid_value(key, val) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Enable or disable the bounded 32 KiB in-process capture ring (e.g. during self-check).
+pub fn set_capture_active(active: bool) {
+    let mut ring = capture_ring().lock().unwrap_or_else(|e| e.into_inner());
+    if active {
+        if !ring.active {
+            ring.clear();
+            let next_gen = ring.session_gen.wrapping_add(1);
+            ring.session_gen = next_gen;
+            ring.active = true;
+            CAPTURE_GEN.store(next_gen, Ordering::Release);
+            CAPTURE_ACTIVE.store(true, Ordering::Release);
+        }
+    } else {
+        ring.active = false;
+        CAPTURE_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn capture_active() -> bool {
+    CAPTURE_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Drain and return captured lines (head + optional `ev=trace_truncated` + tail, `<= 32 KiB`).
+pub fn drain_capture_lines() -> Vec<String> {
+    let mut ring = capture_ring().lock().unwrap_or_else(|e| e.into_inner());
+    ring.drain()
+}
+
+fn push_capture_line(line: &str, expected_gen: u64) {
+    let mut ring = capture_ring().lock().unwrap_or_else(|e| e.into_inner());
+    if ring.active && ring.session_gen == expected_gen {
+        ring.push(line);
+    }
+}
+
+/// Returns `true` if any `BellbirdPerf v2` sink is enabled (capture ring, env, or Android DEBUG).
+#[inline]
+pub fn enabled() -> bool {
+    let local = capture_active() || env_profile_enabled();
+    #[cfg(target_os = "android")]
+    { local || android::enabled() }
+    #[cfg(not(target_os = "android"))]
+    { local }
+}
+
+fn emit_kv_str_with_gen(line: &str, cap_gen: u64, cap_on: bool) -> bool {
+    let env_on = env_profile_enabled();
+    #[cfg(target_os = "android")]
+    let android_on = android::enabled();
+    #[cfg(not(target_os = "android"))]
+    let android_on = false;
+    if !(cap_on || env_on || android_on) || !validate_kv_line(line) {
+        return false;
+    }
+    if cap_on {
+        push_capture_line(line, cap_gen);
+    }
+    if env_on {
+        write_stderr_fallible(&format!("BellbirdPerf: {line}"));
+    }
+    #[cfg(target_os = "android")]
+    if android_on {
+        android::write(line);
+    }
+    true
+}
+
+pub fn emit_kv_str(line: &str) -> bool {
+    let cap_gen = CAPTURE_GEN.load(Ordering::Acquire);
+    emit_kv_str_with_gen(line, cap_gen, capture_active())
+}
+
+#[inline]
+pub fn emit_kv(make: impl FnOnce() -> String) {
+    let cap_gen = CAPTURE_GEN.load(Ordering::Acquire);
+    let cap_on = capture_active();
+    let any_on = cap_on || env_profile_enabled() || {
+        #[cfg(target_os = "android")]
+        { android::enabled() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    };
+    if any_on {
+        let line = make();
+        let _ = emit_kv_str_with_gen(&line, cap_gen, cap_on);
+    }
+}
+
+/// Legacy free-form debug log output (`stderr` / `logcat` only; NEVER enters capture ring buffer).
 pub fn log(make: impl FnOnce() -> String) {
     if env_profile_enabled() {
-        eprintln!("{}", make());
+        write_stderr_fallible(&make());
     } else {
         #[cfg(target_os = "android")]
         if android::enabled() {
-            android::write(make());
+            let line = make();
+            android::write(&line);
         }
     }
 }
 
-/// Emit a single stage timing summary line with a sanitized machine-readable backend label.
-pub fn log_stage(
-    stage: &str,
-    backend: &str,
-    calls: u64,
-    total: std::time::Duration,
-    max: std::time::Duration,
-) {
+pub fn log_stage(stage: &str, backend: &str, calls: u64, total: Duration, max: Duration) {
     if calls == 0 {
         return;
     }
-    // Only allow a short machine label, never arbitrary plugin-supplied log content.
-    let label = if !backend.is_empty()
-        && backend.len() <= 32
-        && backend
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-    {
-        backend
-    } else {
-        "custom"
-    };
-    log(|| {
+    emit_kv(|| {
         format!(
-            "stage={stage} backend={label} calls={calls} total_us={} max_us={}",
+            "ev=stage t_ms={} stage={} backend={} calls={calls} total_us={} max_us={}",
+            mono_ms(),
+            sanitize_label(stage),
+            sanitize_label(backend),
             total.as_micros(),
             max.as_micros()
         )
     });
+}
+
+/// RAII scoped duration emitter that records `Instant::now()` only when profiling is enabled.
+pub struct SpanGuard {
+    cat: &'static str,
+    name: &'static str,
+    backend: &'static str,
+    start: Option<Instant>,
+}
+
+impl SpanGuard {
+    #[inline]
+    pub fn begin(cat: &'static str, name: &'static str, backend: &'static str) -> Self {
+        Self { cat, name, backend, start: enabled().then(Instant::now) }
+    }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            let dur_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            let (cat, name, backend) = (
+                sanitize_label(self.cat),
+                sanitize_label(self.name),
+                sanitize_label(self.backend),
+            );
+            emit_kv(|| {
+                format!(
+                    "ev=span t_ms={} dur_us={dur_us} cat={cat} name={name} backend={backend}",
+                    mono_ms()
+                )
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CaptureGuard;
+    impl CaptureGuard {
+        fn start() -> Self {
+            set_capture_active(true);
+            Self
+        }
+    }
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            set_capture_active(false);
+            let _ = drain_capture_lines();
+        }
+    }
+
+    #[test]
+    fn sanitize_label_and_syntactic_zero_pii_validation() {
+        assert_eq!(sanitize_label("qnn-htp-v79"), "qnn-htp-v79");
+        assert_eq!(sanitize_label("has space"), "custom");
+        assert_eq!(sanitize_label("/data/local"), "custom");
+        assert_eq!(sanitize_label("中文"), "custom");
+
+        // Model-agnostic: new events and numeric/label keys pass without editing L2.
+        assert!(validate_kv_line("ev=stage t_ms=1234 stage=locdit backend=qnn-htp-v79 calls=4 total_us=4000 max_us=1200"));
+        assert!(validate_kv_line("ev=qnn_open t_ms=10 sg=voxcpm2.locdit target=qnn:v79 htp_shared=ok vtcm_mb=8 open_ms=42.5"));
+        assert!(validate_kv_line("ev=future_model_step t_ms=99 custom_metric=-18.4 mode=eco"));
+        assert!(validate_kv_line("ev=trace_truncated dropped=42"));
+
+        // Zero-PII boundaries strictly enforced.
+        for bad in [
+            "",
+            "stage=locdit ev=stage",
+            "ev=stage t_ms=1 ev=stage",
+            "EV=stage",
+            "ev=stage=x",
+            "ev=stage  calls=1",
+            "ev=stage text=hello",
+            "ev=stage prompt=abc",
+            "ev=stage file=song.mp3",
+            "ev=stage path=/data/user/0/app",
+            "ev=stage reason=a\\b",
+            "ev=stage backend=aa:bb:cc:dd:ee:ff",
+            "ev=stage backend=aa-bb-cc-dd-ee-ff",
+            "ev=qnn_stat sg=song.mp3",
+            "ev=qnn_stat sg=model.onnx",
+            "ev=stage sg=..escape",
+            "ev=stage sg=.hidden",
+            "ev=stage sg=trail.",
+            "ev=stage sg=a:b",
+            "ev=qnn_open target=aa:bb:cc:dd:ee:ff",
+            "ev=qnn_open target=QNN:v79",
+            "ev=qnn_open target=qnn:",
+            "ev=qnn_open target=qnn:v79:extra",
+            "ev=stage name=你好",
+            "ev=stage calls=1\nseg=2",
+            "ev=stage calls=1\rseg=2",
+            "not_a_kv_token",
+        ] {
+            assert!(!validate_kv_line(bad), "expected reject for {bad:?}");
+        }
+        assert!(!validate_kv_line(&format!("ev=stage name={}", "a".repeat(33))));
+        assert!(!validate_kv_line(&format!("ev={}", "x".repeat(MAX_KV_LINE_BYTES))));
+    }
+
+    #[test]
+    fn capture_ring_32kib_head_tail_retention_and_truncation_marker() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CaptureGuard::start();
+        assert_eq!(MAX_CAPTURE_BYTES, 32 * 1024);
+
+        // Emit an early open event followed by enough lines to overflow 32 KiB.
+        assert!(emit_kv_str("ev=qnn_open t_ms=10 sg=dit0 target=qnn:v79 open_ms=42.5"));
+        let pad = "a".repeat(32);
+        let mut emitted = 1usize;
+        for i in 0..400 {
+            let line = format!(
+                "ev=qnn_stat t_ms={i:06} sg=dit0 role=pri calls=10 ovr=0 run_ms=50.0 bnd_ms=2.0 pad_a={pad} pad_b={pad}"
+            );
+            assert!(emit_kv_str(&line));
+            emitted += 1;
+        }
+        let lines = drain_capture_lines();
+        let joined = lines.join("\n");
+        assert!(joined.len() <= MAX_CAPTURE_BYTES, "wire bytes {} > 32 KiB", joined.len());
+        assert!(lines.len() < emitted);
+        // Head preserved, truncation marker inserted, latest tail preserved.
+        assert_eq!(lines.first().map(String::as_str), Some("ev=qnn_open t_ms=10 sg=dit0 target=qnn:v79 open_ms=42.5"));
+        assert!(lines.iter().any(|l| l.starts_with("ev=trace_truncated dropped=")));
+        assert!(lines.last().unwrap().contains("t_ms=000399"));
+        assert!(lines.iter().all(|l| validate_kv_line(l)));
+    }
+
+    #[test]
+    fn capture_ring_generation_isolation_and_legacy_log_barrier() {
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CaptureGuard::start();
+        let stale_gen = CAPTURE_GEN.load(Ordering::Acquire);
+        set_capture_active(false);
+        set_capture_active(true);
+        let cur_gen = CAPTURE_GEN.load(Ordering::Acquire);
+        assert_ne!(stale_gen, cur_gen);
+        push_capture_line("ev=seg_start seg=999", stale_gen);
+        log(|| "free form /data/secret".to_owned());
+        assert!(drain_capture_lines().is_empty());
+
+        push_capture_line("ev=seg_start seg=1", cur_gen);
+        {
+            let _span = SpanGuard::begin("npu", "decode", "qnn-htp-v79");
+        }
+        log_stage("locdit", "qnn-htp-v79", 4, Duration::from_micros(4000), Duration::from_micros(1200));
+        let lines = drain_capture_lines();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with("ev=span t_ms="));
+        assert!(lines[2].ends_with("stage=locdit backend=qnn-htp-v79 calls=4 total_us=4000 max_us=1200"));
+        assert!(mono_ms() <= mono_ms() && next_run_id() < next_run_id());
+    }
 }
