@@ -536,5 +536,18 @@
   "radioPosterRollingBadge": "∞ ROLLING",
   "radioPosterOnAirBadge": "ON AIR",
   "settingsImportPosterTitle": "导入收音机海报",
-  "settingsImportPosterSubtitle": "从系统相册识图还原"
+  "settingsImportPosterSubtitle": "从系统相册识图还原",
+  "radioWriteSongTitle": "写一首歌",
+  "radioStartSingingAction": "开始唱",
+  "radioGuideVerseHint": "铺陈画面与情绪…",
+  "radioGuideChorusHint": "最想唱出的高潮…",
+  "radioAddVerseAction": "+ 添加主歌",
+  "radioAddChorusAction": "+ 添加副歌",
+  "radioOnboardingPickTitle": "先挑一个频段",
+  "radioOnboardingSelectedTag": "已选",
+  "radioOnboardingLoadStation": "加载频段",
+  "radioTuningWriteSongAction": "尝试写一首歌",
+  "radioTuningSkipAction": "跳过",
+  "radioThermalCooldownBlocked": "机身偏热 · 等待降温",
+  "radioThermalSwitchCached": "切换到本地有曲频段"
 }

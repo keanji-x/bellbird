@@ -796,5 +796,18 @@
   "radioPosterRollingBadge": "∞ ROLLING",
   "radioPosterOnAirBadge": "ON AIR",
   "settingsImportPosterTitle": "Import Radio Poster",
-  "settingsImportPosterSubtitle": "Decode recipe from photo library"
+  "settingsImportPosterSubtitle": "Decode recipe from photo library",
+  "radioWriteSongTitle": "Write a song",
+  "radioStartSingingAction": "Start singing",
+  "radioGuideVerseHint": "Set the scene and mood…",
+  "radioGuideChorusHint": "The hook you want sung…",
+  "radioAddVerseAction": "+ Add verse",
+  "radioAddChorusAction": "+ Add chorus",
+  "radioOnboardingPickTitle": "Pick a station first",
+  "radioOnboardingSelectedTag": "Selected",
+  "radioOnboardingLoadStation": "Load station",
+  "radioTuningWriteSongAction": "Try writing a song",
+  "radioTuningSkipAction": "Skip",
+  "radioThermalCooldownBlocked": "Device warm · Cooling down",
+  "radioThermalSwitchCached": "Switch to cached station"
 }

@@ -13,10 +13,13 @@ import 'fm_station_store.dart';
 import 'lyric_stationery_sheet.dart';
 import 'lyrics_notebook.dart';
 
+export 'braun_tactile_controls.dart' show FmStationReadiness;
+
 /// Callback bundle connecting the Composer sheet to [MusicRadioController].
 class RadioComposerHooks {
   const RadioComposerHooks({
     this.stations = FmStation.defaultStations,
+    this.stationReadiness,
     this.hasBuiltInOverride,
     this.lyricsNotebook = LyricDraft.builtInSamples,
     this.probeRecords = const {},
@@ -31,6 +34,7 @@ class RadioComposerHooks {
   });
 
   final List<FmStation> stations;
+  final Map<String, FmStationReadiness>? stationReadiness;
   final bool Function(String id)? hasBuiltInOverride;
   final List<LyricDraft> lyricsNotebook;
   final Map<MusicRenderMode, MusicQualityProbeRecord> probeRecords;
@@ -185,17 +189,6 @@ class _RadioComposerSheetContentState
     });
   }
 
-  Future<void> _openBandDirectory() => showFmBandDirectorySheet(
-    context: context,
-    palette: _sheetPalette,
-    stations: _stations,
-    activeStationId: _presetId,
-    languageController: widget.languageController,
-    onSelect: _selectStation,
-    onEdit: (st) => _openStationEditor(existing: st),
-    onCreate: _atCustomStationLimit ? null : () => _openStationEditor(),
-  );
-
   Future<void> _openStationEditor({FmStation? existing}) async {
     if (existing == null && _atCustomStationLimit) return;
     final active = _activeStation;
@@ -332,6 +325,7 @@ class _RadioComposerSheetContentState
 
   Future<void> _openStationery() async {
     final active = _activeStation;
+    LyricDraft? persistedDraft;
     final res = await showLyricStationerySheet(
       context: context,
       palette: _sheetPalette,
@@ -339,24 +333,22 @@ class _RadioComposerSheetContentState
       initialRawLyrics: _customLyrics ?? active.defaultLyrics,
       existingDraftId: _activeLyricId,
       languageController: widget.languageController,
+      onSaveDraft: widget.hooks.onSaveLyricDraft == null
+          ? null
+          : (draftResult) async {
+              if (draftResult.rawLyrics.isEmpty) return true;
+              final saved = await widget.hooks.onSaveLyricDraft!(
+                id: draftResult.existingDraftId,
+                title: draftResult.title,
+                rawLyrics: draftResult.rawLyrics,
+              );
+              if (saved == null) return false;
+              persistedDraft = saved;
+              return true;
+            },
     );
     if (!mounted || res == null) return;
-    String? savedId = res.existingDraftId;
-    if (res.rawLyrics.isNotEmpty && widget.hooks.onSaveLyricDraft != null) {
-      final draft = await widget.hooks.onSaveLyricDraft!(
-        id: res.existingDraftId,
-        title: res.title,
-        rawLyrics: res.rawLyrics,
-      );
-      if (!mounted) return;
-      if (draft == null) {
-        setState(
-          () => _saveError = AppStrings.of(context).radioStudioSaveFailed,
-        );
-        return;
-      }
-      savedId = draft.id;
-    }
+    final savedId = persistedDraft?.id ?? res.existingDraftId;
     setState(() {
       _saveError = null;
       _customLyrics = res.rawLyrics;
@@ -471,7 +463,7 @@ class _RadioComposerSheetContentState
                 alignment: Alignment.centerLeft,
                 child: InkWell(
                   key: const Key('radio_band_directory_btn'),
-                  onTap: _openBandDirectory,
+                  onTap: () => _openStationEditor(existing: active),
                   borderRadius: BorderRadius.circular(6),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 2),
@@ -496,6 +488,7 @@ class _RadioComposerSheetContentState
                 frequencyMhz: active.frequencyMhz,
                 stations: _stations,
                 activeStationId: _presetId,
+                stationReadiness: widget.hooks.stationReadiness,
                 onSelectStation: _selectStation,
                 onLongPressStation: (st) => _openStationEditor(existing: st),
               ),

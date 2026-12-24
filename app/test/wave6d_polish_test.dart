@@ -15,7 +15,6 @@ import 'package:bellbird/features/diagnostics/benchmark_widgets.dart';
 import 'package:bellbird/features/infinity_fm/library/radio_library_sheet.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/features/infinity_fm/studio/braun_tactile_controls.dart';
-import 'package:bellbird/features/infinity_fm/studio/fm_station_sheets.dart';
 import 'package:bellbird/features/infinity_fm/studio/lyrics_notebook.dart';
 import 'package:bellbird/features/infinity_fm/studio/radio_tune_sheet.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
@@ -88,7 +87,7 @@ double _contrastRatio(Color a, Color b) {
 void main() {
   group('Wave 6D 24-screen polish', () {
     testWidgets(
-      'Screen 17: FM band directory uses short Edit copy and keeps active title on 1 line at 390dp',
+      'Wave 7A unified Screen 18: RadioTuneSheet keeps active station header on 1 line and opens editor directly',
       (tester) async {
         tester.view.physicalSize = const Size(780, 1688);
         tester.view.devicePixelRatio = 2.0;
@@ -104,13 +103,17 @@ void main() {
               body: Builder(
                 builder: (ctx) => TextButton(
                   key: const Key('open'),
-                  onPressed: () => showFmBandDirectorySheet(
+                  onPressed: () => showRadioTuneSheet(
                     context: ctx,
                     palette: MorandiPalette.slateMist,
-                    stations: FmStation.defaultStations,
-                    activeStationId: 'lofi_piano',
-                    onSelect: (_) {},
-                    onEdit: (_) {},
+                    currentTune: const MusicTuneConfig(presetId: 'lofi_piano'),
+                    hooks: const RadioComposerHooks(
+                      stationReadiness: {
+                        'lofi_piano': FmStationReadiness.ready,
+                        'rainy_jazz': FmStationReadiness.loading,
+                        'morning_folk': FmStationReadiness.cold,
+                      },
+                    ),
                   ),
                   child: const Text('open'),
                 ),
@@ -121,30 +124,19 @@ void main() {
         await tester.tap(find.byKey(const Key('open')));
         await tester.pumpAndSettle();
 
+        expect(find.byKey(const Key('fm_band_directory_sheet')), findsNothing);
         expect(find.textContaining('编辑角色'), findsNothing);
-        expect(find.text('编辑 ›'), findsWidgets);
-        expect(find.text('当前'), findsOneWidget);
-
-        final editBtn = find.byKey(const Key('fm_band_edit_lofi_piano'));
-        final editSize = tester.getSize(editBtn);
-        expect(editSize.width, greaterThanOrEqualTo(48));
-        expect(editSize.height, greaterThanOrEqualTo(48));
-
-        final titleFinder = find.text('FM 88.4 · 深夜钢琴 · Lo-Fi');
+        final headerBtn = find.byKey(const Key('radio_band_directory_btn'));
+        expect(headerBtn, findsOneWidget);
+        final titleFinder = find.text('FM 88.4 · 深夜钢琴 · Lo-Fi ›');
         expect(titleFinder, findsOneWidget);
-        final titleSize = tester.getSize(titleFinder);
         final titleWidget = tester.widget<Text>(titleFinder);
-        final fontSize = titleWidget.style?.fontSize ?? 15.5;
-        final rp = tester.renderObject<RenderParagraph>(titleFinder);
         expect(titleWidget.maxLines, 1);
-        expect(titleSize.height, lessThan(fontSize * 2));
-        if (fontFamily != null) {
-          // Real NotoSansCJK (~203dp natural width) fits completely unclipped.
-          expect(rp.didExceedMaxLines, isFalse);
-        } else {
-          // Fallback Ahem font uses 1em/glyph; ensure ample slot width >= 220dp.
-          expect(titleSize.width, greaterThanOrEqualTo(220));
-        }
+
+        // Tapping header opens station editor directly (redundant Screen 17 removed).
+        await tester.tap(headerBtn);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('fm_station_editor_sheet')), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );

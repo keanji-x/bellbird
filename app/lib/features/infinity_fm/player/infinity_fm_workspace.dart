@@ -18,6 +18,14 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     required this.onOpenBandDirectory,
     required this.onSaveFavorite,
     this.onSharePoster,
+    this.onWriteSong,
+    this.previousFrequencyMhz,
+    this.isFirstTimeTuning = false,
+    this.onSkipTuningPrompt,
+    this.pinnedLyricTitle,
+    this.onUnpinLyric,
+    this.thermalCooldownBlocked = false,
+    this.onSwitchToCachedStation,
   }) : viewState = InfinityFmViewState.fromController(controller);
 
   final MusicRadioController controller;
@@ -27,6 +35,14 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final VoidCallback onOpenBandDirectory;
   final VoidCallback onSaveFavorite;
   final VoidCallback? onSharePoster;
+  final VoidCallback? onWriteSong;
+  final double? previousFrequencyMhz;
+  final bool isFirstTimeTuning;
+  final VoidCallback? onSkipTuningPrompt;
+  final String? pinnedLyricTitle;
+  final VoidCallback? onUnpinLyric;
+  final bool thermalCooldownBlocked;
+  final VoidCallback? onSwitchToCachedStation;
 
   @override
   ModelModality get modality => ModelModality.music;
@@ -69,6 +85,14 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       onSeekMs: (ms) => unawaited(controller.seekToMs(ms)),
       onSelectStation: (station) => unawaited(controller.selectPreset(station.id)),
       onSkip: () => unawaited(controller.handoffPrebufferedNext()),
+      previousFrequencyMhz: previousFrequencyMhz,
+      onWriteSong: onWriteSong,
+      isFirstTimeTuning: isFirstTimeTuning,
+      onSkipTuningPrompt: onSkipTuningPrompt,
+      pinnedLyricTitle: pinnedLyricTitle,
+      onUnpinLyric: onUnpinLyric,
+      thermalCooldownBlocked: thermalCooldownBlocked,
+      onSwitchToCachedStation: onSwitchToCachedStation,
     );
   }
 

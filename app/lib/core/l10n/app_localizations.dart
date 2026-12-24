@@ -3324,6 +3324,84 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Decode recipe from photo library'**
   String get settingsImportPosterSubtitle;
+
+  /// No description provided for @radioWriteSongTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Write a song'**
+  String get radioWriteSongTitle;
+
+  /// No description provided for @radioStartSingingAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Start singing'**
+  String get radioStartSingingAction;
+
+  /// No description provided for @radioGuideVerseHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Set the scene and mood…'**
+  String get radioGuideVerseHint;
+
+  /// No description provided for @radioGuideChorusHint.
+  ///
+  /// In en, this message translates to:
+  /// **'The hook you want sung…'**
+  String get radioGuideChorusHint;
+
+  /// No description provided for @radioAddVerseAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Add verse'**
+  String get radioAddVerseAction;
+
+  /// No description provided for @radioAddChorusAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Add chorus'**
+  String get radioAddChorusAction;
+
+  /// No description provided for @radioOnboardingPickTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Pick a station first'**
+  String get radioOnboardingPickTitle;
+
+  /// No description provided for @radioOnboardingSelectedTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Selected'**
+  String get radioOnboardingSelectedTag;
+
+  /// No description provided for @radioOnboardingLoadStation.
+  ///
+  /// In en, this message translates to:
+  /// **'Load station'**
+  String get radioOnboardingLoadStation;
+
+  /// No description provided for @radioTuningWriteSongAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Try writing a song'**
+  String get radioTuningWriteSongAction;
+
+  /// No description provided for @radioTuningSkipAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Skip'**
+  String get radioTuningSkipAction;
+
+  /// No description provided for @radioThermalCooldownBlocked.
+  ///
+  /// In en, this message translates to:
+  /// **'Device warm · Cooling down'**
+  String get radioThermalCooldownBlocked;
+
+  /// No description provided for @radioThermalSwitchCached.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch to cached station'**
+  String get radioThermalSwitchCached;
 }
 
 class _AppLocalizationsDelegate

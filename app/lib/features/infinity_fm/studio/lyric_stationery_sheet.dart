@@ -21,15 +21,21 @@ class LyricStationeryResult {
   final String? existingDraftId;
 }
 
-/// Bracket-free lyric stationery editor (`20 写词`), unified structurally
-/// with `08 朗读文本`: etched title field → margin-lined stanza editor →
-/// bottom `BraunPrimaryButton` (`保存并演唱`) + secondary link (`仅存词稿 ›`).
+/// Guided bracket-free songwriting drawer (`写一首歌`), pre-seeding
+/// `01 · 主歌` + `02 · 副歌` when empty and auto-saving non-empty drafts on
+/// `✕` / system Back without any redundant "save draft" button or privacy toggle.
+///
+/// Swipe-down and barrier dismissal are disabled (`enableDrag: false`,
+/// `isDismissible: false`) so typed lyrics can never be silently dropped.
 Future<LyricStationeryResult?> showLyricStationerySheet({
   required BuildContext context,
   required MorandiPalette palette,
   required String initialTitle,
   required String initialRawLyrics,
   String? existingDraftId,
+  String? liveAudioHint,
+  String? Function(String rawLyrics)? estimateDurationLabel,
+  Future<bool> Function(LyricStationeryResult result)? onSaveDraft,
   AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<LyricStationeryResult>(
@@ -37,12 +43,17 @@ Future<LyricStationeryResult?> showLyricStationerySheet({
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     useSafeArea: true,
+    enableDrag: false,
+    isDismissible: false,
     builder: (ctx) {
       final sheet = _LyricStationeryContent(
         palette: palette,
         initialTitle: initialTitle,
         initialRawLyrics: initialRawLyrics,
         existingDraftId: existingDraftId,
+        liveAudioHint: liveAudioHint,
+        estimateDurationLabel: estimateDurationLabel,
+        onSaveDraft: onSaveDraft,
       );
       return languageController == null
           ? sheet
@@ -71,12 +82,18 @@ class _LyricStationeryContent extends StatefulWidget {
     required this.initialTitle,
     required this.initialRawLyrics,
     this.existingDraftId,
+    this.liveAudioHint,
+    this.estimateDurationLabel,
+    this.onSaveDraft,
   });
 
   final MorandiPalette palette;
   final String initialTitle;
   final String initialRawLyrics;
   final String? existingDraftId;
+  final String? liveAudioHint;
+  final String? Function(String rawLyrics)? estimateDurationLabel;
+  final Future<bool> Function(LyricStationeryResult result)? onSaveDraft;
 
   @override
   State<_LyricStationeryContent> createState() =>
@@ -87,15 +104,32 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
   late final TextEditingController _titleCtrl;
   late final List<_EditableBlock> _blocks;
   int? _openMenuIndex;
+  bool _popped = false;
+  bool _saving = false;
+  bool _hasLyrics = false;
+  String? _saveError;
 
   @override
   void initState() {
     super.initState();
     _titleCtrl = TextEditingController(text: widget.initialTitle);
-    final parsed = parseLyricsToBlocks(widget.initialRawLyrics);
-    _blocks = parsed.isEmpty
-        ? [_EditableBlock(kind: LyricSectionKind.verse, text: '')]
-        : [for (final b in parsed) _EditableBlock(kind: b.kind, text: b.text)];
+    if (widget.initialRawLyrics.trim().isEmpty) {
+      _blocks = [
+        _EditableBlock(kind: LyricSectionKind.verse, text: ''),
+        _EditableBlock(kind: LyricSectionKind.chorus, text: ''),
+      ];
+    } else {
+      final parsed = parseLyricsToBlocks(widget.initialRawLyrics);
+      _blocks = parsed.isEmpty
+          ? [
+              _EditableBlock(kind: LyricSectionKind.verse, text: ''),
+              _EditableBlock(kind: LyricSectionKind.chorus, text: ''),
+            ]
+          : [
+              for (final b in parsed) _EditableBlock(kind: b.kind, text: b.text),
+            ];
+    }
+    _hasLyrics = _computeHasSingableLyrics();
   }
 
   @override
@@ -107,16 +141,17 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     super.dispose();
   }
 
-  void _finish({required bool saveAndSing}) {
-    final compiled = compileBlocksToLyrics([
-      for (final b in _blocks)
-        LyricBlock(kind: b.kind, text: b.controller.text),
-    ]);
-    if (compiled.isEmpty && !saveAndSing) {
-      Navigator.of(context).pop();
-      return;
-    }
-    HapticFeedback.lightImpact();
+  String _compiledLyrics() => compileBlocksToLyrics([
+    for (final b in _blocks) LyricBlock(kind: b.kind, text: b.controller.text),
+  ]);
+
+  bool _computeHasSingableLyrics() =>
+      stripLyricStructureTags(_compiledLyrics()).trim().isNotEmpty;
+
+  LyricStationeryResult _buildResult(
+    String compiled, {
+    required bool saveAndSing,
+  }) {
     final firstLine = compiled
         .split('\n')
         .firstWhere(
@@ -128,21 +163,86 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     final title = rawTitle.isNotEmpty
         ? rawTitle
         : (firstLine.length > 16 ? firstLine.substring(0, 16) : firstLine);
-    Navigator.of(context).pop(
-      LyricStationeryResult(
-        title: title,
-        rawLyrics: compiled,
-        saveAndSing: saveAndSing,
-        existingDraftId: widget.existingDraftId,
-      ),
+    return LyricStationeryResult(
+      title: title,
+      rawLyrics: compiled,
+      saveAndSing: saveAndSing,
+      existingDraftId: widget.existingDraftId,
     );
   }
 
+  void _discardAndClose() {
+    if (_popped || _saving) return;
+    _popped = true;
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _finish({required bool saveAndSing}) async {
+    if (_popped || _saving) return;
+    final compiled = _compiledLyrics();
+    final hasSingable = stripLyricStructureTags(compiled).trim().isNotEmpty;
+    if (saveAndSing && !hasSingable) return;
+    if (compiled.isEmpty) {
+      _popped = true;
+      Navigator.of(context).pop();
+      return;
+    }
+
+    final result = _buildResult(compiled, saveAndSing: saveAndSing);
+    final saveCb = widget.onSaveDraft;
+    if (saveCb != null) {
+      FocusScope.of(context).unfocus();
+      setState(() {
+        _saving = true;
+        _openMenuIndex = null;
+        _saveError = null;
+      });
+      var ok = false;
+      try {
+        ok = await saveCb(result);
+      } catch (_) {
+        ok = false;
+      }
+      if (!mounted) return;
+      if (!ok) {
+        setState(() {
+          _saving = false;
+          _saveError = AppStrings.of(context).radioStudioSaveFailed;
+        });
+        return;
+      }
+    }
+
+    _popped = true;
+    HapticFeedback.lightImpact();
+    Navigator.of(context).pop(result);
+  }
+
+  void _appendSection(LyricSectionKind kind) {
+    if (_saving) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _blocks.add(_EditableBlock(kind: kind, text: ''));
+      _openMenuIndex = null;
+    });
+  }
+
   void _handleTextChanged(int index, String value) {
+    if (_saving) return;
     final normalized = value.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
     final hasTags = _tagTokenRe.hasMatch(normalized);
     final hasBlankSplit = _paragraphSplitRe.hasMatch(normalized);
-    if (!hasTags && !hasBlankSplit) return;
+    if (!hasTags && !hasBlankSplit) {
+      final nowHasLyrics = _computeHasSingableLyrics();
+      if (nowHasLyrics != _hasLyrics ||
+          widget.estimateDurationLabel != null ||
+          _saveError != null) {
+        setState(() {
+          _hasLyrics = nowHasLyrics;
+        });
+      }
+      return;
+    }
 
     final trimmedTagOnly = RegExp(
       r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
@@ -154,6 +254,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
         _blocks[index].kind = kind;
         _blocks[index].controller.clear();
         _openMenuIndex = null;
+        _hasLyrics = _computeHasSingableLyrics();
       });
       return;
     }
@@ -171,6 +272,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
       setState(() {
         _blocks[index].controller.text = stripped;
         _openMenuIndex = null;
+        _hasLyrics = _computeHasSingableLyrics();
       });
       return;
     }
@@ -192,6 +294,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
       }
       _blocks.insertAll(index, replacements);
       _openMenuIndex = null;
+      _hasLyrics = _computeHasSingableLyrics();
     });
   }
 
@@ -203,114 +306,350 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     LyricSectionKind.instrumental => s.radioSectionInterlude,
   };
 
+  String _hintForKind(AppStrings s, LyricSectionKind k) => switch (k) {
+    LyricSectionKind.verse => s.radioGuideVerseHint,
+    LyricSectionKind.chorus => s.radioGuideChorusHint,
+    _ => s.radioStationeryPlaceholder,
+  };
+
   void _removeAt(int i) {
+    if (_saving) return;
     if (_blocks.length <= 1) {
       _blocks[0].controller.clear();
       setState(() {
         _blocks[0].kind = LyricSectionKind.verse;
         _openMenuIndex = null;
+        _hasLyrics = _computeHasSingableLyrics();
       });
       return;
     }
     HapticFeedback.selectionClick();
     _blocks.removeAt(i).dispose();
-    setState(() => _openMenuIndex = null);
+    setState(() {
+      _openMenuIndex = null;
+      _hasLyrics = _computeHasSingableLyrics();
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
+    final audioHint = widget.liveAudioHint?.trim() ?? '';
+    final durationLabel =
+        widget.estimateDurationLabel?.call(_compiledLyrics())?.trim() ?? '';
+    var vocalSectionIndex = 0;
 
-    return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-      child: BraunSheetScaffold(
-        key: const Key('lyric_stationery_sheet'),
-        palette: pal,
-        title: s.radioWriteLyricsEntry,
-        primaryButtonLabel: s.radioStationerySaveAndSing,
-        primaryButtonKey: const Key('stationery_save_sing_btn'),
-        onPrimaryPressed: () => _finish(saveAndSing: true),
-        secondaryLinkLabel: '${s.radioStationerySaveOnly} ›',
-        secondaryLinkKey: const Key('stationery_save_only_btn'),
-        onSecondaryLink: () => _finish(saveAndSing: false),
-        child: Material(
-          type: MaterialType.transparency,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              BraunEtchedField(
-                palette: pal,
-                fieldKey: const Key('stationery_title_field'),
-                controller: _titleCtrl,
-                maxLength: 32,
-                hintText: s.radioStationeryTitleHint,
-              ),
-              const SizedBox(height: 16),
-              for (var i = 0; i < _blocks.length; i++) ...[
-                if (_blocks[i].kind == LyricSectionKind.instrumental)
-                  _InterludeRow(
-                    key: Key('stationery_interlude_$i'),
-                    palette: pal,
-                    label: s.radioSectionInterlude,
-                    onRemove: () => _removeAt(i),
-                  )
-                else
-                  _StanzaRow(
-                    index: i,
-                    palette: pal,
-                    block: _blocks[i],
-                    kindLabel: _kindLabel(s, _blocks[i].kind),
-                    menuOpen: _openMenuIndex == i,
-                    onToggleMenu: () => setState(
-                      () => _openMenuIndex = _openMenuIndex == i ? null : i,
-                    ),
-                    onChanged: (v) => _handleTextChanged(i, v),
-                    onSelectKind: (k) {
-                      HapticFeedback.selectionClick();
-                      setState(() {
-                        _blocks[i].kind = k;
-                        _openMenuIndex = null;
-                      });
-                    },
-                    onAddInterlude: () {
-                      HapticFeedback.selectionClick();
-                      setState(() {
-                        _blocks.insert(
-                          i + 1,
-                          _EditableBlock(
-                            kind: LyricSectionKind.instrumental,
-                            text: '',
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _finish(saveAndSing: false);
+        }
+      },
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.of(context).viewInsets.bottom,
+        ),
+        child: BraunSheetScaffold(
+          key: const Key('lyric_stationery_sheet'),
+          palette: pal,
+          title: s.radioWriteSongTitle,
+          onClose: () => _finish(saveAndSing: false),
+          primaryButtonLabel: s.radioStartSingingAction,
+          primaryButtonKey: const Key('lyric_stationery_sing_btn'),
+          primaryEnabled: _hasLyrics && !_saving,
+          primaryBusy: _saving,
+          onPrimaryPressed: (_hasLyrics && !_saving)
+              ? () => _finish(saveAndSing: true)
+              : null,
+          child: Material(
+            type: MaterialType.transparency,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_saveError != null) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 12,
+                      runSpacing: 4,
+                      children: [
+                        Text(
+                          _saveError!,
+                          key: const Key('lyric_save_error'),
+                          style: TextStyle(
+                            color: pal.danger,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
                           ),
-                        );
-                        if (i + 2 >= _blocks.length) {
-                          _blocks.add(
-                            _EditableBlock(
-                              kind: LyricSectionKind.verse,
-                              text: '',
+                        ),
+                        Semantics(
+                          button: true,
+                          label: s.discardAction,
+                          child: InkWell(
+                            key: const Key('lyric_discard_btn'),
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: _saving ? null : _discardAndClose,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                '${s.discardAction} ›',
+                                style: TextStyle(
+                                  color: pal.iconMuted,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                  decoration: TextDecoration.none,
+                                ),
+                              ),
                             ),
-                          );
-                        }
-                        _openMenuIndex = null;
-                      });
-                    },
-                    onRemove: _blocks.length > 1 ? () => _removeAt(i) : null,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                const SizedBox(height: 10),
+                ],
+                if (audioHint.isNotEmpty) ...[
+                  Padding(
+                    key: const Key('lyric_live_audio_hint'),
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Row(
+                      children: [
+                        Container(
+                          width: 6,
+                          height: 6,
+                          decoration: BoxDecoration(
+                            color: pal.success,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            audioHint,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: pal.inkSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                ExcludeFocus(
+                  excluding: _saving,
+                  child: AbsorbPointer(
+                    absorbing: _saving,
+                    child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      BraunEtchedField(
+                        palette: pal,
+                        fieldKey: const Key('stationery_title_field'),
+                        controller: _titleCtrl,
+                        readOnly: _saving,
+                        maxLength: 32,
+                        hintText: s.radioStationeryTitleHint,
+                      ),
+                      const SizedBox(height: 14),
+                      for (var i = 0; i < _blocks.length; i++) ...[
+                        if (_blocks[i].kind == LyricSectionKind.instrumental)
+                          _InterludeRow(
+                            key: Key('stationery_interlude_$i'),
+                            palette: pal,
+                            label: s.radioSectionInterlude,
+                            onRemove: () => _removeAt(i),
+                          )
+                        else
+                          () {
+                            vocalSectionIndex++;
+                            final numStr = vocalSectionIndex
+                                .toString()
+                                .padLeft(2, '0');
+                            final kindLabel = _kindLabel(s, _blocks[i].kind);
+                            return _StanzaRow(
+                              index: i,
+                              palette: pal,
+                              block: _blocks[i],
+                              headerLabel: '$numStr · $kindLabel',
+                              hintText: _hintForKind(s, _blocks[i].kind),
+                              readOnly: _saving,
+                              menuOpen: _openMenuIndex == i,
+                              onToggleMenu: () {
+                                if (_saving) return;
+                                setState(
+                                  () => _openMenuIndex =
+                                      _openMenuIndex == i ? null : i,
+                                );
+                              },
+                              onChanged: (v) => _handleTextChanged(i, v),
+                              onSelectKind: (k) {
+                                if (_saving) return;
+                                HapticFeedback.selectionClick();
+                                setState(() {
+                                  _blocks[i].kind = k;
+                                  _openMenuIndex = null;
+                                  _hasLyrics = _computeHasSingableLyrics();
+                                });
+                              },
+                              onAddInterlude: () {
+                                if (_saving) return;
+                                HapticFeedback.selectionClick();
+                                setState(() {
+                                  _blocks.insert(
+                                    i + 1,
+                                    _EditableBlock(
+                                      kind: LyricSectionKind.instrumental,
+                                      text: '',
+                                    ),
+                                  );
+                                  if (i + 2 >= _blocks.length) {
+                                    _blocks.add(
+                                      _EditableBlock(
+                                        kind: LyricSectionKind.verse,
+                                        text: '',
+                                      ),
+                                    );
+                                  }
+                                  _openMenuIndex = null;
+                                  _hasLyrics = _computeHasSingableLyrics();
+                                });
+                              },
+                              onRemove: _blocks.length > 1
+                                  ? () {
+                                      if (_saving) return;
+                                      _removeAt(i);
+                                    }
+                                  : null,
+                            );
+                          }(),
+                        const SizedBox(height: 12),
+                      ],
+                      Container(
+                        padding: const EdgeInsets.only(top: 6),
+                        decoration: BoxDecoration(
+                          border: Border(
+                            top: BorderSide(color: pal.hairline, width: 0.8),
+                          ),
+                        ),
+                        child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 12,
+                          runSpacing: 4,
+                          children: [
+                            Wrap(
+                              spacing: 14,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                _SectionActionLink(
+                                  key: const Key('lyric_add_verse_btn'),
+                                  palette: pal,
+                                  label: s.radioAddVerseAction,
+                                  onTap: () =>
+                                      _appendSection(LyricSectionKind.verse),
+                                ),
+                                _SectionActionLink(
+                                  key: const Key('lyric_add_chorus_btn'),
+                                  palette: pal,
+                                  label: s.radioAddChorusAction,
+                                  onTap: () =>
+                                      _appendSection(LyricSectionKind.chorus),
+                                ),
+                              ],
+                            ),
+                            if (durationLabel.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 8,
+                                ),
+                                child: Text(
+                                  durationLabel,
+                                  key: const Key('lyric_duration_estimate'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: pal.iconMuted,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w500,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                ),
+                const SizedBox(height: 4),
               ],
-              const SizedBox(height: 6),
-              Text(
-                s.radioStationeryHint,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SectionActionLink extends StatelessWidget {
+  const _SectionActionLink({
+    super.key,
+    required this.palette,
+    required this.label,
+    required this.onTap,
+  });
+
+  final MorandiPalette palette;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: label,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(6),
+        splashColor: palette.ink.withValues(alpha: 0.08),
+        highlightColor: palette.ink.withValues(alpha: 0.05),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 40),
+          child: Center(
+            widthFactor: 1.0,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+              child: Text(
+                label,
+                maxLines: 1,
+                softWrap: false,
                 style: TextStyle(
-                  color: pal.iconMuted,
-                  fontSize: 11.5,
-                  height: 1.4,
+                  color: palette.inkSecondary,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  decoration: TextDecoration.none,
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -323,7 +662,9 @@ class _StanzaRow extends StatelessWidget {
     required this.index,
     required this.palette,
     required this.block,
-    required this.kindLabel,
+    required this.headerLabel,
+    required this.hintText,
+    required this.readOnly,
     required this.menuOpen,
     required this.onToggleMenu,
     required this.onChanged,
@@ -335,7 +676,9 @@ class _StanzaRow extends StatelessWidget {
   final int index;
   final MorandiPalette palette;
   final _EditableBlock block;
-  final String kindLabel;
+  final String headerLabel;
+  final String hintText;
+  final bool readOnly;
   final bool menuOpen;
   final VoidCallback onToggleMenu;
   final ValueChanged<String> onChanged;
@@ -347,8 +690,7 @@ class _StanzaRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final accent = palette.accent;
-    final showBadge = block.kind != LyricSectionKind.verse;
-    final verticalBadge = showBadge && kindLabel.characters.length <= 2;
+    final isHighlighted = block.kind != LyricSectionKind.verse;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -377,7 +719,7 @@ class _StanzaRow extends StatelessWidget {
                   InkWell(
                     key: Key('stationery_pick_${kind.wireTag}'),
                     borderRadius: BorderRadius.circular(7),
-                    onTap: () => onSelectKind(kind),
+                    onTap: readOnly ? null : () => onSelectKind(kind),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 10,
@@ -406,7 +748,7 @@ class _StanzaRow extends StatelessWidget {
                 InkWell(
                   key: const Key('stationery_add_interlude'),
                   borderRadius: BorderRadius.circular(7),
-                  onTap: onAddInterlude,
+                  onTap: readOnly ? null : onAddInterlude,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -425,7 +767,7 @@ class _StanzaRow extends StatelessWidget {
                   IconButton(
                     key: const Key('stationery_remove_block'),
                     tooltip: s.radioRemoveBlock,
-                    onPressed: onRemove,
+                    onPressed: readOnly ? null : onRemove,
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints.tightFor(
                       width: 32,
@@ -442,104 +784,80 @@ class _StanzaRow extends StatelessWidget {
           ),
           const SizedBox(height: 6),
         ],
-        Stack(
-          children: [
-            Positioned(
-              left: 0,
-              top: 0,
-              bottom: 0,
-              width: 34,
-              child: GestureDetector(
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              GestureDetector(
                 key: Key('stationery_margin_$index'),
                 behavior: HitTestBehavior.opaque,
                 onTap: onToggleMenu,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      if (verticalBadge)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 4),
-                          child: Center(
-                            child: SizedBox(
-                              width: 14,
-                              child: Text(
-                                kindLabel,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: accent,
-                                  fontSize: 9.5,
-                                  height: 1.15,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      SizedBox(
-                        width: 3,
-                        child: CustomPaint(
-                          painter: _SectionLinePainter(
-                            palette: palette,
-                            kind: block.kind,
-                          ),
-                        ),
+                  padding: const EdgeInsets.fromLTRB(4, 2, 12, 2),
+                  child: SizedBox(
+                    width: 2.2,
+                    child: CustomPaint(
+                      painter: _SectionLinePainter(
+                        palette: palette,
+                        kind: block.kind,
                       ),
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(left: 46),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (showBadge && !verticalBadge)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 2),
-                      child: Text(
-                        kindLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: accent,
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.4,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onToggleMenu,
+                      child: Padding(
+                        padding: const EdgeInsets.only(bottom: 2),
+                        child: Text(
+                          headerLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: isHighlighted ? accent : palette.iconMuted,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.4,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
                         ),
                       ),
                     ),
-                  TextField(
-                    key: Key('stationery_block_field_$index'),
-                    controller: block.controller,
-                    onChanged: onChanged,
-                    maxLines: null,
-                    minLines: 2,
-                    cursorColor: accent,
-                    style: TextStyle(
-                      color: palette.ink,
-                      fontSize: 15,
-                      height: 1.65,
-                    ),
-                    decoration: InputDecoration(
-                      border: InputBorder.none,
-                      isDense: true,
-                      contentPadding: const EdgeInsets.symmetric(vertical: 4),
-                      hintText: s.radioStationeryPlaceholder,
-                      hintStyle: TextStyle(
-                        color: palette.iconMuted,
-                        fontSize: 14,
+                    TextField(
+                      key: Key('stationery_block_field_$index'),
+                      controller: block.controller,
+                      readOnly: readOnly,
+                      onChanged: onChanged,
+                      maxLines: null,
+                      minLines: 2,
+                      cursorColor: accent,
+                      style: TextStyle(
+                        color: palette.ink,
+                        fontSize: 15,
+                        height: 1.6,
+                      ),
+                      decoration: InputDecoration(
+                        border: InputBorder.none,
+                        isDense: true,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                        hintText: hintText,
+                        hintStyle: TextStyle(
+                          color: palette.iconMuted,
+                          fontSize: 14,
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ],
     );
@@ -571,7 +889,7 @@ class _SectionLinePainter extends CustomPainter {
           Offset(x, size.height),
           p
             ..color = accent
-            ..strokeWidth = 2.2,
+            ..strokeWidth = 2.0,
         );
       case LyricSectionKind.bridge:
         p

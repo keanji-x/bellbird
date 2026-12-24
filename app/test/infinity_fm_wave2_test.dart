@@ -983,12 +983,15 @@ void main() {
         '前句 [chorus] 后句\n\n',
       );
       await tester.pumpAndSettle();
+      // Fresh sheet seeds 2 guided blocks (0=verse, 1=chorus). Splitting block 0
+      // into 3 blocks (`前句`, `后句`, trailing empty) shifts original chorus to index 3.
       expect(find.byKey(const Key('stationery_block_field_1')), findsOneWidget);
       expect(find.byKey(const Key('stationery_block_field_2')), findsOneWidget);
+      expect(find.byKey(const Key('stationery_block_field_3')), findsOneWidget);
       // Trailing `\n\n` creates EXACTLY 1 empty block (index 2), never 2!
-      expect(find.byKey(const Key('stationery_block_field_3')), findsNothing);
+      expect(find.byKey(const Key('stationery_block_field_4')), findsNothing);
       expect(find.textContaining('[chorus]'), findsNothing);
-      expect(find.text('副歌'), findsOneWidget);
+      expect(find.textContaining('副歌'), findsWidgets);
 
       // R3 P2-2: standalone `[bridge]` clears brackets and switches margin label.
       await tester.enterText(
@@ -997,7 +1000,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('[bridge]'), findsNothing);
-      expect(find.text('桥段'), findsOneWidget);
+      expect(find.textContaining('桥段'), findsOneWidget);
     });
 
     testWidgets('P1-5: Archive never mislabels unlinked vocal song as Instrumental', (tester) async {
@@ -1355,18 +1358,6 @@ void main() {
                           child: const Text('c'),
                         ),
                         TextButton(
-                          key: const Key('o_band'),
-                          onPressed: () => showFmBandDirectorySheet(
-                            context: ctx,
-                            palette: MorandiPalette.slateMist,
-                            stations: FmStation.defaultStations,
-                            activeStationId: 'lofi_piano',
-                            onSelect: (_) {},
-                            onEdit: (_) {},
-                          ),
-                          child: const Text('b'),
-                        ),
-                        TextButton(
                           key: const Key('o_editor'),
                           onPressed: () => showFmStationEditorSheet(
                             context: ctx,
@@ -1421,7 +1412,6 @@ void main() {
 
             for (final btn in [
               const Key('o_composer'),
-              const Key('o_band'),
               const Key('o_editor'),
               const Key('o_stationery'),
               const Key('o_archive'),

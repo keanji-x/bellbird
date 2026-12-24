@@ -1778,4 +1778,43 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get settingsImportPosterSubtitle => 'ถอดรหัสสูตรจากคลังรูปภาพ';
+
+  @override
+  String get radioWriteSongTitle => 'แต่งเพลง';
+
+  @override
+  String get radioStartSingingAction => 'เริ่มร้อง';
+
+  @override
+  String get radioGuideVerseHint => 'วางฉากและอารมณ์…';
+
+  @override
+  String get radioGuideChorusHint => 'ท่อนเด่นที่อยากให้ร้อง…';
+
+  @override
+  String get radioAddVerseAction => '+ เพิ่มเวิร์ส';
+
+  @override
+  String get radioAddChorusAction => '+ เพิ่มฮุก';
+
+  @override
+  String get radioOnboardingPickTitle => 'เลือกคลื่นก่อน';
+
+  @override
+  String get radioOnboardingSelectedTag => 'เลือกแล้ว';
+
+  @override
+  String get radioOnboardingLoadStation => 'โหลดคลื่น';
+
+  @override
+  String get radioTuningWriteSongAction => 'ลองแต่งเพลง';
+
+  @override
+  String get radioTuningSkipAction => 'ข้าม';
+
+  @override
+  String get radioThermalCooldownBlocked => 'เครื่องร้อน · รอให้เย็นลง';
+
+  @override
+  String get radioThermalSwitchCached => 'สลับไปคลื่นที่มีเพลงในเครื่อง';
 }

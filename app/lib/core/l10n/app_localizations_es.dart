@@ -1794,4 +1794,43 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get settingsImportPosterSubtitle => 'Decodificar desde tu galería';
+
+  @override
+  String get radioWriteSongTitle => 'Escribir una canción';
+
+  @override
+  String get radioStartSingingAction => 'Cantar ahora';
+
+  @override
+  String get radioGuideVerseHint => 'Describe la escena y el ánimo…';
+
+  @override
+  String get radioGuideChorusHint => 'El estribillo principal…';
+
+  @override
+  String get radioAddVerseAction => '+ Añadir estrofa';
+
+  @override
+  String get radioAddChorusAction => '+ Añadir estribillo';
+
+  @override
+  String get radioOnboardingPickTitle => 'Elige una emisora';
+
+  @override
+  String get radioOnboardingSelectedTag => 'Elegida';
+
+  @override
+  String get radioOnboardingLoadStation => 'Cargar emisora';
+
+  @override
+  String get radioTuningWriteSongAction => 'Escribir una canción';
+
+  @override
+  String get radioTuningSkipAction => 'Omitir';
+
+  @override
+  String get radioThermalCooldownBlocked => 'Equipo caliente · Enfriando';
+
+  @override
+  String get radioThermalSwitchCached => 'Cambiar a emisora en caché';
 }

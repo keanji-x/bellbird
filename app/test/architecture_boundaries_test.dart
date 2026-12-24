@@ -704,9 +704,10 @@ class BadWidget {
     'Layer 5: app/lib/ forbids persistent playback animations and unbounded '
     'tickers (PR #259 1.2W raster-drain guard)',
     () {
-      // Only verified finite one-shot transition controllers may hold a Ticker.
+      // Only verified finite / loading-only transition controllers may hold a Ticker.
       const finiteTickerAllowlist = <String>{
         'shell/braun_voice_home.dart', // PaletteTransitionScope 280ms crossfade
+        'features/infinity_fm/player/braun_radio_tune_choreography.dart', // Cold-tuning loading-only 4-act choreography (>=70ms quantized RepaintBoundary, 0fps on play)
       };
 
       final violations = <String>[];

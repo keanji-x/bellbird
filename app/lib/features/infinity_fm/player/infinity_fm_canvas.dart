@@ -5,9 +5,11 @@ import '../../../core/design/braun_crystal_progress_bar.dart';
 import '../../../core/design/braun_script_stage.dart';
 import '../../../core/design/braun_signal_triad.dart';
 import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/player_symbol.dart';
 import '../../../core/l10n/app_strings.dart';
 import '../studio/lyrics_notebook.dart';
 import 'braun_dot_matrix_wave.dart';
+import 'braun_radio_tune_choreography.dart';
 import 'infinity_fm_view_state.dart';
 import 'music_radio_models.dart';
 
@@ -30,6 +32,14 @@ class InfinityFmCanvas extends StatefulWidget {
     this.onSeekMs,
     this.onSelectStation,
     this.onSkip,
+    this.previousFrequencyMhz,
+    this.onWriteSong,
+    this.isFirstTimeTuning = false,
+    this.onSkipTuningPrompt,
+    this.pinnedLyricTitle,
+    this.onUnpinLyric,
+    this.thermalCooldownBlocked = false,
+    this.onSwitchToCachedStation,
   });
 
   final MorandiPalette palette;
@@ -39,6 +49,30 @@ class InfinityFmCanvas extends StatefulWidget {
   final ValueChanged<int>? onSeekMs;
   final ValueChanged<FmStation>? onSelectStation;
   final VoidCallback? onSkip;
+
+  /// Optional starting frequency for Act I of [BraunRadioTuneChoreography].
+  final double? previousFrequencyMhz;
+
+  /// Optional CTA inside tuning choreography opening the guided songwriting sheet.
+  final VoidCallback? onWriteSong;
+
+  /// When `true`, hides the secondary `跳过 ›` link during first-time tuning.
+  final bool isFirstTimeTuning;
+
+  /// Optional skip link callback shown only when `!isFirstTimeTuning`.
+  final VoidCallback? onSkipTuningPrompt;
+
+  /// Optional pinned lyric title shown above [BraunScriptStage] as a single Pin chip-free row.
+  final String? pinnedLyricTitle;
+
+  /// Invoked when tapping the pinned lyric row to unpin it.
+  final VoidCallback? onUnpinLyric;
+
+  /// When `true`, shows quiet muted grille + warning triad + switch-to-cached link.
+  final bool thermalCooldownBlocked;
+
+  /// Invoked when tapping `切换到本地有曲频段 ›` during thermal cooldown.
+  final VoidCallback? onSwitchToCachedStation;
 
   @override
   State<InfinityFmCanvas> createState() => _InfinityFmCanvasState();
@@ -288,15 +322,26 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
               : formatRadioTimecode(waveTotalMs))
         : '';
     final canSeek =
+        !widget.thermalCooldownBlocked &&
         widget.onSeekMs != null &&
         _vs.seekableMs > 0 &&
         waveTotalMs > 0 &&
         _vs.state != MusicPlaybackState.generating;
 
+    final showTuneChoreography =
+        !widget.thermalCooldownBlocked &&
+        _vs.state == MusicPlaybackState.generating &&
+        !_vs.isPromotedBuffering &&
+        _vs.positionMs == 0;
+
     final effectiveLyrics = _vs.activeTrackLyrics != null
         ? _vs.activeTrackLyrics!.trim()
         : (hasResume ? _vs.resumeLyrics.trim() : _vs.tune.effectiveLyrics);
-    final showLyrics = effectiveLyrics.isNotEmpty;
+    final showLyrics =
+        !widget.thermalCooldownBlocked &&
+        !showTuneChoreography &&
+        effectiveLyrics.isNotEmpty;
+    final cleanPinnedTitle = widget.pinnedLyricTitle?.trim() ?? '';
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -304,31 +349,110 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         final waveHeight = compact ? 84.0 : 120.0;
 
         Widget hero;
-        if (showLyrics) {
+        if (widget.thermalCooldownBlocked) {
+          hero = BraunDotMatrixWave(
+            palette: pal,
+            state: MusicPlaybackState.paused,
+            progress: 0.0,
+            bufferedProgress: 0.0,
+            amplitude: 0.0,
+            peaks: const [],
+            seekableMs: 0,
+            durationMs: waveTotalMs,
+            height: waveHeight,
+            seekSessionKey: _currentTrackKey,
+          );
+        } else if (showTuneChoreography) {
+          hero = BraunRadioTuneChoreography(
+            palette: pal,
+            targetFrequencyMhz: _vs.station.frequencyMhz,
+            fromFrequencyMhz: widget.previousFrequencyMhz,
+            active: true,
+            height: compact ? 128.0 : 156.0,
+            onWriteSong: widget.onWriteSong,
+            isFirstTime: widget.isFirstTimeTuning,
+            onSkip: widget.onSkipTuningPrompt,
+          );
+        } else if (showLyrics) {
           final focal = _extractFocalLyrics(effectiveLyrics, s);
           final stationShort = _vs.station.shortDisplayName(s);
           final metaLabel = focal.sectionLabel.isNotEmpty
               ? '$stationShort · ${focal.sectionLabel}'
               : stationShort;
-          hero = ConstrainedBox(
-            key: const Key('music_lyrics_preview'),
-            constraints: BoxConstraints(
-              minHeight: compact ? 84.0 : 120.0,
-              maxHeight: (constraints.maxHeight * 0.56).clamp(120.0, 320.0),
-            ),
-            child: BraunScriptStage(
-              palette: pal,
-              metaLabel: metaLabel,
-              metaAtTop: true,
-              prevLine: focal.prevLine,
-              heroLines: focal.heroLines,
-              nextLines: focal.nextLines,
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
-              onTap: () {
-                HapticFeedback.selectionClick();
-                widget.onOpenTune();
-              },
-            ),
+          hero = Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (cleanPinnedTitle.isNotEmpty)
+                Center(
+                  child: Semantics(
+                    button: widget.onUnpinLyric != null,
+                    label: cleanPinnedTitle,
+                    child: InkWell(
+                      key: const Key('music_pinned_lyric_btn'),
+                      borderRadius: BorderRadius.circular(8),
+                      onTap: widget.onUnpinLyric == null
+                          ? null
+                          : () {
+                              HapticFeedback.selectionClick();
+                              widget.onUnpinLyric!();
+                            },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            PlayerIcon(
+                              PlayerSymbol.pin,
+                              size: 14,
+                              color: pal.accent,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                '《$cleanPinnedTitle》',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: pal.inkSecondary,
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ConstrainedBox(
+                key: const Key('music_lyrics_preview'),
+                constraints: BoxConstraints(
+                  minHeight: compact ? 84.0 : 120.0,
+                  maxHeight: (constraints.maxHeight * 0.56).clamp(120.0, 320.0),
+                ),
+                child: BraunScriptStage(
+                  palette: pal,
+                  metaLabel: metaLabel,
+                  metaAtTop: true,
+                  prevLine: focal.prevLine,
+                  heroLines: focal.heroLines,
+                  nextLines: focal.nextLines,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 8,
+                  ),
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    widget.onOpenTune();
+                  },
+                ),
+              ),
+            ],
           );
         } else {
           hero = BraunDotMatrixWave(
@@ -362,55 +486,57 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   hero,
-                  SizedBox(height: compact ? 16 : 26),
-                  BraunCrystalProgressBar(
-                    key: const Key('music_crystal_progress_bar'),
-                    palette: pal,
-                    progress: progress,
-                    currentLabel: currentLabel,
-                    endLabel: endLabel,
-                    currentLabelKey: const Key('music_timecode_text'),
-                    endLabelKey: showRollingExtended
-                        ? const Key('music_rolling_extended_text')
-                        : null,
-                    seekSessionKey: _currentTrackKey,
-                    onSeekChanged: canSeek
-                        ? (p) {
-                            final ms = (p * waveTotalMs)
-                                .round()
-                                .clamp(0, _vs.seekableMs);
-                            if (mounted && _scrubPreviewMs != ms) {
-                              setState(() => _scrubPreviewMs = ms);
+                  if (!showTuneChoreography) ...[
+                    SizedBox(height: compact ? 16 : 26),
+                    BraunCrystalProgressBar(
+                      key: const Key('music_crystal_progress_bar'),
+                      palette: pal,
+                      progress: progress,
+                      currentLabel: currentLabel,
+                      endLabel: endLabel,
+                      currentLabelKey: const Key('music_timecode_text'),
+                      endLabelKey: showRollingExtended
+                          ? const Key('music_rolling_extended_text')
+                          : null,
+                      seekSessionKey: _currentTrackKey,
+                      onSeekChanged: canSeek
+                          ? (p) {
+                              final ms = (p * waveTotalMs)
+                                  .round()
+                                  .clamp(0, _vs.seekableMs);
+                              if (mounted && _scrubPreviewMs != ms) {
+                                setState(() => _scrubPreviewMs = ms);
+                              }
                             }
-                          }
-                        : null,
-                    onSeekEnd: canSeek
-                        ? (p) {
-                            if (mounted && _scrubPreviewMs != null) {
-                              setState(() => _scrubPreviewMs = null);
+                          : null,
+                      onSeekEnd: canSeek
+                          ? (p) {
+                              if (mounted && _scrubPreviewMs != null) {
+                                setState(() => _scrubPreviewMs = null);
+                              }
+                              final ms = (p * waveTotalMs)
+                                  .round()
+                                  .clamp(0, _vs.seekableMs);
+                              widget.onSeekMs?.call(ms);
                             }
-                            final ms = (p * waveTotalMs)
-                                .round()
-                                .clamp(0, _vs.seekableMs);
-                            widget.onSeekMs?.call(ms);
-                          }
-                        : null,
-                    onSeekCancel: canSeek
-                        ? () {
-                            if (mounted && _scrubPreviewMs != null) {
-                              setState(() => _scrubPreviewMs = null);
+                          : null,
+                      onSeekCancel: canSeek
+                          ? () {
+                              if (mounted && _scrubPreviewMs != null) {
+                                setState(() => _scrubPreviewMs = null);
+                              }
                             }
-                          }
-                        : null,
-                  ),
-                  SizedBox(height: compact ? 10 : 16),
-                  Center(
-                    child: _buildStatusBand(
-                      s,
-                      pal,
-                      hasResume: hasResume,
+                          : null,
                     ),
-                  ),
+                    SizedBox(height: compact ? 10 : 16),
+                    Center(
+                      child: _buildStatusBand(
+                        s,
+                        pal,
+                        hasResume: hasResume,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -425,6 +551,64 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     MorandiPalette pal, {
     required bool hasResume,
   }) {
+    if (widget.thermalCooldownBlocked) {
+      return Column(
+        key: const Key('music_thermal_cooldown_blocked'),
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Semantics(
+            liveRegion: true,
+            child: BraunSignalTriad(
+              palette: pal,
+              colorOverride: pal.warning,
+              states: const [
+                TriadLedState.active,
+                TriadLedState.idle,
+                TriadLedState.idle,
+              ],
+              label: s.radioThermalCooldownBlocked,
+              emphasizeLabel: true,
+            ),
+          ),
+          if (widget.onSwitchToCachedStation != null) ...[
+            const SizedBox(height: 2),
+            Semantics(
+              button: true,
+              label: s.radioThermalSwitchCached,
+              child: InkWell(
+                key: const Key('music_thermal_switch_cached_btn'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: () {
+                  HapticFeedback.selectionClick();
+                  widget.onSwitchToCachedStation!();
+                },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    child: Text(
+                      '${s.radioThermalSwitchCached} ›',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: pal.iconMuted,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        decoration: TextDecoration.none,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      );
+    }
+
     if (_vs.state == MusicPlaybackState.error &&
         !_vs.savedBannerActive &&
         !_vs.saveFailedBanner &&
