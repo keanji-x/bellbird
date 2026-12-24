@@ -216,9 +216,9 @@ pub(crate) fn run_probe_device(args: &[String]) {
     }
 
     let mut opts =
-        voice_hal::probe_report::ProbeOptions::cli_default(env!("CARGO_PKG_VERSION"), run_bench);
+        voice_probe::ProbeOptions::cli_default(env!("CARGO_PKG_VERSION"), run_bench);
     opts.bench_budget_ms = bench_ms;
-    let report = voice_hal::probe_report::DeviceProbeReport::collect(&opts);
+    let report = voice_probe::DeviceProbeReport::collect(&opts);
     let json = report.to_json();
     let md = report.to_markdown();
 
@@ -251,8 +251,8 @@ pub(crate) fn run_probe_device(args: &[String]) {
 mod tests {
     #[test]
     fn probe_report_json_parses_cleanly_with_serde_json() {
-        let opts = voice_hal::probe_report::ProbeOptions::cli_default("0.1.0", false);
-        let report = voice_hal::probe_report::DeviceProbeReport::collect(&opts);
+        let opts = voice_probe::ProbeOptions::cli_default("0.1.0", false);
+        let report = voice_probe::DeviceProbeReport::collect(&opts);
         let json = report.to_json();
         let parsed: serde_json::Value =
             serde_json::from_str(&json).expect("probe_report JSON must be valid JSON");

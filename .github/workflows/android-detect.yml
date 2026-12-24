@@ -5,12 +5,14 @@ on:
     paths:
       - "tools/detect-app/**"
       - "crates/voice-hal/**"
+      - "crates/voice-probe/**"
       - ".github/workflows/android-detect.yml"
   push:
     branches: [main]
     paths:
       - "tools/detect-app/**"
       - "crates/voice-hal/**"
+      - "crates/voice-probe/**"
       - ".github/workflows/android-detect.yml"
   workflow_dispatch:
 

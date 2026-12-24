@@ -85,7 +85,7 @@ status = "detect_only"
 # python3 scripts/gen_soc_arches_header.py --write
 
 python3 scripts/gen_soc_arches_header.py --check
-cargo test -p voice-hal --features device-probe
+cargo test -p voice-probe
 ```
 
 提 PR 时 GitHub Actions CI 会自动复检上述门禁以及 `crates/voice-contract/` 零改动红线。

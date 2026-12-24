@@ -267,7 +267,7 @@ echo "public_libs=$(grep -hE "cdsp|adsp|sdsp|SNPE|OpenCL|Qnn" /vendor/etc/public
 
 ```bash
 python3 scripts/gen_soc_arches_header.py --check
-cargo test -p voice-hal --features device-probe
+cargo test -p voice-probe
 git diff --exit-code -- crates/voice-contract/
 ```
 
@@ -320,6 +320,6 @@ git diff --exit-code -- crates/voice-contract/
 
 - [ ] 报告是否完全脱敏（0 IMEI / 0 Android ID / 0 序列号 / 0 本机路径）？
 - [ ] `crates/voice-contract/` 是否保持 0 行改动？
-- [ ] 如果改了 `soc_registry.toml`，是否已通过 `gen_soc_arches_header.py --check` 与 `cargo test -p voice-hal --features device-probe`？
+- [ ] 如果改了 `soc_registry.toml`，是否已通过 `gen_soc_arches_header.py --check` 与 `cargo test -p voice-probe`？
 - [ ] 手机上的临时测试目录（如 `/data/local/tmp/bellbird-probe-*`）是否已清理？
 - [ ] 所有对外提交动作（Issue / Push / PR）是否均已获得用户明确确认？

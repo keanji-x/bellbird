@@ -120,7 +120,6 @@ jobs:
       - name: Rust clippy (-D warnings)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p voice-hal --features device-probe --all-targets -- -D warnings
           cargo clippy -p voice-service --no-default-features --features kleidiai-backend --all-targets -- -D warnings
           cargo check -p voice-service --no-default-features
           cargo check -p voice-service --no-default-features --features voxcpm
@@ -128,10 +127,10 @@ jobs:
           cargo check -p voice-service --no-default-features --features ace
           cargo check --manifest-path tools/detect-app/native/Cargo.toml
 
-      - name: Rust workspace & device-probe tests
+      - name: Rust workspace & voice-probe tests
         run: |
           cargo test --workspace -- --test-threads=2
-          cargo test -p voice-hal --features device-probe -- --test-threads=2
+          cargo test -p voice-probe -- --test-threads=2
           cargo test -p voice-service --no-default-features --features kleidiai-backend -- --test-threads=2
 
       - name: C++ QNN/LiteRT unit tests & ABI v3 template plugin verification

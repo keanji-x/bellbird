@@ -4,16 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-default = []
-# Optional hardware & sandbox probe report (`voice-cli probe-device` and `Bellbird-Detect.apk`).
-# Kept off in `voice-service` so `libvoice_engine.so` stays lean with zero probe code.
-device-probe = []
-
 [dependencies]
 libc = "0.2"
 memmap2 = "0.9"
 voice-contract = { path = "../voice-contract" }
 
 [build-dependencies]
-cc = "1"
+cc = { version = "1", features = ["parallel"] }

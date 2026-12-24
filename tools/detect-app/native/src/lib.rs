@@ -1,13 +1,13 @@
 //! Minimal zero-dependency JNI bridge for `Bellbird-Detect.apk` (`io.bellbird.detect`).
 //!
-//! Uses ONLY `voice_hal::probe_report` (shared 1:1 with `voice-cli probe-device`),
+//! Uses ONLY `voice_probe` (shared 1:1 with `voice-cli probe-device`),
 //! exact UTF-16 JNI string APIs (`NewString`/`GetStringChars`/`ExceptionCheck`) to handle
 //! full Unicode safely, and splits risky `dlopen("libcdsprpc.so")` from safe FastRPC layers
 //! so all 3 safe layers survive even if `:probe` crashes on `dlopen`.
 
 use std::ffi::{c_int, c_void};
 
-use voice_hal::probe_report::{
+use voice_probe::{
     assemble_staged_report_json, assemble_staged_report_markdown, compute_readiness_verdict,
     fastrpc_md_values, fastrpc_to_json, kleidi_bench_md_value, kleidi_bench_to_json,
     nnapi_md_value, nnapi_to_json, probe_base_info, probe_kleidiai_microbench, probe_nnapi,

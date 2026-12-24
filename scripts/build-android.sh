@@ -51,14 +51,30 @@ if [[ "${BUILD_PROFILE}" == "release" ]]; then
     PROFILE_DIR="release"
 fi
 
-CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
-REMAP_FLAGS="--remap-path-prefix=${ROOT_DIR}=/src --remap-path-prefix=${CARGO_HOME_DIR}=/cargo --remap-path-prefix=${HOME}=/home"
-export CFLAGS_aarch64_linux_android="-ffile-prefix-map=${ROOT_DIR}=/src -ffile-prefix-map=${HOME}=/home"
+CARGO_HOME_DIR="${CARGO_HOME:-${HOME:+${HOME}/.cargo}}"
+# In rustc, LATER --remap-path-prefix flags override earlier ones:
+# keep HOME=/user FIRST so specific mappings placed AFTER it win.
+REMAP_FLAGS=""
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+    REMAP_FLAGS="--remap-path-prefix=${HOME}=/user"
+fi
+if [[ -n "${CARGO_HOME_DIR}" ]]; then
+    REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${CARGO_HOME_DIR}=/cargo"
+fi
+REMAP_FLAGS="${REMAP_FLAGS:+${REMAP_FLAGS} }--remap-path-prefix=${ROOT_DIR}=/src"
+COMMON_RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--build-id=sha1"
+# In clang, EARLIER -ffile-prefix-map flags win:
+# keep specific mappings FIRST and HOME=/user LAST.
+CFLAGS_PREFIX="-ffile-prefix-map=${ROOT_DIR}=/src"
+if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
+    CFLAGS_PREFIX="${CFLAGS_PREFIX} -ffile-prefix-map=${HOME}=/user"
+fi
+export CFLAGS_aarch64_linux_android="${CFLAGS_PREFIX}"
 
 echo "==> Building libvoice_engine.so (${TARGET}, API ${ANDROID_API}, backend=${VOICE_BACKEND}, profile=${BUILD_PROFILE})"
 (
     cd "${ROOT_DIR}"
-    RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS} -C link-arg=-Wl,-soname,libvoice_engine.so -C link-arg=-Wl,-z,max-page-size=16384" \
+    RUSTFLAGS="${COMMON_RUSTFLAGS}" \
     cargo build \
         --target "${TARGET}" \
         "${PROFILE_FLAG[@]}" \
@@ -70,7 +86,7 @@ echo "==> Building libvoice_engine.so (${TARGET}, API ${ANDROID_API}, backend=${
 echo "==> Building voice-cli (${TARGET}, API ${ANDROID_API}, profile=${BUILD_PROFILE})"
 (
     cd "${ROOT_DIR}"
-    RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS} -C link-arg=-Wl,-z,max-page-size=16384" \
+    RUSTFLAGS="${COMMON_RUSTFLAGS}" \
     cargo build \
         --target "${TARGET}" \
         "${PROFILE_FLAG[@]}" \

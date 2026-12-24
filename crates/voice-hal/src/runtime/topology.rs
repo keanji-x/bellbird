@@ -982,7 +982,7 @@ fn is_path_readable(path: &str) -> bool {
     }
 }
 
-pub(crate) fn read_android_sysprop(name: &str) -> Option<String> {
+pub fn read_android_sysprop(name: &str) -> Option<String> {
     #[cfg(target_os = "android")]
     {
         extern "C" {

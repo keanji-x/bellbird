@@ -92,7 +92,6 @@ PYTHONPATH=tools/qtts-packer pytest -q \
 echo ""
 echo "=== [6/9] Rust clippy (-D warnings) ==="
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p voice-hal --features device-probe --all-targets -- -D warnings
 cargo clippy -p voice-service --no-default-features --features kleidiai-backend --all-targets -- -D warnings
 cargo check -p voice-service --no-default-features
 cargo check -p voice-service --no-default-features --features voxcpm
@@ -101,9 +100,9 @@ cargo check -p voice-service --no-default-features --features ace
 cargo check --manifest-path tools/detect-app/native/Cargo.toml
 
 echo ""
-echo "=== [7/9] Rust workspace & device-probe tests ==="
+echo "=== [7/9] Rust workspace & voice-probe tests ==="
 cargo test --workspace
-cargo test -p voice-hal --features device-probe
+cargo test -p voice-probe
 cargo test -p voice-service --no-default-features --features kleidiai-backend
 
 echo ""

@@ -5,13 +5,10 @@
 //! - `runtime/`: hardware topology & ISA auto-discovery, cluster thread pool, ADPF, and arena
 //! - `abi/`: standalone ABI v3 NPU plugin loader and safe runner (`plugin_abi`)
 //! - `device/`: SoC registry & accelerator authorization (`soc_registry`)
-//! - `probe_report/`: zero-permission hardware profiler (`--features device-probe`)
 
 pub mod abi;
 pub mod cpu;
 pub mod device;
-#[cfg(feature = "device-probe")]
-pub mod probe_report;
 pub mod runtime;
 
 // Backward-compatible flat re-exports for downstream crates.

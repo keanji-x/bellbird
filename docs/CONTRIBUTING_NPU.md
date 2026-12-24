@@ -90,7 +90,7 @@ status = "detect_only"
 # python3 scripts/gen_soc_arches_header.py --write
 
 python3 scripts/gen_soc_arches_header.py --check
-cargo test -p voice-hal --features device-probe
+cargo test -p voice-probe
 ```
 
 ---
@@ -114,7 +114,7 @@ cargo test -p voice-hal --features device-probe
 3. Update your SoC entry in `crates/voice-hal/soc_registry.toml` (only include `soc_ids` backed by real-device output or Linux `qcom,ids.h`) and run:
    ```bash
    python3 scripts/gen_soc_arches_header.py --check
-   cargo test -p voice-hal --features device-probe
+   cargo test -p voice-probe
    ```
 
 > **Troubleshooting (Android 17 & HyperOS):**
@@ -143,4 +143,4 @@ cargo test -p voice-hal --features device-probe
    ```bash
    cargo run -p voice-cli -- verify-plugin /path/to/libvoice_plugin_<backend>.so --execute
    ```
-4. Pass all workspace gates (`cargo clippy --workspace --all-targets -- -D warnings`, `kleidiai-backend`, `device-probe`, `cargo test`, `scripts/build-android.sh`, Android Kotlin unit tests, and `python3 scripts/gen_soc_arches_header.py --check`).
+4. Pass all workspace gates (`cargo clippy --workspace --all-targets -- -D warnings`, `kleidiai-backend`, `voice-probe`, `cargo test`, `scripts/build-android.sh`, Android Kotlin unit tests, and `python3 scripts/gen_soc_arches_header.py --check`).

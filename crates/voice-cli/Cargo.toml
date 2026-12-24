@@ -7,7 +7,8 @@ license.workspace = true
 [dependencies]
 voice-contract = { path = "../voice-contract" }
 voice-dsp = { path = "../voice-dsp" }
-voice-hal = { path = "../voice-hal", features = ["device-probe"] }
+voice-hal = { path = "../voice-hal" }
+voice-probe = { path = "../voice-probe" }
 voice-models = { path = "../voice-models" }
 voice-runtime = { path = "../voice-runtime" }
 voice-service = { path = "../voice-service", default-features = false, features = ["kleidiai-backend"] }
