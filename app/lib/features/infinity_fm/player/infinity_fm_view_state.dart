@@ -61,6 +61,7 @@ class InfinityFmViewState {
     this.segmentsPlayed = 0,
     this.errorMessage,
     this.thermalLevel = 'normal',
+    this.pausedWaitingCooldown = false,
     this.rollingContinuation = false,
     this.rollingAccumulatedMs = 0,
     this.rollingSegmentCount = 0,
@@ -195,6 +196,7 @@ class InfinityFmViewState {
       segmentsPlayed: controller.segmentsPlayed,
       errorMessage: controller.errorMessage,
       thermalLevel: controller.thermalLevel,
+      pausedWaitingCooldown: controller.pausedWaitingCooldown,
       rollingContinuation: controller.tune.rollingContinuation,
       rollingAccumulatedMs: controller.rollingAccumulatedMs,
       rollingSegmentCount: controller.rollingSegmentCount,
@@ -243,6 +245,7 @@ class InfinityFmViewState {
   final int segmentsPlayed;
   final String? errorMessage;
   final String thermalLevel;
+  final bool pausedWaitingCooldown;
   final bool rollingContinuation;
   final int rollingAccumulatedMs;
   final int rollingSegmentCount;
