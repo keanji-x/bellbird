@@ -1815,4 +1815,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';
+
+  @override
+  String get settingsImportPosterTitle => 'Import Radio Poster';
+
+  @override
+  String get settingsImportPosterSubtitle => 'Decode recipe from photo library';
 }

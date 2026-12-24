@@ -1,5 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/design/braun_script_stage.dart';
+import '../../core/design/morandi_palettes.dart';
+
 /// Returns true when the active locale or transcript contains Southeast Asian
 /// tall-script characters (Thai, Lao, Myanmar, Khmer) whose stacked above/below
 /// vowels and tone marks clip vertically at tight CJK/Latin line metrics.
@@ -17,7 +20,9 @@ bool usesTallScriptMetrics(Locale? locale, List<String> lines) {
   return false;
 }
 
-/// A scrollable transcript. Keep a little more context below the current line.
+/// Direction-B Swiss focal reading window backed by the unified
+/// [BraunScriptStage]. Preserves click-to-jump, tall-script metrics,
+/// long-script zero-animation scroll anchoring, and stateful identity.
 class ReadingWindow extends StatefulWidget {
   const ReadingWindow({
     super.key,
@@ -25,11 +30,16 @@ class ReadingWindow extends StatefulWidget {
     required this.activeLine,
     required this.ink,
     required this.onSelect,
+    this.palette,
+    this.metaTitle,
   });
+
   final List<String> lines;
   final int activeLine;
   final Color ink;
   final ValueChanged<int> onSelect;
+  final MorandiPalette? palette;
+  final String? metaTitle;
 
   @override
   State<ReadingWindow> createState() => _ReadingWindowState();
@@ -37,8 +47,45 @@ class ReadingWindow extends StatefulWidget {
 
 class _ReadingWindowState extends State<ReadingWindow> {
   final _scroll = ScrollController();
-  double _extent = 0;
-  int? _focused;
+  final _activeHeroKey = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleEnsureVisible();
+  }
+
+  @override
+  void didUpdateWidget(ReadingWindow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activeLine != widget.activeLine ||
+        oldWidget.lines.length != widget.lines.length) {
+      _scheduleEnsureVisible();
+    }
+  }
+
+  void _scheduleEnsureVisible() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final heroCtx = _activeHeroKey.currentContext;
+      if (heroCtx != null) {
+        final box = heroCtx.findRenderObject() as RenderBox?;
+        final vp = _scroll.hasClients ? _scroll.position.viewportDimension : 0.0;
+        // Solve `align * (vp - h) + h/2 = 0.40 * vp` so single- and multi-line
+        // hero sentences anchor their vertical center at the exact same band.
+        final double alignment =
+            (box != null && box.hasSize && vp > box.size.height && vp > 0)
+            ? ((0.40 * vp - box.size.height * 0.5) / (vp - box.size.height))
+                  .clamp(0.0, 1.0)
+            : 0.36;
+        Scrollable.ensureVisible(
+          heroCtx,
+          alignment: alignment,
+          duration: Duration.zero,
+        );
+      }
+    });
+  }
 
   @override
   void dispose() {
@@ -46,109 +93,84 @@ class _ReadingWindowState extends State<ReadingWindow> {
     super.dispose();
   }
 
-  void _align(double extent) {
-    if (_extent == extent && _focused == widget.activeLine) return;
-    final animate =
-        _extent == extent && !MediaQuery.disableAnimationsOf(context);
-    _extent = extent;
-    _focused = widget.activeLine;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      final target = (widget.activeLine * _extent).clamp(
-        0.0,
-        _scroll.position.maxScrollExtent,
-      );
-      if (animate) {
-        _scroll.animateTo(
-          target,
-          duration: const Duration(milliseconds: 360),
-          curve: Curves.easeOutCubic,
-        );
-      } else {
-        _scroll.jumpTo(target);
-      }
-    });
+  MorandiPalette _effectivePalette() {
+    final base = widget.palette ?? MorandiPalette.slateMist;
+    if (base.ink == widget.ink) return base;
+    return MorandiPalette(
+      key: base.key,
+      name: base.name,
+      surfaceTop: base.surfaceTop,
+      surfaceBottom: base.surfaceBottom,
+      accent: base.accent,
+      ink: widget.ink,
+      inkSecondary: widget.ink.withValues(alpha: 0.78),
+      paletteIndex: base.paletteIndex,
+      isLight: base.isLight,
+      seedHue: base.seedHue,
+      surfaceMid: base.surfaceMid,
+      sheetBackground: base.sheetBackground,
+      hairline: base.hairline,
+      iconMuted: base.iconMuted,
+      ctaFill: base.ctaFill,
+      ctaInk: base.ctaInk,
+      dialBedTop: base.dialBedTop,
+      dialBedMid: base.dialBedMid,
+      dialBedBot: base.dialBedBot,
+      dialInk: base.dialInk,
+      dialNeedle: base.dialNeedle,
+      dispCool: base.dispCool,
+      dispWarm: base.dispWarm,
+      shadowColor: base.shadowColor,
+      seamDark: base.seamDark,
+      seamLight: base.seamLight,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final size = MediaQuery.textScalerOf(context).scale(19);
+    final pal = _effectivePalette();
+    final total = widget.lines.length;
+    if (total == 0) {
+      return BraunScriptStage(palette: pal, scrollController: _scroll);
+    }
+
+    final safeActive = widget.activeLine.clamp(0, total - 1);
+    final prevLines = safeActive > 0
+        ? widget.lines.sublist(0, safeActive)
+        : const <String>[];
+    final heroLines = [widget.lines[safeActive]];
+    final nextLines = safeActive + 1 < total
+        ? widget.lines.sublist(safeActive + 1)
+        : const <String>[];
     final tallScript = usesTallScriptMetrics(
       Localizations.maybeLocaleOf(context),
       widget.lines,
     );
-    final lineHeight = tallScript ? 1.48 : 1.27;
-    final letterSpacing = tallScript ? 0.0 : 0.3;
+    final title = widget.metaTitle?.trim() ?? '';
+    final indexLabel = '${safeActive + 1} / $total';
+    final metaLabel = title.isNotEmpty ? '$title · $indexLabel' : indexLabel;
+
     return LayoutBuilder(
       builder: (context, bounds) {
-        final height = bounds.maxHeight;
-        final extent = tallScript
-            ? (size * 3.15 + 4).clamp(68.0, double.infinity)
-            : (size * 2.6 + 2).clamp(56.0, double.infinity);
-        final focus = height * 0.40;
-        _align(extent);
-        return ShaderMask(
-          blendMode: BlendMode.dstIn,
-          shaderCallback: (bounds) => const LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [
-              Colors.transparent,
-              Colors.white,
-              Colors.white,
-              Colors.transparent,
-            ],
-            stops: [0, 0.16, 0.82, 1],
-          ).createShader(bounds),
-          child: ListView.builder(
-            controller: _scroll,
-            physics: const ClampingScrollPhysics(),
-            itemExtent: extent,
-            itemCount: widget.lines.length,
-            padding: EdgeInsets.only(
-              top: (focus - extent / 2).clamp(0.0, height),
-              bottom: (height - focus - extent / 2).clamp(0.0, height),
-            ),
-            itemBuilder: (context, index) {
-              final distance = (widget.activeLine - index).abs();
-              final alpha = switch (distance) {
-                0 => 1.0,
-                1 => 0.64,
-                2 => 0.46,
-                _ => 0.39,
-              };
-              return GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => widget.onSelect(index),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 40),
-                  child: Center(
-                    child: AnimatedDefaultTextStyle(
-                      duration: const Duration(milliseconds: 240),
-                      style: TextStyle(
-                        fontFamily: Theme.of(context)
-                            .textTheme
-                            .bodyMedium
-                            ?.fontFamily,
-                        color: widget.ink.withValues(alpha: alpha),
-                        fontWeight: distance == 0
-                            ? FontWeight.w500
-                            : FontWeight.w400,
-                        fontSize: distance == 0 ? 19 : 18,
-                        height: lineHeight,
-                        letterSpacing: letterSpacing,
-                      ),
-                      child: Text(
-                        widget.lines[index],
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
+        final topPad = (bounds.maxHeight * 0.36).clamp(24.0, 220.0);
+        final bottomPad = (bounds.maxHeight * 0.48).clamp(32.0, 280.0);
+        return Align(
+          alignment: Alignment.topLeft,
+          child: BraunScriptStage(
+            palette: pal,
+            metaLabel: metaLabel,
+            metaAtTop: false,
+            prevLines: prevLines,
+            heroLines: heroLines,
+            nextLines: nextLines,
+            activeHeroKey: _activeHeroKey,
+            lineHeight: tallScript ? 1.48 : 1.32,
+            letterSpacing: tallScript ? 0.0 : null,
+            scrollController: _scroll,
+            padding: EdgeInsets.fromLTRB(26, topPad, 34, bottomPad),
+            onTapPrevIndex: widget.onSelect,
+            onTapHero: (_) => widget.onSelect(safeActive),
+            onTapNext: (i) => widget.onSelect(safeActive + 1 + i),
           ),
         );
       },

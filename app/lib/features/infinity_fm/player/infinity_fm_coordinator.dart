@@ -364,6 +364,8 @@ class InfinityFmFlowCoordinator {
     );
   }
 
+  Future<void> importPoster() => _pickAndImportPoster();
+
   Future<void> _pickAndImportPoster() async {
     if (!_alive || _pickingPoster) return;
     _pickingPoster = true;

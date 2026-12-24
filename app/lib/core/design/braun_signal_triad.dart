@@ -57,6 +57,7 @@ class BraunSignalTriad extends StatelessWidget {
     required this.palette,
     required this.states,
     required this.label,
+    this.labelKey,
     this.onTap,
     this.emphasizeLabel = false,
   }) : assert(states.length == 3);
@@ -64,6 +65,7 @@ class BraunSignalTriad extends StatelessWidget {
   final MorandiPalette palette;
   final List<TriadLedState> states;
   final String label;
+  final Key? labelKey;
   final VoidCallback? onTap;
   final bool emphasizeLabel;
 
@@ -126,6 +128,7 @@ class BraunSignalTriad extends StatelessWidget {
           Flexible(
             child: Text(
               label,
+              key: labelKey,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(

@@ -28,6 +28,7 @@ class BraunDotMatrixWave extends StatefulWidget {
     this.height = 124,
     this.onScrubPreviewMs,
     this.onSeekMs,
+    this.seekSessionKey,
   });
 
   static const int columns = 48;
@@ -44,6 +45,10 @@ class BraunDotMatrixWave extends StatefulWidget {
   final double height;
   final ValueChanged<int?>? onScrubPreviewMs;
   final ValueChanged<int>? onSeekMs;
+  /// When this changes (e.g. seamless track transition A → B), the inner
+  /// [GestureDetector] is disposed and recreated so in-flight drags or taps
+  /// cannot leak a seek onto the new track.
+  final Object? seekSessionKey;
 
   @override
   State<BraunDotMatrixWave> createState() => BraunDotMatrixWaveState();
@@ -71,7 +76,8 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave> {
   @override
   void didUpdateWidget(BraunDotMatrixWave oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_canScrub && _scrubProgress != null) {
+    final sessionChanged = oldWidget.seekSessionKey != widget.seekSessionKey;
+    if ((sessionChanged || !_canScrub) && _scrubProgress != null) {
       // Never invoke parent setState callbacks synchronously during build/update.
       _lastHapticCol = -1;
       _scrubProgress = null;
@@ -146,33 +152,38 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave> {
             label: 'Audio waveform',
             slider: _canScrub,
             value: '${(displayProgress * 100).round()}%',
-            child: GestureDetector(
-              key: const Key('music_dot_matrix_wave'),
-              behavior: HitTestBehavior.opaque,
-              onTapDown: _canScrub
-                  ? (d) => _updateScrub(d.localPosition.dx, width)
+            child: KeyedSubtree(
+              key: widget.seekSessionKey != null
+                  ? ValueKey(widget.seekSessionKey)
                   : null,
-              onTapUp: _canScrub ? (_) => _commitScrub() : null,
-              onTapCancel: _canScrub ? _cancelScrub : null,
-              onHorizontalDragStart: _canScrub
-                  ? (d) => _updateScrub(d.localPosition.dx, width)
-                  : null,
-              onHorizontalDragUpdate: _canScrub
-                  ? (d) => _updateScrub(d.localPosition.dx, width)
-                  : null,
-              onHorizontalDragEnd: _canScrub ? (_) => _commitScrub() : null,
-              onHorizontalDragCancel: _canScrub ? _cancelScrub : null,
-              child: SizedBox(
-                width: width,
-                height: widget.height,
-                child: CustomPaint(
-                  painter: _DotMatrixPainter(
-                    palette: widget.palette,
-                    progress: displayProgress,
-                    bufferedProgress: buffered,
-                    state: widget.state,
-                    peaks: widget.peaks,
-                    isScrubbing: _scrubProgress != null,
+              child: GestureDetector(
+                key: const Key('music_dot_matrix_wave'),
+                behavior: HitTestBehavior.opaque,
+                onTapDown: _canScrub
+                    ? (d) => _updateScrub(d.localPosition.dx, width)
+                    : null,
+                onTapUp: _canScrub ? (_) => _commitScrub() : null,
+                onTapCancel: _canScrub ? _cancelScrub : null,
+                onHorizontalDragStart: _canScrub
+                    ? (d) => _updateScrub(d.localPosition.dx, width)
+                    : null,
+                onHorizontalDragUpdate: _canScrub
+                    ? (d) => _updateScrub(d.localPosition.dx, width)
+                    : null,
+                onHorizontalDragEnd: _canScrub ? (_) => _commitScrub() : null,
+                onHorizontalDragCancel: _canScrub ? _cancelScrub : null,
+                child: SizedBox(
+                  width: width,
+                  height: widget.height,
+                  child: CustomPaint(
+                    painter: _DotMatrixPainter(
+                      palette: widget.palette,
+                      progress: displayProgress,
+                      bufferedProgress: buffered,
+                      state: widget.state,
+                      peaks: widget.peaks,
+                      isScrubbing: _scrubProgress != null,
+                    ),
                   ),
                 ),
               ),

@@ -159,7 +159,7 @@ void main() {
       expect(find.byKey(const Key('header_backend_badge')), findsOneWidget);
       expect(find.byKey(const Key('header_backend_npu_icon')), findsOneWidget);
       expect(find.text('NPU'), findsNothing);
-      expect(find.byKey(const Key('header_create_role_btn')), findsOneWidget);
+      expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
       // Capability-driven: style-control model never needed redundant listVoices().
       expect(bridge.listVoicesCalls, 0);
       // Persisted neutral appearance hint (including modality) for next cold start.
@@ -536,12 +536,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 240));
       expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
       expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
-      expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+      expect(find.byKey(const Key('header_loading_badge')), findsNothing);
       expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
       expect(find.byKey(const Key('boot_switch_model_btn')), findsOneWidget);
       expect(find.byKey(const Key('play_pause_btn')), findsNothing);
       expect(find.byType(ReadingWindow), findsNothing);
-      expect(find.text('校准中'), findsOneWidget);
       expect(find.text('正在扫描本地模型…'), findsOneWidget);
       expect(find.text('校准中 · 14%'), findsOneWidget);
 
@@ -578,7 +577,7 @@ void main() {
         find.text('正在为本机芯片首次编译加速图，可能需要数十秒，完成后会自动缓存…（bellbird-ming-litert-npu）'),
         findsOneWidget,
       );
-      expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+      expect(find.byKey(const Key('header_loading_badge')), findsNothing);
       expect(find.byType(ReadingWindow), findsNothing);
 
       // Complete initialization and verify cross-fade into TTS workspace.
@@ -622,7 +621,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 240));
 
       expect(find.byKey(const Key('boot_modality_icon_music')), findsOneWidget);
-      expect(find.byKey(const Key('header_modality_icon_music')), findsOneWidget);
+      expect(find.byKey(const Key('header_modality_icon_music')), findsNothing);
       expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
       expect(find.text('ACE Flash'), findsOneWidget);
       expect(find.text('深夜钢琴 · Lo-Fi'), findsNothing);
@@ -996,7 +995,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('boot_modality_icon_music')), findsNothing);
       expect(find.byKey(const Key('boot_modality_icon_unknown')), findsOneWidget);
-      expect(find.byKey(const Key('header_modality_icon_unknown')), findsOneWidget);
+      expect(find.byKey(const Key('header_modality_icon_unknown')), findsNothing);
       expect(find.text('ACE Flash'), findsNothing);
       expect(find.text('ace-flash-v79'), findsNothing);
       expect(
@@ -1035,7 +1034,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 350));
 
         expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
-        expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
+        expect(find.byKey(const Key('header_loading_badge')), findsNothing);
 
         bridge.emitEngineInitProgress(stage);
         await tester.pump();

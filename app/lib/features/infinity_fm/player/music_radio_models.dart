@@ -151,6 +151,15 @@ class FmStation {
     return s.radioPresetName(id);
   }
 
+  /// Concise stage title for the 2-line header, dropping trailing ` · Genre`
+  /// suffixes on built-in stations while preserving custom station names verbatim.
+  String shortDisplayName(AppStrings s) {
+    final full = displayName(s);
+    if (!isBuiltIn) return full;
+    final sep = full.indexOf(' · ');
+    return sep > 0 ? full.substring(0, sep).trim() : full;
+  }
+
   /// 7 curated official frequencies spanning 88.4–107.4 MHz.
   static const List<FmStation> defaultStations = [
     FmStation(

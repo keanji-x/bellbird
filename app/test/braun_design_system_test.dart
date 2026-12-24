@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:bellbird/core/design/braun_calibration_scale.dart';
 import 'package:bellbird/core/design/braun_crystal_progress_bar.dart';
 import 'package:bellbird/core/design/braun_linear_scale.dart';
 import 'package:bellbird/core/design/braun_primitives.dart';
@@ -499,7 +498,7 @@ void main() {
     });
   });
 
-  group('BraunLinearScale & BraunCalibrationScale', () {
+  group('BraunLinearScale', () {
     testWidgets('uses opaque iconMuted for inactive labels, handles tap/slow-drag/cancel, and checks shouldRepaint', (tester) async {
       final changes = <double>[];
       final ends = <double>[];
@@ -656,22 +655,24 @@ void main() {
           .painter!;
       expect(pDiv.shouldRepaint(pPal), isTrue);
 
-      // Compatibility wrapper delegates to BraunLinearScale; narrow 180px safe.
+      // Direct BraunLinearScale usage with 3 stage labels stays safe at 180px.
       await tester.pumpWidget(
         _wrap(
           SizedBox(
             width: 180,
-            child: BraunCalibrationScale(
+            child: BraunLinearScale(
+              key: const Key('boot_calibration_scale'),
               palette: MorandiPalette.sageAsh,
-              targetProgress: 0.64,
-              eyebrowLabel: '正在装载',
-              stageLabels: const ['01 校验', '02 装载', '03 就绪'],
+              value: 0.64,
+              divisions: 40,
+              labels: const ['01 校验', '02 装载', '03 就绪'],
+              activeLabelIndex: 1,
             ),
           ),
         ),
       );
       await tester.pump();
-      expect(find.byKey(const Key('boot_calibration_readout')), findsOneWidget);
+      expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
       expect(find.byType(BraunLinearScale), findsOneWidget);
       expect(tester.takeException(), isNull);
     });

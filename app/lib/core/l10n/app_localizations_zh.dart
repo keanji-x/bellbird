@@ -1742,4 +1742,10 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';
+
+  @override
+  String get settingsImportPosterTitle => '导入收音机海报';
+
+  @override
+  String get settingsImportPosterSubtitle => '从系统相册识图还原';
 }

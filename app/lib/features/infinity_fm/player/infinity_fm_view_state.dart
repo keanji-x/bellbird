@@ -1,6 +1,32 @@
 import 'music_radio_controller.dart';
 import 'music_radio_models.dart';
 
+String _resolveTrackLyrics({
+  required MusicRadioController controller,
+  required String? lyricId,
+  required bool? isVocal,
+  required String presetId,
+}) {
+  final cleanLyricId = lyricId?.trim() ?? '';
+  if (cleanLyricId.isNotEmpty) {
+    for (final draft in controller.lyricsNotebook) {
+      if (draft.id == cleanLyricId) {
+        return draft.rawLyrics;
+      }
+    }
+    return '';
+  }
+  if (isVocal == true) {
+    final cleanPresetId = presetId.trim();
+    for (final st in controller.stations) {
+      if (st.id == cleanPresetId && st.defaultLyrics.trim().isNotEmpty) {
+        return st.defaultLyrics;
+      }
+    }
+  }
+  return '';
+}
+
 /// Immutable presentation snapshot consumed by Infinity FM canvas and controls.
 class InfinityFmViewState {
   const InfinityFmViewState({
@@ -40,10 +66,98 @@ class InfinityFmViewState {
     this.rollingSegmentCount = 0,
     this.isFavorited = false,
     this.savingFavorite = false,
+    this.segmentId = '',
+    this.prebufferedSegmentId,
+    this.resumeLyrics = '',
+    this.activeTrackLyrics,
   });
 
   /// Builds a lightweight view snapshot from [controller].
   factory InfinityFmViewState.fromController(MusicRadioController controller) {
+    String? activeTrackLyrics;
+    String resumeLyrics = '';
+
+    final playingFavId = controller.playingFavoriteId?.trim() ?? '';
+    final playingCachedId = controller.playingCachedId?.trim() ?? '';
+    final activeSource = controller.activeTrackSource;
+    final activeSegId = controller.segmentId.trim();
+    if (playingFavId.isNotEmpty) {
+      MusicFavorite? fav;
+      for (final item in controller.favorites) {
+        if (item.id == playingFavId) {
+          fav = item;
+          break;
+        }
+      }
+      if (fav != null) {
+        activeTrackLyrics = _resolveTrackLyrics(
+          controller: controller,
+          lyricId: fav.lyricId,
+          isVocal: fav.isVocal,
+          presetId: fav.presetId,
+        );
+      }
+    } else if (playingCachedId.isNotEmpty) {
+      MusicCachedTrack? cached;
+      for (final item in controller.recentTracks) {
+        if (item.id == playingCachedId) {
+          cached = item;
+          break;
+        }
+      }
+      if (cached != null) {
+        activeTrackLyrics = _resolveTrackLyrics(
+          controller: controller,
+          lyricId: cached.lyricId,
+          isVocal: cached.isVocal,
+          presetId: cached.presetId,
+        );
+      }
+    } else if (controller.state == MusicPlaybackState.idle &&
+        controller.resumeCandidate != null &&
+        !controller.waitingForLatePrebuffer) {
+      final rc = controller.resumeCandidate!;
+      resumeLyrics = _resolveTrackLyrics(
+        controller: controller,
+        lyricId: rc.lyricId,
+        isVocal: rc.isVocal,
+        presetId: rc.presetId,
+      );
+      activeTrackLyrics = resumeLyrics;
+    } else if (activeSource == 'favorite' && activeSegId.isNotEmpty) {
+      MusicFavorite? fav;
+      for (final item in controller.favorites) {
+        if (item.id == activeSegId) {
+          fav = item;
+          break;
+        }
+      }
+      if (fav != null) {
+        activeTrackLyrics = _resolveTrackLyrics(
+          controller: controller,
+          lyricId: fav.lyricId,
+          isVocal: fav.isVocal,
+          presetId: fav.presetId,
+        );
+      }
+    } else if (activeSource == 'cached' && activeSegId.isNotEmpty) {
+      MusicCachedTrack? cached;
+      for (final item in controller.recentTracks) {
+        if (item.id == activeSegId) {
+          cached = item;
+          break;
+        }
+      }
+      if (cached != null) {
+        activeTrackLyrics = _resolveTrackLyrics(
+          controller: controller,
+          lyricId: cached.lyricId,
+          isVocal: cached.isVocal,
+          presetId: cached.presetId,
+        );
+      }
+    }
+
     return InfinityFmViewState(
       station: controller.station,
       stations: controller.stations,
@@ -81,6 +195,10 @@ class InfinityFmViewState {
       rollingSegmentCount: controller.rollingSegmentCount,
       isFavorited: controller.isCurrentSegmentFavorited,
       savingFavorite: controller.savingFavorite,
+      segmentId: controller.segmentId,
+      prebufferedSegmentId: controller.prebufferedSegmentId,
+      resumeLyrics: resumeLyrics,
+      activeTrackLyrics: activeTrackLyrics,
     );
   }
 
@@ -120,4 +238,11 @@ class InfinityFmViewState {
   final int rollingSegmentCount;
   final bool isFavorited;
   final bool savingFavorite;
+  final String segmentId;
+  final String? prebufferedSegmentId;
+  final String resumeLyrics;
+  /// When non-null, overrides [tune.effectiveLyrics] for an active favorite,
+  /// playing cached track, or idle resume candidate (empty string means
+  /// explicitly instrumental).
+  final String? activeTrackLyrics;
 }

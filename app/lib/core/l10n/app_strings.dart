@@ -465,6 +465,8 @@ class AppStrings {
   String get settingsModelsSubtitle => _l10n.settingsModelsSubtitle;
   String get settingsBenchmarkTitle => _l10n.settingsBenchmarkTitle;
   String get settingsBenchmarkSubtitle => _l10n.settingsBenchmarkSubtitle;
+  String get settingsImportPosterTitle => _l10n.settingsImportPosterTitle;
+  String get settingsImportPosterSubtitle => _l10n.settingsImportPosterSubtitle;
   String get benchmarkTitle => _l10n.benchmarkTitle;
   String get benchmarkIdleHeading => _l10n.benchmarkIdleHeading;
   String get benchmarkRtfDefinition => _l10n.benchmarkRtfDefinition;

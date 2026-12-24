@@ -209,6 +209,7 @@ class BraunEtchedRow extends StatelessWidget {
     required this.palette,
     required this.title,
     this.subtitle,
+    this.leading,
     this.leadingDotColor,
     this.trailingText,
     this.isActiveState = false,
@@ -223,6 +224,7 @@ class BraunEtchedRow extends StatelessWidget {
   final MorandiPalette palette;
   final String title;
   final String? subtitle;
+  final Widget? leading;
   final Color? leadingDotColor;
   final String? trailingText;
   final bool isActiveState;
@@ -259,7 +261,10 @@ class BraunEtchedRow extends StatelessWidget {
                 : double.infinity;
             return Row(
               children: [
-                if (leadingDotColor != null) ...[
+                if (leading != null) ...[
+                  SizedBox(width: 22, child: Center(child: leading)),
+                  const SizedBox(width: 14),
+                ] else if (leadingDotColor != null) ...[
                   Container(
                     width: 8,
                     height: 8,

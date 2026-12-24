@@ -294,6 +294,7 @@ class MusicRadioController extends ChangeNotifier {
   int get prebufferStageTotal => _prebuffer.prebufferStageTotal;
   double get amplitude => _snap.amplitude;
   String get segmentId => _snap.segmentId;
+  String? get prebufferedSegmentId => _prebuffer.prebufferedSegmentId;
   int get currentSeed => _rolling.currentSeed;
   int get segmentsPlayed => _continuation.segmentsPlayed;
   int get listenedMs => _snap.listenedMs;
@@ -330,6 +331,9 @@ class MusicRadioController extends ChangeNotifier {
 
   /// True while a `musicStageLocalNext` disk read is still in flight on native.
   bool get stagedReplayLoading => _replay.loading;
+
+  /// Source kind of the currently playing turn (`fresh`/`favorite`/`cached`).
+  String get activeTrackSource => _replay.activeTrackSource;
 
   /// Source kind of the currently ready or staged Up Next slot (`fresh`/`favorite`/`cached`).
   String? get upNextSource =>

@@ -3378,6 +3378,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'ON AIR'**
   String get radioPosterOnAirBadge;
+
+  /// No description provided for @settingsImportPosterTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Import Radio Poster'**
+  String get settingsImportPosterTitle;
+
+  /// No description provided for @settingsImportPosterSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Decode recipe from photo library'**
+  String get settingsImportPosterSubtitle;
 }
 
 class _AppLocalizationsDelegate

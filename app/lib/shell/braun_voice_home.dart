@@ -166,7 +166,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     final station = _musicCtrl.station;
     _ctrl.recordUiAppearance(
       paletteKey: station.palette.key,
-      title: 'FM ${station.formattedFrequency} · ${station.displayName(s)}',
+      title: station.shortDisplayName(s),
       modality: ModelModality.music,
       modelLabel: safeModelDisplayLabel(_ctrl.engineStatus, s),
     );
@@ -359,11 +359,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       openBattery: _bridge.openHyperOsBatterySettings,
       openAutoStart: _bridge.openHyperOsAutoStartSettings,
       systemTtsEligible: _ctrl.capabilities.systemTtsEligible,
+      showImportPoster: _ctrl.capabilities.modality == ModelModality.music,
       engineStatus: _ctrl.engineStatus,
       languageController: _effectiveLanguageController,
       onSelectLanguage: _ctrl.selectAppLanguage,
     );
     if (!mounted || action == null) return null;
+    if (action == ReadingSettingsAction.importPoster) {
+      unawaited(_musicCoordinator.importPoster());
+      return null;
+    }
     if (action == ReadingSettingsAction.models) {
       await _openModelSelectionPage();
       return null;
@@ -420,6 +425,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         initProgress: _ctrl.initProgress,
         showLoadingHint: _ctrl.showLoadingHint,
         onSwitchModel: _openModelSelectionPage,
+        modelShortName: _ctrl.startupModelLabel,
       );
     }
     final capabilities = _ctrl.capabilities;
@@ -716,12 +722,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   ) {
     final s = AppStrings.of(context);
     final isBoot = workspace is TerminalBootWorkspace;
-    final initTerminal = TerminalBootWorkspace.isTerminalStage(
-      _ctrl.initProgress?.stage,
-    );
-    final showBootBadge = _ctrl.loading && _ctrl.showLoadingHint && !initTerminal;
     final modelLabel = isBoot
-        ? (showBootBadge ? _ctrl.startupModelLabel : null)
+        ? null
         : (_ctrl.engineStatus.ready
               ? safeModelDisplayLabel(_ctrl.engineStatus, s)
               : null);
@@ -731,20 +733,24 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       voice: _ctrl.currentVoice,
       titleOverride: header.titleOverride,
       modelLabel: modelLabel,
+      eyebrowSuffix: isBoot ? null : header.eyebrowSuffix,
       isMusic: header.isMusic,
       modalitySymbol: header.modalitySymbol,
       onSwitchModel: isBoot ? null : _openModelSelectionPage,
       htpActive: isBoot
           ? null
           : (_ctrl.engineStatus.ready ? _ctrl.engineStatus.htpActive : null),
-      showLoadingBadge: showBootBadge,
-      loadingBadgeLabel: isBoot ? s.engineCalibrationBadge : null,
+      showLoadingBadge: false,
+      loadingBadgeLabel: null,
       compact: compact,
       playing: header.playing,
       amplitude: header.amplitude,
       onSelect: header.onSelect,
       onCreate: header.onCreate,
       onShare: header.onShare,
+      onFavorite: header.onFavorite,
+      isFavorited: header.isFavorited,
+      savingFavorite: header.savingFavorite,
       onSettings: _openSettings,
     );
   }

@@ -64,9 +64,7 @@ class TtsReadingWorkspace extends TerminalWorkspace {
       playing: controller.phase == PreviewPhase.playing,
       amplitude: controller.amplitude,
       onSelect: capabilities.hasVoiceListAction ? onOpenVoiceSheet : null,
-      onCreate: capabilities.canCreateRole && controller.catalog != null
-          ? onCreateRole
-          : null,
+      onCreate: null,
     );
   }
 
@@ -156,6 +154,10 @@ class TtsReadingWorkspace extends TerminalWorkspace {
             lines: controller.passage.lines,
             activeLine: activeLine,
             ink: palette.ink,
+            palette: palette,
+            metaTitle: controller.passage.isCustom
+                ? null
+                : controller.passage.title,
             onSelect: onJumpToLine,
           ),
           Positioned(

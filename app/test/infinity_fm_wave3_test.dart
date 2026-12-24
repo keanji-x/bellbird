@@ -1481,16 +1481,10 @@ void main() {
         ),
       );
 
-      // Heart sits beside timecode, NOT inside bottom controls slot.
-      expect(find.byKey(const Key('music_favorite_btn')), findsOneWidget);
-      expect(
-        find.descendant(
-          of: find.byKey(const Key('music_controls_slot')),
-          matching: find.byKey(const Key('music_favorite_btn')),
-        ),
-        findsNothing,
-      );
-      expect(find.byKey(const Key('music_main_fm_dial')), findsOneWidget);
+      // Music favorite heart moved to VoiceHeader; neither heart nor old FM dial sits in canvas/controls.
+      expect(find.byKey(const Key('music_favorite_btn')), findsNothing);
+      expect(find.byKey(const Key('music_main_fm_dial')), findsNothing);
+      expect(find.byKey(const Key('music_crystal_progress_bar')), findsOneWidget);
       expect(find.byKey(const Key('music_resume_hint')), findsOneWidget);
 
       // Exact symmetric 5-key bottom deck with naked 48px primary button.

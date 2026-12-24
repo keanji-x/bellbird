@@ -545,5 +545,7 @@
   "radioPosterScanCaption": "OFFLINE NPU · ESCANEAR",
   "radioPosterScanStationCaption": "PUNCH MATRIX · RS-ECC",
   "radioPosterRollingBadge": "∞ ROLLING",
-  "radioPosterOnAirBadge": "ON AIR"
+  "radioPosterOnAirBadge": "ON AIR",
+  "settingsImportPosterTitle": "Importar póster de radio",
+  "settingsImportPosterSubtitle": "Decodificar desde tu galería"
 }
