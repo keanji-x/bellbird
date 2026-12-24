@@ -545,5 +545,7 @@
   "radioPosterScanCaption": "OFFLINE NPU · สแกนเพื่อเล่นซ้ำ",
   "radioPosterScanStationCaption": "PUNCH MATRIX · RS-ECC",
   "radioPosterRollingBadge": "∞ ROLLING",
-  "radioPosterOnAirBadge": "ON AIR"
+  "radioPosterOnAirBadge": "ON AIR",
+  "settingsImportPosterTitle": "นำเข้าโปสเตอร์วิทยุ",
+  "settingsImportPosterSubtitle": "ถอดรหัสสูตรจากคลังรูปภาพ"
 }

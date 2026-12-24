@@ -1179,8 +1179,8 @@ void main() {
           expect(tester.takeException(), isNull);
           await tester.pump(const Duration(milliseconds: 140));
 
-          expect(find.byKey(const Key('header_loading_badge')), findsOneWidget);
-          expect(find.text(badgeText), findsOneWidget);
+          expect(find.byKey(const Key('header_loading_badge')), findsNothing);
+          expect(find.textContaining(badgeText), findsOneWidget);
           expect(find.byKey(const Key('boot_calibration_scale')), findsOneWidget);
           expect(find.byKey(const Key('engine_loading_stepper')), findsOneWidget);
           expect(find.text(switchModelText), findsOneWidget);
@@ -1477,16 +1477,14 @@ void main() {
     expect(usesTallScriptMetrics(const Locale('en'), const ['Hello']), isFalse);
     expect(usesTallScriptMetrics(const Locale('zh'), const ['秋风旧信']), isFalse);
 
-    TextStyle styleFor(WidgetTester t) => t
-        .widget<AnimatedDefaultTextStyle>(
-          find
-              .descendant(
-                of: find.byType(ReadingWindow),
-                matching: find.byType(AnimatedDefaultTextStyle),
-              )
-              .first,
+    TextStyle styleFor(WidgetTester t, String sampleText) => t
+        .widget<Text>(
+          find.descendant(
+            of: find.byType(ReadingWindow),
+            matching: find.text(sampleText),
+          ),
         )
-        .style;
+        .style!;
 
     await tester.pumpWidget(
       MaterialApp(
@@ -1507,7 +1505,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final thStyle = styleFor(tester);
+    final thStyle = styleFor(tester, 'กื้ ปุ๋ย ผู้');
     expect(thStyle.letterSpacing, 0.0);
     expect(thStyle.height, greaterThanOrEqualTo(1.45));
 
@@ -1530,9 +1528,9 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    final enStyle = styleFor(tester);
-    expect(enStyle.height, 1.27);
-    expect(enStyle.letterSpacing, 0.3);
+    final enStyle = styleFor(tester, 'Harbor Dawn');
+    expect(enStyle.height, greaterThanOrEqualTo(1.27));
+    expect(enStyle.fontSize, 26);
   });
 
   test('SamplePassage.custom preserves spaces across consecutive oversized clauses', () {

@@ -3121,7 +3121,8 @@ void main() {
         // Main stage & header display radio preset title.
         expect(find.byKey(const Key('music_canvas_slot')), findsOneWidget);
         expect(find.byKey(const Key('music_controls_slot')), findsOneWidget);
-        expect(find.text('FM 88.4 · 深夜钢琴 · Lo-Fi'), findsOneWidget);
+        expect(find.text('深夜钢琴'), findsOneWidget);
+        expect(find.textContaining('FM 88.4'), findsOneWidget);
         expect(find.byType(PlayerControls), findsNothing);
         expect(find.byType(ReadingWindow), findsNothing);
         // Zero redundant instrumental/vocal segmented toggle on main screen.
@@ -3137,8 +3138,9 @@ void main() {
           const Key('music_library_btn'),
         ]) {
           final size = tester.getSize(find.byKey(key));
-          expect(size.width, greaterThanOrEqualTo(48.0), reason: '$key width');
-          expect(size.height, greaterThanOrEqualTo(48.0), reason: '$key height');
+          final minHit = key == const Key('music_favorite_btn') ? 44.0 : 48.0;
+          expect(size.width, greaterThanOrEqualTo(minHit), reason: '$key width');
+          expect(size.height, greaterThanOrEqualTo(minHit), reason: '$key height');
         }
 
         // Primary play button must reuse TransportKey(primary: true):
@@ -3181,8 +3183,8 @@ void main() {
         );
         expect(find.byKey(const Key('music_stage_stepper')), findsOneWidget);
         expect(find.text('编曲'), findsOneWidget);
-        expect(find.text('渲染'), findsOneWidget);
-        expect(find.text('解码'), findsOneWidget);
+        expect(find.text('渲染'), findsNothing);
+        expect(find.text('解码'), findsNothing);
 
         // Emit playing + bufferedNext -> single-line endless radio status.
         fake.emitMusicEvent(

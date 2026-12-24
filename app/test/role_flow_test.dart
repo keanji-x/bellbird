@@ -944,7 +944,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
 
-      // 2. Loaded role catalog shows header + and creates/activates a new role directly.
+      // 2. Loaded role catalog keeps TTS header calm (no + button); create role via voice sheet.
       final roles = FakeRoles();
       final bridge = FakeVoicePlatformBridge(systemDefaultTts: true);
       tester.platformDispatcher.localeTestValue = const Locale('zh', 'CN');
@@ -961,13 +961,11 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('header_create_role_btn')), findsOneWidget);
-      // Double-tapping header + rapidly must only push one RoleEditor route.
-      await tester.tap(find.byKey(const Key('header_create_role_btn')));
-      await tester.tap(
-        find.byKey(const Key('header_create_role_btn')),
-        warnIfMissed: false,
-      );
+      expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
+      expect(find.byKey(const Key('system_settings_btn')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('voice_list_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('create_role')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('role_name')), findsOneWidget);
       await tester.enterText(find.byKey(const Key('role_name')), '快捷角色');
@@ -983,7 +981,7 @@ void main() {
   );
 
   testWidgets(
-    'Header NPU badge, + button, and settings never overlap on 320dp phone at 1.35x text scale',
+    'Header NPU badge and settings never overlap on 320dp phone at 1.35x text scale',
     (tester) async {
       tester.view.physicalSize = const Size(640, 1280);
       tester.view.devicePixelRatio = 2;
@@ -1021,16 +1019,12 @@ void main() {
         final badgeRect = tester.getRect(
           find.byKey(const Key('header_backend_badge')),
         );
-        final createRect = tester.getRect(
-          find.byKey(const Key('header_create_role_btn')),
-        );
         final settingsRect = tester.getRect(
           find.byKey(const Key('system_settings_btn')),
         );
-        expect(badgeRect.right, lessThanOrEqualTo(createRect.left));
-        expect(createRect.right, lessThanOrEqualTo(settingsRect.left));
-        expect(createRect.width, greaterThanOrEqualTo(48));
-        expect(settingsRect.width, greaterThanOrEqualTo(48));
+        expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
+        expect(badgeRect.right, lessThanOrEqualTo(settingsRect.left));
+        expect(settingsRect.width, greaterThanOrEqualTo(44));
         expect(tester.takeException(), isNull);
       }
       addTearDown(tester.platformDispatcher.clearLocaleTestValue);

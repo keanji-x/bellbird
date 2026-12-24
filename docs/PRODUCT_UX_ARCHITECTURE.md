@@ -77,7 +77,7 @@ flowchart LR
 | **F1.1** | 芯片准入分流 | 启动即探测（`soc_registry.toml` 单一真源生成 Kotlin/Dart 表） | L1 全屏引导 | 阻止不支持芯片白耗流量 | **已落地** |
 | **F1.2** | 模型获取与导入 | 在线镜像 / 本地单文件 SAF / ZIP64（支持 >4 GiB `.bbpack`，跳过回收站/隐藏 SAF 文档） | L1 / L3 页面 | 一条龙单飞安装管线（`ModelStoreController`） | **已落地** |
 | **F1.3** | 三段式安装进度 | 在线下载或本地 SAF 导入 | L1 / L3 页脚 | 消除 100% 假卡死焦虑（下载/导入 → 解压校验 → 装载） | **已落地**（#108 / #165 / #168） |
-| **F1.4** | 冷启动校准唤醒 | 机内已有模型 | L1 主舞台 | `TerminalBootWorkspace` + `BraunCalibrationScale`（280ms 防闪烁、`UiAppearance`/`sourceKey` 模态直达，消除冷启闪 TTS 朗读窗） | **已落地**（Wave 1 / #236） |
+| **F1.4** | 冷启动校准唤醒 | 机内已有模型 | L1 主舞台 | `TerminalBootWorkspace` + `BraunLinearScale`（280ms 防闪烁、`UiAppearance`/`sourceKey` 模态直达，消除冷启闪 TTS 朗读窗） | **已落地**（Wave 1 / #236） |
 | **F2.1** | 朗读窗与游标 | `modality == tts` | L1 主舞台中心 | 绝对主角（60%+ 视觉权重） | **已落地** |
 | **F2.2** | 试听文本抽屉 | `modality == tts` | L2 抽屉 | v4 无卡片 0.8px 细线输入区与范文列表 + 1.5px 几何对勾 | **已落地**（Wave A） |
 | **F2.3** | 音色切换与进程内热切 | `modality == tts` | L1 顶栏 + 底栏 + L2 抽屉 | 支持跨采样率进程内热重载切换（保留必要时的重启兜底路径）；单只读音色（`!hasVoiceListAction`）右下角改「模型/音色信息」抽屉；v4 细线音色行 + 左侧激活条 | **已落地**（#110 / Wave A） |
@@ -117,7 +117,7 @@ flowchart LR
   - **0–280ms**（热启动或极快返回）：`TerminalBootWorkspace` 受 280ms 防闪烁门控抑制（`showLoadingHint == false`），保持安静背景不弹多余文字。
   - **>280ms**（冷启动加载，或热切换返回首页后状态刷新耗时 >280ms）：
     - 基于持久化原子 `UiAppearance`（`modality` / `sourceKey` / 调色板）直达对应模态的冷启动校准舞台，**彻底消除冷启时先闪 TTS 朗读窗再跳音乐的视觉割裂**。
-    - 中央呈现致敬 **Braun RT 20 的线性校准刻度表（`BraunCalibrationScale`）** 与对称模态图标，实时播报初始化阶段（扫包 → 验签缓存 → 装载 NPU），**冷启动校准阶段不渲染播放键**（`showControls == false`）。
+    - 中央呈现致敬 **Braun RT 20 的线性校准刻度表（`BraunLinearScale`）** 与对称模态图标，实时播报初始化阶段（扫包 → 验签缓存 → 装载 NPU），**冷启动校准阶段不渲染播放键**（`showControls == false`）。
     - 顶栏眉标同步呈现柔和胶囊 `校准中`（`engineCalibrationBadge`，就绪后原地平滑切换为单闪电 `⚡` 或 CPU 芯片图标），底部提供 `切换模型 ›` 兜底入口。
 
 ### 第四幕：语音主舞台（TTS 就绪态 — VoxCPM2 / Ming 3.0）
@@ -250,7 +250,7 @@ app/lib/
 │   ├── capabilities/             # ModelCapabilities + TerminalWorkspace 四插槽接口
 │   ├── platform/                 # 按域拆分 Bridge（engine / model_store / tts / music / diagnostics）
 │   │   └── models/               # 纯平台传输 DTO（diagnostic_snapshot / model_benchmark / model_guide_info / soc_arches_gen / reading_setup / music_playback_state / music_platform_models）
-│   ├── design/                   # Braun/Morandi 视觉原语（braun_calibration_scale / braun_play_button / braun_speaker_grille / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
+│   ├── design/                   # Braun/Morandi 视觉原语（braun_linear_scale / braun_play_button / braun_speaker_grille / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
 │   └── l10n/                     # 多语种文案（en / zh / es / th）
 ├── shell/                        # Braun 四段式薄外壳（禁止直接 import 二级抽屉/编解码器）
 │   ├── braun_voice_home.dart     # 主壳（通过 Coordinator 编排弹窗，经 onOpenBenchmark 注入跑分导航）

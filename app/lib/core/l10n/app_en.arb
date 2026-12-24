@@ -826,5 +826,7 @@
   "radioPosterScanCaption": "OFFLINE NPU · SCAN TO REPLAY",
   "radioPosterScanStationCaption": "PUNCH MATRIX · RS-ECC",
   "radioPosterRollingBadge": "∞ ROLLING",
-  "radioPosterOnAirBadge": "ON AIR"
+  "radioPosterOnAirBadge": "ON AIR",
+  "settingsImportPosterTitle": "Import Radio Poster",
+  "settingsImportPosterSubtitle": "Decode recipe from photo library"
 }

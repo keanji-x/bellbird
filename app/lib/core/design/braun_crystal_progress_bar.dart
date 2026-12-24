@@ -20,7 +20,11 @@ class BraunCrystalProgressBar extends StatefulWidget {
     this.onSeekStart,
     this.onSeekChanged,
     this.onSeekEnd,
+    this.onSeekCancel,
+    this.seekSessionKey,
     this.semanticLabel,
+    this.currentLabelKey,
+    this.endLabelKey,
   });
 
   final MorandiPalette palette;
@@ -31,7 +35,14 @@ class BraunCrystalProgressBar extends StatefulWidget {
   final ValueChanged<double>? onSeekStart;
   final ValueChanged<double>? onSeekChanged;
   final ValueChanged<double>? onSeekEnd;
+  final VoidCallback? onSeekCancel;
+  /// When this changes (e.g. seamless track transition A → B), the inner
+  /// gesture recognizers are disposed and recreated so in-flight taps or drags
+  /// from the previous track can never leak a seek onto the new track.
+  final Object? seekSessionKey;
   final String? semanticLabel;
+  final Key? currentLabelKey;
+  final Key? endLabelKey;
 
   @override
   State<BraunCrystalProgressBar> createState() =>
@@ -46,6 +57,25 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
   int? _activePointer;
   bool _isDragging = false;
   bool _pointerCancelled = false;
+  bool _cancelNotified = false;
+
+  @override
+  void didUpdateWidget(BraunCrystalProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.seekSessionKey != widget.seekSessionKey) {
+      _lastDragProgress = null;
+      _activePointer = null;
+      _isDragging = false;
+      _pointerCancelled = false;
+      _cancelNotified = false;
+    }
+  }
+
+  void _notifyCancelOnce() {
+    if (_cancelNotified) return;
+    _cancelNotified = true;
+    widget.onSeekCancel?.call();
+  }
 
   double _normalize(double raw) => raw.isFinite ? raw.clamp(0.0, 1.0) : 0.0;
 
@@ -100,16 +130,24 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
                   ? constraints.maxWidth
                   : 0.0;
               return Listener(
+                key: widget.seekSessionKey != null
+                    ? ValueKey(widget.seekSessionKey)
+                    : null,
                 onPointerDown: (event) {
                   if (!_isDragging) {
                     _activePointer = event.pointer;
                     _pointerCancelled = false;
+                    _cancelNotified = false;
                   }
                 },
                 onPointerCancel: (event) {
                   if (event.pointer == _activePointer) {
+                    final hadDrag = _isDragging || _lastDragProgress != null;
                     _pointerCancelled = true;
                     _lastDragProgress = null;
+                    if (hadDrag) {
+                      _notifyCancelOnce();
+                    }
                   }
                 },
                 child: GestureDetector(
@@ -120,6 +158,7 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
                     _isDragging = false;
                     _activePointer = null;
                     _pointerCancelled = false;
+                    _cancelNotified = false;
                     if (cancelled) return;
                     final next = _dxToProgress(details.localPosition.dx, width);
                     widget.onSeekStart?.call(next);
@@ -129,6 +168,7 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
                   onHorizontalDragStart: (details) {
                     if (_pointerCancelled) return;
                     _isDragging = true;
+                    _cancelNotified = false;
                     final next = _dxToProgress(details.localPosition.dx, width);
                     _lastDragProgress = next;
                     widget.onSeekStart?.call(next);
@@ -149,13 +189,21 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
                     _pointerCancelled = false;
                     if (!cancelled) {
                       widget.onSeekEnd?.call(finalProgress);
+                    } else {
+                      _notifyCancelOnce();
                     }
+                    _cancelNotified = false;
                   },
                   onHorizontalDragCancel: () {
+                    final hadDrag = _isDragging || _lastDragProgress != null;
                     _lastDragProgress = null;
                     _isDragging = false;
                     _activePointer = null;
                     _pointerCancelled = false;
+                    if (hadDrag) {
+                      _notifyCancelOnce();
+                    }
+                    _cancelNotified = false;
                   },
                   child: dialPaint,
                 ),
@@ -177,6 +225,7 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
               Expanded(
                 child: Text(
                   widget.currentLabel,
+                  key: widget.currentLabelKey,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: timeStyle,
@@ -186,6 +235,7 @@ class _BraunCrystalProgressBarState extends State<BraunCrystalProgressBar> {
               Expanded(
                 child: Text(
                   widget.endLabel,
+                  key: widget.endLabelKey,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   textAlign: TextAlign.end,

@@ -1812,4 +1812,10 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';
+
+  @override
+  String get settingsImportPosterTitle => 'นำเข้าโปสเตอร์วิทยุ';
+
+  @override
+  String get settingsImportPosterSubtitle => 'ถอดรหัสสูตรจากคลังรูปภาพ';
 }

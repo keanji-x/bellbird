@@ -545,5 +545,7 @@
   "radioPosterScanCaption": "识图还原同款",
   "radioPosterScanStationCaption": "PUNCH MATRIX · RS-ECC",
   "radioPosterRollingBadge": "∞ ROLLING",
-  "radioPosterOnAirBadge": "ON AIR"
+  "radioPosterOnAirBadge": "ON AIR",
+  "settingsImportPosterTitle": "导入收音机海报",
+  "settingsImportPosterSubtitle": "从系统相册识图还原"
 }

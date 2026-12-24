@@ -571,7 +571,7 @@ void main() {
 
         expect(find.byKey(const Key('prev_voice_btn')), findsNothing);
         expect(find.byKey(const Key('next_voice_btn')), findsNothing);
-        expect(find.byKey(const Key('header_create_role_btn')), findsOneWidget);
+        expect(find.byKey(const Key('header_create_role_btn')), findsNothing);
         expect(find.byKey(const Key('voice_title_picker_trigger')), findsOneWidget);
         expect(find.byKey(const Key('voice_list_btn')), findsOneWidget);
         expect(find.byKey(const Key('model_info_btn')), findsNothing);
@@ -978,7 +978,7 @@ void main() {
 
         // Before remote catalog fetch, falls back to validated packId.
         expect(safeModelDisplayLabel(status, AppStrings.en), 'ace-step-turbo-v79');
-        expect(find.text('ace-step-turbo-v79'), findsOneWidget);
+        expect(find.textContaining('ace-step-turbo-v79'), findsOneWidget);
 
         // Open ModelSelectionPage so it fetches & updates ModelCatalog.active.
         await tester.tap(find.byKey(const Key('header_model_switcher_btn')));
@@ -993,7 +993,7 @@ void main() {
         expect(
           find.descendant(
             of: find.byType(VoiceHeader),
-            matching: find.text('ACE-Step Flash Music 2.0B'),
+            matching: find.textContaining('ACE-Step Flash Music 2.0B'),
           ),
           findsOneWidget,
         );

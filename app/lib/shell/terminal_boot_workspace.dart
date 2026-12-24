@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/capabilities/model_capabilities.dart';
 import '../core/capabilities/terminal_workspace.dart';
-import '../core/design/braun_calibration_scale.dart';
+import '../core/design/braun_linear_scale.dart';
 import '../core/design/morandi_palettes.dart';
 import '../core/design/player_symbol.dart';
 import '../core/l10n/app_strings.dart';
@@ -10,9 +10,11 @@ import '../core/platform/engine_bridge_api.dart';
 
 /// Modality-neutral cold-boot calibration workspace implementing [TerminalWorkspace].
 ///
-/// Quiet backdrop for 0–280 ms ([showLoadingHint] == false), then fades in the
-/// symmetric modality icon, [BraunCalibrationScale], live stage caption, and
-/// `Switch model ›` footer action. Never renders stale voice/channel titles.
+/// Quiet backdrop for 0–280 ms ([showLoadingHint] == false), then reveals the
+/// centered Rev 5 sculptural boot axis: modality icon, model short name,
+/// tabular calibration readout, unified [BraunLinearScale] (`01 / 02 / 03`),
+/// live stage caption, and un-underlined `Switch model ›` footer link.
+/// Never renders stale voice/channel titles, header eyebrow badges, or play keys.
 class TerminalBootWorkspace extends TerminalWorkspace {
   const TerminalBootWorkspace({
     required this.knownModality,
@@ -22,6 +24,7 @@ class TerminalBootWorkspace extends TerminalWorkspace {
     required this.initProgress,
     required this.showLoadingHint,
     required this.onSwitchModel,
+    this.modelShortName,
   });
 
   final ModelModality? knownModality;
@@ -33,6 +36,7 @@ class TerminalBootWorkspace extends TerminalWorkspace {
   final EngineInitProgress? initProgress;
   final bool showLoadingHint;
   final VoidCallback onSwitchModel;
+  final String? modelShortName;
 
   static double progressForStage(EngineInitStage? stage) => switch (stage) {
     EngineInitStage.verifying => 0.34,
@@ -44,6 +48,9 @@ class TerminalBootWorkspace extends TerminalWorkspace {
     EngineInitStage.deferred => 0.0,
     _ => 0.14,
   };
+
+  static int activeAnchorIndexForProgress(double value) =>
+      value >= 0.90 ? 2 : (value >= 0.45 ? 1 : 0);
 
   static PlayerSymbol symbolForModality(ModelModality? modality) =>
       switch (modality) {
@@ -105,6 +112,8 @@ class TerminalBootWorkspace extends TerminalWorkspace {
   Widget buildCanvas(BuildContext context, MorandiPalette palette) {
     final s = AppStrings.of(context);
     final isCompiling = initProgress?.stage == EngineInitStage.compilingNpu;
+    final progress = progressForStage(initProgress?.stage).clamp(0.0, 1.0);
+    final shortName = (modelShortName ?? initProgress?.modelName ?? '').trim();
     final iconKey = switch (knownModality) {
       ModelModality.tts => 'boot_modality_icon_tts',
       ModelModality.music => 'boot_modality_icon_music',
@@ -136,21 +145,62 @@ class TerminalBootWorkspace extends TerminalWorkspace {
                     PlayerIcon(
                       symbolForModality(knownModality),
                       key: Key(iconKey),
-                      size: 36,
-                      color: palette.ink.withValues(alpha: 0.88),
+                      size: compact ? 38 : 44,
+                      color: palette.ink.withValues(alpha: 0.90),
                     ),
-                    SizedBox(height: compact ? 22 : 34),
-                    BraunCalibrationScale(
-                      key: const Key('boot_calibration_scale'),
-                      palette: palette,
-                      targetProgress: progressForStage(initProgress?.stage),
-                      eyebrowLabel: s.engineCalibrationBadge,
-                      stageLabels: [
-                        '01 ${s.engineStepVerify}',
-                        '02 ${s.engineStepLoad}',
-                        '03 ${s.engineStepReady}',
-                      ],
-                      compact: compact,
+                    if (shortName.isNotEmpty) ...[
+                      SizedBox(height: compact ? 12 : 16),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 320),
+                        child: Text(
+                          shortName,
+                          key: const Key('boot_model_short_name'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: compact ? 17 : 19,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.2,
+                            color: palette.ink,
+                          ),
+                        ),
+                      ),
+                    ],
+                    SizedBox(height: compact ? 8 : 10),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      child: Text(
+                        '${s.engineCalibrationBadge} · ${(progress * 100).round()}%',
+                        key: const Key('boot_calibration_readout'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 1.0,
+                          color: palette.inkSecondary.withValues(alpha: 0.88),
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    SizedBox(height: compact ? 16 : 22),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 320),
+                      child: BraunLinearScale(
+                        key: const Key('boot_calibration_scale'),
+                        palette: palette,
+                        value: progress,
+                        divisions: 40,
+                        labels: [
+                          '01 ${s.engineStepVerify}',
+                          '02 ${s.engineStepLoad}',
+                          '03 ${s.engineStepReady}',
+                        ],
+                        activeLabelIndex: activeAnchorIndexForProgress(progress),
+                        height: compact ? 36.0 : 40.0,
+                      ),
                     ),
                     SizedBox(height: compact ? 16 : 22),
                     ConstrainedBox(
@@ -214,26 +264,14 @@ class TerminalBootWorkspace extends TerminalWorkspace {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        border: Border(
-                          bottom: BorderSide(
-                            color: palette.ink.withValues(alpha: 0.24),
-                            width: 0.8,
-                          ),
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 2),
-                        child: Text(
-                          AppStrings.of(context).bootSwitchModelAction,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w400,
-                            letterSpacing: 0.3,
-                            color: palette.inkSecondary.withValues(alpha: 0.90),
-                          ),
-                        ),
+                    Text(
+                      AppStrings.of(context).bootSwitchModelAction,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0.25,
+                        color: palette.inkSecondary.withValues(alpha: 0.90),
+                        decoration: TextDecoration.none,
                       ),
                     ),
                     const SizedBox(width: 2),

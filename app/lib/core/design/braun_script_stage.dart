@@ -6,7 +6,8 @@ import 'morandi_palettes.dart';
 /// reading (`07`) and Infinity FM lyrics (`16`).
 ///
 /// Pure `StatelessWidget` with zero animations. Handles empty copy, missing
-/// context lines, and long multi-line Chinese paragraphs without overflow.
+/// context lines, tall-script line metrics, and long multi-line paragraphs
+/// without overflow.
 class BraunScriptStage extends StatelessWidget {
   const BraunScriptStage({
     super.key,
@@ -14,9 +15,17 @@ class BraunScriptStage extends StatelessWidget {
     this.metaLabel,
     this.metaAtTop = false,
     this.prevLine,
+    this.prevLines,
     this.heroLines = const [],
     this.nextLines = const [],
+    this.lineHeight,
+    this.letterSpacing,
     this.onTap,
+    this.onTapPrev,
+    this.onTapPrevIndex,
+    this.onTapHero,
+    this.onTapNext,
+    this.activeHeroKey,
     this.scrollController,
     this.padding = const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
   });
@@ -25,9 +34,17 @@ class BraunScriptStage extends StatelessWidget {
   final String? metaLabel;
   final bool metaAtTop;
   final String? prevLine;
+  final List<String>? prevLines;
   final List<String> heroLines;
   final List<String> nextLines;
+  final double? lineHeight;
+  final double? letterSpacing;
   final VoidCallback? onTap;
+  final VoidCallback? onTapPrev;
+  final ValueChanged<int>? onTapPrevIndex;
+  final ValueChanged<int>? onTapHero;
+  final ValueChanged<int>? onTapNext;
+  final GlobalKey? activeHeroKey;
   final ScrollController? scrollController;
   final EdgeInsetsGeometry padding;
 
@@ -54,6 +71,7 @@ class BraunScriptStage extends StatelessWidget {
               fontSize: 12,
               fontWeight: FontWeight.w500,
               letterSpacing: 0.3,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
         ),
@@ -61,52 +79,86 @@ class BraunScriptStage extends StatelessWidget {
     );
   }
 
+  Widget _maybeTappable(Widget child, VoidCallback? callback) {
+    if (callback == null) return child;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: callback,
+      child: child,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final hasMeta = metaLabel != null && metaLabel!.isNotEmpty;
-    final hasPrev = prevLine != null && prevLine!.isNotEmpty;
+    final effectivePrevLines = prevLines ??
+        ((prevLine != null && prevLine!.isNotEmpty)
+            ? [prevLine!]
+            : const <String>[]);
+    final heroPrimaryHeight = lineHeight ?? 1.36;
+    final heroSecondaryHeight = lineHeight ?? 1.38;
+    final contextHeight = lineHeight ?? 1.48;
+    final heroPrimarySpacing = letterSpacing ?? -0.3;
+    final heroSecondarySpacing = letterSpacing ?? -0.15;
 
     final children = <Widget>[
       if (hasMeta && metaAtTop) ...[
         _buildMeta(),
         const SizedBox(height: 14),
       ],
-      if (hasPrev) ...[
-        Text(
-          prevLine!,
-          style: TextStyle(
-            color: palette.ink.withValues(alpha: 0.78),
-            fontSize: 14.5,
-            fontWeight: FontWeight.w400,
-            height: 1.48,
+      for (var i = 0; i < effectivePrevLines.length; i++) ...[
+        if (i > 0) const SizedBox(height: 8),
+        _maybeTappable(
+          Text(
+            effectivePrevLines[i],
+            style: TextStyle(
+              color: palette.ink.withValues(
+                alpha: i == effectivePrevLines.length - 1 ? 0.78 : 0.72,
+              ),
+              fontSize: 14.5,
+              fontWeight: FontWeight.w400,
+              height: contextHeight,
+              letterSpacing: letterSpacing,
+            ),
           ),
+          onTapPrevIndex != null
+              ? () => onTapPrevIndex!(i)
+              : (i == effectivePrevLines.length - 1 ? onTapPrev : null),
         ),
-        const SizedBox(height: 12),
       ],
+      if (effectivePrevLines.isNotEmpty) const SizedBox(height: 12),
       for (var i = 0; i < heroLines.length; i++) ...[
         if (i > 0) const SizedBox(height: 6),
-        Text(
-          heroLines[i],
-          style: TextStyle(
-            color: i == 0 ? palette.ink : palette.ink.withValues(alpha: 0.88),
-            fontSize: i == 0 ? 26 : 22,
-            fontWeight: i == 0 ? FontWeight.w700 : FontWeight.w600,
-            height: i == 0 ? 1.36 : 1.38,
-            letterSpacing: i == 0 ? -0.3 : -0.15,
+        _maybeTappable(
+          Text(
+            heroLines[i],
+            key: i == 0 ? activeHeroKey : null,
+            style: TextStyle(
+              color: i == 0 ? palette.ink : palette.ink.withValues(alpha: 0.88),
+              fontSize: i == 0 ? 26 : 22,
+              fontWeight: i == 0 ? FontWeight.w700 : FontWeight.w600,
+              height: i == 0 ? heroPrimaryHeight : heroSecondaryHeight,
+              letterSpacing: i == 0 ? heroPrimarySpacing : heroSecondarySpacing,
+            ),
           ),
+          onTapHero == null ? null : () => onTapHero!(i),
         ),
       ],
       if (nextLines.isNotEmpty) const SizedBox(height: 14),
       for (var i = 0; i < nextLines.length; i++) ...[
         if (i > 0) const SizedBox(height: 8),
-        Text(
-          nextLines[i],
-          style: TextStyle(
-            color: palette.ink.withValues(alpha: i == 0 ? 0.76 : 0.72),
-            fontSize: i == 0 ? 14.5 : 13.5,
-            fontWeight: FontWeight.w400,
-            height: 1.48,
+        _maybeTappable(
+          Text(
+            nextLines[i],
+            style: TextStyle(
+              color: palette.ink.withValues(alpha: i == 0 ? 0.76 : 0.72),
+              fontSize: i == 0 ? 14.5 : 13.5,
+              fontWeight: FontWeight.w400,
+              height: contextHeight,
+              letterSpacing: letterSpacing,
+            ),
           ),
+          onTapNext == null ? null : () => onTapNext!(i),
         ),
       ],
       if (hasMeta && !metaAtTop) ...[

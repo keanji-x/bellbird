@@ -45,13 +45,17 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     final s = AppStrings.of(context);
     final station = viewState.station;
     return TerminalWorkspaceHeaderConfig(
-      titleOverride: 'FM ${station.formattedFrequency} · ${station.displayName(s)}',
+      titleOverride: station.shortDisplayName(s),
+      eyebrowSuffix: 'FM ${station.formattedFrequency}',
       isMusic: true,
       playing: controller.isPlaying,
       amplitude: viewState.amplitude,
       onSelect: onOpenBandDirectory,
       onCreate: null,
       onShare: onSharePoster,
+      onFavorite: onSaveFavorite,
+      isFavorited: viewState.isFavorited,
+      savingFavorite: viewState.savingFavorite,
     );
   }
 

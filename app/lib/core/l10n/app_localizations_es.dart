@@ -1829,4 +1829,10 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';
+
+  @override
+  String get settingsImportPosterTitle => 'Importar póster de radio';
+
+  @override
+  String get settingsImportPosterSubtitle => 'Decodificar desde tu galería';
 }

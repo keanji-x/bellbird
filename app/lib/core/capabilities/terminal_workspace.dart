@@ -8,6 +8,7 @@ import 'model_capabilities.dart';
 class TerminalWorkspaceHeaderConfig {
   const TerminalWorkspaceHeaderConfig({
     this.titleOverride,
+    this.eyebrowSuffix,
     this.isMusic = false,
     this.modalitySymbol,
     required this.playing,
@@ -15,9 +16,13 @@ class TerminalWorkspaceHeaderConfig {
     this.onSelect,
     this.onCreate,
     this.onShare,
+    this.onFavorite,
+    this.isFavorited = false,
+    this.savingFavorite = false,
   });
 
   final String? titleOverride;
+  final String? eyebrowSuffix;
   final bool isMusic;
   final PlayerSymbol? modalitySymbol;
   final bool playing;
@@ -25,6 +30,9 @@ class TerminalWorkspaceHeaderConfig {
   final VoidCallback? onSelect;
   final VoidCallback? onCreate;
   final VoidCallback? onShare;
+  final VoidCallback? onFavorite;
+  final bool isFavorited;
+  final bool savingFavorite;
 }
 
 /// 4-slot shell contract rendered by `BraunVoiceHome`:
