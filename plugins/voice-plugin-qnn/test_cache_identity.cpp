@@ -2760,6 +2760,47 @@ int main() {
         assert(voice_qnn::try_commit_kv_pair_append_step(
             &valid_len, 10u, 3u, finite_kv.data(), finite_kv.data(), finite_kv.size()));
         assert(valid_len == 13u);
+
+        // kv_pair_valid_rows_f16_finite:
+        // (a) NaN/Inf ONLY in unused padding row [m..run_seq) across all heads MUST PASS.
+        const size_t heads_total = 5u * 2u;
+        const size_t run_seq = 4u;
+        const size_t valid_rows = 3u;
+        const size_t head_dim = 256u;
+        const size_t head_stride = run_seq * head_dim;
+        std::vector<uint16_t> padded_kv(heads_total * head_stride, 0x3C00u);
+        for (size_t lh = 0u; lh < heads_total; ++lh) {
+            for (size_t d = 0u; d < head_dim; ++d) {
+                const uint16_t bad = ((lh + d) & 1u) ? 0x7E00u : 0x7C00u; // NaN / +Inf
+                padded_kv[lh * head_stride + valid_rows * head_dim + d] = bad;
+            }
+        }
+        assert(voice_qnn::kv_pair_valid_rows_f16_finite(
+            padded_kv.data(), heads_total, run_seq, valid_rows, head_dim));
+        // Full-row validation (valid_rows == run_seq) MUST reject the non-finite row.
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            padded_kv.data(), heads_total, run_seq, run_seq, head_dim));
+
+        // (b) NaN/Inf in a valid row [0..m) of a later head (lh > 0) MUST FAIL.
+        std::vector<uint16_t> bad_later_head = padded_kv;
+        bad_later_head[7u * head_stride + 2u * head_dim + 19u] = 0xFC00u; // -Inf in lh=7, row=2
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            bad_later_head.data(), heads_total, run_seq, valid_rows, head_dim));
+        std::vector<uint16_t> bad_nan_later_head = padded_kv;
+        bad_nan_later_head[1u * head_stride + 0u * head_dim + 0u] = 0x7E01u; // NaN in lh=1, row=0
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            bad_nan_later_head.data(), heads_total, run_seq, valid_rows, head_dim));
+
+        // Fail-closed on valid_rows > run_seq, null buffer with non-zero elems, and size_t overflow.
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            padded_kv.data(), heads_total, run_seq, run_seq + 1u, head_dim));
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            nullptr, heads_total, run_seq, valid_rows, head_dim));
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            padded_kv.data(), 2u, std::numeric_limits<size_t>::max(), 1u, 2u));
+        assert(!voice_qnn::kv_pair_valid_rows_f16_finite(
+            padded_kv.data(), std::numeric_limits<size_t>::max(), 4u, 1u, 256u));
+        assert(voice_qnn::kv_pair_valid_rows_f16_finite(nullptr, heads_total, run_seq, 0u, head_dim));
     }
 
     // Cleanup temp files

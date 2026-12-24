@@ -367,9 +367,11 @@ int32_t run_kv_pair_stateful(
                                kInNames, in_vals.data(), 2, kOutNames, out_vals.data(), 2);
             timer.record_run_role(2u, params->perf_hint, used_ovr, run_t0, SteadyClock::now());
             entry.last_perf = static_cast<uint8_t>(params->perf_hint);
-            if (!voice_qnn::try_commit_kv_pair_append_step(
-                    &slot.valid_len, pos, static_cast<uint32_t>(m),
-                    bank.k_new_buf.data(), bank.v_new_buf.data(), kv_new_elems)) {
+            const size_t rows = a.layers * a.kv_heads;
+            if (!voice_qnn::kv_pair_valid_rows_f16_finite(
+                    bank.k_new_buf.data(), rows, run_seq, m, a.head_dim) ||
+                !voice_qnn::kv_pair_valid_rows_f16_finite(
+                    bank.v_new_buf.data(), rows, run_seq, m, a.head_dim)) {
                 return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "non-finite kv_pair append k_new/v_new");
             }
             if (pos == 0u) {
@@ -380,13 +382,13 @@ int32_t run_kv_pair_stateful(
             const size_t dst_stride = spec.max_seq * a.head_dim;
             const size_t copy_u16 = m * a.head_dim;
             const size_t pos_off = static_cast<size_t>(pos) * a.head_dim;
-            const size_t rows = a.layers * a.kv_heads;
             for (size_t r = 0; r < rows; ++r) {
                 const size_t src_off = r * src_stride;
                 const size_t dst_off = r * dst_stride + pos_off;
                 std::memcpy(slot.k_buf.data() + dst_off, bank.k_new_buf.data() + src_off, copy_u16 * sizeof(uint16_t));
                 std::memcpy(slot.v_buf.data() + dst_off, bank.v_new_buf.data() + src_off, copy_u16 * sizeof(uint16_t));
             }
+            slot.valid_len = pos + static_cast<uint32_t>(m);
             clear_handle_error(h);
             return VOICE_ACCEL_OK;
         } catch (const std::exception& e) {

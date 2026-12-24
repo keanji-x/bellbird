@@ -620,7 +620,51 @@ impl NpuDecoderMeta {
             )));
         }
         if self.tail.micro_kernel.is_some() {
-            // Micro-kernel mode (ace-v6) is fully validated by `validate_structural`.
+            let tail = &self.tail;
+            if !self.freq_bins.is_multiple_of(tail.b4_freq_bins) {
+                return Err(invalid(format!(
+                    "npu_decoder micro_kernel freq_bins={} not divisible by b4_freq_bins={}",
+                    self.freq_bins, tail.b4_freq_bins
+                )));
+            }
+            let freq_scale = self.freq_bins / tail.b4_freq_bins;
+            if !tail.strips[0].out_lo.is_multiple_of(freq_scale)
+                || !tail.strips[0].out_hi.is_multiple_of(freq_scale)
+            {
+                return Err(invalid(format!(
+                    "npu_decoder micro_kernel strip[0] out range [{}..{}) not aligned to freq_scale={freq_scale}",
+                    tail.strips[0].out_lo, tail.strips[0].out_hi
+                )));
+            }
+            let core_hi_0 = tail.strips[0].out_hi / freq_scale;
+            let b4_halo = tail.strips[0]
+                .b4_hi
+                .checked_sub(core_hi_0)
+                .filter(|&h| h >= 1 && h < tail.b4_freq_bins)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "invalid npu_decoder micro_kernel b4_halo from strip[0].b4_hi={} core_hi_0={core_hi_0} (b4_freq_bins={})",
+                        tail.strips[0].b4_hi, tail.b4_freq_bins
+                    ))
+                })?;
+            for (idx, s) in tail.strips.iter().enumerate() {
+                if !s.out_lo.is_multiple_of(freq_scale) || !s.out_hi.is_multiple_of(freq_scale) {
+                    return Err(invalid(format!(
+                        "npu_decoder micro_kernel strip[{idx}] out range [{}..{}) not aligned to freq_scale={freq_scale}",
+                        s.out_lo, s.out_hi
+                    )));
+                }
+                let core_lo = s.out_lo / freq_scale;
+                let core_hi = s.out_hi / freq_scale;
+                let exp_b4_lo = core_lo.saturating_sub(b4_halo);
+                let exp_b4_hi = core_hi.saturating_add(b4_halo).min(tail.b4_freq_bins);
+                if s.b4_lo != exp_b4_lo || s.b4_hi != exp_b4_hi {
+                    return Err(invalid(format!(
+                        "npu_decoder micro_kernel strip[{idx}] b4 range [{}..{}) != expected [{exp_b4_lo}..{exp_b4_hi}) for core [{core_lo}..{core_hi}) halo={b4_halo}",
+                        s.b4_lo, s.b4_hi
+                    )));
+                }
+            }
             return Ok(());
         }
         if self.tail.stft_frames != 64
@@ -1875,6 +1919,17 @@ mod tests {
             full.replace(r#""hi_subgraph": "dec_tail_hi""#, r#""hi_subgraph": "dec_pre""#),
             full.replace(r#""output_shape": [1, 2, 80, 128]"#, r#""output_shape": [1, 2, 80, 2048]"#),
             full.replace(r#""b4_lo": 13, "b4_hi": 27"#, r#""b4_lo": 14, "b4_hi": 27"#),
+            // Repeated interior B4 range (strip 2 repeating strip 1's [5, 19)) MUST be rejected.
+            full.replace(r#""b4_lo": 13, "b4_hi": 27"#, r#""b4_lo": 5, "b4_hi": 19"#),
+            // Swapped interior B4 ranges (strip 1 <-> strip 2) MUST be rejected.
+            full.replace(
+                r#"{"input": "x", "b4_lo": 5, "b4_hi": 19, "out_lo": 128, "out_hi": 256},
+                                {"input": "x", "b4_lo": 13, "b4_hi": 27, "out_lo": 256, "out_hi": 384}"#,
+                r#"{"input": "x", "b4_lo": 13, "b4_hi": 27, "out_lo": 128, "out_hi": 256},
+                                {"input": "x", "b4_lo": 5, "b4_hi": 19, "out_lo": 256, "out_hi": 384}"#,
+            ),
+            // Bad strip[0] b4_hi yielding b4_halo == 0 MUST be rejected.
+            full.replace(r#""b4_lo": 0, "b4_hi": 11"#, r#""b4_lo": 0, "b4_hi": 8"#),
             full.replace(r#""name": "a5_in""#, r#""name": "x""#),
             full.replace(r#""name": "b5_in""#, r#""name": "a5_in""#),
             full.replace(r#""row": 1, "offset": 0, "len": 14"#, r#""row": 2, "offset": 0, "len": 14"#),
