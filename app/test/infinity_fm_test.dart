@@ -1,21 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:bellbird/features/infinity_fm/music_radio_controller.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/main.dart';
 import 'package:bellbird/features/diagnostics/model_benchmark.dart';
 import 'package:bellbird/features/models/model_catalog.dart';
 import 'package:bellbird/features/models/model_guide_info.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
-import 'package:bellbird/features/infinity_fm/radio_tune_sheet.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/studio/radio_tune_sheet.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/diagnostics/benchmark_page.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/braun_play_button.dart';
-import 'package:bellbird/features/infinity_fm/infinity_fm_canvas.dart';
+import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
 import 'package:bellbird/features/tts_reading/player_controls.dart';
 import 'package:bellbird/features/tts_reading/reading_window.dart';
 import 'package:flutter_test/flutter_test.dart';

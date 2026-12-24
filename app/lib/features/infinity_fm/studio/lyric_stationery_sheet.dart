@@ -1,9 +1,9 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/sheet_container.dart';
-import '../../core/l10n/app_strings.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/sheet_container.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'braun_tactile_controls.dart';
 import 'lyrics_notebook.dart';
 

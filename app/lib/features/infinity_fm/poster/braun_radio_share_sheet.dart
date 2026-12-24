@@ -1,16 +1,16 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/player_symbol.dart';
-import '../../core/design/sheet_container.dart';
-import '../../core/l10n/app_strings.dart';
-import '../../core/platform/music_bridge_api.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/player_symbol.dart';
+import '../../../core/design/sheet_container.dart';
+import '../../../core/l10n/app_strings.dart';
+import '../../../core/platform/music_bridge_api.dart';
 import 'braun_punch_codec.dart';
 import 'braun_radio_poster.dart';
-import 'fm_station_store.dart';
-import 'lyrics_notebook.dart';
-import 'music_radio_models.dart';
+import '../studio/fm_station_store.dart';
+import '../studio/lyrics_notebook.dart';
+import '../player/music_radio_models.dart';
 
 /// Finds the nearest unoccupied frequency on the `88.0..108.0` `0.2 MHz` grid.
 ({double frequencyMhz, bool relocated}) resolveFreeFrequencyMhz(

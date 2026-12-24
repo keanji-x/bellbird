@@ -1,10 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/sheet_container.dart';
-import '../../core/l10n/app_strings.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/sheet_container.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'braun_punch_codec.dart';
-import 'music_radio_models.dart';
+import '../player/music_radio_models.dart';
 
 /// User choice from the decoded punch-recipe confirmation sheet.
 enum BraunPosterImportAction {

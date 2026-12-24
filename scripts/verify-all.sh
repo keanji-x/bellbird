@@ -47,9 +47,9 @@ check_zero_matches "Pure-JVM music seam (no android.* imports)" \
   app/android/app/src/main/kotlin/io/bellbird/tts/music/MusicStreamingEngine.kt
 check_zero_matches "Pure-Dart continuation seam (no direct or transitive Flutter imports)" \
   -rnE 'package:flutter|dart:ui|music_radio_models' \
-  app/lib/features/infinity_fm/music_playback_state.dart \
-  app/lib/features/infinity_fm/music_radio_policy.dart \
-  app/lib/features/infinity_fm/music_continuation_state.dart
+  app/lib/features/infinity_fm/player/music_playback_state.dart \
+  app/lib/features/infinity_fm/player/music_radio_policy.dart \
+  app/lib/features/infinity_fm/player/music_continuation_state.dart
 
 echo ""
 echo "=== [3/9] Shell script syntax check ==="

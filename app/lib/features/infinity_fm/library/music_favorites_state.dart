@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'music_radio_models.dart';
+import '../player/music_radio_models.dart';
 
 /// Encapsulates saved WAV favorites metadata, segment-to-favorite highlight
 /// mapping, save-in-progress state, and transient feedback banner timers.

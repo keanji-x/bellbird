@@ -2,13 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
-import 'fm_station_store.dart';
-import 'lyrics_notebook.dart';
+import '../studio/fm_station_store.dart';
+import '../studio/lyrics_notebook.dart';
 import 'music_radio_models.dart';
-import '../../core/platform/tts_platform_channel.dart';
-import '../../core/design/morandi_palettes.dart';
+import '../../../core/platform/tts_platform_channel.dart';
+import '../../../core/design/morandi_palettes.dart';
 import 'music_continuation_state.dart';
-import 'music_favorites_state.dart';
+import '../library/music_favorites_state.dart';
 import 'music_prebuffer_state.dart';
 import 'music_radio_policy.dart';
 import 'music_resume_ack_gate.dart';

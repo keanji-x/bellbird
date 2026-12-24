@@ -1,10 +1,10 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/sheet_container.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/sheet_container.dart';
 import 'fm_station_store.dart';
-import 'music_radio_models.dart';
+import '../player/music_radio_models.dart';
 
 /// Shared hairline and typography tokens for Infinity FM Braun drawers.
 Color braunHairline([double alpha = 0.14]) => sheetInk.withValues(alpha: alpha);

@@ -1,10 +1,10 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/design/braun_play_button.dart';
-import '../../core/design/morandi_palettes.dart';
-import '../../core/design/player_symbol.dart';
-import '../../core/l10n/app_strings.dart';
+import '../../../core/design/braun_play_button.dart';
+import '../../../core/design/morandi_palettes.dart';
+import '../../../core/design/player_symbol.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'infinity_fm_view_state.dart';
 import 'music_radio_models.dart';
 

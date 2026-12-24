@@ -5,7 +5,7 @@ import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
 import 'package:bellbird/features/diagnostics/model_benchmark.dart';
 import 'package:bellbird/features/models/model_guide_info.dart';
-import 'package:bellbird/features/infinity_fm/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/features/tts_reading/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
