@@ -299,9 +299,12 @@ pub fn run(args: &[String]) -> i32 {
     let static_pass = static_audit.passed();
 
     let mut dyn_results: Vec<Value> = Vec::new();
+    #[cfg_attr(not(feature = "full"), allow(unused_mut))]
     let mut dyn_failed = 0usize;
     let mut dyn_skipped = 0usize;
+    #[cfg_attr(not(feature = "full"), allow(unused_mut))]
     let mut dyn_passed = 0usize;
+    #[cfg_attr(not(feature = "full"), allow(unused_mut))]
     let mut mandatory_passed = 0usize;
     let mandatory_total = DYNAMIC_CASES.iter().filter(|c| !c.allow_skip).count();
 

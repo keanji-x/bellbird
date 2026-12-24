@@ -1,7 +1,5 @@
 //! KV-cache primitive: growable F32 [`KvCache`].
 
-use voice_contract::TtsError;
-
 /// Growable, layer-major F32 KV cache (`[num_layers][cap * kv_dim]`).
 pub struct KvCache {
     num_layers: usize,
