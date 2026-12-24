@@ -150,16 +150,21 @@ void main() {
         expect(MorandiPalette.oatKhaki.surfaceTop, equals(const Color(0xFF846E5A)));
         expect(MorandiPalette.oatKhaki.surfaceBottom, equals(const Color(0xFF302623)));
 
-        // Legacy SheetContainer tint mixing keeps strong ink/muted contrast.
-        for (final tint in [
-          MorandiPalette.oatKhaki.surfaceTop,
-          MorandiPalette.oatKhaki.surfaceFlat,
-          MorandiPalette.oatKhaki.surfaceBottom,
-        ]) {
-          final mixed = Color.lerp(sheetBg, tint, 0.50)!;
-          expect(_contrastRatio(sheetInk, mixed), greaterThanOrEqualTo(4.5));
-          expect(_contrastRatio(sheetMuted, mixed), greaterThanOrEqualTo(4.5));
-        }
+        // Legacy dark oatKhaki sheet background keeps strong ink/muted contrast.
+        expect(
+          _contrastRatio(
+            MorandiPalette.oatKhaki.ink,
+            MorandiPalette.oatKhaki.sheetBackground,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(
+            MorandiPalette.oatKhaki.iconMuted,
+            MorandiPalette.oatKhaki.sheetBackground,
+          ),
+          greaterThanOrEqualTo(4.5),
+        );
 
         expect(MorandiPalette.byBraunIndex(-1), same(MorandiPalette.slateMist));
         expect(MorandiPalette.byBraunIndex(99), same(MorandiPalette.slateMist));

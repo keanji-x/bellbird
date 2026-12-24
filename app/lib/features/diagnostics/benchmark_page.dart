@@ -83,11 +83,8 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
     super.dispose();
   }
 
-  Color _tierColor(BenchmarkTier tier) => switch (tier) {
-    BenchmarkTier.smooth => benchmarkSmoothColor,
-    BenchmarkTier.marginal => benchmarkMarginalColor,
-    BenchmarkTier.slow => benchmarkSlowColor,
-  };
+  Color _tierColor(BenchmarkTier tier) =>
+      benchmarkTierColorForPalette(tier, widget.palette);
 
   String _tierLabel(BenchmarkTier tier, AppStrings s) => switch (tier) {
     BenchmarkTier.smooth => s.benchmarkTierSmooth,
@@ -177,12 +174,14 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         final modelName = c.activeModelName(s.benchmarkNoModelLabel);
         final record = c.record;
 
+        final overlayBrightness =
+            pal.isLight ? Brightness.dark : Brightness.light;
         return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: const SystemUiOverlayStyle(
+          value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
-            statusBarIconBrightness: Brightness.light,
+            statusBarIconBrightness: overlayBrightness,
             systemNavigationBarColor: Colors.transparent,
-            systemNavigationBarIconBrightness: Brightness.light,
+            systemNavigationBarIconBrightness: overlayBrightness,
           ),
           child: Scaffold(
             key: const Key('benchmark_page'),
@@ -243,8 +242,11 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
                               Text(
                                 _errorMessage(c.errorCode!, s),
                                 key: const Key('benchmark_error_text'),
-                                style: const TextStyle(
-                                  color: benchmarkSlowColor,
+                                style: TextStyle(
+                                  color: benchmarkTierColorForPalette(
+                                    BenchmarkTier.slow,
+                                    pal,
+                                  ),
                                   fontSize: 13,
                                   height: 1.4,
                                 ),
@@ -353,15 +355,14 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         const SizedBox(height: 28),
         Divider(height: 1, thickness: 0.8, color: hairline),
         BenchmarkCriteriaRow(
-          dotColor: benchmarkSmoothColor,
+          dotColor: benchmarkTierColorForPalette(BenchmarkTier.smooth, pal),
           label: s.benchmarkTierSmooth,
           range: isMusic ? '≤ 0.7' : '< 0.8',
           description: isMusic ? s.benchmarkMusicTierSmoothDesc : s.benchmarkTierSmoothDesc,
           pal: pal,
         ),
-        Divider(height: 1, thickness: 0.8, color: hairline),
         BenchmarkCriteriaRow(
-          dotColor: benchmarkMarginalColor,
+          dotColor: benchmarkTierColorForPalette(BenchmarkTier.marginal, pal),
           label: s.benchmarkTierMarginal,
           range: isMusic ? '0.7 – 1.0' : '0.8 – 1.0',
           description: isMusic
@@ -369,15 +370,13 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
               : s.benchmarkTierMarginalDesc,
           pal: pal,
         ),
-        Divider(height: 1, thickness: 0.8, color: hairline),
         BenchmarkCriteriaRow(
-          dotColor: benchmarkSlowColor,
+          dotColor: benchmarkTierColorForPalette(BenchmarkTier.slow, pal),
           label: s.benchmarkTierSlow,
           range: '> 1.0',
           description: isMusic ? s.benchmarkMusicTierSlowDesc : s.benchmarkTierSlowDesc,
           pal: pal,
         ),
-        Divider(height: 1, thickness: 0.8, color: hairline),
         const SizedBox(height: 18),
         Text(
           isMusic ? s.benchmarkMusicIdleMeta : s.benchmarkIdleMeta,
@@ -441,6 +440,7 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
         BenchmarkRtfRuler(
           rtf: record.rtf,
           threshold: isMusic ? 0.7 : 0.8,
+          effectiveTier: tier,
           smoothLabel: s.benchmarkTierSmooth,
           marginalLabel: s.benchmarkTierMarginal,
           slowLabel: s.benchmarkTierSlow,
@@ -455,14 +455,12 @@ class _BenchmarkPageState extends State<BenchmarkPage> {
           value: ttfaValue,
           pal: pal,
         ),
-        Divider(height: 1, thickness: 0.8, color: hairline),
         BenchmarkMetricRow(
           rowKey: const Key('benchmark_backend_row'),
           label: s.benchmarkBackendLabel,
           value: _backendLabel(record.htpActive, s),
           pal: pal,
         ),
-        Divider(height: 1, thickness: 0.8, color: hairline),
       ],
     );
   }

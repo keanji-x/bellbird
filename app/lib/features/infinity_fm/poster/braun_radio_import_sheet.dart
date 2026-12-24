@@ -1,10 +1,11 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/design/braun_primitives.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/design/sheet_container.dart';
 import '../../../core/l10n/app_strings.dart';
-import 'braun_punch_codec.dart';
 import '../player/music_radio_models.dart';
+import 'braun_punch_codec.dart';
 
 /// User choice from the decoded punch-recipe confirmation sheet.
 enum BraunPosterImportAction {
@@ -29,8 +30,7 @@ PunchPayload? parseDecodedPunchPayload(Map<String, Object?>? map) {
       ? rawStationIdx
       : BraunPunchCodec.customStationIdx;
   final usesBuiltinCaption = map['usesBuiltinCaption'] == true;
-  if (usesBuiltinCaption &&
-      builtinIdx == BraunPunchCodec.customStationIdx) {
+  if (usesBuiltinCaption && builtinIdx == BraunPunchCodec.customStationIdx) {
     return null;
   }
   final seed = parseInt(map['seed'], 0) & 0xFFFFFFFF;
@@ -50,13 +50,15 @@ PunchPayload? parseDecodedPunchPayload(Map<String, Object?>? map) {
   );
 }
 
-/// Confirmation sheet shown after optically decoding a Braun radio poster.
+/// Confirmation sheet shown after optically decoding a Braun radio poster
+/// (`24 导入收音机海报`).
 Future<BraunPosterImportAction?> showBraunRadioImportSheet({
   required BuildContext context,
   required PunchPayload payload,
   required int tierId,
   required double resolvedFrequencyMhz,
   required bool frequencyRelocated,
+  MorandiPalette? palette,
   AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<BraunPosterImportAction>(
@@ -70,6 +72,7 @@ Future<BraunPosterImportAction?> showBraunRadioImportSheet({
         tierId: tierId,
         resolvedFrequencyMhz: resolvedFrequencyMhz,
         frequencyRelocated: frequencyRelocated,
+        paletteOverride: palette,
       );
       return languageController == null
           ? sheet
@@ -84,17 +87,20 @@ class _BraunRadioImportSheetContent extends StatelessWidget {
     required this.tierId,
     required this.resolvedFrequencyMhz,
     required this.frequencyRelocated,
+    this.paletteOverride,
   });
 
   final PunchPayload payload;
   final int tierId;
   final double resolvedFrequencyMhz;
   final bool frequencyRelocated;
+  final MorandiPalette? paletteOverride;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final pal = MorandiPalette.orderedFallbacks[payload.paletteIndex % 5];
+    final pal =
+        paletteOverride ?? MorandiPalette.orderedFallbacks[payload.paletteIndex % 5];
     final tier = PunchTier.byId(tierId) ?? PunchTier.t0;
     final origFreq = payload.frequencyMhz.toStringAsFixed(1);
     final nextFreq = resolvedFrequencyMhz.toStringAsFixed(1);
@@ -115,153 +121,99 @@ class _BraunRadioImportSheetContent extends StatelessWidget {
             '${payload.isRolling ? ' · ∞ ROLLING' : ''}'
         : '${payload.bpm} BPM${payload.isRolling ? ' · ∞ ROLLING' : ''}';
 
-    return SheetContainer(
+    return BraunSheetScaffold(
       key: const Key('braun_radio_import_sheet'),
-      tint: pal.surfaceFlat,
+      palette: pal,
       title: s.radioImportConfirmTitle,
-      action: Text(
-        s.radioImportTierBadge(tier.id, tier.cols, tier.rows),
-        style: TextStyle(
-          color: sheetMuted.withValues(alpha: 0.78),
-          fontSize: 11,
-          fontFeatures: const [FontFeature.tabularFigures()],
-        ),
-      ),
+      primaryButtonLabel: s.radioImportPlayNowAction,
+      primaryButtonKey: const Key('radio_import_play_now_btn'),
+      onPrimaryPressed: () =>
+          Navigator.of(context).pop(BraunPosterImportAction.importAndPlay),
+      secondaryLinkLabel: '${s.radioImportSaveOnlyAction} ›',
+      secondaryLinkKey: const Key('radio_import_save_only_btn'),
+      onSecondaryLink: () =>
+          Navigator.of(context).pop(BraunPosterImportAction.saveOnly),
       child: Material(
         type: MaterialType.transparency,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Container(
-                  width: 9,
-                  height: 9,
-                  decoration: BoxDecoration(
-                    color: pal.accent,
-                    shape: BoxShape.circle,
-                  ),
+            KeyedSubtree(
+              key: const Key('radio_import_freq_label'),
+              child: BraunEtchedRow(
+                palette: pal,
+                leadingDotColor: pal.accent,
+                title: frequencyRelocated
+                    ? s.radioImportFreqRelocated(origFreq, nextFreq)
+                    : s.radioImportFreqAvailable(nextFreq),
+                subtitle: s.radioImportTierBadge(
+                  tier.id,
+                  tier.cols,
+                  tier.rows,
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    frequencyRelocated
-                        ? s.radioImportFreqRelocated(origFreq, nextFreq)
-                        : s.radioImportFreqAvailable(nextFreq),
-                    key: const Key('radio_import_freq_label'),
-                    style: TextStyle(
-                      color: pal.accent,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Text(
-              displayTitle,
-              key: const Key('radio_import_title'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: sheetInk,
-                fontSize: 20,
-                fontWeight: FontWeight.w600,
+                isActiveState: true,
               ),
             ),
-            const SizedBox(height: 4),
-            Text(
-              metaLine,
-              key: const Key('radio_import_meta_line'),
-              style: const TextStyle(
-                color: sheetMuted,
-                fontSize: 12,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-            if (displayCaption.isNotEmpty) ...[
-              const SizedBox(height: 10),
-              Text(
-                displayCaption,
-                maxLines: 3,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: sheetInk.withValues(alpha: 0.85),
-                  fontSize: 13,
-                  height: 1.45,
-                ),
-              ),
-            ],
-            const SizedBox(height: 12),
             Container(
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.symmetric(vertical: 12),
               decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.2),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.1),
-                  width: 0.7,
+                border: Border(
+                  bottom: BorderSide(color: pal.hairline, width: 0.8),
                 ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    s.radioImportLyricsLabel,
+                    displayTitle,
+                    key: const Key('radio_import_title'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: sheetMuted.withValues(alpha: 0.82),
-                      fontSize: 11.5,
+                      color: pal.ink,
+                      fontSize: 18,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   Text(
-                    payload.lyrics.isNotEmpty
-                        ? payload.lyrics
-                        : s.radioImportNoLyricsHint,
-                    key: const Key('radio_import_lyrics_preview'),
-                    maxLines: 6,
-                    overflow: TextOverflow.ellipsis,
+                    metaLine,
+                    key: const Key('radio_import_meta_line'),
                     style: TextStyle(
-                      color: payload.lyrics.isNotEmpty
-                          ? sheetInk.withValues(alpha: 0.9)
-                          : sheetMuted.withValues(alpha: 0.72),
-                      fontSize: 13,
-                      height: 1.5,
+                      color: pal.iconMuted,
+                      fontSize: 12.5,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
+                  if (displayCaption.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      displayCaption,
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: pal.inkSecondary,
+                        fontSize: 13.5,
+                        height: 1.48,
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
-            const SizedBox(height: 16),
-            FilledButton(
-              key: const Key('radio_import_play_now_btn'),
-              onPressed: () =>
-                  Navigator.of(context).pop(BraunPosterImportAction.importAndPlay),
-              style: FilledButton.styleFrom(
-                backgroundColor: pal.accent,
-                foregroundColor: const Color(0xFF14181C),
-                minimumSize: const Size.fromHeight(48),
+            const SizedBox(height: 6),
+            KeyedSubtree(
+              key: const Key('radio_import_lyrics_preview'),
+              child: BraunEtchedField(
+                palette: pal,
+                label: s.radioImportLyricsLabel,
+                readOnly: true,
+                readOnlyText: payload.lyrics.isNotEmpty
+                    ? payload.lyrics
+                    : s.radioImportNoLyricsHint,
+                maxLines: 6,
               ),
-              child: Text(
-                s.radioImportPlayNowAction,
-                style: const TextStyle(fontWeight: FontWeight.w600),
-              ),
-            ),
-            const SizedBox(height: 8),
-            OutlinedButton(
-              key: const Key('radio_import_save_only_btn'),
-              onPressed: () =>
-                  Navigator.of(context).pop(BraunPosterImportAction.saveOnly),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: sheetInk,
-                side: BorderSide(color: Colors.white.withValues(alpha: 0.2)),
-                minimumSize: const Size.fromHeight(46),
-              ),
-              child: Text(s.radioImportSaveOnlyAction),
             ),
           ],
         ),

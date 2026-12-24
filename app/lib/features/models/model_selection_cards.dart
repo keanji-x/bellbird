@@ -4,6 +4,7 @@ import 'model_selection_controller.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/platform/models/model_guide_info.dart';
 import '../../core/platform/tts_platform_channel.dart';
+import '../../core/design/braun_primitives.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/player_symbol.dart';
 
@@ -78,14 +79,10 @@ class ModelSectionLabel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Text(
-      label,
-      style: TextStyle(
-        color: pal.inkSecondary.withValues(alpha: 0.88),
-        fontSize: 12.5,
-        fontWeight: FontWeight.w500,
-        letterSpacing: 0.2,
-      ),
+    return BraunSectionLabel(
+      palette: pal,
+      label: label,
+      padding: EdgeInsets.zero,
     );
   }
 }
@@ -144,7 +141,7 @@ class ModelManageChipNotice extends StatelessWidget {
                       ? onOpenSupportedDevices
                       : onCopyHardware,
                   style: TextButton.styleFrom(
-                    foregroundColor: pal.accent,
+                    foregroundColor: pal.iconMuted,
                     padding: EdgeInsets.zero,
                     minimumSize: Size.zero,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -305,91 +302,31 @@ class ModelChipGuidanceBody extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (isUnsupported) ...[
-                  FilledButton(
-                    key: const Key('chip_primary_btn'),
+                  BraunPrimaryButton(
+                    palette: pal,
+                    buttonKey: const Key('chip_primary_btn'),
+                    label: s.chipViewSupportedDevicesBtn,
                     onPressed: onOpenSupportedDevices,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: pal.accent,
-                      foregroundColor: pal.surfaceBottom,
-                      minimumSize: const Size(double.infinity, 48),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    child: Text(
-                      s.chipViewSupportedDevicesBtn,
-                      style: const TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  OutlinedButton(
-                    key: const Key('chip_secondary_btn'),
-                    onPressed: onOpenDeviceReport,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: pal.ink,
-                      side: BorderSide(color: hairline, width: 1.0),
-                      minimumSize: const Size(double.infinity, 48),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    child: Text(
-                      s.chipRequestDeviceBtn,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
+                    secondaryLinkLabel: '${s.chipRequestDeviceBtn} ›',
+                    secondaryLinkKey: const Key('chip_secondary_btn'),
+                    onSecondaryLink: onOpenDeviceReport,
                   ),
                 ] else ...[
-                  FilledButton(
-                    key: const Key('chip_copy_hardware_btn'),
+                  BraunPrimaryButton(
+                    palette: pal,
+                    buttonKey: const Key('chip_copy_hardware_btn'),
+                    label: s.chipCopyHardwareBtn,
                     onPressed: onCopyHardware,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: pal.accent,
-                      foregroundColor: pal.surfaceBottom,
-                      minimumSize: const Size(double.infinity, 48),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    child: Text(
-                      s.chipCopyHardwareBtn,
-                      style: const TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
+                    secondaryLinkLabel: '${s.chipSubmitReportBtn} ›',
+                    secondaryLinkKey: const Key('chip_submit_report_btn'),
+                    onSecondaryLink: onOpenDeviceReport,
                   ),
-                  const SizedBox(height: 10),
-                  OutlinedButton(
-                    key: const Key('chip_submit_report_btn'),
-                    onPressed: onOpenDeviceReport,
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: pal.ink,
-                      side: BorderSide(color: hairline, width: 1.0),
-                      minimumSize: const Size(double.infinity, 48),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                    child: Text(
-                      s.chipSubmitReportBtn,
-                      style: const TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 2),
                   TextButton(
                     key: const Key('chip_download_detect_btn'),
                     onPressed: onOpenDetectRelease,
                     style: TextButton.styleFrom(
-                      foregroundColor: pal.inkSecondary,
+                      foregroundColor: pal.iconMuted,
                       minimumSize: const Size(double.infinity, 38),
                       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
@@ -625,7 +562,7 @@ class ModelInstalledRow extends StatelessWidget {
                                 '$benchmarkActionLabel ›',
                                 maxLines: 1,
                                 style: TextStyle(
-                                  color: pal.accent,
+                                  color: pal.iconMuted,
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w500,
                                   fontFeatures: const [
@@ -804,7 +741,7 @@ class ModelCatalogRow extends StatelessWidget {
                           '${s.modelGetAction} ›',
                           maxLines: 1,
                           style: TextStyle(
-                            color: pal.accent,
+                            color: pal.iconMuted,
                             fontSize: 13.5,
                             fontWeight: FontWeight.w500,
                           ),
@@ -873,69 +810,19 @@ class ModelSourceSelector extends StatelessWidget {
       children: [
         ModelSectionLabel(label: s.modelSourceTitle, pal: pal),
         const SizedBox(height: 10),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            border: Border.all(color: hairline, width: 0.9),
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: Row(
-            children: [
-              for (var i = 0; i < options.length; i++) ...[
-                if (i > 0) Container(width: 0.8, height: 34, color: hairline),
-                Expanded(
-                  child: Semantics(
-                    selected: source == options[i].$1,
-                    button: true,
-                    child: InkWell(
-                      key: Key(options[i].$3),
-                      borderRadius: BorderRadius.horizontal(
-                        left: i == 0 ? const Radius.circular(9) : Radius.zero,
-                        right: i == options.length - 1
-                            ? const Radius.circular(9)
-                            : Radius.zero,
-                      ),
-                      onTap: disabled ? null : () => onSelect(options[i].$1),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: source == options[i].$1
-                              ? pal.accent.withValues(alpha: 0.18)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.horizontal(
-                            left: i == 0
-                                ? const Radius.circular(9)
-                                : Radius.zero,
-                            right: i == options.length - 1
-                                ? const Radius.circular(9)
-                                : Radius.zero,
-                          ),
-                        ),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(
-                            options[i].$2,
-                            maxLines: 1,
-                            style: TextStyle(
-                              color: source == options[i].$1
-                                  ? pal.accent
-                                  : pal.inkSecondary,
-                              fontSize: 13,
-                              fontWeight: source == options[i].$1
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
+        BraunDetentBar<ModelSource>(
+          palette: pal,
+          selected: source,
+          options: [
+            for (final opt in options)
+              BraunDetentOption(
+                value: opt.$1,
+                label: opt.$2,
+                key: Key(opt.$3),
+              ),
+          ],
+          enabled: !disabled,
+          onChanged: disabled ? null : onSelect,
         ),
         const SizedBox(height: 8),
         Text(

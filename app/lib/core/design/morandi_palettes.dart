@@ -274,7 +274,7 @@ class MorandiPalette {
   /// 2 · 暖檀褐 (H=78°, Wave 6 light Braun aluminum, cMul=1.00)
   ///
   /// Kept distinct from legacy dark [oatKhaki] so existing Wave 5 dark
-  /// `SheetContainer` / poster callers preserve full contrast until Wave 6C.
+  /// sheet / poster callers preserve full contrast until Wave 6C-2.
   static const MorandiPalette oatAluminum = MorandiPalette(
     paletteIndex: 2,
     key: 'oat_aluminum',
@@ -305,7 +305,7 @@ class MorandiPalette {
   );
 
   /// Legacy dark warm-taupe palette retained in [orderedFallbacks] for
-  /// backward compatibility with Wave 5 `SheetContainer` sheets and posters
+  /// backward compatibility with Wave 5 sheets and posters
   /// (FM 95.2 / `fast_crisp`). Use [oatAluminum] for the Wave 6 light shell.
   static const MorandiPalette oatKhaki = MorandiPalette(
     paletteIndex: 2,
@@ -492,8 +492,8 @@ class MorandiPalette {
 
   /// Legacy Wave 5 5-palette order retained for backward compatibility with
   /// existing voice hash assignments and 5-slot poster indices (to be aligned
-  /// with [braunPalettes] in Wave 6C). Contains dark [oatKhaki] so existing
-  /// `SheetContainer` sheets retain full contrast.
+  /// with [braunPalettes] in Wave 6C-2). Contains dark [oatKhaki] so existing
+  /// dark-palette sheets retain full contrast.
   static const List<MorandiPalette> orderedFallbacks = [
     dustyRose,
     slateMist,

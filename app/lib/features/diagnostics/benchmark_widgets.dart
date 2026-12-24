@@ -1,18 +1,36 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'benchmark_controller.dart';
-import '../../core/l10n/app_strings.dart';
-import '../../core/platform/models/model_benchmark.dart';
+import '../../core/design/braun_linear_scale.dart';
+import '../../core/design/braun_primitives.dart';
 import '../../core/design/morandi_palettes.dart';
 import '../../core/design/player_symbol.dart';
 import '../../core/design/sheet_container.dart';
+import '../../core/l10n/app_strings.dart';
+import '../../core/platform/models/model_benchmark.dart';
+import 'benchmark_controller.dart';
 
 /// Shared verdict colors used across `BenchmarkPage` and benchmark widgets.
 const Color benchmarkSmoothColor = Color(0xFFB4E4C9);
 const Color benchmarkMarginalColor = Color(0xFFF0D1A0);
 const Color benchmarkSlowColor = Color(0xFFF3B6A5);
 
-/// Pill displaying the selected benchmark model name and modality icon.
+/// Polarity-aware verdict color preserving strong contrast on light shells.
+Color benchmarkTierColorForPalette(BenchmarkTier tier, MorandiPalette pal) {
+  if (pal.isLight) {
+    return switch (tier) {
+      BenchmarkTier.smooth => const Color(0xFF146B43),
+      BenchmarkTier.marginal => const Color(0xFF8C5300),
+      BenchmarkTier.slow => const Color(0xFFA62F24),
+    };
+  }
+  return switch (tier) {
+    BenchmarkTier.smooth => benchmarkSmoothColor,
+    BenchmarkTier.marginal => benchmarkMarginalColor,
+    BenchmarkTier.slow => benchmarkSlowColor,
+  };
+}
+
+/// Compact hairline model selector row displaying model name and modality icon.
 class BenchmarkModelPill extends StatelessWidget {
   const BenchmarkModelPill({
     super.key,
@@ -31,13 +49,11 @@ class BenchmarkModelPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pill = Container(
+    final content = Container(
       key: const Key('benchmark_model_pill'),
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+      padding: const EdgeInsets.symmetric(vertical: 8),
       decoration: BoxDecoration(
-        color: pal.ink.withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: hairline, width: 0.8),
+        border: Border(bottom: BorderSide(color: hairline, width: 0.8)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -52,40 +68,39 @@ class BenchmarkModelPill extends StatelessWidget {
             size: 14,
             color: pal.accent,
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 8),
           Flexible(
             child: Text(
               modelName,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                color: pal.ink.withValues(alpha: 0.92),
-                fontSize: 12.5,
+                color: pal.ink,
+                fontSize: 13.5,
                 fontWeight: FontWeight.w500,
               ),
             ),
           ),
           if (onTap != null) ...[
-            const SizedBox(width: 4),
-            Icon(
-              Icons.keyboard_arrow_down_rounded,
-              size: 16,
-              color: pal.inkSecondary,
+            const SizedBox(width: 6),
+            Text(
+              '›',
+              style: TextStyle(color: pal.iconMuted, fontSize: 17, height: 1.0),
             ),
           ],
         ],
       ),
     );
-    if (onTap == null) return pill;
+    if (onTap == null) return content;
     return InkWell(
-      borderRadius: BorderRadius.circular(999),
+      borderRadius: BorderRadius.circular(6),
       onTap: onTap,
-      child: pill,
+      child: content,
     );
   }
 }
 
-/// Hairline-separated tier legend row shown before a benchmark run.
+/// Etched tier legend row shown before a benchmark run.
 class BenchmarkCriteriaRow extends StatelessWidget {
   const BenchmarkCriteriaRow({
     super.key,
@@ -104,61 +119,28 @@ class BenchmarkCriteriaRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 14),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          Container(
-            width: 8,
-            height: 8,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: dotColor,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Text(
-            label,
-            style: TextStyle(
-              color: pal.ink,
-              fontSize: 15,
-              fontWeight: FontWeight.w500,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              description,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: pal.inkSecondary.withValues(alpha: 0.82),
-                fontSize: 12.5,
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            range,
-            style: TextStyle(
-              color: pal.inkSecondary,
-              fontSize: 13,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-        ],
-      ),
+    return BraunEtchedRow(
+      palette: pal,
+      leadingDotColor: dotColor,
+      title: label,
+      subtitle: description,
+      trailingText: range,
     );
   }
 }
 
-/// Horizontal RTF scale showing smooth, marginal, and slow zones plus the pin.
+/// Unified linear RTF scale built on [BraunLinearScale] (Element 7).
+///
+/// Aligns tick labels to the exact `4.0dp` side inset used by
+/// [BraunLinearScale] and maps active zone highlight directly from
+/// [effectiveTier] so boundary values (TTS `0.800`, Music `0.700` / `1.000`)
+/// never drift from the verdict headline.
 class BenchmarkRtfRuler extends StatelessWidget {
   const BenchmarkRtfRuler({
     super.key,
     required this.rtf,
     this.threshold = 0.8,
+    this.effectiveTier,
     required this.smoothLabel,
     required this.marginalLabel,
     required this.slowLabel,
@@ -167,162 +149,115 @@ class BenchmarkRtfRuler extends StatelessWidget {
   });
 
   static const double _maxScale = 1.5;
+  static const double _scaleSideInset = 4.0;
 
   final double rtf;
   final double threshold;
+  final BenchmarkTier? effectiveTier;
   final String smoothLabel;
   final String marginalLabel;
   final String slowLabel;
   final Color pinColor;
   final MorandiPalette pal;
 
+  BenchmarkTier _resolveTier() {
+    if (effectiveTier != null) return effectiveTier!;
+    final isMusic = threshold <= 0.7001;
+    if (isMusic) {
+      if (rtf <= 0.70) return BenchmarkTier.smooth;
+      if (rtf <= 1.0) return BenchmarkTier.marginal;
+      return BenchmarkTier.slow;
+    }
+    return BenchmarkTier.fromRtf(rtf);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final clamped = rtf.clamp(0.0, _maxScale);
-    final fraction = clamped / _maxScale;
-    final smoothFlex = (threshold * 10).round();
-    final marginalFlex = ((1.0 - threshold) * 10).round();
-    final midMarginal = (threshold + 1.0) / 2.0;
-    final captionStyle = TextStyle(
-      color: pal.inkSecondary.withValues(alpha: 0.85),
-      fontSize: 11.5,
+    final normalized = (rtf.clamp(0.0, _maxScale)) / _maxScale;
+    final tier = _resolveTier();
+    final activeIdx = switch (tier) {
+      BenchmarkTier.smooth => 0,
+      BenchmarkTier.marginal => 1,
+      BenchmarkTier.slow => 2,
+    };
+    final tickStyle = TextStyle(
+      color: pal.iconMuted,
+      fontSize: 10.5,
       fontFeatures: const [FontFeature.tabularFigures()],
     );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            final centerMid = width * (midMarginal / _maxScale);
-            return SizedBox(
-              height: 18,
-              child: Stack(
-                children: [
-                  Positioned(
-                    left: 0,
-                    child: Text(
-                      smoothLabel,
-                      style: captionStyle.copyWith(color: benchmarkSmoothColor),
-                    ),
-                  ),
-                  Positioned(
-                    left: (centerMid - 40).clamp(0.0, width - 80),
-                    width: 80,
-                    child: Text(
-                      marginalLabel,
-                      textAlign: TextAlign.center,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: captionStyle.copyWith(color: benchmarkMarginalColor),
-                    ),
-                  ),
-                  Positioned(
-                    right: 0,
-                    child: Text(
-                      slowLabel,
-                      style: captionStyle.copyWith(color: benchmarkSlowColor),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        ),
-        const SizedBox(height: 8),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            final pinX = (fraction * width).clamp(6.0, (width - 6.0).clamp(6.0, width));
-            return SizedBox(
-              height: 22,
-              child: Stack(
-                alignment: Alignment.centerLeft,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: smoothFlex,
-                        child: Container(
-                          height: 6,
-                          decoration: const BoxDecoration(
-                            color: Color(0x66B4E4C9),
-                            borderRadius: BorderRadius.horizontal(
-                              left: Radius.circular(3),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 1.5),
-                      Expanded(
-                        flex: marginalFlex,
-                        child: Container(
-                          height: 6,
-                          color: const Color(0x66F0D1A0),
-                        ),
-                      ),
-                      const SizedBox(width: 1.5),
-                      Expanded(
-                        flex: 5,
-                        child: Container(
-                          height: 6,
-                          decoration: const BoxDecoration(
-                            color: Color(0x66F3B6A5),
-                            borderRadius: BorderRadius.horizontal(
-                              right: Radius.circular(3),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  Positioned(
-                    left: pinX - 6,
-                    child: Container(
-                      key: const Key('benchmark_ruler_pin'),
-                      width: 12,
-                      height: 12,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: pinColor,
-                        border: Border.all(
-                          color: pal.surfaceBottom,
-                          width: 2,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
+        BraunLinearScale(
+          key: const Key('benchmark_ruler_pin'),
+          palette: pal,
+          value: normalized,
+          divisions: 30,
+          height: 42,
+          labels: [smoothLabel, marginalLabel, slowLabel],
+          activeLabelIndex: activeIdx,
+          semanticLabel: 'RTF ${rtf.toStringAsFixed(3)}',
         ),
         const SizedBox(height: 4),
         LayoutBuilder(
           builder: (context, constraints) {
-            final width = constraints.maxWidth;
-            final xThresh = width * (threshold / _maxScale);
-            final x10 = width * (1.0 / _maxScale);
+            final width = constraints.maxWidth.isFinite
+                ? constraints.maxWidth
+                : 0.0;
+            final span = (width - _scaleSideInset * 2).clamp(
+              0.0,
+              double.infinity,
+            );
+            const labelBoxW = 36.0;
+            double leftFor(double val) {
+              final cx = _scaleSideInset + span * (val / _maxScale);
+              return (cx - labelBoxW / 2).clamp(
+                0.0,
+                (width - labelBoxW).clamp(0.0, double.infinity),
+              );
+            }
+
             return SizedBox(
-              height: 18,
+              height: 16,
               child: Stack(
                 children: [
                   Positioned(
-                    left: 0,
-                    child: Text('0', style: captionStyle),
+                    left: _scaleSideInset,
+                    child: Text(
+                      '0',
+                      key: const Key('benchmark_tick_0'),
+                      style: tickStyle,
+                    ),
                   ),
                   Positioned(
-                    left: (xThresh - 10).clamp(0.0, width - 24),
-                    child: Text(threshold.toStringAsFixed(1), style: captionStyle),
+                    left: leftFor(threshold),
+                    width: labelBoxW,
+                    child: Text(
+                      threshold.toStringAsFixed(1),
+                      key: const Key('benchmark_tick_threshold'),
+                      textAlign: TextAlign.center,
+                      style: tickStyle,
+                    ),
                   ),
                   Positioned(
-                    left: (x10 - 10).clamp(0.0, width - 24),
-                    child: Text('1.0', style: captionStyle),
+                    left: leftFor(1.0),
+                    width: labelBoxW,
+                    child: Text(
+                      '1.0',
+                      key: const Key('benchmark_tick_1_0'),
+                      textAlign: TextAlign.center,
+                      style: tickStyle,
+                    ),
                   ),
                   Positioned(
-                    right: 0,
-                    child: Text('1.5+', style: captionStyle),
+                    right: _scaleSideInset,
+                    child: Text(
+                      '1.5+',
+                      key: const Key('benchmark_tick_1_5'),
+                      textAlign: TextAlign.right,
+                      style: tickStyle,
+                    ),
                   ),
                 ],
               ),
@@ -334,7 +269,7 @@ class BenchmarkRtfRuler extends StatelessWidget {
   }
 }
 
-/// Label/value metric row used for TTFA and execution backend readouts.
+/// Label/value etched metric row used for TTFA and execution backend readouts.
 class BenchmarkMetricRow extends StatelessWidget {
   const BenchmarkMetricRow({
     super.key,
@@ -351,31 +286,12 @@ class BenchmarkMetricRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
+    return KeyedSubtree(
       key: rowKey,
-      padding: const EdgeInsets.symmetric(vertical: 16),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              label,
-              style: TextStyle(
-                color: pal.inkSecondary,
-                fontSize: 14,
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Text(
-            value,
-            style: TextStyle(
-              color: pal.ink,
-              fontSize: 15,
-              fontWeight: FontWeight.w500,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-        ],
+      child: BraunEtchedRow(
+        palette: pal,
+        title: label,
+        trailingText: value,
       ),
     );
   }
@@ -396,8 +312,8 @@ Future<BenchmarkModelOption?> showBenchmarkModelPickerSheet({
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (ctx) => SheetContainer(
-      tint: pal.surfaceFlat,
+    builder: (ctx) => BraunSheetScaffold(
+      palette: pal,
       title: s.benchmarkSwitchPickerTitle,
       child: Material(
         type: MaterialType.transparency,
@@ -406,32 +322,20 @@ Future<BenchmarkModelOption?> showBenchmarkModelPickerSheet({
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             for (final opt in options)
-              ListTile(
+              KeyedSubtree(
                 key: Key('benchmark_picker_option_${opt.identityKey}'),
-                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-                title: Text(
-                  opt.label,
-                  style: const TextStyle(
-                    color: sheetInk,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                subtitle: Text(
-                  '${opt.isActive ? s.modelActiveTag : s.modelInstalledTag} · '
-                  '${savedBenchmarks[opt.key] != null ? 'RTF ${savedBenchmarks[opt.key]!.rtf.toStringAsFixed(3)} · ${tierLabel(savedBenchmarks[opt.key]!.tier, s)}' : s.benchmarkNotTested}',
-                  style: const TextStyle(color: sheetMuted, fontSize: 12.5),
-                ),
-                trailing: Icon(
-                  opt.identityKey == selectedIdentityKey
-                      ? Icons.radio_button_checked_rounded
-                      : Icons.radio_button_off_rounded,
-                  color: opt.identityKey == selectedIdentityKey
+                child: BraunEtchedRow(
+                  palette: pal,
+                  leadingDotColor: opt.identityKey == selectedIdentityKey
                       ? pal.accent
-                      : sheetMuted,
-                  size: 20,
+                      : pal.iconMuted.withValues(alpha: 0.45),
+                  title: opt.label,
+                  subtitle:
+                      '${opt.isActive ? s.modelActiveTag : s.modelInstalledTag} · '
+                      '${savedBenchmarks[opt.key] != null ? 'RTF ${savedBenchmarks[opt.key]!.rtf.toStringAsFixed(3)} · ${tierLabel(savedBenchmarks[opt.key]!.tier, s)}' : s.benchmarkNotTested}',
+                  showChevron: opt.identityKey != selectedIdentityKey,
+                  onTap: () => Navigator.of(ctx).pop(opt),
                 ),
-                onTap: () => Navigator.of(ctx).pop(opt),
               ),
           ],
         ),
@@ -440,7 +344,7 @@ Future<BenchmarkModelOption?> showBenchmarkModelPickerSheet({
   );
 }
 
-/// Action footer bar for starting, rerunning, switching, or copying benchmarks.
+/// Action footer bar built on unified [BraunPrimaryButton] (Element 9).
 class BenchmarkFooter extends StatelessWidget {
   const BenchmarkFooter({
     super.key,
@@ -471,146 +375,54 @@ class BenchmarkFooter extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final busy = switching || running;
-    final btnShape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(12),
-    );
-    final filledStyle = FilledButton.styleFrom(
-      backgroundColor: pal.accent,
-      foregroundColor: pal.surfaceBottom,
-      minimumSize: const Size(double.infinity, 48),
-      shape: btnShape,
-    );
-    final outlinedStyle = OutlinedButton.styleFrom(
-      foregroundColor: pal.ink,
-      side: BorderSide(color: hairline, width: 1.0),
-      minimumSize: const Size(0, 48),
-      shape: btnShape,
+
+    Widget wrap(Widget child) => Container(
+      padding: const EdgeInsets.fromLTRB(22, 12, 22, 16),
+      decoration: BoxDecoration(
+        border: Border(top: BorderSide(color: hairline, width: 0.8)),
+      ),
+      child: child,
     );
 
     if (!isSelectedActive && canSwitch) {
-      final switchBtn = FilledButton(
-        key: const Key('benchmark_switch_model_btn'),
-        onPressed: busy ? null : onSwitch,
-        style: filledStyle,
-        child: Text(
-          s.benchmarkSwitchToModelBtn,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600),
-        ),
-      );
-      if (!hasRecord) {
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(22, 10, 22, 18),
-          child: switchBtn,
-        );
-      }
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(22, 10, 22, 18),
-        child: Row(
-          children: [
-            Expanded(child: switchBtn),
-            const SizedBox(width: 12),
-            Expanded(
-              child: OutlinedButton(
-                key: const Key('benchmark_copy_btn'),
-                onPressed: busy ? null : onCopy,
-                style: outlinedStyle,
-                child: Text(
-                  s.benchmarkCopyBtn,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-              ),
-            ),
-          ],
+      return wrap(
+        BraunPrimaryButton(
+          palette: pal,
+          buttonKey: const Key('benchmark_switch_model_btn'),
+          label: s.benchmarkSwitchToModelBtn,
+          enabled: !busy,
+          onPressed: busy ? null : onSwitch,
+          secondaryLinkLabel: hasRecord ? '${s.benchmarkCopyBtn} ›' : null,
+          secondaryLinkKey: hasRecord ? const Key('benchmark_copy_btn') : null,
+          onSecondaryLink: hasRecord && !busy ? onCopy : null,
         ),
       );
     }
 
     if (!hasRecord) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(22, 10, 22, 18),
-        child: FilledButton(
-          key: const Key('benchmark_start_btn'),
+      return wrap(
+        BraunPrimaryButton(
+          palette: pal,
+          buttonKey: const Key('benchmark_start_btn'),
+          label: running ? s.benchmarkRunning : s.benchmarkStartBtn,
+          enabled: !running,
+          busy: running,
           onPressed: running ? null : onStart,
-          style: FilledButton.styleFrom(
-            backgroundColor: pal.accent,
-            foregroundColor: pal.surfaceBottom,
-            disabledBackgroundColor: pal.accent.withValues(alpha: 0.45),
-            disabledForegroundColor: pal.surfaceBottom.withValues(alpha: 0.85),
-            minimumSize: const Size(double.infinity, 48),
-            shape: btnShape,
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              if (running) ...[
-                SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: pal.surfaceBottom,
-                  ),
-                ),
-                const SizedBox(width: 10),
-              ],
-              Text(
-                running ? s.benchmarkRunning : s.benchmarkStartBtn,
-                style: const TextStyle(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ],
-          ),
         ),
       );
     }
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(22, 10, 22, 18),
-      child: Row(
-        children: [
-          Expanded(
-            child: OutlinedButton(
-              key: const Key('benchmark_rerun_btn'),
-              onPressed: running ? null : onStart,
-              style: outlinedStyle,
-              child: Text(
-                running ? s.benchmarkRunning : s.benchmarkRerunBtn,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: FilledButton(
-              key: const Key('benchmark_copy_btn'),
-              onPressed: running ? null : onCopy,
-              style: filledStyle,
-              child: Text(
-                s.benchmarkCopyBtn,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ),
-        ],
+    return wrap(
+      BraunPrimaryButton(
+        palette: pal,
+        buttonKey: const Key('benchmark_copy_btn'),
+        label: s.benchmarkCopyBtn,
+        enabled: !running,
+        onPressed: running ? null : onCopy,
+        secondaryLinkLabel:
+            '${running ? s.benchmarkRunning : s.benchmarkRerunBtn} ›',
+        secondaryLinkKey: const Key('benchmark_rerun_btn'),
+        onSecondaryLink: running ? null : onStart,
       ),
     );
   }

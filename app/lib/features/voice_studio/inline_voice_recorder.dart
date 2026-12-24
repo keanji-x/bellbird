@@ -337,7 +337,7 @@ class InlineVoiceRecorderCard extends StatelessWidget {
                 key: const Key('record_clone_cancel'),
                 onPressed: onCancel,
                 style: TextButton.styleFrom(
-                  foregroundColor: palette.ink.withValues(alpha: 0.68),
+                  foregroundColor: palette.inkSecondary,
                   padding: const EdgeInsets.symmetric(horizontal: 10),
                   minimumSize: const Size(0, 36),
                 ),
@@ -424,7 +424,7 @@ class InlineVoiceRecorderCard extends StatelessWidget {
                               text: ' / ${_formatClock(maxDurationMs)}',
                               style: TextStyle(
                                 fontSize: 12.5,
-                                color: palette.ink.withValues(alpha: 0.48),
+                                color: palette.inkSecondary,
                                 fontFeatures: const [
                                   FontFeature.tabularFigures(),
                                 ],
@@ -457,7 +457,7 @@ class InlineVoiceRecorderCard extends StatelessWidget {
               style: TextStyle(
                 fontSize: 12.5,
                 height: 1.45,
-                color: palette.ink.withValues(alpha: 0.72),
+                color: palette.inkSecondary,
               ),
             ),
             const SizedBox(height: 3),
@@ -466,7 +466,7 @@ class InlineVoiceRecorderCard extends StatelessWidget {
               style: TextStyle(
                 fontSize: 11,
                 height: 1.35,
-                color: palette.ink.withValues(alpha: 0.44),
+                color: palette.inkSecondary,
               ),
             ),
             const SizedBox(height: 12),
@@ -482,7 +482,7 @@ class InlineVoiceRecorderCard extends StatelessWidget {
                     key: const Key('record_cancel'),
                     onPressed: onCancel,
                     style: TextButton.styleFrom(
-                      foregroundColor: palette.ink.withValues(alpha: 0.68),
+                      foregroundColor: palette.inkSecondary,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                       minimumSize: const Size(0, 40),
                     ),

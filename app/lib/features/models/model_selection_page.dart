@@ -11,6 +11,7 @@ import 'model_catalog.dart';
 import '../../core/platform/models/model_guide_info.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
+import '../../core/design/braun_primitives.dart';
 import '../../core/design/morandi_palettes.dart';
 import 'model_selection_cards.dart';
 import '../../core/design/player_symbol.dart';
@@ -437,12 +438,14 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           );
         }
 
+        final overlayBrightness =
+            pal.isLight ? Brightness.dark : Brightness.light;
         return AnnotatedRegion<SystemUiOverlayStyle>(
-          value: const SystemUiOverlayStyle(
+          value: SystemUiOverlayStyle(
             statusBarColor: Colors.transparent,
-            statusBarIconBrightness: Brightness.light,
+            statusBarIconBrightness: overlayBrightness,
             systemNavigationBarColor: Colors.transparent,
-            systemNavigationBarIconBrightness: Brightness.light,
+            systemNavigationBarIconBrightness: overlayBrightness,
           ),
           child: Scaffold(
             key: const Key('model_selection_page'),
@@ -737,7 +740,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                   key: const Key('model_version_recheck_btn'),
                   onPressed: c.refreshGuide,
                   style: TextButton.styleFrom(
-                    foregroundColor: pal.accent,
+                    foregroundColor: pal.iconMuted,
                     padding: const EdgeInsets.symmetric(vertical: 4),
                     minimumSize: Size.zero,
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -772,96 +775,33 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               ),
               const SizedBox(height: 8),
             ],
-            FilledButton(
-              key: const Key('model_primary_cta'),
+            BraunPrimaryButton(
+              palette: pal,
+              buttonKey: const Key('model_primary_cta'),
+              label: ctaLabel,
+              enabled: !disablePrimaryCta,
               onPressed: disablePrimaryCta ? null : _handlePrimaryAction,
-              style: FilledButton.styleFrom(
-                backgroundColor: pal.accent,
-                foregroundColor: pal.surfaceBottom,
-                disabledBackgroundColor: pal.accent.withValues(alpha: 0.35),
-                disabledForegroundColor: pal.surfaceBottom.withValues(alpha: 0.65),
-                minimumSize: const Size(double.infinity, 48),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              child: Text(
-                ctaLabel,
-                style: const TextStyle(
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
+              secondaryLinkLabel: c.source == ModelSource.local
+                  ? '${s.modelImportFolderSecondaryBtn} ›'
+                  : null,
+              secondaryLinkKey: c.source == ModelSource.local
+                  ? const Key('model_import_folder_secondary_btn')
+                  : null,
+              onSecondaryLink: c.source == ModelSource.local
+                  ? c.importFromFolder
+                  : null,
             ),
-            if (c.source == ModelSource.local) ...[
-              const SizedBox(height: 4),
-              TextButton(
-                key: const Key('model_import_folder_secondary_btn'),
-                onPressed: c.importFromFolder,
-                style: TextButton.styleFrom(
-                  foregroundColor: pal.inkSecondary,
-                  minimumSize: const Size(double.infinity, 40),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
-                  ),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: Text(
-                  '${s.modelImportFolderSecondaryBtn} ›',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ),
-            ],
           ] else ...[
             Divider(height: 1, thickness: 0.8, color: hairline),
             const SizedBox(height: 10),
-            FilledButton(
-              key: const Key('model_manage_import_file_btn'),
+            BraunPrimaryButton(
+              palette: pal,
+              buttonKey: const Key('model_manage_import_file_btn'),
+              label: s.modelImportFileBtn,
               onPressed: c.importFromFile,
-              style: FilledButton.styleFrom(
-                backgroundColor: pal.accent,
-                foregroundColor: pal.surfaceBottom,
-                minimumSize: const Size(double.infinity, 46),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              child: Text(
-                s.modelImportFileBtn,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-            const SizedBox(height: 2),
-            TextButton(
-              key: const Key('model_manage_import_btn'),
-              onPressed: c.importFromFolder,
-              style: TextButton.styleFrom(
-                foregroundColor: pal.inkSecondary,
-                disabledForegroundColor: pal.inkSecondary.withValues(alpha: 0.45),
-                minimumSize: const Size(double.infinity, 44),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: Text(
-                '${s.modelImportFolderBtn} ›',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w400,
-                ),
-              ),
+              secondaryLinkLabel: '${s.modelImportFolderBtn} ›',
+              secondaryLinkKey: const Key('model_manage_import_btn'),
+              onSecondaryLink: c.importFromFolder,
             ),
           ],
           if (widget.onboarding && widget.onRecheck != null) ...[

@@ -230,7 +230,6 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(BraunSheetScaffold), findsOneWidget);
-      expect(find.byType(SheetContainer), findsNothing);
       expect(find.byType(BraunSectionLabel), findsWidgets);
       expect(find.byType(BraunEtchedRow), findsWidgets);
       final importRow = find.byKey(const Key('settings_import_poster_row'));

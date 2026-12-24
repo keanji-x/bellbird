@@ -358,13 +358,19 @@ void main() {
     for (final prompt in ['()<>', '字' * 65]) {
       await tester.enterText(find.byKey(const Key('role_prompt')), prompt);
       await tester.pump();
-      expect(tester.widget<TextButton>(save).onPressed, isNull);
+      final saveInkWell = tester.widget<InkWell>(
+        find.descendant(of: save, matching: find.byType(InkWell)),
+      );
+      expect(saveInkWell.onTap, isNull);
     }
     await tester.enterText(find.byKey(const Key('role_prompt')), '沉稳');
     await tester.enterText(find.byKey(const Key('role_name')), '初晴');
     await tester.pumpAndSettle();
     expect(find.text('这个名称已被使用'), findsOneWidget);
-    expect(tester.widget<TextButton>(save).onPressed, isNull);
+    final dupInkWell = tester.widget<InkWell>(
+      find.descendant(of: save, matching: find.byType(InkWell)),
+    );
+    expect(dupInkWell.onTap, isNull);
   });
 
   testWidgets(
@@ -386,7 +392,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Tapping an example fills `role_prompt` and hides the blank-state guide.
-      final field = tester.widget<TextField>(
+      final field = tester.widget<TextFormField>(
         find.byKey(const Key('role_prompt')),
       );
       expect(field.controller?.text, chipText);
@@ -417,7 +423,7 @@ void main() {
       await tester.tap(chip);
       await tester.pumpAndSettle();
 
-      final field = tester.widget<TextField>(
+      final field = tester.widget<TextFormField>(
         find.byKey(const Key('role_prompt')),
       );
       expect(field.controller?.text, cloneChip);

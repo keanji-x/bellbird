@@ -7,8 +7,8 @@ import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/features/tts_reading/excerpt_editor_sheet.dart';
+import 'package:bellbird/core/design/braun_primitives.dart';
 import 'package:bellbird/core/design/player_symbol.dart';
-import 'package:bellbird/core/design/sheet_container.dart';
 import 'package:bellbird/features/tts_reading/voice_list_sheet.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -184,34 +184,19 @@ void main() {
         // Zero legacy Material check icon.
         expect(find.byIcon(Icons.check_rounded), findsNothing);
 
-        // Zero legacy sheetCardBg rounded big card around the text field.
+        // Zero legacy translucent rounded card boxes around the text field.
         final cardContainers = tester.widgetList<Container>(find.byType(Container)).where((c) {
           final dec = c.decoration;
-          return dec is BoxDecoration && dec.color == sheetCardBg;
+          return dec is BoxDecoration && dec.color == const Color(0x16FFFFFF);
         });
         expect(cardContainers, isEmpty);
 
-        // Custom text input uses transparent hairline border with radius 10.
-        final fieldContainer = tester
-            .widgetList<Container>(
-              find.ancestor(
-                of: find.byKey(const Key('custom_audition_text_field')),
-                matching: find.byType(Container),
-              ),
-            )
-            .firstWhere((c) => c.decoration is BoxDecoration);
-        final inputDec = fieldContainer.decoration! as BoxDecoration;
-        expect(inputDec.color, Colors.transparent);
-        expect(inputDec.borderRadius, BorderRadius.circular(10));
-        expect(inputDec.border, isNotNull);
+        // Custom text input uses BraunEtchedField with bottom hairline rule.
+        expect(find.byType(BraunEtchedField), findsOneWidget);
 
-        // Selected curated passage renders active left bar + geometric check.
+        // Selected curated passage renders active left bar (no legacy check icon).
         expect(
           find.byKey(ValueKey('passage_active_bar_${curated.first.id}')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(ValueKey('passage_check_${curated.first.id}')),
           findsOneWidget,
         );
         // Zero legacy RoundedRectangleBorder card rows with radius 14.
@@ -230,9 +215,6 @@ void main() {
           ).first;
           expect(tester.getSize(rowFinder).height, greaterThanOrEqualTo(48));
         }
-
-        // Hairline dividers separate curated rows.
-        expect(find.byType(Divider), findsNWidgets(curated.length + 1));
 
         // Submit custom text works and closes sheet.
         await tester.enterText(
@@ -405,25 +387,18 @@ void main() {
         expect(find.byIcon(Icons.stop_rounded), findsNothing);
         expect(find.byIcon(Icons.refresh_rounded), findsNothing);
 
-        // create_role uses PlayerIcon(PlayerSymbol.add) with >=44dp height.
+        // create_role is pinned as a 48dp BraunPrimaryButton in the footer.
         final createBtn = find.byKey(const Key('create_role'));
-        expect(
-          find.descendant(
-            of: createBtn,
-            matching: find.byWidgetPredicate(
-              (w) => w is PlayerIcon && w.symbol == PlayerSymbol.add,
-            ),
-          ),
-          findsOneWidget,
-        );
+        expect(createBtn, findsOneWidget);
         expect(tester.getSize(createBtn).height, greaterThanOrEqualTo(44));
 
         // Zero legacy 18px rounded card rows.
         for (final voice in voices) {
-          final mat = tester.widget<Material>(
+          final container = tester.widget<Container>(
             find.byKey(ValueKey('voice_row_${voice.voiceId}')),
           );
-          expect(mat.borderRadius, isNull);
+          final dec = container.decoration as BoxDecoration?;
+          expect(dec?.borderRadius, isNull);
         }
 
         // Active bar appears only on selected row.
@@ -435,9 +410,6 @@ void main() {
           find.byKey(const ValueKey('voice_active_bar_natural')),
           findsNothing,
         );
-
-        // Hairline dividers: 1 per section header + 1 after each row.
-        expect(find.byType(Divider), findsNWidgets(2 + voices.length));
 
         // Right-aligned glyph X axis matches between custom and built-in rows.
         final customGlyph = find.byKey(const ValueKey('voice_row_symbol_custom_1'));

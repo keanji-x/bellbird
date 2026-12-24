@@ -1,15 +1,16 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/design/braun_primitives.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/design/player_symbol.dart';
 import '../../../core/design/sheet_container.dart';
 import '../../../core/l10n/app_strings.dart';
+import '../player/music_radio_models.dart';
 import 'braun_tactile_controls.dart';
 import 'fm_station_store.dart';
-import '../player/music_radio_models.dart';
 
-/// Compact v4 hairline FM Band Directory (7 official + custom `◉` stations).
+/// Unified FM Band Directory drawer (`17 FM 频段表`).
 Future<void> showFmBandDirectorySheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -17,6 +18,7 @@ Future<void> showFmBandDirectorySheet({
   required String activeStationId,
   required ValueChanged<FmStation> onSelect,
   required ValueChanged<FmStation> onEdit,
+  VoidCallback? onCreate,
   AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<void>(
@@ -26,34 +28,45 @@ Future<void> showFmBandDirectorySheet({
     useSafeArea: true,
     builder: (ctx) {
       final s = AppStrings.of(ctx);
-      final sheet = SheetContainer(
+      final sheet = BraunSheetScaffold(
         key: const Key('fm_band_directory_sheet'),
-        tint: palette.surfaceFlat,
+        palette: palette,
         title: s.radioBandDirectoryTitle,
+        primaryButtonLabel: onCreate == null
+            ? null
+            : '+ ${s.radioStationCreateTitle}',
+        primaryButtonKey: onCreate == null
+            ? null
+            : const Key('fm_band_create_btn'),
+        onPrimaryPressed: onCreate == null
+            ? null
+            : () {
+                HapticFeedback.selectionClick();
+                Navigator.of(ctx).pop();
+                onCreate();
+              },
         child: Material(
           type: MaterialType.transparency,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (int i = 0; i < stations.length; i++) ...[
-                if (i > 0) Divider(height: 1, thickness: 0.7, color: braunHairline(0.12)),
+              for (final station in stations)
                 _BandStationRow(
-                  station: stations[i],
-                  active: stations[i].id == activeStationId,
-                  accent: palette.accent,
+                  palette: palette,
+                  station: station,
+                  active: station.id == activeStationId,
                   onTap: () {
                     HapticFeedback.selectionClick();
                     Navigator.of(ctx).pop();
-                    onSelect(stations[i]);
+                    onSelect(station);
                   },
                   onEdit: () {
                     HapticFeedback.selectionClick();
                     Navigator.of(ctx).pop();
-                    onEdit(stations[i]);
+                    onEdit(station);
                   },
                 ),
-              ],
             ],
           ),
         ),
@@ -67,88 +80,72 @@ Future<void> showFmBandDirectorySheet({
 
 class _BandStationRow extends StatelessWidget {
   const _BandStationRow({
+    required this.palette,
     required this.station,
     required this.active,
-    required this.accent,
     required this.onTap,
     required this.onEdit,
   });
 
+  final MorandiPalette palette;
   final FmStation station;
   final bool active;
-  final Color accent;
   final VoidCallback onTap;
   final VoidCallback onEdit;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    return Row(
-      children: [
-        Expanded(
-          child: InkWell(
-            key: Key('fm_band_station_${station.id}'),
-            onTap: onTap,
+    final freqPrefix = station.isBuiltIn ? 'FM' : '◉';
+    return Container(
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: palette.hairline, width: 0.8),
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: KeyedSubtree(
+              key: Key('fm_band_station_${station.id}'),
+              child: BraunEtchedRow(
+                palette: palette,
+                leadingDotColor: station.palette.accent,
+                title:
+                    '$freqPrefix ${station.formattedFrequency} · ${station.displayName(s)}',
+                subtitle:
+                    '${station.bpm} BPM · ${station.isBuiltIn ? s.radioStationBuiltinTag : s.radioStationCustomTag}',
+                trailingText: active ? s.modelActiveTag : null,
+                isActiveState: active,
+                showBottomBorder: false,
+                contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                onTap: onTap,
+              ),
+            ),
+          ),
+          InkWell(
+            key: Key('fm_band_edit_${station.id}'),
+            borderRadius: BorderRadius.circular(8),
+            onTap: onEdit,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 52),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 10),
-                child: Row(
-                  children: [
-                    SizedBox(
-                      width: 74,
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          '${station.isBuiltIn ? 'FM' : '◉'} ${station.formattedFrequency}',
-                          style: TextStyle(
-                            color: active ? accent : sheetInk,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            fontFeatures: kTabularNums,
-                          ),
-                        ),
-                      ),
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(
+                    '${s.roleActionEdit} ›',
+                    style: TextStyle(
+                      color: palette.iconMuted,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            station.displayName(s),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: active ? accent : sheetInk,
-                              fontSize: 14.5,
-                              fontWeight: active ? FontWeight.w600 : FontWeight.w500,
-                            ),
-                          ),
-                          Text(
-                            '${station.bpm} BPM · ${station.isBuiltIn ? s.radioStationBuiltinTag : s.radioStationCustomTag}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: sheetMuted, fontSize: 11.5, fontFeatures: kTabularNums),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-        IconButton(
-          key: Key('fm_band_edit_${station.id}'),
-          tooltip: s.radioStationEditTitle,
-          onPressed: onEdit,
-          constraints: const BoxConstraints.tightFor(width: 48, height: 48),
-          icon: Icon(Icons.tune_rounded, size: 18, color: sheetMuted.withValues(alpha: 0.8)),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -181,7 +178,7 @@ final class FmStationRestored extends FmStationEditorResult {
   const FmStationRestored();
 }
 
-/// Unified Create (`existingStation == null`) or Edit sheet for built-in & custom stations.
+/// Unified Create (`existingStation == null`) or Edit sheet (`19 刻录 FM 电台`).
 Future<FmStationEditorResult?> showFmStationEditorSheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -202,6 +199,7 @@ Future<FmStationEditorResult?> showFmStationEditorSheet({
     useSafeArea: true,
     builder: (ctx) {
       final sheet = _FmStationEditorContent(
+        palette: palette,
         allStations: allStations,
         existingStation: existingStation,
         hasBuiltInOverride: hasBuiltInOverride,
@@ -220,6 +218,7 @@ Future<FmStationEditorResult?> showFmStationEditorSheet({
 
 class _FmStationEditorContent extends StatefulWidget {
   const _FmStationEditorContent({
+    required this.palette,
     required this.allStations,
     required this.existingStation,
     required this.hasBuiltInOverride,
@@ -230,6 +229,7 @@ class _FmStationEditorContent extends StatefulWidget {
     this.onShareStation,
   });
 
+  final MorandiPalette palette;
   final List<FmStation> allStations;
   final FmStation? existingStation;
   final bool hasBuiltInOverride;
@@ -240,7 +240,8 @@ class _FmStationEditorContent extends StatefulWidget {
   final VoidCallback? onShareStation;
 
   @override
-  State<_FmStationEditorContent> createState() => _FmStationEditorContentState();
+  State<_FmStationEditorContent> createState() =>
+      _FmStationEditorContentState();
 }
 
 class _FmStationEditorContentState extends State<_FmStationEditorContent> {
@@ -248,6 +249,7 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
 
   late double _freqMhz;
   late int _paletteIndex;
+  bool _palettePickedByUser = false;
   late int _bpm;
   late final TextEditingController _nameCtrl;
   late final TextEditingController _captionCtrl;
@@ -269,16 +271,19 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
         .toList(growable: false);
     _paletteIndex = (ex?.paletteIndex ?? widget.initialPaletteIndex).abs() % 5;
     _bpm = (ex?.bpm ?? widget.initialBpm).clamp(60, 160);
-    _freqMhz = ex?.frequencyMhz ?? _findFreeFreq(widget.initialFrequencyMhz ?? 93.6);
+    _freqMhz =
+        ex?.frequencyMhz ?? _findFreeFreq(widget.initialFrequencyMhz ?? 93.6);
     _nameCtrl = TextEditingController(text: ex?.customName ?? '');
-    _captionCtrl = TextEditingController(text: ex?.caption ?? widget.initialCaption);
+    _captionCtrl = TextEditingController(
+      text: ex?.caption ?? widget.initialCaption,
+    );
   }
 
   double _findFreeFreq(double preferred) {
     final base = FmStationStore.snapFrequency(preferred);
     bool taken(double f) => _occupiedFreqs.any((o) => (o - f).abs() < 0.15);
     if (!taken(base)) return base;
-    for (int d = 1; d <= 100; d++) {
+    for (var d = 1; d <= 100; d++) {
       final up = FmStationStore.snapFrequency(base + d * 0.2);
       if (up <= FmStationStore.maxFrequencyMhz && !taken(up)) return up;
       final dn = FmStationStore.snapFrequency(base - d * 0.2);
@@ -301,7 +306,9 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
     Navigator.of(context).pop(
       FmStationSaved(
         frequencyMhz: _freqMhz,
-        name: name.isNotEmpty ? name : (widget.existingStation?.displayName(s) ?? ''),
+        name: name.isNotEmpty
+            ? name
+            : (widget.existingStation?.displayName(s) ?? ''),
         caption: _captionCtrl.text.trim(),
         bpm: _bpm,
         paletteIndex: _paletteIndex,
@@ -320,136 +327,132 @@ class _FmStationEditorContentState extends State<_FmStationEditorContent> {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final pal = MorandiPalette.orderedFallbacks[_paletteIndex % 5];
+    final pal = _palettePickedByUser
+        ? MorandiPalette.orderedFallbacks[_paletteIndex % 5]
+        : widget.palette;
     final canCommit = _canCommit;
 
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
-      child: SheetContainer(
+      child: BraunSheetScaffold(
         key: const Key('fm_station_editor_sheet'),
-        tint: pal.surfaceFlat,
+        palette: pal,
         title: _isCreate ? s.radioStationCreateTitle : s.radioStationEditTitle,
-        action: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (!_isCreate && widget.onShareStation != null)
-              IconButton(
+        headerExtra: (!_isCreate && widget.onShareStation != null)
+            ? IconButton(
                 key: const Key('fm_station_share_btn'),
                 tooltip: s.radioSharePosterTooltip,
                 onPressed: widget.onShareStation,
                 padding: EdgeInsets.zero,
-                constraints: const BoxConstraints.tightFor(width: 44, height: 44),
+                constraints: const BoxConstraints.tightFor(
+                  width: 44,
+                  height: 44,
+                ),
                 icon: PlayerIcon(
                   PlayerSymbol.share,
                   size: 19,
-                  color: sheetInk.withValues(alpha: 0.88),
+                  color: pal.iconMuted,
                 ),
-              ),
-            TextButton(
-              key: const Key('fm_station_commit_btn'),
-              onPressed: canCommit ? () => _commit(s) : null,
-              child: Text(
-                _isCreate ? s.radioStationCommitAction : s.radioStationSaveAction,
-                style: TextStyle(
-                  color: canCommit ? pal.accent : sheetMuted.withValues(alpha: 0.45),
-                  fontSize: 14.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-            ),
-          ],
-        ),
+              )
+            : null,
+        primaryButtonLabel: _isCreate
+            ? s.radioStationCommitAction
+            : s.radioStationSaveAction,
+        primaryButtonKey: const Key('fm_station_commit_btn'),
+        primaryEnabled: canCommit,
+        onPrimaryPressed: canCommit ? () => _commit(s) : null,
+        secondaryLinkLabel:
+            (_isBuiltInEdit && widget.hasBuiltInOverride)
+                ? s.radioStationRestoreDefault
+                : (!_isCreate && !_isBuiltInEdit ? s.radioStationDelete : null),
+        secondaryLinkKey:
+            (_isBuiltInEdit && widget.hasBuiltInOverride)
+                ? const Key('fm_station_restore_btn')
+                : (!_isCreate && !_isBuiltInEdit
+                      ? const Key('fm_station_delete_btn')
+                      : null),
+        onSecondaryLink: (_isBuiltInEdit && widget.hasBuiltInOverride)
+            ? () => Navigator.of(context).pop(const FmStationRestored())
+            : (!_isCreate && !_isBuiltInEdit
+                  ? () => Navigator.of(context).pop(const FmStationDeleted())
+                  : null),
         child: Material(
           type: MaterialType.transparency,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              BraunSectionRow(
+              BraunSectionLabel(
+                palette: pal,
                 label: s.radioStationPickFreeFreq,
-                trailing: Text(
-                  'FM ${_freqMhz.toStringAsFixed(1)} MHz',
-                  key: const Key('fm_station_freq_readout'),
-                  style: TextStyle(color: pal.accent, fontSize: 13, fontWeight: FontWeight.w600, fontFeatures: kTabularNums),
-                ),
+                trailingActionLabel: 'FM ${_freqMhz.toStringAsFixed(1)} MHz',
+                trailingKey: const Key('fm_station_freq_readout'),
+                padding: const EdgeInsets.only(top: 2, bottom: 6),
               ),
               if (!_isBuiltInEdit) ...[
-                const SizedBox(height: 6),
                 BraunFmRuler(
                   key: const Key('fm_station_free_ruler'),
-                  accent: pal.accent,
+                  palette: pal,
                   frequencyMhz: _freqMhz,
                   occupiedFrequencies: _occupiedFreqs,
                   onPickFrequency: (f) => setState(() => _freqMhz = f),
                 ),
-                Text(s.radioStationPickFreeFreqHint, style: TextStyle(color: sheetMuted.withValues(alpha: 0.72), fontSize: 11.5)),
-              ],
-              const SizedBox(height: 14),
-              BraunSectionRow(
-                label: s.radioStationNameLabel,
-                trailing: Text(
-                  '${_nameCtrl.text.characters.length}/$_maxNameChars',
-                  style: TextStyle(color: sheetMuted.withValues(alpha: 0.72), fontSize: 11.5, fontFeatures: kTabularNums),
+                const SizedBox(height: 4),
+                Text(
+                  s.radioStationPickFreeFreqHint,
+                  style: TextStyle(color: pal.iconMuted, fontSize: 11.5),
                 ),
-              ),
-              TextField(
-                key: const Key('fm_station_name_field'),
+              ],
+              const SizedBox(height: 10),
+              BraunEtchedField(
+                palette: pal,
+                fieldKey: const Key('fm_station_name_field'),
+                label: s.radioStationNameLabel,
+                trailingActionLabel:
+                    '${_nameCtrl.text.characters.length}/$_maxNameChars',
                 controller: _nameCtrl,
                 maxLength: _maxNameChars,
+                hintText: widget.existingStation?.displayName(s) ?? '',
                 onChanged: (_) => setState(() {}),
-                style: const TextStyle(color: sheetInk, fontSize: 16, fontWeight: FontWeight.w600),
-                decoration: InputDecoration(
-                  hintText: widget.existingStation?.displayName(s) ?? '',
-                  hintStyle: TextStyle(color: sheetMuted.withValues(alpha: 0.5), fontWeight: FontWeight.w400),
-                  counterText: '',
-                  enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: braunHairline(), width: 0.9)),
-                  focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: pal.accent, width: 1.2)),
-                  isDense: true,
-                  contentPadding: const EdgeInsets.symmetric(vertical: 9),
-                ),
               ),
-              const SizedBox(height: 14),
-              BraunSectionRow(
-                label: s.radioStationPaletteLabel,
-                trailing: Text(_paletteName(s, _paletteIndex), style: const TextStyle(color: sheetMuted, fontSize: 12)),
-              ),
-              BraunPaletteDots(selectedIndex: _paletteIndex, onSelect: (i) => setState(() => _paletteIndex = i)),
               const SizedBox(height: 12),
-              BraunSectionRow(
-                label: s.radioStationDescAndBpmLabel,
-                trailing: Text('$_bpm BPM', style: const TextStyle(color: sheetMuted, fontSize: 12, fontFeatures: kTabularNums)),
+              BraunSectionLabel(
+                palette: pal,
+                label: s.radioStationPaletteLabel,
+                trailingActionLabel: _paletteName(s, _paletteIndex),
+                padding: const EdgeInsets.only(top: 4, bottom: 4),
               ),
-              const SizedBox(height: 6),
-              BraunPromptBox(
+              BraunPaletteDots(
+                palette: pal,
+                selectedIndex: _paletteIndex,
+                onSelect: (i) => setState(() {
+                  _paletteIndex = i;
+                  _palettePickedByUser = true;
+                }),
+              ),
+              const SizedBox(height: 8),
+              BraunEtchedField(
+                palette: pal,
                 fieldKey: const Key('fm_station_caption_field'),
+                label: s.radioStationDescAndBpmLabel,
+                trailingActionLabel: '$_bpm BPM',
                 controller: _captionCtrl,
                 hintText: s.radioTunePromptHint,
+                minLines: 2,
+                maxLines: 3,
                 onChanged: (_) => setState(() {}),
               ),
-              const SizedBox(height: 12),
-              if (_isCreate)
+              if (_isCreate) ...[
+                const SizedBox(height: 10),
                 Text(
                   s.radioStationCreateFooterHint,
-                  style: TextStyle(color: sheetMuted.withValues(alpha: 0.68), fontSize: 11.5, height: 1.4),
-                )
-              else if (_isBuiltInEdit && widget.hasBuiltInOverride)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton(
-                    key: const Key('fm_station_restore_btn'),
-                    onPressed: () => Navigator.of(context).pop(const FmStationRestored()),
-                    child: Text(s.radioStationRestoreDefault, style: TextStyle(color: pal.accent, fontSize: 13)),
-                  ),
-                )
-              else if (!_isBuiltInEdit)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton(
-                    key: const Key('fm_station_delete_btn'),
-                    onPressed: () => Navigator.of(context).pop(const FmStationDeleted()),
-                    child: Text(s.radioStationDelete, style: const TextStyle(color: Color(0xFFF3B6A5), fontSize: 13)),
+                  style: TextStyle(
+                    color: pal.iconMuted,
+                    fontSize: 11.5,
+                    height: 1.4,
                   ),
                 ),
+              ],
             ],
           ),
         ),
