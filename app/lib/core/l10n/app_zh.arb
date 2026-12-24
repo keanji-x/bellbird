@@ -549,5 +549,8 @@
   "radioTuningWriteSongAction": "尝试写一首歌",
   "radioTuningSkipAction": "跳过",
   "radioThermalCooldownBlocked": "机身偏热 · 等待降温",
-  "radioThermalSwitchCached": "切换到本地有曲频段"
+  "radioThermalSwitchCached": "切换到本地有曲频段",
+  "radioLyricEstimateDuration": "约 {duration}",
+  "radioLyricEstimateOverCapacity": "约 {duration} · 词量偏长",
+  "radioLyricLiveAudioPlayingHint": "{station} 已出声 · 继续写词不打断"
 }

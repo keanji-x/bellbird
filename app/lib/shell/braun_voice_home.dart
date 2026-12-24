@@ -8,6 +8,8 @@ import '../features/models/model_store_controller.dart';
 import '../features/infinity_fm/player/infinity_fm_coordinator.dart';
 import '../features/infinity_fm/player/infinity_fm_workspace.dart';
 import '../features/infinity_fm/player/music_radio_controller.dart';
+import '../features/infinity_fm/player/music_radio_models.dart';
+import '../features/infinity_fm/studio/fm_station_onboarding_page.dart';
 import '../core/l10n/app_strings.dart';
 import '../core/capabilities/model_capabilities.dart';
 import '../core/capabilities/terminal_workspace.dart';
@@ -53,6 +55,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   AppLanguageController? _languageController;
   bool _modelsOpenedDuringDeferral = false;
   bool _retryingCrashLoop = false;
+  int _musicActivateSeq = 0;
+  bool _musicActivationLoaded = false;
+  bool _musicOnboardingDismissed = false;
+  bool _isFirstTimeTuningSession = false;
 
   @override
   void initState() {
@@ -138,16 +144,23 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         _ctrl.engineStatus.ready &&
         _ctrl.capabilities.modality == ModelModality.music;
     if (isMusic && !_musicCtrl.active) {
-      unawaited(
-        _musicCtrl.activate(
-          engineGeneration: _ctrl.engineStatus.engineGeneration,
-        ),
-      );
+      unawaited(_activateMusicController(_ctrl.engineStatus.engineGeneration));
     } else if (isMusic && _musicCtrl.active) {
       _musicCtrl.onEngineGenerationChanged(
         _ctrl.engineStatus.engineGeneration,
       );
+      if (_musicCtrl.favorites.isNotEmpty ||
+          _musicCtrl.recentTracks.isNotEmpty ||
+          _musicCtrl.isPlaying ||
+          _musicCtrl.isPaused ||
+          _musicCtrl.state == MusicPlaybackState.error) {
+        _isFirstTimeTuningSession = false;
+        _musicOnboardingDismissed = true;
+      }
     } else if (!isMusic && _musicCtrl.active) {
+      _musicActivateSeq++;
+      _musicActivationLoaded = false;
+      _isFirstTimeTuningSession = false;
       unawaited(_musicCtrl.deactivate());
     }
     if (isMusic) {
@@ -155,6 +168,42 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
     if (mounted) setState(() {});
   }
+
+  Future<void> _activateMusicController(int engineGen) async {
+    final seq = ++_musicActivateSeq;
+    _musicActivationLoaded = false;
+    await _musicCtrl.activate(engineGeneration: engineGen);
+    if (!mounted || seq != _musicActivateSeq || !_musicCtrl.active) return;
+    _musicActivationLoaded = true;
+    if (_musicCtrl.favorites.isNotEmpty ||
+        _musicCtrl.recentTracks.isNotEmpty ||
+        _musicCtrl.state != MusicPlaybackState.idle ||
+        _musicCtrl.continuousRadioActive ||
+        _musicCtrl.coldIntroState != ColdIntroJobState.idle ||
+        _musicCtrl.stationReadinessMap.values.any(
+          (r) => r != StationReadiness.cold,
+        )) {
+      _musicOnboardingDismissed = true;
+    }
+    setState(() {});
+  }
+
+  bool get _shouldShowMusicOnboarding =>
+      !_ctrl.missingModel &&
+      !_ctrl.loading &&
+      _ctrl.engineStatus.ready &&
+      _ctrl.capabilities.modality == ModelModality.music &&
+      _musicCtrl.active &&
+      _musicActivationLoaded &&
+      !_musicOnboardingDismissed &&
+      _musicCtrl.favorites.isEmpty &&
+      _musicCtrl.recentTracks.isEmpty &&
+      _musicCtrl.state == MusicPlaybackState.idle &&
+      !_musicCtrl.continuousRadioActive &&
+      _musicCtrl.coldIntroState == ColdIntroJobState.idle &&
+      _musicCtrl.stationReadinessMap.values.every(
+        (r) => r == StationReadiness.cold,
+      );
 
   void _syncMusicAppearanceIfActive() {
     if (!mounted ||
@@ -440,6 +489,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         onSaveFavorite: () => unawaited(_musicCoordinator.saveCurrentClip()),
         onSharePoster: () => unawaited(_musicCoordinator.shareCurrentPoster()),
         onWriteSong: () => unawaited(_musicCoordinator.openWriteSongSheet()),
+        isFirstTimeTuning: _isFirstTimeTuningSession,
       );
     }
     return TtsReadingWorkspace(
@@ -461,6 +511,28 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
 
   @override
   Widget build(BuildContext context) {
+    if (_shouldShowMusicOnboarding) {
+      final onboarding = FirstTimeStationOnboardingPage(
+        stations: _musicCtrl.stations,
+        initialStationId: _musicCtrl.station.id,
+        onOpenSettings: _openSettings,
+        languageController: _effectiveLanguageController,
+        onLoadStation: (station) {
+          setState(() {
+            _musicOnboardingDismissed = true;
+            _isFirstTimeTuningSession = true;
+          });
+          unawaited(
+            _musicCtrl.selectStation(station.id, startImmediately: true),
+          );
+        },
+      );
+      if (AppLanguageScope.maybeOf(context) != null) return onboarding;
+      return AppLanguageScope(
+        controller: _effectiveLanguageController,
+        child: onboarding,
+      );
+    }
     final showMissingModel = _ctrl.missingModel;
     final workspace = _resolveWorkspace(showMissingModel: showMissingModel);
     final content = PaletteTransitionScope(

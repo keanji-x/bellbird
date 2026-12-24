@@ -1817,4 +1817,19 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioThermalSwitchCached => 'สลับไปคลื่นที่มีเพลงในเครื่อง';
+
+  @override
+  String radioLyricEstimateDuration(String duration) {
+    return '~$duration';
+  }
+
+  @override
+  String radioLyricEstimateOverCapacity(String duration) {
+    return '~$duration · เนื้อเพลงยาวเกินไป';
+  }
+
+  @override
+  String radioLyricLiveAudioPlayingHint(String station) {
+    return '$station กำลังเล่น · เขียนต่อได้เลย';
+  }
 }

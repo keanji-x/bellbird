@@ -158,6 +158,11 @@ class InfinityFmViewState {
       }
     }
 
+    final activeTake = controller.activeTake;
+    final takeFav = activeTake == null
+        ? null
+        : controller.favoriteStatusFor(activeTake.takeId);
+
     return InfinityFmViewState(
       station: controller.station,
       stations: controller.stations,
@@ -193,8 +198,13 @@ class InfinityFmViewState {
       rollingContinuation: controller.tune.rollingContinuation,
       rollingAccumulatedMs: controller.rollingAccumulatedMs,
       rollingSegmentCount: controller.rollingSegmentCount,
-      isFavorited: controller.isCurrentSegmentFavorited,
-      savingFavorite: controller.savingFavorite,
+      isFavorited:
+          controller.isCurrentSegmentFavorited ||
+          takeFav == TakeFavoriteStatus.saved,
+      savingFavorite:
+          controller.savingFavorite ||
+          takeFav == TakeFavoriteStatus.saving ||
+          takeFav == TakeFavoriteStatus.pendingEof,
       segmentId: controller.segmentId,
       prebufferedSegmentId: controller.prebufferedSegmentId,
       resumeLyrics: resumeLyrics,

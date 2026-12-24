@@ -32,7 +32,9 @@ class InfinityFmFlowCoordinator {
     required this.getContext,
     required this.getLanguageController,
     required this.showSnack,
-  });
+  }) {
+    controller.addListener(_handlePendingFavoritesChanged);
+  }
 
   final MusicRadioController controller;
   final VoicePlatformBridge bridge;
@@ -41,24 +43,116 @@ class InfinityFmFlowCoordinator {
   final AppLanguageController Function() getLanguageController;
   final void Function(String message) showSnack;
 
+  final Set<String> _pendingFavoriteTakeIds = <String>{};
   bool _disposed = false;
   bool _pickingPoster = false;
 
   bool get _alive => !_disposed && isMounted();
 
+  bool get _isControllerSessionActive =>
+      controller.isPlaying ||
+      controller.isPaused ||
+      controller.isGenerating ||
+      controller.continuousRadioActive;
+
+  void _handlePendingFavoritesChanged() {
+    if (_pendingFavoriteTakeIds.isEmpty || !_alive) return;
+    for (final takeId in List<String>.of(_pendingFavoriteTakeIds)) {
+      final status = controller.favoriteStatusFor(takeId);
+      if (status == TakeFavoriteStatus.saved ||
+          status == TakeFavoriteStatus.notFavorited) {
+        _pendingFavoriteTakeIds.remove(takeId);
+      } else if (status == TakeFavoriteStatus.failed) {
+        _pendingFavoriteTakeIds.remove(takeId);
+        showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
+      }
+    }
+  }
+
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
+    _pendingFavoriteTakeIds.clear();
+    controller.removeListener(_handlePendingFavoritesChanged);
+  }
+
+  Map<String, FmStationReadiness> _mapStationReadiness() => {
+    for (final entry in controller.stationReadinessMap.entries)
+      entry.key: switch (entry.value) {
+        StationReadiness.ready => FmStationReadiness.ready,
+        StationReadiness.loading => FmStationReadiness.loading,
+        StationReadiness.cold => FmStationReadiness.cold,
+      },
+  };
+
+  MusicTrackPlan _compileLyricEstimate(
+    String rawLyrics,
+    FmStation station,
+    int bpm,
+  ) => MusicPromptCompiler.compile(
+    stationId: station.id,
+    stationRevision: station.stationRevision,
+    baseCaption: station.caption,
+    bpm: bpm,
+    keyscale: station.keyscale,
+    timesignature: station.timesignature,
+    seed: 0,
+    renderMode: controller.tune.renderMode,
+    mode: MusicPlaybackMode.lockedOneShot,
+    lyrics: rawLyrics,
+    capabilities: controller.capabilities,
+  );
+
+  String? _formatDurationEstimate(
+    BuildContext ctx,
+    String rawLyrics,
+    FmStation station,
+    int bpm,
+  ) {
+    final plan = _compileLyricEstimate(rawLyrics, station, bpm);
+    if (!plan.isVocal) return null;
+    final totalSecs = plan.durationSecs.round().clamp(0, 3599);
+    final mins = totalSecs ~/ 60;
+    final secs = totalSecs % 60;
+    final formatted = '$mins:${secs.toString().padLeft(2, '0')}';
+    final s = AppStrings.of(ctx);
+    return plan.exceedsLyricCapacity
+        ? s.radioLyricEstimateOverCapacity(formatted)
+        : s.radioLyricEstimateDuration(formatted);
+  }
+
+  bool _isOverLyricCapacity(String rawLyrics, FmStation station, int bpm) {
+    final plan = _compileLyricEstimate(rawLyrics, station, bpm);
+    return plan.isVocal && plan.exceedsLyricCapacity;
+  }
+
+  String? _buildLiveAudioHint(BuildContext ctx) {
+    if (!controller.isPlaying) return null;
+    final s = AppStrings.of(ctx);
+    final st = controller.station;
+    return s.radioLyricLiveAudioPlayingHint(
+      'FM ${st.formattedFrequency} ${st.shortDisplayName(s)}',
+    );
   }
 
   Future<void> openTuneSheet() async {
     if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
+    final beforeTune = controller.tune;
     final nextTune = await showRadioTuneSheet(
       context: getContext(),
       palette: controller.palette,
-      currentTune: controller.tune,
+      currentTune: beforeTune,
       languageController: getLanguageController(),
       hooks: RadioComposerHooks(
         stations: controller.stations,
+        stationReadiness: _mapStationReadiness(),
+        readinessListenable: controller,
+        liveStationReadiness: _mapStationReadiness,
+        estimateDurationLabel: (raw, st, bpm) =>
+            _formatDurationEstimate(getContext(), raw, st, bpm),
+        isDurationOverCapacity: _isOverLyricCapacity,
+        liveAudioListenable: controller,
+        liveAudioHintBuilder: _buildLiveAudioHint,
         hasBuiltInOverride: controller.studio.hasBuiltInOverride,
         lyricsNotebook: controller.lyricsNotebook,
         probeRecords: controller.probeRecords,
@@ -96,6 +190,76 @@ class InfinityFmFlowCoordinator {
       ),
     );
     if (!_alive || nextTune == null) return;
+    final isPureStationSwitch =
+        nextTune.presetId != beforeTune.presetId &&
+        nextTune.customCaption.trim().isEmpty &&
+        nextTune.bpm == null &&
+        nextTune.keyscale == null &&
+        nextTune.rollingContinuation == beforeTune.rollingContinuation &&
+        nextTune.renderMode == beforeTune.renderMode &&
+        nextTune.activeLyricId == beforeTune.activeLyricId &&
+        (nextTune.customLyrics ?? '') == (beforeTune.customLyrics ?? '');
+    if (isPureStationSwitch) {
+      final isReady =
+          controller.stationReadiness(nextTune.presetId) ==
+          StationReadiness.ready;
+      await controller.selectStation(
+        nextTune.presetId,
+        startImmediately: !(_isControllerSessionActive && isReady),
+      );
+      return;
+    }
+    if (controller.playbackMode == MusicPlaybackMode.lockedOneShot &&
+        nextTune.activeLyricId == null &&
+        (nextTune.customLyrics ?? '').trim().isEmpty) {
+      final onlyLyricCleared =
+          nextTune.presetId == beforeTune.presetId &&
+          nextTune.customCaption.trim() == beforeTune.customCaption.trim() &&
+          nextTune.bpm == beforeTune.bpm &&
+          nextTune.keyscale == beforeTune.keyscale &&
+          nextTune.rollingContinuation == beforeTune.rollingContinuation &&
+          nextTune.renderMode == beforeTune.renderMode;
+      if (onlyLyricCleared) {
+        await controller.unlockLyricToRadio(startImmediately: true);
+      } else {
+        if (_isControllerSessionActive) {
+          await controller.stop();
+          if (!_alive) return;
+        }
+        await controller.unlockLyricToRadio(startImmediately: false);
+        if (!_alive) return;
+        await controller.applyTune(nextTune, startImmediately: true);
+      }
+      return;
+    }
+    if (nextTune.activeLyricId != null &&
+        (nextTune.customLyrics ?? '').trim().isNotEmpty &&
+        nextTune.activeLyricId != beforeTune.activeLyricId) {
+      final onlyLyricChanged =
+          nextTune.presetId == beforeTune.presetId &&
+          nextTune.customCaption.trim() == beforeTune.customCaption.trim() &&
+          nextTune.bpm == beforeTune.bpm &&
+          nextTune.keyscale == beforeTune.keyscale &&
+          nextTune.renderMode == beforeTune.renderMode;
+      if (onlyLyricChanged) {
+        await controller.lockLyric(
+          nextTune.activeLyricId!,
+          startImmediately: true,
+        );
+      } else {
+        if (_isControllerSessionActive) {
+          await controller.stop();
+          if (!_alive) return;
+        }
+        await controller.applyTune(nextTune, startImmediately: false);
+        if (!_alive) return;
+        await controller.lockLyric(
+          nextTune.activeLyricId!,
+          startImmediately: true,
+        );
+      }
+      return;
+    }
     await controller.applyTune(nextTune, startImmediately: true);
   }
 
@@ -139,13 +303,13 @@ class InfinityFmFlowCoordinator {
       onPlayCachedTrack: (id) => unawaited(controller.playCachedTrack(id)),
       onPromoteCachedToFavorite: controller.promoteCachedToFavorite,
       onSelectLyric: (draft) {
-        final nextTune = controller.tune.copyWith(
-          customLyrics: draft.rawLyrics,
-          activeLyricId: draft.id,
-        );
-        unawaited(controller.applyTune(nextTune, startImmediately: true));
+        unawaited(controller.lockLyric(draft.id, startImmediately: true));
       },
       onSwitchToInstrumental: () {
+        if (controller.playbackMode == MusicPlaybackMode.lockedOneShot) {
+          unawaited(controller.unlockLyricToRadio(startImmediately: false));
+          return;
+        }
         final nextTune = controller.tune.copyWith(
           customLyrics: '',
           clearActiveLyricId: true,
@@ -165,11 +329,18 @@ class InfinityFmFlowCoordinator {
   Future<void> _createLyricFromLibrary() async {
     if (!_alive) return;
     LyricDraft? persistedDraft;
+    final station = controller.station;
+    final bpm = controller.tune.effectiveBpm;
     final res = await showLyricStationerySheet(
       context: getContext(),
       palette: controller.palette,
       initialTitle: '',
       initialRawLyrics: '',
+      liveAudioListenable: controller,
+      liveAudioHintBuilder: _buildLiveAudioHint,
+      estimateDurationLabel: (raw) =>
+          _formatDurationEstimate(getContext(), raw, station, bpm),
+      isDurationOverCapacity: (raw) => _isOverLyricCapacity(raw, station, bpm),
       languageController: getLanguageController(),
       onSaveDraft: (draftResult) async {
         if (!_alive || draftResult.rawLyrics.isEmpty) return true;
@@ -189,17 +360,28 @@ class InfinityFmFlowCoordinator {
       return;
     }
     if (!res.saveAndSing) return;
-    await controller.applyTune(
-      controller.tune.copyWith(
-        customLyrics: draft.rawLyrics,
-        activeLyricId: draft.id,
-      ),
-      startImmediately: true,
-    );
+    await controller.singLyricImmediately(draft.id);
   }
 
   Future<void> saveCurrentClip() async {
     if (!_alive) return;
+    final activeTake = controller.activeTake;
+    if (activeTake != null) {
+      if (controller.favoriteStatusFor(activeTake.takeId) ==
+          TakeFavoriteStatus.saved) {
+        return;
+      }
+      final status = await controller.requestFavoriteTake(activeTake.takeId);
+      if (status == TakeFavoriteStatus.pendingEof) {
+        _pendingFavoriteTakeIds.add(activeTake.takeId);
+      } else if (status == TakeFavoriteStatus.saved) {
+        _pendingFavoriteTakeIds.remove(activeTake.takeId);
+      } else if (status == TakeFavoriteStatus.failed && _alive) {
+        _pendingFavoriteTakeIds.remove(activeTake.takeId);
+        showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
+      }
+      return;
+    }
     final s = AppStrings.of(getContext());
     await controller.saveCurrentClip(title: controller.station.displayName(s));
   }

@@ -1818,4 +1818,19 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioThermalSwitchCached => 'Switch to cached station';
+
+  @override
+  String radioLyricEstimateDuration(String duration) {
+    return '~$duration';
+  }
+
+  @override
+  String radioLyricEstimateOverCapacity(String duration) {
+    return '~$duration · lyrics too long';
+  }
+
+  @override
+  String radioLyricLiveAudioPlayingHint(String station) {
+    return '$station playing · keep writing';
+  }
 }

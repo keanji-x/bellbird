@@ -3402,6 +3402,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Switch to cached station'**
   String get radioThermalSwitchCached;
+
+  /// No description provided for @radioLyricEstimateDuration.
+  ///
+  /// In en, this message translates to:
+  /// **'~{duration}'**
+  String radioLyricEstimateDuration(String duration);
+
+  /// No description provided for @radioLyricEstimateOverCapacity.
+  ///
+  /// In en, this message translates to:
+  /// **'~{duration} · lyrics too long'**
+  String radioLyricEstimateOverCapacity(String duration);
+
+  /// No description provided for @radioLyricLiveAudioPlayingHint.
+  ///
+  /// In en, this message translates to:
+  /// **'{station} playing · keep writing'**
+  String radioLyricLiveAudioPlayingHint(String station);
 }
 
 class _AppLocalizationsDelegate

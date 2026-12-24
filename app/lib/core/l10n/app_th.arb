@@ -549,5 +549,8 @@
   "radioTuningWriteSongAction": "ลองแต่งเพลง",
   "radioTuningSkipAction": "ข้าม",
   "radioThermalCooldownBlocked": "เครื่องร้อน · รอให้เย็นลง",
-  "radioThermalSwitchCached": "สลับไปคลื่นที่มีเพลงในเครื่อง"
+  "radioThermalSwitchCached": "สลับไปคลื่นที่มีเพลงในเครื่อง",
+  "radioLyricEstimateDuration": "~{duration}",
+  "radioLyricEstimateOverCapacity": "~{duration} · เนื้อเพลงยาวเกินไป",
+  "radioLyricLiveAudioPlayingHint": "{station} กำลังเล่น · เขียนต่อได้เลย"
 }

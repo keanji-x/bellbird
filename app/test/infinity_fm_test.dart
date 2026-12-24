@@ -3874,7 +3874,19 @@ void main() {
         final fake = FakeVoicePlatformBridge(
           voices: const [],
           engineStatus: _musicStatus(),
-        );
+        )..musicFavorites = const [
+          MusicFavorite(
+            id: 'fav_warm_stall',
+            title: 'Warm Track',
+            presetId: 'rainy_jazz',
+            seed: 301,
+            bpm: 92,
+            caption: 'warm jazz',
+            durationMs: 30000,
+            sizeBytes: 5760044,
+            createdAtMs: 1700000000000,
+          ),
+        ];
         await tester.pumpWidget(BellbirdApp(bridge: fake));
         await tester.pumpAndSettle();
 

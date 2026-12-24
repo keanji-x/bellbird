@@ -34,7 +34,10 @@ Future<LyricStationeryResult?> showLyricStationerySheet({
   required String initialRawLyrics,
   String? existingDraftId,
   String? liveAudioHint,
+  Listenable? liveAudioListenable,
+  String? Function(BuildContext context)? liveAudioHintBuilder,
   String? Function(String rawLyrics)? estimateDurationLabel,
+  bool Function(String rawLyrics)? isDurationOverCapacity,
   Future<bool> Function(LyricStationeryResult result)? onSaveDraft,
   AppLanguageController? languageController,
 }) {
@@ -52,7 +55,10 @@ Future<LyricStationeryResult?> showLyricStationerySheet({
         initialRawLyrics: initialRawLyrics,
         existingDraftId: existingDraftId,
         liveAudioHint: liveAudioHint,
+        liveAudioListenable: liveAudioListenable,
+        liveAudioHintBuilder: liveAudioHintBuilder,
         estimateDurationLabel: estimateDurationLabel,
+        isDurationOverCapacity: isDurationOverCapacity,
         onSaveDraft: onSaveDraft,
       );
       return languageController == null
@@ -83,7 +89,10 @@ class _LyricStationeryContent extends StatefulWidget {
     required this.initialRawLyrics,
     this.existingDraftId,
     this.liveAudioHint,
+    this.liveAudioListenable,
+    this.liveAudioHintBuilder,
     this.estimateDurationLabel,
+    this.isDurationOverCapacity,
     this.onSaveDraft,
   });
 
@@ -92,7 +101,10 @@ class _LyricStationeryContent extends StatefulWidget {
   final String initialRawLyrics;
   final String? existingDraftId;
   final String? liveAudioHint;
+  final Listenable? liveAudioListenable;
+  final String? Function(BuildContext context)? liveAudioHintBuilder;
   final String? Function(String rawLyrics)? estimateDurationLabel;
+  final bool Function(String rawLyrics)? isDurationOverCapacity;
   final Future<bool> Function(LyricStationeryResult result)? onSaveDraft;
 
   @override
@@ -184,7 +196,18 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     if (saveAndSing && !hasSingable) return;
     if (compiled.isEmpty) {
       _popped = true;
-      Navigator.of(context).pop();
+      if (widget.initialRawLyrics.trim().isNotEmpty) {
+        Navigator.of(context).pop(
+          const LyricStationeryResult(
+            title: '',
+            rawLyrics: '',
+            saveAndSing: false,
+            existingDraftId: null,
+          ),
+        );
+      } else {
+        Navigator.of(context).pop();
+      }
       return;
     }
 
@@ -331,13 +354,52 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     });
   }
 
+  Widget _buildLiveAudioHintRow(MorandiPalette pal, String audioHint) {
+    if (audioHint.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      key: const Key('lyric_live_audio_hint'),
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              color: pal.success,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              audioHint,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: pal.inkSecondary,
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
-    final audioHint = widget.liveAudioHint?.trim() ?? '';
+    final compiled = _compiledLyrics();
     final durationLabel =
-        widget.estimateDurationLabel?.call(_compiledLyrics())?.trim() ?? '';
+        widget.estimateDurationLabel?.call(compiled)?.trim() ?? '';
+    final isOverCapacity =
+        durationLabel.isNotEmpty &&
+        (widget.isDurationOverCapacity?.call(compiled) ?? false);
+    final liveAudioListenable = widget.liveAudioListenable;
+    final liveAudioHintBuilder = widget.liveAudioHintBuilder;
     var vocalSectionIndex = 0;
 
     return PopScope(
@@ -415,40 +477,19 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                     ),
                   ),
                 ],
-                if (audioHint.isNotEmpty) ...[
-                  Padding(
-                    key: const Key('lyric_live_audio_hint'),
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(
-                            color: pal.success,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            audioHint,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              color: pal.inkSecondary,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
+                if (liveAudioListenable != null && liveAudioHintBuilder != null)
+                  ListenableBuilder(
+                    listenable: liveAudioListenable,
+                    builder: (ctx, _) => _buildLiveAudioHintRow(
+                      pal,
+                      liveAudioHintBuilder(ctx)?.trim() ?? '',
                     ),
+                  )
+                else
+                  _buildLiveAudioHintRow(
+                    pal,
+                    widget.liveAudioHint?.trim() ?? '',
                   ),
-                ],
                 ExcludeFocus(
                   excluding: _saving,
                   child: AbsorbPointer(
@@ -584,7 +625,9 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    color: pal.iconMuted,
+                                    color: isOverCapacity
+                                        ? pal.warning
+                                        : pal.iconMuted,
                                     fontSize: 12,
                                     fontWeight: FontWeight.w500,
                                     fontFeatures: const [
