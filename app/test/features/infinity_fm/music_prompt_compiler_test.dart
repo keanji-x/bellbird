@@ -115,13 +115,15 @@ void main() {
       final bridge = AndroidMusicBridge(channel: ch);
       expect(await bridge.musicGetCapabilities(), equals(_aceV7));
 
-      for (final full in [false, true]) {
-        await bridge.musicSaveFavoriteWav(
-          title: 'Take', presetId: 'lofi_piano', seed: 7, bpm: 84,
-          caption: 'warm piano', fullSegment: full,
-        );
-        expect(calls.last.arguments['fullSegment'], full);
-      }
+      await bridge.musicSaveFavoriteWav(
+        title: 'Take', presetId: 'lofi_piano', seed: 7, bpm: 84, caption: 'warm piano',
+      );
+      expect(calls.last.arguments['fullSegment'], isFalse);
+      await bridge.musicSaveFavoriteWav(
+        title: 'Take', presetId: 'lofi_piano', seed: 7, bpm: 84,
+        caption: 'warm piano', fullSegment: true,
+      );
+      expect(calls.last.arguments['fullSegment'], isTrue);
 
       for (final bad in <Object?>['not-a-map', [1, 2, 3], 42, true]) {
         messenger.setMockMethodCallHandler(ch, (_) async => bad);
@@ -237,6 +239,8 @@ void main() {
       expect((keyUp.keyscale, keyUp.stationRevision), ('E minor', 2));
       final sigUp = store.saveCustomStation(id: custom.id, frequencyMhz: 93.6, name: 'Harbor', caption: 'misty guitars', bpm: 88, timesignature: '3', paletteIndex: 3)!;
       expect((sigUp.keyscale, sigUp.timesignature, sigUp.stationRevision), ('E minor', '3', 3));
+      final bpmUp = store.saveCustomStation(id: custom.id, frequencyMhz: 93.6, name: 'Harbor', caption: 'misty guitars', bpm: 94, paletteIndex: 3)!;
+      expect((bpmUp.bpm, bpmUp.stationRevision), (94, 4));
 
       // Built-in restoreDefault keeps hasBuiltInOverride==false while advancing revision floor across reload.
       final revStore = FmStationStore();
@@ -269,6 +273,7 @@ void main() {
 
       final reloaded = FmStationStore()..loadFromJsonString(store.toJsonString());
       expect((reloaded.stationById('lofi_piano').stationRevision, reloaded.stationById('lofi_piano').allowsRandomVocals), (6, false));
+      expect((reloaded.stationById(custom.id).bpm, reloaded.stationById(custom.id).stationRevision), (94, 4));
       expect((reloaded.lyricById(draft.id)!.revision, reloaded.lyricById(draft.id)!.inRadioPool), (2, true));
       expect(reloaded.lyricById(builtInId)!.inRadioPool, isTrue);
       expect(reloaded.setLyricInRadioPool(builtInId, false), isTrue);
@@ -388,8 +393,16 @@ void main() {
         final p = MusicPromptCompiler.compile(stationId: 'rainy_jazz', baseCaption: 'Rhodes', bpm: 92, seed: 12, lyrics: raw, capabilities: _aceV7);
         expect((p.isVocal, p.compiledLyrics, p.lyricsSnapshot), (true, raw, raw));
         expect(p.estimatedLyricTokens, greaterThan(16));
+        expect(p.durationSecs, inInclusiveRange(29.44, 106.24));
         expect(legalBoundaries, contains(p.durationSecs));
       }
+
+      // Punctuation-only line token boundary regression (366 CJK chars + "\n・").
+      final bp = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'piano', bpm: 96, seed: 11,
+        lyrics: '${List.filled(366, '夜').join()}\n・', capabilities: _aceV7,
+      );
+      expect((bp.estimatedLyricTokens, bp.exceedsLyricCapacity), (385, true));
 
       final veryLong = _cjk(420);
       final over = MusicPromptCompiler.compile(stationId: 'morning_folk', baseCaption: 'guitar', bpm: 96, seed: 10, lyrics: veryLong, capabilities: _aceV7);

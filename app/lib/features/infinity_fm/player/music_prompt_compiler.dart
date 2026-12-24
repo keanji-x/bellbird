@@ -338,7 +338,10 @@ class MusicPromptCompiler {
         continue;
       }
       punct += _punctRe.allMatches(trimmed).length;
-      if (!_letterOrNumRe.hasMatch(trimmed)) continue;
+      if (!_letterOrNumRe.hasMatch(trimmed)) {
+        bodyTokens += _cjkKanaRe.allMatches(trimmed).length;
+        continue;
+      }
       lines++;
       openText = true;
       tagOpen = false;
