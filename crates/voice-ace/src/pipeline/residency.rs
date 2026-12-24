@@ -252,17 +252,13 @@ impl Drop for ResidentNpuGroups {
 impl AceMusicPipeline {
     fn open_group(&self, cfg: &AceConfig, ids: &[&str], initial_perf: PerfHint, cancel: &CancelToken) -> Result<Flash, TtsError> {
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let fallback_specs = cfg
-            .npu_decoder
-            .as_ref()
-            .map(crate::flash::npu_decoder_fallback_specs)
-            .transpose()?;
+        let fallback_specs = crate::flash::bundle_fallback_specs(cfg)?;
         #[cfg(test)]
         if let Some(factory) = &self.backend_factory {
             let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
             return Flash::from_backend_with_specs(
                 factory(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
-                Some((self.assets.model_fp(), self.assets.dims_tuple())), fallback_specs.as_ref(),
+                Some((self.assets.model_fp(), self.assets.dims_tuple())), Some(&fallback_specs),
             );
         }
         match &self.backend_override {
@@ -270,7 +266,7 @@ impl AceMusicPipeline {
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
                 Flash::from_backend_with_specs(
                     be.clone(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
-                    Some((self.assets.model_fp(), self.assets.dims_tuple())), fallback_specs.as_ref(),
+                    Some((self.assets.model_fp(), self.assets.dims_tuple())), Some(&fallback_specs),
                 )
             }
             None => Flash::open_with_dirs_perf(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets, initial_perf),
