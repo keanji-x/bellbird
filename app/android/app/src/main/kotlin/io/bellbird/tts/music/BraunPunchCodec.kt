@@ -167,7 +167,7 @@ object BraunPunchCodec {
     const val MAX_DECOMPRESSED_BYTES = 8192
     const val CUSTOM_STATION_IDX = 255
     const val MAX_BUILTIN_STATION_IDX = 6
-    const val MAX_PALETTE_INDEX = 4
+    const val MAX_PALETTE_INDEX = 7
 
     const val MAX_TITLE_CHARS = 80
     const val MAX_STATION_NAME_CHARS = 40

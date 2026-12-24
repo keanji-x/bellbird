@@ -24,7 +24,10 @@ PunchPayload? parseDecodedPunchPayload(Map<String, Object?>? map) {
 
   final freq = parseDouble(map['frequencyMhz'], 95.2).clamp(88.0, 108.0);
   final bpm = parseInt(map['bpm'], 92).clamp(60, 160);
-  final paletteIdx = parseInt(map['paletteIndex'], 1).clamp(0, 4);
+  final paletteIdx = parseInt(
+    map['paletteIndex'],
+    1,
+  ).clamp(0, BraunPunchCodec.maxPaletteIndex);
   final rawStationIdx = parseInt(map['builtinStationIdx'], 255);
   final builtinIdx = (rawStationIdx >= 0 && rawStationIdx <= 6)
       ? rawStationIdx
@@ -99,8 +102,7 @@ class _BraunRadioImportSheetContent extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
-    final pal =
-        paletteOverride ?? MorandiPalette.orderedFallbacks[payload.paletteIndex % 5];
+    final pal = paletteOverride ?? MorandiPalette.byIndex(payload.paletteIndex);
     final tier = PunchTier.byId(tierId) ?? PunchTier.t0;
     final origFreq = payload.frequencyMhz.toStringAsFixed(1);
     final nextFreq = resolvedFrequencyMhz.toStringAsFixed(1);

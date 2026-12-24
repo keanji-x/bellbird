@@ -1360,6 +1360,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioPaletteLilacSmoke => '暮烟紫';
 
   @override
+  String get radioPaletteTerracotta => '焦糖陶土';
+
+  @override
+  String get radioPaletteCeladonPorcelain => '陶瓷青白';
+
+  @override
+  String get radioPaletteIndigoInk => '黛青墨';
+
+  @override
   String get radioStationerySaveAndSing => '保存并唱';
 
   @override

@@ -1428,6 +1428,15 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioPaletteLilacSmoke => 'Lila humo';
 
   @override
+  String get radioPaletteTerracotta => 'Terracota';
+
+  @override
+  String get radioPaletteCeladonPorcelain => 'Porcelana celadón';
+
+  @override
+  String get radioPaletteIndigoInk => 'Tinta índigo';
+
+  @override
   String get radioStationerySaveAndSing => 'Guardar y cantar';
 
   @override

@@ -100,7 +100,7 @@ class PunchPayload {
   final bool isTrack;
   final bool isRolling;
   final bool usesBuiltinCaption;
-  final int paletteIndex; // 0..4
+  final int paletteIndex; // 0..7
   final double frequencyMhz; // 88.0..108.0
   final int bpm; // 60..160
   final int builtinStationIdx; // 0..6 or 255
@@ -229,7 +229,7 @@ class BraunPunchCodec {
 
   static const int customStationIdx = 255;
   static const int maxBuiltinStationIdx = 6;
-  static const int maxPaletteIndex = 4;
+  static const int maxPaletteIndex = 7;
 
   static const int maxTitleChars = 80;
   static const int maxStationNameChars = 40;

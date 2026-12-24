@@ -522,8 +522,10 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
               textAlign: TextAlign.center,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Color(0xFFF3C99F),
+              style: TextStyle(
+                color: pal.isLight
+                    ? const Color(0xFF7D3B00)
+                    : const Color(0xFFF3C99F),
                 fontSize: 12.5,
                 letterSpacing: 0.25,
               ),
@@ -586,7 +588,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                                 sourceGlyph,
                                 key: const Key('music_up_next_source_badge'),
                                 style: TextStyle(
-                                  color: pal.accent.withValues(alpha: 0.90),
+                                  color: pal.accent,
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
                                 ),
@@ -653,7 +655,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                         stagedGlyph,
                         key: const Key('music_up_next_source_badge'),
                         style: TextStyle(
-                          color: pal.accent.withValues(alpha: 0.85),
+                          color: pal.accent,
                           fontSize: 11.5,
                           fontWeight: FontWeight.w600,
                         ),
@@ -704,8 +706,10 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
           textAlign: TextAlign.center,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            color: Color(0xFFF3B6A5),
+          style: TextStyle(
+            color: pal.isLight
+                ? const Color(0xFF93241E)
+                : const Color(0xFFF3B6A5),
             fontSize: 12.5,
             letterSpacing: 0.2,
           ),
@@ -722,7 +726,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color: pal.ink.withValues(alpha: 0.90),
+                  color: pal.ink,
                   fontSize: 12.5,
                   fontWeight: FontWeight.w500,
                 ),
@@ -735,7 +739,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    color: pal.inkSecondary.withValues(alpha: 0.72),
+                    color: pal.inkSecondary,
                     fontSize: 11.5,
                   ),
                 ),

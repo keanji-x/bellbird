@@ -211,9 +211,9 @@ class MorandiPalette {
     colors: [Color.lerp(surfaceTop, surfaceBottom, .56)!, surfaceBottom],
   );
 
-  /// 0 · 雾海蓝 (H=235°, dark, cMul=1.00)
+  /// 1 · 雾海蓝 (H=235°, dark, cMul=1.00)
   static const MorandiPalette slateMist = MorandiPalette(
-    paletteIndex: 0,
+    paletteIndex: 1,
     key: 'slate_mist',
     name: '雾海蓝',
     seedHue: 235.0,
@@ -241,9 +241,9 @@ class MorandiPalette {
     seamLight: Color(0x3876828A),
   );
 
-  /// 1 · 暮烟紫 (H=295°, dark, cMul=1.00)
+  /// 4 · 暮烟紫 (H=295°, dark, cMul=1.00)
   static const MorandiPalette lilacSmoke = MorandiPalette(
-    paletteIndex: 1,
+    paletteIndex: 4,
     key: 'lilac_smoke',
     name: '暮烟紫',
     seedHue: 295.0,
@@ -271,13 +271,10 @@ class MorandiPalette {
     seamLight: Color(0x38817E8A),
   );
 
-  /// 2 · 暖檀褐 (H=78°, Wave 6 light Braun aluminum, cMul=1.00)
-  ///
-  /// Kept distinct from legacy dark [oatKhaki] so existing Wave 5 dark
-  /// sheet / poster callers preserve full contrast until Wave 6C-2.
-  static const MorandiPalette oatAluminum = MorandiPalette(
-    paletteIndex: 2,
-    key: 'oat_aluminum',
+  /// 3 · 暖檀褐 (H=78°, classic Braun T3 light aluminum, cMul=1.00)
+  static const MorandiPalette oatKhaki = MorandiPalette(
+    paletteIndex: 3,
+    key: 'oat_khaki',
     name: '暖檀褐',
     seedHue: 78.0,
     isLight: true,
@@ -304,41 +301,9 @@ class MorandiPalette {
     seamLight: Color(0xB8FBF8F3),
   );
 
-  /// Legacy dark warm-taupe palette retained in [orderedFallbacks] for
-  /// backward compatibility with Wave 5 sheets and posters
-  /// (FM 95.2 / `fast_crisp`). Use [oatAluminum] for the Wave 6 light shell.
-  static const MorandiPalette oatKhaki = MorandiPalette(
-    paletteIndex: 2,
-    key: 'oat_khaki',
-    name: '暖檀褐',
-    seedHue: 78.0,
-    isLight: false,
-    surfaceTop: Color(0xFF846E5A),
-    surfaceMid: Color(0xFF42362D),
-    surfaceBottom: Color(0xFF302623),
-    sheetBackground: Color(0xFF1E1815),
-    accent: Color(0xFFF0D1A0),
-    ink: Color(0xFFFFF7EA),
-    inkSecondary: Color(0xFFE4D2BB),
-    hairline: Color(0x24F5EFE6),
-    iconMuted: Color(0xFFCBBDB0),
-    ctaFill: Color(0xFFF5EFE6),
-    ctaInk: Color(0xFF1C1612),
-    dialBedTop: Color(0xFF2B241E),
-    dialBedMid: Color(0xFF201A15),
-    dialBedBot: Color(0xFF16110D),
-    dialInk: Color(0xFFE7DDD3),
-    dialNeedle: Color(0xFFF0D1A0),
-    dispCool: Color(0xFF75CBEC),
-    dispWarm: Color(0xFFF1B68A),
-    shadowColor: Color(0xFF070503),
-    seamDark: Color(0xFF0D0906),
-    seamLight: Color(0x38867A6F),
-  );
-
-  /// 3 · 松石绿 (H=168°, dark, cMul=1.00)
+  /// 2 · 松石绿 (H=168°, dark, cMul=1.00)
   static const MorandiPalette sageAsh = MorandiPalette(
-    paletteIndex: 3,
+    paletteIndex: 2,
     key: 'sage_ash',
     name: '松石绿',
     seedHue: 168.0,
@@ -366,9 +331,9 @@ class MorandiPalette {
     seamLight: Color(0x3876847E),
   );
 
-  /// 4 · 暮玫瑰 (H=14°, dark, cMul=1.05)
+  /// 0 · 暮玫瑰 (H=14°, dark, cMul=1.05)
   static const MorandiPalette dustyRose = MorandiPalette(
-    paletteIndex: 4,
+    paletteIndex: 0,
     key: 'dusty_rose',
     name: '暮玫瑰',
     seedHue: 14.0,
@@ -490,49 +455,37 @@ class MorandiPalette {
   /// missing-model setup states.
   static const MorandiPalette defaultSurface = slateMist;
 
-  /// Legacy Wave 5 5-palette order retained for backward compatibility with
-  /// existing voice hash assignments and 5-slot poster indices (to be aligned
-  /// with [braunPalettes] in Wave 6C-2). Contains dark [oatKhaki] so existing
-  /// dark-palette sheets retain full contrast.
-  static const List<MorandiPalette> orderedFallbacks = [
+  /// Single-source 8-palette OKLCH registry (`0..7`), preserving 100% index
+  /// compatibility with legacy Wave 5 posters (`0..4`) while promoting
+  /// light Braun aluminum [oatKhaki] at index 3 and ceramic [celadonPorcelain]
+  /// at index 6.
+  static const List<MorandiPalette> allPalettes = [
     dustyRose,
     slateMist,
     sageAsh,
     oatKhaki,
     lilacSmoke,
-  ];
-
-  /// Wave 6 unified 8-palette OKLCH registry (`0..7`), including the light
-  /// Braun aluminum [oatAluminum] at slot 2 and ceramic [celadonPorcelain] at 6.
-  static const List<MorandiPalette> braunPalettes = [
-    slateMist,
-    lilacSmoke,
-    oatAluminum,
-    sageAsh,
-    dustyRose,
     terracotta,
     celadonPorcelain,
     indigoInk,
   ];
 
-  /// Resolves a Wave 6 palette by `0..7` slot index in [braunPalettes],
-  /// falling back to [slateMist] for out-of-range indices.
-  static MorandiPalette byBraunIndex(int index) {
-    if (index >= 0 && index < braunPalettes.length) {
-      return braunPalettes[index];
-    }
-    return slateMist;
+  /// Alias pointing to the single 8-palette registry [allPalettes].
+  static const List<MorandiPalette> orderedFallbacks = allPalettes;
+
+  /// Resolves a palette from the single 8-palette registry [allPalettes] with
+  /// safe modulo indexing for out-of-range values.
+  static MorandiPalette byIndex(int index) {
+    return allPalettes[index.abs() % allPalettes.length];
   }
 
-  /// Resolves either a Wave 6 palette key (including `'oat_aluminum'`) or a
-  /// legacy Wave 5 key (including dark `'oat_khaki'`).
+  /// Resolves a palette key from the single 8-palette registry [allPalettes].
+  /// Maps legacy persisted `'oat_aluminum'` keys to the unified [oatKhaki].
   static MorandiPalette? byKey(String? key) {
     if (key == null || key.isEmpty) return null;
-    for (final palette in braunPalettes) {
-      if (palette.key == key) return palette;
-    }
-    for (final palette in orderedFallbacks) {
-      if (palette.key == key) return palette;
+    final normalized = key == 'oat_aluminum' ? 'oat_khaki' : key;
+    for (final palette in allPalettes) {
+      if (palette.key == normalized) return palette;
     }
     return null;
   }
@@ -558,7 +511,7 @@ class MorandiPalette {
         return dustyRose;
       default:
         final hash = voiceId.codeUnits.fold<int>(0, (acc, c) => acc * 31 + c);
-        return orderedFallbacks[hash.abs() % orderedFallbacks.length];
+        return allPalettes[hash.abs() % allPalettes.length];
     }
   }
 

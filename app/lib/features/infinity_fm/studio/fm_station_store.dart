@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../../../core/design/morandi_palettes.dart';
 import 'lyrics_notebook.dart';
 import '../player/music_radio_models.dart';
 
@@ -252,7 +253,7 @@ class FmStationStore {
           ? timesignature.trim()
           : '4',
       defaultLyrics: defaultLyrics.trim(),
-      paletteIndex: paletteIndex.abs() % 5,
+      paletteIndex: paletteIndex.abs() % MorandiPalette.allPalettes.length,
       isBuiltIn: false,
     );
     _customStations.add(station);
@@ -291,7 +292,7 @@ class FmStationStore {
             cleanName.length > 24 ? cleanName.substring(0, 24) : cleanName,
         caption: cleanCaption,
         bpm: bpm.clamp(40, 240),
-        paletteIndex: paletteIndex.abs() % 5,
+        paletteIndex: paletteIndex.abs() % MorandiPalette.allPalettes.length,
         defaultLyrics: defaultLyrics.trim(),
       );
       _customStations[existingIdx] = updated;
@@ -342,7 +343,7 @@ class FmStationStore {
         caption: keepCaption(caption, base.caption),
         bpm: bpm?.clamp(40, 240) ?? base.bpm,
         paletteIndex: paletteIndex != null
-            ? paletteIndex.abs() % 5
+            ? paletteIndex.abs() % MorandiPalette.allPalettes.length
             : base.paletteIndex,
         defaultLyrics: defaultLyrics != null
             ? defaultLyrics.trim()
@@ -377,7 +378,7 @@ class FmStationStore {
       caption: keepCaption(caption, current.caption),
       bpm: bpm?.clamp(40, 240) ?? current.bpm,
       paletteIndex: paletteIndex != null
-          ? paletteIndex.abs() % 5
+          ? paletteIndex.abs() % MorandiPalette.allPalettes.length
           : current.paletteIndex,
       defaultLyrics: defaultLyrics != null
           ? defaultLyrics.trim()

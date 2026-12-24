@@ -69,7 +69,7 @@ PunchPayload buildPunchPayloadForStation(
     isTrack: isTrack,
     isRolling: isRolling,
     usesBuiltinCaption: useBuiltinFlag,
-    paletteIndex: station.paletteIndex.abs() % 5,
+    paletteIndex: MorandiPalette.byIndex(station.paletteIndex).paletteIndex,
     frequencyMhz: station.frequencyMhz,
     bpm: (bpmOverride ?? station.bpm).clamp(60, 160),
     builtinStationIdx: validBuiltinIdx,
@@ -130,7 +130,8 @@ PunchPayload buildPunchPayloadForFavorite(
     usesBuiltinCaption:
         validBuiltinIdx != BraunPunchCodec.customStationIdx &&
         caption == FmStation.defaultStations[validBuiltinIdx].caption,
-    paletteIndex: fallbackStation.paletteIndex.abs() % 5,
+    paletteIndex:
+        MorandiPalette.byIndex(fallbackStation.paletteIndex).paletteIndex,
     frequencyMhz: fallbackStation.frequencyMhz,
     bpm: (fav.bpm ?? fallbackStation.bpm).clamp(60, 160),
     builtinStationIdx: validBuiltinIdx,
@@ -160,7 +161,8 @@ PunchPayload buildPunchPayloadForCachedTrack(
       isTrack: true,
       isRolling: false,
       usesBuiltinCaption: false,
-      paletteIndex: defaultStation.paletteIndex.abs() % 5,
+      paletteIndex:
+          MorandiPalette.byIndex(defaultStation.paletteIndex).paletteIndex,
       frequencyMhz: defaultStation.frequencyMhz,
       bpm: 92,
       builtinStationIdx: BraunPunchCodec.customStationIdx,
@@ -192,7 +194,8 @@ PunchPayload buildPunchPayloadForCachedTrack(
     usesBuiltinCaption:
         validBuiltinIdx != BraunPunchCodec.customStationIdx &&
         caption == FmStation.defaultStations[validBuiltinIdx].caption,
-    paletteIndex: resolvedStation.paletteIndex.abs() % 5,
+    paletteIndex:
+        MorandiPalette.byIndex(resolvedStation.paletteIndex).paletteIndex,
     frequencyMhz: resolvedStation.frequencyMhz,
     bpm: (cached.bpm ?? resolvedStation.bpm).clamp(60, 160),
     builtinStationIdx: validBuiltinIdx,

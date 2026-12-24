@@ -338,7 +338,7 @@ class MusicRadioController extends ChangeNotifier {
   /// Source kind of the currently ready or staged Up Next slot (`fresh`/`favorite`/`cached`).
   String? get upNextSource =>
       _replay.upNextSource(bufferedNext: _prebuffer.bufferedNext);
-  MorandiPalette get palette => station.palette;
+  MorandiPalette get palette => (_tune.stationSnapshot ?? station).palette;
   MorandiPalette get fromPalette => _snap.fromPalette;
   int get paletteEpoch => _snap.paletteEpoch;
   bool get isLoadingCachedTrack => _loadingCachedTrackOpGen != null;

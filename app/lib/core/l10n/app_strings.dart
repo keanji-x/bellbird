@@ -741,6 +741,9 @@ class AppStrings {
   String get radioPaletteSageAsh => _l10n.radioPaletteSageAsh;
   String get radioPaletteOatKhaki => _l10n.radioPaletteOatKhaki;
   String get radioPaletteLilacSmoke => _l10n.radioPaletteLilacSmoke;
+  String get radioPaletteTerracotta => _l10n.radioPaletteTerracotta;
+  String get radioPaletteCeladonPorcelain => _l10n.radioPaletteCeladonPorcelain;
+  String get radioPaletteIndigoInk => _l10n.radioPaletteIndigoInk;
   String get radioStationerySaveAndSing => _l10n.radioStationerySaveAndSing;
   String get radioStationerySaveOnly => _l10n.radioStationerySaveOnly;
   String get radioStationeryTitleHint => _l10n.radioStationeryTitleHint;

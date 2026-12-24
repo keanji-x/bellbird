@@ -1,7 +1,7 @@
 # Bellbird 产品架构与功能主导 UI/UX 设计文档
 
 > **视角**：用户（User）+ 导演（Director）
-> **基线版本**：`v0.5.0` 架构演进期（已同步至 `origin/main` `fe5f288` 及 Flutter R1–R3 分层重构波次）
+> **基线版本**：`v0.5.0` 架构演进期（已同步至 Wave 6A–6C：10 元素博朗设计系统、唯一 8 色 OKLCH 单表与 8 色孪生海报）
 > **核心准则**：功能主导 UI/UX（Function-Driven UI/UX）——先定义用户目标、完整功能树与运行时能力契约，再决定每一幕画面的主注意力分配与组件形态；绝不为旧界面硬塞按钮，也绝不在前端写死模型 ID 分支。
 > **适用范围**：Bellbird Android App（Flutter 表现层 + Kotlin 7 子包桥接层 + Rust 端侧推理引擎），覆盖 TTS 家族（VoxCPM2、Ming 3.0）与端侧无尽音乐电台（ACE Flash / Infinity FM）。
 
@@ -237,7 +237,8 @@ class ModelCapabilities {
 | **单飞安装管线、工程分层与去幽灵** | `#150` / `#156` / `#161` / `#165` / `#168` / `#176` / `#178` / `#179` / `#244` | `soc_registry.toml` 生成 Kotlin/Dart 表、单文件 SAF 与 ZIP64、`ModelStoreController` 上提、Android 7 子包治理、物理移除 `voice-prosody`（`-6.8k LOC`） |
 | **Wave A 表现层收口** | `#182` | `ExcerptEditorSheet` 与 `VoiceListSheet` 全面收口至 v4 无卡片 `0.8px` 细线 + 1.5px 统一几何图标 + 左侧激活指示条 |
 | **音乐体验 Wave 1–5** | `#236` / `#242` / `#247` / `#248` / `#254` | RT 20 线性校准刻度表冷启、拟物创作台与信纸写词、`MusicSessionHost` 5 首 LRU + `34ms` 穿孔点阵波拖拽、双过渡分离与 `02:14 ∞` 时间码、Braun 手提收音机零二维码光学分享海报 |
-| **Flutter 架构重构 R1–R3** | `76f151a` / `2627e75` / 本分支 | 抽出模态流程 Coordinator 瘦身主壳、`infinity_fm/` 拆 4 子包、拆出 `MusicStudioController` 与 `MusicBenchmarkTracker`、清零全部 11 处 `core -> features` 倒挂与全部 Feature 循环依赖（严格 DAG）、落地 `app/test/architecture_boundaries_test.dart` 自动守卫 |
+| **Flutter 架构重构 R1–R3** | `76f151a` / `2627e75` | 抽出模态流程 Coordinator 瘦身主壳、`infinity_fm/` 拆 4 子包、拆出 `MusicStudioController` 与 `MusicBenchmarkTracker`、清零全部 11 处 `core -> features` 倒挂与全部 Feature 循环依赖（严格 DAG）、落地 `app/test/architecture_boundaries_test.dart` 自动守卫 |
+| **Wave 6A–6C 统一设计系统与 8 色 OKLCH** | `#268` / `#271` / Wave 6C-1 / Wave 6C-2 | 收敛 10 元素博朗设计系统（`BraunTerminalStage` / `BraunFullPage` / `BraunSheetScaffold` / `BraunScriptStage` / `BraunAcousticGrille` / `BraunCrystalProgressBar` / `BraunLinearScale` / `BraunSignalTriad` / `BraunPrimaryButton` / `BraunEtched*`）；零后台动画；全抽屉与二级页适配暗/浅双壳；物理合并唯一 8 色 OKLCH 单表 `MorandiPalette.allPalettes`（兼容旧海报 `0..4`，索引 `3` 升级为经典浅铝 `oatKhaki`、`6` 为浅瓷 `celadonPorcelain`、`5/7` 为焦糖陶土/黛青墨）；7 个官方电台一机一色（`1/4/3/6/0/2/5`）；Dart & Kotlin 分享海报 `MAX_PALETTE_INDEX = 7` 由 OKLCH 单源派生并严守光学明度不变量 |
 
 ### 6.2 已落地的「架构即功能」Flutter 严格 DAG 目录结构（`app/lib/`）
 
@@ -250,7 +251,7 @@ app/lib/
 │   ├── capabilities/             # ModelCapabilities + TerminalWorkspace 四插槽接口
 │   ├── platform/                 # 按域拆分 Bridge（engine / model_store / tts / music / diagnostics）
 │   │   └── models/               # 纯平台传输 DTO（diagnostic_snapshot / model_benchmark / model_guide_info / soc_arches_gen / reading_setup / music_playback_state / music_platform_models）
-│   ├── design/                   # Braun/Morandi 视觉原语（braun_linear_scale / braun_play_button / braun_speaker_grille / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
+│   ├── design/                   # 10 元素博朗/OKLCH 视觉原语（braun_crystal_progress_bar / braun_linear_scale / braun_primitives / braun_script_stage / braun_signal_triad / braun_play_button / braun_speaker_grille / morandi_palettes / sheet_container / player_symbol / voice_ribbon）
 │   └── l10n/                     # 多语种文案（en / zh / es / th）
 ├── shell/                        # Braun 四段式薄外壳（禁止直接 import 二级抽屉/编解码器）
 │   ├── braun_voice_home.dart     # 主壳（通过 Coordinator 编排弹窗，经 onOpenBenchmark 注入跑分导航）

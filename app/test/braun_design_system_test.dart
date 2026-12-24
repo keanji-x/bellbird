@@ -84,24 +84,24 @@ void main() {
     });
 
     test(
-      'braunPalettes (0..7) match MorandiPalette.fromSeed within 1/255 and preserve legacy oatKhaki',
+      'single allPalettes/orderedFallbacks table (0..7) matches MorandiPalette.fromSeed within 1/255',
       () {
         const specs = [
-          (0, 'slate_mist', '雾海蓝', 235.0, false, 1.00),
-          (1, 'lilac_smoke', '暮烟紫', 295.0, false, 1.00),
-          (2, 'oat_aluminum', '暖檀褐', 78.0, true, 1.00),
-          (3, 'sage_ash', '松石绿', 168.0, false, 1.00),
-          (4, 'dusty_rose', '暮玫瑰', 14.0, false, 1.05),
+          (0, 'dusty_rose', '暮玫瑰', 14.0, false, 1.05),
+          (1, 'slate_mist', '雾海蓝', 235.0, false, 1.00),
+          (2, 'sage_ash', '松石绿', 168.0, false, 1.00),
+          (3, 'oat_khaki', '暖檀褐', 78.0, true, 1.00),
+          (4, 'lilac_smoke', '暮烟紫', 295.0, false, 1.00),
           (5, 'terracotta', '焦糖陶土', 46.0, false, 1.05),
           (6, 'celadon_porcelain', '陶瓷青白', 200.0, true, 0.72),
           (7, 'indigo_ink', '黛青墨', 260.0, false, 0.90),
         ];
 
-        expect(MorandiPalette.braunPalettes, hasLength(8));
-        expect(MorandiPalette.orderedFallbacks, hasLength(5));
+        expect(MorandiPalette.allPalettes, hasLength(8));
+        expect(MorandiPalette.orderedFallbacks, same(MorandiPalette.allPalettes));
 
         for (final (idx, key, name, hue, isLight, cMul) in specs) {
-          final actual = MorandiPalette.braunPalettes[idx];
+          final actual = MorandiPalette.allPalettes[idx];
           final derived = MorandiPalette.fromSeed(
             paletteIndex: idx,
             key: key,
@@ -115,7 +115,7 @@ void main() {
           expect(actual.name, equals(name));
           expect(actual.seedHue, equals(hue));
           expect(actual.isLight, equals(isLight));
-          expect(MorandiPalette.byBraunIndex(idx), same(actual));
+          expect(MorandiPalette.byIndex(idx), same(actual));
           expect(MorandiPalette.byKey(key), same(actual));
 
           _expectColorClose(actual.surfaceTop, derived.surfaceTop, reason: '$key.surfaceTop');
@@ -141,47 +141,38 @@ void main() {
           _expectColorClose(actual.seamLight, derived.seamLight, reason: '$key.seamLight');
         }
 
-        // Legacy dark oatKhaki remains intact for Wave 5 callers & posters.
-        expect(MorandiPalette.orderedFallbacks[3], same(MorandiPalette.oatKhaki));
-        expect(MorandiPalette.oatKhaki.accent, equals(const Color(0xFFF0D1A0)));
-        expect(MorandiPalette.oatKhaki.isLight, isFalse);
+        // Index 3 is the sole classic Braun T3 light aluminum oatKhaki.
+        expect(MorandiPalette.allPalettes[3], same(MorandiPalette.oatKhaki));
+        expect(MorandiPalette.oatKhaki.isLight, isTrue);
         expect(MorandiPalette.byKey('oat_khaki'), same(MorandiPalette.oatKhaki));
+        expect(MorandiPalette.byKey('oat_aluminum'), same(MorandiPalette.oatKhaki));
         expect(MorandiPalette.forVoiceId('fast_crisp'), same(MorandiPalette.oatKhaki));
-        expect(MorandiPalette.oatKhaki.surfaceTop, equals(const Color(0xFF846E5A)));
-        expect(MorandiPalette.oatKhaki.surfaceBottom, equals(const Color(0xFF302623)));
+        expect(MorandiPalette.defaultSurface, same(MorandiPalette.slateMist));
 
-        // Legacy dark oatKhaki sheet background keeps strong ink/muted contrast.
-        expect(
-          _contrastRatio(
-            MorandiPalette.oatKhaki.ink,
-            MorandiPalette.oatKhaki.sheetBackground,
-          ),
-          greaterThanOrEqualTo(4.5),
-        );
-        expect(
-          _contrastRatio(
-            MorandiPalette.oatKhaki.iconMuted,
-            MorandiPalette.oatKhaki.sheetBackground,
-          ),
-          greaterThanOrEqualTo(4.5),
-        );
-
-        expect(MorandiPalette.byBraunIndex(-1), same(MorandiPalette.slateMist));
-        expect(MorandiPalette.byBraunIndex(99), same(MorandiPalette.slateMist));
+        // Safe modulo indexing for negative & out-of-range indices.
+        expect(MorandiPalette.byIndex(-1), same(MorandiPalette.slateMist));
+        expect(MorandiPalette.byIndex(99), same(MorandiPalette.oatKhaki));
         expect(MorandiPalette.byKey('nonexistent'), isNull);
       },
     );
 
     test(
-      'all 8 braunPalettes pass WCAG AA (>= 4.5:1) including composited context text',
+      'all 8 palettes pass WCAG AA (>= 4.5:1) including editorGradient & composited context text',
       () {
-        for (final pal in MorandiPalette.braunPalettes) {
+        for (final pal in MorandiPalette.allPalettes) {
           expect(_contrastRatio(pal.ink, pal.surfaceMid), greaterThanOrEqualTo(4.5));
           expect(_contrastRatio(pal.ctaInk, pal.ctaFill), greaterThanOrEqualTo(4.5));
           expect(_contrastRatio(pal.ink, pal.sheetBackground), greaterThanOrEqualTo(4.5));
           expect(_contrastRatio(pal.accent, pal.surfaceMid), greaterThanOrEqualTo(4.5));
           expect(_contrastRatio(pal.iconMuted, pal.surfaceMid), greaterThanOrEqualTo(4.5));
           expect(_contrastRatio(pal.iconMuted, pal.sheetBackground), greaterThanOrEqualTo(4.5));
+          for (final stop in pal.editorGradient.colors) {
+            expect(
+              _contrastRatio(pal.inkSecondary, stop),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} inkSecondary over editorGradient stop $stop',
+            );
+          }
 
           // Alpha-composited BraunScriptStage context lines over all surface stops.
           for (final bg in [pal.surfaceTop, pal.surfaceMid, pal.surfaceBottom]) {
@@ -211,7 +202,7 @@ void main() {
 
       // Cross-polarity dark <-> light switches cleanly without muddy mid-gray.
       final dark = MorandiPalette.slateMist;
-      final light = MorandiPalette.oatAluminum;
+      final light = MorandiPalette.oatKhaki;
       final before = MorandiPalette.lerp(dark, light, 0.49);
       final after = MorandiPalette.lerp(dark, light, 0.50);
       expect(before, equals(dark));
@@ -252,7 +243,7 @@ void main() {
       await tester.pumpWidget(
         _wrap(
           BraunPrimaryButton(
-            palette: MorandiPalette.oatAluminum,
+            palette: MorandiPalette.oatKhaki,
             label: '保存并唱',
             busy: true,
             buttonKey: const Key('primary'),
@@ -298,7 +289,7 @@ void main() {
                 width: 180,
                 child: BraunEtchedRow(
                   key: const Key('row_180'),
-                  palette: MorandiPalette.oatAluminum,
+                  palette: MorandiPalette.oatKhaki,
                   title: '非常长的电台名称不能溢出屏幕',
                   trailingText: '非常长的状态说明文字',
                   trailingKey: const Key('narrow_trailing'),
@@ -340,14 +331,14 @@ void main() {
               return Column(
                 children: [
                   BraunSectionLabel(
-                    palette: MorandiPalette.oatAluminum,
+                    palette: MorandiPalette.oatKhaki,
                     label: '电台频率',
                     trailingActionLabel: '+ 新建 ›',
                     trailingKey: const Key('section_action'),
                     onTrailingAction: () => sectionActionTapped++,
                   ),
                   BraunEtchedField(
-                    palette: MorandiPalette.oatAluminum,
+                    palette: MorandiPalette.oatKhaki,
                     label: '标题',
                     hintText: '输入标题',
                     controller: controller,
@@ -356,7 +347,7 @@ void main() {
                     fieldKey: const Key('etched_field'),
                   ),
                   BraunDetentBar<String>(
-                    palette: MorandiPalette.oatAluminum,
+                    palette: MorandiPalette.oatKhaki,
                     selected: selectedDetent!,
                     options: const [
                       BraunDetentOption(value: 'cn', label: '国内源', key: Key('det_cn')),
@@ -372,11 +363,11 @@ void main() {
       );
 
       final tf = tester.widget<TextField>(find.byType(TextField));
-      expect(tf.decoration?.hintStyle?.color, equals(MorandiPalette.oatAluminum.iconMuted));
+      expect(tf.decoration?.hintStyle?.color, equals(MorandiPalette.oatKhaki.iconMuted));
       expect(
         _contrastRatio(
           tf.decoration!.hintStyle!.color!,
-          MorandiPalette.oatAluminum.sheetBackground,
+          MorandiPalette.oatKhaki.sheetBackground,
         ),
         greaterThanOrEqualTo(4.5),
       );
@@ -399,7 +390,7 @@ void main() {
       var closed = 0;
       var saved = 0;
 
-      for (final pal in [MorandiPalette.slateMist, MorandiPalette.oatAluminum]) {
+      for (final pal in [MorandiPalette.slateMist, MorandiPalette.oatKhaki]) {
         await tester.pumpWidget(
           _wrap(
             Align(
@@ -517,7 +508,7 @@ void main() {
                   width: 300,
                   child: BraunLinearScale(
                     key: const Key('linear_scale'),
-                    palette: MorandiPalette.oatAluminum,
+                    palette: MorandiPalette.oatKhaki,
                     value: 0.5,
                     labels: const ['88.0', '98.0', '108.0'],
                     activeLabelIndex: 1,
@@ -533,7 +524,7 @@ void main() {
       );
 
       final inactiveLabel = tester.widget<Text>(find.text('88.0'));
-      expect(inactiveLabel.style?.color, equals(MorandiPalette.oatAluminum.iconMuted));
+      expect(inactiveLabel.style?.color, equals(MorandiPalette.oatKhaki.iconMuted));
 
       final rect = tester.getRect(find.byKey(const Key('linear_scale')));
       // Direct tap commits once.
@@ -597,7 +588,7 @@ void main() {
             width: 300,
             child: BraunLinearScale(
               key: Key('linear_scale'),
-              palette: MorandiPalette.oatAluminum,
+              palette: MorandiPalette.oatKhaki,
               value: 0.7,
               divisions: 40,
             ),
@@ -855,7 +846,7 @@ void main() {
             width: 300,
             child: BraunCrystalProgressBar(
               key: Key('crystal_bar'),
-              palette: MorandiPalette.oatAluminum,
+              palette: MorandiPalette.oatKhaki,
               progress: 0.72,
               divisions: 32,
               currentLabel: '00:20',
@@ -880,7 +871,7 @@ void main() {
             width: 300,
             child: BraunCrystalProgressBar(
               key: Key('crystal_bar'),
-              palette: MorandiPalette.oatAluminum,
+              palette: MorandiPalette.oatKhaki,
               progress: 0.72,
               divisions: 16,
               currentLabel: '00:20',
@@ -959,7 +950,30 @@ void main() {
     });
   });
 
-  group('Zero background animation guard', () {
+  group('Zero background animation & single-table guards', () {
+    test('app/lib contains zero legacy dual-table palette symbols', () {
+      final dir = Directory('lib').existsSync()
+          ? Directory('lib')
+          : Directory('app/lib');
+      final forbidden = RegExp(r'\b(oatAluminum|braunPalettes|byBraunIndex)\b');
+      final violations = <String>[];
+      for (final entity in dir.listSync(recursive: true)) {
+        if (entity is! File || !entity.path.endsWith('.dart')) continue;
+        final lines = entity.readAsLinesSync();
+        for (var i = 0; i < lines.length; i++) {
+          if (forbidden.hasMatch(lines[i])) {
+            violations.add('${entity.path}:${i + 1}: ${lines[i].trim()}');
+          }
+        }
+      }
+      expect(
+        violations,
+        isEmpty,
+        reason: 'Legacy dual-table palette symbols remain in app/lib:\n'
+            '${violations.join('\n')}',
+      );
+    });
+
     test('all core/design files contain no AnimationController, TickerProvider, Ticker, or Timer', () {
       final dir = Directory('lib/core/design').existsSync()
           ? Directory('lib/core/design')

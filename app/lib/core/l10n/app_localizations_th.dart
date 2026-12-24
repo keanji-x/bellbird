@@ -1416,6 +1416,15 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioPaletteLilacSmoke => 'ม่วงควัน';
 
   @override
+  String get radioPaletteTerracotta => 'ดินเผาคาราเมล';
+
+  @override
+  String get radioPaletteCeladonPorcelain => 'กระเบื้องศิลาดล';
+
+  @override
+  String get radioPaletteIndigoInk => 'หมึกคราม';
+
+  @override
   String get radioStationerySaveAndSing => 'บันทึกและร้อง';
 
   @override
