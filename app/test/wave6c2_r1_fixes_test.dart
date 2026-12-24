@@ -153,7 +153,7 @@ void main() {
           final thermalText = tester.widget<Text>(
             find.byKey(const Key('music_thermal_hint')),
           );
-          expect(thermalText.style?.color, const Color(0xFF7D3B00));
+          expect(thermalText.style?.color, pal.warning);
           for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
             expect(
               _contrastRatio(thermalText.style!.color!, stop),
@@ -183,7 +183,7 @@ void main() {
           final errorText = tester.widget<Text>(
             find.byKey(const Key('music_status_text')),
           );
-          expect(errorText.style?.color, const Color(0xFF93241E));
+          expect(errorText.style?.color, pal.danger);
           for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
             expect(
               _contrastRatio(errorText.style!.color!, stop),
