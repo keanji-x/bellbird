@@ -4743,7 +4743,35 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let pipe_small = AceMusicPipeline::with_backend_and_decoder(
         assets_small, tmp.0.clone(), mk_cfg(cap_small, 256, true, None, true), be, dec,
     );
-    let def_small = SongPrompt { duration_secs: 28.16, ..probe };
+    let def_small = SongPrompt { duration_secs: 28.16, ..probe.clone() };
     let clamped_def = pipe_small.resolve_segment_duration_ms(&def_small);
     assert!(clamped_def > 0 && clamped_def < 28_160, "clamped_def={clamped_def}");
+
+    // 7. Regression for IEEE-754 rounding on 1936f (77.44s) and every aligned 256f window candidate:
+    //    `(1936 as f64 / 25.0) as f32` must round-trip to target_frames == 1936 (not 1935), and
+    //    clamping a 105s request when 1936f fits (but 2176f does not) must return 77_440 ms.
+    let probe_1936 = SongPrompt { duration_secs: 77.44, ..probe.clone() };
+    let pref_1936 = prepare_song(
+        &probe_1936, assets_v7.tokenizer(), assets_v7.special_tokens(), &cfg_v7, 3072,
+    ).unwrap().lm_prefix_ids.len();
+    let cap_1936 = pref_1936 + 1936 + 16; // fits 1936f (77.44s) cleanly, cannot fit 2176f (87.04s)
+    assert!(pref_1936 + 2176 > cap_1936);
+    let assets_1936 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("c1936.qtts"), cap_1936, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_1936 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_1936, tmp.0.clone(), mk_cfg(cap_1936, 256, true, None, true),
+        Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+        meta,
+    );
+    let req_105 = SongPrompt { duration_secs: 105.0, ..probe };
+    assert_eq!(pipe_1936.resolve_segment_duration_ms(&req_105), 77_440);
+    assert_eq!(pipe_1936.capabilities().max_duration_ms, 77_440);
+
+    // Exhaustive round-trip check across all 12 aligned 256f windows (256..=2896) and all 50..=3000.
+    for frames in 50usize..=3000 {
+        let dur_f32 = ((frames as f64) / 25.0) as f32;
+        let roundtrip = ((dur_f32 as f64 * 25.0) + 1e-4).floor() as usize;
+        assert_eq!(roundtrip, frames, "f64/25 -> f32 roundtrip failed for frames={frames}");
+    }
 }

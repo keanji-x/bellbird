@@ -360,7 +360,9 @@ impl AceMusicPipeline {
     ) -> u32 {
         for cand_frames in descending_candidate_frames(avail, self.cfg.frames, overlap) {
             let mut cand = base_prompt.clone();
-            cand.duration_secs = (cand_frames as f32) * 0.04;
+            // Divide in f64 before narrowing to f32 so exact decimal durations (e.g. 1936f -> 77.44s)
+            // match canonical JSON float parsing without `f32 * 0.04f32` under-rounding to 1935f.
+            cand.duration_secs = ((cand_frames as f64) / 25.0) as f32;
             if let Ok(p) = prepare_song(
                 &cand,
                 self.assets.tokenizer(),
