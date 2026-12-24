@@ -1,8 +1,9 @@
 package io.bellbird.tts.channels
 
 import android.app.Activity
-import android.content.Context
+import android.content.Intent
 import io.bellbird.tts.TtsMethodHandler
+import io.bellbird.tts.music.MusicPosterBridge
 import io.bellbird.tts.music.MusicStudioStore
 import io.bellbird.tts.music.StartSegmentOutcome
 import io.bellbird.tts.music.StereoMusicPlayer
@@ -18,6 +19,7 @@ internal class MusicChannelHandler(
     private val executor: ExecutorService,
     private val activityDestroyed: AtomicBoolean,
     private val musicPlayer: StereoMusicPlayer,
+    private val posterBridge: MusicPosterBridge? = null,
     private val studioStore: MusicStudioStore =
         MusicStudioStore(File(activity.applicationContext.filesDir, "music_studio.json")),
 ) : TtsMethodHandler {
@@ -232,12 +234,76 @@ internal class MusicChannelHandler(
                     }
                 }
             }
+            "musicSharePosterPng" -> {
+                val bytes = call.argument<ByteArray>("pngBytes")
+                val hint = call.argument<String>("fileNameHint").orEmpty()
+                val bridge = posterBridge
+                if (bytes == null || bridge == null) {
+                    result.success(mapOf("ok" to false, "code" to "UNAVAILABLE"))
+                } else {
+                    executor.submitOrCancel(
+                        isDestroyed = activityDestroyed::get,
+                        onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
+                    ) {
+                        val (ok, code) = bridge.sharePosterPng(bytes, hint)
+                        activity.runOnUiThread { result.success(mapOf("ok" to ok, "code" to code)) }
+                    }
+                }
+            }
+            "musicSavePosterToGallery" -> {
+                val bytes = call.argument<ByteArray>("pngBytes")
+                val displayName = call.argument<String>("displayName").orEmpty()
+                val bridge = posterBridge
+                if (bytes == null || bridge == null) {
+                    result.success(mapOf("ok" to false, "code" to "UNAVAILABLE"))
+                } else {
+                    executor.submitOrCancel(
+                        isDestroyed = activityDestroyed::get,
+                        onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
+                    ) {
+                        val (ok, code) = bridge.savePosterToGallery(bytes, displayName)
+                        activity.runOnUiThread { result.success(mapOf("ok" to ok, "code" to code)) }
+                    }
+                }
+            }
+            "musicShareTrackWav" -> {
+                val kind = call.argument<String>("kind").orEmpty()
+                val id = call.argument<String>("id").orEmpty()
+                val title = call.argument<String>("displayTitle").orEmpty()
+                val bridge = posterBridge
+                if (bridge == null) {
+                    result.success(mapOf("ok" to false, "code" to "UNAVAILABLE"))
+                } else {
+                    executor.submitOrCancel(
+                        isDestroyed = activityDestroyed::get,
+                        onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
+                    ) {
+                        val (ok, code) = bridge.shareTrackWav(kind, id, title)
+                        activity.runOnUiThread { result.success(mapOf("ok" to ok, "code" to code)) }
+                    }
+                }
+            }
+            "musicPickAndDecodePoster" -> {
+                val bridge = posterBridge
+                if (bridge == null) {
+                    result.success(mapOf("ok" to false, "code" to "UNAVAILABLE"))
+                } else {
+                    bridge.launchPosterPicker(result)
+                }
+            }
+            "musicConsumePendingImportedPoster" -> {
+                result.success(MusicPosterBridge.consumePendingImportedPoster())
+            }
             else -> return false
         }
         return true
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
+        posterBridge?.onActivityResult(requestCode, resultCode, data) ?: false
+
     override fun onDestroy() {
+        posterBridge?.onDestroy()
         // MusicSessionHost owns StereoMusicPlayer across Activity recreation.
         // Only explicit model reload (ModelsChannelHandler) or TTS switch stops playback.
     }

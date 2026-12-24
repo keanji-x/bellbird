@@ -1685,4 +1685,148 @@ class AppLocalizationsEs extends AppLocalizations {
   String radioRollingUpNextReadyTap(int bufferedSecs) {
     return 'Siguiente parte +${bufferedSecs}s · Toca ›';
   }
+
+  @override
+  String get radioSharePosterTooltip => 'Compartir póster de radio';
+
+  @override
+  String get radioImportPosterTooltip => 'Importar póster';
+
+  @override
+  String get radioShareTrackTitle => 'Enviar una radio portátil';
+
+  @override
+  String get radioShareStationTitle => 'Compartir radio propia';
+
+  @override
+  String get radioShareCloseAction => 'Cerrar';
+
+  @override
+  String get radioShareActionPoster => 'Compartir póster';
+
+  @override
+  String get radioShareActionSaveGallery => 'Guardar en galería';
+
+  @override
+  String get radioShareActionWav => 'Compartir .wav';
+
+  @override
+  String get radioShareDecoderHint =>
+      'Quien reciba la imagen puede abrirla en Bellbird para recrear la receta offline en NPU.';
+
+  @override
+  String get radioShareOverCapacityTitle =>
+      'La letra supera la capacidad de la rejilla';
+
+  @override
+  String radioShareOverCapacityDetail(int requiredBytes, int maxBytes) {
+    return 'Carga comprimida: $requiredBytes B (límite $maxBytes B en T2 88×40). No se reducen los puntos ni se recorta en silencio.';
+  }
+
+  @override
+  String get radioShareFieldTooLongTitle =>
+      'El campo supera el límite de caracteres';
+
+  @override
+  String radioShareFieldTooLongDetail(
+    String fieldName,
+    int actualChars,
+    int maxChars,
+  ) {
+    return '$fieldName tiene $actualChars caracteres (límite $maxChars). Acórtalo e inténtalo de nuevo; nada se recorta en silencio.';
+  }
+
+  @override
+  String get radioShareFieldTitle => 'Título';
+
+  @override
+  String get radioShareFieldStationName => 'Nombre de la estación';
+
+  @override
+  String get radioShareFieldCaption => 'Descripción';
+
+  @override
+  String get radioShareFieldLyrics => 'Letra';
+
+  @override
+  String get radioShareWithoutLyricsAction =>
+      'Compartir solo la receta sin letra';
+
+  @override
+  String get radioShareRestoreLyricsAction => 'Incluir letra';
+
+  @override
+  String get radioShareSavedGallerySnack =>
+      'Póster guardado en Pictures/Bellbird';
+
+  @override
+  String get radioShareSavedFallbackSnack =>
+      'Se abrió compartir para guardar el póster';
+
+  @override
+  String get radioShareFailedSnack => 'No se pudo exportar el póster';
+
+  @override
+  String get radioShareWavFailedSnack => 'No se pudo compartir el archivo .wav';
+
+  @override
+  String get radioImportDecodingHint => 'Leyendo la rejilla perforada…';
+
+  @override
+  String get radioImportFailedSnack =>
+      'No se encontró una rejilla válida de Bellbird';
+
+  @override
+  String get radioImportQueueBusySnack =>
+      'La cola de importación está ocupada; inténtalo en un momento';
+
+  @override
+  String get radioImportConfirmTitle => 'Receta perforada leída';
+
+  @override
+  String radioImportFreqAvailable(String freq) {
+    return 'FM $freq · Frecuencia libre';
+  }
+
+  @override
+  String radioImportFreqRelocated(String origFreq, String nextFreq) {
+    return 'FM $origFreq ocupada · Reubicada en FM $nextFreq';
+  }
+
+  @override
+  String get radioImportPlayNowAction => 'Importar y regenerar en NPU';
+
+  @override
+  String get radioImportSaveOnlyAction => 'Guardar solo estación y letra';
+
+  @override
+  String get radioImportSavedSnack =>
+      'Guardado en tu dial FM y cuaderno de letras';
+
+  @override
+  String get radioImportStationSavedLyricsFailedSnack =>
+      'Estación importada, pero no se pudo guardar la letra (cuaderno lleno o error de escritura)';
+
+  @override
+  String get radioImportLyricsLabel => 'Letra';
+
+  @override
+  String get radioImportNoLyricsHint => 'Receta instrumental';
+
+  @override
+  String radioImportTierBadge(int tier, int cols, int rows) {
+    return 'T$tier · $cols×$rows · RS-ECC';
+  }
+
+  @override
+  String get radioPosterScanCaption => 'OFFLINE NPU · ESCANEAR';
+
+  @override
+  String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
+
+  @override
+  String get radioPosterRollingBadge => '∞ ROLLING';
+
+  @override
+  String get radioPosterOnAirBadge => 'ON AIR';
 }

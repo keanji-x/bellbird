@@ -19,6 +19,7 @@ class VoiceHeader extends StatelessWidget {
     required this.onSelect,
     required this.onSettings,
     this.onCreate,
+    this.onShare,
     this.showLoadingBadge = false,
     this.loadingBadgeLabel,
     this.modelLabel,
@@ -37,6 +38,7 @@ class VoiceHeader extends StatelessWidget {
   final VoidCallback? onSelect;
   final VoidCallback? onSettings;
   final VoidCallback? onCreate;
+  final VoidCallback? onShare;
   final bool showLoadingBadge;
   final String? loadingBadgeLabel;
   final String? modelLabel;
@@ -50,6 +52,7 @@ class VoiceHeader extends StatelessWidget {
     final s = AppStrings.of(context);
     final showSettings = onSettings != null;
     final showCreate = onCreate != null;
+    final showShare = onShare != null;
     final showLoading = htpActive == null && showLoadingBadge;
     final hasModelLabel = modelLabel != null && modelLabel!.isNotEmpty;
     final showEyebrow = hasModelLabel || showLoading;
@@ -59,7 +62,8 @@ class VoiceHeader extends StatelessWidget {
     final trailingWidth =
         rightInset +
         (showSettings ? actionWidth : 0.0) +
-        (showCreate ? actionWidth : 0.0);
+        (showCreate ? actionWidth : 0.0) +
+        (showShare ? actionWidth : 0.0);
     final height = compact ? 114.0 : 140.0;
     final bottomInset = compact ? 14.0 : 20.0;
     final settingsTop = height - bottomInset - actionWidth;
@@ -73,7 +77,7 @@ class VoiceHeader extends StatelessWidget {
               palette: palette,
               isPlaying: playing,
               amplitude: amplitude,
-              controlBounds: showSettings || showCreate
+              controlBounds: showSettings || showCreate || showShare
                   ? Rect.fromLTRB(
                       rightInset + 12,
                       settingsTop,
@@ -106,7 +110,24 @@ class VoiceHeader extends StatelessWidget {
                     ],
                   ),
                 ),
-                if (showCreate || showSettings) const SizedBox(width: 6),
+                if (showCreate || showShare || showSettings)
+                  const SizedBox(width: 6),
+                if (showShare)
+                  IconButton(
+                    key: const Key('header_share_poster_btn'),
+                    tooltip: s.radioSharePosterTooltip,
+                    onPressed: onShare,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: actionWidth,
+                      height: actionWidth,
+                    ),
+                    icon: PlayerIcon(
+                      PlayerSymbol.share,
+                      size: 20,
+                      color: palette.ink.withValues(alpha: 0.84),
+                    ),
+                  ),
                 if (showCreate)
                   IconButton(
                     key: const Key('header_create_role_btn'),

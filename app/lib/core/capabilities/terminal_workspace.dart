@@ -14,6 +14,7 @@ class TerminalWorkspaceHeaderConfig {
     required this.amplitude,
     this.onSelect,
     this.onCreate,
+    this.onShare,
   });
 
   final String? titleOverride;
@@ -23,6 +24,7 @@ class TerminalWorkspaceHeaderConfig {
   final double amplitude;
   final VoidCallback? onSelect;
   final VoidCallback? onCreate;
+  final VoidCallback? onShare;
 }
 
 /// 4-slot shell contract rendered by `BraunVoiceHome`:

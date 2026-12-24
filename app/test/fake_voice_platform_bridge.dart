@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:bellbird/core/capabilities/model_capabilities.dart';
 import 'package:bellbird/features/diagnostics/diagnostic_snapshot.dart';
@@ -550,6 +551,22 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   List<MusicFavorite> musicFavorites = [];
   String? musicStudioJson;
   int musicSaveStudioCalls = 0;
+  int musicSharePosterCalls = 0;
+  int musicSavePosterCalls = 0;
+  int musicShareWavCalls = 0;
+  ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})
+  musicPickPosterResult = (
+    ok: false,
+    code: 'CANCELLED',
+    tier: null,
+    rotationDeg: null,
+    payload: null,
+  );
+  ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?
+  musicPendingImportedPoster;
+  final List<
+    ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})
+  > musicPendingImportedQueue = [];
 
   void emitMusicEvent(MusicPlaybackEvent event) {
     musicState = event;
@@ -772,5 +789,62 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     musicSaveStudioCalls++;
     musicStudioJson = json;
     return true;
+  }
+
+  @override
+  Future<({bool ok, String code})> musicSharePosterPng(
+    Uint8List pngBytes, {
+    String fileNameHint = 'bellbird_radio',
+  }) async {
+    musicSharePosterCalls++;
+    return (ok: true, code: 'OK');
+  }
+
+  @override
+  Future<({bool ok, String code})> musicSavePosterToGallery(
+    Uint8List pngBytes, {
+    String displayName = 'bellbird_radio',
+  }) async {
+    musicSavePosterCalls++;
+    return (ok: true, code: 'OK');
+  }
+
+  @override
+  Future<({bool ok, String code})> musicShareTrackWav({
+    required String kind,
+    required String id,
+    required String displayTitle,
+  }) async {
+    musicShareWavCalls++;
+    return (ok: true, code: 'OK');
+  }
+
+  @override
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
+  musicPickAndDecodePoster() async => musicPickPosterResult;
+
+  Future<
+    ({
+      bool ok,
+      String code,
+      int? tier,
+      int? rotationDeg,
+      Map<String, Object?>? payload,
+    })?
+  >
+  Function()?
+  onConsumePendingImportedPoster;
+
+  @override
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
+  musicConsumePendingImportedPoster() async {
+    final hook = onConsumePendingImportedPoster;
+    if (hook != null) return hook();
+    if (musicPendingImportedQueue.isNotEmpty) {
+      return musicPendingImportedQueue.removeAt(0);
+    }
+    final out = musicPendingImportedPoster;
+    musicPendingImportedPoster = null;
+    return out;
   }
 }

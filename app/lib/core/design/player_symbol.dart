@@ -26,6 +26,8 @@ enum PlayerSymbol {
   heart,
   heartFilled,
   musicList,
+  share,
+  importPoster,
 }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
@@ -429,6 +431,44 @@ class _SymbolPainter extends CustomPainter {
         line(13.8, 10.6, 20.4, 10.6);
         line(13.8, 14.6, 20.4, 14.6);
         line(13.8, 18.6, 20.4, 18.6);
+      case PlayerSymbol.share:
+        stroke.strokeWidth = 1.5;
+        // Minimal tray + upward arrow (matches Braun hairline DNA)
+        line(12.0, 4.0, 12.0, 14.2);
+        canvas.drawPath(
+          Path()
+            ..moveTo(8.2, 7.6)
+            ..lineTo(12.0, 3.8)
+            ..lineTo(15.8, 7.6),
+          stroke,
+        );
+        canvas.drawPath(
+          Path()
+            ..moveTo(5.2, 13.0)
+            ..lineTo(5.2, 17.6)
+            ..quadraticBezierTo(5.2, 19.6, 7.2, 19.6)
+            ..lineTo(16.8, 19.6)
+            ..quadraticBezierTo(18.8, 19.6, 18.8, 17.6)
+            ..lineTo(18.8, 13.0),
+          stroke,
+        );
+      case PlayerSymbol.importPoster:
+        stroke.strokeWidth = 1.5;
+        // Four corner reticle brackets + center dot matrix
+        line(4.0, 8.2, 4.0, 5.8);
+        line(4.0, 5.8, 6.4, 5.8);
+        line(17.6, 5.8, 20.0, 5.8);
+        line(20.0, 5.8, 20.0, 8.2);
+        line(4.0, 15.8, 4.0, 18.2);
+        line(4.0, 18.2, 6.4, 18.2);
+        line(17.6, 18.2, 20.0, 18.2);
+        line(20.0, 18.2, 20.0, 15.8);
+        final dot = Paint()..color = color;
+        for (final py in [9.5, 12.0, 14.5]) {
+          for (final px in [9.0, 12.0, 15.0]) {
+            canvas.drawCircle(Offset(px, py), 0.9, dot);
+          }
+        }
     }
     canvas.restore();
   }

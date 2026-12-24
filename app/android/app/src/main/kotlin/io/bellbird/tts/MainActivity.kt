@@ -11,6 +11,7 @@ import io.bellbird.tts.diagnostics.Diagnostics
 import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
 import io.bellbird.tts.engine.EngineInitProgress
 import io.bellbird.tts.engine.MonotonicInitEventGate
+import io.bellbird.tts.music.MusicPosterBridge
 import io.bellbird.tts.music.MusicSessionHost
 import io.bellbird.tts.music.StereoMusicPlayer
 import io.bellbird.tts.music.stopForModelReloadUnconditionally
@@ -90,6 +91,8 @@ class MainActivity : FlutterActivity() {
     private lateinit var previewPlayer: PreviewPlayer
     private lateinit var voiceRecorder: VoiceRecorder
     private lateinit var musicPlayer: StereoMusicPlayer
+    private lateinit var musicPosterBridge: MusicPosterBridge
+    private var mainMethodChannel: MethodChannel? = null
     private val activityDestroyed = AtomicBoolean(false)
     private val workerSeq = AtomicInteger(1)
     private val workerExecutor: ExecutorService = Executors.newCachedThreadPool { task ->
@@ -124,11 +127,23 @@ class MainActivity : FlutterActivity() {
         }
         musicPlayer = MusicSessionHost.getOrCreate(applicationContext)
         MusicSessionHost.attachEmitter(musicEventEmitter)
+        musicPosterBridge = MusicPosterBridge(
+            activity = this,
+            executor = workerExecutor,
+            activityDestroyed = activityDestroyed,
+            onPendingImported = {
+                mainMethodChannel?.invokeMethod("musicPosterImported", null)
+            },
+            onImportQueueBusy = {
+                mainMethodChannel?.invokeMethod("musicPosterImportBusy", null)
+            },
+        )
         val musicHandler = MusicChannelHandler(
             activity = this,
             executor = workerExecutor,
             activityDestroyed = activityDestroyed,
             musicPlayer = musicPlayer,
+            posterBridge = musicPosterBridge,
         )
         val diagnosticsHandler = DiagnosticsChannelHandler(
             activity = this,
@@ -269,13 +284,24 @@ class MainActivity : FlutterActivity() {
                 }
             })
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
-            .setMethodCallHandler { call, result ->
-                for (handler in methodHandlers) {
-                    if (handler.handle(call, result)) return@setMethodCallHandler
-                }
-                result.notImplemented()
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
+        mainMethodChannel = channel
+        channel.setMethodCallHandler { call, result ->
+            for (handler in methodHandlers) {
+                if (handler.handle(call, result)) return@setMethodCallHandler
             }
+            result.notImplemented()
+        }
+        // Handle cold-start ACTION_SEND image/* share intent once the bridge is ready.
+        musicPosterBridge.handleIncomingSendIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (::musicPosterBridge.isInitialized) {
+            musicPosterBridge.handleIncomingSendIntent(intent)
+        }
     }
 
     override fun onRequestPermissionsResult(

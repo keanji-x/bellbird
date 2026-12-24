@@ -17,6 +17,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     required this.onOpenLibrary,
     required this.onOpenBandDirectory,
     required this.onSaveFavorite,
+    this.onSharePoster,
   }) : viewState = InfinityFmViewState.fromController(controller);
 
   final MusicRadioController controller;
@@ -25,6 +26,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final VoidCallback onOpenLibrary;
   final VoidCallback onOpenBandDirectory;
   final VoidCallback onSaveFavorite;
+  final VoidCallback? onSharePoster;
 
   @override
   ModelModality get modality => ModelModality.music;
@@ -49,6 +51,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       amplitude: viewState.amplitude,
       onSelect: onOpenBandDirectory,
       onCreate: null,
+      onShare: onSharePoster,
     );
   }
 

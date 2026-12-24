@@ -1669,4 +1669,147 @@ class AppLocalizationsTh extends AppLocalizations {
   String radioRollingUpNextReadyTap(int bufferedSecs) {
     return 'ช่วงถัดไปพร้อม +$bufferedSecs วิ · แตะ ›';
   }
+
+  @override
+  String get radioSharePosterTooltip => 'แชร์โปสเตอร์วิทยุ';
+
+  @override
+  String get radioImportPosterTooltip => 'นำเข้าโปสเตอร์';
+
+  @override
+  String get radioShareTrackTitle => 'ส่งมอบวิทยุพกพา';
+
+  @override
+  String get radioShareStationTitle => 'แชร์คลื่นวิทยุที่สร้างเอง';
+
+  @override
+  String get radioShareCloseAction => 'ปิด';
+
+  @override
+  String get radioShareActionPoster => 'แชร์โปสเตอร์';
+
+  @override
+  String get radioShareActionSaveGallery => 'บันทึกไปยังอัลบั้ม';
+
+  @override
+  String get radioShareActionWav => 'แชร์ .wav';
+
+  @override
+  String get radioShareDecoderHint =>
+      'ผู้รับสามารถเปิดภาพนี้ใน Bellbird เพื่อสร้างเพลงเดิมแบบออฟไลน์บน NPU';
+
+  @override
+  String get radioShareOverCapacityTitle =>
+      'เนื้อร้องเกินความจุของตะแกรงรูเจาะ';
+
+  @override
+  String radioShareOverCapacityDetail(int requiredBytes, int maxBytes) {
+    return 'ขนาดบีบอัด $requiredBytes B (ขีดจำกัด $maxBytes B ที่ T2 88×40) ไม่ย่อขนาดรูและไม่ตัดข้อความเงียบๆ';
+  }
+
+  @override
+  String get radioShareFieldTooLongTitle => 'ข้อความเกินจำนวนอักขระที่กำหนด';
+
+  @override
+  String radioShareFieldTooLongDetail(
+    String fieldName,
+    int actualChars,
+    int maxChars,
+  ) {
+    return '$fieldName มี $actualChars อักขระ (ขีดจำกัด $maxChars) โปรดย่อให้สั้นลงแล้วลองใหม่ ไม่มีการตัดข้อความเงียบๆ';
+  }
+
+  @override
+  String get radioShareFieldTitle => 'ชื่อเพลง';
+
+  @override
+  String get radioShareFieldStationName => 'ชื่อคลื่น';
+
+  @override
+  String get radioShareFieldCaption => 'คำอธิบาย';
+
+  @override
+  String get radioShareFieldLyrics => 'เนื้อร้อง';
+
+  @override
+  String get radioShareWithoutLyricsAction =>
+      'แชร์เฉพาะสูตรคลื่นวิทยุโดยไม่มีเนื้อร้อง';
+
+  @override
+  String get radioShareRestoreLyricsAction => 'รวมเนื้อร้อง';
+
+  @override
+  String get radioShareSavedGallerySnack =>
+      'บันทึกโปสเตอร์ไว้ที่ Pictures/Bellbird แล้ว';
+
+  @override
+  String get radioShareSavedFallbackSnack =>
+      'เปิดหน้าต่างแชร์เพื่อบันทึกโปสเตอร์แล้ว';
+
+  @override
+  String get radioShareFailedSnack => 'ไม่สามารถส่งออกโปสเตอร์ได้';
+
+  @override
+  String get radioShareWavFailedSnack => 'ไม่สามารถแชร์ไฟล์ .wav ได้';
+
+  @override
+  String get radioImportDecodingHint => 'กำลังอ่านตะแกรงรูเจาะ…';
+
+  @override
+  String get radioImportFailedSnack =>
+      'ไม่พบสูตรคลื่นวิทยุ Bellbird ที่ถูกต้องในภาพนี้';
+
+  @override
+  String get radioImportQueueBusySnack =>
+      'คิวนำเข้าไม่ว่าง กรุณาลองอีกครั้งในอีกสักครู่';
+
+  @override
+  String get radioImportConfirmTitle => 'อ่านสูตรรูเจาะสำเร็จ';
+
+  @override
+  String radioImportFreqAvailable(String freq) {
+    return 'FM $freq · คลื่นว่าง';
+  }
+
+  @override
+  String radioImportFreqRelocated(String origFreq, String nextFreq) {
+    return 'FM $origFreq ไม่ว่าง · ย้ายอัตโนมัติไปที่ FM $nextFreq';
+  }
+
+  @override
+  String get radioImportPlayNowAction => 'นำเข้าและสร้างใหม่บน NPU';
+
+  @override
+  String get radioImportSaveOnlyAction => 'บันทึกเฉพาะคลื่นและเนื้อร้อง';
+
+  @override
+  String get radioImportSavedSnack =>
+      'เพิ่มลงในหน้าปัด FM และสมุดเนื้อร้องแล้ว';
+
+  @override
+  String get radioImportStationSavedLyricsFailedSnack =>
+      'นำเข้าคลื่นแล้ว แต่บันทึกเนื้อร้องไม่สำเร็จ (สมุดเต็มหรือเขียนไม่ได้)';
+
+  @override
+  String get radioImportLyricsLabel => 'เนื้อร้อง';
+
+  @override
+  String get radioImportNoLyricsHint => 'สูตรดนตรีบรรเลง';
+
+  @override
+  String radioImportTierBadge(int tier, int cols, int rows) {
+    return 'T$tier · $cols×$rows · RS-ECC';
+  }
+
+  @override
+  String get radioPosterScanCaption => 'OFFLINE NPU · สแกนเพื่อเล่นซ้ำ';
+
+  @override
+  String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
+
+  @override
+  String get radioPosterRollingBadge => '∞ ROLLING';
+
+  @override
+  String get radioPosterOnAirBadge => 'ON AIR';
 }

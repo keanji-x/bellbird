@@ -3134,6 +3134,250 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Next segment ready +{bufferedSecs}s · Tap ›'**
   String radioRollingUpNextReadyTap(int bufferedSecs);
+
+  /// No description provided for @radioSharePosterTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Share radio poster'**
+  String get radioSharePosterTooltip;
+
+  /// No description provided for @radioImportPosterTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Import radio poster'**
+  String get radioImportPosterTooltip;
+
+  /// No description provided for @radioShareTrackTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Send a Portable Radio'**
+  String get radioShareTrackTitle;
+
+  /// No description provided for @radioShareStationTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Share Custom Radio'**
+  String get radioShareStationTitle;
+
+  /// No description provided for @radioShareCloseAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Close'**
+  String get radioShareCloseAction;
+
+  /// No description provided for @radioShareActionPoster.
+  ///
+  /// In en, this message translates to:
+  /// **'Share poster'**
+  String get radioShareActionPoster;
+
+  /// No description provided for @radioShareActionSaveGallery.
+  ///
+  /// In en, this message translates to:
+  /// **'Save to gallery'**
+  String get radioShareActionSaveGallery;
+
+  /// No description provided for @radioShareActionWav.
+  ///
+  /// In en, this message translates to:
+  /// **'Share .wav'**
+  String get radioShareActionWav;
+
+  /// No description provided for @radioShareDecoderHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Recipients can open this image in Bellbird to replay the exact recipe offline on NPU.'**
+  String get radioShareDecoderHint;
+
+  /// No description provided for @radioShareOverCapacityTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Lyrics exceed the perforated grille capacity'**
+  String get radioShareOverCapacityTitle;
+
+  /// No description provided for @radioShareOverCapacityDetail.
+  ///
+  /// In en, this message translates to:
+  /// **'Compressed payload needs {requiredBytes} B (limit {maxBytes} B at T2 88×40). No dots are shrunk and nothing is silently truncated.'**
+  String radioShareOverCapacityDetail(int requiredBytes, int maxBytes);
+
+  /// No description provided for @radioShareFieldTooLongTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Field exceeds character limit'**
+  String get radioShareFieldTooLongTitle;
+
+  /// No description provided for @radioShareFieldTooLongDetail.
+  ///
+  /// In en, this message translates to:
+  /// **'{fieldName} has {actualChars} characters (limit {maxChars}). Shorten it and try again — nothing is silently truncated.'**
+  String radioShareFieldTooLongDetail(
+    String fieldName,
+    int actualChars,
+    int maxChars,
+  );
+
+  /// No description provided for @radioShareFieldTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Title'**
+  String get radioShareFieldTitle;
+
+  /// No description provided for @radioShareFieldStationName.
+  ///
+  /// In en, this message translates to:
+  /// **'Station name'**
+  String get radioShareFieldStationName;
+
+  /// No description provided for @radioShareFieldCaption.
+  ///
+  /// In en, this message translates to:
+  /// **'Description'**
+  String get radioShareFieldCaption;
+
+  /// No description provided for @radioShareFieldLyrics.
+  ///
+  /// In en, this message translates to:
+  /// **'Lyrics'**
+  String get radioShareFieldLyrics;
+
+  /// No description provided for @radioShareWithoutLyricsAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Share station recipe without lyrics'**
+  String get radioShareWithoutLyricsAction;
+
+  /// No description provided for @radioShareRestoreLyricsAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Include lyrics'**
+  String get radioShareRestoreLyricsAction;
+
+  /// No description provided for @radioShareSavedGallerySnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Radio poster saved to Pictures/Bellbird'**
+  String get radioShareSavedGallerySnack;
+
+  /// No description provided for @radioShareSavedFallbackSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Opened share sheet to save poster'**
+  String get radioShareSavedFallbackSnack;
+
+  /// No description provided for @radioShareFailedSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not export radio poster'**
+  String get radioShareFailedSnack;
+
+  /// No description provided for @radioShareWavFailedSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not share .wav clip'**
+  String get radioShareWavFailedSnack;
+
+  /// No description provided for @radioImportDecodingHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Reading perforated grille…'**
+  String get radioImportDecodingHint;
+
+  /// No description provided for @radioImportFailedSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'No valid Bellbird radio grille found in that image'**
+  String get radioImportFailedSnack;
+
+  /// No description provided for @radioImportQueueBusySnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Import queue is busy — please try again in a moment'**
+  String get radioImportQueueBusySnack;
+
+  /// No description provided for @radioImportConfirmTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Punch Recipe Decoded'**
+  String get radioImportConfirmTitle;
+
+  /// No description provided for @radioImportFreqAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'FM {freq} · Ready to save'**
+  String radioImportFreqAvailable(String freq);
+
+  /// No description provided for @radioImportFreqRelocated.
+  ///
+  /// In en, this message translates to:
+  /// **'FM {origFreq} busy · Auto-placed at FM {nextFreq}'**
+  String radioImportFreqRelocated(String origFreq, String nextFreq);
+
+  /// No description provided for @radioImportPlayNowAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Import & regenerate on NPU'**
+  String get radioImportPlayNowAction;
+
+  /// No description provided for @radioImportSaveOnlyAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Save station & lyrics only'**
+  String get radioImportSaveOnlyAction;
+
+  /// No description provided for @radioImportSavedSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Imported into your radio dial and lyric notebook'**
+  String get radioImportSavedSnack;
+
+  /// No description provided for @radioImportStationSavedLyricsFailedSnack.
+  ///
+  /// In en, this message translates to:
+  /// **'Station imported, but lyrics could not be saved (notebook full or write failed)'**
+  String get radioImportStationSavedLyricsFailedSnack;
+
+  /// No description provided for @radioImportLyricsLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Lyrics'**
+  String get radioImportLyricsLabel;
+
+  /// No description provided for @radioImportNoLyricsHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Instrumental station recipe'**
+  String get radioImportNoLyricsHint;
+
+  /// No description provided for @radioImportTierBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'T{tier} · {cols}×{rows} · RS-ECC'**
+  String radioImportTierBadge(int tier, int cols, int rows);
+
+  /// No description provided for @radioPosterScanCaption.
+  ///
+  /// In en, this message translates to:
+  /// **'OFFLINE NPU · SCAN TO REPLAY'**
+  String get radioPosterScanCaption;
+
+  /// No description provided for @radioPosterScanStationCaption.
+  ///
+  /// In en, this message translates to:
+  /// **'PUNCH MATRIX · RS-ECC'**
+  String get radioPosterScanStationCaption;
+
+  /// No description provided for @radioPosterRollingBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'∞ ROLLING'**
+  String get radioPosterRollingBadge;
+
+  /// No description provided for @radioPosterOnAirBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'ON AIR'**
+  String get radioPosterOnAirBadge;
 }
 
 class _AppLocalizationsDelegate

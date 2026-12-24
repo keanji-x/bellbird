@@ -56,6 +56,23 @@ abstract class MusicBridgeApi {
   Future<({bool ok, String code})> musicPlayFavorite(String id);
   Future<String?> musicLoadStudioJson();
   Future<bool> musicSaveStudioJson(String json);
+  Future<({bool ok, String code})> musicSharePosterPng(
+    Uint8List pngBytes, {
+    String fileNameHint = 'bellbird_radio',
+  });
+  Future<({bool ok, String code})> musicSavePosterToGallery(
+    Uint8List pngBytes, {
+    String displayName = 'bellbird_radio',
+  });
+  Future<({bool ok, String code})> musicShareTrackWav({
+    required String kind,
+    required String id,
+    required String displayTitle,
+  });
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
+  musicPickAndDecodePoster();
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
+  musicConsumePendingImportedPoster();
 }
 
 /// Android [MethodChannel]/[EventChannel] implementation of [MusicBridgeApi].
@@ -394,6 +411,111 @@ class AndroidMusicBridge implements MusicBridgeApi {
       return raw?['ok'] == true;
     } on Exception {
       return false;
+    }
+  }
+
+  @override
+  Future<({bool ok, String code})> musicSharePosterPng(
+    Uint8List pngBytes, {
+    String fileNameHint = 'bellbird_radio',
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicSharePosterPng',
+        {'pngBytes': pngBytes, 'fileNameHint': fileNameHint},
+      );
+      return (
+        ok: raw?['ok'] == true,
+        code: (raw?['code'] as String?) ?? 'NO_RESULT',
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<({bool ok, String code})> musicSavePosterToGallery(
+    Uint8List pngBytes, {
+    String displayName = 'bellbird_radio',
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicSavePosterToGallery',
+        {'pngBytes': pngBytes, 'displayName': displayName},
+      );
+      return (
+        ok: raw?['ok'] == true,
+        code: (raw?['code'] as String?) ?? 'NO_RESULT',
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  @override
+  Future<({bool ok, String code})> musicShareTrackWav({
+    required String kind,
+    required String id,
+    required String displayTitle,
+  }) async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicShareTrackWav',
+        {'kind': kind, 'id': id, 'displayTitle': displayTitle},
+      );
+      return (
+        ok: raw?['ok'] == true,
+        code: (raw?['code'] as String?) ?? 'NO_RESULT',
+      );
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR');
+    }
+  }
+
+  static ({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})
+  _parseDecodeResult(Map<dynamic, dynamic>? raw) {
+    if (raw == null) {
+      return (ok: false, code: 'NO_RESULT', tier: null, rotationDeg: null, payload: null);
+    }
+    final payloadRaw = raw['payload'];
+    final payload = payloadRaw is Map
+        ? payloadRaw.map((k, v) => MapEntry(k.toString(), v))
+        : null;
+    final tierRaw = raw['tier'];
+    final rotRaw = raw['rotationDeg'];
+    return (
+      ok: raw['ok'] == true,
+      code: (raw['code'] as String?) ?? 'UNKNOWN',
+      tier: tierRaw is num ? tierRaw.toInt() : null,
+      rotationDeg: rotRaw is num ? rotRaw.toInt() : null,
+      payload: payload,
+    );
+  }
+
+  @override
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})>
+  musicPickAndDecodePoster() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicPickAndDecodePoster',
+      );
+      return _parseDecodeResult(raw);
+    } on Exception {
+      return (ok: false, code: 'CHANNEL_ERROR', tier: null, rotationDeg: null, payload: null);
+    }
+  }
+
+  @override
+  Future<({bool ok, String code, int? tier, int? rotationDeg, Map<String, Object?>? payload})?>
+  musicConsumePendingImportedPoster() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
+        'musicConsumePendingImportedPoster',
+      );
+      if (raw == null) return null;
+      return _parseDecodeResult(raw);
+    } on Exception {
+      return null;
     }
   }
 }

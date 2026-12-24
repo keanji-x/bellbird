@@ -572,6 +572,7 @@ internal class MusicSessionCache(
                 seed = meta.seed,
                 bpm = meta.bpm,
                 caption = meta.caption,
+                createdAtMs = meta.createdAtMs,
                 lyricId = meta.lyricId,
             )
         }.getOrNull()

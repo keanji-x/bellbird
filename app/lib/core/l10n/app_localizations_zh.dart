@@ -1607,4 +1607,139 @@ class AppLocalizationsZh extends AppLocalizations {
   String radioRollingUpNextReadyTap(int bufferedSecs) {
     return '下一段已就绪 +${bufferedSecs}s · 轻触切入 ›';
   }
+
+  @override
+  String get radioSharePosterTooltip => '分享收音机海报';
+
+  @override
+  String get radioImportPosterTooltip => '导入海报';
+
+  @override
+  String get radioShareTrackTitle => '送出一台收音机';
+
+  @override
+  String get radioShareStationTitle => '分享自建收音机';
+
+  @override
+  String get radioShareCloseAction => '关闭';
+
+  @override
+  String get radioShareActionPoster => '分享海报';
+
+  @override
+  String get radioShareActionSaveGallery => '保存相册';
+
+  @override
+  String get radioShareActionWav => '分享 .wav';
+
+  @override
+  String get radioShareDecoderHint => '对方用 Bellbird 识图，即可在本机 NPU 离线还原此电台并重唱';
+
+  @override
+  String get radioShareOverCapacityTitle => '词稿超出穿孔网罩容量';
+
+  @override
+  String radioShareOverCapacityDetail(int requiredBytes, int maxBytes) {
+    return '压缩后需 $requiredBytes B（T2 88×40 上限 $maxBytes B）。不缩孔糊图，也绝不悄悄截断歌词。';
+  }
+
+  @override
+  String get radioShareFieldTooLongTitle => '字段超出字符上限';
+
+  @override
+  String radioShareFieldTooLongDetail(
+    String fieldName,
+    int actualChars,
+    int maxChars,
+  ) {
+    return '$fieldName 当前 $actualChars 字符（上限 $maxChars）。请精简后重试，绝不悄悄截断。';
+  }
+
+  @override
+  String get radioShareFieldTitle => '曲名';
+
+  @override
+  String get radioShareFieldStationName => '电台名';
+
+  @override
+  String get radioShareFieldCaption => '画面描述';
+
+  @override
+  String get radioShareFieldLyrics => '词稿';
+
+  @override
+  String get radioShareWithoutLyricsAction => '不含歌词，仅生成电台收音机';
+
+  @override
+  String get radioShareRestoreLyricsAction => '包含歌词';
+
+  @override
+  String get radioShareSavedGallerySnack => '收音机海报已存入相册 Pictures/Bellbird';
+
+  @override
+  String get radioShareSavedFallbackSnack => '已打开分享面板以便保存海报';
+
+  @override
+  String get radioShareFailedSnack => '导出收音机海报失败';
+
+  @override
+  String get radioShareWavFailedSnack => '分享 .wav 音频失败';
+
+  @override
+  String get radioImportDecodingHint => '正在读取穿孔网罩…';
+
+  @override
+  String get radioImportFailedSnack => '未在该图片中识别到有效的 Bellbird 穿孔配方';
+
+  @override
+  String get radioImportQueueBusySnack => '导入队列繁忙，请稍后再试';
+
+  @override
+  String get radioImportConfirmTitle => '已读取穿孔配方';
+
+  @override
+  String radioImportFreqAvailable(String freq) {
+    return 'FM $freq · 空闲频点';
+  }
+
+  @override
+  String radioImportFreqRelocated(String origFreq, String nextFreq) {
+    return 'FM $origFreq 已有电台 · 自动避让至 FM $nextFreq';
+  }
+
+  @override
+  String get radioImportPlayNowAction => '导入并立即在 NPU 重新生成';
+
+  @override
+  String get radioImportSaveOnlyAction => '仅收藏电台与词稿到曲库';
+
+  @override
+  String get radioImportSavedSnack => '已收入你的 FM 频段与词稿本';
+
+  @override
+  String get radioImportStationSavedLyricsFailedSnack =>
+      '电台已导入，但词稿本已满或写入失败，未能保存词稿';
+
+  @override
+  String get radioImportLyricsLabel => '词稿';
+
+  @override
+  String get radioImportNoLyricsHint => '纯器乐电台配方';
+
+  @override
+  String radioImportTierBadge(int tier, int cols, int rows) {
+    return 'T$tier · $cols×$rows · RS-ECC';
+  }
+
+  @override
+  String get radioPosterScanCaption => '识图还原同款';
+
+  @override
+  String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
+
+  @override
+  String get radioPosterRollingBadge => '∞ ROLLING';
+
+  @override
+  String get radioPosterOnAirBadge => 'ON AIR';
 }
