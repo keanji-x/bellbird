@@ -30,7 +30,10 @@ use voice_runtime::diagnostics;
 use voice_runtime::package::QttsContainer;
 use voice_runtime::stream::WorkerPermit;
 use voice_runtime::thermal;
-use voice_models::ref_audio::preprocess_reference_pcm16;
+use voice_models::ref_audio::{
+    preprocess_reference_pcm16_with_options, RefAudioOptions, MAX_INPUT_SAMPLE_RATE,
+    MIN_INPUT_SAMPLE_RATE,
+};
 use voice_models::voice_store::{
     decode_external_anchor_wav, default_preview_text_for_lang, delete_anchor_wav,
     encode_shareable_anchor_wav, generate_custom_voice_id, is_supported_anchor_sample_rate,
@@ -40,6 +43,61 @@ use voice_models::voice_store::{
     ANCHOR_SCHEMA_VERSION, ANCHOR_WAV_EXTENSION, MAX_ANCHOR_DURATION_SECS, MAX_ANCHOR_WAV_BYTES,
     MAX_CUSTOM_VOICES,
 };
+
+const CANONICAL_ANCHOR_SAMPLE_RATE: u32 = 48_000;
+
+/// Only apply RNNoise denoising to external user-provided anchors (`Cloned` / `Imported`).
+/// Built-in, cold-generated, and text-designed anchors stay clean with zero cold-start overhead.
+pub(super) fn should_denoise_anchor_origin(origin: AnchorOrigin) -> bool {
+    matches!(origin, AnchorOrigin::Cloned | AnchorOrigin::Imported)
+}
+
+/// Canonicalize incoming anchor PCM16 to a durable anchor sample rate (`16/24/44.1/48 kHz`).
+/// Supported rates pass through losslessly with zero transcode. Non-standard rates within
+/// `8_000..=192_000 Hz` (e.g. `22_050` or `32_000 Hz` video tracks) are capped to
+/// `MAX_ANCHOR_DURATION_SECS` before and after resampling to `48_000 Hz` so filter tails never
+/// exceed durable WAV duration bounds.
+pub(super) fn canonicalize_anchor_pcm_for_storage(
+    pcm_i16: &[i16],
+    sample_rate: u32,
+) -> Result<(u32, Vec<i16>), TtsError> {
+    if is_supported_anchor_sample_rate(sample_rate) {
+        let max_samples = (sample_rate as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
+        return Ok((
+            sample_rate,
+            pcm_i16[..pcm_i16.len().min(max_samples)].to_vec(),
+        ));
+    }
+    if !(MIN_INPUT_SAMPLE_RATE..=MAX_INPUT_SAMPLE_RATE).contains(&sample_rate) {
+        return Err(TtsError::InvalidArgument(format!(
+            "unsupported anchor sample rate: {sample_rate} Hz (expected {MIN_INPUT_SAMPLE_RATE}..={MAX_INPUT_SAMPLE_RATE})"
+        )));
+    }
+    let max_in_samples = (sample_rate as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
+    let capped_in = &pcm_i16[..pcm_i16.len().min(max_in_samples)];
+    let mono: Vec<f32> = capped_in
+        .iter()
+        .map(|&s| f32::from(s) / 32768.0)
+        .collect();
+    let mut rs = voice_dsp::StreamingResampler::new(sample_rate, CANONICAL_ANCHOR_SAMPLE_RATE);
+    let mut out_f32 = rs.push(&mono, false);
+    out_f32.extend_from_slice(&rs.push(&[], true));
+    let max_out_samples =
+        (CANONICAL_ANCHOR_SAMPLE_RATE as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
+    out_f32.truncate(max_out_samples);
+    let out_i16 = out_f32
+        .into_iter()
+        .map(|v| {
+            let c = if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            (c * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+        })
+        .collect();
+    Ok((CANONICAL_ANCHOR_SAMPLE_RATE, out_i16))
+}
 
 /// Borrowed execution context for [`compile_anchor_wav_to_v2_patches`].
 pub(super) struct AnchorEncodeCtx<'a> {
@@ -60,12 +118,14 @@ pub(super) fn compile_anchor_wav_to_v2_patches(
         return Err(TtsError::Cancelled);
     }
     let digest = anchor.content_digest();
+    let denoise = should_denoise_anchor_origin(anchor.meta.origin);
     if let Some(cached) = load_vcache(
         ctx.cache_dir,
         &ctx.container.model_fingerprint,
         &digest,
         ctx.dims.patch_size,
         ctx.dims.feat_dim,
+        denoise,
     ) {
         return Ok(cached);
     }
@@ -79,16 +139,18 @@ pub(super) fn compile_anchor_wav_to_v2_patches(
         &digest,
         ctx.dims.patch_size,
         ctx.dims.feat_dim,
+        denoise,
     ) {
         return Ok(cached);
     }
     let patch_samples = ctx.dims.patch_size * ctx.dims.encoder_hop_length;
-    let (clean_pcm, _) = preprocess_reference_pcm16(
+    let (clean_pcm, _) = preprocess_reference_pcm16_with_options(
         &anchor.pcm_i16,
         anchor.sample_rate,
         ctx.dims.encode_sample_rate,
         patch_samples,
         VOXCPM2_REF_PREFIX_MAX_PATCHES,
+        RefAudioOptions { denoise },
     )?;
     if cancel.is_cancelled() {
         return Err(TtsError::Cancelled);
@@ -108,6 +170,7 @@ pub(super) fn compile_anchor_wav_to_v2_patches(
         &digest,
         ctx.dims.patch_size,
         ctx.dims.feat_dim,
+        denoise,
         &patches,
     );
     Ok(patches)
@@ -409,7 +472,15 @@ where
     save_anchor_wav_atomic(dir, &anchor)?;
     drop(voices_dir_guard);
 
-    save_vcache(cache_dir, model_fp, &digest, patch_size, feat_dim, &patches);
+    save_vcache(
+        cache_dir,
+        model_fp,
+        &digest,
+        patch_size,
+        feat_dim,
+        should_denoise_anchor_origin(meta.origin),
+        &patches,
+    );
     shared.set_prompt(
         &voice_id,
         VoxCpmVoicePrompt {
@@ -458,12 +529,17 @@ pub(super) fn load_builtin_anchors_into_cache(dir: &Path, env: &AnchorCacheEnv<'
             continue;
         };
         let digest = anchor.content_digest();
+        let origin = match anchor.meta.origin {
+            AnchorOrigin::Unknown => AnchorOrigin::Bundled,
+            known => known,
+        };
         let Some(patches) = load_vcache(
             env.cache_dir,
             env.model_fp,
             &digest,
             env.patch_size,
             env.feat_dim,
+            should_denoise_anchor_origin(origin),
         ) else {
             // Anchor changed or L2 cache missed: evict any stale L1 so next synthesis rebuilds cleanly.
             env.shared.remove_prompt(&voice.voice_id);
@@ -478,10 +554,7 @@ pub(super) fn load_builtin_anchors_into_cache(dir: &Path, env: &AnchorCacheEnv<'
             env.shared.set_prompt(
                 &voice.voice_id,
                 VoxCpmVoicePrompt {
-                    origin: match anchor.meta.origin {
-                        AnchorOrigin::Unknown => AnchorOrigin::Bundled,
-                        known => known,
-                    },
+                    origin,
                     prompt_text: String::new(),
                     prompt_patches: patches,
                     cached_feat_embeds: None,
@@ -528,6 +601,7 @@ pub(super) fn load_custom_voices_into_cache(
             &digest,
             env.patch_size,
             env.feat_dim,
+            should_denoise_anchor_origin(meta.origin),
         ) {
             env.shared.set_prompt(
                 &meta.voice_id,
@@ -594,20 +668,17 @@ impl VoxCpm15Pipeline {
         }
 
         let dims = &self.load_stats.dims;
-        if !is_supported_anchor_sample_rate(sample_rate) {
-            return Err(TtsError::InvalidArgument(format!(
-                "unsupported anchor sample rate: {sample_rate} Hz (expected 16000/24000/44100/48000)"
-            )));
-        }
-        let max_anchor_samples = (sample_rate as usize).saturating_mul(MAX_ANCHOR_DURATION_SECS);
-        let anchor_pcm_slice = &pcm_i16[..pcm_i16.len().min(max_anchor_samples)];
+        let (store_sample_rate, store_pcm_i16) =
+            canonicalize_anchor_pcm_for_storage(pcm_i16, sample_rate)?;
         let patch_samples = dims.patch_size * dims.encoder_hop_length;
-        let (clean_pcm, ref_stats) = preprocess_reference_pcm16(
-            anchor_pcm_slice,
-            sample_rate,
+        let denoise = should_denoise_anchor_origin(origin);
+        let (clean_pcm, ref_stats) = preprocess_reference_pcm16_with_options(
+            &store_pcm_i16,
+            store_sample_rate,
             dims.encode_sample_rate,
             patch_samples,
             VOXCPM2_REF_PREFIX_MAX_PATCHES,
+            RefAudioOptions { denoise },
         )?;
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
@@ -635,13 +706,17 @@ impl VoxCpm15Pipeline {
         }
         canonicalize_patches_f16(&mut patches);
         diagnostics::log(|| {
+            let snr_str = ref_stats
+                .estimated_snr_db
+                .map_or_else(|| "none".to_owned(), |v| format!("{v:.1}"));
             format!(
-                "stage=voice_enroll origin={origin:?} patches={} in={:.2}s trimmed={:.2}s out={:.2}s gain={:.2} enc_ms={:.1}",
+                "stage=voice_enroll origin={origin:?} patches={} in={:.2}s trimmed={:.2}s out={:.2}s gain={:.2} denoised={} snr_db={snr_str} enc_ms={:.1}",
                 patches.len(),
                 ref_stats.input_secs,
                 ref_stats.trimmed_secs,
                 ref_stats.output_secs,
                 ref_stats.gain_applied,
+                ref_stats.denoised,
                 enc_ms,
             )
         });
@@ -691,8 +766,8 @@ impl VoxCpm15Pipeline {
         };
         let anchor = VoiceAnchor {
             meta: meta.clone(),
-            sample_rate,
-            pcm_i16: anchor_pcm_slice.to_vec(),
+            sample_rate: store_sample_rate,
+            pcm_i16: store_pcm_i16,
         };
         let digest = anchor.content_digest();
         if let Some(dir) = voices_dir_guard.as_ref() {
@@ -705,6 +780,7 @@ impl VoxCpm15Pipeline {
             &digest,
             dims.patch_size,
             dims.feat_dim,
+            denoise,
             &patches,
         );
         // Lock order: custom_digests -> shared.prompts.
@@ -1030,5 +1106,182 @@ impl VoxCpm15Pipeline {
         }
         *entry = updated_meta.clone();
         Ok(updated_meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denoise_routing_matches_anchor_origin_policy() {
+        assert!(should_denoise_anchor_origin(AnchorOrigin::Cloned));
+        assert!(should_denoise_anchor_origin(AnchorOrigin::Imported));
+        assert!(!should_denoise_anchor_origin(AnchorOrigin::Bundled));
+        assert!(!should_denoise_anchor_origin(AnchorOrigin::ColdGen));
+        assert!(!should_denoise_anchor_origin(AnchorOrigin::Designed));
+        assert!(!should_denoise_anchor_origin(AnchorOrigin::Unknown));
+        assert!(!should_denoise_anchor_origin(AnchorOrigin::None));
+    }
+
+    #[test]
+    fn canonicalize_anchor_pcm_passes_through_supported_rates_losslessly() {
+        for sr in [16_000u32, 24_000, 44_100, 48_000] {
+            let pcm: Vec<i16> = (0..1024).map(|i| ((i * 37) % 1000) as i16).collect();
+            let (out_sr, out_pcm) =
+                canonicalize_anchor_pcm_for_storage(&pcm, sr).expect("supported rate ok");
+            assert_eq!(out_sr, sr);
+            assert_eq!(out_pcm, pcm);
+        }
+    }
+
+    #[test]
+    fn canonicalize_anchor_pcm_resamples_non_standard_rates_and_caps_duration() {
+        for sr in [22_050u32, 32_000u32] {
+            // 12 s input (> MAX_ANCHOR_DURATION_SECS = 10 s) must cap both before and after resample.
+            let len = sr as usize * 12;
+            let pcm: Vec<i16> = (0..len)
+                .map(|i| {
+                    let s = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin() * 0.4;
+                    (s * 32767.0).round() as i16
+                })
+                .collect();
+            let (out_sr, out_pcm) =
+                canonicalize_anchor_pcm_for_storage(&pcm, sr).expect("non-standard rate ok");
+            assert_eq!(out_sr, CANONICAL_ANCHOR_SAMPLE_RATE);
+            assert_eq!(
+                out_pcm.len(),
+                CANONICAL_ANCHOR_SAMPLE_RATE as usize * MAX_ANCHOR_DURATION_SECS
+            );
+            let peak = out_pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
+            assert!(peak > 5_000, "expected preserved signal energy at {sr} Hz, peak={peak}");
+        }
+
+        // Unsupported out-of-range rates still fail fast.
+        assert!(matches!(
+            canonicalize_anchor_pcm_for_storage(&[0i16; 100], 4_000),
+            Err(TtsError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            canonicalize_anchor_pcm_for_storage(&[0i16; 100], 256_000),
+            Err(TtsError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn custom_voice_reload_isolates_same_pcm_across_designed_and_imported_origins() {
+        let base = std::env::temp_dir().join(format!(
+            "bellbird_origin_vcache_iso_{}_{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let voices_dir = base.join("voices");
+        let cache_dir = base.join("cache");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&voices_dir).unwrap();
+
+        let model_fp = [0x42u8; 16];
+        let pcm_48k: Vec<i16> = (0..48_000)
+            .map(|i| ((i as f32 * 0.025).sin() * 12_000.0) as i16)
+            .collect();
+
+        let designed_id = "custom_designed_same_pcm";
+        let imported_id = "custom_imported_same_pcm";
+        let designed_anchor = VoiceAnchor {
+            meta: StoredVoiceMeta {
+                schema_version: ANCHOR_SCHEMA_VERSION,
+                origin: AnchorOrigin::Designed,
+                voice_id: designed_id.into(),
+                display_name: "设计音色".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+                created_at_ms: 1_700_000_001_000,
+                transcript: None,
+            },
+            sample_rate: 48_000,
+            pcm_i16: pcm_48k.clone(),
+        };
+        let imported_anchor = VoiceAnchor {
+            meta: StoredVoiceMeta {
+                schema_version: ANCHOR_SCHEMA_VERSION,
+                origin: AnchorOrigin::Imported,
+                voice_id: imported_id.into(),
+                display_name: "导入音色".into(),
+                language_tag: "zh-CN".into(),
+                preview_text: CANONICAL_BUILTIN_ANCHOR_TEXT.into(),
+                created_at_ms: 1_700_000_002_000,
+                transcript: None,
+            },
+            sample_rate: 48_000,
+            pcm_i16: pcm_48k,
+        };
+
+        // Same PCM + same transcript (None) => identical content digest.
+        let digest = designed_anchor.content_digest();
+        assert_eq!(digest, imported_anchor.content_digest());
+
+        save_anchor_wav_atomic(&voices_dir, &designed_anchor).unwrap();
+        save_anchor_wav_atomic(&voices_dir, &imported_anchor).unwrap();
+
+        let mut designed_patches: Vec<Vec<f32>> = (0..8)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.004).sin()).collect())
+            .collect();
+        let mut imported_patches: Vec<Vec<f32>> = (0..8)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.006).cos()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut designed_patches);
+        canonicalize_patches_f16(&mut imported_patches);
+        assert_ne!(designed_patches, imported_patches);
+
+        save_vcache(
+            &cache_dir,
+            &model_fp,
+            &digest,
+            4,
+            64,
+            should_denoise_anchor_origin(AnchorOrigin::Designed),
+            &designed_patches,
+        );
+        save_vcache(
+            &cache_dir,
+            &model_fp,
+            &digest,
+            4,
+            64,
+            should_denoise_anchor_origin(AnchorOrigin::Imported),
+            &imported_patches,
+        );
+
+        let tok_json = r#"{
+            "added_tokens": [{"id": 0, "content": "<unk>", "special": true}],
+            "model": {"type": "BPE", "unk_token": "<unk>", "vocab": {"<unk>": 0, "a": 1}, "merges": []}
+        }"#;
+        let tok = crate::VoxCpmTokenizer::from_json_bytes(tok_json.as_bytes()).unwrap();
+        let shared = VoxCpmSharedCache::with_tokenizer(tok);
+        let custom_voices = std::sync::RwLock::new(Vec::<StoredVoiceMeta>::new());
+        let custom_digests = std::sync::RwLock::new(HashMap::<String, [u8; 16]>::new());
+        let env = AnchorCacheEnv {
+            cache_dir: &cache_dir,
+            model_fp: &model_fp,
+            builtin_voices: &[],
+            shared: &shared,
+            patch_size: 4,
+            feat_dim: 64,
+        };
+
+        assert_eq!(
+            load_custom_voices_into_cache(&voices_dir, &env, &custom_voices, &custom_digests),
+            2
+        );
+        assert_eq!(
+            shared.get_prompt(designed_id).unwrap().prompt_patches,
+            designed_patches
+        );
+        assert_eq!(
+            shared.get_prompt(imported_id).unwrap().prompt_patches,
+            imported_patches
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

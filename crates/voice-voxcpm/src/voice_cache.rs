@@ -17,12 +17,30 @@ use voice_models::voice_store::format_digest_hex;
 
 pub(crate) const VCACHE_MAGIC: &[u8; 8] = b"BBVCACH1";
 pub(crate) const VCACHE_VERSION: u32 = 1;
-pub(crate) const VOXCPM2_ADAPTER_ID: &str = "voxcpm2_vae_f16_p4d64_dsp2";
+pub(crate) const VOXCPM2_ADAPTER_ID: &str = "voxcpm2_vae_f16_p4d64_dsp3";
+pub(crate) const VOXCPM2_ADAPTER_ID_DN: &str = "voxcpm2_vae_f16_p4d64_dsp3_dn";
 
 const VCACHE_HEADER_LEN: usize = 56;
+const VCACHE_FLAG_DENOISE: u16 = 1;
 const MAX_VCACHE_BYTES: usize = 128 * 1024;
 
 static VCACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn adapter_id(denoise: bool) -> &'static str {
+    if denoise {
+        VOXCPM2_ADAPTER_ID_DN
+    } else {
+        VOXCPM2_ADAPTER_ID
+    }
+}
+
+fn policy_flags(denoise: bool) -> u16 {
+    if denoise {
+        VCACHE_FLAG_DENOISE
+    } else {
+        0
+    }
+}
 
 /// Round-trip latent patches through `f16` so freshly compiled prompts match disk cache bit-for-bit.
 pub(crate) fn canonicalize_patches_f16(patches: &mut [Vec<f32>]) {
@@ -41,10 +59,11 @@ pub(crate) fn vcache_path(
     cache_dir: &Path,
     model_fp: &[u8; 16],
     content_digest: &[u8; 16],
+    denoise: bool,
 ) -> PathBuf {
     cache_dir
         .join("voice_cache")
-        .join(VOXCPM2_ADAPTER_ID)
+        .join(adapter_id(denoise))
         .join(format_digest_hex(model_fp))
         .join(format!("{}.vcache", format_digest_hex(content_digest)))
 }
@@ -54,6 +73,7 @@ fn encode_vcache(
     content_digest: &[u8; 16],
     patch_size: usize,
     feat_dim: usize,
+    denoise: bool,
     patches: &[Vec<f32>],
 ) -> Option<Vec<u8>> {
     if !is_valid_model_fp(model_fp)
@@ -91,7 +111,7 @@ fn encode_vcache(
     out.extend_from_slice(&(u16::try_from(patch_size).ok()?).to_le_bytes());
     out.extend_from_slice(&(u16::try_from(feat_dim).ok()?).to_le_bytes());
     out.extend_from_slice(&(u16::try_from(patches.len()).ok()?).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&policy_flags(denoise).to_le_bytes());
     out.extend_from_slice(&crc.to_le_bytes());
     debug_assert_eq!(out.len(), VCACHE_HEADER_LEN);
     out.extend_from_slice(&payload);
@@ -104,6 +124,7 @@ fn decode_vcache(
     expected_digest: &[u8; 16],
     expected_patch_size: usize,
     expected_feat_dim: usize,
+    expected_denoise: bool,
 ) -> Option<Vec<Vec<f32>>> {
     if !is_valid_model_fp(expected_model_fp)
         || bytes.len() < VCACHE_HEADER_LEN
@@ -122,9 +143,9 @@ fn decode_vcache(
     let patch_size = usize::from(u16::from_le_bytes(bytes[44..46].try_into().ok()?));
     let feat_dim = usize::from(u16::from_le_bytes(bytes[46..48].try_into().ok()?));
     let num_patches = usize::from(u16::from_le_bytes(bytes[48..50].try_into().ok()?));
-    let reserved = u16::from_le_bytes(bytes[50..52].try_into().ok()?);
+    let flags = u16::from_le_bytes(bytes[50..52].try_into().ok()?);
     let stored_crc = u32::from_le_bytes(bytes[52..56].try_into().ok()?);
-    if reserved != 0
+    if flags != policy_flags(expected_denoise)
         || patch_size != expected_patch_size
         || feat_dim != expected_feat_dim
         || !(MIN_REF_PATCHES..=super::VOXCPM2_REF_PREFIX_MAX_PATCHES).contains(&num_patches)
@@ -161,8 +182,9 @@ pub(crate) fn load_vcache(
     content_digest: &[u8; 16],
     patch_size: usize,
     feat_dim: usize,
+    denoise: bool,
 ) -> Option<Vec<Vec<f32>>> {
-    let path = vcache_path(cache_dir, model_fp, content_digest);
+    let path = vcache_path(cache_dir, model_fp, content_digest, denoise);
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
@@ -172,7 +194,7 @@ pub(crate) fn load_vcache(
     file.take((MAX_VCACHE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    decode_vcache(&buf, model_fp, content_digest, patch_size, feat_dim)
+    decode_vcache(&buf, model_fp, content_digest, patch_size, feat_dim, denoise)
 }
 
 /// Best-effort atomic save of VoxCPM2 `f16` prompt patches into L2 disk cache.
@@ -182,12 +204,20 @@ pub(crate) fn save_vcache(
     content_digest: &[u8; 16],
     patch_size: usize,
     feat_dim: usize,
+    denoise: bool,
     patches: &[Vec<f32>],
 ) {
-    let Some(bytes) = encode_vcache(model_fp, content_digest, patch_size, feat_dim, patches) else {
+    let Some(bytes) = encode_vcache(
+        model_fp,
+        content_digest,
+        patch_size,
+        feat_dim,
+        denoise,
+        patches,
+    ) else {
         return;
     };
-    let dest = vcache_path(cache_dir, model_fp, content_digest);
+    let dest = vcache_path(cache_dir, model_fp, content_digest, denoise);
     let Some(parent) = dest.parent() else {
         return;
     };
@@ -236,36 +266,87 @@ mod tests {
             .collect();
         canonicalize_patches_f16(&mut patches);
 
-        save_vcache(&dir, &fp, &digest, 4, 64, &patches);
-        let loaded = load_vcache(&dir, &fp, &digest, 4, 64).expect("cache hit");
+        save_vcache(&dir, &fp, &digest, 4, 64, false, &patches);
+        let loaded = load_vcache(&dir, &fp, &digest, 4, 64, false).expect("cache hit");
         assert_eq!(loaded, patches);
 
-        // Zero model_fp rejected; wrong model_fp / digest / dims miss cleanly
-        assert!(load_vcache(&dir, &[0u8; 16], &digest, 4, 64).is_none());
-        assert!(load_vcache(&dir, &[0xCDu8; 16], &digest, 4, 64).is_none());
-        assert!(load_vcache(&dir, &fp, &[0x34u8; 16], 4, 64).is_none());
-        assert!(load_vcache(&dir, &fp, &digest, 4, 128).is_none());
+        // Zero model_fp rejected; wrong model_fp / digest / dims / denoise policy miss cleanly
+        assert!(load_vcache(&dir, &[0u8; 16], &digest, 4, 64, false).is_none());
+        assert!(load_vcache(&dir, &[0xCDu8; 16], &digest, 4, 64, false).is_none());
+        assert!(load_vcache(&dir, &fp, &[0x34u8; 16], 4, 64, false).is_none());
+        assert!(load_vcache(&dir, &fp, &digest, 4, 128, false).is_none());
+        assert!(load_vcache(&dir, &fp, &digest, 4, 64, true).is_none());
 
-        // Previous DSP adapter revision (`dsp1`) must miss cleanly under `dsp2` so existing
+        // Previous DSP adapter revision (`dsp2`) must miss cleanly under `dsp3` so existing
         // voices rebuild from their canonical WAV with updated reference preprocessing.
+        assert_eq!(VOXCPM2_ADAPTER_ID, "voxcpm2_vae_f16_p4d64_dsp3");
+        assert_eq!(VOXCPM2_ADAPTER_ID_DN, "voxcpm2_vae_f16_p4d64_dsp3_dn");
         let legacy_path = dir
             .join("voice_cache")
-            .join("voxcpm2_vae_f16_p4d64_dsp1")
+            .join("voxcpm2_vae_f16_p4d64_dsp2")
             .join(format_digest_hex(&fp))
             .join(format!("{}.vcache", format_digest_hex(&digest)));
-        let current_path = vcache_path(&dir, &fp, &digest);
+        let current_path = vcache_path(&dir, &fp, &digest, false);
         fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
         fs::copy(&current_path, &legacy_path).unwrap();
         fs::remove_file(&current_path).unwrap();
-        assert!(load_vcache(&dir, &fp, &digest, 4, 64).is_none());
+        assert!(load_vcache(&dir, &fp, &digest, 4, 64, false).is_none());
 
         // Restore current entry and verify 1-byte corruption -> clean miss
-        save_vcache(&dir, &fp, &digest, 4, 64, &patches);
+        save_vcache(&dir, &fp, &digest, 4, 64, false, &patches);
         let mut raw = fs::read(&current_path).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 1;
         fs::write(&current_path, &raw).unwrap();
-        assert!(load_vcache(&dir, &fp, &digest, 4, 64).is_none());
+        assert!(load_vcache(&dir, &fp, &digest, 4, 64, false).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vcache_isolates_raw_and_denoise_policies_by_path_and_header_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "bellbird_vcache_policy_test_{}_{}",
+            std::process::id(),
+            voice_models::voice_store::now_epoch_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let fp = [0xEFu8; 16];
+        let digest = [0x56u8; 16];
+        let mut raw_patches: Vec<Vec<f32>> = (0..8)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.002).sin()).collect())
+            .collect();
+        let mut dn_patches: Vec<Vec<f32>> = (0..8)
+            .map(|p| (0..256).map(|j| ((p * 256 + j) as f32 * 0.003).cos()).collect())
+            .collect();
+        canonicalize_patches_f16(&mut raw_patches);
+        canonicalize_patches_f16(&mut dn_patches);
+        assert_ne!(raw_patches, dn_patches);
+
+        let raw_path = vcache_path(&dir, &fp, &digest, false);
+        let dn_path = vcache_path(&dir, &fp, &digest, true);
+        assert_ne!(raw_path, dn_path);
+
+        // Order 1: write raw -> dn
+        save_vcache(&dir, &fp, &digest, 4, 64, false, &raw_patches);
+        save_vcache(&dir, &fp, &digest, 4, 64, true, &dn_patches);
+        assert_eq!(load_vcache(&dir, &fp, &digest, 4, 64, false), Some(raw_patches.clone()));
+        assert_eq!(load_vcache(&dir, &fp, &digest, 4, 64, true), Some(dn_patches.clone()));
+
+        // Order 2: wipe and write dn -> raw
+        let _ = fs::remove_dir_all(&dir);
+        save_vcache(&dir, &fp, &digest, 4, 64, true, &dn_patches);
+        save_vcache(&dir, &fp, &digest, 4, 64, false, &raw_patches);
+        assert_eq!(load_vcache(&dir, &fp, &digest, 4, 64, false), Some(raw_patches.clone()));
+        assert_eq!(load_vcache(&dir, &fp, &digest, 4, 64, true), Some(dn_patches.clone()));
+
+        // Manual cross-path copy must still miss due to header flags mismatch
+        fs::copy(&raw_path, &dn_path).unwrap();
+        assert!(load_vcache(&dir, &fp, &digest, 4, 64, true).is_none());
+        save_vcache(&dir, &fp, &digest, 4, 64, true, &dn_patches);
+        fs::copy(&dn_path, &raw_path).unwrap();
+        assert!(load_vcache(&dir, &fp, &digest, 4, 64, false).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

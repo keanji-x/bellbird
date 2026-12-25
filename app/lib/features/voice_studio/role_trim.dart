@@ -29,6 +29,7 @@ class RoleTrim extends StatefulWidget {
 
 class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
   static const int _minSelectionMs = 1000;
+  static const int _defaultSelectionMs = 5000;
   static const int _maxSelectionMs = 10000;
 
   late ReferenceClip clip = widget.clip;
@@ -36,7 +37,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
   bool applied = false;
   bool loading = false;
   late int start = (widget.initial?.startMs ?? 0).clamp(0, clip.durationMs);
-  late int end = (widget.initial?.endMs ?? clip.durationMs).clamp(
+  late int end = (widget.initial?.endMs ?? (start + _defaultSelectionMs)).clamp(
     start,
     (start + _maxSelectionMs).clamp(0, clip.durationMs),
   );
@@ -112,7 +113,7 @@ class _RoleTrimState extends State<RoleTrim> with WidgetsBindingObserver {
       setState(() {
         clip = next;
         start = 0;
-        end = clip.durationMs.clamp(0, 10000);
+        end = clip.durationMs.clamp(0, _defaultSelectionMs);
         authorized = false;
       });
     } on Exception {
