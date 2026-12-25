@@ -314,11 +314,22 @@ impl VoxCpm15Pipeline {
             thermal_status,
             thermal_governor,
         } = *ctx;
-        let embed_ctx = EmbedCacheCtx {
-            eng,
-            ar_pool,
-            shared,
-            perf_hint,
+        let live_hint = || {
+            voice_runtime::thermal::sample_perf_hint_shared(
+                thermal_governor,
+                thermal_status,
+                perf_hint,
+            )
+        };
+        let ensure_embeds = |ver: u64, p: &mut VoxCpmVoicePrompt| {
+            let embed_ctx = EmbedCacheCtx {
+                eng,
+                ar_pool,
+                shared,
+                perf_hint: live_hint(),
+            };
+            ensure_prompt_embeds_cached(&voice.voice_id, ver, p, &embed_ctx, cancel)
+                .map_err(ColdAnchorError::npu)
         };
         if is_valid_custom_voice_id(&voice.voice_id) {
             return Err(ColdAnchorError::non_npu(TtsError::UnknownVoice(
@@ -326,8 +337,7 @@ impl VoxCpm15Pipeline {
             )));
         }
         if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(&voice.voice_id) {
-            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)
-                .map_err(ColdAnchorError::npu)?;
+            ensure_embeds(ver, &mut prompt)?;
             return Ok((ver, prompt));
         }
         if cancel.is_cancelled() {
@@ -339,8 +349,7 @@ impl VoxCpm15Pipeline {
             .map_err(ColdAnchorError::non_npu)?;
         // Double-checked lookup inside lock so concurrent cold starts never duplicate work.
         if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(&voice.voice_id) {
-            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)
-                .map_err(ColdAnchorError::npu)?;
+            ensure_embeds(ver, &mut prompt)?;
             return Ok((ver, prompt));
         }
 
@@ -362,7 +371,7 @@ impl VoxCpm15Pipeline {
                     )
                     .map_err(ColdAnchorError::non_npu)?;
                     let cached_embeds = eng
-                        .preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)
+                        .preencode_prompt_patches(ar_pool, &ref_patches, live_hint(), cancel)
                         .map_err(ColdAnchorError::npu)?;
                     if cancel.is_cancelled() {
                         return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
@@ -385,14 +394,7 @@ impl VoxCpm15Pipeline {
                         )));
                     };
                     if !inserted {
-                        ensure_prompt_embeds_cached(
-                            &voice.voice_id,
-                            ver,
-                            &mut winning,
-                            &embed_ctx,
-                            cancel,
-                        )
-                        .map_err(ColdAnchorError::npu)?;
+                        ensure_embeds(ver, &mut winning)?;
                     }
                     return Ok((ver, winning));
                 }
@@ -428,7 +430,7 @@ impl VoxCpm15Pipeline {
             cancel,
         )?;
         let cached_embeds = eng
-            .preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)
+            .preencode_prompt_patches(ar_pool, &ref_patches, live_hint(), cancel)
             .map_err(ColdAnchorError::npu)?;
         if cancel.is_cancelled() {
             return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
@@ -447,14 +449,7 @@ impl VoxCpm15Pipeline {
             )));
         };
         if !inserted {
-            ensure_prompt_embeds_cached(
-                &voice.voice_id,
-                ver,
-                &mut winning_prompt,
-                &embed_ctx,
-                cancel,
-            )
-            .map_err(ColdAnchorError::npu)?;
+            ensure_embeds(ver, &mut winning_prompt)?;
             return Ok((ver, winning_prompt));
         }
 

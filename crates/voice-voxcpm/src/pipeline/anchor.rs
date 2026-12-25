@@ -315,9 +315,14 @@ pub(super) fn prepare_design_anchor(
             "voice design anchor failed encoder verification".into(),
         )));
     }
+    let embed_hint = voice_runtime::thermal::sample_perf_hint_shared(
+        env.thermal_governor,
+        env.thermal_status,
+        env.perf_hint,
+    );
     let embeds = env
         .eng
-        .preencode_prompt_patches(env.ar_pool, &anchor.patches, env.perf_hint, cancel)
+        .preencode_prompt_patches(env.ar_pool, &anchor.patches, embed_hint, cancel)
         .map_err(ColdAnchorError::npu)?;
     if cancel.is_cancelled() {
         return Err(ColdAnchorError::non_npu(TtsError::Cancelled));

@@ -54,7 +54,7 @@ impl ThermalGovernor {
         let raw_hot = level >= ThermalLevel::Moderate || headroom_hot;
         if raw_hot {
             self.hot_eco = true;
-            self.last_hot = Some(now);
+            self.last_hot = Some(self.last_hot.map_or(now, |prev| prev.max(now)));
         } else if self.hot_eco {
             let cooled = self
                 .last_hot
@@ -447,5 +447,13 @@ mod tests {
         // Immediate second request on the same pipeline sees Light but stays Eco within 10s cooldown.
         status.store(ThermalLevel::Light as u8, Ordering::Release);
         assert_eq!(sample_perf_hint_shared(Some(&shared), Some(&status), PerfHint::Sustained), PerfHint::Eco);
+
+        // Out-of-order older hot timestamp must not rewind an existing newer last_hot.
+        let mut ooo = ThermalGovernor::new();
+        let t1 = t0 + Duration::from_secs(4);
+        assert!(ooo.update(ThermalLevel::Moderate, None, t1).hot_eco);
+        assert!(ooo.update(ThermalLevel::Moderate, None, t0).hot_eco);
+        assert!(ooo.update(ThermalLevel::Light, None, t0 + THERMAL_COOLDOWN).hot_eco);
+        assert!(!ooo.update(ThermalLevel::Light, None, t1 + THERMAL_COOLDOWN).hot_eco);
     }
 }

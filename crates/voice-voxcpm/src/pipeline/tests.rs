@@ -1599,17 +1599,22 @@ fn thermal_governor_hysteresis_gates_vox_rate_adapt_and_native_rtf() {
         PerfHint::Sustained
     );
 
-    // Cold-anchor overheat carries into body (1s Eco) and recovers to base hint after 10s.
-    use voice_runtime::thermal::apply_perf_hint;
+    // Cold-anchor overheat gates immediate LocEnc preencode to Eco, carries into body (1s Eco),
+    // and recovers to base hint after 10s; hot-start disk-anchor preencode is also throttled.
+    use voice_runtime::thermal::{apply_perf_hint, sample_perf_hint_shared};
     let base_hint = select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::None, false, true);
     assert_eq!(base_hint, PerfHint::Sustained);
     let mut g = ThermalGovernor::new();
     let d_anchor = g.update(ThermalLevel::Moderate, None, t0);
     assert_eq!(apply_perf_hint(base_hint, d_anchor), PerfHint::Eco);
+    let d_locenc = g.update(ThermalLevel::Light, None, t0 + Duration::from_millis(50));
+    assert_eq!(apply_perf_hint(base_hint, d_locenc), PerfHint::Eco);
     let d_body_1s = g.update(ThermalLevel::Light, None, t0 + Duration::from_secs(1));
     assert_eq!(apply_perf_hint(base_hint, d_body_1s), PerfHint::Eco);
     let d_body_10s = g.update(ThermalLevel::Light, None, t0 + Duration::from_secs(10));
     assert_eq!(apply_perf_hint(base_hint, d_body_10s), PerfHint::Sustained);
+    let hot_disk_status = std::sync::atomic::AtomicU8::new(ThermalLevel::Moderate as u8);
+    assert_eq!(sample_perf_hint_shared(Some(&shared), Some(&hot_disk_status), base_hint), PerfHint::Eco);
 
     // B4 cross-wave: wave-0 last-frame overheat (Moderate or headroom>=0.95) gates wave-1 prefill to Eco,
     // and starting hot during cooldown recovers both decode and later wave prefill after 10s.
