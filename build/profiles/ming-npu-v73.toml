@@ -1,0 +1,17 @@
+# Bellbird ModelPack (.bbpack) & APK Build Profile — Ming 3.0 TTS 0.5B (Hexagon v73 · Snapdragon 8 Gen 2)
+extends = "_ming_qnn"
+
+[profile]
+id = "ming-npu-v73"
+name = "Ming 3.0 TTS 0.5B (Hexagon v73 · Snapdragon 8 Gen 2)"
+description = "Canonical 20-subgraph Full-NPU Hexagon v73 HTP (DiT, feedback, 6-stage W8A16 AudioVAE, 6-stage FP16 prefill, 6-stage block-wise W8A16 24L decode; 40-position FP32 prefix cached on CPU)."
+version_suffix = "ming-npu-v73"
+artifact_stem = "Ming-NPU-v73"
+release_chip_slug = "ming-sd8gen2-v73"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[accel]
+hexagon_arch = "v73"
+graph_dirs = ["target/ming-htp/v73"]
+runtime_libs_dir = "target/qnn-runtime/v73"

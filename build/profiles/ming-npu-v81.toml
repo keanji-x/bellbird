@@ -1,0 +1,17 @@
+# Bellbird ModelPack (.bbpack) & APK Build Profile — Ming 3.0 TTS 0.5B (Hexagon v81 · Snapdragon 8 Elite Gen 5)
+extends = "_ming_qnn"
+
+[profile]
+id = "ming-npu-v81"
+name = "Ming 3.0 TTS 0.5B (Hexagon v81 · Snapdragon 8 Elite Gen 5)"
+description = "Canonical 20-subgraph Full-NPU Hexagon v81 HTP (DiT, feedback, 6-stage W8A16 AudioVAE, 6-stage FP16 prefill, 6-stage block-wise W8A16 24L decode; 40-position FP32 prefix cached on CPU)."
+version_suffix = "ming-npu-v81"
+artifact_stem = "Ming-NPU-v81"
+release_chip_slug = "ming-sd8eliteg5-v81"
+default_version = "v1.0.0-beta.7"
+default_build_number = 7
+
+[accel]
+hexagon_arch = "v81"
+graph_dirs = ["target/ming-htp/v81"]
+runtime_libs_dir = "target/qnn-runtime/v81"
