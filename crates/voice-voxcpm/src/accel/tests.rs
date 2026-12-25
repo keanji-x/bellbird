@@ -2749,3 +2749,48 @@ fn speculative_bundle_resolve_returns_local_catalog_for_cpu_only() {
         assert_eq!(enc[h + idx * 10 + 1], Backend::Missing as u8 as f64);
     }
 }
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn resolve_voxcpm_bundle_enforces_fp16_and_vtcm_requirements() {
+    use std::process::Command;
+    let npu_for_soc = |model: &str, soc_id: Option<&str>| {
+        let sigs = voice_hal::soc_registry::SocSignals { soc_manufacturer: Some("Qualcomm"), soc_model: Some(model), soc_id, ..Default::default() };
+        let voice_hal::soc_registry::SocIdentityResolution::Matched(e) = voice_hal::soc_registry::resolve_soc_identity(&sigs) else { panic!("no match for {model}"); };
+        NpuCapability {
+            vendor: voice_hal::NpuVendor::QualcommHexagon { arch: e.hexagon_arch },
+            fast_rpc_accessible: true,
+            auth_policy: voice_hal::AccelAuthPolicy::Authoritative { soc_id: e.id, backend_id: e.backend, target_tag: e.target_tag, hexagon_arch: e.hexagon_arch, native_w4a16: true, native_fp16: e.native_fp16, physical_vtcm_mb: e.physical_vtcm_mb },
+        }
+    };
+    let root = std::env::temp_dir().join(format!("bellbird_voxcpm_caps_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (plugin_dir, backend_dir) = (root.join("plugin"), root.join("bundle"));
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::create_dir_all(&backend_dir).unwrap();
+    let include_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("voice-hal/include");
+    let (src, so) = (root.join("mock_caps.c"), plugin_dir.join("libvoice_plugin_qnn.so"));
+    std::fs::write(&src, r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "voice_accel_plugin.h"
+int32_t voice_accel_probe_v3(const char* rt, const char* req, VoiceAccelInfo* out) { (void)rt; memset(out,0,sizeof(*out)); out->abi_version=VOICE_ACCEL_ABI_VERSION; out->max_batch=1; strcpy(out->backend_id,"qnn"); strncpy(out->target_tag,req?req:"qnn:v79",sizeof(out->target_tag)-1); strcpy(out->backend_name,"mock-caps"); return VOICE_ACCEL_OK; }
+int32_t voice_accel_open_v3(const char* rt, const char* c, const uint8_t fp[16], const char* sg, const VoiceAccelOpenConfig* cfg, void** o) { (void)rt;(void)c;(void)fp;(void)sg;(void)cfg; *o=malloc(1); return *o?VOICE_ACCEL_OK:VOICE_ACCEL_ERR_RUNTIME; }
+int32_t voice_accel_run_v3(void* h, const VoiceAccelRunParams* p, const VoiceTensorIn* i, uint32_t ni, const VoiceTensorOut* o, uint32_t no) { (void)h;(void)p;(void)i;(void)ni;(void)o;(void)no; return VOICE_ACCEL_OK; }
+void voice_accel_close_v3(void* h) { free(h); }
+const char* voice_accel_last_error_v3(void* h) { (void)h; return "mock"; }
+"#).unwrap();
+    assert!(Command::new("cc").args(["-shared", "-fPIC", "-I"]).arg(&include_dir).arg(&src).arg("-o").arg(&so).status().unwrap().success());
+    let cfg = AccelOffloadConfig { policy: AccelPolicy::Auto, plugin_dir: Some(plugin_dir), graph_dir: Some(backend_dir.clone()), initial_perf_hint: PerfHint::Balanced };
+    let manifest_path = backend_dir.join("accel_bundle_manifest.json");
+
+    std::fs::write(&manifest_path, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v73","subgraphs":{"voxcpm2.locdit.b1":{}}}"#).unwrap();
+    assert_eq!(resolve_voxcpm_accel_bundle(&DeviceProfile::probe().with_npu(npu_for_soc("SM7675", Some("632"))), &root, [0x66; 16], false, &cfg, None).profile, ExecutionProfile::CpuOnly);
+    assert_eq!(resolve_voxcpm_accel_bundle(&DeviceProfile::probe().with_npu(npu_for_soc("SM8550", Some("519"))), &root, [0x66; 16], false, &cfg, None).profile, ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v73").unwrap()));
+
+    std::fs::write(&manifest_path, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v85","requires":{"fp16":true,"min_vtcm_mb":12},"subgraphs":{"voxcpm2.locdit.b1":{}}}"#).unwrap();
+    assert_eq!(resolve_voxcpm_accel_bundle(&DeviceProfile::probe().with_npu(npu_for_soc("SM8950", Some("735"))), &root, [0x66; 16], false, &cfg, None).profile, ExecutionProfile::CpuOnly);
+    assert_eq!(resolve_voxcpm_accel_bundle(&DeviceProfile::probe().with_npu(npu_for_soc("SM8975", Some("707"))), &root, [0x66; 16], false, &cfg, None).profile, ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v85").unwrap()));
+    let _ = std::fs::remove_dir_all(&root);
+}

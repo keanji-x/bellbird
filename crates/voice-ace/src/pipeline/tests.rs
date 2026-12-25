@@ -4251,6 +4251,7 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
         gpu_gate: Arc::new(GpuDecodeGate::new()),
         active_npu_decoder_bytes: AtomicU64::new(0),
         thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)),
+        npu_cap: None,
     };
     let err = match pipe.ensure_triple_resident_unlocked(
         &pipe.cfg,

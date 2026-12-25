@@ -614,6 +614,8 @@ internal object BbpackInstaller {
         trustedPublicKeys: List<ByteArray> = defaultTrustedPublicKeys(),
         currentAppVersionCode: Long = 0L,
         deviceHexagonArch: String = "",
+        deviceNativeFp16: String = "",
+        devicePhysicalVtcmMb: Int = 0,
         requireSignatureForCpu: Boolean = false,
         alreadyDownloaded: Boolean = false,
         isCancelled: () -> Boolean = { false },
@@ -714,6 +716,30 @@ internal object BbpackInstaller {
                 val declaredContent = manifest.files.keys
                 if (actualContent != declaredContent) {
                     return BbpackInstallResult(false, "MANIFEST_FILE_MISMATCH", manifest.packId, manifest.modelFile)
+                }
+
+                if (manifest.accelBackend != "none") {
+                    val bundleRel = "accel/${manifest.accelBackend}/$ACCEL_BUNDLE_MANIFEST_NAME"
+                    val bundleEntry = entriesByName[bundleRel]
+                    val expectedBundleSha = manifest.files[bundleRel]
+                    if (bundleEntry != null && expectedBundleSha != null) {
+                        val bundleBytes = zip.openEntryStream(bundleEntry).use { input ->
+                            readBoundedBytes(input, MAX_BUNDLE_MANIFEST_BYTES)
+                        } ?: return BbpackInstallResult(false, "INVALID_BUNDLE_MANIFEST", manifest.packId, manifest.modelFile)
+                        if (sha256Bytes(bundleBytes) != expectedBundleSha) {
+                            return BbpackInstallResult(false, "SHA256_MISMATCH", manifest.packId, manifest.modelFile)
+                        }
+                        val reqs = parseBundleCapabilityRequirements(manifest.accelBackend, bundleBytes)
+                            ?: return BbpackInstallResult(false, "INVALID_BUNDLE_MANIFEST", manifest.packId, manifest.modelFile)
+                        val capErr = checkDeviceCapabilityForBundle(
+                            nativeFp16 = deviceNativeFp16,
+                            physicalVtcmMb = devicePhysicalVtcmMb,
+                            reqs = reqs,
+                        )
+                        if (capErr != null) {
+                            return BbpackInstallResult(false, capErr, manifest.packId, manifest.modelFile)
+                        }
+                    }
                 }
 
                 // Refuse collision with an existing regular file (e.g. bare .qtts) before staging.
@@ -1010,6 +1036,8 @@ internal object BbpackInstaller {
         trustedPublicKeys: List<ByteArray> = defaultTrustedPublicKeys(),
         currentAppVersionCode: Long = 0L,
         deviceHexagonArch: String = "",
+        deviceNativeFp16: String = "",
+        devicePhysicalVtcmMb: Int = 0,
     ): InstalledBbpack? {
         packDir.parentFile?.let { parent ->
             recoverInterruptedSwaps(parent, boundaryDir)
@@ -1021,6 +1049,8 @@ internal object BbpackInstaller {
                 trustedPublicKeys = trustedPublicKeys,
                 currentAppVersionCode = currentAppVersionCode,
                 deviceHexagonArch = deviceHexagonArch,
+                deviceNativeFp16 = deviceNativeFp16,
+                devicePhysicalVtcmMb = devicePhysicalVtcmMb,
             )
         }
     }
@@ -1031,6 +1061,8 @@ internal object BbpackInstaller {
         trustedPublicKeys: List<ByteArray>,
         currentAppVersionCode: Long,
         deviceHexagonArch: String,
+        deviceNativeFp16: String = "",
+        devicePhysicalVtcmMb: Int = 0,
     ): InstalledBbpack? {
         if (LocalModelImporter.hasSymlinkInChain(packDir, boundaryDir)) return null
         if (!packDir.isDirectory || !isSafePackId(packDir.name)) return null
@@ -1079,10 +1111,33 @@ internal object BbpackInstaller {
             false
         }
 
-        val incompatibleReason = when {
+        var incompatibleReason = when {
             manifest.minAppVersionCode > currentAppVersionCode -> "APP_UPDATE_REQUIRED"
             !isCompatibleArch(manifest.targetArch, manifest.accelBackend, deviceHexagonArch) -> "ARCH_INCOMPATIBLE"
             else -> null
+        }
+        if (incompatibleReason == null && manifest.accelBackend != "none") {
+            val bundleRel = "accel/${manifest.accelBackend}/$ACCEL_BUNDLE_MANIFEST_NAME"
+            val bundleFile = File(packDir, bundleRel)
+            val expectedBundleSha = manifest.files[bundleRel]
+            if (expectedBundleSha != null && !hasSymlinkInRelativeChain(packDir, bundleRel) && bundleFile.isFile) {
+                val bundleBytes = try {
+                    bundleFile.inputStream().use { readBoundedBytes(it, MAX_BUNDLE_MANIFEST_BYTES) }
+                } catch (_: IOException) {
+                    null
+                }
+                incompatibleReason = when {
+                    bundleBytes == null || sha256Bytes(bundleBytes) != expectedBundleSha -> "INVALID_BUNDLE_MANIFEST"
+                    else -> {
+                        val reqs = parseBundleCapabilityRequirements(manifest.accelBackend, bundleBytes)
+                        if (reqs == null) {
+                            "INVALID_BUNDLE_MANIFEST"
+                        } else {
+                            checkDeviceCapabilityForBundle(deviceNativeFp16, devicePhysicalVtcmMb, reqs)
+                        }
+                    }
+                }
+            }
         }
 
         // Extract exact direct-child signed accel files map for TOCTOU-free load-time staging.
@@ -1151,6 +1206,8 @@ internal object BbpackInstaller {
         trustedPublicKeys: List<ByteArray> = defaultTrustedPublicKeys(),
         currentAppVersionCode: Long = 0L,
         deviceHexagonArch: String = "",
+        deviceNativeFp16: String = "",
+        devicePhysicalVtcmMb: Int = 0,
     ): List<InstalledBbpack> {
         recoverInterruptedSwaps(modelsDir, boundaryDir)
         return packStoreLock.readLock().withLock {
@@ -1173,6 +1230,8 @@ internal object BbpackInstaller {
                         trustedPublicKeys = trustedPublicKeys,
                         currentAppVersionCode = currentAppVersionCode,
                         deviceHexagonArch = deviceHexagonArch,
+                        deviceNativeFp16 = deviceNativeFp16,
+                        devicePhysicalVtcmMb = devicePhysicalVtcmMb,
                     )
                 }
         }

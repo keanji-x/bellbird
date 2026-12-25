@@ -164,6 +164,8 @@ class ModelTargetArtifact {
     required this.cnPath,
     required this.intlUrl,
     this.minAppVersionCode = 0,
+    this.requiresFp16,
+    this.minVtcmMb = 0,
   });
 
   final String version;
@@ -173,6 +175,8 @@ class ModelTargetArtifact {
   final String cnPath;
   final String intlUrl;
   final int minAppVersionCode;
+  final bool? requiresFp16;
+  final int minVtcmMb;
 
   /// True when the target artifact can be downloaded directly inside the app
   /// (`.qtts` or `.bbpack` with a valid SHA-256 digest).
@@ -195,6 +199,18 @@ class ModelTargetArtifact {
       final rawMinCode = raw['minAppVersionCode'];
       if (rawMinCode is! int || rawMinCode < 0) return null;
       minAppVersionCode = rawMinCode;
+    }
+    bool? requiresFp16;
+    if (raw.containsKey('requiresFp16')) {
+      final rawFp16 = raw['requiresFp16'];
+      if (rawFp16 is! bool) return null;
+      requiresFp16 = rawFp16;
+    }
+    int minVtcmMb = 0;
+    if (raw.containsKey('minVtcmMb')) {
+      final rawVtcm = raw['minVtcmMb'];
+      if (rawVtcm is! int || rawVtcm < 0 || rawVtcm > 64) return null;
+      minVtcmMb = rawVtcm;
     }
 
     if (version is! String || version.isEmpty) return null;
@@ -220,6 +236,8 @@ class ModelTargetArtifact {
       cnPath: cnPath,
       intlUrl: intlUrl,
       minAppVersionCode: minAppVersionCode,
+      requiresFp16: requiresFp16,
+      minVtcmMb: minVtcmMb,
     );
   }
 }

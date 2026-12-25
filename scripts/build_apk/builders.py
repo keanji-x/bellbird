@@ -706,6 +706,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
                 plugin_env = base_env.copy()
                 plugin_env["LITERT_HEADERS_DIR"] = str(plan.litert_headers_dir)
                 plugin_env["LITERT_LIBS_DIR"] = str(plan.runtime_libs_dir)
+                if plan.litert_version:
+                    plugin_env["LITERT_VERSION"] = plan.litert_version
                 plugin_env["OUT_DIR"] = str(plugin_out_dir)
                 plugin_env["SYMBOLS_DIR"] = str(plugin_out_dir / "symbols")
                 _call_run(
@@ -768,6 +770,8 @@ def execute_build(plan: ResolvedPlan, qtts_info: Optional[QttsInfo]) -> Dict[str
             litert_env = base_env.copy()
             litert_env["LITERT_HEADERS_DIR"] = str(litert_hdrs)
             litert_env["LITERT_LIBS_DIR"] = str(litert_libs)
+            if plan.litert_version:
+                litert_env["LITERT_VERSION"] = plan.litert_version
             litert_env["OUT_DIR"] = str(litert_out_dir)
             litert_env["SYMBOLS_DIR"] = str(litert_out_dir / "symbols")
             _call_run(

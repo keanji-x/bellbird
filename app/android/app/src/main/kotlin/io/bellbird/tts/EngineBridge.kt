@@ -1065,13 +1065,16 @@ object EngineBridge {
         val preferredLocal = VoicePreferences.getPreferredLocalModel(appCtx)
         val modelsRoot = File(appCtx.filesDir, "models")
         val appVersionCode = DeviceModelGuide.appVersionCode(appCtx)
-        val deviceArch = DeviceModelGuide.hardware().hexagonArch
+        val deviceHw = DeviceModelGuide.hardware()
+        val deviceArch = deviceHw.hexagonArch
         val installedBbpacks = BbpackInstaller.listInstalledPacks(
             modelsDir = modelsRoot,
             boundaryDir = appCtx.filesDir,
             trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
             currentAppVersionCode = appVersionCode,
             deviceHexagonArch = deviceArch,
+            deviceNativeFp16 = deviceHw.nativeFp16,
+            devicePhysicalVtcmMb = deviceHw.physicalVtcmMb,
         )
         val bbpackSources = installedBbpacks
             .filter { it.compatible }
@@ -1171,6 +1174,8 @@ object EngineBridge {
                             trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                             currentAppVersionCode = appVersionCode,
                             deviceHexagonArch = deviceArch,
+                            deviceNativeFp16 = deviceHw.nativeFp16,
+                            devicePhysicalVtcmMb = deviceHw.physicalVtcmMb,
                         )
                         if (fresh == null ||
                             !fresh.compatible ||

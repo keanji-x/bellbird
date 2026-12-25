@@ -269,7 +269,7 @@ impl AceMusicPipeline {
                 Ok(Flash::from_backend_with_specs(
                     be.clone(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
                     Some((self.assets.model_fp(), self.assets.dims_tuple())), Some(&fallback_specs),
-                )?.with_subgraph_init_perf(init_perf))
+                )?.with_subgraph_init_perf(init_perf).with_npu(self.npu_cap))
             }
             None => Flash::open_with_dirs_perf(&self.runtime_dir, &self.bundle_dir, ids, cfg, &self.assets, initial_perf),
         }

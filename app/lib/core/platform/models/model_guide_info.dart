@@ -31,6 +31,8 @@ class DeviceModelGuideInfo {
     this.vendor = '',
     this.targetTag = 'unknown',
     this.hexagonArch = '',
+    this.nativeFp16 = 'unknown',
+    this.physicalVtcmMb = 0,
     this.supportTier = 'unknown',
     ChipSupportState? chipSupportState,
     this.unsupportedReason = '',
@@ -59,6 +61,8 @@ class DeviceModelGuideInfo {
   final String vendor;
   final String targetTag;
   final String hexagonArch;
+  final String nativeFp16;
+  final int physicalVtcmMb;
   final String supportTier;
   final ChipSupportState? _explicitSupportState;
   final String unsupportedReason;
@@ -225,6 +229,16 @@ class DeviceModelGuideInfo {
     final parsedState = ChipSupportState.tryParse(
       map['chipSupportState'] as String?,
     );
+    final rawFp16 = map['nativeFp16'];
+    final normFp16 = rawFp16 is String ? rawFp16.trim().toLowerCase() : '';
+    final nativeFp16 = switch (normFp16) {
+      'supported' || 'unsupported' || 'unknown' => normFp16,
+      _ => 'unknown',
+    };
+    final rawVtcm = map['physicalVtcmMb'];
+    final physicalVtcmMb = (rawVtcm is int && rawVtcm >= 0 && rawVtcm <= 64)
+        ? rawVtcm
+        : 0;
     return DeviceModelGuideInfo(
       socModel: (map['socModel'] as String?) ?? '',
       hardware: (map['hardware'] as String?) ?? '',
@@ -235,6 +249,8 @@ class DeviceModelGuideInfo {
       vendor: vendor,
       targetTag: tag.isEmpty ? 'unknown' : tag,
       hexagonArch: (map['hexagonArch'] as String?) ?? '',
+      nativeFp16: nativeFp16,
+      physicalVtcmMb: physicalVtcmMb,
       supportTier: tier.isEmpty ? 'unknown' : tier,
       chipSupportState: parsedState,
       unsupportedReason: reason,

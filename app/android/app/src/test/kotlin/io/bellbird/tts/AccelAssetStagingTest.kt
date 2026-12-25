@@ -1164,5 +1164,25 @@ class AccelAssetStagingTest {
         // P2-3: explicit backend_id: null rejected.
         val nullBackend = "{\"schema_version\":1,\"backend_id\":null,\"files\":{\"g.onnx\":\"$gSha\"}}".toByteArray(Charsets.UTF_8)
         assertTrue(resolveAccelContentStampAndDigests(qnnAssets, { nullBackend }, "1:1").hasInvalidManifest)
+
+        // 4. Returned BundleCapabilityRequirements & checkDeviceCapabilityForBundle matrix.
+        val fp16ReqJson = "{\"schema_version\":1,\"backend_id\":\"qnn\",\"files\":{\"g.onnx\":\"$gSha\"}}".toByteArray(Charsets.UTF_8)
+        val fp16Plan = resolveAccelContentStampAndDigests(qnnAssets, { fp16ReqJson }, "1:1")
+        val fp16Req = fp16Plan.requirementsByBackend.getValue("qnn")
+        assertTrue(fp16Req.requiresFp16)
+        assertEquals(0, fp16Req.minVtcmMb)
+        assertEquals(null, io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("supported", 0, fp16Req))
+        assertEquals("FP16_UNSUPPORTED", io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("unsupported", 4, fp16Req))
+        assertEquals("FP16_UNKNOWN", io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("unknown", 0, fp16Req))
+        assertEquals("FP16_UNKNOWN", io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("", 0, fp16Req))
+        assertEquals("FP16_UNKNOWN", io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("bogus", 0, fp16Req))
+
+        val vtcm12Json = "{\"schema_version\":1,\"backend_id\":\"qnn\",\"requires\":{\"fp16\":true,\"min_vtcm_mb\":12},\"files\":{\"g.onnx\":\"$gSha\"}}".toByteArray(Charsets.UTF_8)
+        val vtcm12Req = resolveAccelContentStampAndDigests(qnnAssets, { vtcm12Json }, "1:1")
+            .requirementsByBackend.getValue("qnn")
+        assertEquals(12, vtcm12Req.minVtcmMb)
+        assertEquals("VTCM_UNKNOWN", io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("supported", 0, vtcm12Req))
+        assertEquals("VTCM_INSUFFICIENT", io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("supported", 8, vtcm12Req))
+        assertEquals(null, io.bellbird.tts.packaging.checkDeviceCapabilityForBundle("supported", 12, vtcm12Req))
     }
 }

@@ -697,8 +697,30 @@ pub struct Flash {
     catalog: BTreeMap<String, Spec>,
     expected_recurrent: Option<ExpectedRecurrent>,
     perf: AtomicU8,
+    npu: Option<voice_hal::NpuCapability>,
     subgraph_init_perf: BTreeMap<String, PerfHint>,
     graphs: Mutex<GraphsState>,
+}
+
+pub(crate) fn check_bundle_manifest_requirements(
+    bundle_dir: &Path,
+    npu: &voice_hal::NpuCapability,
+) -> Result<(), TtsError> {
+    match voice_runtime::accel::read_bundle_manifest_catalog(
+        bundle_dir,
+        &mut voice_runtime::observation::Catalog::default(),
+        &[],
+    ) {
+        voice_runtime::accel::BundleManifestStatus::Absent => Ok(()),
+        voice_runtime::accel::BundleManifestStatus::Invalid => Err(invalid(format!(
+            "invalid accel_bundle_manifest.json in {}",
+            bundle_dir.display()
+        ))),
+        voice_runtime::accel::BundleManifestStatus::Valid(meta) => meta
+            .requirements
+            .check_device(npu)
+            .map_err(|reason| invalid(format!("device capability mismatch: {reason}"))),
+    }
 }
 
 impl Flash {
@@ -724,6 +746,10 @@ impl Flash {
         self.subgraph_init_perf = overrides;
         self
     }
+    pub(crate) fn with_npu(mut self, npu: Option<voice_hal::NpuCapability>) -> Self {
+        self.npu = npu;
+        self
+    }
     pub fn instance_id(&self) -> u64 { self.instance_id }
     pub fn perf_hint(&self) -> PerfHint { perf_from_u8(self.perf.load(Ordering::Acquire)) }
     pub fn set_perf_hint(&self, perf: PerfHint) { self.perf.store(perf_to_u8(perf), Ordering::Release); }
@@ -738,10 +764,12 @@ impl Flash {
     }
     #[allow(clippy::too_many_arguments)]
     fn open_inner_with_specs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, FallbackSpec>>) -> Result<Self, TtsError> {
+        let npu = voice_hal::DeviceProfile::probe().npu;
+        check_bundle_manifest_requirements(bundle_dir, &npu)?;
         let library = AccelPluginLibrary::load_qnn_for_arch(runtime_dir, arch).map_err(TtsError::Internal)?;
         let target = AccelTarget::from_tag(&format!("qnn:v{arch}")).ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
         let backend = PluginAccelBackend::new(Arc::new(library), runtime_dir.to_owned(), target, Arc::new(AccelBackendHealth::new()));
-        Self::from_backend_with_specs(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, fallback_specs)
+        Ok(Self::from_backend_with_specs(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, fallback_specs)?.with_npu(Some(npu)))
     }
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -813,7 +841,7 @@ impl Flash {
             };
             catalog.insert(id.to_string(), spec);
         }
-        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf: AtomicU8::new(perf_to_u8(perf)), subgraph_init_perf: BTreeMap::new(), graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
+        Ok(Self { instance_id: alloc_flash_instance_id(), backend, bundle_dir: bundle_dir.to_owned(), flat_layout, cfg_model_fp, bound_fp: bound.map(|b| b.0), bound_dims: bound.map(|b| b.1), catalog, expected_recurrent, perf: AtomicU8::new(perf_to_u8(perf)), npu: None, subgraph_init_perf: BTreeMap::new(), graphs: Mutex::new(GraphsState { active: None, epoch: 0 }) })
     }
 
     fn active_graphs(&self) -> Result<Option<Arc<BTreeMap<String, Graph>>>, TtsError> {
@@ -1128,6 +1156,8 @@ impl LoadedModel for Flash {
             if guard.active.is_some() { return Ok(()); }
             guard.epoch
         };
+        let npu = self.npu.unwrap_or_else(|| voice_hal::DeviceProfile::probe().npu);
+        check_bundle_manifest_requirements(&self.bundle_dir, &npu)?;
         let mut graphs = BTreeMap::new();
         for (name, s) in &self.catalog {
             let fp = if self.flat_layout {
@@ -1139,6 +1169,9 @@ impl LoadedModel for Flash {
                 }
             };
             let dir = if self.flat_layout { self.bundle_dir.clone() } else { self.bundle_dir.join(name) };
+            if !self.flat_layout {
+                check_bundle_manifest_requirements(&dir, &npu)?;
+            }
             let has_pf16 = file_nonempty(&dir.join(format!("{name}.pf16.ctx.onnx")));
             let has_v8 = file_nonempty(&dir.join(format!("{name}.v8.ctx.onnx")));
             // Mirrors plugin sibling precedence: `.v8.ctx.onnx` shadows `.append*.ctx.onnx`.

@@ -188,6 +188,7 @@ pub struct AceMusicPipeline {
     gpu_gate: Arc<GpuDecodeGate>,
     active_npu_decoder_bytes: AtomicU64,
     thermal: Arc<AtomicU8>,
+    npu_cap: Option<voice_hal::NpuCapability>,
 }
 
 impl AceMusicPipeline {
@@ -238,23 +239,24 @@ impl AceMusicPipeline {
             gpu_gate: Arc::new(GpuDecodeGate::new()),
             active_npu_decoder_bytes: AtomicU64::new(0),
             thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)),
+            npu_cap: None,
         })
     }
 
     pub fn with_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn with_npu_decoder(assets: Arc<AceAssets>, runtime_dir: PathBuf, bundle_dir: PathBuf, cfg: AceConfig, meta: NpuDecoderMeta) -> Self {
-        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir, bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: None, #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn with_backend_and_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, decoder: Arc<dyn LatentDecoder>) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn with_backend_and_npu_decoder(assets: Arc<AceAssets>, bundle_dir: PathBuf, cfg: AceConfig, backend: Arc<dyn AccelBackend>, meta: NpuDecoderMeta) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::Npu(Box::new(meta)), backend_override: Some(backend), #[cfg(test)] backend_factory: None, text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     #[cfg(test)]
@@ -265,7 +267,7 @@ impl AceMusicPipeline {
         factory: Arc<dyn Fn() -> Arc<dyn AccelBackend> + Send + Sync>,
         decoder: Arc<dyn LatentDecoder>,
     ) -> Self {
-        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)) }
+        Self { assets, cfg, runtime_dir: PathBuf::new(), bundle_dir, decoder_backend: AceDecoderBackend::External(decoder), backend_override: None, backend_factory: Some(factory), text_cache: Mutex::new(TextCondCache::new(TEXT_COND_CACHE_CAP)), resident: Mutex::new(ResidentNpuGroups::new()), npu_gate: NpuStageGate::new(), gpu_gate: Arc::new(GpuDecodeGate::new()), active_npu_decoder_bytes: AtomicU64::new(0), thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)), npu_cap: None }
     }
 
     pub fn uses_npu_decoder(&self) -> bool {
@@ -484,6 +486,11 @@ impl AceMusicPipeline {
     /// Attach a shared OS/battery thermal source updated by `EngineRuntime`.
     pub fn with_thermal(mut self, thermal: Arc<AtomicU8>) -> Self {
         self.thermal = thermal;
+        self
+    }
+
+    pub fn with_npu(mut self, npu: voice_hal::NpuCapability) -> Self {
+        self.npu_cap = Some(npu);
         self
     }
 

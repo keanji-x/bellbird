@@ -256,15 +256,20 @@ int main() {
     std::filesystem::remove_all(tmp);
     assert(::mkdir(tmp.c_str(), 0755) == 0);
 
-    // 6a. Compile cache dir resolver (P1-1: never pollute Android gen_<16hex> or bundle dir)
+    // 6a. Compile cache dir resolver (version/fingerprint-isolated outside Android gen_<16hex> / bundle dir)
     assert(voice_litert::resolve_litert_compile_cache_dir(
-               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef") ==
-           "/data/user/0/io.bellbird.tts/cache/litert_compile_cache/gen_0123456789abcdef");
+               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef",
+               "lib_0123456789abcdef") ==
+           "/data/user/0/io.bellbird.tts/cache/litert_compile_cache/lib_0123456789abcdef_gen_0123456789abcdef");
     assert(voice_litert::resolve_litert_compile_cache_dir(
-               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef/") ==
-           "/data/user/0/io.bellbird.tts/cache/litert_compile_cache/gen_0123456789abcdef");
+               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef/", "2.6.0-rc1") ==
+           "/data/user/0/io.bellbird.tts/cache/litert_compile_cache/2.6.0-rc1_gen_0123456789abcdef");
     assert(voice_litert::resolve_litert_compile_cache_dir(
-               "/some/bundle/dir").empty());
+               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef", "").empty());
+    assert(voice_litert::resolve_litert_compile_cache_dir(
+               "/data/user/0/io.bellbird.tts/cache/accel/litert/gen_0123456789abcdef", "../evil").empty());
+    assert(voice_litert::resolve_litert_compile_cache_dir(
+               "/some/bundle/dir", "lib_0123456789abcdef").empty());
 
     const uint8_t fp[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const std::string fp_hex = voice_qnn::hex_fingerprint16(fp);
@@ -304,6 +309,46 @@ int main() {
 
     // Wrong target_tag / model_fp / runtime_abi / backend_id must fail
     assert(!voice_litert::verify_litert_bundle_manifest(tmp, fp, "litert:gpu", sg, fname, &merr));
+    // runtime_compat.litert_version compatibility & malformed checks
+    auto rc_manifest = [&](const std::string& rc) {
+        return "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"litert\","
+               "\"target_tag\":\"litert:npu\",\"model_fp\":\"" + fp_hex + "\"," + rc +
+               "\"subgraphs\":{\"" + sg + "\":{\"files\":{\"" + fname + "\":\"" + fsha + "\"}}}}";
+    };
+    assert(voice_litert::is_valid_litert_version("2.5"));
+    assert(voice_litert::is_valid_litert_version("2.5.0"));
+    assert(voice_litert::is_valid_litert_version("2.5.0-rc.1+build.42"));
+    for (const char* bad_ver : {"", "..", "2", "2.", "2.5.", "2.5.foo", "2.5+", "2.5-", "2.5.0.1", "2.5..0", "2.5.0-rc..1", "2.5.0+build."}) {
+        assert(!voice_litert::is_valid_litert_version(bad_ver));
+    }
+    // Fallback to compile-time SDK version rejects incompatible 2.6.0 when runtime symbol is absent.
+    const std::string fallback_ver = voice_litert::select_litert_compat_version("", "2.5.0");
+    assert(fallback_ver == "2.5.0");
+    assert(voice_litert::select_litert_compat_version("2.7.1", "2.5.0") == "2.7.1");
+    write_manifest(rc_manifest("\"runtime_compat\":{\"litert_version\":\"2.6.0\"},"));
+    assert(!voice_litert::verify_litert_bundle_manifest(
+        tmp, fp, "litert:npu", sg, fname, &merr, nullptr, 1024u * 1024u, fallback_ver));
+    write_manifest(rc_manifest("\"runtime_compat\":{\"litert_version\":\"2.5.3\"},"));
+    assert(voice_litert::verify_litert_bundle_manifest(
+        tmp, fp, "litert:npu", sg, fname, &merr, nullptr, 1024u * 1024u, "2.5.0"));
+    assert(!voice_litert::verify_litert_bundle_manifest(
+        tmp, fp, "litert:npu", sg, fname, &merr, nullptr, 1024u * 1024u, "2.6.0"));
+    // Unknown runtime version still rejects malformed manifest versions.
+    write_manifest(rc_manifest("\"runtime_compat\":{\"litert_version\":\"2.5.foo\"},"));
+    assert(!voice_litert::verify_litert_bundle_manifest(
+        tmp, fp, "litert:npu", sg, fname, &merr, nullptr, 1024u * 1024u, ""));
+    for (const char* bad_rc : {
+             "\"runtime_compat\":[],",
+             "\"runtime_compat\":{\"litert_version\":\"\"},",
+             "\"runtime_compat\":{\"litert_version\":\"2.5+\"},",
+             "\"runtime_compat\":{\"litert_version\":\"bad!\"},",
+             "\"runtime_compat\":{\"litert_version\":25},",
+             "\"runtime_compat\":{\"litert_version\":null},",
+         }) {
+        write_manifest(rc_manifest(bad_rc));
+        assert(!voice_litert::verify_litert_bundle_manifest(
+            tmp, fp, "litert:npu", sg, fname, &merr, nullptr, 1024u * 1024u, "2.5.0"));
+    }
     uint8_t wrong_fp[16];
     std::memcpy(wrong_fp, fp, 16);
     wrong_fp[0] ^= 0xFFu;

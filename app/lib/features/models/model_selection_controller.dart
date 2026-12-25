@@ -32,13 +32,20 @@ ModelTargetArtifact? resolveCatalogTargetForDevice(
 ) {
   if (entry == null) return null;
   final arch = guide.hexagonArch.trim();
-  if (arch.isNotEmpty) {
-    return entry.targets[arch];
+  final artifact = arch.isNotEmpty
+      ? entry.targets[arch]
+      : (guide.isLiteRtEligible ? entry.targets['litert_npu'] : null);
+  if (artifact == null) return null;
+  if (artifact.requiresFp16 == true &&
+      guide.nativeFp16.trim().toLowerCase() == 'unsupported') {
+    return null;
   }
-  if (guide.isLiteRtEligible) {
-    return entry.targets['litert_npu'];
+  if (artifact.minVtcmMb > 0 &&
+      (guide.physicalVtcmMb == 0 ||
+          guide.physicalVtcmMb < artifact.minVtcmMb)) {
+    return null;
   }
-  return null;
+  return artifact;
 }
 
 /// Thin view controller for `ModelSelectionPage`.

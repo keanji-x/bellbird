@@ -594,6 +594,26 @@ impl PluginAccelBackend {
                     (plugin, dir)
                 }
             };
+            match read_bundle_manifest_catalog(
+                &graphs,
+                &mut crate::observation::Catalog::default(),
+                &[],
+            ) {
+                BundleManifestStatus::Invalid => {
+                    errors.push(format!(
+                        "invalid accel_bundle_manifest.json for {id} in {}",
+                        graphs.display()
+                    ));
+                    continue;
+                }
+                BundleManifestStatus::Absent => {}
+                BundleManifestStatus::Valid(meta) => {
+                    if let Err(cap_err) = meta.requirements.check_device(npu) {
+                        errors.push(format!("device capability mismatch for {id}: {cap_err}"));
+                        continue;
+                    }
+                }
+            }
             let (lib, target_tag) = match load_backend(&plugin, id, expected) {
                 Ok(res) => res,
                 Err(e) => {
@@ -1094,6 +1114,48 @@ mod tests {
         );
         assert!(matches!(err, Err(TtsError::InvalidModel(_))));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn npu_for_soc(model: &str, soc_id: Option<&str>) -> NpuCapability {
+        let sigs = voice_hal::soc_registry::SocSignals { soc_manufacturer: Some("Qualcomm"), soc_model: Some(model), soc_id, ..Default::default() };
+        let voice_hal::soc_registry::SocIdentityResolution::Matched(e) = voice_hal::soc_registry::resolve_soc_identity(&sigs) else { panic!("no match for {model}"); };
+        NpuCapability {
+            vendor: voice_hal::NpuVendor::QualcommHexagon { arch: e.hexagon_arch },
+            fast_rpc_accessible: true,
+            auth_policy: voice_hal::AccelAuthPolicy::Authoritative { soc_id: e.id, backend_id: e.backend, target_tag: e.target_tag, hexagon_arch: e.hexagon_arch, native_w4a16: true, native_fp16: e.native_fp16, physical_vtcm_mb: e.physical_vtcm_mb },
+        }
+    }
+
+    #[test]
+    fn resolve_any_enforces_bundle_capabilities_before_dlopen() {
+        let dir = std::env::temp_dir().join(format!("bellbird_resolve_caps_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libvoice_plugin_qnn.so"), b"").unwrap();
+        let cfg = AccelOffloadConfig { plugin_dir: Some(dir.clone()), graph_dir: Some(dir.clone()), ..AccelOffloadConfig::default() };
+        let manifest_path = dir.join("accel_bundle_manifest.json");
+        let run = |npu: NpuCapability, tag: &'static str| {
+            let mut called = false;
+            let res = PluginAccelBackend::resolve_any_with_loader(&npu, &cfg, &dir, &["qnn"], |_, id, _| { called = true; Ok((id.to_string(), tag.to_string())) });
+            (res, called)
+        };
+
+        std::fs::write(&manifest_path, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v73","subgraphs":{"sg.a":{}}}"#).unwrap();
+        let (r, c) = run(npu_for_soc("SM7675", Some("632")), "qnn:v73");
+        assert!(!c && r.unwrap_err().to_string().contains("fp16_unsupported"));
+        let (r, c) = run(npu_for_soc("SM8550", Some("519")), "qnn:v73");
+        assert!(c && r.is_ok());
+
+        std::fs::write(&manifest_path, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v85","requires":{"fp16":true,"min_vtcm_mb":12},"subgraphs":{"sg.a":{}}}"#).unwrap();
+        let (r, c) = run(npu_for_soc("SM8950", Some("735")), "qnn:v85");
+        assert!(!c && r.unwrap_err().to_string().contains("vtcm_insufficient"));
+        let (r, c) = run(npu_for_soc("SM8975", Some("707")), "qnn:v85");
+        assert!(c && r.is_ok());
+
+        std::fs::write(&manifest_path, r#"{"broken":true}"#).unwrap();
+        let (r, c) = run(npu_for_soc("SM8750", Some("618")), "qnn:v79");
+        assert!(!c && r.unwrap_err().to_string().contains("invalid accel_bundle_manifest.json"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

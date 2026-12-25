@@ -473,7 +473,100 @@ inline bool is_gen_16hex_dir(const std::string& name) {
     return true;
 }
 
-inline std::string resolve_litert_compile_cache_dir(const std::string& cache_dir) {
+inline bool parse_semver_like(const std::string& ver, uint32_t* out_major = nullptr, uint32_t* out_minor = nullptr) {
+    if (ver.empty() || ver.size() > 64u) return false;
+    auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto parse_u32 = [&](size_t& pos, uint32_t* dst) -> bool {
+        if (pos >= ver.size() || !is_digit(ver[pos])) return false;
+        uint64_t acc = 0u;
+        while (pos < ver.size() && is_digit(ver[pos])) {
+            acc = acc * 10u + static_cast<uint64_t>(ver[pos++] - '0');
+            if (acc > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return false;
+        }
+        if (dst) *dst = static_cast<uint32_t>(acc);
+        return true;
+    };
+    auto parse_idents = [&](size_t& pos) -> bool {
+        size_t seg = 0u;
+        for (; pos < ver.size() && ver[pos] != '+'; ++pos) {
+            const char c = ver[pos];
+            if (c == '.') { if (seg == 0u) return false; seg = 0u; }
+            else if (is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') ++seg;
+            else return false;
+        }
+        return seg > 0u;
+    };
+    size_t pos = 0u;
+    if (!parse_u32(pos, out_major) || pos >= ver.size() || ver[pos++] != '.' || !parse_u32(pos, out_minor)) return false;
+    if (pos < ver.size() && ver[pos] == '.' && !parse_u32(++pos, nullptr)) return false;
+    if (pos < ver.size() && ver[pos] == '-' && !parse_idents(++pos)) return false;
+    if (pos < ver.size() && ver[pos] == '+' && (!parse_idents(++pos) || pos != ver.size())) return false;
+    return pos == ver.size();
+}
+
+inline bool is_valid_litert_version(const std::string& ver) {
+    return parse_semver_like(ver);
+}
+
+inline std::string select_litert_compat_version(const std::string& runtime_ver, const char* compile_ver) {
+    if (!runtime_ver.empty() && is_valid_litert_version(runtime_ver)) return runtime_ver;
+    if (compile_ver != nullptr && compile_ver[0] != '\0' && is_valid_litert_version(compile_ver)) return compile_ver;
+    return {};
+}
+
+inline bool parse_major_minor(const std::string& ver, uint32_t* out_major, uint32_t* out_minor) {
+    return out_major != nullptr && out_minor != nullptr && parse_semver_like(ver, out_major, out_minor);
+}
+
+inline bool check_litert_version_compat(
+    const std::string& manifest_ver,
+    const std::string& plugin_ver,
+    std::string*       err_out
+) {
+    uint32_t m_maj = 0u, m_min = 0u, p_maj = 0u, p_min = 0u;
+    if (!parse_major_minor(manifest_ver, &m_maj, &m_min)) {
+        if (err_out) *err_out = "accel_bundle_manifest.json: invalid runtime_compat.litert_version '" + manifest_ver + "'";
+        return false;
+    }
+    if (!parse_major_minor(plugin_ver, &p_maj, &p_min)) {
+        if (err_out) *err_out = "invalid plugin litert_version '" + plugin_ver + "'";
+        return false;
+    }
+    if (m_maj != p_maj || m_min != p_min) {
+        if (err_out) {
+            *err_out = "accel_bundle_manifest.json: incompatible runtime_compat.litert_version '" +
+                       manifest_ver + "' (plugin expects " + std::to_string(p_maj) + "." +
+                       std::to_string(p_min) + ".x)";
+        }
+        return false;
+    }
+    return true;
+}
+
+inline std::string sanitize_version_tag(const std::string& raw) {
+    if (raw.empty() || raw.size() > 48u || raw.find("..") != std::string::npos ||
+        raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos) {
+        return std::string();
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        out.push_back(ok ? static_cast<char>(c) : '_');
+    }
+    if (out.empty() || out[0] == '.') return std::string();
+    return out;
+}
+
+inline std::string resolve_litert_compile_cache_dir(
+    const std::string& cache_dir,
+    const std::string& litert_version_tag
+) {
+    const std::string ver_tag = sanitize_version_tag(litert_version_tag);
+    if (ver_tag.empty()) {
+        return std::string();
+    }
     // Strip trailing slashes.
     std::string cur = cache_dir;
     while (cur.size() > 1u && cur.back() == '/') {
@@ -499,7 +592,7 @@ inline std::string resolve_litert_compile_cache_dir(const std::string& cache_dir
     }
     return voice_qnn::join_path_simple(
         voice_qnn::join_path_simple(app_cache_dir, "litert_compile_cache"),
-        gen_name);
+        ver_tag + "_" + gen_name);
 }
 
 inline std::string sha256_bytes_hex(const uint8_t* data, size_t len) {
@@ -645,7 +738,8 @@ inline bool verify_litert_bundle_manifest(
     const std::string& primary_tflite_filename,
     std::string*       err_out,
     MappedFile*        out_primary_map = nullptr,
-    size_t             max_primary_bytes = (1024u * 1024u * 1024u)
+    size_t             max_primary_bytes = (1024u * 1024u * 1024u),
+    const std::string& plugin_litert_version = ""
 ) {
     if (out_primary_map != nullptr) {
         out_primary_map->reset();
@@ -701,6 +795,22 @@ inline bool verify_litert_bundle_manifest(
     if (!mfp || mfp->kind != voice_qnn::MiniJson::Kind::String || mfp->str_val != expected_fp) {
         if (err_out) *err_out = "accel_bundle_manifest.json: model_fp mismatch";
         return false;
+    }
+    if (const auto* rc = root.get("runtime_compat")) {
+        if (rc->kind != voice_qnn::MiniJson::Kind::Object) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: runtime_compat must be an object";
+            return false;
+        }
+        if (const auto* lv = rc->get("litert_version")) {
+            if (lv->kind != voice_qnn::MiniJson::Kind::String || !is_valid_litert_version(lv->str_val)) {
+                if (err_out) *err_out = "accel_bundle_manifest.json: invalid runtime_compat.litert_version";
+                return false;
+            }
+            if (!plugin_litert_version.empty() &&
+                !check_litert_version_compat(lv->str_val, plugin_litert_version, err_out)) {
+                return false;
+            }
+        }
     }
     if (!sgs || sgs->kind != voice_qnn::MiniJson::Kind::Object) {
         if (err_out) *err_out = "accel_bundle_manifest.json: missing subgraphs object";

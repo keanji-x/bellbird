@@ -35,6 +35,8 @@ data class DeviceModelGuideInfo(
     val vendor: String = "",
     val targetTag: String,
     val hexagonArch: String,
+    val nativeFp16: String = "unknown",
+    val physicalVtcmMb: Int = 0,
     val supportTier: String,
     val chipSupportState: String = CHIP_SUPPORT_NEEDS_ADAPTATION,
     val unsupportedReason: String = "",
@@ -55,6 +57,8 @@ data class DeviceModelGuideInfo(
         "vendor" to vendor,
         "targetTag" to targetTag,
         "hexagonArch" to hexagonArch,
+        "nativeFp16" to nativeFp16,
+        "physicalVtcmMb" to physicalVtcmMb,
         "supportTier" to supportTier,
         "chipSupportState" to chipSupportState,
         "unsupportedReason" to unsupportedReason,
@@ -76,6 +80,8 @@ internal data class SocGuideSpec(
     val chipNameEn: String,
     val targetTag: String,
     val hexagonArch: String,
+    val nativeFp16: String,
+    val physicalVtcmMb: Int,
     val supportTier: String,
     val recommendedPackFilename: String = "",
     val chipQueryParam: String = "other",
@@ -132,6 +138,8 @@ internal val SOC_GUIDE_SPECS: List<SocGuideSpec> = SOC_REGISTRY_SEEDS.map { seed
         chipNameEn = seed.marketingName,
         targetTag = seed.targetTag,
         hexagonArch = seed.hexagonArch,
+        nativeFp16 = seed.nativeFp16,
+        physicalVtcmMb = seed.physicalVtcmMb,
         supportTier = seed.supportTier,
         recommendedPackFilename = "",
         chipQueryParam = seed.chipQueryParam,
@@ -604,6 +612,8 @@ internal fun resolveDeviceModelGuideInfo(
                 vendor = sysSpec.vendor,
                 targetTag = sysSpec.targetTag,
                 hexagonArch = sysSpec.hexagonArch,
+                nativeFp16 = sysSpec.nativeFp16,
+                physicalVtcmMb = sysSpec.physicalVtcmMb,
                 supportTier = sysSpec.supportTier,
                 chipSupportState = if (sysState == CHIP_SUPPORT_UNSUPPORTED) {
                     CHIP_SUPPORT_UNSUPPORTED
@@ -661,6 +671,8 @@ internal fun resolveDeviceModelGuideInfo(
             vendor = spec.vendor,
             targetTag = spec.targetTag,
             hexagonArch = spec.hexagonArch,
+            nativeFp16 = spec.nativeFp16,
+            physicalVtcmMb = spec.physicalVtcmMb,
             supportTier = spec.supportTier,
             chipSupportState = supportState,
             unsupportedReason = unsupportedReason,
@@ -826,6 +838,8 @@ object DeviceModelGuide {
                     trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                     currentAppVersionCode = verCode,
                     deviceHexagonArch = hw.hexagonArch,
+                    deviceNativeFp16 = hw.nativeFp16,
+                    devicePhysicalVtcmMb = hw.physicalVtcmMb,
                 ).size
             } catch (_: Exception) {
                 0
