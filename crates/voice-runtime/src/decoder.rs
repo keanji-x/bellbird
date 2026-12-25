@@ -273,6 +273,7 @@ mod tests {
 
     #[test]
     fn independent_sessions_reset_and_reject_bad_pcm() {
+        let _serial = crate::diagnostics::test_capture_lock();
         let factory: DecoderFactory<[f32]> = Arc::new(|| Ok(Box::new(TestSession(0.0))));
         let make = || {
             DecoderSession::new(

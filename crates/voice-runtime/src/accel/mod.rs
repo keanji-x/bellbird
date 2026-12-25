@@ -395,7 +395,21 @@ pub trait CompiledSubgraph: Send + Sync {
                     out.data.fill(f32::NAN);
                 }
                 self.run_raw(inputs, outputs, params)?;
-                Ok(outputs.iter().all(|out| all_f32_finite(out.data)))
+                let finite = outputs.iter().all(|out| all_f32_finite(out.data));
+                if !finite {
+                    crate::diagnostics::emit_accel_fault(
+                        "run",
+                        &self.info().target_tag,
+                        self.subgraph_id(),
+                        &crate::observation::Fault {
+                            kind: crate::observation::FaultKind::NonFinite,
+                            op: None,
+                            rc_abs: 0,
+                            vendor_code: 0,
+                        },
+                    );
+                }
+                Ok(finite)
             })
     }
 }
@@ -455,7 +469,15 @@ impl CompiledSubgraph for PluginCompiledSubgraph {
         outputs: &mut [TensorOut],
         params: &AccelRunParams,
     ) -> Result<(), String> {
-        self.handle.run(params, inputs, outputs)
+        self.handle.run(params, inputs, outputs).inspect_err(|msg| {
+            let fault = crate::observation::Fault::from_error_message(None, msg);
+            crate::diagnostics::emit_accel_fault(
+                "run",
+                &self.info.target_tag,
+                &self.subgraph_id,
+                &fault,
+            );
+        })
     }
 }
 
@@ -684,7 +706,16 @@ impl PluginAccelBackend {
             subgraph_id,
             initial_perf_hint.to_abi(),
         )
-        .map_err(TtsError::Internal)?;
+        .map_err(|msg| {
+            let fault = crate::observation::Fault::from_open_error_message(subgraph_id, &msg);
+            crate::diagnostics::emit_accel_fault(
+                "open",
+                self.target.as_str(),
+                subgraph_id,
+                &fault,
+            );
+            TtsError::Internal(msg)
+        })?;
         Ok(PluginCompiledSubgraph::new(
             subgraph_id,
             handle,
@@ -914,6 +945,7 @@ mod tests {
 
     #[test]
     fn compiled_subgraph_run_guarded_checks_nan_sentinel_error_poison_and_cancel() {
+        let _capture_lock = crate::diagnostics::test_capture_lock();
         let target = AccelTarget::from_tag("qnn:v79").unwrap();
         let params = AccelRunParams::new(1, PerfHint::Balanced.to_abi());
         let cancel = CancelToken::new();

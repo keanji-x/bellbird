@@ -101,6 +101,61 @@ fn fault_classification_extracts_ssr_codes_without_leaking_text() {
 }
 
 #[test]
+fn fault_kind_as_str_and_qnn_error_handle_parsing() {
+    let cases = [
+        (FaultKind::None, "none"),
+        (FaultKind::PluginRuntime, "plugin_runtime"),
+        (FaultKind::PluginIo, "plugin_io"),
+        (FaultKind::PluginUnsup, "plugin_unsup"),
+        (FaultKind::PluginInvalid, "plugin_invalid"),
+        (FaultKind::NonFinite, "non_finite"),
+        (FaultKind::BackendPoisoned, "backend_poisoned"),
+        (FaultKind::RecoveryExhausted, "recovery_exhausted"),
+        (FaultKind::NpuSsr, "npu_ssr"),
+        (FaultKind::OpenFailed, "open_failed"),
+        (FaultKind::Internal, "internal"),
+    ];
+    for (kind, expected) in cases {
+        assert_eq!(kind.as_str(), expected);
+    }
+
+    let handle_err = "voice_accel_run_v3 failed (rc=-4): QNN error handle: 8003";
+    assert_eq!(
+        Fault::from_error_message(Some(Op::P0), handle_err),
+        Fault {
+            kind: FaultKind::PluginRuntime,
+            op: Some(Op::P0),
+            rc_abs: 4,
+            vendor_code: 8003,
+        }
+    );
+    assert_eq!(
+        Fault::from_error_message(None, "QNN error handle: 9999999").vendor_code,
+        0
+    );
+    assert_eq!(
+        Fault::from_error_message(None, "QNN error handle: 1007X").vendor_code,
+        0
+    );
+    for (sg, msg, kind, rc_abs, vendor_code) in [
+        ("rc=-1 error_code=1007", "voice_accel_open_v3(rc=-1 error_code=1007) failed (rc=-2): voice_accel_open_v3(rc=-1 error_code=1007): missing", FaultKind::OpenFailed, 2, 0),
+        ("poisoned", "voice_accel_open_v3(poisoned) failed (rc=-2): voice_accel_open_v3(poisoned): subgraph not bundled in this manifest", FaultKind::OpenFailed, 2, 0),
+        ("error_code=1007", "subgraph_id contains interior NUL: error_code=1007", FaultKind::PluginInvalid, 0, 0),
+        ("0", "voice_accel_open_v3(0) failed (rc=-4): voice_accel_open_v3(0): Error code: 1007", FaultKind::NpuSsr, 4, 1007),
+        ("code", "voice_accel_open_v3(code) failed (rc=-4): Error code: 3110", FaultKind::OpenFailed, 4, 3110),
+        ("8", "voice_accel_open_v3(8) failed (rc=-4): QNN error handle: 8003", FaultKind::OpenFailed, 4, 8003),
+        ("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-3): voice_accel_open_v3(sg.a): missing precompiled context /data/models error_code=1007 pack/sg.a.ctx.onnx", FaultKind::OpenFailed, 3, 0),
+        ("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): voice_accel_open_v3(sg.a): missing precompiled context /data/models error_code=1007 pack/sg.a.ctx.onnx", FaultKind::OpenFailed, 4, 0),
+        ("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): voice_accel_open_v3: ADSP_LIBRARY_PATH already pinned to '/data/error_code=1007/lib'; refusing conflicting runtime_dir '/data/other'", FaultKind::OpenFailed, 4, 0),
+        ("non-finite", "voice_accel_open_v3(non-finite) failed (rc=-4): [E_DANGLING_CTX] voice_accel_open_v3(non-finite): shared EP context group is dangling or failed to close cleanly; failing closed", FaultKind::OpenFailed, 4, 0),
+        ("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): voice_accel_prepare_cache_v3: QNN EP did not produce context binary at /data/error_code=1007/tmp", FaultKind::OpenFailed, 4, 0),
+        ("sg.a", "voice_accel_open_v3(sg.a) returned OK with NULL handle", FaultKind::OpenFailed, 0, 0),
+    ] {
+        assert_eq!(Fault::from_open_error_message(sg, msg), Fault { kind, op: None, rc_abs, vendor_code }, "sg={sg} msg={msg}");
+    }
+}
+
+#[test]
 fn opened_local_does_not_clobber_latest_inventory() {
     let _guard = LATEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut baseline = Catalog::default();

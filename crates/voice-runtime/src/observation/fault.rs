@@ -23,6 +23,24 @@ pub enum FaultKind {
     Internal = 10,
 }
 
+impl FaultKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PluginRuntime => "plugin_runtime",
+            Self::PluginIo => "plugin_io",
+            Self::PluginUnsup => "plugin_unsup",
+            Self::PluginInvalid => "plugin_invalid",
+            Self::NonFinite => "non_finite",
+            Self::BackendPoisoned => "backend_poisoned",
+            Self::RecoveryExhausted => "recovery_exhausted",
+            Self::NpuSsr => "npu_ssr",
+            Self::OpenFailed => "open_failed",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 /// Strictly numeric, closed-set fault classification for zero-PII diagnostics v2.
 /// Never carries arbitrary text, paths, or user input across FFI.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +65,9 @@ fn parse_bounded_digits(s: &str, max_digits: usize, max_val: u32) -> Option<u32>
     if len == 0 {
         return None;
     }
+    if len < bytes.len() && (bytes[len].is_ascii_alphanumeric() || bytes[len] == b'_') {
+        return None;
+    }
     let val: u32 = s[..len].parse().ok()?;
     (val > 0 && val <= max_val).then_some(val)
 }
@@ -65,7 +86,7 @@ fn parse_plugin_rc_abs(msg: &str) -> u16 {
 
 fn parse_vendor_error_code(msg: &str) -> u32 {
     let lower = msg.to_ascii_lowercase();
-    for needle in ["error code:", "error_code="] {
+    for needle in ["error code:", "error_code=", "qnn error handle:"] {
         let mut rest = lower.as_str();
         while let Some(idx) = rest.find(needle) {
             let after = rest[idx + needle.len()..].trim_start_matches(' ');
@@ -110,6 +131,52 @@ impl Fault {
             rc_abs,
             vendor_code,
         }
+    }
+
+    /// Classify an `open_with_perf` error strictly from its trusted framing so echoed
+    /// `subgraph_id` text, paths, or pre-plugin HAL validation failures cannot spoof fields.
+    pub fn from_open_error_message(subgraph_id: &str, msg: &str) -> Self {
+        let failed_prefix = format!("voice_accel_open_v3({subgraph_id}) failed (rc=");
+        if let Some(after_rc) = msg.strip_prefix(&failed_prefix) {
+            let (rc_str, raw_detail) = after_rc.split_once("): ").unwrap_or((after_rc, ""));
+            let rc_abs = rc_str
+                .strip_prefix('-')
+                .and_then(|s| parse_bounded_digits(s, 3, 999))
+                .unwrap_or(0) as u16;
+            if rc_abs != 4
+                || raw_detail.starts_with("[E_DANGLING_CTX]")
+                || raw_detail.starts_with("voice_accel_open_v3:")
+                || raw_detail.starts_with("voice_accel_prepare_cache_v3:")
+            {
+                return Self { kind: FaultKind::OpenFailed, op: None, rc_abs, vendor_code: 0 };
+            }
+            let inner = format!("voice_accel_open_v3({subgraph_id})");
+            let detail = raw_detail
+                .strip_prefix(&inner)
+                .and_then(|s| s.strip_prefix(": ").or_else(|| s.strip_prefix(':')).or_else(|| s.strip_prefix(' ')))
+                .unwrap_or(raw_detail);
+            if detail.starts_with("missing precompiled context ")
+                || detail.starts_with("failed to hash source ONNX graph:")
+            {
+                return Self { kind: FaultKind::OpenFailed, op: None, rc_abs, vendor_code: 0 };
+            }
+            let vendor_code = parse_vendor_error_code(detail);
+            let kind = if detail.contains("SSR detected")
+                || detail.contains("NPU crashed")
+                || vendor_code == 1007
+            {
+                FaultKind::NpuSsr
+            } else if detail.contains("non-finite") || detail.contains("Non-finite") {
+                FaultKind::NonFinite
+            } else {
+                FaultKind::OpenFailed
+            };
+            return Self { kind, op: None, rc_abs, vendor_code };
+        }
+        if msg == format!("voice_accel_open_v3({subgraph_id}) returned OK with NULL handle") {
+            return Self { kind: FaultKind::OpenFailed, op: None, rc_abs: 0, vendor_code: 0 };
+        }
+        Self { kind: FaultKind::PluginInvalid, op: None, rc_abs: 0, vendor_code: 0 }
     }
 
     pub fn from_tts_error(op: Option<Op>, err: &voice_contract::TtsError) -> Self {
