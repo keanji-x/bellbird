@@ -5,7 +5,6 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/capabilities/model_capabilities.dart';
 import '../../core/capabilities/terminal_workspace.dart';
 import '../../core/design/morandi_palettes.dart';
-import '../../core/design/player_symbol.dart';
 import '../../core/l10n/app_strings.dart';
 import '../../core/platform/voice_models.dart';
 import 'home_playback_controller.dart';
@@ -138,9 +137,12 @@ class TtsReadingWorkspace extends TerminalWorkspace {
   Widget _buildUnlistedLanguageHint(
     BuildContext context,
     MorandiPalette palette,
-    String languageCode,
-  ) {
+    String languageCode, {
+    required bool showLangTrigger,
+    String? fallbackNotice,
+  }) {
     final s = AppStrings.of(context);
+    final endonym = readingLanguageEndonym(languageCode);
     return Center(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 28),
@@ -149,9 +151,7 @@ class TtsReadingWorkspace extends TerminalWorkspace {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              s.unlistedLanguageCustomHint(
-                readingLanguageEndonym(languageCode),
-              ),
+              s.unlistedLanguageCustomHint(endonym),
               textAlign: TextAlign.center,
               style: TextStyle(
                 color: palette.inkSecondary,
@@ -169,6 +169,66 @@ class TtsReadingWorkspace extends TerminalWorkspace {
               ),
               child: Text(s.unlistedLanguageCustomAction),
             ),
+            if (showLangTrigger) ...[
+              const SizedBox(height: 4),
+              Semantics(
+                button: onOpenReadingLanguageSheet != null,
+                label: s.readingLanguageTooltip,
+                child: GestureDetector(
+                  key: const Key('reading_language_trigger'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onOpenReadingLanguageSheet,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 44,
+                      minHeight: 44,
+                    ),
+                    child: Center(
+                      widthFactor: 1.0,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          border: Border(
+                            bottom: BorderSide(
+                              color: palette.inkSecondary.withValues(alpha: 0.45),
+                              width: 0.9,
+                            ),
+                          ),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 1.5),
+                          child: Text(
+                            endonym,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: palette.inkSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              letterSpacing: 0.25,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            if (fallbackNotice != null && fallbackNotice.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                fallbackNotice,
+                key: const Key('reading_language_fallback_notice'),
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: palette.iconMuted,
+                  fontSize: 11.5,
+                  height: 1.35,
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -188,6 +248,12 @@ class TtsReadingWorkspace extends TerminalWorkspace {
         showLangTrigger &&
         resolution.didFallback &&
         resolution.unsupportedLanguageCode != null;
+    final fallbackNotice = showFallback
+        ? s.readingLanguageFallbackNotice(
+            readingLanguageEndonym(resolution.unsupportedLanguageCode!),
+            activeEndonym,
+          )
+        : null;
     final hasPassageContent = controller.passage.hasContent;
 
     return GestureDetector(
@@ -200,136 +266,64 @@ class TtsReadingWorkspace extends TerminalWorkspace {
                 onSwitchVoiceByDelta(v < 0 ? 1 : -1);
               }
             },
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          if (showLangTrigger)
-            Padding(
-              key: const Key('reading_language_bar'),
-              padding: const EdgeInsets.fromLTRB(20, 2, 20, 2),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Semantics(
-                    button: true,
-                    label: s.readingLanguageTooltip,
-                    child: Material(
-                      color: Colors.transparent,
-                      child: InkWell(
-                        key: const Key('reading_language_trigger'),
-                        borderRadius: BorderRadius.circular(10),
-                        onTap: onOpenReadingLanguageSheet,
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 44),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 8,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                PlayerIcon(
-                                  PlayerSymbol.globe,
-                                  size: 13,
-                                  color: palette.iconMuted,
-                                ),
-                                const SizedBox(width: 6),
-                                Flexible(
-                                  child: Text(
-                                    activeEndonym,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: palette.inkSecondary,
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                      letterSpacing: 0.1,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                Text(
-                                  '▾',
-                                  style: TextStyle(
-                                    color: palette.iconMuted,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  if (showFallback)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(6, 0, 0, 4),
-                      child: Text(
-                        s.readingLanguageFallbackNotice(
-                          readingLanguageEndonym(
-                            resolution.unsupportedLanguageCode!,
-                          ),
-                          activeEndonym,
-                        ),
-                        key: const Key('reading_language_fallback_notice'),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: palette.iconMuted,
-                          fontSize: 11.5,
-                          height: 1.32,
-                        ),
-                      ),
-                    ),
-                ],
+          if (hasPassageContent)
+            ReadingWindow(
+              key: ObjectKey(controller.passage),
+              lines: controller.passage.lines,
+              activeLine: activeLine,
+              ink: palette.ink,
+              palette: palette,
+              readingLanguageCode: resolution.activeCode,
+              metaTitle:
+                  controller.passage.isCustom ||
+                      (showLangTrigger &&
+                          controller.passage.title.trim() == activeEndonym)
+                  ? null
+                  : controller.passage.title,
+              metaActionLabel: showLangTrigger ? activeEndonym : null,
+              onTapMetaAction: showLangTrigger
+                  ? onOpenReadingLanguageSheet
+                  : null,
+              metaActionKey: showLangTrigger
+                  ? const Key('reading_language_trigger')
+                  : null,
+              metaActionSemanticLabel: showLangTrigger
+                  ? s.readingLanguageTooltip
+                  : null,
+              metaFootnote: fallbackNotice,
+              metaFootnoteKey: fallbackNotice != null
+                  ? const Key('reading_language_fallback_notice')
+                  : null,
+              onSelect: onJumpToLine,
+            )
+          else
+            _buildUnlistedLanguageHint(
+              context,
+              palette,
+              resolution.activeCode,
+              showLangTrigger: showLangTrigger,
+              fallbackNotice: fallbackNotice,
+            ),
+          if (hasPassageContent)
+            Positioned(
+              top: 46,
+              bottom: 28,
+              right: 2,
+              width: 48,
+              child: VerticalGlassVernier(
+                key: const Key('vertical_glass_vernier'),
+                palette: palette,
+                progress: visualProgress,
+                totalSeconds: controller.totalSeconds,
+                lineCount: controller.passage.lines.length,
+                onScrubUpdate: controller.updateScrub,
+                onScrubCancel: controller.cancelScrub,
+                onScrubEnd: controller.finishScrub,
               ),
             ),
-          Expanded(
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                if (hasPassageContent)
-                  ReadingWindow(
-                    key: ObjectKey(controller.passage),
-                    lines: controller.passage.lines,
-                    activeLine: activeLine,
-                    ink: palette.ink,
-                    palette: palette,
-                    readingLanguageCode: resolution.activeCode,
-                    metaTitle: controller.passage.isCustom
-                        ? null
-                        : controller.passage.title,
-                    onSelect: onJumpToLine,
-                  )
-                else
-                  _buildUnlistedLanguageHint(
-                    context,
-                    palette,
-                    resolution.activeCode,
-                  ),
-                if (hasPassageContent)
-                  Positioned(
-                    top: 12,
-                    bottom: 28,
-                    right: 2,
-                    width: 48,
-                    child: VerticalGlassVernier(
-                      key: const Key('vertical_glass_vernier'),
-                      palette: palette,
-                      progress: visualProgress,
-                      totalSeconds: controller.totalSeconds,
-                      lineCount: controller.passage.lines.length,
-                      onScrubUpdate: controller.updateScrub,
-                      onScrubCancel: controller.cancelScrub,
-                      onScrubEnd: controller.finishScrub,
-                    ),
-                  ),
-              ],
-            ),
-          ),
         ],
       ),
     );

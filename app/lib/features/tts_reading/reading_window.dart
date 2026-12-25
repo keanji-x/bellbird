@@ -40,6 +40,12 @@ class ReadingWindow extends StatefulWidget {
     this.palette,
     this.metaTitle,
     this.readingLanguageCode,
+    this.metaActionLabel,
+    this.onTapMetaAction,
+    this.metaActionKey,
+    this.metaActionSemanticLabel,
+    this.metaFootnote,
+    this.metaFootnoteKey,
   });
 
   final List<String> lines;
@@ -49,6 +55,12 @@ class ReadingWindow extends StatefulWidget {
   final MorandiPalette? palette;
   final String? metaTitle;
   final String? readingLanguageCode;
+  final String? metaActionLabel;
+  final VoidCallback? onTapMetaAction;
+  final Key? metaActionKey;
+  final String? metaActionSemanticLabel;
+  final String? metaFootnote;
+  final Key? metaFootnoteKey;
 
   @override
   State<ReadingWindow> createState() => _ReadingWindowState();
@@ -170,6 +182,12 @@ class _ReadingWindowState extends State<ReadingWindow> {
           child: BraunScriptStage(
             palette: pal,
             metaLabel: metaLabel,
+            metaActionLabel: widget.metaActionLabel,
+            onTapMetaAction: widget.onTapMetaAction,
+            metaActionKey: widget.metaActionKey,
+            metaActionSemanticLabel: widget.metaActionSemanticLabel,
+            metaFootnote: widget.metaFootnote,
+            metaFootnoteKey: widget.metaFootnoteKey,
             metaAtTop: false,
             prevLines: prevLines,
             heroLines: heroLines,

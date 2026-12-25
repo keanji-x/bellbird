@@ -667,6 +667,8 @@ void main() {
       expect(tester.takeException(), isNull);
 
       // Open picker from home trigger and pick Japanese.
+      await tester.ensureVisible(find.byKey(const Key('reading_language_trigger')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('reading_language_trigger')));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('reading_language_picker_sheet')), findsOneWidget);
@@ -675,6 +677,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('reading_language_fallback_notice')), findsNothing);
       expect(find.text('日本語'), findsWidgets);
+      final jaTriggerBox = tester.getRect(
+        find.byKey(const Key('reading_language_trigger')),
+      );
+      expect(jaTriggerBox.width, greaterThanOrEqualTo(44.0));
+      expect(jaTriggerBox.height, greaterThanOrEqualTo(44.0));
       expect(tester.takeException(), isNull);
     });
 
@@ -722,9 +729,45 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      final barBox = tester.getRect(find.byKey(const Key('reading_language_bar')));
-      final windowBox = tester.getRect(find.byType(ReadingWindow));
-      expect(barBox.bottom, lessThanOrEqualTo(windowBox.top));
+      expect(find.byKey(const Key('reading_language_bar')), findsNothing);
+      final triggerFinder = find.byKey(const Key('reading_language_trigger'));
+      expect(triggerFinder, findsOneWidget);
+      // No solid triangle anywhere inside the footer language trigger.
+      expect(
+        find.descendant(of: triggerFinder, matching: find.textContaining('▾')),
+        findsNothing,
+      );
+      // Verify subtle hairline underline decoration on the trigger.
+      final underlineBoxes = find
+          .descendant(of: triggerFinder, matching: find.byType(DecoratedBox))
+          .evaluate()
+          .map((e) => e.widget as DecoratedBox)
+          .where((box) {
+            final dec = box.decoration;
+            return dec is BoxDecoration &&
+                dec.border is Border &&
+                (dec.border! as Border).bottom.width > 0;
+          })
+          .toList();
+      expect(underlineBoxes, isNotEmpty);
+
+      await tester.ensureVisible(triggerFinder);
+      await tester.pumpAndSettle();
+      final triggerBox = tester.getRect(triggerFinder);
+      final vernierBox = tester.getRect(
+        find.byKey(const Key('vertical_glass_vernier')),
+      );
+      final lastLineBox = tester.getRect(
+        find.text(SamplePassage.englishDefault.lines.last),
+      );
+      expect(triggerBox.width, greaterThanOrEqualTo(44.0));
+      expect(triggerBox.height, greaterThanOrEqualTo(44.0));
+      expect(triggerBox.top, greaterThanOrEqualTo(lastLineBox.bottom));
+      expect(triggerBox.right, lessThanOrEqualTo(vernierBox.left));
+      expect(
+        find.byKey(const Key('reading_language_fallback_notice')),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
 
       // 30-language picker sheet at 320dp @ 1.35x scrolls smoothly to 'lo'.
@@ -944,6 +987,11 @@ void main() {
 
       expect(find.byKey(const Key('unlisted_language_custom_hint')), findsOneWidget);
       expect(find.byKey(const Key('unlisted_language_custom_action')), findsOneWidget);
+      final ukTriggerBox = tester.getRect(
+        find.byKey(const Key('reading_language_trigger')),
+      );
+      expect(ukTriggerBox.width, greaterThanOrEqualTo(44.0));
+      expect(ukTriggerBox.height, greaterThanOrEqualTo(44.0));
 
       await tester.tap(find.byKey(const Key('unlisted_language_custom_action')));
       await tester.pumpAndSettle();
@@ -1295,7 +1343,12 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          await tester.tap(find.byKey(const Key('reading_language_trigger')));
+          final triggerFinder = find.byKey(
+            const Key('reading_language_trigger'),
+          );
+          await tester.ensureVisible(triggerFinder);
+          await tester.pumpAndSettle();
+          await tester.tap(triggerFinder);
           await tester.pumpAndSettle();
           final optFinder = find.byKey(ValueKey('reading_language_option_$code'));
           await tester.scrollUntilVisible(
