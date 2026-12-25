@@ -87,7 +87,6 @@ void main() {
       // Immediately chains background job #2 since runway < 180s!
       expect(fake.musicRenderToCacheCalls, hasLength(2));
       expect(fake.musicRenderToCacheCalls.last.segmentId, isNot(job1.segmentId));
-      expect(fake.musicPrebufferCalls, isEmpty);
     });
 
     test('cached job completing while foreground is idle & waiting immediately starts playing', () async {
@@ -157,7 +156,7 @@ void main() {
       expect(fake.musicPlayedCachedTracks.last.id, job1.segmentId);
       expect(ctrl.state, MusicPlaybackState.playing);
       expect(ctrl.waitingForLatePrebuffer, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicStartCalls, hasLength(1));
     });
 
     test('station switch, stop, lockLyric, and critical thermal cancel active background job', () async {
@@ -1128,6 +1127,158 @@ void main() {
       expect(jobC.segmentId, isNot(jobB.segmentId));
       expect(jobC.lyricId, isNull);
       expect(ctrl.prebuffering, isTrue);
+    });
+
+    test('R2 P1 #2: remote play during committing window waits and plays B with 0 new NPU starts', () async {
+      final fake = FakeVoicePlatformBridge();
+      final historyBarrier = Completer<MusicSessionHistory>();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // Seed A locally so background job B starts immediately.
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [_cachedTrack('trk_a', seed: 1)],
+      );
+      await ctrl.loadSessionHistory();
+      await ctrl.playCachedTrack('trk_a', resumeRadioAfter: true);
+      await pumpEventQueue();
+      final jobB = fake.musicRenderToCacheCalls.single;
+      fake.musicStartCalls.clear();
+
+      // A hits EOF and user pauses while B is running -> bufferingPaused.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: 'trk_a',
+          positionMs: 58240,
+          durationMs: 58240,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isTrue);
+
+      // Hold history reload inside committing window right as B emits cached.
+      fake.musicGetSessionHistoryOverride = () => historyBarrier.future;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: jobB.jobId,
+          segmentId: jobB.segmentId,
+          presetId: jobB.presetId,
+          seed: jobB.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: jobB.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Remote play arrives while B is committing (native saw no activeJob -> remoteHandled=false).
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: 'trk_a',
+          remoteAction: 'play',
+          remoteActionSeq: 1,
+          remoteHandled: false,
+          bufferingPaused: false,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls, isEmpty);
+
+      // History reload finishes -> B is played directly with 0 new NPU foreground starts!
+      final readyHistory = MusicSessionHistory(
+        tracks: [
+          _cachedTrack(jobB.segmentId, seed: jobB.seed),
+          _cachedTrack('trk_a', seed: 1),
+        ],
+      );
+      fake.musicSessionHistory = readyHistory;
+      historyBarrier.complete(readyHistory);
+      await pumpEventQueue();
+      expect(fake.musicStartCalls, isEmpty);
+      expect(fake.musicPlayedCachedTracks.last.id, jobB.segmentId);
+    });
+
+    test('R2 P1 #2: remote play during stagedReplayLoading waits and plays B with 0 new NPU starts', () async {
+      final fake = FakeVoicePlatformBridge();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [_cachedTrack('trk_a', seed: 1)],
+      );
+      await ctrl.loadSessionHistory();
+      await ctrl.playCachedTrack('trk_a', resumeRadioAfter: true);
+      await pumpEventQueue();
+      final jobB = fake.musicRenderToCacheCalls.single;
+      fake.musicStartCalls.clear();
+
+      // A hits EOF and user pauses -> bufferingPaused.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: 'trk_a',
+          positionMs: 58240,
+          durationMs: 58240,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isTrue);
+
+      // B caches and enters stagedReplayState = loading (pausedReadySegmentId = B).
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [
+          _cachedTrack(jobB.segmentId, seed: jobB.seed),
+          _cachedTrack('trk_a', seed: 1),
+        ],
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: jobB.jobId,
+          segmentId: jobB.segmentId,
+          presetId: jobB.presetId,
+          seed: jobB.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: jobB.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Native reports stagedReplayState='loading' + remote play with remoteHandled=false.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: 'trk_a',
+          stagedReplayState: 'loading',
+          stagedReplayTrackId: jobB.segmentId,
+          remoteAction: 'play',
+          remoteActionSeq: 2,
+          remoteHandled: false,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicStartCalls, isEmpty);
+      expect(fake.musicPlayedCachedTracks.last.id, jobB.segmentId);
     });
   });
 }

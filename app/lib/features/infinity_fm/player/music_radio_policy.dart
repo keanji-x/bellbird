@@ -13,8 +13,6 @@ import '../../../core/platform/models/music_playback_state.dart';
 bool isMusicEventForCurrentSession({
   required String incomingSegmentId,
   required bool isIdleState,
-  required bool prebufferCancelled,
-  required String prebufferSegmentId,
   required String? remoteAction,
   required String currentSegmentId,
   required String? prebufferedSegmentId,
@@ -23,13 +21,8 @@ bool isMusicEventForCurrentSession({
   String? handoffReplaySegmentId,
   String? handoffTargetSegmentId,
 }) {
-  if (prebufferCancelled &&
-      prebufferSegmentId.isNotEmpty &&
-      prebufferSegmentId == prebufferedSegmentId) {
-    return true;
-  }
   if (incomingSegmentId.isEmpty) {
-    if (remoteAction != null || prebufferCancelled) {
+    if (remoteAction != null) {
       return true;
     }
     if (isIdleState &&

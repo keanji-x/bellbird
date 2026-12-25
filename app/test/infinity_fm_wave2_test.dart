@@ -406,7 +406,7 @@ void main() {
       );
       await pumpEventQueue();
       expect(ctrl.probeRecords[MusicRenderMode.extreme], isNull);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // Pause & resume while renderComplete=false MUST NOT enable radio continuation.
       await ctrl.togglePlayPause();
@@ -414,7 +414,7 @@ void main() {
       await ctrl.togglePlayPause();
       expect(ctrl.state, MusicPlaybackState.playing);
       expect(ctrl.continuousRadioActive, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // Error mid-probe clears tracking and records nothing.
       fake.emitMusicEvent(
@@ -461,7 +461,7 @@ void main() {
       await ctrl.togglePlayPause();
       await ctrl.togglePlayPause();
       expect(ctrl.continuousRadioActive, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
       ctrl.dispose();
     });
 

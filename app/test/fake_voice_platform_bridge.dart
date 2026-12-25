@@ -531,9 +531,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<({String? jobId, int minSessionEpoch})>
   musicCancelBackgroundJobCalls = [];
   bool musicRenderToCacheResult = true;
-  final List<({String requestJson, String segmentId, String presetId, int seed})>
-  musicPrebufferCalls = [];
-  final List<String?> musicPrebufferLyricIds = [];
   final List<String> musicDeletedFavoriteIds = [];
   final List<String> musicPlayedFavoriteIds = [];
   final List<({String id, String? presetId, bool continuousRadio})>

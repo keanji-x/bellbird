@@ -255,6 +255,7 @@ class MusicRadioController extends ChangeNotifier {
         }
       },
       onIdleEofHandoff: _handleIdleEofHandoff,
+      onResumePendingWait: _resumePendingOrPausedReady,
     );
   }
 
@@ -785,8 +786,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<MusicPlaybackEvent?> _syncStateFromNative(int gen) async {
     final snapshot = await bridge.musicGetState();
     if (_disposed || !_active || gen != _opGen || snapshot == null) return null;
-    final isOneShot =
-        snapshot.remoteAction != null || snapshot.prebufferCancelled;
+    final isOneShot = snapshot.remoteAction != null;
     if (!_reattach.acceptInitialSnapshot(snapshot, isOneShot: isOneShot)) {
       return null;
     }
@@ -952,6 +952,66 @@ class MusicRadioController extends ChangeNotifier {
     }
   }
 
+  Future<bool> _resumePendingOrPausedReady(
+    int gen, {
+    required bool isRemotePlay,
+  }) async {
+    final readyPausedId = _asyncQueue.pausedReadySegmentId;
+    if (readyPausedId != null &&
+        !_isRevokedSegmentId(readyPausedId) &&
+        _snap.playingFavoriteId == null) {
+      final readyTrack = _endless
+          .buildUnifiedCatalog()
+          .where((t) => t.id == readyPausedId)
+          .firstOrNull;
+      if (readyTrack != null &&
+          !_isBackgroundLyricRevoked(readyTrack.lyricId)) {
+        _asyncQueue.clearPausedReadySegmentId(readyPausedId);
+        _asyncQueue.clearWaitingResumeForCommit();
+        _continuation.onBeginContinuousPlay();
+        await playCachedTrack(
+          readyPausedId,
+          startPositionMs: 0,
+          resumeRadioAfter: true,
+          preserveBackgroundQueue: true,
+        );
+        return true;
+      }
+      _asyncQueue.clearPausedReadySegmentId(readyPausedId);
+    }
+    if (_replay.ready && _snap.playingFavoriteId == null) {
+      final stagedId = _replay.trackId;
+      if (stagedId != null &&
+          stagedId.isNotEmpty &&
+          !_isRevokedSegmentId(stagedId)) {
+        _asyncQueue.clearWaitingResumeForCommit();
+        _continuation.onBeginContinuousPlay();
+        await playCachedTrack(
+          stagedId,
+          startPositionMs: 0,
+          resumeRadioAfter: true,
+          preserveBackgroundQueue: true,
+        );
+        return true;
+      }
+    }
+    if (_asyncQueue.isCommitting || _replay.loading) {
+      _asyncQueue.markWaitingResumeForCommit();
+      _continuation.onResumeBufferingWait();
+      _snap.state = MusicPlaybackState.generating;
+      _notify();
+      return true;
+    }
+    if (!isRemotePlay) return false;
+    if (_asyncQueue.isProducing) {
+      _continuation.onResumeBufferingWait();
+      _snap.state = MusicPlaybackState.generating;
+      _notify();
+      return true;
+    }
+    return false;
+  }
+
   Future<void> _resumeFromPaused() async {
     final gen = _bumpOpGen();
     _continuation.clearExplicitlyStopped();
@@ -963,25 +1023,8 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (_continuation.bufferingPaused) {
-      final readyPausedId = _asyncQueue.consumePausedReadySegmentId();
-      if (readyPausedId != null &&
-          !_isRevokedSegmentId(readyPausedId) &&
-          _snap.playingFavoriteId == null) {
-        final readyTrack = _endless
-            .buildUnifiedCatalog()
-            .where((t) => t.id == readyPausedId)
-            .firstOrNull;
-        if (readyTrack != null &&
-            !_isBackgroundLyricRevoked(readyTrack.lyricId)) {
-          _continuation.onBeginContinuousPlay();
-          await playCachedTrack(
-            readyPausedId,
-            startPositionMs: 0,
-            resumeRadioAfter: true,
-            preserveBackgroundQueue: true,
-          );
-          return;
-        }
+      if (await _resumePendingOrPausedReady(gen, isRemotePlay: false)) {
+        return;
       }
       final isIdleThermalResume =
           _asyncQueue.waitingThermalRecovery &&

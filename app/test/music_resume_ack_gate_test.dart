@@ -7,13 +7,11 @@ MusicPlaybackEvent _event({
   bool bufferingPaused = false,
   int eventSeq = 0,
   String? remoteAction,
-  bool prebufferCancelled = false,
 }) => MusicPlaybackEvent(
   state: state,
   bufferingPaused: bufferingPaused,
   eventSeq: eventSeq,
   remoteAction: remoteAction,
-  prebufferCancelled: prebufferCancelled,
 );
 
 void main() {
@@ -38,15 +36,11 @@ void main() {
       expect(gate.pendingCount, 0);
     });
 
-    test('bypasses remoteAction, prebufferCancelled, error, and replay events', () {
+    test('bypasses remoteAction, error, and replay events', () {
       final gate = MusicResumeAckGate()..begin();
 
       expect(
         gate.bufferIfInFlight(_event(remoteAction: 'pause'), fromReplay: false),
-        isFalse,
-      );
-      expect(
-        gate.bufferIfInFlight(_event(prebufferCancelled: true), fromReplay: false),
         isFalse,
       );
       expect(

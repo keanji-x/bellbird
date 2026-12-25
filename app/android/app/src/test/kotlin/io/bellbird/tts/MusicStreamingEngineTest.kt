@@ -1,18 +1,31 @@
 package io.bellbird.tts
 
 import io.bellbird.tts.engine.PlaybackAdmission
+import io.bellbird.tts.music.ActiveStreamSlot
+import io.bellbird.tts.music.BackgroundCacheJobState
+import io.bellbird.tts.music.BackgroundJobEvent
+import io.bellbird.tts.music.BackgroundNpuHandoff
+import io.bellbird.tts.music.BackgroundPreOpenDecision
 import io.bellbird.tts.music.BufferedMusicSegment
+import io.bellbird.tts.music.DualSlotPlaybackCoordinator
+import io.bellbird.tts.music.InFlightStreamTracker
 import io.bellbird.tts.music.MusicGenerationGuard
+import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicReadResult
 import io.bellbird.tts.music.MusicResumeAction
 import io.bellbird.tts.music.MusicStreamLoopResult
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.NpuReleaseSignal
 import io.bellbird.tts.music.PauseCrossfadeSignal
+import io.bellbird.tts.music.ReloadDrainGate
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
+import io.bellbird.tts.music.TrackedStreamRunnable
 import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
+import io.bellbird.tts.music.cleanupDrainedStreamRunnables
+import io.bellbird.tts.music.cleanupMusicStreamSlots
+import io.bellbird.tts.music.evaluateBackgroundPreOpen
 import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
@@ -27,6 +40,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -855,5 +869,295 @@ class MusicStreamingEngineTest {
         assertFalse(destroyed.isCurrent)
         assertEquals("paused", state)
         assertEquals(1, trackPauses)
+    }
+
+    @Test
+    fun p2_3_cleanupMusicStreamSlotsAlwaysFreesTokenEvenWhenStreamFreeThrows() {
+        val events = mutableListOf<String>()
+        val tokenSlot = NativeCancelTokenSlot(
+            cancelFn = { events.add("cancel:$it") },
+            freeFn = { events.add("freeToken:$it") },
+        )
+        val streamSlot = ActiveStreamSlot(
+            freeFn = { p ->
+                events.add("freeStream:$p")
+                throw IllegalStateException("stream free boom")
+            },
+        )
+        tokenSlot.publish(11L)
+        streamSlot.publish(22L)
+
+        val thrown = runCatching {
+            cleanupMusicStreamSlots(
+                cancelPoller = {
+                    events.add("cancelPoller")
+                    throw RuntimeException("poller cancel boom")
+                },
+                streamSlot = streamSlot,
+                tokenSlot = tokenSlot,
+                tokenLock = Any(),
+            )
+        }.exceptionOrNull()
+        assertNotNull(thrown)
+        assertEquals(listOf("cancelPoller", "freeStream:22", "freeToken:11"), events)
+
+        // Second cleanup is a no-op (exactly 1 stream free and 1 token free).
+        cleanupMusicStreamSlots(
+            cancelPoller = {},
+            streamSlot = streamSlot,
+            tokenSlot = tokenSlot,
+            tokenLock = Any(),
+        )
+        assertEquals(listOf("cancelPoller", "freeStream:22", "freeToken:11"), events)
+    }
+
+    @Test
+    fun reloadDrainGateAndTrackedStreamRunnableDrainQueuedTasksToZero() {
+        val gate = ReloadDrainGate()
+        assertFalse(gate.isDraining())
+        gate.begin()
+        gate.begin()
+        assertTrue(gate.isDraining())
+        gate.end()
+        assertTrue(
+            "drain gate must remain closed between stopAndAwaitStreamsIdle return and reloadModel completion",
+            gate.isDraining(),
+        )
+        gate.end()
+        assertFalse(gate.isDraining())
+        gate.end()
+        assertFalse(gate.isDraining())
+
+        val tracker = InFlightStreamTracker()
+        val executor = Executors.newSingleThreadExecutor()
+        val blockerEntered = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val queuedBodyRan = AtomicBoolean(false)
+        val runningCleanupCount = AtomicInteger(0)
+        val queuedCleanupCount = AtomicInteger(0)
+
+        try {
+            tracker.enter()
+            val runningTask = TrackedStreamRunnable(
+                onCleanup = {
+                    runningCleanupCount.incrementAndGet()
+                    tracker.leave()
+                },
+            ) {
+                blockerEntered.countDown()
+                try {
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            executor.execute(runningTask)
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS))
+
+            tracker.enter()
+            val queuedTask = TrackedStreamRunnable(
+                onCleanup = {
+                    queuedCleanupCount.incrementAndGet()
+                    tracker.leave()
+                },
+            ) {
+                queuedBodyRan.set(true)
+            }
+            executor.execute(queuedTask)
+            assertEquals(2, tracker.activeCount())
+
+            val drained = executor.shutdownNow()
+            cleanupDrainedStreamRunnables(drained)
+            cleanupDrainedStreamRunnables(drained)
+            assertEquals(1, queuedCleanupCount.get())
+            assertFalse(queuedBodyRan.get())
+
+            releaseBlocker.countDown()
+            assertTrue(tracker.awaitIdle(timeoutMs = 2_000L))
+            assertEquals(0, tracker.activeCount())
+            assertEquals(1, runningCleanupCount.get())
+            assertEquals(1, queuedCleanupCount.get())
+        } finally {
+            releaseBlocker.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun backgroundNpuHandoffWaitsPastExternalTimeoutForCancelledBackgroundRelease() {
+        val gate = PlaybackAdmission(waitMs = 1_500L)
+        val handoff = BackgroundNpuHandoff(maxWaitMs = 5_000L)
+        val bgHolding = CountDownLatch(1)
+        val fgStarted = CountDownLatch(1)
+        val bgUnwound = AtomicBoolean(false)
+        val fgTimedOut = AtomicBoolean(false)
+        val fgAcquired = AtomicBoolean(false)
+
+        val bgThread = Thread({
+            gate.withReleasablePermit(enabled = true, cancelled = { false }) { releaseEarly ->
+                handoff.markAcquired()
+                bgHolding.countDown()
+                try {
+                    assertTrue(fgStarted.await(1, TimeUnit.SECONDS))
+                    // Exceeds external 1,500 ms PlaybackAdmission timeout.
+                    Thread.sleep(1_600L)
+                    bgUnwound.set(true)
+                } finally {
+                    releaseEarly()
+                    handoff.markReleased()
+                }
+            }
+        }, "BellbirdMusicBgCache")
+
+        val fgThread = Thread({
+            fgStarted.countDown()
+            assertTrue(handoff.awaitRelease { false })
+            val res = gate.withReleasablePermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { fgTimedOut.set(true) },
+            ) {
+                assertTrue(bgUnwound.get())
+                "fg_ok"
+            }
+            fgAcquired.set(res == "fg_ok")
+        }, "BellbirdMusicGen")
+
+        bgThread.start()
+        assertTrue(bgHolding.await(1, TimeUnit.SECONDS))
+        fgThread.start()
+        bgThread.join(4_000L)
+        fgThread.join(4_000L)
+
+        assertFalse(bgThread.isAlive)
+        assertFalse(fgThread.isAlive)
+        assertFalse("must NOT report NPU_BUSY for own unwinding background job", fgTimedOut.get())
+        assertTrue(fgAcquired.get())
+        assertFalse(handoff.isHolding)
+
+        // External TTS contention keeps its fail-fast timeout.
+        val shortGate = PlaybackAdmission(waitMs = 150L)
+        assertTrue(shortGate.enter { false })
+        try {
+            assertTrue(handoff.awaitRelease { false })
+            var externalTimedOut = false
+            shortGate.withReleasablePermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { externalTimedOut = true },
+            ) { "never" }
+            assertTrue(externalTimedOut)
+        } finally {
+            shortGate.leave()
+        }
+    }
+
+    @Test
+    fun resumeDuringCommittingOrStagedLoadingWaitsWithoutDroppingNextTrack() {
+        val jobState = BackgroundCacheJobState()
+        val (startRes, _) = jobState.tryStart("job_1", "seg_b", "lofi_piano", 42L, 1L)
+        val job = (startRes as BackgroundCacheJobState.StartResult.Accepted).job
+        assertTrue(jobState.isActiveOrCommitting())
+        assertTrue(jobState.tryClaimFinalCommit(job.token))
+        assertFalse(jobState.isActive())
+        assertTrue("committing window must keep backgroundJobActive true", jobState.isActiveOrCommitting())
+
+        val lock = Any()
+        val coord = DualSlotPlaybackCoordinator(
+            stateLock = lock,
+            genGuard = MusicGenerationGuard(),
+            producerGen = AtomicLong(0L),
+            livenessTransitionSeq = AtomicLong(0L),
+            pauseSignal = PauseCrossfadeSignal(),
+            thermalGate = MusicPrebufferThermalGate(),
+            destroyed = AtomicBoolean(false),
+            nowMs = { 0L },
+            backgroundJobActive = { jobState.isActiveOrCommitting() },
+        )
+
+        synchronized(lock) {
+            coord.state = "idle"
+            coord.activePresetId = "lofi_piano"
+            assertTrue(coord.resolvePauseLocked().isLatePrebufferPause)
+            assertTrue(coord.bufferingPaused)
+
+            val commitResume = coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(commitResume.remoteHandled)
+            assertTrue(commitResume.changedToWait)
+            assertFalse(coord.bufferingPaused)
+        }
+
+        // Complete commit -> clear committing flag, then enter stagedReplayLoading window.
+        assertTrue(jobState.finishWriteResult(job, finalClaimed = true, producedMs = 29_440L))
+        assertFalse(jobState.isActiveOrCommitting())
+
+        synchronized(lock) {
+            val res = coord.beginStageLocalNextLocked("lofi_piano")
+            assertNotNull(res)
+            assertEquals("loading", coord.stagedReplayState)
+            assertTrue(coord.resolvePauseLocked().isLatePrebufferPause)
+            assertTrue(coord.bufferingPaused)
+
+            val stagingResume = coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(stagingResume.remoteHandled)
+            assertTrue(stagingResume.changedToWait)
+            assertFalse(coord.bufferingPaused)
+        }
+    }
+
+    @Test
+    fun criticalThermalInvalidatesJobBeforeOpenWithZeroNativeOpenAndSingleTerminalEvent() {
+        val stateLock = Any()
+        val events = java.util.Collections.synchronizedList(mutableListOf<BackgroundJobEvent>())
+        val jobState = BackgroundCacheJobState { events.add(it) }
+        val thermalGate = MusicPrebufferThermalGate()
+        val coord = DualSlotPlaybackCoordinator(
+            stateLock = stateLock,
+            genGuard = MusicGenerationGuard(),
+            producerGen = AtomicLong(0L),
+            livenessTransitionSeq = AtomicLong(0L),
+            pauseSignal = PauseCrossfadeSignal(),
+            thermalGate = thermalGate,
+            destroyed = AtomicBoolean(false),
+            nowMs = { 0L },
+        )
+        val (startRes, _) = jobState.tryStart("job_crit", "seg_c", "lofi_piano", 9L, 1L)
+        val job = (startRes as BackgroundCacheJobState.StartResult.Accepted).job
+        val nativeOpens = AtomicInteger(0)
+
+        // Worker paused at pre-open boundary while thermal callback escalates to critical under stateLock.
+        val decided = synchronized(stateLock) {
+            val d = coord.handleThermalStateChangedLocked(osStatus = 4, batteryTenthsC = 470)
+            if (d.isCritical) {
+                jobState.cancel(reason = "thermal_critical")
+            }
+            d
+        }
+        assertTrue(decided.isCritical)
+
+        val preOpen = evaluateBackgroundPreOpen(
+            isStale = !jobState.isCurrentToken(job.token),
+            thermalAllowed = thermalGate.canStartPrebuffer(),
+        )
+        if (preOpen == BackgroundPreOpenDecision.PROCEED) {
+            nativeOpens.incrementAndGet()
+        } else {
+            jobState.claimTerminal(job, "failed", error = "THERMAL_CRITICAL")
+        }
+
+        assertEquals(BackgroundPreOpenDecision.ABORT_STALE, preOpen)
+        assertEquals(0, nativeOpens.get())
+        val terminalEvents = events.filter {
+            it.state == "cancelled" || it.state == "failed" || it.state == "cached"
+        }
+        assertEquals(1, terminalEvents.size)
+        assertEquals("cancelled", terminalEvents.single().state)
+        assertEquals("thermal_critical", terminalEvents.single().reason)
+
+        // Even if token check hasn't flipped yet, !thermalAllowed blocks native open directly.
+        assertEquals(
+            BackgroundPreOpenDecision.ABORT_THERMAL,
+            evaluateBackgroundPreOpen(isStale = false, thermalAllowed = false),
+        )
     }
 }

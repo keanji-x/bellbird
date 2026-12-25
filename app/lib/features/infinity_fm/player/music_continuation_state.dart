@@ -183,15 +183,9 @@ class MusicContinuationState {
 
   /// Restores continuous radio state when a recreated controller rebinds to an
   /// active (playing/paused/generating) process-level session host.
-  void onRestoreContinuousSession(
-    String segmentId, {
-    bool promotedBuffering = false,
-  }) {
+  void onRestoreContinuousSession(String segmentId) {
     _explicitlyStopped = false;
     _continuousRadioActive = true;
-    if (promotedBuffering) {
-      _isPromotedBuffering = true;
-    }
     if (segmentId.isNotEmpty) {
       recordSegmentPlayed(segmentId);
     }

@@ -4,29 +4,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('isMusicEventForCurrentSession', () {
-    test('accepts matching prebuffer cancellation even with empty incoming ID', () {
-      expect(
-        isMusicEventForCurrentSession(
-          incomingSegmentId: '',
-          isIdleState: false,
-          prebufferCancelled: true,
-          prebufferSegmentId: 'seg_2',
-          remoteAction: null,
-          currentSegmentId: 'seg_1',
-          prebufferedSegmentId: 'seg_2',
-          playingFavoriteId: null,
-        ),
-        isTrue,
-      );
-    });
-
     test('drops empty-ID idle snapshot when a segment or favorite is bound', () {
       expect(
         isMusicEventForCurrentSession(
           incomingSegmentId: '',
           isIdleState: true,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: null,
@@ -38,8 +20,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: '',
           isIdleState: true,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: '',
           prebufferedSegmentId: null,
@@ -49,27 +29,12 @@ void main() {
       );
     });
 
-    test('always accepts empty-ID remote actions and prebuffer cancellations', () {
+    test('always accepts empty-ID remote actions', () {
       expect(
         isMusicEventForCurrentSession(
           incomingSegmentId: '',
           isIdleState: true,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: 'pause',
-          currentSegmentId: 'seg_1',
-          prebufferedSegmentId: null,
-          playingFavoriteId: null,
-        ),
-        isTrue,
-      );
-      expect(
-        isMusicEventForCurrentSession(
-          incomingSegmentId: '',
-          isIdleState: true,
-          prebufferCancelled: true,
-          prebufferSegmentId: '',
-          remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: null,
           playingFavoriteId: null,
@@ -83,8 +48,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'fav_1',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -96,8 +59,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_1',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -112,8 +73,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_1',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -125,8 +84,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_2',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -138,8 +95,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_old',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',

@@ -32,17 +32,19 @@ internal object MusicServiceSnapshotPolicy {
         bufferingPaused: Boolean = false,
         launchingNext: Boolean = false,
         backgroundJobActive: Boolean = false,
+        stagedReplayLoading: Boolean = false,
     ): MusicNowPlayingSnapshot {
         val isBufferingPaused = resolveEffectiveBufferingPaused(
             state = playerState,
             bufferingPaused = bufferingPaused,
             hasStagedNext = hasStagedNext,
             backgroundJobActive = backgroundJobActive,
+            stagedReplayLoading = stagedReplayLoading,
         )
         val effectiveState = when {
             isBufferingPaused -> "paused"
             playerState == "idle" &&
-                (hasStagedNext || launchingNext || backgroundJobActive) ->
+                (hasStagedNext || launchingNext || backgroundJobActive || stagedReplayLoading) ->
                 "generating" // STATE_BUFFERING
             else -> playerState
         }

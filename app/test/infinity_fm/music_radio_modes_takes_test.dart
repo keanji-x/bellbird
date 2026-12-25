@@ -108,14 +108,14 @@ void main() {
     // P1-1: UI pause/resume and remote play resume keep continuousRadioActive=false & zero prebuffer.
     fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: seg1, positionMs: 1000, durationMs: 39040, npuReleased: true, eventSeq: 2));
     await pumpEventQueue();
-    expect(fake.musicPrebufferCalls, isEmpty);
+    expect(fake.musicRenderToCacheCalls, isEmpty);
     await ctrl.togglePlayPause();
     await ctrl.togglePlayPause();
     expect(ctrl.continuousRadioActive, isFalse);
     fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: seg1, remoteAction: 'play', remoteActionSeq: 1, remoteHandled: true, npuReleased: true, eventSeq: 3));
     await pumpEventQueue();
     expect(ctrl.continuousRadioActive, isFalse);
-    expect(fake.musicPrebufferCalls, isEmpty);
+    expect(fake.musicRenderToCacheCalls, isEmpty);
 
     // EOF in lockedOneShot never auto-advances.
     fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.idle, segmentId: seg1, eventSeq: 4));

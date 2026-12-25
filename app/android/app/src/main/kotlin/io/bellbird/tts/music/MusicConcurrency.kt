@@ -163,7 +163,6 @@ internal class StreamProducerHandle(
     )
 
     @Volatile var npuReleased: Boolean = false
-    @Volatile var startGateOpened: Boolean = false
 
     val activePlayGen: Long
         get() = livenessRef.get().playGen
@@ -326,12 +325,13 @@ internal enum class CrossfadeTrigger {
     AUTOMATIC,
 }
 
-/** Returns `true` when pausing while idle should enter `bufferingPaused` for background disk production or staged replay. */
+/** Returns `true` when pausing while idle should enter `bufferingPaused` for background disk production, commit, or staged replay. */
 internal fun shouldEnterBufferingPaused(
     state: String,
     hasStagedNext: Boolean = false,
     backgroundJobActive: Boolean = false,
-): Boolean = state == "idle" && (hasStagedNext || backgroundJobActive)
+    stagedReplayLoading: Boolean = false,
+): Boolean = state == "idle" && (hasStagedNext || backgroundJobActive || stagedReplayLoading)
 
 /** Returns `true` while snapshots must consistently report `state="paused"` with `bufferingPaused=true`. */
 internal fun resolveEffectiveBufferingPaused(
@@ -339,7 +339,8 @@ internal fun resolveEffectiveBufferingPaused(
     bufferingPaused: Boolean,
     hasStagedNext: Boolean = false,
     backgroundJobActive: Boolean = false,
-): Boolean = bufferingPaused && state == "idle" && (hasStagedNext || backgroundJobActive)
+    stagedReplayLoading: Boolean = false,
+): Boolean = bufferingPaused && state == "idle" && (hasStagedNext || backgroundJobActive || stagedReplayLoading)
 
 internal enum class MusicResumeAction {
     NONE,
@@ -412,14 +413,15 @@ internal fun resolveMusicResumeAction(
     launchingNext: Boolean = false,
     pauseSignalPaused: Boolean,
     backgroundJobActive: Boolean = false,
+    stagedReplayLoading: Boolean = false,
 ): MusicResumeAction = when {
     bufferingPaused && hasStagedNext -> MusicResumeAction.LAUNCH_STAGED
-    bufferingPaused && backgroundJobActive -> MusicResumeAction.WAIT_FOR_BACKGROUND
+    bufferingPaused && (backgroundJobActive || stagedReplayLoading) -> MusicResumeAction.WAIT_FOR_BACKGROUND
     bufferingPaused -> MusicResumeAction.NONE
     state == "paused" -> MusicResumeAction.RESUME_TRACK
     launchingNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     state == "generating" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
-    state == "idle" && backgroundJobActive && !hasStagedNext && !launchingNext ->
+    state == "idle" && (backgroundJobActive || stagedReplayLoading) && !hasStagedNext && !launchingNext ->
         MusicResumeAction.WAIT_FOR_BACKGROUND
     else -> MusicResumeAction.NONE
 }

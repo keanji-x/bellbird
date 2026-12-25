@@ -94,6 +94,7 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
     val effectiveNpuLevel: Int
     val resolvedBatteryTenths: Int
     val shouldLog: Boolean
+    var criticalBgJob: BackgroundJobSlot? = null
     val decision = synchronized(stateLock) {
         lastOsThermalStatus = osStatus
         if (batteryTenthsC > 0) {
@@ -106,6 +107,9 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
             batteryTenthsC = resolvedBatteryTenths,
             onPerfDegraded = { warmupCoord.cancelActive() },
         )
+        if (!d.ignored && d.isCritical) {
+            criticalBgJob = backgroundCacheProducer.invalidateLocked(reason = "thermal_critical")
+        }
         shouldLog = !d.ignored && (
             d.levelName != lastLoggedPrebufferLevel ||
                 effectiveNpuLevel != lastLoggedNpuThermalLevel
@@ -117,6 +121,7 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
         d
     }
     if (decision.ignored) return
+    criticalBgJob?.let { backgroundCacheProducer.cancelSlots(it) }
     when (source) {
         ThermalUpdateSource.OS -> EngineBridge.updateOsThermalStatus(osStatus)
         ThermalUpdateSource.BATTERY -> EngineBridge.updateBatteryTemperatureTenthsC(batteryTenthsC)
@@ -142,9 +147,6 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
             val effPart = if (effectiveNpuLevel in 0..3) " eff=$effectiveNpuLevel" else ""
             "ev=thermal t_ms=${BellbirdPerfLog.nowMs()} os=$osStatus$batPart$effPart"
         }
-    }
-    if (decision.isCritical) {
-        backgroundCacheProducer.cancel(reason = "thermal_critical")
     }
     if (!emitUpdate) return
     if (shouldLog) {

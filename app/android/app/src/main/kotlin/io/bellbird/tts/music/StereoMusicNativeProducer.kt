@@ -411,6 +411,14 @@ private fun StereoMusicPlayer.runNativeMusicStream(
 ): NativeStreamOutcome {
     var timedOut = false
     val npuReleaseSignal = NpuReleaseSignal(EngineBridge.MUSIC_FLAG_NPU_RELEASED)
+    if (!backgroundCacheProducer.awaitNpuReleased(isStale)) {
+        return if (isStale()) {
+            NativeStreamOutcome.Aborted
+        } else {
+            onError("BACKGROUND_HANDOFF_TIMEOUT")
+            NativeStreamOutcome.Failed("BACKGROUND_HANDOFF_TIMEOUT")
+        }
+    }
     val result = PlaybackAdmission.npu.withReleasablePermit(
         enabled = EngineBridge.isHtpActiveIfInitialized(),
         cancelled = isStale,
@@ -666,7 +674,6 @@ private fun StereoMusicPlayer.streamIntoSegment(
             eof = eof,
             npuReleased = handle.npuReleased,
             onOpened = {
-                handle.startGateOpened = true
                 BellbirdPerfLog.emit {
                     "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=fg${StereoMusicPlayer.segField(seg.segmentId)} gap_ms=-1 buf_ms=$appendedTotalMs"
                 }
@@ -696,7 +703,6 @@ private fun StereoMusicPlayer.streamIntoSegment(
             val openedNow = startGateCoord.onNpuReleased(
                 npuReleased = true,
                 onOpened = {
-                    handle.startGateOpened = true
                     BellbirdPerfLog.emit {
                         "ev=play_state t_ms=${BellbirdPerfLog.nowMs()} state=gate_open role=fg${StereoMusicPlayer.segField(seg.segmentId)} gap_ms=-1 buf_ms=${seg.appendedDurationMs}"
                     }

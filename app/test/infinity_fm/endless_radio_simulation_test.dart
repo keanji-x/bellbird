@@ -692,11 +692,11 @@ void main() {
     await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
     final s1 = fake.musicStartCalls.last.segmentId;
     final s1DurationMs = ctrl.durationMs;
-    final prebufBeforeSevere = fake.musicPrebufferCalls.length;
+    final prebufBeforeSevere = fake.musicRenderToCacheCalls.length;
     fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: s1, positionMs: 22000, seekableMs: s1DurationMs, durationMs: s1DurationMs, thermalLevel: 'severe', eventSeq: 1));
     await pumpEventQueue();
     expect(fake.musicStageLocalNextCalls.any((c) => c.id == 'inst_sev'), isTrue);
-    expect(fake.musicPrebufferCalls.length, prebufBeforeSevere);
+    expect(fake.musicRenderToCacheCalls.length, prebufBeforeSevere);
 
     // Verified renderComplete updates observedRtf (planned duration on cap=3072 non-cold station is 58.24s).
     fakeClockMs += (s1DurationMs * 1.30).round();

@@ -355,6 +355,7 @@ internal class DualSlotPlaybackCoordinator(
             state = state,
             hasStagedNext = hasEligibleStagedReplayLocked(),
             backgroundJobActive = backgroundJobActive(),
+            stagedReplayLoading = stagedReplayState == "loading",
         )
         if (isLatePrebufferPause) {
             bufferingPaused = true
@@ -376,6 +377,8 @@ internal class DualSlotPlaybackCoordinator(
         activePlayLoop: Boolean,
         onPlayTrack: () -> Unit = {},
     ): ResumeResolution {
+        val stagedLoading = stagedReplayState == "loading"
+        val bgActive = backgroundJobActive()
         when (
             resolveMusicResumeAction(
                 bufferingPaused = bufferingPaused,
@@ -383,7 +386,8 @@ internal class DualSlotPlaybackCoordinator(
                 state = state,
                 launchingNext = launchingBufferedNext,
                 pauseSignalPaused = pauseSignal.paused,
-                backgroundJobActive = backgroundJobActive(),
+                backgroundJobActive = bgActive,
+                stagedReplayLoading = stagedLoading,
             )
         ) {
             MusicResumeAction.LAUNCH_STAGED -> {
@@ -394,7 +398,7 @@ internal class DualSlotPlaybackCoordinator(
                     onPlayExistingTrack = onPlayTrack,
                 )
                 return if (plan is CrossfadePlan.Rejected) {
-                    if (!destroyed.get() && backgroundJobActive()) {
+                    if (!destroyed.get() && (bgActive || stagedLoading)) {
                         pauseSignal.resume()
                         ResumeResolution(remoteHandled = true, changedToWait = true)
                     } else {
@@ -506,11 +510,13 @@ internal class DualSlotPlaybackCoordinator(
     /** Caller must hold [stateLock]. Builds the EventChannel / `getState()` snapshot map. */
     fun buildStateSnapshotLocked(): MutableMap<String, Any?> {
         val hasStaged = hasEligibleStagedReplayLocked()
+        val stagedLoading = stagedReplayState == "loading"
         val isBufferingPaused = resolveEffectiveBufferingPaused(
             state = state,
             bufferingPaused = bufferingPaused,
             hasStagedNext = hasStaged,
             backgroundJobActive = backgroundJobActive(),
+            stagedReplayLoading = stagedLoading,
         )
         val effectiveState = when {
             isBufferingPaused -> "paused"
@@ -572,6 +578,7 @@ internal class DualSlotPlaybackCoordinator(
         bufferingPaused = bufferingPaused,
         launchingNext = launchingBufferedNext,
         backgroundJobActive = backgroundJobActive() && activeContinuousRadio && !explicitlyStopped,
+        stagedReplayLoading = stagedReplayState == "loading" && activeContinuousRadio && !explicitlyStopped,
     )
 }
 

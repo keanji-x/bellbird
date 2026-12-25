@@ -571,7 +571,6 @@ void main() {
           durationMs: 28000,
           bufferedNext: true,
           bufferedMs: 28000,
-          prebufferSegmentId: 'seg_b',
           eventSeq: 10,
         )
         ..musicListFavoritesCompleter = favoritesCompleter;

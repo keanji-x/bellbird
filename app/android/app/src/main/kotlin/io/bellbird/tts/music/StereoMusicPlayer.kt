@@ -70,7 +70,7 @@ internal class StereoMusicPlayer(
         thermalGate = thermalGate,
         destroyed = destroyed,
         nowMs = SystemClock::elapsedRealtime,
-        backgroundJobActive = { backgroundCacheProducer.isActive() },
+        backgroundJobActive = { backgroundCacheProducer.isActiveOrCommitting() },
     )
     internal val warmupCoord = MusicWarmupCoordinator(stateLock)
     internal val inFlightHandles = HashSet<StreamProducerHandle>()
@@ -94,6 +94,7 @@ internal class StereoMusicPlayer(
                 else -> null
             }
         },
+        thermalAllowed = { thermalGate.canStartPrebuffer() },
         onEvent = emitEvent,
     )
     internal var lastOsThermalStatus: Int = MusicThermalPolicy.STATUS_NONE
@@ -129,6 +130,7 @@ internal class StereoMusicPlayer(
         for (h in inFlightHandles) {
             h.cancel()
         }
+        backgroundCacheProducer.wakeNpuWaiters()
     }
 
     internal fun pushState(

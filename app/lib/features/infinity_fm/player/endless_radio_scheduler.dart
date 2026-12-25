@@ -665,16 +665,6 @@ class EndlessRadioScheduler {
     return _pickWeighted(candidates, ctx, isGapFill: false);
   }
 
-  /// Helper matching [shouldTriggerEarlyPrebuffer] contract for tests/callers.
-  bool shouldStayFreshForState({
-    required MusicPlaybackState state,
-    required bool rollingContinuation,
-    required String thermalLevel,
-  }) =>
-      rollingContinuation &&
-      allowsAutoPrebufferForThermal(thermalLevel) &&
-      state != MusicPlaybackState.error;
-
   static const int defaultTransitionOverlapMs = 2000;
   static const int defaultVoiceSwitchPrefillMs = 1500;
   static const int lowRunwayWatermarkMs = 45000;
@@ -960,14 +950,6 @@ class EndlessRadioScheduler {
       snapshot: runway,
     );
   }
-
-  /// Pure policy guard: never allocate a new Fresh prebuffer when one is
-  /// already buffered or in flight (including from the current event snapshot).
-  static bool canStartFreshPrebuffer({
-    required bool bufferedNext,
-    required bool prebuffering,
-    required String eventPrebufferSegmentId,
-  }) => !bufferedNext && !prebuffering && eventPrebufferSegmentId.isEmpty;
 
   /// True when a native local-play failure code means the request was
   /// cancelled/superseded rather than a corrupt file on disk.

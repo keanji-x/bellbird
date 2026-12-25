@@ -99,20 +99,6 @@ internal fun resolveAlignedRequestDuration(
     return sb.toString() to resolvedDurationMs
 }
 
-internal fun parseContinueRolling(requestJson: String): Boolean {
-    val obj = parseRequestObject(requestJson) ?: return false
-    return when (val raw = obj["continue_rolling"]) {
-        is Boolean -> raw
-        is String -> raw.equals("true", ignoreCase = true)
-        else -> false
-    }
-}
-
-internal fun parseRollingSessionId(requestJson: String): String {
-    val obj = parseRequestObject(requestJson) ?: return ""
-    return (obj["rolling_session_id"] as? String)?.trim().orEmpty()
-}
-
 /**
  * Pure JVM helper ensuring the top-level JSON object sets `"is_background": <isBackground>`.
  * Splices only the target top-level value span (or inserts before the closing `}`) so all

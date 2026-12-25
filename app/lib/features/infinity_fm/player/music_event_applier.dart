@@ -67,6 +67,7 @@ class MusicEventApplier {
     this._onClearPreviousStation,
     this._onLockedTrackCompleted,
     this._onIdleEofHandoff,
+    this._onResumePendingWait,
   });
 
   final VoicePlatformBridge bridge;
@@ -114,6 +115,8 @@ class MusicEventApplier {
   final void Function()? _onClearPreviousStation;
   final void Function(String segmentId)? _onLockedTrackCompleted;
   final void Function()? _onIdleEofHandoff;
+  final Future<bool> Function(int gen, {required bool isRemotePlay})?
+  _onResumePendingWait;
   bool get _locked => _isLockedOneShot?.call() ?? false;
 
   String? _awaitingInitialInstanceSegmentId;
@@ -187,7 +190,7 @@ class MusicEventApplier {
       return;
     }
     if (resumeAckGate.bufferIfInFlight(event, fromReplay: fromReplay)) return;
-    final isOneShot = event.remoteAction != null || event.prebufferCancelled;
+    final isOneShot = event.remoteAction != null;
     final seqCheck = reattach.acceptLiveEventSeq(
       event.eventSeq,
       isOneShot: isOneShot,
@@ -213,8 +216,6 @@ class MusicEventApplier {
         isMusicEventForCurrentSession(
           incomingSegmentId: event.segmentId,
           isIdleState: event.state == MusicPlaybackState.idle,
-          prebufferCancelled: event.prebufferCancelled,
-          prebufferSegmentId: event.prebufferSegmentId,
           remoteAction: event.remoteAction,
           currentSegmentId: snap.segmentId,
           prebufferedSegmentId: asyncQueue.activeSegmentId,
@@ -229,15 +230,6 @@ class MusicEventApplier {
     if (!isOneShot) reattach.markLiveEventReceived();
 
     if (event.remoteAction != null && _handleRemoteActionEvent(event)) return;
-    if (event.prebufferCancelled) {
-      if (event.thermalLevel != snap.thermalLevel) {
-        final prevThermal = snap.thermalLevel;
-        snap.thermalLevel = event.thermalLevel;
-        asyncQueue.onThermalLevelChanged(prevThermal, event.thermalLevel);
-        _onNotify();
-      }
-      return;
-    }
     if (continuation.explicitlyStopped) {
       if (event.thermalLevel != snap.thermalLevel) {
         snap.thermalLevel = event.thermalLevel;
@@ -367,6 +359,12 @@ class MusicEventApplier {
     if (remote == 'play') {
       final playOpGen = _bumpOpGen();
       final locked = _locked;
+      final hadPendingWait =
+          continuation.bufferingPaused ||
+          asyncQueue.pausedReadySegmentId != null ||
+          asyncQueue.isCommitting ||
+          endless.replay.loading ||
+          endless.replay.ready;
       continuation.onRemotePlay(
         bufferingPaused: event.bufferingPaused,
         state: event.state,
@@ -380,6 +378,16 @@ class MusicEventApplier {
       );
       if (locked || _isBenchmarkSegmentActive()) {
         continuation.disableContinuousRadio();
+      }
+      if (!locked &&
+          event.state == MusicPlaybackState.idle &&
+          !continuation.explicitlyStopped &&
+          snap.playingFavoriteId == null &&
+          hadPendingWait &&
+          _onResumePendingWait != null) {
+        unawaited(_onResumePendingWait(playOpGen, isRemotePlay: true));
+        _onNotify();
+        return true;
       }
       applyEvent(event);
       if (!locked &&

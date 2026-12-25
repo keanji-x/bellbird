@@ -360,7 +360,7 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // Stopped session clears segmentId and ignores late same-segment generating/playing/npuReleased snapshots.
       await ctrl.stop();
@@ -385,7 +385,7 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
     });
@@ -420,7 +420,7 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // 2. Delete active favorite (goes through _stopInternal).
       await ctrl.togglePlayPause();
@@ -442,7 +442,7 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
     });
 
     test('R2 P2-4: clears npuReleased on favorite switch, error, stop, and applyTune', () async {
@@ -630,7 +630,7 @@ void main() {
       expect(ctrl.playingFavoriteId, 'fav_active');
       expect(ctrl.state, MusicPlaybackState.playing);
       expect(ctrl.positionMs, 0);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
       expect(fake.musicStartCalls.length, 1);
 
       // Switch to a brand new radio segment; stale events from fav_active/oldSeg are dropped.
@@ -647,7 +647,7 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.segmentId, newSeg);
       expect(ctrl.state, MusicPlaybackState.generating);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
     });
 
     test('R3-B: preserves favorite identity across loading-time empty-ID and matching idle snapshots before resuming past 30%', () async {
@@ -687,7 +687,7 @@ void main() {
       );
       await pumpEventQueue();
       expect(ctrl.playingFavoriteId, 'fav_1');
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // Natural completion idle AFTER fav_1 has started playing clears identity.
       fake.emitMusicEvent(

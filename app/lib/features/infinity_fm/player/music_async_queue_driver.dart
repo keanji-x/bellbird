@@ -90,6 +90,7 @@ class MusicAsyncQueueDriver {
   String? _activePresetId;
   String? _committingSegmentId;
   String? _pausedReadySegmentId;
+  bool _waitingResumeForCommit = false;
   int _activeJobEpoch = 0;
   int _nextStartSeq = 0;
   bool _waitingThermalRecovery = false;
@@ -101,17 +102,28 @@ class MusicAsyncQueueDriver {
   int _stageTotal = 0;
 
   bool get isProducing => _activeJobId != null || _committingSegmentId != null;
+  bool get isCommitting => _committingSegmentId != null;
   String? get pausedReadySegmentId => _pausedReadySegmentId;
+
+  void markWaitingResumeForCommit() {
+    _waitingResumeForCommit = true;
+  }
+
+  void clearWaitingResumeForCommit() {
+    _waitingResumeForCommit = false;
+  }
 
   String? consumePausedReadySegmentId() {
     final id = _pausedReadySegmentId;
     _pausedReadySegmentId = null;
+    _waitingResumeForCommit = false;
     return id;
   }
 
   void clearPausedReadySegmentId([String? segmentId]) {
     if (segmentId == null || _pausedReadySegmentId == segmentId) {
       _pausedReadySegmentId = null;
+    _waitingResumeForCommit = false;
     }
   }
   String? get activeJobId => _activeJobId;
@@ -309,7 +321,10 @@ class MusicAsyncQueueDriver {
                 _onStageTrackIfIdle(segId, presetId);
               }
               ensureProducing();
-            } else if (snap.isIdle && _canProduceMode) {
+            } else if ((snap.isIdle ||
+                    (snap.isGenerating && _waitingResumeForCommit)) &&
+                _canProduceMode) {
+              _waitingResumeForCommit = false;
               if (!revoked) {
                 _onPlayCachedIfWaiting(segId);
               } else {
@@ -372,12 +387,14 @@ class MusicAsyncQueueDriver {
     _npuSleeping = false;
     _waitingThermalRecovery = false;
     _pausedReadySegmentId = null;
+    _waitingResumeForCommit = false;
   }
 
   void clearLocalStateOnly() {
     _nextStartSeq++;
     _committingSegmentId = null;
     _pausedReadySegmentId = null;
+    _waitingResumeForCommit = false;
     _clearActiveJob();
     _waitingThermalRecovery = false;
     _npuSleeping = false;

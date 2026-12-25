@@ -59,9 +59,12 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     private var currentEpoch = 0L
     private var nextToken = 0L
     private var activeJob: BackgroundJobSlot? = null
+    private var committingToken: Long? = null
 
     fun currentEpoch(): Long = synchronized(lock) { currentEpoch }
     fun isActive(): Boolean = synchronized(lock) { activeJob != null }
+    fun isCommitting(): Boolean = synchronized(lock) { committingToken != null }
+    fun isActiveOrCommitting(): Boolean = synchronized(lock) { activeJob != null || committingToken != null }
     fun activeSegmentId(): String? = synchronized(lock) { activeJob?.segmentId }
     fun isCurrentToken(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
@@ -111,6 +114,7 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
         if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
         else {
             activeJob = null
+            committingToken = token
             true
         }
     }
@@ -118,10 +122,14 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun emitFinalAfterCommit(
         job: BackgroundJobSlot, state: String, cacheCommitted: Boolean = false,
         producedMs: Long = 0L, reason: String? = null, error: String? = null,
-    ): Boolean = synchronized(lock) { emitFinalLocked(job, state, cacheCommitted, producedMs, reason, error) }
+    ): Boolean = synchronized(lock) {
+        if (committingToken == job.token) committingToken = null
+        emitFinalLocked(job, state, cacheCommitted, producedMs, reason, error)
+    }
 
     /** Atomically reports cached/failed/already-cancelled after recordProducedAsset returns (zero TOCTOU). */
     fun finishWriteResult(job: BackgroundJobSlot, finalClaimed: Boolean, producedMs: Long?): Boolean = synchronized(lock) {
+        if (committingToken == job.token) committingToken = null
         when {
             finalClaimed && producedMs != null -> emitFinalLocked(job, "cached", cacheCommitted = true, producedMs = producedMs)
             finalClaimed -> emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
@@ -165,6 +173,68 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     }
 }
 
+internal enum class BackgroundPreOpenDecision {
+    PROCEED,
+    ABORT_STALE,
+    ABORT_THERMAL,
+}
+
+internal fun evaluateBackgroundPreOpen(
+    isStale: Boolean,
+    thermalAllowed: Boolean,
+): BackgroundPreOpenDecision = when {
+    isStale -> BackgroundPreOpenDecision.ABORT_STALE
+    !thermalAllowed -> BackgroundPreOpenDecision.ABORT_THERMAL
+    else -> BackgroundPreOpenDecision.PROCEED
+}
+
+/**
+ * Pure JVM bounded waiter for the same player's [BackgroundCacheProducer] NPU permit.
+ * Lets foreground wait past the external 1,500 ms `PlaybackAdmission` timeout when its own
+ * cancelled background job is unwinding a native call, while keeping external TTS contention
+ * strictly fail-fast.
+ */
+internal class BackgroundNpuHandoff(
+    private val maxWaitMs: Long = 5_000L,
+) {
+    private val lock = Any()
+    private var holding = false
+
+    val isHolding: Boolean
+        get() = synchronized(lock) { holding }
+
+    fun markAcquired() = synchronized(lock) {
+        holding = true
+    }
+
+    fun markReleased() = synchronized(lock) {
+        holding = false
+        (lock as Object).notifyAll()
+    }
+
+    fun wakeAll() = synchronized(lock) {
+        (lock as Object).notifyAll()
+    }
+
+    fun awaitRelease(cancelled: () -> Boolean): Boolean {
+        val deadlineNs = System.nanoTime() + maxWaitMs.coerceAtLeast(0L) * 1_000_000L
+        synchronized(lock) {
+            while (holding) {
+                if (cancelled()) return false
+                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) return false
+                try {
+                    (lock as Object).wait(minOf(remainingMs, 25L))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return !cancelled()
+        }
+    }
+}
+
 internal data class BackgroundStartOutcome(
     val ok: Boolean, val code: String, val jobId: String = "", val segmentId: String = "", val sessionEpoch: Long = 0L,
 )
@@ -178,9 +248,11 @@ internal class BackgroundCacheProducer(
     private val warmupCoord: MusicWarmupCoordinator,
     private val streamDrainTracker: InFlightStreamTracker,
     private val admitLocked: () -> String?,
+    private val thermalAllowed: () -> Boolean = { true },
     private val onEvent: (Map<String, Any?>) -> Unit,
 ) {
     private val destroyed = AtomicBoolean(false)
+    private val npuHandoff = BackgroundNpuHandoff()
     private val jobState = BackgroundCacheJobState { evt ->
         if (!destroyed.get()) {
             val map = evt.toMap()
@@ -192,7 +264,10 @@ internal class BackgroundCacheProducer(
     private val slotsByToken = HashMap<Long, Pair<NativeCancelTokenSlot, ActiveStreamSlot>>()
 
     fun isActive(): Boolean = jobState.isActive()
+    fun isActiveOrCommitting(): Boolean = jobState.isActiveOrCommitting()
     fun activeSegmentId(): String? = jobState.activeSegmentId()
+    fun awaitNpuReleased(cancelled: () -> Boolean): Boolean = npuHandoff.awaitRelease(cancelled)
+    fun wakeNpuWaiters() = npuHandoff.wakeAll()
 
     fun start(
         requestJson: String, segmentId: String, presetId: String, seed: Long,
@@ -241,6 +316,15 @@ internal class BackgroundCacheProducer(
         }
     }
 
+    /**
+     * Caller must hold `stateLock` (preserving `stateLock -> jobState.lock` order).
+     * Invalidates the active background job atomically; caller invokes [cancelSlots] outside lock.
+     */
+    fun invalidateLocked(reason: String = "cancelled"): BackgroundJobSlot? =
+        jobState.cancel(reason = reason).job
+
+    fun cancelSlots(job: BackgroundJobSlot) = cancelSlotsForToken(job.token)
+
     fun cancel(jobId: String? = null, minSessionEpoch: Long = 0L, reason: String = "cancelled"): Boolean {
         val res = jobState.cancel(jobId, minSessionEpoch, reason)
         res.job?.let { cancelSlotsForToken(it.token) }
@@ -250,6 +334,7 @@ internal class BackgroundCacheProducer(
     fun destroy() {
         if (destroyed.getAndSet(true)) return
         cancel(reason = "stopped")
+        npuHandoff.wakeAll()
         cleanupDrainedStreamRunnables(executor.shutdownNow())
     }
 
@@ -279,15 +364,24 @@ internal class BackgroundCacheProducer(
         val streamErr = PlaybackAdmission.npu.withReleasablePermit(
             enabled = EngineBridge.isHtpActiveIfInitialized(), cancelled = isStale, onTimeout = { timedOut = true },
         ) { releaseEarly ->
+            npuHandoff.markAcquired()
             val chunkBytes = StereoCrossfadeMixer.SAMPLE_RATE / 5 * StereoCrossfadeMixer.FRAME_BYTES
             val directBuf = ByteBuffer.allocateDirect(chunkBytes)
             val tmp = ByteArray(chunkBytes)
             val metaOut = IntArray(2); val statusOut = IntArray(1); val readProg = LongArray(5)
             val cancelPtr = EngineBridge.nativeCancelTokenNew()
-            if (cancelPtr == 0L) return@withReleasablePermit "CANCEL_TOKEN_FAILED"
+            if (cancelPtr == 0L) {
+                releaseEarly()
+                npuHandoff.markReleased()
+                return@withReleasablePermit "CANCEL_TOKEN_FAILED"
+            }
             try {
                 tokenSlot.publish(cancelPtr)
-                if (isStale()) return@withReleasablePermit null
+                when (evaluateBackgroundPreOpen(isStale(), thermalAllowed())) {
+                    BackgroundPreOpenDecision.ABORT_STALE -> return@withReleasablePermit null
+                    BackgroundPreOpenDecision.ABORT_THERMAL -> return@withReleasablePermit "THERMAL_CRITICAL"
+                    BackgroundPreOpenDecision.PROCEED -> Unit
+                }
                 val streamPtr = EngineBridge.openMusicStream(withIsBackgroundFlag(init.first.requestJson, true), cancelPtr, statusOut, init.second)
                 if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@withReleasablePermit "MUSIC_OPEN_FAILED:${statusOut[0]}"
                 streamSlot.publish(streamPtr)
@@ -323,7 +417,10 @@ internal class BackgroundCacheProducer(
                         }
                         st
                     },
-                    onNpuReleased = { releaseEarly() },
+                    onNpuReleased = {
+                        releaseEarly()
+                        npuHandoff.markReleased()
+                    },
                     onChunk = { n, _, _, _ ->
                         if (pcmOut.size() + n > maxPcmBytes) { overflowed = true; job.cancelled.set(true); tokenSlot.cancel() }
                         else { directBuf.position(0); directBuf.get(tmp, 0, n); pcmOut.write(tmp, 0, n) }
@@ -334,6 +431,8 @@ internal class BackgroundCacheProducer(
                 (res as? MusicStreamLoopResult.Failed)?.errorCode
             } finally {
                 cleanupMusicStreamSlots({}, streamSlot, tokenSlot, stateLock)
+                releaseEarly()
+                npuHandoff.markReleased()
             }
         }
         return when { overflowed -> "ASSET_TOO_LARGE"; timedOut -> "NPU_BUSY"; else -> streamErr }
