@@ -73,10 +73,12 @@ class MusicEndlessOrchestrator {
 
   String? lastLocalStartErrorCode;
   bool _npuSleeping = false;
+  RunwayThermalDirective _lastDirective = RunwayThermalDirective.normal;
   double _observedRtf = 1.25;
   bool _lastBuildInterludeSuggested = false;
 
   bool get npuSleeping => _npuSleeping;
+  bool get isBankSleeping => _lastDirective == RunwayThermalDirective.sleepCool;
   double get observedRtf => _observedRtf;
   bool get lastBuildInterludeSuggested => _lastBuildInterludeSuggested;
 
@@ -94,6 +96,7 @@ class MusicEndlessOrchestrator {
 
   void resetRunwayState() {
     _npuSleeping = false;
+    _lastDirective = RunwayThermalDirective.normal;
     _lastBuildInterludeSuggested = false;
   }
 
@@ -240,6 +243,7 @@ class MusicEndlessOrchestrator {
       excludedTrackIds: replay.failedStageTrackIds,
     );
     _npuSleeping = decision.shouldSleepNpu;
+    _lastDirective = decision.directive;
     _lastBuildInterludeSuggested = decision.shouldBuildInterlude;
 
     if (decision.directive == RunwayThermalDirective.pauseCooldown) {

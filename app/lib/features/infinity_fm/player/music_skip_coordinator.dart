@@ -37,6 +37,7 @@ class MusicSkipCoordinator {
     required this._onStartNewSegment,
     required this._onStopInternal,
     this._isLockedOneShot,
+    this._onSelectNextTake,
     this._onRerollLockedLyric,
   });
 
@@ -63,6 +64,7 @@ class MusicSkipCoordinator {
   final Future<void> Function(int gen, {required bool clearError})
   _onStopInternal;
   final bool Function()? _isLockedOneShot;
+  final Future<bool> Function()? _onSelectNextTake;
   final Future<void> Function()? _onRerollLockedLyric;
 
   bool get _allowAutoPrebuffer =>
@@ -162,9 +164,12 @@ class MusicSkipCoordinator {
 
   Future<void> skipNext() async {
     if (_isDisposed()) return;
-    if ((_isLockedOneShot?.call() ?? false) && _onRerollLockedLyric != null) {
-      await _onRerollLockedLyric();
-      return;
+    if (_isLockedOneShot?.call() ?? false) {
+      if (_onSelectNextTake != null && await _onSelectNextTake()) return;
+      if (_onRerollLockedLyric != null) {
+        await _onRerollLockedLyric();
+        return;
+      }
     }
     final tune = _currentTune();
     final replay = endless.replay;

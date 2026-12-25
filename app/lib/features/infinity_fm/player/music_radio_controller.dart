@@ -181,6 +181,7 @@ class MusicRadioController extends ChangeNotifier {
             consumeQueuedLyric: true,
             allowInterludeBootstrap: true,
           ),
+      onBeforePrebuffer: _cancelBackgroundFillIfActive,
     );
     _skipCoordinator = MusicSkipCoordinator(
       bridge: bridge,
@@ -204,6 +205,12 @@ class MusicRadioController extends ChangeNotifier {
           _startNewSegment(gen, continueRolling: continueRolling),
       onStopInternal: _stopInternal,
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
+      onSelectNextTake: () async {
+        final next = _takeRegistry.nextTake(activeTake?.takeId ?? _snap.segmentId);
+        if (next == null) return false;
+        await selectTake(next.takeId);
+        return true;
+      },
       onRerollLockedLyric: rerollLockedLyric,
     );
     _eventApplier = MusicEventApplier(
@@ -260,6 +267,8 @@ class MusicRadioController extends ChangeNotifier {
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
       onReadinessStateChanged: _recomputeReadiness,
       onActiveSegmentChanged: () => _activeTakeId = null,
+      onCancelBackgroundFill: _cancelBackgroundFillIfActive,
+      onAfterPostApply: _handleAfterPostApply,
     );
   }
 
@@ -314,6 +323,11 @@ class MusicRadioController extends ChangeNotifier {
       _renderTimingBySeg = {};
   String? _previousStationId;
   String? _queuedNextLyricId;
+  final List<String> _recentPoolLyricIds = <String>[];
+  bool _lastCompiledWasPoolVocal = false;
+  String? _activeBgFillJobId;
+  String? _activeBgFillSegmentId;
+  int _bgFillFailedTurnId = -1;
   MusicTuneConfig _tune = const MusicTuneConfig();
 
   // --- Public read-only getters ---
@@ -353,6 +367,26 @@ class MusicRadioController extends ChangeNotifier {
   String? get coldIntroStationId => _readiness.coldIntroStationId;
   String? get previousStationId => _previousStationId;
   String? get queuedNextLyricId => _queuedNextLyricId;
+  String? get queuedNextLyricTitle {
+    final id = _queuedNextLyricId;
+    return id == null ? null : _studioController.lyricById(id)?.title;
+  }
+  bool get hasPreviousTake =>
+      _playbackMode == MusicPlaybackMode.lockedOneShot &&
+      _takeRegistry.previousTake(activeTake?.takeId ?? _snap.segmentId) != null;
+  bool get hasNextTake =>
+      _playbackMode == MusicPlaybackMode.lockedOneShot &&
+      _takeRegistry.nextTake(activeTake?.takeId ?? _snap.segmentId) != null;
+  int get currentLyricTakeCount {
+    final cur = activeTake;
+    final lyricId = _pinnedLyricId ?? cur?.lyricId;
+    if (lyricId == null || lyricId.isEmpty) return 0;
+    final rev = cur?.lyricId == lyricId
+        ? cur?.lyricRevision
+        : _studioController.lyricById(lyricId)?.revision;
+    return _takeRegistry.takesForLyric(lyricId, revision: rev).length;
+  }
+  bool get isBackgroundCacheFillActive => _activeBgFillJobId != null;
   bool get active => _active;
   bool get continuousRadioActive => _continuation.continuousRadioActive;
   bool get waitingForLatePrebuffer => _prebuffer.waitingForLatePrebuffer;
@@ -548,6 +582,7 @@ class MusicRadioController extends ChangeNotifier {
       _playbackMode = MusicPlaybackMode.radio;
     }
     if (_queuedNextLyricId == deletedId) _queuedNextLyricId = null;
+    _recentPoolLyricIds.remove(deletedId);
     if (hadActiveOrPinned) {
       _pendingStartAfterCooldownOpGen = null;
       _tune = _tune.copyWith(customLyrics: '', clearActiveLyricId: true);
@@ -697,6 +732,7 @@ class MusicRadioController extends ChangeNotifier {
     _history.resetForDeactivate();
     _loadingCachedTrackOpGen = null;
     _warmup.cancel();
+    _cancelBackgroundFillIfActive();
     _bumpOpGen();
     _continuation.onStop();
     _favoritesState.clearBanner();
@@ -753,6 +789,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> _pauseBufferingWait() async {
     final gen = _bumpOpGen();
     _clearResumeAck();
+    _cancelBackgroundFillIfActive();
     _continuation.onPauseBufferingWait();
     _prebuffer.cancelTimer();
     _snap.pauseNow();
@@ -842,6 +879,7 @@ class MusicRadioController extends ChangeNotifier {
       case MusicPlaybackState.playing:
         final gen = _bumpOpGen();
         _clearResumeAck();
+        _cancelBackgroundFillIfActive();
         _continuation.onPauseActivePlayback();
         _prebuffer.cancelWait();
         _snap.pauseNow();
@@ -1035,6 +1073,7 @@ class MusicRadioController extends ChangeNotifier {
     final loadGen = ++_loadingCachedTrackSeq;
     _loadingCachedTrackOpGen = loadGen;
     _warmup.cancel();
+    _cancelBackgroundFillIfActive();
     _clearBufferState();
     _history.clearResumeCandidate();
     _rolling.resetCounters();
@@ -1127,6 +1166,10 @@ class MusicRadioController extends ChangeNotifier {
     _sessionEpoch++;
     _queuedNextLyricId = null;
     _pendingStartAfterCooldownOpGen = null;
+    _lastCompiledWasPoolVocal = false;
+    _activeBgFillJobId = null;
+    _activeBgFillSegmentId = null;
+    _bgFillFailedTurnId = -1;
     _endless.resetRunwayState();
     _renderTimingBySeg.clear();
     if (_snap.segmentId.isNotEmpty) {
@@ -1166,6 +1209,7 @@ class MusicRadioController extends ChangeNotifier {
     if (draft == null) return;
     _playbackMode = MusicPlaybackMode.lockedOneShot;
     _pinnedLyricId = draft.id;
+    _cancelBackgroundFillIfActive();
     await applyTune(
       _tune.copyWith(customLyrics: draft.rawLyrics, activeLyricId: draft.id, rollingContinuation: false),
       startImmediately: startImmediately,
@@ -1247,6 +1291,8 @@ class MusicRadioController extends ChangeNotifier {
     final st = _studioController.findById(stationId);
     if (st == null) return false;
     final epoch = ++_sessionEpoch;
+    _activeBgFillJobId = null;
+    _activeBgFillSegmentId = null;
     final seed = _rolling.allocateSeed();
     final segId = generateSecureStudioId('intro_');
     final jobId = generateSecureStudioId('job_');
@@ -1378,6 +1424,39 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   void _onProductionJobEvent(MusicPlaybackEvent event) {
+    final isBgFill =
+        event.productionJobId.startsWith('bgfill_') ||
+        (event.productionJobId.isNotEmpty &&
+            event.productionJobId == _activeBgFillJobId);
+    if (isBgFill) {
+      if (event.productionSessionEpoch < _sessionEpoch) return;
+      final isTerminal = switch (event.productionJobState) {
+        'cached' || 'failed' || 'error' || 'cancelled' || 'canceled' => true,
+        _ => false,
+      };
+      if (!isTerminal) return;
+      final matchesActive =
+          _activeBgFillJobId != null &&
+          (event.productionJobId == _activeBgFillJobId ||
+              (event.productionJobId.isEmpty &&
+                  event.segmentId.isNotEmpty &&
+                  event.segmentId == _activeBgFillSegmentId));
+      if (matchesActive) {
+        _activeBgFillJobId = null;
+        _activeBgFillSegmentId = null;
+        if (event.productionJobState == 'failed' ||
+            event.productionJobState == 'error') {
+          _bgFillFailedTurnId = _tracker.playTurnId;
+        }
+      }
+      if (event.productionCacheCommitted) {
+        unawaited(loadSessionHistory());
+        _commitPendingFavoritesForSegment(event.segmentId, isRetry: true);
+      }
+      _recomputeReadiness();
+      _notify();
+      return;
+    }
     if (!_readiness.applyProductionJobEvent(
       event,
       currentSessionEpoch: _sessionEpoch,
@@ -1390,6 +1469,100 @@ class MusicRadioController extends ChangeNotifier {
     }
     _recomputeReadiness();
     _notify();
+  }
+
+  void _cancelBackgroundFillIfActive() {
+    if (_activeBgFillJobId == null) return;
+    _sessionEpoch++;
+    _activeBgFillJobId = null;
+    _activeBgFillSegmentId = null;
+    unawaited(bridge.musicCancelBackgroundJob(minSessionEpoch: _sessionEpoch));
+  }
+
+  void _handleAfterPostApply() {
+    if (!allowAutoPrebuffer) {
+      _cancelBackgroundFillIfActive();
+      return;
+    }
+    _maybeStartBackgroundCacheFill();
+  }
+
+  void _maybeStartBackgroundCacheFill() {
+    if (!_active ||
+        _disposed ||
+        _playbackMode != MusicPlaybackMode.radio ||
+        !_snap.isPlaying ||
+        _snap.playingFavoriteId != null ||
+        !_continuation.continuousRadioActive ||
+        !allowAutoPrebuffer ||
+        _benchmark.hasActiveSegment ||
+        _tune.rollingContinuation) {
+      return;
+    }
+    if (!(_prebuffer.bufferedNext || _replay.ready) ||
+        _prebuffer.prebuffering ||
+        !_continuation.npuReleased ||
+        _activeBgFillJobId != null ||
+        _readiness.hasActiveColdIntro ||
+        _endless.isBankSleeping ||
+        _snap.thermalLevel == 'severe' ||
+        _bgFillFailedTurnId == _tracker.playTurnId) {
+      return;
+    }
+    final runway = _endless.computeRunwaySnapshot(
+      inFlightBufferedAudioMs: _prebuffer.bufferedMs,
+    );
+    if (runway.safeRunwayMs >= EndlessRadioScheduler.fullBankRunwayMs ||
+        runway.remainingCurrentMs < 25000 ||
+        !runway.hasCacheHeadroomFor(
+          EndlessRadioScheduler.estimatedInterludeWavBytes,
+        )) {
+      return;
+    }
+    final epoch = _sessionEpoch;
+    final turnId = _tracker.playTurnId;
+    final seed = _rolling.allocateSeed();
+    final segId = generateSecureStudioId('bgseg_');
+    final jobId = generateSecureStudioId('bgfill_');
+    final plan = _compilePlan(
+      segmentId: segId,
+      seed: seed,
+      rollingSessionId: null,
+      continueRolling: false,
+      consumeQueuedLyric: false,
+      allowInterludeBootstrap: true,
+    );
+    _activeBgFillJobId = jobId;
+    _activeBgFillSegmentId = segId;
+    _notify();
+    unawaited(
+      bridge
+          .musicRenderToCache(
+            requestJson: plan.toRequestJson(),
+            segmentId: segId,
+            presetId: plan.stationId,
+            seed: seed,
+            lyricId: plan.lyricId,
+            jobId: jobId,
+            sessionEpoch: epoch,
+          )
+          .then((res) {
+            if (_disposed ||
+                epoch != _sessionEpoch ||
+                _activeBgFillJobId != jobId) {
+              return;
+            }
+            if (!res.ok) {
+              _activeBgFillJobId = null;
+              _activeBgFillSegmentId = null;
+              _bgFillFailedTurnId = turnId;
+              _notify();
+              return;
+            }
+            if (res.jobId.isNotEmpty) _activeBgFillJobId = res.jobId;
+            if (res.segmentId.isNotEmpty) _activeBgFillSegmentId = res.segmentId;
+          }),
+    );
   }
 
   Future<FmStation?> _finalizeCustomStation(
@@ -1680,6 +1853,7 @@ class MusicRadioController extends ChangeNotifier {
     final gen = _bumpOpGen();
     _loadingCachedTrackOpGen = null;
     _warmup.cancel();
+    _cancelBackgroundFillIfActive();
     _clearBufferState();
     _applyLocalStartMode(
       nextId: id,
@@ -1781,6 +1955,37 @@ class MusicRadioController extends ChangeNotifier {
     _recomputeReadiness();
   }
 
+  LyricDraft? _pickPoolLyric(FmStation station, int seed) {
+    if (!station.allowsRandomVocals || _lastCompiledWasPoolVocal) return null;
+    final eligible = _studioController.allLyrics
+        .where(
+          (d) =>
+              d.inRadioPool &&
+              stripLyricStructureTags(d.rawLyrics).trim().isNotEmpty,
+        )
+        .toList(growable: false);
+    if (eligible.isEmpty) return null;
+    final hasLocalInst = EndlessRadioScheduler.stationPool(
+      catalog: _endless.buildUnifiedCatalog(),
+      presetId: station.id,
+      wantVocal: false,
+    ).isNotEmpty;
+    if (!hasLocalInst) return null;
+    var minRank = _recentPoolLyricIds.length;
+    for (final d in eligible) {
+      final rank = _recentPoolLyricIds.indexOf(d.id);
+      if (rank < minRank) minRank = rank;
+    }
+    final tied = eligible
+        .where((d) => _recentPoolLyricIds.indexOf(d.id) == minRank)
+        .toList(growable: false);
+    final chosen = tied[(seed < 0 ? 0 : seed) % tied.length];
+    _recentPoolLyricIds
+      ..remove(chosen.id)
+      ..add(chosen.id);
+    return chosen;
+  }
+
   MusicTrackPlan _compilePlan({
     required String segmentId,
     required int seed,
@@ -1806,8 +2011,20 @@ class MusicRadioController extends ChangeNotifier {
         (_tune.customLyrics ?? '').trim().isEmpty &&
         _tune.activeLyricId == null &&
         _endless.consumeBuildInterludeSuggestion();
+    final canSamplePool =
+        !isProbe &&
+        !isLocked &&
+        !buildInterlude &&
+        queuedDraft == null &&
+        (_tune.customLyrics ?? '').trim().isEmpty &&
+        _tune.activeLyricId == null &&
+        !_tune.rollingContinuation;
+    final sampledPoolDraft =
+        canSamplePool ? _pickPoolLyric(activeStation, seed) : null;
+    if (!isProbe) _lastCompiledWasPoolVocal = sampledPoolDraft != null;
     final pinned = isLocked ? pinnedLyric : null;
-    final chosenDraft = buildInterlude ? null : (queuedDraft ?? pinned);
+    final chosenDraft =
+        buildInterlude ? null : (queuedDraft ?? pinned ?? sampledPoolDraft);
     final rawLyrics =
         buildInterlude ? '' : (chosenDraft?.rawLyrics ?? _tune.effectiveLyrics);
     final activeLyricId =
@@ -1893,6 +2110,7 @@ class MusicRadioController extends ChangeNotifier {
     int? seedOverride,
   }) async {
     if (_disposed || gen != _opGen) return;
+    _cancelBackgroundFillIfActive();
     final prevSegId = _snap.segmentId;
     final seed = _rolling.allocateSeed(preferredSeed: seedOverride);
     final segId = generateSecureStudioId(isProbe ? 'probe_' : 'seg_');
@@ -2015,6 +2233,9 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> _stopInternal(int gen, {required bool clearError}) async {
     _warmup.cancel();
+    _cancelBackgroundFillIfActive();
+    _lastCompiledWasPoolVocal = false;
+    _bgFillFailedTurnId = -1;
     _pendingStartAfterCooldownOpGen = null;
     _endless.resetRunwayState();
     _renderTimingBySeg.clear();

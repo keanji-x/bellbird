@@ -34,6 +34,7 @@ class MusicRadioPrebufferDriver {
     required this._onCriticalLocalFallback,
     required this._onRefillReplayIfCritical,
     this._compilePrebufferPlan,
+    this._onBeforePrebuffer,
   });
 
   final VoicePlatformBridge bridge;
@@ -67,6 +68,7 @@ class MusicRadioPrebufferDriver {
     required bool continueRolling,
   })?
   _compilePrebufferPlan;
+  final void Function()? _onBeforePrebuffer;
 
   bool get allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -312,6 +314,7 @@ class MusicRadioPrebufferDriver {
 
   void triggerPrebuffer(String forSegmentId) {
     if (!allowAutoPrebuffer) return;
+    _onBeforePrebuffer?.call();
     final tune = _currentTune();
     final myOpGen = _currentOpGen();
     final nextSeed = rolling.allocateSeed();
