@@ -2343,6 +2343,8 @@ void main() {
           MusicPlaybackEvent(
             state: MusicPlaybackState.playing,
             segmentId: nextId,
+            handoffTargetSegmentId: nextId,
+            handoffTargetSource: 'cached',
             positionMs: 1500,
             durationMs: 58240,
             seekableMs: 58240,
@@ -2355,9 +2357,10 @@ void main() {
           ),
         );
         await pumpEventQueue();
+        expect(ctrl.segmentId, nextId);
       }
 
-      // With replay streak reset on fresh first-play:
+      // With replay streak reset on fresh first-play across all 10 verified turns:
       // T1(R1), T2(R2), T3(R3 -> fresh J1), T4(J1 first play -> R0!),
       // T5(R1), T6(R2), T7(R3 -> fresh J2), T8(J2 first play -> R0!),
       // T9(R1), T10(R2) -> exactly 2 fresh background jobs across 10 turns (not 8!).
