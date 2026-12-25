@@ -167,6 +167,12 @@ pub struct HexagonCapabilities {
     pub native_w4a16: bool,
     /// Preferred quantized weight bit-width for static HTP subgraphs on this ISA generation.
     pub preferred_weight_bits: u8,
+    /// SoC-level tri-state native HTP FP16 support (`Unknown` when SoC identity is unspecified).
+    pub native_fp16: crate::soc_registry::CapabilitySupport,
+    /// Arch-level offline compilation VTCM safety budget in MB (`0` = QNN EP default).
+    pub compile_vtcm_mb: u8,
+    /// Empirically known per-SoC silicon VTCM size in MB (`0` = unknown).
+    pub physical_vtcm_mb: u8,
 }
 
 /// Read-only NPU capability and explicit runtime authorization policy discovered on startup.
@@ -204,6 +210,9 @@ impl NpuCapability {
                 target_tag: s.target_tag,
                 hexagon_arch: s.arch,
                 native_w4a16: s.native_w4a16,
+                // Simulated arch-only constructor has no concrete SoC identity: stay conservative.
+                native_fp16: crate::soc_registry::CapabilitySupport::Unknown,
+                physical_vtcm_mb: 0,
             },
             None => crate::soc_registry::AccelAuthPolicy::Denied {
                 reason: "unknown_hexagon_arch",
@@ -234,14 +243,28 @@ impl NpuCapability {
         }
     }
 
-    /// Return declarative HTP capabilities for the detected Hexagon generation from `soc_registry.toml`.
+    /// Return effective HTP capabilities, preferring SoC-level facts from `auth_policy` over
+    /// arch-level defaults (unknown silicon stays `CapabilitySupport::Unknown` / `0 MB`).
     pub fn hexagon_capabilities(&self) -> Option<HexagonCapabilities> {
         let arch = self.qualcomm_arch()?;
         let spec = crate::soc_registry::find_hexagon_arch(arch)?;
+        let (native_fp16, physical_vtcm_mb) = match self.auth_policy {
+            crate::soc_registry::AccelAuthPolicy::Authoritative {
+                backend_id: "qnn",
+                hexagon_arch,
+                native_fp16,
+                physical_vtcm_mb,
+                ..
+            } if hexagon_arch == arch => (native_fp16, physical_vtcm_mb),
+            _ => (crate::soc_registry::CapabilitySupport::Unknown, 0),
+        };
         Some(HexagonCapabilities {
             arch: spec.arch,
             native_w4a16: spec.native_w4a16,
             preferred_weight_bits: spec.preferred_weight_bits,
+            native_fp16,
+            compile_vtcm_mb: spec.vtcm_mb,
+            physical_vtcm_mb,
         })
     }
     /// Read-only probe for local NPU hardware, FastRPC accessibility, and HAL authorization policy.
@@ -1364,6 +1387,47 @@ mod tests {
                 .unwrap();
             assert!(cap.native_w4a16);
             assert_eq!(cap.preferred_weight_bits, 4);
+            // Simulated arch-only capability stays conservative without a concrete SoC identity.
+            assert_eq!(cap.native_fp16, crate::soc_registry::CapabilitySupport::Unknown);
+            assert_eq!(cap.physical_vtcm_mb, 0);
         }
+
+        let from_signals = |model: &str, soc_id: &str| {
+            let res = crate::soc_registry::resolve_soc_identity(&crate::soc_registry::SocSignals {
+                soc_manufacturer: Some("Qualcomm"),
+                soc_model: Some(model),
+                soc_id: Some(soc_id),
+                ..Default::default()
+            });
+            let auth_policy = crate::soc_registry::authorize_accel(&res);
+            let arch = match auth_policy {
+                crate::soc_registry::AccelAuthPolicy::Authoritative { hexagon_arch, .. } => {
+                    hexagon_arch
+                }
+                other => panic!("expected authoritative policy for {model}, got {other:?}"),
+            };
+            NpuCapability {
+                vendor: NpuVendor::QualcommHexagon { arch },
+                fast_rpc_accessible: true,
+                auth_policy,
+            }
+            .hexagon_capabilities()
+            .unwrap()
+        };
+
+        let sm8950 = from_signals("SM8950", "735");
+        assert_eq!(sm8950.native_fp16, crate::soc_registry::CapabilitySupport::Supported);
+        assert_eq!(sm8950.compile_vtcm_mb, 8);
+        assert_eq!(sm8950.physical_vtcm_mb, 8);
+
+        let sm8975 = from_signals("SM8975", "707");
+        assert_eq!(sm8975.native_fp16, crate::soc_registry::CapabilitySupport::Supported);
+        assert_eq!(sm8975.compile_vtcm_mb, 8);
+        assert_eq!(sm8975.physical_vtcm_mb, 12);
+
+        let sm8550 = from_signals("SM8550", "519");
+        assert_eq!(sm8550.native_fp16, crate::soc_registry::CapabilitySupport::Supported);
+        assert_eq!(sm8550.compile_vtcm_mb, 0);
+        assert_eq!(sm8550.physical_vtcm_mb, 0);
     }
 }

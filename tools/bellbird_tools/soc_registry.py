@@ -90,6 +90,33 @@ def load_soc_registry(
             )
         seen.add(arch)
 
+    valid_fp16 = {"supported", "unsupported", "unknown"}
+    for entry in socs:
+        soc_id = entry.get("id", "<unknown>")
+        native_fp16 = entry.get("native_fp16", "unknown")
+        if type(native_fp16) is not str or native_fp16 not in valid_fp16:
+            raise error_cls(
+                f"Invalid native_fp16={native_fp16!r} for soc {soc_id!r} "
+                "(expected 'supported', 'unsupported', or 'unknown')"
+            )
+        physical_vtcm_mb = entry.get("physical_vtcm_mb", 0)
+        if type(physical_vtcm_mb) is not int or not (0 <= physical_vtcm_mb <= 64):
+            raise error_cls(
+                f"Invalid physical_vtcm_mb={physical_vtcm_mb!r} for soc {soc_id!r} "
+                "(expected int in 0..=64)"
+            )
+        if entry.get("vendor") != "qualcomm":
+            if physical_vtcm_mb != 0:
+                raise error_cls(
+                    f"Non-Qualcomm soc {soc_id!r} must set physical_vtcm_mb=0, got {physical_vtcm_mb}"
+                )
+            if native_fp16 != "unknown":
+                raise error_cls(
+                    f"Non-Qualcomm soc {soc_id!r} must set native_fp16='unknown', got {native_fp16!r}"
+                )
+        entry["native_fp16"] = native_fp16
+        entry["physical_vtcm_mb"] = physical_vtcm_mb
+
     return data
 
 

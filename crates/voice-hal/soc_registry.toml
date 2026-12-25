@@ -22,6 +22,12 @@
 #     Leave `soc_ids = []` when unverified.
 #   - `qnn_soc_model` is the QNN offline compiler `soc_model` (distinct from sysfs `soc_id`);
 #     set to 0 when not registered for offline compilation.
+#   - `[[hexagon_arch]].vtcm_mb` is the arch-level offline compilation safety budget in MB
+#     (0 lets QNN EP pick its default); keep distinct from per-SoC `physical_vtcm_mb`.
+#   - `[[soc]].native_fp16` is tri-state (`"supported" | "unsupported" | "unknown"`);
+#     never default unknown hardware to `"supported"`.
+#   - `[[soc]].physical_vtcm_mb` is empirically known silicon VTCM size in MB (0 = unknown;
+#     non-Qualcomm entries MUST set 0).
 
 schema_version = 1
 
@@ -76,6 +82,7 @@ target_tag = "qnn:v85"
 default_qnn_soc_model = 113
 native_w4a16 = true
 preferred_weight_bits = 4
+# Arch-level offline compile safety budget: keep 8 MB to stay safe on both SM8950 (8 MB) and SM8975 (12 MB).
 vtcm_mb = 8
 example_socs = "SM8950 (Snapdragon 8 Elite Gen 6)"
 
@@ -93,6 +100,8 @@ qnn_soc_model = 69
 backend = "qnn"
 target_tag = "qnn:v79"
 hexagon_arch = 79
+native_fp16 = "supported"
+physical_vtcm_mb = 8
 status = "verified"
 
 [[soc]]
@@ -109,6 +118,8 @@ qnn_soc_model = 57
 backend = "qnn"
 target_tag = "qnn:v75"
 hexagon_arch = 75
+native_fp16 = "supported"
+physical_vtcm_mb = 0
 status = "verified"
 
 [[soc]]
@@ -122,6 +133,8 @@ qnn_soc_model = 42
 backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
+native_fp16 = "supported"
+physical_vtcm_mb = 0
 status = "verified"
 
 # --- Existing Snapdragon 8-series compatibility list (elevate to verified after real-device run) ---
@@ -137,6 +150,8 @@ qnn_soc_model = 36
 backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
+native_fp16 = "supported"
+physical_vtcm_mb = 0
 status = "compat"
 
 [[soc]]
@@ -150,6 +165,8 @@ qnn_soc_model = 43
 backend = "qnn"
 target_tag = "qnn:v73"
 hexagon_arch = 73
+native_fp16 = "supported"
+physical_vtcm_mb = 0
 status = "compat"
 
 [[soc]]
@@ -162,6 +179,8 @@ qnn_soc_model = 87
 backend = "qnn"
 target_tag = "qnn:v81"
 hexagon_arch = 81
+native_fp16 = "supported"
+physical_vtcm_mb = 8
 status = "compat"
 
 [[soc]]
@@ -175,6 +194,8 @@ qnn_soc_model = 113
 backend = "qnn"
 target_tag = "qnn:v85"
 hexagon_arch = 85
+native_fp16 = "supported"
+physical_vtcm_mb = 8
 status = "compat"
 
 [[soc]]
@@ -188,6 +209,8 @@ qnn_soc_model = 103
 backend = "qnn"
 target_tag = "qnn:v85"
 hexagon_arch = 85
+native_fp16 = "supported"
+physical_vtcm_mb = 12
 status = "compat"
 
 # --- Newly registered Snapdragon 8s / 7-series (detect_only until community verification) ---
@@ -205,6 +228,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v73"
 hexagon_arch = 73
+native_fp16 = "unsupported"
+physical_vtcm_mb = 0
 status = "detect_only"
 
 [[soc]]
@@ -220,6 +245,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v73"
 hexagon_arch = 73
+native_fp16 = "unsupported"
+physical_vtcm_mb = 0
 status = "detect_only"
 
 [[soc]]
@@ -235,6 +262,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v73"
 hexagon_arch = 73
+native_fp16 = "unsupported"
+physical_vtcm_mb = 4
 status = "detect_only"
 
 [[soc]]
@@ -247,6 +276,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
+native_fp16 = "unknown"
+physical_vtcm_mb = 0
 status = "detect_only"
 
 [[soc]]
@@ -259,6 +290,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
+native_fp16 = "unknown"
+physical_vtcm_mb = 0
 status = "detect_only"
 
 [[soc]]
@@ -272,6 +305,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
+native_fp16 = "unknown"
+physical_vtcm_mb = 0
 status = "detect_only"
 
 [[soc]]
@@ -284,6 +319,8 @@ qnn_soc_model = 0
 backend = "qnn"
 target_tag = "qnn:v69"
 hexagon_arch = 69
+native_fp16 = "unknown"
+physical_vtcm_mb = 0
 status = "detect_only"
 
 # --- First MediaTek entry (experimental LiteRT NPU backend; Issue #47) ---
@@ -303,4 +340,6 @@ qnn_soc_model = 0
 backend = "litert"
 target_tag = "litert:npu"
 hexagon_arch = 0
+native_fp16 = "unknown"
+physical_vtcm_mb = 0
 status = "compat"

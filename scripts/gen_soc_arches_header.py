@@ -189,6 +189,8 @@ def _render_kotlin_from_data(data: dict[str, Any]) -> str:
         soc_ids = entry.get("soc_ids")
         target_tag = entry.get("target_tag")
         hexagon_arch = entry.get("hexagon_arch")
+        native_fp16 = entry.get("native_fp16", "unknown")
+        physical_vtcm_mb = entry.get("physical_vtcm_mb", 0)
         status = entry.get("status")
 
         if not isinstance(soc_id, str) or not soc_id:
@@ -205,6 +207,19 @@ def _render_kotlin_from_data(data: dict[str, Any]) -> str:
             raise ValueError(f"Invalid soc.target_tag for {soc_id}: {target_tag!r}")
         if type(hexagon_arch) is not int or hexagon_arch < 0:
             raise ValueError(f"Invalid soc.hexagon_arch for {soc_id}: {hexagon_arch!r}")
+        if type(native_fp16) is not str or native_fp16 not in {"supported", "unsupported", "unknown"}:
+            raise ValueError(f"Invalid soc.native_fp16 for {soc_id}: {native_fp16!r}")
+        if type(physical_vtcm_mb) is not int or not (0 <= physical_vtcm_mb <= 64):
+            raise ValueError(f"Invalid soc.physical_vtcm_mb for {soc_id}: {physical_vtcm_mb!r}")
+        if vendor != "qualcomm":
+            if native_fp16 != "unknown":
+                raise ValueError(
+                    f"Non-Qualcomm soc {soc_id} must set native_fp16='unknown', got {native_fp16!r}"
+                )
+            if physical_vtcm_mb != 0:
+                raise ValueError(
+                    f"Non-Qualcomm soc {soc_id} must set physical_vtcm_mb=0, got {physical_vtcm_mb}"
+                )
         if not isinstance(status, str) or not status:
             raise ValueError(f"Invalid soc.status for {soc_id}: {status!r}")
 
@@ -232,6 +247,8 @@ def _render_kotlin_from_data(data: dict[str, Any]) -> str:
                     f"        marketingName = {_kt_string(marketing_name)},",
                     f"        targetTag = {_kt_string(target_tag)},",
                     f"        hexagonArch = {_kt_string(arch_str)},",
+                    f"        nativeFp16 = {_kt_string(native_fp16)},",
+                    f"        physicalVtcmMb = {physical_vtcm_mb},",
                     f"        supportTier = {_kt_string(status)},",
                     f"        chipQueryParam = {_kt_string(chip_query_param)},",
                     "    ),",
@@ -257,6 +274,8 @@ def _render_kotlin_from_data(data: dict[str, Any]) -> str:
             "    val marketingName: String,",
             "    val targetTag: String,",
             "    val hexagonArch: String,",
+            "    val nativeFp16: String,",
+            "    val physicalVtcmMb: Int,",
             "    val supportTier: String,",
             "    val chipQueryParam: String,",
             ")",

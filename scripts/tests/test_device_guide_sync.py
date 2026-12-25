@@ -127,6 +127,11 @@ def _parse_generated_kotlin_seeds(kt_text: str) -> tuple[list[str], list[dict[st
             assert m, f"Missing string field '{name}' in SocRegistrySeed:\n{body}"
             return _unescape_quoted_literal(m.group(1), '"')
 
+        def int_field(name: str) -> int:
+            m = re.search(rf"\b{name}\s*=\s*(\d+)\b", body)
+            assert m, f"Missing int field '{name}' in SocRegistrySeed:\n{body}"
+            return int(m.group(1))
+
         if re.search(r"\bmodelPrefixes\s*=\s*emptyList\(\)", body):
             model_prefixes: list[str] = []
         else:
@@ -150,6 +155,8 @@ def _parse_generated_kotlin_seeds(kt_text: str) -> tuple[list[str], list[dict[st
                 "marketingName": str_field("marketingName"),
                 "targetTag": str_field("targetTag"),
                 "hexagonArch": str_field("hexagonArch"),
+                "nativeFp16": str_field("nativeFp16"),
+                "physicalVtcmMb": int_field("physicalVtcmMb"),
                 "supportTier": str_field("supportTier"),
                 "chipQueryParam": str_field("chipQueryParam"),
             }
@@ -235,6 +242,8 @@ def test_generated_kotlin_and_dart_semantics_independently_match_toml() -> None:
                 "marketingName": reg["marketing_name"],
                 "targetTag": reg["target_tag"],
                 "hexagonArch": arch_str,
+                "nativeFp16": reg.get("native_fp16", "unknown"),
+                "physicalVtcmMb": reg.get("physical_vtcm_mb", 0),
                 "supportTier": status,
                 "chipQueryParam": chip_query_param,
             }
@@ -343,7 +352,93 @@ def test_sm8650_verified_and_v73_no_fp16_detect_only_invariants() -> None:
     assert socs["sm7675"]["soc_ids"] == [632]
     assert socs["sm7675"]["qnn_soc_model"] == 0
     assert socs["sm7675"]["status"] == "detect_only"
+    assert socs["sm8550"]["native_fp16"] == "supported"
+    assert socs["sm8550"]["physical_vtcm_mb"] == 0
+    assert socs["sm7675"]["native_fp16"] == "unsupported"
+    assert socs["sm7675"]["physical_vtcm_mb"] == 4
+    assert socs["sm8950"]["physical_vtcm_mb"] == 8
+    assert socs["sm8975"]["physical_vtcm_mb"] == 12
+    assert arches[85]["vtcm_mb"] == 8
+    assert socs["mt6991"]["native_fp16"] == "unknown"
+    assert socs["mt6991"]["physical_vtcm_mb"] == 0
     for soc_id in ("sm8635", "sm8735"):
         assert socs[soc_id]["soc_ids"] == []
         assert socs[soc_id]["qnn_soc_model"] == 0
+        assert socs[soc_id]["native_fp16"] == "unsupported"
+        assert socs[soc_id]["physical_vtcm_mb"] == 0
         assert socs[soc_id]["status"] == "detect_only"
+
+
+def test_load_soc_registry_rejects_invalid_fp16_and_non_qcom_vtcm(tmp_path: Path) -> None:
+    import sys
+
+    import pytest
+
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from bellbird_tools.soc_registry import load_soc_registry
+
+    base = SOC_REGISTRY_PATH.read_text(encoding="utf-8")
+    bad_fp16 = tmp_path / "bad_fp16.toml"
+    bad_fp16.write_text(
+        base.replace('native_fp16 = "supported"', 'native_fp16 = "maybe"', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="native_fp16"):
+        load_soc_registry(bad_fp16)
+
+    bad_vtcm = tmp_path / "bad_vtcm.toml"
+    bad_vtcm.write_text(
+        base.replace(
+            'native_fp16 = "unknown"\nphysical_vtcm_mb = 0\nstatus = "compat"',
+            'native_fp16 = "unknown"\nphysical_vtcm_mb = 8\nstatus = "compat"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="physical_vtcm_mb"):
+        load_soc_registry(bad_vtcm)
+
+    # Non-Qualcomm entries must keep native_fp16 = "unknown" (reject supported & unsupported).
+    codegen = _load_codegen_module()
+    for bad_val in ("supported", "unsupported"):
+        bad_non_qcom_toml = tmp_path / f"bad_non_qcom_{bad_val}.toml"
+        bad_non_qcom_toml.write_text(
+            base.replace(
+                'id = "mt6991"\nvendor = "mediatek"',
+                'id = "mt9999"\nvendor = "mediatek"',
+                1,
+            ).replace(
+                'native_fp16 = "unknown"\nphysical_vtcm_mb = 0\nstatus = "compat"',
+                f'native_fp16 = "{bad_val}"\nphysical_vtcm_mb = 0\nstatus = "compat"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="native_fp16"):
+            load_soc_registry(bad_non_qcom_toml)
+
+        parsed = tomllib.loads(bad_non_qcom_toml.read_text(encoding="utf-8"))
+        with pytest.raises(ValueError, match="native_fp16"):
+            codegen._render_kotlin_from_data(parsed)
+
+    # Direct _render_kotlin_from_data check for non-Qualcomm non-zero physical_vtcm_mb.
+    parsed_vtcm = tomllib.loads(bad_vtcm.read_text(encoding="utf-8"))
+    with pytest.raises(ValueError, match="physical_vtcm_mb"):
+        codegen._render_kotlin_from_data(parsed_vtcm)
+
+    # Omitted native_fp16 / physical_vtcm_mb must normalize to "unknown" / 0 in returned dicts.
+    omitted_toml = tmp_path / "omitted_caps.toml"
+    omitted_toml.write_text(
+        base.replace(
+            'native_fp16 = "unknown"\nphysical_vtcm_mb = 0\nstatus = "compat"',
+            'status = "compat"',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    normalized = load_soc_registry(omitted_toml)
+    mt_entry = next(e for e in normalized["soc"] if e["id"] == "mt6991")
+    assert mt_entry["native_fp16"] == "unknown"
+    assert mt_entry["physical_vtcm_mb"] == 0
