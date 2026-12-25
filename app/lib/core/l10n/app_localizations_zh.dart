@@ -1732,9 +1732,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioTuningWriteSongAction => '尝试写一首歌';
 
   @override
-  String get radioTuningSkipAction => '跳过';
-
-  @override
   String get radioThermalCooldownBlocked => '机身偏热 · 等待降温';
 
   @override

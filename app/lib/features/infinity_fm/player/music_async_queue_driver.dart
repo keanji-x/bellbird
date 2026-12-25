@@ -7,6 +7,7 @@ import 'music_continuation_state.dart';
 import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
 import 'music_radio_policy.dart';
+import 'multi_window_generation_progress_tracker.dart';
 
 /// Pure decoupled async disk-queue producer for Infinity FM.
 ///
@@ -87,6 +88,8 @@ class MusicAsyncQueueDriver {
   final void Function(String segmentId, int actualProducedMs)? _onJobCompleted;
 
   final Set<String> _unplayedFreshIds = <String>{};
+  final MultiWindowGenerationProgressTracker _progressTracker =
+      MultiWindowGenerationProgressTracker();
   String? _activeJobId;
   String? _activeSegmentId;
   String? _activePresetId;
@@ -137,6 +140,7 @@ class MusicAsyncQueueDriver {
   }
   String? get activeJobId => _activeJobId;
   String? get activeSegmentId => _activeSegmentId;
+  String? get committingSegmentId => _committingSegmentId;
   String? get activePresetId => _activePresetId;
   bool get waitingThermalRecovery => _waitingThermalRecovery;
   bool get npuSleeping => _npuSleeping;
@@ -144,6 +148,7 @@ class MusicAsyncQueueDriver {
   MusicGenStage get stage => _stage;
   int get stageCurrent => _stageCurrent;
   int get stageTotal => _stageTotal;
+  double get progress => _progressTracker.value;
   bool get allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
 
@@ -228,6 +233,12 @@ class MusicAsyncQueueDriver {
     _stage = MusicGenStage.encodingText;
     _stageCurrent = 0;
     _stageTotal = 0;
+    _progressTracker.update(
+      taskKey: '${plan.stationId}:$segId',
+      stage: MusicGenStage.encodingText,
+      current: 0,
+      total: 0,
+    );
     _onJobStarted?.call(segId, (plan.durationSecs * 1000).round());
     _onReadinessChanged();
     _onNotify();
@@ -284,6 +295,12 @@ class MusicAsyncQueueDriver {
     switch (event.productionJobState) {
       case 'warming':
         _stage = MusicGenStage.encodingText;
+        _progressTracker.update(
+          taskKey: '$presetId:$segId',
+          stage: MusicGenStage.encodingText,
+          current: 0,
+          total: 0,
+        );
         _onNotify();
       case 'generating':
         if (event.stage != MusicGenStage.none &&
@@ -291,6 +308,12 @@ class MusicAsyncQueueDriver {
           _stage = event.stage;
           _stageCurrent = event.stageCurrent;
           _stageTotal = event.stageTotal;
+          _progressTracker.update(
+            taskKey: '$presetId:$segId',
+            stage: event.stage,
+            current: event.stageCurrent,
+            total: event.stageTotal,
+          );
         }
         _onNotify();
       case 'cached':
@@ -302,6 +325,12 @@ class MusicAsyncQueueDriver {
         _onJobCompleted?.call(segId, event.productionProducedMs);
         _committingSegmentId = segId;
         _clearActiveJob();
+        _progressTracker.update(
+          taskKey: '$presetId:$segId',
+          stage: MusicGenStage.done,
+          current: 1,
+          total: 1,
+        );
         _errorRetries = 0;
         _onReadinessChanged();
         _onNotify();
@@ -316,7 +345,10 @@ class MusicAsyncQueueDriver {
                 presetId != _currentTune().presetId) {
               return;
             }
-            if (_committingSegmentId == segId) _committingSegmentId = null;
+            if (_committingSegmentId == segId) {
+              _committingSegmentId = null;
+              if (_activeJobId == null) _progressTracker.reset();
+            }
             // Re-verify lyric eligibility AFTER await so revocations/deletions
             // occurring during history reload never stage or play stale audio.
             final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
@@ -354,7 +386,10 @@ class MusicAsyncQueueDriver {
             _onReadinessChanged();
             _onNotify();
           } finally {
-            if (_committingSegmentId == segId) _committingSegmentId = null;
+            if (_committingSegmentId == segId) {
+              _committingSegmentId = null;
+              if (_activeJobId == null) _progressTracker.reset();
+            }
           }
         }());
       case 'failed' || 'error':
@@ -462,5 +497,8 @@ class MusicAsyncQueueDriver {
     _stage = MusicGenStage.none;
     _stageCurrent = 0;
     _stageTotal = 0;
+    if (_committingSegmentId == null) {
+      _progressTracker.reset();
+    }
   }
 }

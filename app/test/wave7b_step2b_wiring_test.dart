@@ -159,7 +159,7 @@ void main() {
         expect(bridge.musicStartCalls, isEmpty);
 
         // Loading the station dismisses onboarding, calls selectStation(startImmediately: true),
-        // and enters 4-act choreography with isFirstTimeTuning == true.
+        // and enters balanced choreography with slim progress bar and no skip link.
         await tester.tap(find.byKey(const Key('fm_onboarding_load_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 200));
@@ -189,7 +189,11 @@ void main() {
         final choreo = tester.widget<BraunRadioTuneChoreography>(
           find.byType(BraunRadioTuneChoreography),
         );
-        expect(choreo.isFirstTime, isTrue);
+        expect(choreo.generationProgress, isNotNull);
+        expect(
+          find.byKey(const Key('radio_tuning_progress_bar')),
+          findsOneWidget,
+        );
         expect(
           find.byKey(const Key('radio_tuning_write_song_btn')),
           findsOneWidget,

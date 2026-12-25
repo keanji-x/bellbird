@@ -673,10 +673,9 @@ void main() {
     });
 
     testWidgets(
-      'enforces strict 70ms throttle on every tick, stays pinned at full matrix past 4.8s, stops on active=false, and respects disableAnimations',
+      'enforces strict 70ms throttle on every tick, stays pinned at full matrix past 12s, stops on active=false, and respects disableAnimations',
       (tester) async {
         var writeTapped = 0;
-        var skipTapped = 0;
 
         await tester.pumpWidget(
           _app(
@@ -688,8 +687,6 @@ void main() {
                 targetFrequencyMhz: 91.8,
                 active: true,
                 onWriteSong: () => writeTapped++,
-                isFirstTime: false,
-                onSkip: () => skipTapped++,
               ),
             ),
           ),
@@ -707,7 +704,7 @@ void main() {
           find.byKey(const Key('radio_tuning_write_song_btn')),
           findsOneWidget,
         );
-        expect(find.byKey(const Key('radio_tuning_skip_btn')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
 
         // P1-3 + R2 P2-1: Strict >= 70000us throttle with zero ms rounding or bypasses.
         final baselineCount = state.repaintCount;
@@ -720,20 +717,19 @@ void main() {
         // Delta is exactly 70000us: MUST repaint!
         expect(state.repaintCount, equals(baselineCount + 2));
 
-        // P1-3: Past 4.8s, introProgress stays pinned at 1.0 (never jumps back to Act I/IIb)
-        // while breathePhase glides smoothly.
-        state.handleTickForTest(const Duration(milliseconds: 5200));
+        // Balanced 18s cycle: at 9.0s mid-Act IIb, past 18s pinned at 1.0 forever.
+        state.handleTickForTest(const Duration(milliseconds: 9000));
+        expect(state.currentProgress, closeTo(0.5, 0.01));
+        state.handleTickForTest(const Duration(milliseconds: 18400));
         expect(state.currentProgress, equals(1.0));
         final phase1 = state.currentBreathePhase;
-        state.handleTickForTest(const Duration(milliseconds: 6000));
+        state.handleTickForTest(const Duration(milliseconds: 19200));
         expect(state.currentProgress, equals(1.0));
         final phase2 = state.currentBreathePhase;
         expect(phase2, isNot(equals(phase1)));
 
         await tester.tap(find.byKey(const Key('radio_tuning_write_song_btn')));
-        await tester.tap(find.byKey(const Key('radio_tuning_skip_btn')));
         expect(writeTapped, 1);
-        expect(skipTapped, 1);
 
         // Flip active -> false (playback starts): ticker MUST stop immediately (0 fps).
         await tester.pumpWidget(
@@ -745,9 +741,7 @@ void main() {
                 fromFrequencyMhz: 88.4,
                 targetFrequencyMhz: 91.8,
                 active: false,
-                isFirstTime: true,
                 onWriteSong: () {},
-                onSkip: () {},
               ),
             ),
           ),
@@ -781,7 +775,7 @@ void main() {
 
   group('6. InfinityFmCanvas Step 2B Seams', () {
     testWidgets(
-      'cold generating renders pure BraunRadioTuneChoreography without crystal bar or verbose stage text, then swaps to 0fps hero on play',
+      'cold generating renders BraunRadioTuneChoreography with slim progress strip and no crystal bar, then swaps to 0fps hero on play',
       (tester) async {
         final station = FmStation.byId('rainy_jazz');
         await tester.pumpWidget(
@@ -797,24 +791,34 @@ void main() {
                   stage: MusicGenStage.renderingFlow,
                   stageCurrent: 58,
                   stageTotal: 100,
+                  generationProgress: 0.117,
                   positionMs: 0,
                 ),
                 previousFrequencyMhz: 88.4,
                 onOpenTune: () {},
                 onFavorite: () {},
                 onWriteSong: () {},
-                isFirstTimeTuning: true,
               ),
             ),
           ),
         );
-        // P2-5: cold-tuning hides crystal progress bar & verbose stage percentages.
+        // Wave 8D: cold-tuning hides crystal progress bar & skip button, shows slim monotonic strip.
         expect(find.byType(BraunRadioTuneChoreography), findsOneWidget);
         expect(
           find.byKey(const Key('radio_tuning_write_song_btn')),
           findsOneWidget,
         );
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
+        expect(
+          find.byKey(const Key('radio_tuning_progress_bar')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('radio_tuning_progress_pct')),
+          findsOneWidget,
+        );
+        // Weighted progress: 0.03 + 0.15 * 0.58 = 0.117 -> 12%.
+        expect(find.text('12%'), findsOneWidget);
         expect(find.byType(BraunCrystalProgressBar), findsNothing);
         expect(find.byKey(const Key('music_stage_stepper')), findsNothing);
         expect(find.textContaining('58%'), findsNothing);

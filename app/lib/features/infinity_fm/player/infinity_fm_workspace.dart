@@ -21,8 +21,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     this.onSharePoster,
     this.onWriteSong,
     this.previousFrequencyMhz,
-    this.isFirstTimeTuning = false,
-    this.onSkipTuningPrompt,
     this.pinnedLyricTitle,
     this.pinnedTakeIndex,
     this.onUnpinLyric,
@@ -40,8 +38,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final VoidCallback? onSharePoster;
   final VoidCallback? onWriteSong;
   final double? previousFrequencyMhz;
-  final bool isFirstTimeTuning;
-  final VoidCallback? onSkipTuningPrompt;
   final String? pinnedLyricTitle;
   final int? pinnedTakeIndex;
   final VoidCallback? onUnpinLyric;
@@ -100,13 +96,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
                 controller.unlockLyricToRadio(startImmediately: false),
               )
             : null);
-    final resolvedOnSkipTuning = isFirstTimeTuning
-        ? null
-        : (onSkipTuningPrompt ??
-              _resolveOnSkipTuningPrompt(
-                controller,
-                isFirstTimeTuning: false,
-              ));
     final resolvedThermalBlocked =
         thermalCooldownBlocked ?? viewState.pausedWaitingCooldown;
     final resolvedOnSwitchToCached =
@@ -131,8 +120,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
           : null,
       previousFrequencyMhz: resolvedPrevFreq,
       onWriteSong: controlsEnabled ? onWriteSong : null,
-      isFirstTimeTuning: isFirstTimeTuning,
-      onSkipTuningPrompt: controlsEnabled ? resolvedOnSkipTuning : null,
       pinnedLyricTitle: resolvedPinnedTitle,
       pinnedTakeIndex: resolvedPinnedTakeIndex,
       onUnpinLyric: controlsEnabled ? resolvedOnUnpin : null,
@@ -187,18 +174,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     );
     if (takes.length <= 1) return null;
     return activeTake.takeIndex;
-  }
-
-  static VoidCallback? _resolveOnSkipTuningPrompt(
-    MusicRadioController controller, {
-    required bool isFirstTimeTuning,
-  }) {
-    if (isFirstTimeTuning) return null;
-    final prevId = controller.previousStationId?.trim() ?? '';
-    if (prevId.isEmpty || prevId == controller.station.id) return null;
-    final exists = controller.stations.any((st) => st.id == prevId);
-    if (!exists) return null;
-    return () => unawaited(controller.returnToPreviousStation());
   }
 
   @override

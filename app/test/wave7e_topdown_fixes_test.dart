@@ -153,7 +153,7 @@ void main() {
     );
 
     testWidgets(
-      'F02: First-time cold tuning flag clears when user manually stops back to idle so next cold tune shows Skip link',
+      'F02: First-time cold tuning can stop back to idle and start next cold tune with slim progress bar and no Skip link',
       (tester) async {
         final bridge = _DelayedActivationBridge(engineStatus: _musicReady());
         final lang = AppLanguageController(AppLanguage.zh);
@@ -163,7 +163,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Start first-time cold tuning from onboarding -> Skip hidden.
+        // Start first-time cold tuning from onboarding -> Skip hidden, progress strip shown.
         expect(
           find.byKey(const Key('fm_onboarding_page')),
           findsOneWidget,
@@ -173,6 +173,10 @@ void main() {
         await tester.pump(const Duration(milliseconds: 20));
         expect(bridge.musicStartCalls.length, 1);
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
+        expect(
+          find.byKey(const Key('radio_tuning_progress_bar')),
+          findsOneWidget,
+        );
 
         // Manually stop back to idle before first audio arrives.
         await tester.tap(find.byKey(const Key('music_play_btn')));
@@ -180,7 +184,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 20));
 
         // Now trigger a daily cold switch via Tune sheet to another station ->
-        // first-time flag must be cleared so Skip link is shown.
+        // Skip remains removed and slim progress strip is active.
         await tester.tap(find.byKey(const Key('music_tune_btn')));
         await tester.pumpAndSettle();
         final ruler = tester.widget<BraunStationWheel>(
@@ -193,7 +197,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 20));
 
         expect(bridge.musicStartCalls.length, 2);
-        expect(find.byKey(const Key('radio_tuning_skip_btn')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
+        expect(
+          find.byKey(const Key('radio_tuning_progress_bar')),
+          findsOneWidget,
+        );
       },
     );
 
@@ -1471,7 +1479,7 @@ void main() {
     );
 
     testWidgets(
-      'P2-6: Switching generating -> generating (new segmentId without idle) clears first-time tuning flag and shows Skip link',
+      'P2-6: Switching generating -> generating (new segmentId without idle) resets cold tuning progress cleanly with no Skip link',
       (tester) async {
         final bridge = _DelayedActivationBridge(engineStatus: _musicReady());
         final lang = AppLanguageController(AppLanguage.zh);
@@ -1500,7 +1508,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 350));
 
         expect(bridge.musicStartCalls.length, 2);
-        expect(find.byKey(const Key('radio_tuning_skip_btn')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
+        expect(
+          find.byKey(const Key('radio_tuning_progress_bar')),
+          findsOneWidget,
+        );
       },
     );
 

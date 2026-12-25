@@ -37,7 +37,10 @@ class InfinityFmViewState {
     this.stage = MusicGenStage.none,
     this.stageCurrent = 0,
     this.stageTotal = 0,
+    this.generationProgress = 0.0,
+    this.prebufferProgress = 0.0,
     this.waitingForLatePrebuffer = false,
+    this.isWaitingBackgroundPrebuffer = false,
     this.isPromotedBuffering = false,
     this.prebufferStage = MusicGenStage.none,
     this.prebufferStageCurrent = 0,
@@ -174,7 +177,10 @@ class InfinityFmViewState {
       stage: controller.stage,
       stageCurrent: controller.stageCurrent,
       stageTotal: controller.stageTotal,
+      generationProgress: controller.generationProgress,
+      prebufferProgress: controller.prebufferProgress,
       waitingForLatePrebuffer: controller.waitingForLatePrebuffer,
+      isWaitingBackgroundPrebuffer: controller.isWaitingBackgroundPrebuffer,
       isPromotedBuffering: controller.isPromotedBuffering,
       prebufferStage: controller.prebufferStage,
       prebufferStageCurrent: controller.prebufferStageCurrent,
@@ -223,7 +229,10 @@ class InfinityFmViewState {
   final MusicGenStage stage;
   final int stageCurrent;
   final int stageTotal;
+  final double generationProgress;
+  final double prebufferProgress;
   final bool waitingForLatePrebuffer;
+  final bool isWaitingBackgroundPrebuffer;
   final bool isPromotedBuffering;
   final MusicGenStage prebufferStage;
   final int prebufferStageCurrent;
