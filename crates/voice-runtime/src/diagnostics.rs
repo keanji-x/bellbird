@@ -216,8 +216,7 @@ fn is_forbidden_pii_key(key: &str) -> bool {
 }
 
 #[inline]
-fn is_hex_mac_like(raw: &str) -> bool {
-    let b = raw.as_bytes();
+fn is_hex_mac_window(b: &[u8]) -> bool {
     if b.len() != 17 || (b[2] != b'-' && b[2] != b':') {
         return false;
     }
@@ -228,14 +227,31 @@ fn is_hex_mac_like(raw: &str) -> bool {
 }
 
 #[inline]
+fn is_dotted_mac_window(b: &[u8]) -> bool {
+    b.len() == 14
+        && b[4] == b'.'
+        && b[9] == b'.'
+        && b.iter()
+            .enumerate()
+            .all(|(i, &c)| if i == 4 || i == 9 { c == b'.' } else { c.is_ascii_hexdigit() })
+}
+
+#[inline]
+fn is_hex_mac_like(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    b.windows(17).any(is_hex_mac_window) || b.windows(14).any(is_dotted_mac_window)
+}
+
+#[inline]
 fn has_blocked_file_ext(raw: &str) -> bool {
-    let Some((_, ext)) = raw.rsplit_once('.') else { return false };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "mp4" | "txt" | "md" | "pdf"
-            | "doc" | "docx" | "json" | "log" | "csv" | "zip" | "apk" | "jpg" | "png"
-            | "onnx" | "qtts" | "so"
-    )
+    raw.split('.').skip(1).any(|seg| {
+        matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "mp4" | "txt" | "md" | "pdf"
+                | "doc" | "docx" | "json" | "log" | "csv" | "zip" | "apk" | "jpg" | "png"
+                | "onnx" | "qtts" | "so"
+        )
+    })
 }
 
 #[inline]
@@ -262,9 +278,11 @@ fn is_valid_number(raw: &str) -> bool {
 fn is_valid_target(raw: &str) -> bool {
     let Some((lhs, rhs)) = raw.split_once(':') else { return false };
     !lhs.is_empty()
+        && lhs.len() < 24
         && !rhs.is_empty()
-        && raw.len() <= MAX_VAL_BYTES
+        && raw.len() < MAX_VAL_BYTES
         && !is_hex_mac_like(raw)
+        && !rhs.contains("..")
         && lhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
         && rhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
 }
@@ -454,6 +472,7 @@ fn sanitize_sg(raw: &str) -> &str {
         return raw;
     }
     if raw.len() > MAX_VAL_BYTES
+        && !is_hex_mac_like(raw)
         && !raw.starts_with('.')
         && !raw.contains("..")
         && !has_blocked_file_ext(raw)
@@ -467,6 +486,15 @@ fn sanitize_sg(raw: &str) -> &str {
         }
     }
     "unknown"
+}
+
+fn sanitize_label_or_unknown(raw: &str) -> &str {
+    let ok = !raw.is_empty()
+        && raw.len() <= MAX_VAL_BYTES
+        && !is_hex_mac_like(raw)
+        && !has_blocked_file_ext(raw)
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if ok { raw } else { "unknown" }
 }
 
 /// Emit a strictly Zero-PII structured accelerator fault event (never leaks raw text or paths).
@@ -503,8 +531,8 @@ pub fn emit_accel_fault(
 
 /// Emit a strictly Zero-PII structured PCM anomaly event (e.g. non-finite output guard).
 pub fn emit_pcm_anomaly(model: &str, reason: &str, fault: crate::observation::FaultKind) {
-    let model_safe = sanitize_label(model);
-    let reason_safe = sanitize_label(reason);
+    let model_safe = sanitize_label_or_unknown(model);
+    let reason_safe = sanitize_label_or_unknown(reason);
     let kind_str = fault.as_str();
     let fault_u8 = fault as u8;
     emit_kv(|| {
@@ -550,10 +578,14 @@ impl Drop for SpanGuard {
 }
 
 #[cfg(test)]
+pub(crate) fn test_capture_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct CaptureGuard;
     impl CaptureGuard {
@@ -620,7 +652,7 @@ mod tests {
 
     #[test]
     fn capture_ring_32kib_head_tail_retention_and_truncation_marker() {
-        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = test_capture_lock();
         let _guard = CaptureGuard::start();
         assert_eq!(MAX_CAPTURE_BYTES, 32 * 1024);
 
@@ -648,7 +680,7 @@ mod tests {
 
     #[test]
     fn capture_ring_generation_isolation_and_legacy_log_barrier() {
-        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = test_capture_lock();
         let _guard = CaptureGuard::start();
         let stale_gen = CAPTURE_GEN.load(Ordering::Acquire);
         set_capture_active(false);
@@ -674,42 +706,39 @@ mod tests {
     #[test]
     fn emit_accel_fault_and_pcm_anomaly_are_structured_and_zero_pii() {
         use crate::observation::{Fault, FaultKind};
-        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = test_capture_lock();
         let _guard = CaptureGuard::start();
 
         emit_accel_fault("run", "qnn:v73", "voxcpm2.base_lm", &Fault::default());
         assert!(drain_capture_lines().is_empty());
 
-        let ssr = Fault {
-            kind: FaultKind::NpuSsr,
-            op: None,
-            rc_abs: 4,
-            vendor_code: 1007,
-        };
+        let ssr = Fault { kind: FaultKind::NpuSsr, op: None, rc_abs: 4, vendor_code: 1007 };
+        let rt = Fault { kind: FaultKind::PluginRuntime, op: None, rc_abs: 4, vendor_code: 8003 };
         emit_accel_fault("run", "qnn:v73", "voxcpm2.base_lm", &ssr);
-        emit_accel_fault(
-            "invalid_op",
-            "aa:bb:cc:dd:ee:ff",
-            "/data/local/tmp/evil.so",
-            &Fault {
-                kind: FaultKind::PluginRuntime,
-                op: None,
-                rc_abs: 4,
-                vendor_code: 8003,
-            },
-        );
+        emit_accel_fault("invalid_op", "qnn:aa-bb-cc-dd-ee-ff", "/data/local/tmp/evil.so", &rt);
         emit_accel_fault("open", "qnn:v79", &"a".repeat(40), &ssr);
-        emit_accel_fault("open", "qnn:v79", &format!("{}.so_more", "a".repeat(29)), &ssr);
+        emit_accel_fault("open", "qnn:v79", "aabb.ccdd.eeff", &ssr);
+        emit_accel_fault("open", "qnn:v79", "clip.wav.bak", &ssr);
         emit_pcm_anomaly("ming", "non_finite", FaultKind::NonFinite);
+        emit_pcm_anomaly("ming", "x-aa-bb-cc-dd-ee-ff", FaultKind::NonFinite);
 
         let lines = drain_capture_lines();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 7);
         assert!(lines.iter().all(|l| validate_kv_line(l)));
-        assert!(lines[0].contains("ev=accel_err") && lines[0].ends_with("op=run target=qnn:v73 sg=voxcpm2.base_lm kind=npu_ssr fault=8 rc=4 vendor=1007"));
+        assert!(lines[0].ends_with("op=run target=qnn:v73 sg=voxcpm2.base_lm kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[1].ends_with("op=other target=unknown sg=unknown kind=plugin_runtime fault=1 rc=4 vendor=8003"));
-        assert!(!lines[1].contains("evil") && !lines[1].contains("data") && !lines[1].contains("aa:bb"));
         assert!(lines[2].ends_with(&format!("op=open target=qnn:v79 sg={} kind=npu_ssr fault=8 rc=4 vendor=1007", "a".repeat(32))));
         assert!(lines[3].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
-        assert!(lines[4].starts_with("ev=pcm_anomaly t_ms=") && lines[4].ends_with("model=ming reason=non_finite kind=non_finite fault=5"));
+        assert!(lines[4].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
+        assert!(lines[5].ends_with("model=ming reason=non_finite kind=non_finite fault=5"));
+        assert!(lines[6].ends_with("model=ming reason=unknown kind=non_finite fault=5"));
+        for bad in [
+            "ev=accel_err sg=aabb.ccdd.eeff",
+            "ev=accel_err sg=clip.wav.bak",
+            "ev=accel_err target=qnn:aa-bb-cc-dd-ee-ff",
+            "ev=pcm_anomaly reason=x-aa-bb-cc-dd-ee-ff",
+        ] {
+            assert!(!validate_kv_line(bad), "expected reject for {bad:?}");
+        }
     }
 }

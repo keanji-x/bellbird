@@ -724,7 +724,7 @@ impl VoicePipeline for MingPipeline {
                                 let frames = piece_stats.frames;
                                 diagnostics::emit_kv(|| {
                                     format!(
-                                        "ev=fallback t_ms={} stage=ming_anomaly kind={anomaly} fault={fault} piece={piece_idx} frames={frames} peak_abs={peak:.4} rms_dbfs={rms:.1} hard_jumps={jumps} lm_cpu=1",
+                                        "ev=fallback t_ms={} stage=ming_anomaly kind={anomaly} fault={fault} rc=0 vendor=0 piece={piece_idx} frames={frames} peak_abs={peak:.4} rms_dbfs={rms:.1} hard_jumps={jumps} lm_cpu=1",
                                         diagnostics::mono_ms(),
                                     )
                                 });

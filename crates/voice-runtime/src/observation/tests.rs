@@ -133,6 +133,27 @@ fn fault_kind_as_str_and_qnn_error_handle_parsing() {
         Fault::from_error_message(None, "QNN error handle: 9999999").vendor_code,
         0
     );
+    assert_eq!(
+        Fault::from_error_message(None, "QNN error handle: 1007X").vendor_code,
+        0
+    );
+    let forged_rc = "rc=-1 error_code=1007";
+    assert_eq!(
+        Fault::from_open_error_message(
+            forged_rc,
+            &format!("voice_accel_open_v3({forged_rc}) failed (rc=-4): QNN error handle: 8003"),
+        ),
+        Fault {
+            kind: FaultKind::OpenFailed,
+            op: None,
+            rc_abs: 4,
+            vendor_code: 8003,
+        }
+    );
+    assert_eq!(
+        Fault::from_open_error_message("poisoned", "voice_accel_open_v3(poisoned) failed (rc=-4): err").kind,
+        FaultKind::OpenFailed
+    );
 }
 
 #[test]

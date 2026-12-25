@@ -65,6 +65,9 @@ fn parse_bounded_digits(s: &str, max_digits: usize, max_val: u32) -> Option<u32>
     if len == 0 {
         return None;
     }
+    if len < bytes.len() && (bytes[len].is_ascii_alphanumeric() || bytes[len] == b'_') {
+        return None;
+    }
     let val: u32 = s[..len].parse().ok()?;
     (val > 0 && val <= max_val).then_some(val)
 }
@@ -128,6 +131,24 @@ impl Fault {
             rc_abs,
             vendor_code,
         }
+    }
+
+    /// Classify an `open_with_perf` error after stripping the untrusted `subgraph_id`
+    /// from the `voice_accel_open_v3(<id>)` prefix so it cannot spoof kind, `rc`, or `vendor`.
+    pub fn from_open_error_message(subgraph_id: &str, msg: &str) -> Self {
+        let stripped;
+        let text = if !subgraph_id.is_empty() {
+            let prefix = format!("voice_accel_open_v3({subgraph_id})");
+            if let Some(rest) = msg.strip_prefix(&prefix) {
+                stripped = format!("voice_accel_open_v3(){rest}");
+                stripped.as_str()
+            } else {
+                msg
+            }
+        } else {
+            msg
+        };
+        Self::from_error_message(None, text)
     }
 
     pub fn from_tts_error(op: Option<Op>, err: &voice_contract::TtsError) -> Self {
