@@ -183,7 +183,7 @@ void main() {
         // first-time flag must be cleared so Skip link is shown.
         await tester.tap(find.byKey(const Key('music_tune_btn')));
         await tester.pumpAndSettle();
-        final ruler = tester.widget<BraunFmRuler>(
+        final ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         ruler.onSelectStation!(FmStation.byId('rainy_jazz'));
@@ -1218,7 +1218,7 @@ void main() {
         bridge.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
         await tester.tap(find.byKey(const Key('open_tune_p13')));
         await tester.pumpAndSettle();
-        final ruler = tester.widget<BraunFmRuler>(
+        final ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         ruler.onSelectStation!(FmStation.byId('rainy_jazz'));
@@ -1490,7 +1490,7 @@ void main() {
         await tester.tap(find.byKey(const Key('music_tune_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
-        final ruler = tester.widget<BraunFmRuler>(
+        final ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         ruler.onSelectStation!(FmStation.byId('city_pop'));

@@ -303,7 +303,7 @@ void main() {
         final stopsBefore = bridge.musicStopCount;
         await tester.tap(find.byKey(const Key('open_tune_atomic')));
         await tester.pumpAndSettle();
-        final ruler = tester.widget<BraunFmRuler>(
+        final ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         ruler.onSelectStation!(FmStation.byId('city_pop'));

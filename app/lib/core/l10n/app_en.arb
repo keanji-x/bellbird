@@ -542,26 +542,21 @@
   "radioTuneBpmLabel": "Tempo (BPM)",
   "radioComposerTitle": "Composer",
   "radioComposerGenerate": "Apply & Play",
+  "radioComposerCreativeSection": "Creative",
+  "radioComposerPlaybackSection": "Quality",
+  "radioStationCreateShort": "New",
+  "radioBpmShortLabel": "Tempo",
+  "radioBpmResetShort": "Reset",
+  "radioComposerLyricsLabel": "Lyrics",
+  "radioLyricWriteOneShort": "Write one",
   "radioFmFrequencyLabel": "Frequency",
   "radioBpmAutoTag": "Auto",
-  "radioBpmAutoChannel": "Auto · Channel default",
   "radioBpmResetDefault": "Reset default",
-  "radioPlayModeRadio": "Radio flow",
-  "radioPlayModeRolling": "∞ Endless track",
   "radioQualityI": "I Fast",
   "radioQualityII": "II Balanced",
   "radioQualityIII": "III Studio",
   "radioProbeAction": "Probe",
   "radioWriteLyricsEntry": "Write lyrics",
-  "radioCurrentInstrumental": "Instrumental · Tap for fullscreen lyric page",
-  "radioCurrentLyricEntry": "Lyrics: “{title}”",
-  "@radioCurrentLyricEntry": {
-    "placeholders": {
-      "title": {
-        "type": "String"
-      }
-    }
-  },
   "radioStationCreateTitle": "New Station",
   "radioStationEditTitle": "Edit Station",
   "radioStationCommitAction": "Save",

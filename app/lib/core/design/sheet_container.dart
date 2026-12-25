@@ -28,6 +28,7 @@ class BraunSheetScaffold extends StatelessWidget {
     this.secondaryLinkKey,
     this.maxHeightFactor = 0.86,
     this.scrollable = true,
+    this.showDividers = true,
     this.contentPadding = const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
   });
 
@@ -47,6 +48,7 @@ class BraunSheetScaffold extends StatelessWidget {
   final Key? secondaryLinkKey;
   final double maxHeightFactor;
   final bool scrollable;
+  final bool showDividers;
   final EdgeInsetsGeometry contentPadding;
 
   @override
@@ -62,9 +64,9 @@ class BraunSheetScaffold extends StatelessWidget {
       decoration: BoxDecoration(
         color: palette.sheetBackground,
         borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-        border: Border(
-          top: BorderSide(color: palette.hairline, width: 0.8),
-        ),
+        border: showDividers
+            ? Border(top: BorderSide(color: palette.hairline, width: 0.8))
+            : null,
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
@@ -85,11 +87,13 @@ class BraunSheetScaffold extends StatelessWidget {
           const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.fromLTRB(20, 2, 10, 8),
-            decoration: BoxDecoration(
-              border: Border(
-                bottom: BorderSide(color: palette.hairline, width: 0.8),
-              ),
-            ),
+            decoration: showDividers
+                ? BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(color: palette.hairline, width: 0.8),
+                    ),
+                  )
+                : null,
             child: Row(
               children: [
                 Expanded(
@@ -145,11 +149,13 @@ class BraunSheetScaffold extends StatelessWidget {
           if (hasFooter)
             Container(
               padding: EdgeInsets.fromLTRB(20, 12, 20, bottomSafe + 16),
-              decoration: BoxDecoration(
-                border: Border(
-                  top: BorderSide(color: palette.hairline, width: 0.8),
-                ),
-              ),
+              decoration: showDividers
+                  ? BoxDecoration(
+                      border: Border(
+                        top: BorderSide(color: palette.hairline, width: 0.8),
+                      ),
+                    )
+                  : null,
               child: BraunPrimaryButton(
                 palette: palette,
                 label: primaryButtonLabel!,

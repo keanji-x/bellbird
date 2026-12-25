@@ -623,6 +623,7 @@ class BraunDetentBar<T> extends StatelessWidget {
     required this.onChanged,
     this.enabled = true,
     this.height = 40.0,
+    this.borderless = false,
   }) : assert(options.length >= 2);
 
   final MorandiPalette palette;
@@ -631,11 +632,47 @@ class BraunDetentBar<T> extends StatelessWidget {
   final ValueChanged<T>? onChanged;
   final bool enabled;
   final double height;
+  final bool borderless;
 
   @override
   Widget build(BuildContext context) {
     final effectiveHeight = height < 40.0 ? 40.0 : height;
     final interactive = enabled && onChanged != null;
+    if (borderless) {
+      final trackColor = palette.isLight
+          ? palette.ink.withValues(alpha: 0.06)
+          : Colors.white.withValues(alpha: 0.055);
+      return Container(
+        height: effectiveHeight,
+        padding: const EdgeInsets.all(2.5),
+        decoration: BoxDecoration(
+          color: trackColor,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var i = 0; i < options.length; i++)
+              Expanded(
+                child: _DetentSegment<T>(
+                  palette: palette,
+                  option: options[i],
+                  isSelected: options[i].value == selected,
+                  enabled: interactive,
+                  borderless: true,
+                  onTap: interactive
+                      ? () {
+                          if (options[i].value != selected) {
+                            onChanged!(options[i].value);
+                          }
+                        }
+                      : null,
+                ),
+              ),
+          ],
+        ),
+      );
+    }
     final borderColor = interactive
         ? palette.hairline
         : palette.hairline.withValues(alpha: 0.45);
@@ -680,6 +717,7 @@ class _DetentSegment<T> extends StatelessWidget {
     required this.isSelected,
     required this.enabled,
     required this.onTap,
+    this.borderless = false,
   });
 
   final MorandiPalette palette;
@@ -687,12 +725,17 @@ class _DetentSegment<T> extends StatelessWidget {
   final bool isSelected;
   final bool enabled;
   final VoidCallback? onTap;
+  final bool borderless;
 
   @override
   Widget build(BuildContext context) {
-    final activeFill = enabled
-        ? palette.ink.withValues(alpha: 0.13)
-        : palette.ink.withValues(alpha: 0.06);
+    final activeFill = borderless
+        ? (palette.isLight
+              ? Colors.white.withValues(alpha: enabled ? 0.86 : 0.45)
+              : Colors.white.withValues(alpha: enabled ? 0.13 : 0.06))
+        : (enabled
+              ? palette.ink.withValues(alpha: 0.13)
+              : palette.ink.withValues(alpha: 0.06));
     final fg = enabled
         ? (isSelected ? palette.ink : palette.iconMuted)
         : palette.iconMuted.withValues(alpha: 0.52);
@@ -704,8 +747,11 @@ class _DetentSegment<T> extends StatelessWidget {
       child: Material(
         key: option.key,
         color: isSelected ? activeFill : Colors.transparent,
+        borderRadius: borderless ? BorderRadius.circular(8) : null,
+        clipBehavior: borderless ? Clip.antiAlias : Clip.none,
         child: InkWell(
           onTap: onTap,
+          borderRadius: borderless ? BorderRadius.circular(8) : null,
           splashColor: palette.ink.withValues(alpha: 0.08),
           highlightColor: palette.ink.withValues(alpha: 0.05),
           child: Center(

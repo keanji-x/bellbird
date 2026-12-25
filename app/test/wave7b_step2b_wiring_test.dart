@@ -323,13 +323,13 @@ void main() {
         await tester.pumpAndSettle();
 
         // Initial live readiness map has rainy_jazz ready and morning_folk cold.
-        var ruler = tester.widget<BraunFmRuler>(
+        var ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         expect(ruler.stationReadiness?['rainy_jazz'], FmStationReadiness.ready);
         expect(ruler.stationReadiness?['morning_folk'], FmStationReadiness.cold);
 
-        // Updating catalog live refreshes BraunFmRuler while sheet remains open.
+        // Updating catalog live refreshes BraunStationWheel while sheet remains open.
         bridge.musicSessionHistory = MusicSessionHistory(
           tracks: [
             _cachedTrack(id: 'cached_jazz', presetId: 'rainy_jazz'),
@@ -339,7 +339,7 @@ void main() {
         await ctrl.loadSessionHistory();
         await tester.pump();
 
-        ruler = tester.widget<BraunFmRuler>(
+        ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         expect(
@@ -846,11 +846,11 @@ void main() {
         unawaited(coordinator.openTuneSheet());
         await tester.pumpAndSettle();
 
-        // Explicitly change BPM by dragging the horizontal BraunBpmRuler wheel left (+BPM).
+        // Explicitly change BPM by dragging the vertical BraunBpmRuler wheel up (+BPM).
         final bpmRuler = find.byKey(const Key('radio_bpm_ruler'));
         await tester.ensureVisible(bpmRuler);
-        await tester.drag(bpmRuler, const Offset(-460, 0));
-        await tester.pump();
+        await tester.drag(bpmRuler, const Offset(0, -1900));
+        await tester.pumpAndSettle();
 
         // Open stationery, write new song, tap 开始唱 -> pops TuneSheet and commits.
         final openStatBtn = find.byKey(const Key('radio_open_stationery_btn'));
@@ -926,7 +926,7 @@ void main() {
 
         unawaited(coordinator.openTuneSheet());
         await tester.pumpAndSettle();
-        final ruler = tester.widget<BraunFmRuler>(
+        final ruler = tester.widget<BraunStationWheel>(
           find.byKey(const Key('radio_fm_ruler')),
         );
         expect(
