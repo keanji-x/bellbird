@@ -10,11 +10,11 @@ import 'package:flutter_test/flutter_test.dart';
 import '../fake_voice_platform_bridge.dart';
 
 class _ClosureBridge extends FakeVoicePlatformBridge {
-  final startCalls = <({String requestJson, String segmentId, String? lyricId})>[];
+  final startCalls = <({String requestJson, String segmentId, int seed, String? lyricId})>[];
   final prebufferCalls = <({String segmentId, String? lyricId})>[];
   final failingCachedIds = <String>{};
   final saveStudioGates = <Completer<bool>>[];
-  Completer<({bool ok, bool reloading})>? nextStartGate;
+  Completer<({bool ok, bool reloading, bool thermalBlocked})>? nextStartGate;
   Completer<({bool ok, String code})>? nextPlayCachedGate;
   bool stageLocalOk = true;
 
@@ -47,8 +47,8 @@ class _ClosureBridge extends FakeVoicePlatformBridge {
   }
 
   @override
-  Future<({bool ok, bool reloading})> musicStartSegment({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId, int? lyricRevision}) async {
-    startCalls.add((requestJson: requestJson, segmentId: segmentId, lyricId: lyricId));
+  Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId, int? lyricRevision}) async {
+    startCalls.add((requestJson: requestJson, segmentId: segmentId, seed: seed, lyricId: lyricId));
     if (nextStartGate != null) { final g = nextStartGate!; nextStartGate = null; return g.future; }
     return super.musicStartSegment(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId, lyricRevision: lyricRevision);
   }
@@ -156,12 +156,12 @@ void main() {
       expect(ctrl.studio.lyricById(LyricDraft.builtInSamples.first.id)?.inRadioPool, isFalse);
 
       final cancelled = (await ctrl.saveLyricDraft(title: 'Cancelled', rawLyrics: '[verse]\nStop mid lock'))!;
-      fake.nextStartGate = Completer<({bool ok, bool reloading})>();
+      fake.nextStartGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
       final gate = fake.nextStartGate!;
       final singFuture = ctrl.singLyricImmediately(cancelled.id);
       await pumpEventQueue();
       await ctrl.stop();
-      gate.complete((ok: true, reloading: false));
+      gate.complete((ok: true, reloading: false, thermalBlocked: false));
       await singFuture;
       expect(ctrl.studio.lyricById(cancelled.id)?.inRadioPool, isFalse);
 
@@ -173,12 +173,12 @@ void main() {
           await ctrl.setLyricInRadioPool(d.id, false);
           await f;
         } else {
-          fake.nextStartGate = Completer<({bool ok, bool reloading})>();
+          fake.nextStartGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
           final g = fake.nextStartGate!;
           final f = ctrl.singLyricImmediately(d.id);
           await pumpEventQueue();
           if (mode == 'revoke') await ctrl.setLyricInRadioPool(d.id, false);
-          g.complete((ok: mode == 'revoke', reloading: mode == 'reload'));
+          g.complete((ok: mode == 'revoke', reloading: mode == 'reload', thermalBlocked: false));
           await f;
         }
         expect(ctrl.studio.lyricById(d.id)?.inRadioPool, isFalse, reason: mode);
@@ -429,14 +429,50 @@ void main() {
     test('MusicFavorite, MusicCachedTrack, and hydrateFromCatalog preserve lyricRevision', () {
       final fav = MusicFavorite.fromMap({'id': 'fav_r3', 'title': 'T', 'presetId': 'lofi_piano', 'seed': 5, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 10, 'lyricId': 'lyr_x', 'lyricRevision': 3});
       final cached = MusicCachedTrack.fromMap({'id': 'trk_r3', 'title': 'T2', 'presetId': 'lofi_piano', 'seed': 6, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 11, 'lyricId': 'lyr_x', 'lyricRevision': 3});
+      final badDouble = MusicFavorite.fromMap({'id': 'fav_d', 'title': 'D', 'presetId': 'lofi_piano', 'seed': 8, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_x', 'lyricRevision': 2.5});
+      final badCached = MusicCachedTrack.fromMap({'id': 'trk_d', 'title': 'D2', 'presetId': 'lofi_piano', 'seed': 9, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 13, 'lyricId': 'lyr_x', 'lyricRevision': 2.5});
       final legacy = MusicFavorite.fromMap({'id': 'fav_old', 'title': 'Old', 'presetId': 'lofi_piano', 'seed': 7, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_old'});
-      expect([fav.lyricRevision, cached.lyricRevision, legacy.lyricRevision], [3, 3, isNull]);
+      expect([fav.lyricRevision, cached.lyricRevision, badDouble.lyricRevision, badCached.lyricRevision, legacy.lyricRevision], [3, 3, isNull, isNull, isNull]);
 
       final reg = MusicTakeRegistry();
       reg.hydrateFromCatalog([fav, legacy], [cached]);
       expect(reg.takeById('fav_r3')?.lyricRevision, 3);
       expect(reg.takeById('trk_r3')?.lyricRevision, 3);
       expect(reg.takeById('fav_old')?.lyricRevision, 1);
+    });
+
+    test('R2: async thermal failure rolls back auto-promotion, sync thermalBlocked defers cleanly, and seedOverride persists', () async {
+      final fake = _ClosureBridge();
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // P1 #1: delayed async THERMAL_CRITICAL error rolls back auto-promotion.
+      final draft = (await ctrl.saveLyricDraft(title: 'Draft', rawLyrics: '[verse]\nCool down'))!;
+      await ctrl.singLyricImmediately(draft.id);
+      await pumpEventQueue();
+      final s1 = fake.startCalls.last.segmentId;
+      expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isTrue);
+      fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: s1, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 1));
+      await pumpEventQueue();
+      expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
+
+      // P1 #2: sync thermalBlocked sets cooldown wait (not START_FAILED) and auto-retries on recovery.
+      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 2));
+      await pumpEventQueue();
+      fake.musicStartResult = (ok: false, reloading: false, thermalBlocked: true);
+      await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true, seedOverride: 7777);
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.errorMessage, isNull);
+      expect(ctrl.pendingStartAfterCooldown, isTrue);
+      expect(ctrl.allowAutoPrebuffer, isFalse);
+
+      // P2 #2: seedOverride preserved across cooldown recovery.
+      fake.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
+      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 3));
+      await pumpEventQueue();
+      expect(fake.startCalls.last.seed, 7777);
     });
   });
 }

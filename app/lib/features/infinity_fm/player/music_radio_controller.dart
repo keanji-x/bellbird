@@ -246,6 +246,7 @@ class MusicRadioController extends ChangeNotifier {
       onStopInternal: _stopInternal,
       onProductionJobEvent: _onProductionJobEvent,
       onRenderComplete: (segId) {
+        _autoPromotedLyricBySegmentId.remove(segId);
         if (segId == _snap.segmentId) _renderCompletedSegmentId = segId;
         _renderTimingBySeg.remove(segId);
         _commitPendingFavoritesForSegment(segId, isRetry: true);
@@ -260,7 +261,8 @@ class MusicRadioController extends ChangeNotifier {
         }
       },
       onThermalRecoveredFromCooldown: _consumePendingStartAfterCooldown,
-      onPlaybackFailed: _failPendingForSegment,
+      onPlaybackFailed: _onSegmentPlaybackFailed,
+      onSegmentPlaying: _autoPromotedLyricBySegmentId.remove,
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
       onReadinessStateChanged: _recomputeReadiness,
       onActiveSegmentChanged: () => _activeTakeId = null,
@@ -315,6 +317,9 @@ class MusicRadioController extends ChangeNotifier {
   String? _activeTakeId;
   String? _renderCompletedSegmentId;
   int? _pendingStartAfterCooldownOpGen;
+  int? _pendingStartAfterCooldownSeedOverride;
+  final Map<String, ({String lyricId, int seqAfterPromote})>
+      _autoPromotedLyricBySegmentId = {};
   final Map<String, ({int startedAtMs, int plannedDurationMs})>
       _renderTimingBySeg = {};
   static const int _maxRevokedSegmentIds = 32;
@@ -538,7 +543,7 @@ class MusicRadioController extends ChangeNotifier {
 
   void _onStudioStationDeleted(String deletedId, FmStation fallback) {
     if (_tune.presetId == deletedId) {
-      _pendingStartAfterCooldownOpGen = null;
+      _clearPendingStartAfterCooldown();
       _tune = _tune.copyWith(presetId: fallback.id, stationSnapshot: fallback);
     }
     _recomputeReadiness();
@@ -564,7 +569,7 @@ class MusicRadioController extends ChangeNotifier {
     _poolMutationSeq[deletedId] = (_poolMutationSeq[deletedId] ?? 0) + 1;
     _invalidateQueuedTracksForLyric(deletedId);
     if (hadActiveOrPinned) {
-      _pendingStartAfterCooldownOpGen = null;
+      _clearPendingStartAfterCooldown();
       _tune = _tune.copyWith(customLyrics: '', clearActiveLyricId: true);
       if (_snap.segmentId.isNotEmpty) {
         _takeRegistry.failPendingForSegment(_snap.segmentId);
@@ -777,24 +782,37 @@ class MusicRadioController extends ChangeNotifier {
     if (_disposed || gen != _opGen) return;
   }
 
+  void _setPendingStartAfterCooldown(int opGen, {int? seedOverride}) {
+    _pendingStartAfterCooldownOpGen = opGen;
+    _pendingStartAfterCooldownSeedOverride = seedOverride;
+  }
+
+  void _clearPendingStartAfterCooldown() {
+    _pendingStartAfterCooldownOpGen = null;
+    _pendingStartAfterCooldownSeedOverride = null;
+  }
+
   void _consumePendingStartAfterCooldown() {
     if (_disposed ||
         !_snap.isIdle ||
         _pendingStartAfterCooldownOpGen != _opGen) {
-      _pendingStartAfterCooldownOpGen = null;
+      _clearPendingStartAfterCooldown();
       return;
     }
-    _pendingStartAfterCooldownOpGen = null;
+    final pendingSeed = _pendingStartAfterCooldownSeedOverride;
+    _clearPendingStartAfterCooldown();
     final gen = _bumpOpGen();
     _clearResumeAck();
     if (_playbackMode == MusicPlaybackMode.lockedOneShot &&
         _pinnedLyricId != null) {
       _continuation.disableContinuousRadio();
-      unawaited(_startNewSegment(gen, continueRolling: false));
+      unawaited(
+        _startNewSegment(gen, continueRolling: false, seedOverride: pendingSeed),
+      );
       return;
     }
     _continuation.onBeginContinuousPlay();
-    unawaited(_startNewSegment(gen));
+    unawaited(_startNewSegment(gen, seedOverride: pendingSeed));
   }
 
   /// Zero-prompt primary transport toggle.
@@ -806,12 +824,12 @@ class MusicRadioController extends ChangeNotifier {
         if (_playbackMode == MusicPlaybackMode.lockedOneShot &&
             _pinnedLyricId != null) {
           if (_snap.isIdle && !allowAutoPrebuffer) {
-            _pendingStartAfterCooldownOpGen = _bumpOpGen();
+            _setPendingStartAfterCooldown(_bumpOpGen());
             _continuation.clearExplicitlyStopped();
             _notify();
             return;
           }
-          _pendingStartAfterCooldownOpGen = null;
+          _clearPendingStartAfterCooldown();
           final gen = _bumpOpGen();
           _clearResumeAck();
           _continuation.disableContinuousRadio();
@@ -824,7 +842,7 @@ class MusicRadioController extends ChangeNotifier {
         }
         final resume = _snap.isIdle ? _history.resumeCandidate : null;
         if (resume != null) {
-          _pendingStartAfterCooldownOpGen = null;
+          _clearPendingStartAfterCooldown();
           await playCachedTrack(
             resume.id,
             startPositionMs: _history.resumePositionMs,
@@ -836,7 +854,7 @@ class MusicRadioController extends ChangeNotifier {
             ? _endless.pickInstantLocalSlot()
             : null;
         if (instantSlot != null && instantSlot.track != null) {
-          _pendingStartAfterCooldownOpGen = null;
+          _clearPendingStartAfterCooldown();
           await _endless.startLocalRadioSlot(
             instantSlot.track!,
             resumeRadioAfter: true,
@@ -844,12 +862,12 @@ class MusicRadioController extends ChangeNotifier {
           return;
         }
         if (_snap.isIdle && !allowAutoPrebuffer) {
-          _pendingStartAfterCooldownOpGen = _bumpOpGen();
+          _setPendingStartAfterCooldown(_bumpOpGen());
           _continuation.clearExplicitlyStopped();
           _notify();
           return;
         }
-        _pendingStartAfterCooldownOpGen = null;
+        _clearPendingStartAfterCooldown();
         final gen = _bumpOpGen();
         _clearResumeAck();
         _continuation.onBeginContinuousPlay();
@@ -1141,7 +1159,7 @@ class MusicRadioController extends ChangeNotifier {
     _previousStationId = prevPresetId;
     _sessionEpoch++;
     _queuedNextLyricId = null;
-    _pendingStartAfterCooldownOpGen = null;
+    _clearPendingStartAfterCooldown();
     _lastCompiledWasPoolVocal = false;
     _revokedSegmentLyricIds.clear();
     _endless.resetRunwayState();
@@ -1409,6 +1427,7 @@ class MusicRadioController extends ChangeNotifier {
     if (draft == null) return;
     final beforeLockGen = _opGen;
     await lockLyric(lyricId, startImmediately: true);
+    final segId = _snap.segmentId;
     final latest = _studioController.lyricById(lyricId);
     if (!_disposed &&
         _active &&
@@ -1421,7 +1440,18 @@ class MusicRadioController extends ChangeNotifier {
         latest != null &&
         !latest.isBuiltIn &&
         !latest.inRadioPool) {
-      await setLyricInRadioPool(lyricId, true);
+      final promoted = await setLyricInRadioPool(lyricId, true);
+      if (promoted && segId.isNotEmpty && !_disposed && _snap.segmentId == segId) {
+        if (_snap.state == MusicPlaybackState.error &&
+            (_poolMutationSeq[lyricId] ?? 0) == seqBefore + 1) {
+          unawaited(setLyricInRadioPool(lyricId, false));
+        } else if (!_snap.isPlaying && _snap.state != MusicPlaybackState.idle) {
+          _autoPromotedLyricBySegmentId[segId] = (
+            lyricId: lyricId,
+            seqAfterPromote: _poolMutationSeq[lyricId] ?? 0,
+          );
+        }
+      }
     }
   }
 
@@ -1559,6 +1589,15 @@ class MusicRadioController extends ChangeNotifier {
 
   void _failPendingForSegment(String segmentId) {
     if (_takeRegistry.failPendingForSegment(segmentId) > 0) _notify();
+  }
+
+  void _onSegmentPlaybackFailed(String segmentId) {
+    _failPendingForSegment(segmentId);
+    final entry = _autoPromotedLyricBySegmentId.remove(segmentId);
+    if (entry != null &&
+        (_poolMutationSeq[entry.lyricId] ?? 0) == entry.seqAfterPromote) {
+      unawaited(setLyricInRadioPool(entry.lyricId, false));
+    }
   }
 
   void _onProductionJobEvent(MusicPlaybackEvent event) {
@@ -2147,7 +2186,7 @@ class MusicRadioController extends ChangeNotifier {
         _resetToIdleSnapshot(clearError: true);
         unawaited(bridge.musicStop());
       }
-      _pendingStartAfterCooldownOpGen = gen;
+      _setPendingStartAfterCooldown(gen, seedOverride: seedOverride);
       _recomputeReadiness();
       _notify();
       return;
@@ -2252,6 +2291,16 @@ class MusicRadioController extends ChangeNotifier {
       _notify();
       return;
     }
+    if (res.thermalBlocked && _snap.segmentId == segId) {
+      _earlySkip.clearPendingEarlySkip();
+      _snap.thermalLevel = 'critical';
+      _resetToIdleSnapshot(clearError: true);
+      _setPendingStartAfterCooldown(gen, seedOverride: seedOverride);
+      unawaited(bridge.musicStop());
+      _recomputeReadiness();
+      _notify();
+      return;
+    }
     if (res.reloading && _snap.segmentId == segId) {
       _earlySkip.clearPendingEarlySkip();
       _continuation.onStop();
@@ -2277,7 +2326,7 @@ class MusicRadioController extends ChangeNotifier {
     _warmup.cancel();
     _lastCompiledWasPoolVocal = false;
     _revokedSegmentLyricIds.clear();
-    _pendingStartAfterCooldownOpGen = null;
+    _clearPendingStartAfterCooldown();
     _endless.resetRunwayState();
     _renderTimingBySeg.clear();
     _eventApplier.clearAwaitingInitialInstance();

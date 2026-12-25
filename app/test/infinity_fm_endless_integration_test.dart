@@ -1813,7 +1813,7 @@ void main() {
       await controller.activate();
       await controller.togglePlayPause();
       bridge.musicFeedbackCalls.clear();
-      bridge.musicStartResult = (ok: false, reloading: false);
+      bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
       await controller.skipNext();
       await Future<void>.delayed(Duration.zero);
       expect(bridge.musicFeedbackCalls.where((e) => e.event == 'early_skip'), isEmpty);

@@ -71,6 +71,8 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
     }
 
+    private val storeLock = Any()
+
     private fun ensureDir(): File {
         if (!rootDir.exists()) rootDir.mkdirs()
         check(rootDir.isDirectory && !isSymlink(rootDir)) { "unsafe favorites dir" }
@@ -103,7 +105,7 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         canonicalId: String? = null,
         stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
         lyricRevision: Int? = null,
-    ): MusicFavoriteMeta {
+    ): MusicFavoriteMeta = synchronized(storeLock) {
         require(pcm.isNotEmpty() && pcm.size % StereoCrossfadeMixer.FRAME_BYTES == 0) {
             "PCM payload must be non-empty and 4-byte aligned"
         }
@@ -112,7 +114,12 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         val cleanLyricRevision = if (cleanLyricId != null) lyricRevision?.takeIf { it >= 1 } else null
         val cleanCanonicalId = canonicalId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
             ?: canonicalTrackId(cleanPreset, seed, cleanLyricId)
-        listFavorites().firstOrNull { it.canonicalId == cleanCanonicalId }?.let { return it }
+        listFavorites().firstOrNull { it.canonicalId == cleanCanonicalId }?.let { existing ->
+            val existingWav = safeChild(existing.id, "wav")
+            if (MusicSessionCache.isValidWavFile(existingWav)) return@synchronized existing
+            runCatching { existingWav.delete() }
+            runCatching { safeChild(existing.id, "json").delete() }
+        }
         val wavFile = safeChild(id, "wav")
         val jsonFile = safeChild(id, "json")
         val wavTmp = File(wavFile.parentFile, "${wavFile.name}.tmp")
@@ -143,7 +150,7 @@ internal class MusicFavoritesStore(private val rootDir: File) {
             check(wavTmp.renameTo(wavFile)) { "failed to commit favorite WAV" }
             committedWav = true
             check(jsonTmp.renameTo(jsonFile)) { "failed to commit favorite metadata" }
-            return meta
+            meta
         } catch (t: Throwable) {
             wavTmp.delete()
             jsonTmp.delete()

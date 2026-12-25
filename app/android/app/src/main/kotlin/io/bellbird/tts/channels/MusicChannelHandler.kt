@@ -16,6 +16,15 @@ import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal fun parseLyricRevisionValue(raw: Any?): Int? {
+    val v = when (raw) {
+        is Int -> raw.toLong()
+        is Long -> raw
+        else -> return null
+    }
+    return v.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+}
+
 internal class MusicChannelHandler(
     private val activity: Activity,
     private val executor: ExecutorService,
@@ -26,7 +35,7 @@ internal class MusicChannelHandler(
         MusicStudioStore(File(activity.applicationContext.filesDir, "music_studio.json")),
 ) : TtsMethodHandler {
     private fun parseLyricRevision(call: MethodCall): Int? =
-        call.argument<Number>("lyricRevision")?.toInt()?.takeIf { it >= 1 }
+        parseLyricRevisionValue(call.argument<Any>("lyricRevision"))
 
     override fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {

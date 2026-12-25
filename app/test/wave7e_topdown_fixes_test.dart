@@ -240,7 +240,7 @@ void main() {
         );
 
         // (1) Failure path: musicStart fails -> draft saved ONCE and stays private (inRadioPool == false).
-        bridge.musicStartResult = (ok: false, reloading: false);
+        bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
         await tester.tap(find.byKey(const Key('open_write')));
         await tester.pumpAndSettle();
         await tester.enterText(
@@ -262,7 +262,7 @@ void main() {
         expect(bridge.studioSaveCalls, 1);
 
         // (2) Success path: retry singing existing private draft -> singLyricImmediately promotes atomically.
-        bridge.musicStartResult = (ok: true, reloading: false);
+        bridge.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
         await ctrl.singLyricImmediately(failedDraft.id);
         expect(ctrl.studio.lyricById(failedDraft.id)?.inRadioPool, isTrue);
         expect(bridge.studioSaveCalls, 2);
@@ -318,7 +318,7 @@ void main() {
         );
 
         // Fail start while changing caption + submitting private draft -> stays private.
-        bridge.musicStartResult = (ok: false, reloading: false);
+        bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
         await tester.tap(find.byKey(const Key('open_tune')));
         await tester.pumpAndSettle();
         await tester.enterText(
@@ -331,7 +331,7 @@ void main() {
         expect(ctrl.tune.customCaption, 'midnight tape synth');
 
         // Retry with start succeeding -> atomically promoted.
-        bridge.musicStartResult = (ok: true, reloading: false);
+        bridge.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
         await tester.tap(find.byKey(const Key('open_tune')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
@@ -1180,7 +1180,7 @@ void main() {
           title: '私稿换台转正',
           rawLyrics: '[verse]\n雨落在钢琴上',
         ))!;
-        bridge.musicStartResult = (ok: false, reloading: false);
+        bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
         await ctrl.singLyricImmediately(draft.id);
         expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
         expect(ctrl.pinnedLyricId, draft.id);
@@ -1215,7 +1215,7 @@ void main() {
           ),
         );
 
-        bridge.musicStartResult = (ok: true, reloading: false);
+        bridge.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
         await tester.tap(find.byKey(const Key('open_tune_p13')));
         await tester.pumpAndSettle();
         final ruler = tester.widget<BraunFmRuler>(
@@ -1237,13 +1237,13 @@ void main() {
           title: '旧标题私稿',
           rawLyrics: '[verse]\n夜色安静流淌',
         ))!;
-        bridge.musicStartResult = (ok: false, reloading: false);
+        bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
         await ctrl.singLyricImmediately(titleDraft.id);
         expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
         expect(ctrl.pinnedLyricId, titleDraft.id);
         expect(ctrl.studio.lyricById(titleDraft.id)?.inRadioPool, isFalse);
 
-        bridge.musicStartResult = (ok: true, reloading: false);
+        bridge.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
         await tester.tap(find.byKey(const Key('open_tune_p13')));
         await tester.pumpAndSettle();
         final openStat = find.byKey(const Key('radio_open_stationery_btn'));

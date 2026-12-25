@@ -1,11 +1,16 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.channels.parseLyricRevisionValue
 import io.bellbird.tts.music.MusicFavoritesStore
 import io.bellbird.tts.music.MusicSessionCache
 import io.bellbird.tts.music.MusicStudioStore
 import io.bellbird.tts.music.StartSegmentOutcome
+import io.bellbird.tts.music.evaluatePreOpenThermalReject
 import io.bellbird.tts.music.evaluateStartSegmentAdmission
 import io.bellbird.tts.music.parseMetaFromRequest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -103,6 +108,56 @@ class MusicStudioAndFavoritesTest {
             StartSegmentOutcome.STARTED,
             evaluateStartSegmentAdmission(destroyed = false, reloading = false, isProbe = false, thermalAllowed = true),
         )
+        // P0: critical thermal blocks pre-open even when prebuffer was promoted to foreground.
+        assertEquals("THERMAL_CRITICAL", evaluatePreOpenThermalReject(false, true, false, "critical", "generating", 0, 0))
+        assertEquals("thermal_critical", evaluatePreOpenThermalReject(false, false, false, "critical", "playing", 0, 1000))
+        assertNull(evaluatePreOpenThermalReject(false, true, true, "severe", "generating", 0, 0))
+        assertNull(evaluatePreOpenThermalReject(true, true, false, "critical", "generating", 0, 0))
+        // P2 #1: strict integer-only lyricRevision parsing.
+        assertEquals(3, parseLyricRevisionValue(3))
+        assertEquals(4, parseLyricRevisionValue(4L))
+        assertNull(parseLyricRevisionValue(2.7))
+        assertNull(parseLyricRevisionValue(Long.MAX_VALUE))
+        assertNull(parseLyricRevisionValue(0))
+        assertNull(parseLyricRevisionValue("2"))
+    }
+
+    @Test
+    fun `favorites store serializes concurrent dedupe and replaces corrupted existing WAV`() {
+        val dir = Files.createTempDirectory("fav-r2-test").toFile()
+        val cacheDir = Files.createTempDirectory("cache-r2-test").toFile()
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val store = MusicFavoritesStore(dir)
+            val pcm = ByteArray(48000 * 4)
+            val gate = CountDownLatch(1)
+            val futures = (1..4).map { idx ->
+                pool.submit<String> {
+                    gate.await(2, TimeUnit.SECONDS)
+                    store.saveFavorite(pcm, "T$idx", "lofi_piano", 55L, 84, "c", id = "fav_c$idx", createdAtMs = idx.toLong()).id
+                }
+            }
+            gate.countDown()
+            val ids = futures.map { it.get(5, TimeUnit.SECONDS) }.toSet()
+            assertEquals(1, ids.size)
+            assertEquals(1, store.listFavorites().size)
+            assertEquals(1, dir.listFiles { f -> f.name.endsWith(".wav") }?.size ?: 0)
+            assertEquals(1, dir.listFiles { f -> f.name.endsWith(".json") }?.size ?: 0)
+
+            // Corrupt existing WAV; promoteToFavorite must write valid PCM instead of deduping to corrupted copy.
+            val existingId = ids.single()
+            File(dir, "$existingId.wav").writeBytes(byteArrayOf(1, 2, 3, 4))
+            val cache = MusicSessionCache(cacheDir, minDurationMs = 0L)
+            cache.recordTrack(pcm, "Good", "lofi_piano", 55L, 84, "c", id = "seg_good")!!
+            val repaired = cache.promoteToFavorite("seg_good", store)!!
+            assertTrue(MusicSessionCache.isValidWavFile(File(dir, "${repaired.id}.wav")))
+            assertTrue(repaired.id != existingId)
+            assertFalse(File(dir, "$existingId.wav").exists())
+        } finally {
+            pool.shutdownNow()
+            dir.deleteRecursively()
+            cacheDir.deleteRecursively()
+        }
     }
 
     @Test

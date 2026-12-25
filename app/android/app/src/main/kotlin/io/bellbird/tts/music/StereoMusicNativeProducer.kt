@@ -745,22 +745,19 @@ internal fun StereoMusicPlayer.runPrebufferNext(
                             requireGeneratingForProgress = false,
                             isBackgroundPrebuffer = true,
                             preOpenThermalReject = {
-                                // R4 P2-2: Re-check thermal gate right after acquiring NPU permit, before openMusicStream.
+                                // R4 P2-2 + F12 P0: Re-check critical thermal unconditionally even if promoted to foreground.
                                 synchronized(stateLock) {
-                                    if (handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()) ||
-                                        handle.promotedToForeground
-                                    ) {
-                                        null
-                                    } else {
-                                        val advice = thermalGate.currentAdvice()
-                                        prebufferThermalRejectionReason(
-                                            allowPrebuffer = advice.allowPrebuffer,
-                                            levelName = advice.levelName,
-                                            playerState = slotCoord.state,
-                                            positionMs = slotCoord.positionMs,
-                                            durationMs = slotCoord.durationMs,
-                                        )?.also { postPermitThermalRejectReason = it }
-                                    }
+                                    val advice = thermalGate.currentAdvice()
+                                    val promoted = handle.promotedToForeground
+                                    evaluatePreOpenThermalReject(
+                                        isStale = handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()),
+                                        promotedToForeground = promoted,
+                                        allowPrebuffer = advice.allowPrebuffer,
+                                        levelName = advice.levelName,
+                                        playerState = slotCoord.state,
+                                        positionMs = slotCoord.positionMs,
+                                        durationMs = slotCoord.durationMs,
+                                    )?.also { if (!promoted) postPermitThermalRejectReason = it }
                                 }
                             },
                             prebufferHeartbeat = { hbStage, hbCur, hbTot ->
@@ -997,12 +994,13 @@ internal fun StereoMusicPlayer.runPrebufferNext(
                 }
             }
             is NativeStreamOutcome.Failed -> {
-                var promotedInfo: Triple<Long, Long, Boolean>? = null
+                var promotedInfo: Triple<Long, Long, String>? = null
                 var cancelReason: String? = null
                 synchronized(stateLock) {
                     if (handle.promotedToForeground) {
-                        handle.segment.markError(outcome.errorCode)
-                        promotedInfo = Triple(handle.activePlayGen, handle.activeProducerGen, true)
+                        val fgCode = if (outcome.errorCode == "thermal_critical") "THERMAL_CRITICAL" else outcome.errorCode
+                        handle.segment.markError(fgCode)
+                        promotedInfo = Triple(handle.activePlayGen, handle.activeProducerGen, fgCode)
                     } else {
                         cancelReason = slotCoord.handleUnpromotedPrebufferCancelLocked(
                             handle = handle,
@@ -1016,7 +1014,7 @@ internal fun StereoMusicPlayer.runPrebufferNext(
                 if (info != null) {
                     abortPlaybackFailure(
                         myPlayGen = info.first,
-                        errorCode = outcome.errorCode,
+                        errorCode = info.third,
                         streaming = handle.segment,
                         expectedProducerGen = info.second,
                         requireStreamingMatch = true,

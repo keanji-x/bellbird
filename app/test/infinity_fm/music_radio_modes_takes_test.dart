@@ -278,7 +278,7 @@ void main() {
     expect(await saveAcrossEof, TakeFavoriteStatus.saved);
 
     // P2-1: start failure & favorite delete recompute readiness to cold.
-    fake.musicStartResult = (ok: false, reloading: false);
+    fake.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
     await ctrl.applyTune(const MusicTuneConfig(presetId: 'rainy_jazz'), startImmediately: true);
     expect([ctrl.stationReadiness('rainy_jazz'), await ctrl.deleteFavorite(ctrl.favorites.first.id), ctrl.stationReadiness('city_pop')], [StationReadiness.cold, true, StationReadiness.cold]);
   });
