@@ -1,7 +1,7 @@
 https://github.com/user-attachments/assets/37e2e178-ed76-4656-8d41-ede3e35868dd
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/?lang=en#ios-waitlist">iOS Waitlist ↗</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html#ios-waitlist">iOS Waitlist ↗</a>
 </p>
 
 # Bellbird
@@ -38,7 +38,7 @@ Supports 5 generations of Qualcomm Snapdragon flagships (v85 / v81 / v79 / v75 /
 
 **Start listening** — Install the `v0.4.0` Core APK, open Bellbird to download a signed `.bbpack` model in-app (ModelScope CN, Hugging Face Global, or Local File/Folder import), set Bellbird as your preferred Android text-to-speech engine, and select system TTS in your reader.
 
-Using an iPhone? [Join the iOS TestFlight waitlist ↗](https://keanji-x.github.io/bellbird/?lang=en#ios-waitlist).
+Using an iPhone? [Join the iOS TestFlight waitlist ↗](https://keanji-x.github.io/bellbird/en.html#ios-waitlist).
 
 ## Audio samples
 
