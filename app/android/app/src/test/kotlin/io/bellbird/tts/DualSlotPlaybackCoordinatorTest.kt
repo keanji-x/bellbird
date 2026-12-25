@@ -702,4 +702,83 @@ class DualSlotPlaybackCoordinatorTest {
             assertEquals(0L, h.coord.rollingAccumulatedMs)
         }
     }
+
+    @Test
+    fun r5_p1_1_pauseRemoteResumeStagedB_clearsPendingAndAccumulatesBForLateC() {
+        val h = Harness()
+        val playGen = h.genGuard.nextPlayback()
+        synchronized(h.lock) {
+            // A (29440ms) reaches EOF while B is rendering in BackgroundCacheProducer.
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.activeSegmentId = "seg_a"
+            h.coord.activeContinuousRadio = true
+            h.coord.durationMs = 29_440L
+            h.coord.positionMs = 29_440L
+            h.coord.beginRollingOrResetLocked("roll_abc")
+            h.bgJobActive = true
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_abc")
+            h.coord.state = "idle"
+            assertEquals(29_440L, h.coord.pendingRollingFromDurationMs)
+
+            // User pauses during EOF wait, then B (1200ms) finishes and stages natively.
+            val pauseRes = h.coord.resolvePauseLocked()
+            assertTrue(pauseRes.isLatePrebufferPause)
+            val res = h.coord.beginStageLocalNextLocked("lofi_piano")!!
+            val segB = BufferedMusicSegment(
+                segmentId = "seg_b",
+                presetId = "lofi_piano",
+                seed = 2L,
+                pcm = ByteArray(1_200 * (StereoCrossfadeMixer.SAMPLE_RATE / 1000) * StereoCrossfadeMixer.FRAME_BYTES),
+                rollingSessionId = "roll_abc",
+                hasRollingReference = true,
+                sourceKind = "cached",
+                continuousRadio = true,
+            )
+            assertTrue(
+                h.coord.commitStagedReplayLocked(
+                    reservation = res,
+                    segment = segB,
+                    source = "cached",
+                    transitionStyle = io.bellbird.tts.music.TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                ),
+            )
+            h.bgJobActive = false
+
+            // Remote lock-screen Play resumes into staged B -> accumulates A (29440ms) AND clears pending!
+            val resumeRes = h.coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(resumeRes.launchPlan is CrossfadePlan.LaunchBuffered)
+            assertEquals(2, h.coord.rollingSegmentIndex)
+            assertEquals(29_440L, h.coord.rollingAccumulatedMs)
+            assertEquals(0L, h.coord.pendingRollingFromDurationMs)
+            assertEquals(1_200L, h.coord.durationMs)
+
+            // B (1200ms) reaches EOF while C is rendering in BackgroundCacheProducer -> records B (1200ms), NOT A!
+            h.coord.positionMs = 1_200L
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_abc")
+            assertEquals(1_200L, h.coord.pendingRollingFromDurationMs)
+
+            // Late C commits via direct handoff -> total accumulated = 29440 + 1200 = 30640ms, index = 3.
+            val fromB = h.coord.pendingRollingFromDurationMs
+            assertTrue(
+                h.coord.commitRollingHandoffIfCurrentLocked(
+                    expectedPlayGen = h.genGuard.currentPlayback(),
+                    fromRollingSessionId = "roll_abc",
+                    toRollingSessionId = "roll_abc",
+                    toHasRollingReference = true,
+                    fromDurationMs = fromB,
+                    overlapMs = 0L,
+                ),
+            )
+            assertEquals(3, h.coord.rollingSegmentIndex)
+            assertEquals(30_640L, h.coord.rollingAccumulatedMs)
+            assertEquals(0L, h.coord.pendingRollingFromDurationMs)
+
+            // Starting a fresh non-empty rolling session clears any leftover pending duration.
+            h.coord.pendingRollingFromDurationMs = 12_345L
+            h.coord.beginRollingOrResetLocked("roll_new")
+            assertEquals(0L, h.coord.pendingRollingFromDurationMs)
+            assertEquals(1, h.coord.rollingSegmentIndex)
+            assertEquals(0L, h.coord.rollingAccumulatedMs)
+        }
+    }
 }

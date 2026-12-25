@@ -327,6 +327,7 @@ internal class DualSlotPlaybackCoordinator(
             rollingSessionId = sid
             rollingAccumulatedMs = 0L
             rollingSegmentIndex = 1
+            pendingRollingFromDurationMs = 0L
         } else {
             resetRollingStateLocked()
         }
@@ -355,6 +356,7 @@ internal class DualSlotPlaybackCoordinator(
             val effectiveMs = (fromDurationMs.coerceAtLeast(0L) - overlapMs.coerceAtLeast(0L)).coerceAtLeast(0L)
             rollingAccumulatedMs += effectiveMs
             rollingSegmentIndex = if (rollingSegmentIndex <= 0) 2 else rollingSegmentIndex + 1
+            pendingRollingFromDurationMs = 0L
         } else if (toSid.isNotEmpty()) {
             beginRollingOrResetLocked(toSid)
         } else {
@@ -846,7 +848,9 @@ internal class DualSlotPlaybackCoordinator(
                         fromRollingSessionId = curSid,
                         toRollingSessionId = seg.rollingSessionId,
                         toHasRollingReference = seg.hasRollingReference,
-                        fromDurationMs = durationMs.takeIf { it > 0L } ?: positionMs,
+                        fromDurationMs = pendingRollingFromDurationMs.takeIf { it > 0L }
+                            ?: durationMs.takeIf { it > 0L }
+                            ?: positionMs,
                         overlapMs = 0L,
                     )
                 } else if (seg.rollingSessionId.isNotBlank()) {
