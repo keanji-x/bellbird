@@ -228,11 +228,6 @@ class MusicPlaybackEvent {
     this.stageTotal = 0,
     this.positionMs = 0,
     this.durationMs = 0,
-    this.bufferedNext = false,
-    this.bufferedMs = 0,
-    this.prebufferStage = MusicGenStage.none,
-    this.prebufferStageCurrent = 0,
-    this.prebufferStageTotal = 0,
     this.amplitude = 0.0,
     this.segmentId = '',
     this.seed = 0,
@@ -274,11 +269,6 @@ class MusicPlaybackEvent {
   final int stageTotal;
   final int positionMs;
   final int durationMs;
-  final bool bufferedNext;
-  final int bufferedMs;
-  final MusicGenStage prebufferStage;
-  final int prebufferStageCurrent;
-  final int prebufferStageTotal;
   final double amplitude;
   final String segmentId;
   final int seed;
@@ -360,11 +350,6 @@ class MusicPlaybackEvent {
       stageTotal: parseInt(map['stageTotal']),
       positionMs: parseInt(map['positionMs']),
       durationMs: parseInt(map['durationMs']),
-      bufferedNext: map['bufferedNext'] == true,
-      bufferedMs: parseInt(map['bufferedMs']),
-      prebufferStage: MusicGenStage.fromWire(map['prebufferStage'] as String?),
-      prebufferStageCurrent: parseInt(map['prebufferStageCurrent']),
-      prebufferStageTotal: parseInt(map['prebufferStageTotal']),
       amplitude: parseAmp(map['amplitude']),
       segmentId: _asTrimmedString(map['segmentId']),
       seed: parseInt(map['seed']),

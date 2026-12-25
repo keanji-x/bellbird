@@ -205,7 +205,6 @@ void main() {
       expect(ev.stage.uiStepIndex, 1);
       expect(ev.positionMs, 0);
       expect(ev.durationMs, 30000);
-      expect(ev.bufferedNext, isTrue);
       expect(ev.amplitude, 1.0);
       expect(ev.segmentId, 'seg_7');
       expect(ev.seed, 777);
@@ -832,8 +831,6 @@ void main() {
           positionMs: 12000,
           durationMs: 30000,
           segmentId: seg1,
-          bufferedNext: true,
-          bufferedMs: 30000,
         ),
       );
       await pumpEventQueue();
@@ -907,8 +904,6 @@ void main() {
           positionMs: 18000,
           durationMs: 30000,
           segmentId: seg1,
-          bufferedNext: true,
-          bufferedMs: 30000,
         ),
       );
       await pumpEventQueue();
@@ -1059,8 +1054,6 @@ void main() {
         MusicPlaybackEvent(
           state: MusicPlaybackState.paused,
           segmentId: seg1,
-          bufferedNext: true,
-          bufferedMs: 30000,
           bufferingPaused: true,
           eventSeq: 21,
         ),
@@ -1075,7 +1068,6 @@ void main() {
         MusicPlaybackEvent(
           state: MusicPlaybackState.generating,
           segmentId: seg1,
-          bufferedNext: false,
           bufferingPaused: false,
           eventSeq: 22,
         ),

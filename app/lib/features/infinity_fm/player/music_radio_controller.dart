@@ -1004,6 +1004,7 @@ class MusicRadioController extends ChangeNotifier {
     }
     if (!isRemotePlay) return false;
     if (_asyncQueue.isProducing) {
+      _asyncQueue.markWaitingResumeForCommit();
       _continuation.onResumeBufferingWait();
       _snap.state = MusicPlaybackState.generating;
       _notify();
@@ -1043,6 +1044,9 @@ class MusicRadioController extends ChangeNotifier {
       }
       _resumeAckGate.begin();
       _continuation.onResumeBufferingWait();
+      if (_asyncQueue.isProducing) {
+        _asyncQueue.markWaitingResumeForCommit();
+      }
       _snap.state = isIdleThermalResume
           ? MusicPlaybackState.idle
           : (_replay.ready || _asyncQueue.isProducing)

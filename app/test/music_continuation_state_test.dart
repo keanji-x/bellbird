@@ -50,70 +50,6 @@ void main() {
       expect(state.npuReleased, isTrue);
     });
 
-    test('preserves isPromotedBuffering across bufferingPaused wait and clears on exit/error', () {
-      final state = MusicContinuationState()..onBeginContinuousPlay();
-
-      // Seamless continuation entering generating sets isPromotedBuffering.
-      state.reconcileEvent(
-        state: MusicPlaybackState.generating,
-        incomingSegmentId: 'seg_2',
-        segmentChanged: true,
-        eventBufferingPaused: false,
-        eventNpuReleased: true,
-        isPlayingFavorite: false,
-      );
-      expect(state.isPromotedBuffering, isTrue);
-      expect(state.npuReleased, isTrue);
-
-      // Pause during StartGate wait keeps isPromotedBuffering true.
-      state.reconcileEvent(
-        state: MusicPlaybackState.paused,
-        incomingSegmentId: 'seg_2',
-        segmentChanged: false,
-        eventBufferingPaused: true,
-        eventNpuReleased: true,
-        isPlayingFavorite: false,
-      );
-      expect(state.isPromotedBuffering, isTrue);
-      expect(state.bufferingPaused, isTrue);
-
-      // Ordinary pause (bufferingPaused=false) clears isPromotedBuffering.
-      state.reconcileEvent(
-        state: MusicPlaybackState.paused,
-        incomingSegmentId: 'seg_2',
-        segmentChanged: false,
-        eventBufferingPaused: false,
-        eventNpuReleased: true,
-        isPlayingFavorite: false,
-      );
-      expect(state.isPromotedBuffering, isFalse);
-      expect(state.bufferingPaused, isFalse);
-
-      // Re-enter promoted buffering then verify error clears everything.
-      state.reconcileEvent(
-        state: MusicPlaybackState.generating,
-        incomingSegmentId: 'seg_3',
-        segmentChanged: true,
-        eventBufferingPaused: false,
-        eventNpuReleased: true,
-        isPlayingFavorite: false,
-      );
-      expect(state.isPromotedBuffering, isTrue);
-
-      state.reconcileEvent(
-        state: MusicPlaybackState.error,
-        incomingSegmentId: 'seg_3',
-        segmentChanged: false,
-        eventBufferingPaused: true,
-        eventNpuReleased: true,
-        isPlayingFavorite: false,
-      );
-      expect(state.isPromotedBuffering, isFalse);
-      expect(state.bufferingPaused, isFalse);
-      expect(state.npuReleased, isFalse);
-      expect(state.continuousRadioActive, isFalse);
-    });
-
     test('clears bufferingPaused on idle and absorbs expected critical thermal idle', () {
       final state = MusicContinuationState()..onPauseBufferingWait();
       expect(state.bufferingPaused, isTrue);
@@ -313,14 +249,12 @@ void main() {
           eventNpuReleased: true,
           isPlayingFavorite: false,
         );
-      expect(state.isPromotedBuffering, isTrue);
       expect(state.bufferingPaused, isTrue);
       expect(state.npuReleased, isTrue);
 
       state.onStartNewSegment();
       expect(state.bufferingPaused, isFalse);
       expect(state.explicitlyStopped, isFalse);
-      expect(state.isPromotedBuffering, isFalse);
       expect(state.npuReleased, isFalse);
 
       state.onStop();
@@ -330,7 +264,6 @@ void main() {
       state.onFavoriteStart();
       expect(state.explicitlyStopped, isFalse);
       expect(state.continuousRadioActive, isFalse);
-      expect(state.isPromotedBuffering, isFalse);
       expect(state.bufferingPaused, isFalse);
       expect(state.npuReleased, isFalse);
     });

@@ -184,30 +184,21 @@ void main() {
     });
   });
 
-  group('MusicPlaybackEvent prebuffer progress compatibility', () {
-    test('defaults missing prebufferStage/eventSeq fields cleanly and parses new ones', () {
+  group('MusicPlaybackEvent eventSeq & npuReleased compatibility', () {
+    test('defaults missing eventSeq/npuReleased fields cleanly and parses new ones', () {
       final legacy = MusicPlaybackEvent.fromMap({
         'state': 'idle',
         'segmentId': 'seg_1',
       });
-      expect(legacy.prebufferStage, MusicGenStage.none);
-      expect(legacy.prebufferStageCurrent, 0);
-      expect(legacy.prebufferStageTotal, 0);
       expect(legacy.eventSeq, 0);
       expect(legacy.npuReleased, isFalse);
 
       final withHeartbeat = MusicPlaybackEvent.fromMap({
         'state': 'idle',
         'segmentId': 'seg_1',
-        'prebufferStage': 'composing_lm',
-        'prebufferStageCurrent': 360,
-        'prebufferStageTotal': 750,
         'eventSeq': 42,
         'npuReleased': true,
       });
-      expect(withHeartbeat.prebufferStage, MusicGenStage.composingLm);
-      expect(withHeartbeat.prebufferStageCurrent, 360);
-      expect(withHeartbeat.prebufferStageTotal, 750);
       expect(withHeartbeat.eventSeq, 42);
       expect(withHeartbeat.npuReleased, isTrue);
     });

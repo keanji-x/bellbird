@@ -103,6 +103,7 @@ class MusicAsyncQueueDriver {
 
   bool get isProducing => _activeJobId != null || _committingSegmentId != null;
   bool get isCommitting => _committingSegmentId != null;
+  bool get isWaitingForResume => _waitingResumeForCommit;
   String? get pausedReadySegmentId => _pausedReadySegmentId;
 
   void markWaitingResumeForCommit() {
@@ -113,17 +114,9 @@ class MusicAsyncQueueDriver {
     _waitingResumeForCommit = false;
   }
 
-  String? consumePausedReadySegmentId() {
-    final id = _pausedReadySegmentId;
-    _pausedReadySegmentId = null;
-    _waitingResumeForCommit = false;
-    return id;
-  }
-
   void clearPausedReadySegmentId([String? segmentId]) {
     if (segmentId == null || _pausedReadySegmentId == segmentId) {
       _pausedReadySegmentId = null;
-    _waitingResumeForCommit = false;
     }
   }
   String? get activeJobId => _activeJobId;
@@ -340,23 +333,39 @@ class MusicAsyncQueueDriver {
       case 'failed' || 'error':
         _handleJobFailure(segId);
       case 'cancelled' || 'canceled':
+        final wasWaitingResume = _waitingResumeForCommit && snap.isGenerating;
         _clearActiveJob();
+        if (wasWaitingResume && !isProducing) {
+          _waitingResumeForCommit = false;
+          if (!allowAutoPrebuffer) {
+            _waitingThermalRecovery = true;
+          }
+          snap.state = MusicPlaybackState.idle;
+        }
         _onReadinessChanged();
         _onNotify();
     }
   }
 
   void _handleJobFailure(String segId) {
+    final wasWaitingResume = _waitingResumeForCommit && snap.isGenerating;
     _clearActiveJob();
     _errorRetries++;
     if (segId.isNotEmpty) _onFailPendingFavorites(segId);
     _onReadinessChanged();
-    if (snap.isIdle && _canProduceMode) {
+    if ((snap.isIdle || wasWaitingResume) && _canProduceMode) {
+      if (wasWaitingResume) _waitingResumeForCommit = false;
       if (!allowAutoPrebuffer) {
         _waitingThermalRecovery = true;
+        if (wasWaitingResume) snap.state = MusicPlaybackState.idle;
       } else if (_errorRetries <= maxErrorRetries) {
         _onStartForegroundFallback();
+      } else if (wasWaitingResume) {
+        snap.state = MusicPlaybackState.idle;
       }
+    } else if (wasWaitingResume) {
+      _waitingResumeForCommit = false;
+      snap.state = MusicPlaybackState.idle;
     }
     _onNotify();
   }

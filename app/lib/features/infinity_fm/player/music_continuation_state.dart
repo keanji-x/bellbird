@@ -1,5 +1,5 @@
-/// Pure-Dart endless radio continuation, promoted-buffering, and segment-count
-/// reconciliation state machine extracted from [MusicRadioController].
+/// Pure-Dart endless radio continuation and segment-count reconciliation state
+/// machine extracted from [MusicRadioController].
 ///
 /// Intentionally free of Flutter/Widget imports so every invariant can be
 /// verified directly in pure Dart unit tests.
@@ -18,12 +18,6 @@ class MusicContinuationState {
   /// or an eagerly promoted foreground StartGate wait.
   bool _bufferingPaused = false;
 
-  /// True while the foreground segment entered `generating` via seamless
-  /// continuation promotion (rather than cold-start `_startNewSegment`), so
-  /// tapping the primary button pauses the buffering wait instead of killing
-  /// both the promoted segment and the next background prebuffer.
-  bool _isPromotedBuffering = false;
-
   bool _npuReleased = false;
   bool _explicitlyStopped = false;
   int _segmentsPlayed = 0;
@@ -31,7 +25,6 @@ class MusicContinuationState {
 
   bool get continuousRadioActive => _continuousRadioActive;
   bool get bufferingPaused => _bufferingPaused;
-  bool get isPromotedBuffering => _isPromotedBuffering;
   bool get npuReleased => _npuReleased;
   bool get explicitlyStopped => _explicitlyStopped;
   int get segmentsPlayed => _segmentsPlayed;
@@ -53,7 +46,6 @@ class MusicContinuationState {
     required String incomingSegmentId,
     required bool segmentChanged,
     required bool eventBufferingPaused,
-    bool eventPromotedBuffering = false,
     required bool eventNpuReleased,
     required bool isPlayingFavorite,
   }) {
@@ -61,18 +53,6 @@ class MusicContinuationState {
         state == MusicPlaybackState.playing &&
         incomingSegmentId.isNotEmpty) {
       recordSegmentPlayed(incomingSegmentId);
-    }
-
-    if (state == MusicPlaybackState.generating) {
-      if ((segmentChanged || eventPromotedBuffering) &&
-          !isPlayingFavorite &&
-          _continuousRadioActive) {
-        _isPromotedBuffering = true;
-      }
-    } else if (state == MusicPlaybackState.paused && eventBufferingPaused) {
-      // Preserve _isPromotedBuffering across pauses during StartGate wait.
-    } else {
-      _isPromotedBuffering = false;
     }
 
     _bufferingPaused =
@@ -199,7 +179,6 @@ class MusicContinuationState {
   void onStartNewSegment() {
     _bufferingPaused = false;
     _explicitlyStopped = false;
-    _isPromotedBuffering = false;
     _npuReleased = false;
   }
 
@@ -239,7 +218,6 @@ class MusicContinuationState {
 
   void onReset() {
     _bufferingPaused = false;
-    _isPromotedBuffering = false;
     _npuReleased = false;
   }
 
@@ -247,7 +225,6 @@ class MusicContinuationState {
     _continuousRadioActive = false;
     _bufferingPaused = false;
     _explicitlyStopped = false;
-    _isPromotedBuffering = false;
     _npuReleased = false;
   }
 

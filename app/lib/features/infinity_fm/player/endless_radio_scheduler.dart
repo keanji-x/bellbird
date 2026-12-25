@@ -1125,7 +1125,6 @@ class ReplaySlotState {
   /// event was recorded on this snapshot.
   bool applySnapshot({
     required MusicPlaybackState state,
-    required bool bufferedNext,
     required bool stagedReplayReady,
     required String stagedReplayState,
     required int stagedReplayGen,
@@ -1148,14 +1147,6 @@ class ReplaySlotState {
       if (handoffTargetSource.isNotEmpty) {
         handoffSource = handoffTargetSource;
       }
-    }
-    if (bufferedNext) {
-      if (stagedReplayGen > lastStagedGen) {
-        lastStagedGen = stagedReplayGen;
-      }
-      // Preserve handoffSegmentId until confirmed playing/turn change arrives!
-      clearStagedOnly();
-      return false;
     }
     if (stagedReplayHandoff && stagedReplayTrackId.isNotEmpty) {
       if (stagedReplayGen > lastStagedGen) {

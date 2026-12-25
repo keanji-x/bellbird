@@ -342,8 +342,6 @@ void main() {
           segmentId: segA,
           positionMs: 29200,
           durationMs: 29440,
-          bufferedNext: true,
-          bufferedMs: 29440,
           eventSeq: 11,
         ),
       );
@@ -576,8 +574,6 @@ void main() {
           durationMs: 29440,
           handoffTargetSegmentId: 'fav_same_frame',
           handoffTargetSource: 'favorite',
-          bufferedNext: true,
-          bufferedMs: 29440,
           eventSeq: 10,
         ),
       );
@@ -850,7 +846,6 @@ void main() {
           activeTrackSource: 'cached',
           activeContinuousRadio: true,
           playbackInstanceId: 2,
-          bufferedNext: false,
           eventSeq: 20,
         ),
       );
@@ -1255,7 +1250,6 @@ void main() {
           state: MusicPlaybackState.playing,
           segmentId: 'seg_a',
           presetId: 'lofi_piano',
-          bufferedNext: false,
           stagedReplayReady: true,
           stagedReplaySource: 'favorite',
           stagedReplayTrackId: 'fav_up',

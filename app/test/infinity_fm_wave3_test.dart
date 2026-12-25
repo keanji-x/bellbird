@@ -569,8 +569,6 @@ void main() {
           presetId: 'lofi_piano',
           positionMs: 27800,
           durationMs: 28000,
-          bufferedNext: true,
-          bufferedMs: 28000,
           eventSeq: 10,
         )
         ..musicListFavoritesCompleter = favoritesCompleter;

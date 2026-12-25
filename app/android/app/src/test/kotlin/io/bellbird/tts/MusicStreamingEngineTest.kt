@@ -30,6 +30,7 @@ import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
 import io.bellbird.tts.music.runMusicStreamLoop
+import io.bellbird.tts.music.runWithBackgroundNpuHandoff
 import io.bellbird.tts.music.shouldEnterBufferingPaused
 import io.bellbird.tts.music.startCrossfadeTrackIfAllowed
 import java.util.concurrent.CountDownLatch
@@ -1159,5 +1160,59 @@ class MusicStreamingEngineTest {
             BackgroundPreOpenDecision.ABORT_THERMAL,
             evaluateBackgroundPreOpen(isStale = false, thermalAllowed = false),
         )
+    }
+
+    @Test
+    fun runWithBackgroundNpuHandoffAlwaysReleasesHoldingWhenInitOrCleanupThrows() {
+        val handoff = BackgroundNpuHandoff(maxWaitMs = 2_000L)
+        val releasedInit = AtomicInteger(0)
+        val cleanedInit = AtomicInteger(0)
+
+        // 1. Exception during allocation/init (inside block) must run cleanup, releaseEarly, and markReleased.
+        val initErr = runCatching {
+            runWithBackgroundNpuHandoff(
+                handoff = handoff,
+                releaseEarly = { releasedInit.incrementAndGet() },
+                cleanup = { cleanedInit.incrementAndGet() },
+            ) {
+                throw OutOfMemoryError("synthetic alloc failure")
+            }
+        }.exceptionOrNull()
+        assertTrue(initErr is OutOfMemoryError)
+        assertEquals(1, cleanedInit.get())
+        assertEquals(1, releasedInit.get())
+        assertFalse("holding must be cleared after init throw", handoff.isHolding)
+        assertTrue("next foreground await must succeed immediately", handoff.awaitRelease { false })
+
+        // 2. Exception during cleanup/free must NOT skip releaseEarly or markReleased.
+        val releasedFree = AtomicInteger(0)
+        val freeErr = runCatching {
+            runWithBackgroundNpuHandoff(
+                handoff = handoff,
+                releaseEarly = { releasedFree.incrementAndGet() },
+                cleanup = { throw IllegalStateException("stream free exploded") },
+            ) {
+                "ok"
+            }
+        }.exceptionOrNull()
+        assertTrue(freeErr is IllegalStateException)
+        assertEquals(1, releasedFree.get())
+        assertFalse("holding must be cleared after free throw", handoff.isHolding)
+        assertTrue("next foreground await must succeed immediately", handoff.awaitRelease { false })
+
+        // 3. Even if BOTH cleanup and releaseEarly throw, holding is cleared and suppressed error preserved.
+        val bothErr = runCatching {
+            runWithBackgroundNpuHandoff(
+                handoff = handoff,
+                releaseEarly = { throw IllegalStateException("release exploded") },
+                cleanup = { throw IllegalStateException("free exploded") },
+            ) {
+                "ok"
+            }
+        }.exceptionOrNull()
+        assertNotNull(bothErr)
+        assertEquals(1, bothErr!!.suppressed.size)
+        assertFalse(handoff.isHolding)
+        assertTrue(handoff.awaitRelease { false })
     }
 }

@@ -551,7 +551,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int musicSaveFavoriteCount = 0;
   ({bool ok, bool reloading, bool thermalBlocked}) musicStartResult =
       (ok: true, reloading: false, thermalBlocked: false);
-  bool musicPrebufferResult = true;
   ({bool ok, String code}) musicCrossfadeResult = (ok: true, code: 'OK');
   Completer<({bool ok, String code})>? musicCrossfadeGate;
   ({bool ok, String code}) musicPlayFavoriteResult = (ok: true, code: 'OK');
@@ -559,7 +558,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String musicSaveFavoriteCode = 'OK';
   Completer<void>? musicSaveFavoriteGate;
   Completer<({bool ok, bool reloading, bool thermalBlocked})>? musicStartGate;
-  Completer<bool>? musicPrebufferGate;
   Completer<({bool ok, String code})>? musicPlayFavoriteGate;
   Completer<int?>? musicResumeGate;
   MusicPlaybackEvent? musicState;

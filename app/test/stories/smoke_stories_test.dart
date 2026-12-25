@@ -202,8 +202,6 @@ void main() {
             stage: MusicGenStage.done,
             positionMs: 12000,
             durationMs: 30000,
-            bufferedNext: true,
-            bufferedMs: 30000,
             amplitude: 0.62,
             segmentId: segId,
             seed: 1001,

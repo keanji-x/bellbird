@@ -385,7 +385,23 @@ class MusicEventApplier {
           snap.playingFavoriteId == null &&
           hadPendingWait &&
           _onResumePendingWait != null) {
-        unawaited(_onResumePendingWait(playOpGen, isRemotePlay: true));
+        unawaited(
+          _onResumePendingWait(playOpGen, isRemotePlay: true).then((handled) {
+            if (handled || _isDisposed() || !_isActive() || playOpGen != _currentOpGen()) {
+              return;
+            }
+            applyEvent(event);
+            if (!event.remoteHandled &&
+                !continuation.explicitlyStopped &&
+                snap.playingFavoriteId == null &&
+                _allowAutoPrebuffer) {
+              unawaited(_onStartNewSegment(playOpGen));
+            } else if (continuation.continuousRadioActive) {
+              asyncQueue.ensureProducing();
+            }
+            _onNotify();
+          }),
+        );
         _onNotify();
         return true;
       }
@@ -507,7 +523,6 @@ class MusicEventApplier {
       incomingSegmentId: event.segmentId,
       segmentChanged: segmentChanged,
       eventBufferingPaused: event.bufferingPaused,
-      eventPromotedBuffering: false,
       eventNpuReleased: event.npuReleased,
       isPlayingFavorite: _locked || snap.playingFavoriteId != null,
     );
@@ -520,7 +535,6 @@ class MusicEventApplier {
     }
     final isFreshStageFailure = replay.applySnapshot(
       state: event.state,
-      bufferedNext: false,
       stagedReplayReady: event.stagedReplayReady,
       stagedReplayState: event.stagedReplayState,
       stagedReplayGen: event.stagedReplayGen,

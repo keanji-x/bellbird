@@ -235,6 +235,44 @@ internal class BackgroundNpuHandoff(
     }
 }
 
+/**
+ * Exception-safe bracket guaranteeing [cleanup], [releaseEarly], and [BackgroundNpuHandoff.markReleased]
+ * all run even when allocation, init, or free throws; isolates errors so none skips releasing `holding`.
+ */
+internal inline fun <T> runWithBackgroundNpuHandoff(
+    handoff: BackgroundNpuHandoff,
+    releaseEarly: () -> Unit,
+    cleanup: () -> Unit = {},
+    block: () -> T,
+): T {
+    handoff.markAcquired()
+    var primary: Throwable? = null
+    try {
+        return block()
+    } catch (t: Throwable) {
+        primary = t
+        throw t
+    } finally {
+        var cleanupErr: Throwable? = null
+        try {
+            cleanup()
+        } catch (t: Throwable) {
+            if (primary != null) primary.addSuppressed(t) else cleanupErr = t
+        }
+        try {
+            releaseEarly()
+        } catch (t: Throwable) {
+            when {
+                primary != null -> primary.addSuppressed(t)
+                cleanupErr != null -> cleanupErr.addSuppressed(t)
+                else -> cleanupErr = t
+            }
+        }
+        handoff.markReleased()
+        if (cleanupErr != null) throw cleanupErr
+    }
+}
+
 internal data class BackgroundStartOutcome(
     val ok: Boolean, val code: String, val jobId: String = "", val segmentId: String = "", val sessionEpoch: Long = 0L,
 )
@@ -364,28 +402,27 @@ internal class BackgroundCacheProducer(
         val streamErr = PlaybackAdmission.npu.withReleasablePermit(
             enabled = EngineBridge.isHtpActiveIfInitialized(), cancelled = isStale, onTimeout = { timedOut = true },
         ) { releaseEarly ->
-            npuHandoff.markAcquired()
-            val chunkBytes = StereoCrossfadeMixer.SAMPLE_RATE / 5 * StereoCrossfadeMixer.FRAME_BYTES
-            val directBuf = ByteBuffer.allocateDirect(chunkBytes)
-            val tmp = ByteArray(chunkBytes)
-            val metaOut = IntArray(2); val statusOut = IntArray(1); val readProg = LongArray(5)
-            val cancelPtr = EngineBridge.nativeCancelTokenNew()
-            if (cancelPtr == 0L) {
-                releaseEarly()
-                npuHandoff.markReleased()
-                return@withReleasablePermit "CANCEL_TOKEN_FAILED"
-            }
-            try {
+            runWithBackgroundNpuHandoff(
+                handoff = npuHandoff,
+                releaseEarly = releaseEarly,
+                cleanup = { cleanupMusicStreamSlots({}, streamSlot, tokenSlot, stateLock) },
+            ) {
+                val chunkBytes = StereoCrossfadeMixer.SAMPLE_RATE / 5 * StereoCrossfadeMixer.FRAME_BYTES
+                val directBuf = ByteBuffer.allocateDirect(chunkBytes)
+                val tmp = ByteArray(chunkBytes)
+                val metaOut = IntArray(2); val statusOut = IntArray(1); val readProg = LongArray(5)
+                val cancelPtr = EngineBridge.nativeCancelTokenNew()
+                if (cancelPtr == 0L) return@runWithBackgroundNpuHandoff "CANCEL_TOKEN_FAILED"
                 tokenSlot.publish(cancelPtr)
                 when (evaluateBackgroundPreOpen(isStale(), thermalAllowed())) {
-                    BackgroundPreOpenDecision.ABORT_STALE -> return@withReleasablePermit null
-                    BackgroundPreOpenDecision.ABORT_THERMAL -> return@withReleasablePermit "THERMAL_CRITICAL"
+                    BackgroundPreOpenDecision.ABORT_STALE -> return@runWithBackgroundNpuHandoff null
+                    BackgroundPreOpenDecision.ABORT_THERMAL -> return@runWithBackgroundNpuHandoff "THERMAL_CRITICAL"
                     BackgroundPreOpenDecision.PROCEED -> Unit
                 }
                 val streamPtr = EngineBridge.openMusicStream(withIsBackgroundFlag(init.first.requestJson, true), cancelPtr, statusOut, init.second)
-                if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@withReleasablePermit "MUSIC_OPEN_FAILED:${statusOut[0]}"
+                if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@runWithBackgroundNpuHandoff "MUSIC_OPEN_FAILED:${statusOut[0]}"
                 streamSlot.publish(streamPtr)
-                if (!jobState.markGenerating(job.token)) return@withReleasablePermit null
+                if (!jobState.markGenerating(job.token)) return@runWithBackgroundNpuHandoff null
                 var lastProgStage = ""
                 var lastProgCur = -1L
                 var lastProgTot = -1L
@@ -429,10 +466,6 @@ internal class BackgroundCacheProducer(
                     onDecoderChunkMode = {},
                 )
                 (res as? MusicStreamLoopResult.Failed)?.errorCode
-            } finally {
-                cleanupMusicStreamSlots({}, streamSlot, tokenSlot, stateLock)
-                releaseEarly()
-                npuHandoff.markReleased()
             }
         }
         return when { overflowed -> "ASSET_TOO_LARGE"; timedOut -> "NPU_BUSY"; else -> streamErr }
