@@ -95,7 +95,7 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
     let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
     let pipe = AceMusicPipeline::with_backend_and_decoder(assets, tmp.0.clone(), cfg.clone(), Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }), Arc::new(MockDec(dec_calls.clone())));
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi beat".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "ambient lofi beat".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -218,7 +218,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         *v = (i % 7) as f32 * 0.01;
     }
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_30), is_background: false,
     };
@@ -241,7 +241,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
     //    trailing 25 frames (> redo=16), succeeds cleanly, emits exact (50 - 25) frames PCM!
     let ref_60 = vec![0.05f32; 60 * LATENT_DIM];
     let short_req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 8, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_60), is_background: false,
     };
@@ -258,7 +258,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
     //    t / 2 = 25 frames, emitting 25 fresh frames (>= 50%), never 1 frame / 40 ms.
     let ref_49 = vec![0.05f32; 49 * LATENT_DIM];
     let tight_req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "ambient lofi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 9, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_49), is_background: false,
     };
@@ -305,7 +305,7 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
     );
     let mk_req = |caption: &str| MusicRequest {
-        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 3.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 3.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 11, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -400,7 +400,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
         Arc::new(OverlapDec { entered: gpu_entered_d, calls: Arc::new(0.into()) }),
     );
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "ambient overlap".into(), lyrics: "".into(), duration_secs: 10.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "ambient overlap".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 10.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -481,7 +481,7 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
     );
     // 2.0s -> 50 tokens <= 72 frame window -> exactly 1 window, dit_steps=4 -> 5 NFE steps (incl. RK2 midpoint).
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -572,7 +572,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
             Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
         );
         let req = MusicRequest {
-            prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
+            prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
             seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
             quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
         };
@@ -606,7 +606,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "taylor stream".into(), lyrics: "".into(), duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "taylor stream".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -653,7 +653,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
     );
     let mk_req = |dur: f32| MusicRequest {
-        prompt: SongPrompt { caption: "short vs long".into(), lyrics: "".into(), duration_secs: dur, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "short vs long".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: dur, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -698,7 +698,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     let fb_dir = tmp.0.join("fb");
     std::fs::create_dir_all(&fb_dir).unwrap();
     let fb_frames = 16usize;
-    let probe_prompt = SongPrompt { caption: "hi".into(), lyrics: "".into(), duration_secs: 0.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
+    let probe_prompt = SongPrompt { caption: "hi".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 0.2, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
     let probe = prepare_song(&probe_prompt, assets.tokenizer(), assets.special_tokens(), &cfg, fb_frames).unwrap();
     let tight_cap = probe.lm_prefix_ids.len() + probe.target_frames; // fits target_frames (5), fails prefix + 8
     assert!(tight_cap > fb_frames && probe.lm_prefix_ids.len() + DSPARK_BLOCK_SIZE > tight_cap);
@@ -806,7 +806,7 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
         }),
     ));
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "cross segment overlap".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "cross segment overlap".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 21, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -975,7 +975,7 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
     );
     // 5.5s -> 137 frames (> 72 window frames -> 3 DiT windows).
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "multi window release".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "multi window release".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 9, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1063,7 +1063,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
     }
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "dual residency reuse".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "dual residency reuse".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1242,7 +1242,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
     // 8.0s -> 200 frames (> 72 window). With ov16/redo8, Window 3 ends at 184 and finalizes
     // 176 frames >= 128 -> GPU decode #1 starts BEFORE Window 4 LM runs (prefix_len + 184).
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "intra song stream".into(), lyrics: "".into(), duration_secs: 8.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "intra song stream".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 8.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1333,7 +1333,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
 
     // Multi-window 5.5s (137 > 72 frames) with SHORT text (<= 260) -> dit0_s72..tail_s72 + primary front_cond/front_step!
     let short_req = MusicRequest {
-        prompt: SongPrompt { caption: "short text".into(), lyrics: "".into(), duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "short text".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1356,6 +1356,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
             caption: "warm acoustic ambient piano ".repeat(2),
             lyrics: "a".repeat(80),
             duration_secs: 5.5,
+            max_duration_secs: None,
             bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None,
         },
         seed: 2, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -1459,7 +1460,7 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
         dec,
     )), "b");
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "park test".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "park test".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1537,7 +1538,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |c: &str| MusicRequest {
-        prompt: SongPrompt { caption: c.into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: c.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1609,7 +1610,7 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "retry recover".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "retry recover".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1781,7 +1782,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
     }
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "on step drain".into(), lyrics: "".into(), duration_secs: 8.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "on step drain".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 8.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -1892,7 +1893,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     let mut ref_128 = vec![0.0f32; 128 * LATENT_DIM];
     for (i, v) in ref_128.iter_mut().enumerate() { *v = ((i % 13) as f32) * 0.01; }
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_128), is_background: false,
     };
@@ -1920,7 +1921,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
     //    (a) without EOS: BOTH streaming and monolithic keep 255 frames and match bit-for-bit.
     let ref_255 = vec![0.02f32; 255 * LATENT_DIM];
     let full_ref_req = MusicRequest {
-        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255.clone()), is_background: false,
     };
@@ -1946,7 +1947,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
 
     //    (b) with early EOS at 260: BOTH streaming and monolithic cap skip to 130 and match bit-for-bit.
     let eos_req = MusicRequest {
-        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "rolling 256".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 20.8, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 42, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: Some(ref_255), is_background: false,
     };
@@ -2035,7 +2036,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
     write_dspark_test_audits(&tmp.0, &cfg);
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "early eos nfe".into(), lyrics: "".into(), duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "early eos nfe".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 30.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -2128,7 +2129,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
     }
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "warm study piano".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(84), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "warm study piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(84), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -2229,7 +2230,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "cancel reuse".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "cancel reuse".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 2, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -2402,7 +2403,7 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "shared health test".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "shared health test".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -2547,7 +2548,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |caption: &str| MusicRequest {
-        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -3255,7 +3256,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
     );
     let make_req = |caption: &str, depth: Option<usize>| MusicRequest {
-        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), duration_secs: 4.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 4.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: depth, initial_reference_latents: None, is_background: false,
     };
@@ -3439,6 +3440,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
             caption: "ambient".into(),
             lyrics: String::new(),
             duration_secs: 2.0,
+            max_duration_secs: None,
             bpm: Some(90),
             keyscale: None,
             timesignature: None,
@@ -3661,7 +3663,7 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
     .with_thermal(thermal);
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "thermal shift".into(), lyrics: "".into(), duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "thermal shift".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -3846,7 +3848,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     assert!(!pipe.decoder_supports_256());
 
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "cool npu".into(), lyrics: "".into(), duration_secs: 1.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "cool npu".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 1.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 3, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -4396,6 +4398,7 @@ fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
         caption: "warm lofi".into(),
         lyrics: String::new(),
         duration_secs: 28.16,
+        max_duration_secs: None,
         bpm: Some(90),
         keyscale: Some("C major".into()),
         timesignature: Some("4/4".into()),
@@ -4499,7 +4502,7 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
 
     // 29.44s = 736f -> exactly 3 windows * 2 NFE (dit_steps=1 + RK2) = 6 tail calls.
     let req = MusicRequest {
-        prompt: SongPrompt { caption: "ov16 736f".into(), lyrics: "".into(), duration_secs: 29.44, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
+        prompt: SongPrompt { caption: "ov16 736f".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 29.44, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 13, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
         quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false,
     };
@@ -4629,6 +4632,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         caption: "a".into(),
         lyrics: String::new(),
         duration_secs: 2.0,
+        max_duration_secs: None,
         bpm: None,
         keyscale: None,
         timesignature: None,
@@ -4671,6 +4675,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         caption: "warm piano".into(),
         lyrics: String::new(),
         duration_secs: 60.0,
+        max_duration_secs: None,
         bpm: Some(90),
         keyscale: Some("C major".into()),
         timesignature: Some("4/4".into()),
@@ -4697,6 +4702,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         caption: "indie ballad".into(),
         lyrics: zh_lyrics,
         duration_secs: 115.84,
+        max_duration_secs: None,
         bpm: Some(88),
         keyscale: Some("G major".into()),
         timesignature: Some("4/4".into()),
@@ -4763,11 +4769,48 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let pipe_1936 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_1936, tmp.0.clone(), mk_cfg(cap_1936, 256, true, None, true),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
-        meta,
+        meta.clone(),
     );
-    let req_105 = SongPrompt { duration_secs: 105.0, ..probe };
+    let req_105 = SongPrompt { duration_secs: 105.0, ..probe.clone() };
     assert_eq!(pipe_1936.resolve_segment_duration_ms(&req_105), 77_440);
     assert_eq!(pipe_1936.capabilities().max_duration_ms, 77_440);
+
+    // 8. Decoupled max_duration_secs: valid ceiling preserves duration_secs probing,
+    //    over-capacity duration_secs still clamps downward, invalid ceilings return 0.
+    let decoupled_fit = SongPrompt { duration_secs: 48.64, max_duration_secs: Some(77.44), ..probe.clone() };
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&decoupled_fit), 0);
+    let decoupled_clamp = SongPrompt { duration_secs: 105.0, max_duration_secs: Some(120.0), ..probe.clone() };
+    assert_eq!(pipe_1936.resolve_segment_duration_ms(&decoupled_clamp), 77_440);
+    for bad_max in [48.63, f32::NAN, f32::INFINITY, 120.1] {
+        let bad = SongPrompt { duration_secs: 48.64, max_duration_secs: Some(bad_max), ..probe.clone() };
+        assert_eq!(pipe_v7.resolve_segment_duration_ms(&bad), 0, "bad_max={bad_max}");
+    }
+
+    // 9. P1 #1: explicit max_duration_secs in [28.16, 29.44) suppresses default 28.16 -> 29.44 upgrade.
+    let def_29 = SongPrompt { duration_secs: 28.16, max_duration_secs: Some(29.0), ..probe.clone() };
+    let def_2944 = SongPrompt { duration_secs: 28.16, max_duration_secs: Some(29.44), ..probe.clone() };
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&def_29), 28_160);
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&def_2944), 29_440);
+
+    // 10. P1 #2: non-window-aligned 1900 usable frames clamps 77.44/106.24 to 67.84 (1696f).
+    let cap_1900 = pref_1936 + 1900;
+    let assets_1900 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("c1900.qtts"), cap_1900, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_1900 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_1900.clone(), tmp.0.clone(), mk_cfg(cap_1900, 256, true, None, true),
+        Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+        meta,
+    );
+    let req_77_106 = SongPrompt { duration_secs: 77.44, max_duration_secs: Some(106.24), ..probe.clone() };
+    assert_eq!(pipe_1900.resolve_segment_duration_ms(&req_77_106), 67_840);
+    let clamped_67 = SongPrompt { duration_secs: 67.84, max_duration_secs: Some(67.84), ..probe };
+    assert_eq!(
+        prepare_song(&clamped_67, assets_1900.tokenizer(), assets_1900.special_tokens(), &mk_cfg(cap_1900, 256, true, None, true), 2896)
+            .unwrap()
+            .target_frames,
+        1696
+    );
 
     // Exhaustive round-trip check across all 12 aligned 256f windows (256..=2896) and all 50..=3000.
     for frames in 50usize..=3000 {
@@ -4775,4 +4818,77 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         let roundtrip = ((dur_f32 as f64 * 25.0) + 1e-4).floor() as usize;
         assert_eq!(roundtrip, frames, "f64/25 -> f32 roundtrip failed for frames={frames}");
     }
+}
+
+#[test]
+fn stateful_lm_early_eos_emits_final_reconciled_progress() {
+    struct EosStatefulSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        eos_at: usize,
+        prefix_len: usize,
+    }
+    impl CompiledSubgraph for EosStatefulSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+            for o in outs {
+                o.data.fill(0.0);
+                if self.id == "music5" && o.name.to_str().unwrap_or("") == "hidden_out" {
+                    let rows = o.data.len() / LM_WIDTH;
+                    for r in 0..rows {
+                        if pos + r >= self.prefix_len && (pos + r - self.prefix_len) >= self.eos_at {
+                            o.data[r * LM_WIDTH] = 50.0;
+                        }
+                    }
+                } else if self.id == "head" {
+                    o.data[1] = 1.0;
+                }
+            }
+            Ok(())
+        }
+    }
+    struct EosStatefulBe { health: Arc<AccelBackendHealth>, eos_at: usize, prefix_len: usize }
+    impl AccelBackend for EosStatefulBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(EosStatefulSg { id: id.to_string(), health: self.health.clone(), info, eos_at: self.eos_at, prefix_len: self.prefix_len }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("stateful_eos_prog");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    let prompt = SongPrompt { caption: "early eos".into(), lyrics: "".into(), duration_secs: 2.0, max_duration_secs: None, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
+    let lm_prefix_ids = prepare_song(&prompt, assets.tokenizer(), assets.special_tokens(), &cfg, 72).unwrap().lm_prefix_ids;
+    let be: Arc<dyn AccelBackend> = Arc::new(EosStatefulBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 4, prefix_len: lm_prefix_ids.len() });
+    let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+    let flash = Flash::from_backend(
+        be, &tmp.0, music::shard_ids(), PerfHint::Burst, Some(exp),
+        cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
+    ).unwrap();
+    flash.activate_npu().unwrap();
+    let mut prog = Vec::new();
+    let mut cb = |cur: usize, tot: usize| prog.push((cur, tot));
+    let toks = music::generate_stateful_in_memory(
+        &flash, &assets, &cfg, &lm_prefix_ids, 20, 7,
+        SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+        Some(&mut cb), &CancelToken::new(),
+    ).unwrap();
+    assert!(toks.len() < 20 && !toks.is_empty(), "expected early EOS, got len={}", toks.len());
+    assert_eq!(prog.last().copied(), Some((toks.len(), toks.len())));
 }

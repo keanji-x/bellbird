@@ -876,6 +876,11 @@ impl DsparkSession {
                 if next >= v {
                     self.finished = true;
                     if let Some(cb) = on_step.as_deref_mut() { cb()?; }
+                    if self.history.len() < self.max_tokens {
+                        if let Some(cb) = on_progress.as_deref_mut() {
+                            cb(self.history.len(), self.history.len());
+                        }
+                    }
                     break;
                 }
                 self.history.push(next);
@@ -1043,6 +1048,11 @@ impl DsparkSession {
             if let Some(cb) = on_step.as_deref_mut() { cb()?; }
             if stopped || self.history.len() >= self.max_tokens {
                 self.finished = true;
+                if stopped && self.history.len() < self.max_tokens {
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(self.history.len(), self.history.len());
+                    }
+                }
                 break;
             }
         }

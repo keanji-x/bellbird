@@ -4,6 +4,7 @@ import io.bellbird.tts.engine.StrictJsonParser
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToLong
 
 private fun parseRequestObject(requestJson: String): Map<String, Any?>? = runCatching {
     StrictJsonParser(
@@ -79,24 +80,87 @@ internal fun resolveAlignedRequestDuration(
     if (!dur.isFinite() || dur <= 0.0) {
         return requestJson to parsedMs
     }
+    val maxDurRaw = strictObj["max_duration_secs"]
+    val allowsDefaultUpgrade = when {
+        !strictObj.containsKey("max_duration_secs") -> true
+        maxDurRaw is Number -> {
+            val maxDur = maxDurRaw.toDouble()
+            maxDur.isFinite() && maxDur >= 29.44
+        }
+        else -> false
+    }
     val isDefaultUpgrade = resolvedDurationMs == ALIGNED_NPU_SEGMENT_MS &&
-        abs(dur - DEFAULT_RADIO_SEGMENT_SECS) <= DEFAULT_RADIO_DURATION_EPS
+        abs(dur - DEFAULT_RADIO_SEGMENT_SECS) <= DEFAULT_RADIO_DURATION_EPS &&
+        allowsDefaultUpgrade
     val isDownwardClamp = resolvedDurationMs in MIN_CLAMP_DURATION_MS until parsedMs
     if (!isDefaultUpgrade && !isDownwardClamp) {
         return requestJson to parsedMs
     }
-    val scanner = TopLevelObjectSpanScanner(requestJson)
-    val matches = scanner.findTopLevelValueSpans("duration_secs")
+    val matches = TopLevelObjectSpanScanner(requestJson).findTopLevelValueSpans("duration_secs")
     if (matches.size != 1) {
         return requestJson to parsedMs
     }
-    val span = matches[0]
     val targetLiteral = formatDurationSecs(resolvedDurationMs)
-    val sb = StringBuilder(requestJson.length + targetLiteral.length)
-    sb.append(requestJson, 0, span.first)
-    sb.append(targetLiteral)
-    sb.append(requestJson, span.last + 1, requestJson.length)
+    val spansToRewrite = mutableListOf(matches[0])
+    if (isDownwardClamp && strictObj.containsKey("max_duration_secs")) {
+        if (maxDurRaw !is Number) {
+            return requestJson to parsedMs
+        }
+        val maxVal = maxDurRaw.toDouble()
+        if (!maxVal.isFinite()) {
+            return requestJson to parsedMs
+        }
+        if (maxVal > resolvedDurationMs / 1000.0) {
+            val maxSpans = TopLevelObjectSpanScanner(requestJson).findTopLevelValueSpans("max_duration_secs")
+            if (maxSpans.size != 1) {
+                return requestJson to parsedMs
+            }
+            spansToRewrite.add(maxSpans[0])
+        }
+    }
+    val sb = StringBuilder(requestJson)
+    for (span in spansToRewrite.sortedByDescending { it.first }) {
+        sb.replace(span.first, span.last + 1, targetLiteral)
+    }
     return sb.toString() to resolvedDurationMs
+}
+
+private const val MAX_REQUEST_DURATION_SECS = 120.0
+
+/**
+ * Parses top-level `"max_duration_secs"` to compute the conservative duration budget
+ * for [StreamingStartGate]. Fails closed to [alignedDurationMs] when [wasClampedDown] is
+ * true, [alignedDurationMs] <= 0, or the JSON field is absent/malformed/duplicate/invalid.
+ */
+internal fun parseStartGateBudgetDurationMs(
+    requestJson: String,
+    alignedDurationMs: Long,
+    wasClampedDown: Boolean,
+    maxCapMs: Long = 0L,
+): Long {
+    if (wasClampedDown || alignedDurationMs <= 0L) {
+        return alignedDurationMs
+    }
+    val strictObj = runCatching {
+        StrictJsonParser(
+            requestJson,
+            allowDuplicateKeys = false,
+            maxDepth = 32,
+            overflowIntToDouble = true,
+            countContainerDepthOnly = true,
+        ).parseRootObject()
+    }.getOrNull() ?: return alignedDurationMs
+    val raw = strictObj["max_duration_secs"] ?: return alignedDurationMs
+    if (raw !is Number) {
+        return alignedDurationMs
+    }
+    val secs = raw.toDouble()
+    if (!secs.isFinite() || secs > MAX_REQUEST_DURATION_SECS || secs <= alignedDurationMs / 1000.0) {
+        return alignedDurationMs
+    }
+    val rawMs = (secs * 1000.0).roundToLong()
+    val capped = if (maxCapMs > 0L) minOf(rawMs, maxCapMs) else rawMs
+    return maxOf(capped, alignedDurationMs)
 }
 
 /**

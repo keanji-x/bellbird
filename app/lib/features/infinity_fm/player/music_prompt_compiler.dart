@@ -20,6 +20,7 @@ class MusicTrackPlan {
     required this.compiledCaption,
     required this.compiledLyrics,
     required this.durationSecs,
+    this.maxDurationSecs,
     required this.bpm,
     required this.keyscale,
     required this.timesignature,
@@ -55,6 +56,7 @@ class MusicTrackPlan {
       combinedTextTokens,
       textBudgetLimit;
   final double durationSecs;
+  final double? maxDurationSecs;
   final bool isVocal,
       exceedsLyricCapacity,
       exceedsPromptCapacity,
@@ -64,7 +66,7 @@ class MusicTrackPlan {
 
   List<Object?> get _props => [
     planId, mode, stationId, stationRevision, compiledCaption, compiledLyrics,
-    durationSecs, bpm, keyscale, timesignature, seed, renderMode,
+    durationSecs, maxDurationSecs, bpm, keyscale, timesignature, seed, renderMode,
     lyricId, lyricRevision, lyricTitleSnapshot, lyricsSnapshot, isVocal,
     estimatedLyricTokens, lyricTokenLimit, exceedsLyricCapacity,
     estimatedPromptTokens, promptTokenLimit, exceedsPromptCapacity,
@@ -77,6 +79,8 @@ class MusicTrackPlan {
       'caption': compiledCaption,
       'lyrics': compiledLyrics,
       'duration_secs': durationSecs,
+      if (!warmupOnly && maxDurationSecs != null)
+        'max_duration_secs': maxDurationSecs,
       'quality_profile': renderMode.qualityProfile,
       'bpm': bpm,
       'keyscale': keyscale,
@@ -116,6 +120,8 @@ class MusicPromptCompiler {
   static const double defaultFullInstrumentalDurationSecs = 58.24;
   static const double defaultMinVocalWindowSecs = 29.44;
   static const double defaultMaxVocalDurationSecs = 106.24;
+  /// Headroom added to vocal requests (`3 × 240f` windows) so LM can emit natural EOS.
+  static const double defaultVocalEosHeadroomSecs = 28.8;
   static const int defaultPromptMaxTokens = 256;
   static const int defaultLyricsMaxTokens = 384;
   static const int defaultTextBudgetTokens = 510;
@@ -487,6 +493,12 @@ class MusicPromptCompiler {
         (capabilities != null && capabilities.maxDurationMs > 0)
         ? (capabilities.maxDurationMs / 1000.0).clamp(2.0, 120.0)
         : 120.0;
+    final winF = (capabilities != null && capabilities.windowFrames > 0)
+        ? capabilities.windowFrames
+        : defaultWindowFrames;
+    final strF = (capabilities != null && capabilities.windowStrideFrames > 0)
+        ? capabilities.windowStrideFrames
+        : defaultWindowStrideFrames;
     final durationSecs = (durationSecsOverride != null && durationSecsOverride.isFinite)
         ? durationSecsOverride.clamp(2.0, maxAllowedSecs)
         : isVocal
@@ -501,12 +513,8 @@ class MusicPromptCompiler {
         ? _roundHundredths(
             _snapToWindowSecs(
               defaultFullInstrumentalDurationSecs,
-              capabilities.windowFrames > 0
-                  ? capabilities.windowFrames
-                  : defaultWindowFrames,
-              capabilities.windowStrideFrames > 0
-                  ? capabilities.windowStrideFrames
-                  : defaultWindowStrideFrames,
+              winF,
+              strF,
               maxAllowedSecs,
             ),
           )
@@ -518,6 +526,22 @@ class MusicPromptCompiler {
             ),
           )
         : math.min(defaultInstrumentalDurationSecs, maxAllowedSecs);
+    double? maxDurationSecs;
+    if (isVocal) {
+      final vocalCeilingCap = math.max(
+        durationSecs,
+        math.min(defaultMaxVocalDurationSecs, maxAllowedSecs),
+      );
+      final snapped = _snapToWindowSecs(
+        math.min(vocalCeilingCap, durationSecs + defaultVocalEosHeadroomSecs),
+        winF,
+        strF,
+        vocalCeilingCap,
+      );
+      if (snapped > durationSecs + 0.01) {
+        maxDurationSecs = _roundHundredths(snapped);
+      }
+    }
     final compiledCaption = compileCaption(
       baseCaption: baseCaption,
       isVocal: isVocal,
@@ -570,6 +594,7 @@ class MusicPromptCompiler {
       compiledCaption: compiledCaption,
       compiledLyrics: compiledLyrics,
       durationSecs: durationSecs,
+      maxDurationSecs: maxDurationSecs,
       bpm: safeBpm,
       keyscale: keyscale.trim().isNotEmpty ? keyscale.trim() : 'C minor',
       timesignature: timesignature.trim().isNotEmpty ? timesignature.trim() : '4',

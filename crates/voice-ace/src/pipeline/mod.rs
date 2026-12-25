@@ -302,6 +302,7 @@ impl AceMusicPipeline {
             caption: "a".to_string(),
             lyrics: String::new(),
             duration_secs: 2.0,
+            max_duration_secs: None,
             bpm: None,
             keyscale: None,
             timesignature: None,
@@ -398,22 +399,32 @@ impl AceMusicPipeline {
         if !prompt.duration_secs.is_finite() || !(2.0..=120.0).contains(&prompt.duration_secs) {
             return 0;
         }
+        if let Some(m) = prompt.max_duration_secs {
+            if !m.is_finite() || m < prompt.duration_secs || m > 120.0 {
+                return 0;
+            }
+        }
+        let mut base = prompt.clone();
+        base.max_duration_secs = None;
         let max_frames = self
             .cfg
             .capacity
             .min(self.cfg.frames.saturating_mul(16))
             .max(self.cfg.frames);
         let overlap = flow::window_overlap(self.cfg.frames);
-        let is_default_radio = (prompt.duration_secs - 28.16f32).abs() <= 1e-4;
-        let requested_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4)
+        let is_default_radio = (base.duration_secs - 28.16f32).abs() <= 1e-4;
+        let requested_frames = ((base.duration_secs as f64 * 25.0) + 1e-4)
             .floor()
             .clamp(
                 MIN_REQUEST_DURATION_FRAMES as f64,
                 MAX_REQUEST_DURATION_FRAMES as f64,
             ) as usize;
         if is_default_radio {
-            if self.uses_npu_decoder() && self.cfg.frames == 256 {
-                let mut candidate = prompt.clone();
+            if self.uses_npu_decoder()
+                && self.cfg.frames == 256
+                && prompt.max_duration_secs.is_none_or(|m| m >= 29.44f32)
+            {
+                let mut candidate = base.clone();
                 candidate.duration_secs = 29.44;
                 if let Ok(p) = prepare_song(
                     &candidate,
@@ -432,7 +443,7 @@ impl AceMusicPipeline {
                     }
                 }
             }
-            let mut default_candidate = prompt.clone();
+            let mut default_candidate = base.clone();
             default_candidate.duration_secs = 28.16;
             if let Ok(p) = prepare_song(
                 &default_candidate,
@@ -451,7 +462,7 @@ impl AceMusicPipeline {
                 }
             }
         } else if let Ok(p) = prepare_song(
-            prompt,
+            &base,
             self.assets.tokenizer(),
             self.assets.special_tokens(),
             &self.cfg,
@@ -462,7 +473,7 @@ impl AceMusicPipeline {
             }
         }
 
-        let mut min_prompt = prompt.clone();
+        let mut min_prompt = base.clone();
         min_prompt.duration_secs = 2.0;
         let Ok(min_probe) = prepare_song(
             &min_prompt,
@@ -480,7 +491,7 @@ impl AceMusicPipeline {
             .min(requested_frames)
             .min(max_frames)
             .min(MAX_REQUEST_DURATION_FRAMES);
-        self.first_fitting_duration_ms(prompt, avail, max_frames, overlap)
+        self.first_fitting_duration_ms(&base, avail, max_frames, overlap)
     }
 
     /// Attach a shared OS/battery thermal source updated by `EngineRuntime`.
