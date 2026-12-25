@@ -1499,6 +1499,7 @@ class MusicRadioController extends ChangeNotifier {
     String lyricId, {
     bool startImmediately = true,
     MusicTuneConfig? baseTune,
+    String? requestedLyricId,
   }) async {
     if (_disposed) return;
     final draft = _studioController.lyricById(lyricId);
@@ -1509,6 +1510,7 @@ class MusicRadioController extends ChangeNotifier {
     await applyTune(
       src.copyWith(customLyrics: draft.rawLyrics, activeLyricId: draft.id),
       startImmediately: startImmediately,
+      requestedLyricId: requestedLyricId,
     );
   }
 
@@ -1881,7 +1883,7 @@ class MusicRadioController extends ChangeNotifier {
     if (draft == null || draft.revision != initialRev) return;
     final beforeStartGen = _opGen;
     if (lock) {
-      await lockLyric(lyricId, startImmediately: true, baseTune: tune);
+      await lockLyric(lyricId, startImmediately: true, baseTune: tune, requestedLyricId: draft.id);
     } else {
       final src = tune ?? _tune;
       if (src.presetId == _tune.presetId) _previousStationId = null;
@@ -2860,6 +2862,7 @@ class MusicRadioController extends ChangeNotifier {
       if (requestedLyricId != null) {
         _clearPendingStartAfterCooldown();
         _intent = const FreeRadioIntent();
+        _tune = _tune.copyWith(clearCustomLyrics: true, clearActiveLyricId: true);
       } else {
         _setPendingStartAfterCooldown(gen, seedOverride: seedOverride);
       }
@@ -2966,6 +2969,7 @@ class MusicRadioController extends ChangeNotifier {
       if (requestedLyricId != null) {
         _clearPendingStartAfterCooldown();
         _intent = const FreeRadioIntent();
+        _tune = _tune.copyWith(clearCustomLyrics: true, clearActiveLyricId: true);
       } else {
         if (_intent case final FreeRadioIntent f when consumedQueued != null && f.queuedNextLyricId == null) _intent = f.withQueuedLyric(consumedQueued);
         _setPendingStartAfterCooldown(gen, seedOverride: seedOverride);
