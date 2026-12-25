@@ -1,7 +1,7 @@
 https://github.com/user-attachments/assets/77ac439b-33ad-436b-aca7-c312dbc2bb0a
 
 <p align="center">
-  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a>
+  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/#ios-waitlist">iOS 版预约 ↗</a>
 </p>
 
 # Bellbird
@@ -37,6 +37,8 @@ Bellbird 是一款开源的 Android 朗读引擎，语音推理 100% 离线运�
 <!-- support:end -->
 
 **开始听书**　安装 `v0.4.0` 主程序 APK，打开 Bellbird 在应用内选源下载 `.bbpack` 模型（国内站 ModelScope / 国际站 Hugging Face / 本地单文件或文件夹导入），将 Bellbird 设为系统首选朗读引擎，再到阅读器里选择「系统朗读」。
+
+正在用 iPhone？[预约 iOS TestFlight 体验 ↗](https://keanji-x.github.io/bellbird/#ios-waitlist)。
 
 ## 试听
 

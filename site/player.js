@@ -1040,14 +1040,14 @@ if (en) {
     "#prev": "Previous voice",
     "#forward": "Next voice",
     main: "Narration sample",
-    input: "Seek",
+    ".scale input": "Seek",
   })) {
     $(selector).setAttribute("aria-label", label);
   }
 }
 const audio = $("audio"),
   screenEl = $(".screen"),
-  slider = $("input"),
+  slider = $(".scale input"),
   picker = $("#picker");
 const rates = [1, 1.25, 1.5, 2];
 let index = 0,
