@@ -30,6 +30,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 internal fun isBenchmarkTargetStillInstalled(
@@ -108,6 +109,7 @@ internal enum class ExportPhase {
 }
 
 internal class ExportSlot<T>(
+    val owner: Any,
     val requestCode: Int,
     val isSelfCheckWav: Boolean,
     val payload: T,
@@ -117,40 +119,47 @@ internal class ExportSlot<T>(
 /** Thread-safe single-flight coordinator spanning picker display and background write. */
 internal class ExportCoordinator<T> {
     private val slot = AtomicReference<ExportSlot<T>?>(null)
+    private val nextSeq = AtomicInteger(0)
 
-    fun tryBegin(requestCode: Int, isSelfCheckWav: Boolean, payload: T): ExportSlot<T>? {
-        val next = ExportSlot(requestCode, isSelfCheckWav, payload, ExportPhase.AWAITING_PICKER)
+    fun tryBegin(owner: Any, isSelfCheckWav: Boolean, payload: T): ExportSlot<T>? {
+        if (slot.get() != null) return null
+        val code = DiagnosticsChannelHandler.REQ_SAVE_EXPORT_MIN + (nextSeq.getAndIncrement() and 63)
+        val next = ExportSlot(owner, code, isSelfCheckWav, payload, ExportPhase.AWAITING_PICKER)
         return if (slot.compareAndSet(null, next)) next else null
     }
 
-    fun releaseAwaitingPicker(expected: ExportSlot<T>): Boolean =
-        expected.phase == ExportPhase.AWAITING_PICKER && slot.compareAndSet(expected, null)
-
-    fun releaseAwaitingPicker(requestCode: Int): ExportSlot<T>? {
-        while (true) {
-            val cur = slot.get() ?: return null
-            if (cur.phase != ExportPhase.AWAITING_PICKER || cur.requestCode != requestCode) return null
-            if (slot.compareAndSet(cur, null)) return cur
+    fun awaitingFor(owner: Any, requestCode: Int): ExportSlot<T>? {
+        val cur = slot.get() ?: return null
+        return if (cur.phase == ExportPhase.AWAITING_PICKER && cur.owner === owner && cur.requestCode == requestCode) {
+            cur
+        } else {
+            null
         }
     }
 
-    fun transitionToWriting(requestCode: Int): ExportSlot<T>? {
-        while (true) {
-            val cur = slot.get() ?: return null
-            if (cur.phase != ExportPhase.AWAITING_PICKER || cur.requestCode != requestCode) return null
-            val next = ExportSlot(cur.requestCode, cur.isSelfCheckWav, cur.payload, ExportPhase.WRITING)
-            if (slot.compareAndSet(cur, next)) return next
-        }
+    fun cancelAwaitingPicker(expected: ExportSlot<T>): Boolean =
+        expected.phase == ExportPhase.AWAITING_PICKER && slot.compareAndSet(expected, null)
+
+    fun transitionToWriting(expected: ExportSlot<T>): ExportSlot<T>? {
+        if (expected.phase != ExportPhase.AWAITING_PICKER) return null
+        val next = ExportSlot(
+            expected.owner,
+            expected.requestCode,
+            expected.isSelfCheckWav,
+            expected.payload,
+            ExportPhase.WRITING,
+        )
+        return if (slot.compareAndSet(expected, next)) next else null
     }
 
     fun finishWriting(token: ExportSlot<T>): Boolean =
         token.phase == ExportPhase.WRITING && slot.compareAndSet(token, null)
 
-    /** Clear only AWAITING_PICKER; leave WRITING for its worker to release once. */
-    fun clearIfAwaitingPicker(): ExportSlot<T>? {
+    /** Clear only this owner's AWAITING_PICKER slot; leave WRITING and other owners untouched. */
+    fun destroyAwaitingPicker(owner: Any): ExportSlot<T>? {
         while (true) {
             val cur = slot.get() ?: return null
-            if (cur.phase != ExportPhase.AWAITING_PICKER) return null
+            if (cur.phase != ExportPhase.AWAITING_PICKER || cur.owner !== owner) return null
             if (slot.compareAndSet(cur, null)) return cur
         }
     }
@@ -179,9 +188,10 @@ internal class DiagnosticsChannelHandler(
     private val activityDestroyed: AtomicBoolean,
 ) : TtsMethodHandler {
     companion object {
-        internal const val REQ_SAVE_SELF_CHECK = 4103
-        internal const val REQ_SAVE_DIAGNOSTICS_REPORT = 4104
+        internal const val REQ_SAVE_EXPORT_MIN = 4200
+        internal const val REQ_SAVE_EXPORT_MAX = 4263
         internal const val MAX_EXPORT_REPORT_BYTES = 128 * 1024
+        internal fun isExportRequestCode(code: Int): Boolean = code in REQ_SAVE_EXPORT_MIN..REQ_SAVE_EXPORT_MAX
         private val selfCheckGate = SelfCheckGate()
         private val exportCoordinator = ExportCoordinator<PendingExport>()
     }
@@ -324,25 +334,24 @@ internal class DiagnosticsChannelHandler(
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQ_SAVE_SELF_CHECK && requestCode != REQ_SAVE_DIAGNOSTICS_REPORT) return false
-        val cur = exportCoordinator.current() ?: return true
-        if (cur.phase != ExportPhase.AWAITING_PICKER || cur.requestCode != requestCode) return true
-        val isWav = cur.isSelfCheckWav
+        if (!isExportRequestCode(requestCode)) return false
+        val slot = exportCoordinator.awaitingFor(this, requestCode) ?: return true
+        val isWav = slot.isSelfCheckWav
         val uri = data?.data
         val clip = if (isWav) selfCheckClip else null
-        val reportBytes = if (isWav) null else cur.payload.reportBytes
+        val reportBytes = if (isWav) null else slot.payload.reportBytes
         val payloadReady = if (isWav) clip != null else reportBytes != null
         if (resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content" || !payloadReady) {
-            val released = exportCoordinator.releaseAwaitingPicker(requestCode) ?: return true
-            if (released.isSelfCheckWav) selfCheckGate.endExport()
+            if (!exportCoordinator.cancelAwaitingPicker(slot)) return true
+            if (isWav) selfCheckGate.endExport()
             completeReply(
-                released.payload.pending,
+                slot.payload.pending,
                 if (resultCode == Activity.RESULT_CANCELED) null else false,
                 synchronous = true,
             )
             return true
         }
-        val writing = exportCoordinator.transitionToWriting(requestCode) ?: return true
+        val writing = exportCoordinator.transitionToWriting(slot) ?: return true
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {
@@ -378,7 +387,7 @@ internal class DiagnosticsChannelHandler(
 
     override fun onDestroy() {
         selfCheckClip = null
-        exportCoordinator.clearIfAwaitingPicker()?.let { slot ->
+        exportCoordinator.destroyAwaitingPicker(this)?.let { slot ->
             if (slot.isSelfCheckWav) selfCheckGate.endExport()
             completeReply(slot.payload.pending, null, synchronous = true)
         }
@@ -566,14 +575,13 @@ internal class DiagnosticsChannelHandler(
     }
 
     private fun launchCreateDocument(
-        requestCode: Int,
         isSelfCheckWav: Boolean,
         export: PendingExport,
         mimeType: String,
         title: String,
         onAbort: () -> Unit,
     ) {
-        val slot = exportCoordinator.tryBegin(requestCode, isSelfCheckWav, export)
+        val slot = exportCoordinator.tryBegin(this, isSelfCheckWav, export)
         if (slot == null) {
             onAbort()
             completeReply(export.pending, false, synchronous = true)
@@ -587,10 +595,10 @@ internal class DiagnosticsChannelHandler(
                     type = mimeType
                     putExtra(Intent.EXTRA_TITLE, title)
                 },
-                requestCode,
+                slot.requestCode,
             )
         } catch (_: Exception) {
-            if (exportCoordinator.releaseAwaitingPicker(slot)) {
+            if (exportCoordinator.cancelAwaitingPicker(slot)) {
                 onAbort()
                 completeReply(export.pending, false, synchronous = true)
             }
@@ -603,7 +611,6 @@ internal class DiagnosticsChannelHandler(
         }
         val export = PendingExport(registerReply(result, null))
         launchCreateDocument(
-            REQ_SAVE_SELF_CHECK,
             isSelfCheckWav = true,
             export = export,
             mimeType = "audio/wav",
@@ -616,7 +623,6 @@ internal class DiagnosticsChannelHandler(
         val bytes = encodeExportReportUtf8(raw) ?: return result.success(false)
         val export = PendingExport(registerReply(result, null), bytes)
         launchCreateDocument(
-            REQ_SAVE_DIAGNOSTICS_REPORT,
             isSelfCheckWav = false,
             export = export,
             mimeType = "text/plain",

@@ -696,10 +696,11 @@ class DiagnosticsTest {
     }
 
     @Test fun exportCoordinatorEnforcesMutexAndSingleReleaseAcrossPickerWriteAndDestroy() {
-        assertEquals(4104, DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT)
-        assertNotEquals(DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK, DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT)
-        val wavReq = DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK
-        val txtReq = DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT
+        assertFalse(DiagnosticsChannelHandler.isExportRequestCode(4199))
+        assertTrue(DiagnosticsChannelHandler.isExportRequestCode(4200))
+        assertTrue(DiagnosticsChannelHandler.isExportRequestCode(4263))
+        assertFalse(DiagnosticsChannelHandler.isExportRequestCode(4264))
+        val owner = Any()
         val replies = mutableListOf<Any?>()
         val result = object : io.flutter.plugin.common.MethodChannel.Result {
             override fun success(r: Any?) { replies.add(r) }
@@ -713,16 +714,16 @@ class DiagnosticsTest {
         val id1 = gate.begin()!!
         gate.complete(true)
         assertTrue(gate.beginExport(id1))
-        val wavPending = PendingExport(PendingReply(result, null))
-        assertNotNull(coord.tryBegin(wavReq, true, wavPending))
-        assertNull(coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(1))))
-        val wavWriting = coord.transitionToWriting(wavReq)!!
+        val wavSlot = coord.tryBegin(owner, true, PendingExport(PendingReply(result, null)))!!
+        assertNull(coord.tryBegin(owner, false, PendingExport(PendingReply(result, null), byteArrayOf(1))))
+        val wavWriting = coord.transitionToWriting(wavSlot)!!
         assertEquals(ExportPhase.WRITING, wavWriting.phase)
-        assertNull(coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(2))))
-        assertNull(coord.releaseAwaitingPicker(wavReq))
-        assertNull(coord.transitionToWriting(wavReq))
+        assertNull(coord.tryBegin(owner, false, PendingExport(PendingReply(result, null), byteArrayOf(2))))
+        assertNull(coord.awaitingFor(owner, wavSlot.requestCode))
+        assertFalse(coord.cancelAwaitingPicker(wavSlot))
+        assertNull(coord.transitionToWriting(wavSlot))
         // onDestroy during WRITING must not release slot or gate early.
-        assertNull(coord.clearIfAwaitingPicker())
+        assertNull(coord.destroyAwaitingPicker(owner))
         assertTrue(wavWriting.payload.pending.complete(null))
         assertNull(gate.begin()) // gate still held by worker
         assertTrue(coord.finishWriting(wavWriting))
@@ -732,23 +733,84 @@ class DiagnosticsTest {
         assertEquals(listOf<Any?>(null), replies)
 
         // 2. TXT writing blocks both WAV and TXT until finished.
-        val txtWriting = coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(3, 4)))
-            ?.let { coord.transitionToWriting(txtReq) }!!
-        assertNull(coord.tryBegin(wavReq, true, PendingExport(PendingReply(result, null))))
-        assertNull(coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(5))))
-        assertNull(coord.clearIfAwaitingPicker())
+        val txtSlot = coord.tryBegin(owner, false, PendingExport(PendingReply(result, null), byteArrayOf(3, 4)))!!
+        val txtWriting = coord.transitionToWriting(txtSlot)!!
+        assertNull(coord.tryBegin(owner, true, PendingExport(PendingReply(result, null))))
+        assertNull(coord.tryBegin(owner, false, PendingExport(PendingReply(result, null), byteArrayOf(5))))
+        assertNull(coord.destroyAwaitingPicker(owner))
         assertArrayEquals(byteArrayOf(3, 4), txtWriting.payload.reportBytes)
         assertTrue(coord.finishWriting(txtWriting))
         assertNull(coord.current())
 
         // 3. onDestroy during AWAITING_PICKER clears slot and releases SelfCheckGate exactly once.
         assertTrue(gate.beginExport(id1))
-        val awaiting = coord.tryBegin(wavReq, true, PendingExport(PendingReply(result, null)))!!
-        val cleared = coord.clearIfAwaitingPicker()
+        val awaiting = coord.tryBegin(owner, true, PendingExport(PendingReply(result, null)))!!
+        val cleared = coord.destroyAwaitingPicker(owner)
         assertSame(awaiting, cleared)
         assertTrue(cleared!!.isSelfCheckWav)
         gate.endExport()
-        assertNull(coord.releaseAwaitingPicker(wavReq))
+        assertNull(coord.awaitingFor(owner, awaiting.requestCode))
         assertNotNull(gate.begin()) // gate is now free
+    }
+
+    @Test fun exportCoordinatorIsolatesOwnersWithSameRequestCode() {
+        val ownerA = Any()
+        val ownerB = Any()
+        val replies = mutableListOf<Any?>()
+        val result = object : io.flutter.plugin.common.MethodChannel.Result {
+            override fun success(r: Any?) { replies.add(r) }
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) = Unit
+            override fun notImplemented() = Unit
+        }
+        val coord = ExportCoordinator<PendingExport>()
+        val gate = SelfCheckGate()
+        val id = gate.begin()!!
+        gate.complete(true)
+        assertTrue(gate.beginExport(id))
+
+        val slotA = coord.tryBegin(ownerA, true, PendingExport(PendingReply(result, null)))!!
+        assertNull(coord.destroyAwaitingPicker(ownerB))
+        assertNull(coord.awaitingFor(ownerB, slotA.requestCode))
+        assertSame(slotA, coord.current())
+        assertNull(gate.begin())
+        val matched = coord.awaitingFor(ownerA, slotA.requestCode)!!
+        val writing = coord.transitionToWriting(matched)!!
+        assertTrue(coord.finishWriting(writing))
+        gate.endExport()
+        assertTrue(writing.payload.pending.complete(true))
+        assertNotNull(gate.begin())
+        assertEquals(listOf<Any?>(true), replies)
+
+        val txtA = coord.tryBegin(ownerA, false, PendingExport(PendingReply(result, null), byteArrayOf(7)))!!
+        assertNull(coord.destroyAwaitingPicker(ownerB))
+        assertNull(coord.awaitingFor(ownerB, txtA.requestCode))
+        assertSame(txtA, coord.awaitingFor(ownerA, txtA.requestCode))
+        assertTrue(coord.cancelAwaitingPicker(txtA))
+    }
+
+    @Test fun exportCoordinatorRejectsStaleRequestCodeFromPreviousRound() {
+        val owner = Any()
+        val noOp = object : io.flutter.plugin.common.MethodChannel.Result {
+            override fun success(r: Any?) = Unit
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) = Unit
+            override fun notImplemented() = Unit
+        }
+        val coord = ExportCoordinator<PendingExport>()
+        val round1 = coord.tryBegin(owner, false, PendingExport(PendingReply(noOp, null), byteArrayOf(1)))!!
+        val req1 = round1.requestCode
+        assertTrue(coord.cancelAwaitingPicker(round1))
+
+        val round2 = coord.tryBegin(owner, false, PendingExport(PendingReply(noOp, null), byteArrayOf(2)))!!
+        val req2 = round2.requestCode
+        assertNotEquals(req1, req2)
+        assertTrue(DiagnosticsChannelHandler.isExportRequestCode(req1))
+        assertTrue(DiagnosticsChannelHandler.isExportRequestCode(req2))
+        assertNull(coord.awaitingFor(owner, req1))
+        assertFalse(coord.cancelAwaitingPicker(round1))
+        assertNull(coord.transitionToWriting(round1))
+        assertSame(round2, coord.current())
+        val writing2 = coord.transitionToWriting(coord.awaitingFor(owner, req2)!!)!!
+        assertTrue(coord.finishWriting(writing2))
+        assertNull(coord.current())
     }
 }
