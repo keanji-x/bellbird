@@ -12,10 +12,13 @@
 #include "voice_accel_plugin.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -303,13 +306,93 @@ inline bool arch_enables_b4_sibling(
     return true;
 }
 
+inline bool is_alnum_byte(char c) noexcept {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0;
+}
+
+inline bool contains_ci(const char* haystack, const char* needle, bool whole_word = false) noexcept {
+    if (haystack == nullptr || needle == nullptr || *needle == '\0') return false;
+    const size_t nlen = std::strlen(needle);
+    for (const char* h = haystack; *h != '\0'; ++h) {
+        size_t i = 0;
+        while (i < nlen && h[i] != '\0' &&
+               std::tolower(static_cast<unsigned char>(h[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i]))) {
+            ++i;
+        }
+        if (i == nlen &&
+            (!whole_word || ((h == haystack || !is_alnum_byte(h[-1])) &&
+                             (h[nlen] == '\0' || !is_alnum_byte(h[nlen]))))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Detect QNN HTP FastRPC `memRegister` mapping exhaustion (`QNN error handle: 8003`).
 inline bool is_qnn_mem_register_error(const char* msg) noexcept {
-    if (msg == nullptr) {
-        return false;
+    if (msg == nullptr) return false;
+    if (std::strstr(msg, "memRegister") != nullptr) return true;
+    constexpr char code[] = "QNN error handle: 8003";
+    constexpr size_t code_len = sizeof(code) - 1u;
+    for (const char* match = std::strstr(msg, code); match != nullptr;
+         match = std::strstr(match + 1, code)) {
+        if ((match == msg || !is_alnum_byte(match[-1])) &&
+            (match[code_len] == '\0' || !is_alnum_byte(match[code_len]))) {
+            return true;
+        }
     }
-    return std::strstr(msg, "memRegister") != nullptr ||
-           std::strstr(msg, "QNN error handle: 8003") != nullptr;
+    return false;
+}
+
+enum class OpenFailure { Resource, Model, SharedIo, Rpc, Other };
+
+// Classify exceptions with Resource/Model taking precedence over SharedIo so mixed
+// OOM/corrupt-graph messages never trigger blind retries.
+inline OpenFailure classify_open_failure(const std::exception& e) noexcept {
+    const char* msg = e.what();
+    auto has = [msg](const char* key) noexcept { return contains_ci(msg, key); };
+    if (dynamic_cast<const std::bad_alloc*>(&e) != nullptr ||
+        has("bad_alloc") || contains_ci(msg, "oom", /*whole_word=*/true) ||
+        has("out of memory") || has("out_of_memory") ||
+        has("not enough memory") || has("insufficient memory") ||
+        contains_ci(msg, "enomem", /*whole_word=*/true) ||
+        has("allocate memory") || has("resource_exhausted")) {
+        return OpenFailure::Resource;
+    }
+    if (has("INVALID_PROTOBUF") || has("InvalidProtobuf") || has("Protobuf parsing failed") ||
+        has("No such file") || has("INVALID_GRAPH") || has("invalid model")) {
+        return OpenFailure::Model;
+    }
+    if (is_qnn_mem_register_error(msg) || has("QnnHtpShared") ||
+        has("enable_htp_shared_memory_allocator")) {
+        return OpenFailure::SharedIo;
+    }
+    if (has("rpc_control_latency")) {
+        return OpenFailure::Rpc;
+    }
+    return OpenFailure::Other;
+}
+
+// Never apply this retry to a KV graph. Allows at most one fallback attempt and
+// only for pure SharedIo failures (Resource/Model/Rpc/Other rethrow immediately).
+template <typename RunFn, typename DowngradeFn>
+inline int32_t run_stateless_with_io_fallback(bool shared, RunFn&& run, DowngradeFn&& downgrade) {
+    try {
+        return run();
+    } catch (const std::exception& e) {
+        if (!shared || classify_open_failure(e) != OpenFailure::SharedIo) {
+            throw;
+        }
+        downgrade();
+    }
+    return run();
+}
+
+// Poison reusable output buffers with NaN before execution so an incomplete write
+// cannot silently pass finiteness checks with stale data from a prior run.
+inline void invalidate_stateless_output(float* data, size_t count) noexcept {
+    std::fill_n(data, count, std::numeric_limits<float>::quiet_NaN());
 }
 
 // Parse optional `VOICE_QNN_RPC_LATENCY` (microseconds) for FastRPC control latency tuning.
@@ -353,15 +436,11 @@ inline uint32_t parse_rpc_control_latency_us(
 }
 
 // Two-phase session opener that safely handles optional `rpc_control_latency` fallback:
-// 1. Options build (`make_opts_fn(rpc_lat)`, e.g. `AppendExecutionProvider("QNN", ...)`):
-//    if this throws with `rpc_lat > 0`, retries with `0` and latches `*rpc_lat_unsupported = true`
-//    before `Ort::Session` starts (safe even when `share_ctx == true`).
-// 2. Session creation (`create_sess_fn(opts)`):
-//    - When `share_ctx == true` or `use_htp_shared == true`, never retries on failure so ORT's
-//      shared EP context fail-closed invariant is preserved and `QnnHtpShared` failures are never
-//      misattributed to `rpc_control_latency`.
-//    - When `!share_ctx && !use_htp_shared && rpc_lat > 0`, retries once with `rpc_lat = 0` and
-//      latches `*rpc_lat_unsupported = true` on success so subsequent subgraphs skip the option.
+// 1. Options build (`make_opts_fn(rpc_lat)`): retries once with `0` ONLY on explicit
+//    `OpenFailure::Rpc` before `Ort::Session` starts.
+// 2. Session creation (`create_sess_fn(opts)`): marks `*entered_create = true` right before
+//    entering session registration. Never retries shared-context or `QnnHtpShared` opens,
+//    and retries standalone CPU-IO opens once ONLY on explicit `OpenFailure::Rpc`.
 template <typename MakeOptsFn, typename CreateSessFn, typename WarnFn>
 inline auto open_session_with_rpc_latency_fallback(
     uint32_t       configured_rpc_lat,
@@ -371,7 +450,8 @@ inline auto open_session_with_rpc_latency_fallback(
     uint32_t*      out_active_rpc_lat,
     MakeOptsFn&&   make_opts_fn,
     CreateSessFn&& create_sess_fn,
-    WarnFn&&       on_warn
+    WarnFn&&       on_warn,
+    bool*          entered_create = nullptr
 ) -> decltype(create_sess_fn(make_opts_fn(0u))) {
     const bool already_unsupported =
         (rpc_lat_unsupported != nullptr && *rpc_lat_unsupported);
@@ -385,27 +465,31 @@ inline auto open_session_with_rpc_latency_fallback(
         }
         try {
             return make_opts_fn(rpc_lat);
-        } catch (...) {
+        } catch (const std::exception& e) {
+            if (classify_open_failure(e) != OpenFailure::Rpc) throw;
             on_warn("AppendExecutionProvider failed with rpc_control_latency; retrying without it");
             rpc_lat = 0u;
-            if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
             if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
-            return make_opts_fn(0u);
+            OptsT plain = make_opts_fn(0u);
+            if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
+            return plain;
         }
     }();
 
+    if (entered_create != nullptr) *entered_create = true;
     if (rpc_lat == 0u || share_ctx || use_htp_shared) {
         return create_sess_fn(opts);
     }
 
     try {
         return create_sess_fn(opts);
-    } catch (...) {
+    } catch (const std::exception& e) {
+        if (classify_open_failure(e) != OpenFailure::Rpc) throw;
         on_warn("session open failed with rpc_control_latency; retrying without it");
         OptsT fallback_opts = make_opts_fn(0u);
+        if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
         auto sess = create_sess_fn(fallback_opts);
         if (rpc_lat_unsupported != nullptr) *rpc_lat_unsupported = true;
-        if (out_active_rpc_lat != nullptr) *out_active_rpc_lat = 0u;
         return sess;
     }
 }
@@ -466,11 +550,12 @@ struct SharedSessionGroup {
 // delivered by a successful trailing sibling open (`out.share_group_closed`).
 template <typename OpenFn, typename WarnFn>
 inline auto open_shared_session_group(
-    bool     has_pf16,
-    bool     has_b4,
-    OpenFn&& open_fn,
-    WarnFn&& on_warn,
-    bool     allow_htp_shared = true
+    bool        has_pf16,
+    bool        has_b4,
+    OpenFn&&    open_fn,
+    WarnFn&&    on_warn,
+    bool        allow_htp_shared = true,
+    const bool* primary_entered_reg = nullptr
 ) -> SharedSessionGroup<decltype(open_fn(SharedSessionRole::Primary, false, false, true))> {
     using SessionPtr = decltype(open_fn(SharedSessionRole::Primary, false, false, true));
     SharedSessionGroup<SessionPtr> out{};
@@ -499,25 +584,29 @@ inline auto open_shared_session_group(
             SessionPtr s = open_fn(role, share_ctx, stop_share, out.htp_shared_enabled);
             *dst = std::move(s);
             return true;
-        } catch (...) {
-            if (out.htp_shared_enabled) {
+        } catch (const std::exception& e) {
+            const bool share_entered =
+                share_ctx && role == SharedSessionRole::Primary &&
+                primary_entered_reg != nullptr && *primary_entered_reg;
+            const bool retry_io = !share_entered && classify_open_failure(e) == OpenFailure::SharedIo;
+            if (out.htp_shared_enabled && retry_io) {
                 out.htp_shared_enabled = false;
                 try {
                     SessionPtr s = open_fn(role, share_ctx, stop_share, false);
                     *dst = std::move(s);
                     return true;
                 } catch (...) {
-                    if (role == SharedSessionRole::Primary) {
-                        throw;
-                    }
+                    if (role == SharedSessionRole::Primary) throw;
                 }
             } else if (role == SharedSessionRole::Primary) {
                 throw;
             }
-            dst->reset();
-            on_warn(warn_msg);
-            return false;
+        } catch (...) {
+            if (role == SharedSessionRole::Primary) throw;
         }
+        dst->reset();
+        on_warn(warn_msg);
+        return false;
     };
 
     const bool share_any = has_pf16 || has_b4;
@@ -527,6 +616,7 @@ inline auto open_shared_session_group(
         if (try_open(SharedSessionRole::Primary, true, false, &out.m1, "")) {
             share_group_open = true;
         }
+        bool sibling_failed = false;
         if (has_pf16) {
             const bool pf_stop = !has_b4;
             const bool pf_ok = try_open(
@@ -534,13 +624,15 @@ inline auto open_shared_session_group(
                 "optional prefill sibling failed; shared EP context group left open");
             if (pf_ok && pf_stop) {
                 share_group_open = false;
+            } else if (!pf_ok) {
+                sibling_failed = true;
             }
         }
         if (has_b4) {
             const bool b4_ok = try_open(
                 SharedSessionRole::Batch4, true, true, &out.b4,
                 "optional sibling session failed; shared EP context group left open");
-            if (b4_ok) {
+            if (b4_ok && !sibling_failed) {
                 share_group_open = false;
             }
         }
@@ -550,8 +642,10 @@ inline auto open_shared_session_group(
 }
 
 // Fail-closed orchestrator matching `voice_accel_open_v3` under `g_ort_share_mu`.
-// - If `plan_needs_share && *dangling`, fails closed immediately without opening any session
-//   or replaying any old context path.
+// - If `plan_needs_share && *dangling`, fails closed immediately without opening any session.
+// - If `plan_needs_share` and Primary fails AFTER entering session registration
+//   (`*primary_entered_reg == true`), latches `*dangling = true` and returns `false`.
+//   Pre-registration failures (e.g. `bad_alloc` building options) rethrow WITHOUT latching.
 // - If `plan_needs_share && !group.share_group_closed`, latches `*dangling = true`, drops all
 //   sessions opened during this call, leaves `*out_group` empty, and returns `false`.
 // - Non-shared opens (`!plan_needs_share`) never touch or clear `*dangling`.
@@ -563,7 +657,8 @@ inline bool try_open_shared_session_group_fail_closed(
     OpenFn&&                        open_fn,
     WarnFn&&                        on_warn,
     SharedSessionGroup<SessionPtr>* out_group,
-    bool                            allow_htp_shared = true
+    bool                            allow_htp_shared = true,
+    const bool*                     primary_entered_reg = nullptr
 ) {
     const bool plan_needs_share = has_pf16 || has_b4;
     if (out_group != nullptr) {
@@ -573,24 +668,36 @@ inline bool try_open_shared_session_group_fail_closed(
         on_warn("prior shared EP context group is dangling; failing closed");
         return false;
     }
-    auto group = open_shared_session_group(
-        has_pf16, has_b4,
-        std::forward<OpenFn>(open_fn),
-        std::forward<WarnFn>(on_warn),
-        allow_htp_shared);
-    if (plan_needs_share && !group.share_group_closed) {
-        if (dangling != nullptr) {
-            *dangling = true;
+    try {
+        auto group = open_shared_session_group(
+            has_pf16, has_b4,
+            std::forward<OpenFn>(open_fn),
+            std::forward<WarnFn>(on_warn),
+            allow_htp_shared,
+            primary_entered_reg);
+        if (plan_needs_share && !group.share_group_closed) {
+            if (dangling != nullptr) {
+                *dangling = true;
+            }
+            group.b4.reset();
+            group.pf16.reset();
+            group.m1.reset();
+            return false;
         }
-        group.b4.reset();
-        group.pf16.reset();
-        group.m1.reset();
-        return false;
+        if (out_group != nullptr) {
+            *out_group = std::move(group);
+        }
+        return true;
+    } catch (...) {
+        if (plan_needs_share && primary_entered_reg != nullptr && *primary_entered_reg) {
+            if (dangling != nullptr) {
+                *dangling = true;
+            }
+            on_warn("shared EP context group failed after entering session registration; failing closed");
+            return false;
+        }
+        throw;
     }
-    if (out_group != nullptr) {
-        *out_group = std::move(group);
-    }
-    return true;
 }
 
 struct RecurrentSpec {

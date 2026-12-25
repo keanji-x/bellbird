@@ -129,6 +129,9 @@ int32_t init_stateless_executor(
         st->plan,
         st->in_bufs, st->in_names, st->in_tensors,
         st->out_bufs, st->out_names, st->out_tensors);
+    if (!st->uses_shared) {
+        release_htp_shared(st->shared_mem_info, st->shared_alloc);
+    }
 
     size_t max_in_slots = st->plan.inputs.size();
     size_t max_out_slots = st->plan.outputs.size();
@@ -162,6 +165,9 @@ int32_t init_stateless_executor(
                 alt->plan,
                 alt->in_bufs, alt->in_names, alt->in_tensors,
                 alt->out_bufs, alt->out_names, alt->out_tensors);
+            if (!alt->uses_shared) {
+                release_htp_shared(alt->shared_mem_info, alt->shared_alloc);
+            }
             max_in_slots = std::max(max_in_slots, alt->plan.inputs.size());
             max_out_slots = std::max(max_out_slots, alt->plan.outputs.size());
             st->alts.push_back(std::move(alt));
@@ -316,9 +322,7 @@ int32_t run_stateless(
             }
         }
     }
-    // When pre-bound `QnnHtpShared` tensors are active, stage into the shared FastRPC
-    // buffers so QNN EP avoids per-step CPU->RPCMem copies and Ort::Value churn.
-    const bool exact_zero_copy = !active_uses_shared && can_zero_copy;
+    const bool started_shared = active_uses_shared;
 
     try {
         uint32_t& active_last_perf = *active_last_perf_ptr;
@@ -392,6 +396,9 @@ int32_t run_stateless(
             for (size_t s = 0; s < n_slots_out; ++s) {
                 const VoiceTensorOut& caller = outputs[st.scratch_out_map[s]];
                 const auto& slot = active_plan->outputs[s];
+                // Invalidate caller output directly so a partial write fails finiteness checks
+                // without touching cleared `active_out_bufs` after QnnHtpShared downgrade.
+                voice_qnn::invalidate_stateless_output(caller.data, st.scratch_out_copy[s]);
                 st.scratch_zc_out.push_back(Ort::Value::CreateTensor<float>(
                     h->mem_info,
                     caller.data,
@@ -437,6 +444,10 @@ int32_t run_stateless(
                     std::fill(dst.begin() + static_cast<std::ptrdiff_t>(copy_n), dst.end(), 0.0f);
                 }
             }
+            for (size_t s = 0; s < n_slots_out; ++s) {
+                voice_qnn::invalidate_stateless_output(
+                    (*active_out_bufs)[s].data(), st.scratch_out_copy[s]);
+            }
             record_session_call();
             const auto run_t0 = SteadyClock::now();
             active_session->Run(
@@ -471,7 +482,14 @@ int32_t run_stateless(
             return VOICE_ACCEL_OK;
         };
 
-        auto downgrade_active_to_cpu = [&]() noexcept {
+        auto downgrade_active_io = [&]() noexcept {
+            VOICE_QNN_LOGW("%s: QnnHtpShared memRegister failed (%s); falling back to CPU I/O",
+                           h->subgraph_id.c_str(), active_role);
+            flush_all_role_stats_locked(h);
+            h->role_htp_shared[role_idx] = "fallback";
+            if (role_idx == 0u) {
+                h->htp_shared_perf = "fallback";
+            }
             // Strict teardown order: Ort::Value -> FloatBuf -> shared_alloc/shared_mem_info.
             *active_uses_shared_ptr = false;
             active_uses_shared = false;
@@ -482,28 +500,16 @@ int32_t run_stateless(
             release_htp_shared(*active_shared_mi_ptr, *active_shared_alloc_ptr);
         };
 
-        if (exact_zero_copy) {
-            return run_zero_copy();
-        }
-        if (!active_uses_shared) {
-            ensure_cpu_staged_buffers();
-            return run_staged();
-        }
-        try {
-            return run_staged();
-        } catch (const std::exception& e) {
-            if (!voice_qnn::is_qnn_mem_register_error(e.what())) {
-                throw;
-            }
-            VOICE_QNN_LOGW("%s: QnnHtpShared memRegister failed; falling back to CPU zero-copy",
-                           h->subgraph_id.c_str());
-            downgrade_active_to_cpu();
-            if (can_zero_copy) {
-                return run_zero_copy();
-            }
-            ensure_cpu_staged_buffers();
-            return run_staged();
-        }
+        return voice_qnn::run_stateless_with_io_fallback(
+            started_shared,
+            [&]() -> int32_t {
+                if (!active_uses_shared) {
+                    if (can_zero_copy) return run_zero_copy();
+                    ensure_cpu_staged_buffers();
+                }
+                return run_staged();
+            },
+            downgrade_active_io);
     } catch (const std::exception& e) {
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, e.what());
     } catch (...) {

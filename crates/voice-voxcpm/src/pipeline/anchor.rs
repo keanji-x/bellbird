@@ -262,12 +262,39 @@ pub(super) struct ColdAnchorRequest<'a> {
     pub(super) max_lock_patches: usize,
 }
 
+#[derive(Debug)]
+pub(super) struct ColdAnchorError {
+    pub(super) err: TtsError,
+    pub(super) is_npu_fault: bool,
+}
+
+impl ColdAnchorError {
+    pub(super) fn npu(err: TtsError) -> Self {
+        let is_npu_fault = !matches!(err, TtsError::Cancelled);
+        Self { err, is_npu_fault }
+    }
+
+    pub(super) fn non_npu(err: TtsError) -> Self {
+        Self {
+            err,
+            is_npu_fault: false,
+        }
+    }
+}
+
+fn patches_have_nonzero_signal(patches: &[Vec<f32>]) -> bool {
+    patches
+        .iter()
+        .flat_map(|p| p.iter())
+        .any(|&v| v.abs() >= 1e-6)
+}
+
 pub(super) fn prepare_design_anchor(
     voice: &VoiceInfo,
     control: &str,
     env: &ColdAnchorEnv<'_, '_>,
     cancel: &CancelToken,
-) -> Result<(VoxCpmVoicePrompt, Option<DesignAudio>), TtsError> {
+) -> Result<(VoxCpmVoicePrompt, Option<DesignAudio>), ColdAnchorError> {
     let text = canonical_anchor_text(voice);
     let anchor = synthesize_and_normalize_cold_anchor(
         &ColdAnchorRequest {
@@ -281,15 +308,16 @@ pub(super) fn prepare_design_anchor(
         cancel,
     )?;
     if env.has_audio_encoder && (!anchor.encoder_normalized || anchor.pcm_i16.is_none()) {
-        return Err(TtsError::Internal(
+        return Err(ColdAnchorError::non_npu(TtsError::Internal(
             "voice design anchor failed encoder verification".into(),
-        ));
+        )));
     }
     let embeds = env
         .eng
-        .preencode_prompt_patches(env.ar_pool, &anchor.patches, env.perf_hint, cancel)?;
+        .preencode_prompt_patches(env.ar_pool, &anchor.patches, env.perf_hint, cancel)
+        .map_err(ColdAnchorError::npu)?;
     if cancel.is_cancelled() {
-        return Err(TtsError::Cancelled);
+        return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
     }
     let prompt = VoxCpmVoicePrompt {
         origin: AnchorOrigin::Designed,
@@ -316,13 +344,30 @@ pub(super) struct ColdAnchorSelection {
     pub(super) use_encoder: bool,
 }
 
+#[cfg(test)]
 pub(super) fn select_cold_anchor_candidate_with<FGen, FDec, FEnc>(
+    spec: &ColdAnchorSelection,
+    cancel: &CancelToken,
+    generate_fn: FGen,
+    decode_fn: FDec,
+    reencode_fn: FEnc,
+) -> Result<ColdAnchorCandidate, TtsError>
+where
+    FGen: FnMut(u64) -> Result<(Vec<Vec<f32>>, usize, bool), TtsError>,
+    FDec: FnMut(&[Vec<f32>]) -> Result<Vec<f32>, TtsError>,
+    FEnc: FnMut(&[f32]) -> Result<Option<Vec<Vec<f32>>>, TtsError>,
+{
+    select_cold_anchor_candidate_attributed(spec, cancel, generate_fn, decode_fn, reencode_fn)
+        .map_err(|e| e.err)
+}
+
+pub(super) fn select_cold_anchor_candidate_attributed<FGen, FDec, FEnc>(
     spec: &ColdAnchorSelection,
     cancel: &CancelToken,
     mut generate_fn: FGen,
     mut decode_fn: FDec,
     mut reencode_fn: FEnc,
-) -> Result<ColdAnchorCandidate, TtsError>
+) -> Result<ColdAnchorCandidate, ColdAnchorError>
 where
     FGen: FnMut(u64) -> Result<(Vec<Vec<f32>>, usize, bool), TtsError>,
     FDec: FnMut(&[Vec<f32>]) -> Result<Vec<f32>, TtsError>,
@@ -336,15 +381,18 @@ where
     } = *spec;
     let mut best_candidate: Option<ColdAnchorCandidate> = None;
     let mut last_invalid_detail = String::new();
+    let mut saw_invalid_latent = false;
+    let mut saw_non_npu_failure = false;
 
     for (attempt, &offset) in COLD_ANCHOR_SEED_OFFSETS.iter().enumerate() {
         if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
+            return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
         }
         let seed = base_seed.wrapping_add(offset);
-        let (ref_patches, emitted_patches, stopped) = generate_fn(seed)?;
+        let (ref_patches, emitted_patches, stopped) =
+            generate_fn(seed).map_err(ColdAnchorError::npu)?;
         if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
+            return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
         }
 
         if ref_patches.len() < MIN_BUILTIN_ANCHOR_PATCHES
@@ -352,6 +400,7 @@ where
                 .iter()
                 .all(|p| p.len() == pd && p.iter().all(|v| v.is_finite()))
         {
+            saw_invalid_latent = true;
             last_invalid_detail = format!(
                 "attempt={attempt} seed={seed} patches={} emitted={emitted_patches} stopped={stopped}",
                 ref_patches.len()
@@ -361,8 +410,9 @@ where
 
         let pcm_opt = match decode_fn(&ref_patches) {
             Ok(pcm) => Some(pcm),
-            Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
+            Err(TtsError::Cancelled) => return Err(ColdAnchorError::non_npu(TtsError::Cancelled)),
             Err(err) => {
+                saw_non_npu_failure = true;
                 diagnostics::log(|| {
                     format!("stage=cold_anchor_decode_skip attempt={attempt} seed={seed} err={err}")
                 });
@@ -386,7 +436,7 @@ where
             });
             if health.is_healthy {
                 if use_encoder {
-                    match reencode_fn(&pcm)? {
+                    match reencode_fn(&pcm).map_err(ColdAnchorError::non_npu)? {
                         Some(reencoded) => {
                             diagnostics::log(|| {
                                 format!(
@@ -405,6 +455,7 @@ where
                             break;
                         }
                         None => {
+                            saw_non_npu_failure = true;
                             last_invalid_detail = format!(
                                 "attempt={attempt} seed={seed} reason=encoder_verification_rejected"
                             );
@@ -445,6 +496,8 @@ where
                         encoder_normalized: false,
                     });
                 }
+            } else {
+                saw_non_npu_failure = true;
             }
         } else if policy == ColdAnchorPolicy::FailOpen && best_candidate.is_none() {
             let fallback_health = AnchorHealth {
@@ -469,10 +522,13 @@ where
     }
 
     let Some(chosen) = best_candidate else {
-        return Err(TtsError::Internal(format!(
-            "cold anchor synthesis produced invalid patches across {} attempts ({last_invalid_detail})",
-            COLD_ANCHOR_SEED_OFFSETS.len()
-        )));
+        return Err(ColdAnchorError {
+            err: TtsError::Internal(format!(
+                "cold anchor synthesis produced invalid patches across {} attempts ({last_invalid_detail})",
+                COLD_ANCHOR_SEED_OFFSETS.len()
+            )),
+            is_npu_fault: saw_invalid_latent && !saw_non_npu_failure,
+        });
     };
 
     if policy == ColdAnchorPolicy::RequireHealthy
@@ -480,7 +536,13 @@ where
             || chosen.pcm.is_none()
             || (use_encoder && !chosen.encoder_normalized))
     {
-        return Err(TtsError::Internal("no healthy voice design anchor".into()));
+        let is_npu_fault = !chosen.health.is_healthy
+            && chosen.pcm.is_some()
+            && !patches_have_nonzero_signal(&chosen.patches);
+        return Err(ColdAnchorError {
+            err: TtsError::Internal("no healthy voice design anchor".into()),
+            is_npu_fault,
+        });
     }
 
     Ok(chosen)
@@ -500,7 +562,7 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
     req: &ColdAnchorRequest<'_>,
     env: &ColdAnchorEnv<'_, '_>,
     cancel: &CancelToken,
-) -> Result<ColdAnchorOutput, TtsError> {
+) -> Result<ColdAnchorOutput, ColdAnchorError> {
     let pd = env.eng.dims.patch_size * env.eng.dims.feat_dim;
     // Cap VoxCPM2 AR generation directly at `max_lock_patches` (30) so cold-start anchoring
     // never wastes AR steps on tail patches that would be truncated anyway.
@@ -512,7 +574,7 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
         health,
         stopped,
         encoder_normalized,
-    } = select_cold_anchor_candidate_with(
+    } = select_cold_anchor_candidate_attributed(
         &ColdAnchorSelection {
             pd,
             base_seed: req.base_seed,

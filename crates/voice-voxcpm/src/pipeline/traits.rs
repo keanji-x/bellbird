@@ -24,7 +24,7 @@ use crate::accel::resolve_voxcpm_accel_bundle_with_publish;
 use crate::engine::VoxCpm15Engine;
 
 use super::anchor::VoiceAnchorMode;
-use super::resident::PreparedVox;
+use super::resident::{check_shared_group, record_bundle_dangling, PreparedVox};
 use super::VoxCpm15Pipeline;
 
 /// Canonical BCP-47 primary language codes natively supported by VoxCPM2 (all 30 official languages).
@@ -380,6 +380,7 @@ impl LoadedModel for VoxCpm15Pipeline {
     fn activate_npu(&self) -> Result<(), TtsError> {
         let epoch = {
             let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+            check_shared_group(&self.npu_reinit_attempts)?;
             let slot = self.prepared.read().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {
                 self.residency
@@ -397,6 +398,10 @@ impl LoadedModel for VoxCpm15Pipeline {
             self.staged_backends.as_deref(),
             false,
         );
+        if fresh_bundle.dangling_ctx {
+            let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+            return record_bundle_dangling(&self.npu_reinit_attempts, &fresh_bundle);
+        }
         let fresh_health = Arc::clone(&fresh_bundle.health);
         let fresh = PreparedVox::try_new(
             (Arc::clone(&self.container), Arc::clone(&self.repack), fresh_health),
@@ -412,25 +417,34 @@ impl LoadedModel for VoxCpm15Pipeline {
             },
         )?;
         let mut parked_during_activate = false;
+        let mut blocked_during_activate: Option<TtsError> = None;
         let discarded = {
             let _guard = self.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
-            if self.residency_epoch.load(Ordering::Acquire) != epoch {
-                parked_during_activate = true;
-                Some(fresh)
-            } else if slot.is_some() {
-                self.residency
-                    .store(ResidencyState::Active as u8, Ordering::Release);
+            if let Err(err) = check_shared_group(&self.npu_reinit_attempts) {
+                blocked_during_activate = Some(err);
                 Some(fresh)
             } else {
-                *slot = Some(Arc::new(fresh));
-                self.residency
-                    .store(ResidencyState::Active as u8, Ordering::Release);
-                None
+                let mut slot = self.prepared.write().unwrap_or_else(|e| e.into_inner());
+                if self.residency_epoch.load(Ordering::Acquire) != epoch {
+                    parked_during_activate = true;
+                    Some(fresh)
+                } else if slot.is_some() {
+                    self.residency
+                        .store(ResidencyState::Active as u8, Ordering::Release);
+                    Some(fresh)
+                } else {
+                    *slot = Some(Arc::new(fresh));
+                    self.residency
+                        .store(ResidencyState::Active as u8, Ordering::Release);
+                    None
+                }
             }
         };
         // Drop any losing `PreparedVox` strictly outside `residency_lock` and the `prepared` lock.
         drop(discarded);
+        if let Some(err) = blocked_during_activate {
+            return Err(err);
+        }
         if parked_during_activate {
             return Err(TtsError::Internal(
                 "engine parked concurrently during activate_npu".into(),

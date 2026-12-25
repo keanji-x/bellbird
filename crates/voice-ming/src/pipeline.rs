@@ -56,6 +56,13 @@ fn resolve_ming_decode_perf_hint(
     decode_perf_hint(base_hint)
 }
 
+fn check_ming_pcm(pcm: &[f32]) -> Result<(), TtsError> {
+    if pcm.iter().any(|s| !s.is_finite()) {
+        return Err(TtsError::Internal("non-finite Ming waveform".into()));
+    }
+    Ok(())
+}
+
 fn detect_ming_waveform_anomaly(
     frames: usize,
     sample_count: u64,
@@ -1008,6 +1015,7 @@ impl Resident {
             let ready_pcm = wave_frag.push_frame(z, cpu.pool(), token)?;
             stats.wave_ms += t_wave.elapsed().as_secs_f64() * 1000.0;
             if !ready_pcm.is_empty() {
+                check_ming_pcm(&ready_pcm)?;
                 stats.record_pcm(&ready_pcm);
                 on_pcm(&ready_pcm)?;
             }
@@ -1053,6 +1061,7 @@ impl Resident {
         let tail_pcm = wave_frag.finish(cpu.pool(), token)?;
         stats.wave_ms += t_wave.elapsed().as_secs_f64() * 1000.0;
         if !tail_pcm.is_empty() {
+            check_ming_pcm(&tail_pcm)?;
             stats.record_pcm(&tail_pcm);
             on_pcm(&tail_pcm)?;
         }

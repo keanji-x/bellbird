@@ -20,6 +20,16 @@ pub const VOICE_ACCEL_ERR_UNSUP: i32 = -2;
 pub const VOICE_ACCEL_ERR_IO: i32 = -3;
 pub const VOICE_ACCEL_ERR_RUNTIME: i32 = -4;
 
+/// Terminal prefix emitted by ABI v3 plugins when a shared EP context group failed after
+/// entering registration and could not be closed cleanly.
+pub const DANGLING_CTX_PREFIX: &str = "[E_DANGLING_CTX]";
+
+/// Return `true` when an ABI v3 plugin error reports a dangling shared context group.
+#[inline]
+pub fn is_dangling_ctx_error(err: &str) -> bool {
+    err.contains(DANGLING_CTX_PREFIX)
+}
+
 pub const VOICE_ACCEL_FLAG_BALANCED: u32 = 1 << 0;
 pub const VOICE_ACCEL_FLAG_ZERO_COPY: u32 = 1 << 1;
 pub const VOICE_ACCEL_FLAG_PREPARE: u32 = 1 << 2;

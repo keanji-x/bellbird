@@ -28,8 +28,8 @@ use voice_hal::{ClusterThreadPool, DeviceProfile, RepackCache};
 pub(crate) use anchor::assess_anchor_waveform_health;
 pub(crate) use anchor::VoiceAnchorMode;
 use anchor::{
-    canonical_anchor_text, synthesize_and_normalize_cold_anchor, ColdAnchorEnv, ColdAnchorOutput,
-    ColdAnchorPolicy, ColdAnchorRequest, CANONICAL_BUILTIN_ANCHOR_SEED,
+    canonical_anchor_text, synthesize_and_normalize_cold_anchor, ColdAnchorEnv, ColdAnchorError,
+    ColdAnchorOutput, ColdAnchorPolicy, ColdAnchorRequest, CANONICAL_BUILTIN_ANCHOR_SEED,
 };
 use custom_voices::{
     compile_anchor_wav_to_v2_patches, should_denoise_anchor_origin, AnchorEncodeCtx,
@@ -207,6 +207,8 @@ impl VoxCpm15Pipeline {
             &accel_cfg,
             staged_backends.as_deref(),
         );
+        let npu_reinit_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        resident::record_bundle_dangling(&npu_reinit_attempts, &htp_bundle)?;
         let npu_only = container
             .metadata
             .model_config
@@ -260,7 +262,7 @@ impl VoxCpm15Pipeline {
             cache_dir: cache_dir.to_path_buf(),
             accel_cfg,
             staged_backends,
-            npu_reinit_attempts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            npu_reinit_attempts,
             htp_perf_hint,
             vocoder_precision,
             thermal_status: None,
@@ -293,7 +295,7 @@ impl VoxCpm15Pipeline {
         voice: &VoiceInfo,
         ctx: &BuiltinAnchorCtx<'_, '_>,
         cancel: &CancelToken,
-    ) -> Result<(u64, VoxCpmVoicePrompt), TtsError> {
+    ) -> Result<(u64, VoxCpmVoicePrompt), ColdAnchorError> {
         let BuiltinAnchorCtx {
             container,
             cache_dir,
@@ -314,20 +316,26 @@ impl VoxCpm15Pipeline {
             perf_hint,
         };
         if is_valid_custom_voice_id(&voice.voice_id) {
-            return Err(TtsError::UnknownVoice(voice.voice_id.clone()));
+            return Err(ColdAnchorError::non_npu(TtsError::UnknownVoice(
+                voice.voice_id.clone(),
+            )));
         }
         if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(&voice.voice_id) {
-            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)?;
+            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)
+                .map_err(ColdAnchorError::npu)?;
             return Ok((ver, prompt));
         }
         if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
+            return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
         }
 
-        let _anchor_guard = builtin_anchor_lock.lock_cancellable(cancel)?;
+        let _anchor_guard = builtin_anchor_lock
+            .lock_cancellable(cancel)
+            .map_err(ColdAnchorError::non_npu)?;
         // Double-checked lookup inside lock so concurrent cold starts never duplicate work.
         if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(&voice.voice_id) {
-            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)?;
+            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)
+                .map_err(ColdAnchorError::npu)?;
             return Ok((ver, prompt));
         }
 
@@ -346,11 +354,13 @@ impl VoxCpm15Pipeline {
                         },
                         &anchor,
                         cancel,
-                    )?;
-                    let cached_embeds =
-                        eng.preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)?;
+                    )
+                    .map_err(ColdAnchorError::non_npu)?;
+                    let cached_embeds = eng
+                        .preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)
+                        .map_err(ColdAnchorError::npu)?;
                     if cancel.is_cancelled() {
-                        return Err(TtsError::Cancelled);
+                        return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
                     }
                     let origin = match anchor.meta.origin {
                         AnchorOrigin::Unknown => AnchorOrigin::Bundled,
@@ -365,7 +375,9 @@ impl VoxCpm15Pipeline {
                     let Some((ver, mut winning, inserted)) =
                         shared.publish_prompt_inserted(&voice.voice_id, vp)
                     else {
-                        return Err(TtsError::UnknownVoice(voice.voice_id.clone()));
+                        return Err(ColdAnchorError::non_npu(TtsError::UnknownVoice(
+                            voice.voice_id.clone(),
+                        )));
                     };
                     if !inserted {
                         ensure_prompt_embeds_cached(
@@ -374,7 +386,8 @@ impl VoxCpm15Pipeline {
                             &mut winning,
                             &embed_ctx,
                             cancel,
-                        )?;
+                        )
+                        .map_err(ColdAnchorError::npu)?;
                     }
                     return Ok((ver, winning));
                 }
@@ -408,10 +421,11 @@ impl VoxCpm15Pipeline {
             },
             cancel,
         )?;
-        let cached_embeds =
-            eng.preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)?;
+        let cached_embeds = eng
+            .preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)
+            .map_err(ColdAnchorError::npu)?;
         if cancel.is_cancelled() {
-            return Err(TtsError::Cancelled);
+            return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
         }
         let vp = VoxCpmVoicePrompt {
             origin: AnchorOrigin::ColdGen,
@@ -422,7 +436,9 @@ impl VoxCpm15Pipeline {
         let Some((ver, mut winning_prompt, inserted)) =
             shared.publish_prompt_inserted(&voice.voice_id, vp)
         else {
-            return Err(TtsError::UnknownVoice(voice.voice_id.clone()));
+            return Err(ColdAnchorError::non_npu(TtsError::UnknownVoice(
+                voice.voice_id.clone(),
+            )));
         };
         if !inserted {
             ensure_prompt_embeds_cached(
@@ -431,7 +447,8 @@ impl VoxCpm15Pipeline {
                 &mut winning_prompt,
                 &embed_ctx,
                 cancel,
-            )?;
+            )
+            .map_err(ColdAnchorError::npu)?;
             return Ok((ver, winning_prompt));
         }
 

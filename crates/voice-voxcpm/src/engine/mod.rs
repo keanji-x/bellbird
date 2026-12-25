@@ -295,14 +295,8 @@ impl<'a> VoxCpm15Engine<'a> {
             .get("npu_only")
             .and_then(|v| v.as_bool())
             == Some(true);
-        if is_npu_only_slim
-            && (bundle.lm_backbone.is_none()
-                || bundle.loc_enc_b1.is_none()
-                || bundle.loc_dit_b1.is_none())
-        {
-            return Err(TtsError::InvalidModel(
-                "NPU-only slim VoxCPM2 bundle requires Full-NPU acceleration (CPU fallback weights omitted)".into(),
-            ));
+        if is_npu_only_slim {
+            bundle.require_full_npu()?;
         }
         // Single-owner weight residency: skip CPU base_lm & residual_lm whenever Full-NPU LM is active!
         let base_lm = if bundle.lm_backbone.is_some() {

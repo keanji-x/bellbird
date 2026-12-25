@@ -1,7 +1,7 @@
 //! Resident engine lifecycle, cancellable anchor gates, and prompt embedding cache hydration.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -85,6 +85,51 @@ impl Drop for BuiltinAnchorGuard<'_> {
 /// Maximum bounded Full-NPU session re-initializations for `npu_only` slim bundles
 /// (which strip CPU fallback weights and therefore cannot degrade to `CpuOnly`).
 const MAX_NPU_ONLY_REINITS: usize = 2;
+pub(super) const BLOCKED_SHARED_GROUP: usize = usize::MAX;
+
+pub(super) fn shared_group_error() -> TtsError {
+    TtsError::InvalidModel(format!(
+        "{} shared EP context group is dangling; restart the engine process",
+        voice_hal::plugin_abi::DANGLING_CTX_PREFIX
+    ))
+}
+
+/// Terminal fail-closed guard persisted across requests and `park_npu`/`activate_npu`.
+pub(super) fn check_shared_group(attempts: &AtomicUsize) -> Result<(), TtsError> {
+    if attempts.load(Ordering::Acquire) == BLOCKED_SHARED_GROUP {
+        return Err(shared_group_error());
+    }
+    Ok(())
+}
+
+/// Latch `BLOCKED_SHARED_GROUP` if `bundle` hit `[E_DANGLING_CTX]`.
+pub(super) fn record_bundle_dangling(
+    attempts: &AtomicUsize,
+    bundle: &VoxCpmHtpBundle,
+) -> Result<(), TtsError> {
+    if bundle.dangling_ctx {
+        attempts.store(BLOCKED_SHARED_GROUP, Ordering::Release);
+        return Err(shared_group_error());
+    }
+    check_shared_group(attempts)
+}
+
+pub(super) fn reserve_npu_reinit(attempts: &AtomicUsize) -> Result<usize, TtsError> {
+    // Keep `fetch_update` for compatibility with older stable Rust toolchains.
+    #[allow(deprecated)]
+    let updated = attempts.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        (used < MAX_NPU_ONLY_REINITS).then(|| used + 1)
+    });
+    updated.map_err(|used| {
+            if used == BLOCKED_SHARED_GROUP {
+                shared_group_error()
+            } else {
+                TtsError::InvalidModel(format!(
+                    "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
+                ))
+            }
+        })
+}
 
 // Keep validated views tied to the lifetime of both mappings plus the resident's
 // matched accelerator health latch (atomically swapped together on recovery).
@@ -135,6 +180,7 @@ pub(super) fn recover_prepared_resident(
         health.is_poisoned()
             && (ctx.npu_only || cur.borrow_dependent().execution_profile().uses_accel())
     };
+    check_shared_group(ctx.npu_reinit_attempts)?;
     let (container, repack, dit_mean_mode) = {
         let guard = ctx.prepared.read().unwrap_or_else(|e| e.into_inner());
         let cur = guard.as_ref().ok_or_else(parked_err)?;
@@ -145,21 +191,7 @@ pub(super) fn recover_prepared_resident(
         (Arc::clone(c), Arc::clone(r), cur.borrow_dependent().dims.dit_mean_mode)
     };
     let recovered = if ctx.npu_only {
-        let attempt = loop {
-            let cur = ctx.npu_reinit_attempts.load(Ordering::Acquire);
-            if cur >= MAX_NPU_ONLY_REINITS {
-                return Err(TtsError::InvalidModel(format!(
-                    "NPU-only slim VoxCPM2 exceeded bounded NPU recovery attempts ({MAX_NPU_ONLY_REINITS})"
-                )));
-            }
-            if ctx
-                .npu_reinit_attempts
-                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break cur;
-            }
-        };
+        let attempt = reserve_npu_reinit(ctx.npu_reinit_attempts)?;
         diagnostics::log(|| {
             format!(
                 "[voice-hetero] NPU-only slim bundle poisoned; attempting bounded Full-NPU re-init ({}/{MAX_NPU_ONLY_REINITS})",
@@ -175,6 +207,11 @@ pub(super) fn recover_prepared_resident(
             ctx.staged_backends,
             false,
         );
+        if fresh_bundle.dangling_ctx {
+            let _guard = ctx.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
+            return record_bundle_dangling(ctx.npu_reinit_attempts, &fresh_bundle)
+                .map(|_| unreachable!());
+        }
         let fresh_health = Arc::clone(&fresh_bundle.health);
         PreparedVox::try_new(
             (container, repack, fresh_health),
@@ -214,20 +251,25 @@ pub(super) fn recover_prepared_resident(
     let mut dropped_new: Option<PreparedVox> = None;
     let result = {
         let _guard = ctx.residency_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut slot = ctx.prepared.write().unwrap_or_else(|e| e.into_inner());
-        match slot.as_ref() {
-            None => {
-                dropped_new = Some(recovered);
-                Err(parked_err())
-            }
-            Some(cur) if !needs_recovery(cur) => {
-                dropped_new = Some(recovered);
-                Ok((Arc::clone(cur), true))
-            }
-            Some(_) => {
-                let fresh = Arc::new(recovered);
-                dropped_old = slot.replace(Arc::clone(&fresh));
-                Ok((fresh, false))
+        if let Err(err) = check_shared_group(ctx.npu_reinit_attempts) {
+            dropped_new = Some(recovered);
+            Err(err)
+        } else {
+            let mut slot = ctx.prepared.write().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                None => {
+                    dropped_new = Some(recovered);
+                    Err(parked_err())
+                }
+                Some(cur) if !needs_recovery(cur) => {
+                    dropped_new = Some(recovered);
+                    Ok((Arc::clone(cur), true))
+                }
+                Some(_) => {
+                    let fresh = Arc::new(recovered);
+                    dropped_old = slot.replace(Arc::clone(&fresh));
+                    Ok((fresh, false))
+                }
             }
         }
     };
@@ -298,4 +340,41 @@ pub(super) fn ensure_prompt_embeds_cached(
         prompt.cached_feat_embeds = Some(embeds);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slim_budget_is_shared_and_dangling_context_blocks_all_later_reopens() {
+        let attempts = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| reserve_npu_reinit(&attempts).is_ok()))
+                .collect();
+            assert_eq!(
+                jobs.into_iter()
+                    .map(|j| j.join().unwrap())
+                    .filter(|ok| *ok)
+                    .count(),
+                MAX_NPU_ONLY_REINITS
+            );
+        });
+        assert!(reserve_npu_reinit(&attempts).is_err());
+
+        let fresh = AtomicUsize::new(0);
+        assert_eq!(reserve_npu_reinit(&fresh).unwrap(), 0);
+        let partial = VoxCpmHtpBundle {
+            dangling_ctx: true,
+            ..Default::default()
+        };
+        assert!(record_bundle_dangling(&fresh, &partial).is_err());
+        assert!(check_shared_group(&fresh).is_err());
+        let err = reserve_npu_reinit(&fresh).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(voice_hal::plugin_abi::DANGLING_CTX_PREFIX));
+        assert!(record_bundle_dangling(&fresh, &VoxCpmHtpBundle::cpu_only()).is_err());
+    }
 }

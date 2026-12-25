@@ -1430,18 +1430,18 @@ int main() {
                             if (r == Role::Primary) {
                                 ++(*m1_opens);
                                 if ((htp && fl.m1_pre_s) || (!htp && fl.m1_pre_c))
-                                    throw std::runtime_error("m1 pre");
+                                    throw std::runtime_error("QnnHtpShared m1 pre");
                                 if (share) { reg_g("pf"); if (has_b4) reg_g("b4"); }
                             } else if (r == Role::Prefill) {
-                                if (htp && fl.pf_pre_s) throw std::runtime_error("pf pre");
+                                if (htp && fl.pf_pre_s) throw std::runtime_error("QnnHtpShared pf pre");
                                 pop_g("pf");
                                 if ((htp && fl.pf_post_s) || (!htp && fl.pf_post_c))
-                                    throw std::runtime_error("pf post");
+                                    throw std::runtime_error("QnnHtpShared pf post");
                             } else {
                                 if (stop) *last_b4_stop = true;  // stop_share does NOT clear unconsumed graphs
-                                if (htp && fl.b4_pre_s) throw std::runtime_error("b4 pre");
+                                if (htp && fl.b4_pre_s) throw std::runtime_error("QnnHtpShared b4 pre");
                                 pop_g("b4");
-                                if (htp && fl.b4_post_s) throw std::runtime_error("b4 post");
+                                if (htp && fl.b4_post_s) throw std::runtime_error("QnnHtpShared b4 post");
                             }
                             return std::make_unique<FakeSess>(FakeSess{r, htp});
                         },
@@ -2072,7 +2072,28 @@ int main() {
             assert(!ok2 && total_opens == opens_before && dangling);
         }
 
-        // 11d. Healthy trailing sibling delivers stop_share -> share_group_closed=true, dangling=false.
+        // 11d. pf16 fails before consume while b4 later succeeds -> leftover "pf" MUST latch dangling.
+        {
+            std::vector<std::string> gm;
+            bool dangling = false;
+            int m1_opens = 0, total_opens = 0, warns = 0;
+            Faults fl; fl.pf_pre_s = true; fl.pf_pre_c = true;
+            voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> g;
+            const bool ok1 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/true, &dangling,
+                make_open_fn(true, fl, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok1 && !g.m1 && !g.pf16 && !g.b4 && m1_opens == 1 && dangling && warns == 1);
+            assert(gm.size() == 1 && gm[0] == "pf");
+            const int opens_before = total_opens;
+            const bool ok2 = voice_qnn::try_open_shared_session_group_fail_closed(
+                /*has_pf16=*/true, /*has_b4=*/false, &dangling,
+                make_open_fn(false, {}, &gm, &m1_opens, &total_opens),
+                [&](const char*) { ++warns; }, &g);
+            assert(!ok2 && total_opens == opens_before && dangling);
+        }
+
+        // 11e. Healthy trailing sibling delivers stop_share -> share_group_closed=true, dangling=false.
         {
             std::vector<std::string> gm;
             bool dangling = false;
@@ -2405,6 +2426,12 @@ int main() {
             assert(voice_qnn::is_qnn_mem_register_error("Failed to call memRegister for tensor"));
             assert(voice_qnn::is_qnn_mem_register_error("QNN execution failed: QNN error handle: 8003"));
             assert(voice_qnn::is_qnn_mem_register_error("memRegister failed with QNN error handle: 8003"));
+            assert(voice_qnn::is_qnn_mem_register_error("QNN error handle: 8003: mapping exhausted"));
+            assert(voice_qnn::is_qnn_mem_register_error("QNN error handle: 8003)"));
+            assert(!voice_qnn::is_qnn_mem_register_error("QNN error handle: 80030"));
+            assert(!voice_qnn::is_qnn_mem_register_error("QNN error handle: 8003X"));
+            assert(!voice_qnn::is_qnn_mem_register_error("aQNN error handle: 8003"));
+            assert(voice_qnn::is_qnn_mem_register_error("QNN error handle: 80030; QNN error handle: 8003"));
 
             // `try_open_shared_session_group_fail_closed(..., allow_htp_shared=false)` never tries shared=true.
             struct FakeSess { int id = 0; };
@@ -2526,7 +2553,7 @@ int main() {
                     &opts_unsup, &opts_active,
                     [&](uint32_t lat) -> MoveOnlyOpts {
                         opts_lats.push_back(lat);
-                        if (lat > 0u) throw std::runtime_error("unknown provider option");
+                        if (lat > 0u) throw std::runtime_error("rpc_control_latency unsupported");
                         return MoveOnlyOpts(lat);
                     },
                     [&](const MoveOnlyOpts& opts) -> std::unique_ptr<FakeSess> {
@@ -2536,6 +2563,123 @@ int main() {
                     [](const char*) {});
                 assert(s3 != nullptr && opts_unsup && opts_active == 0u);
                 assert(opts_lats.size() == 2u && opts_lats[0] == 100u && opts_lats[1] == 0u);
+
+                // Unclassified/OOM/Model errors in options or standalone open MUST NOT retry.
+                for (const char* msg : {"unknown provider option", "Cannot allocate memory", "INVALID_GRAPH"}) {
+                    bool unsup = false;
+                    uint32_t active = 100u;
+                    int calls = 0;
+                    bool caught = false;
+                    try {
+                        (void)voice_qnn::open_session_with_rpc_latency_fallback(
+                            100u, /*share_ctx=*/false, /*use_htp_shared=*/false,
+                            &unsup, &active,
+                            [&](uint32_t lat) { ++calls; if (calls == 1) throw std::runtime_error(msg); return lat; },
+                            [](uint32_t) -> std::unique_ptr<FakeSess> { return std::make_unique<FakeSess>(); },
+                            [](const char*) {});
+                    } catch (const std::runtime_error&) { caught = true; }
+                    assert(caught && calls == 1 && !unsup && active == 100u);
+                }
+            }
+
+            // 14h. OpenFailure classification, stateless retry guard & shared-group registration boundary.
+            {
+                using OF = voice_qnn::OpenFailure;
+                assert(voice_qnn::classify_open_failure(std::bad_alloc{}) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("memRegister: std::bad_alloc")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("QnnHtpShared: OOM")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("QnnHtpShared: OUT OF MEMORY")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("memRegister: OUT_OF_MEMORY")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("memRegister: ENOMEM")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("not enough memory")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("insufficient memory")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("failed to allocate memory")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("memRegister: cannot allocate memory")) == OF::Resource);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("QnnHtpShared INVALID_GRAPH")) == OF::Model);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("QNN error handle: 8003")) == OF::SharedIo);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("QNN error handle: 8003X")) == OF::Other);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("rpc_control_latency")) == OF::Rpc);
+                assert(voice_qnn::classify_open_failure(std::runtime_error("mystery error")) == OF::Other);
+                // Word-boundary check: "oom" inside normal words must not misclassify as Resource.
+                assert(voice_qnn::classify_open_failure(std::runtime_error("headroom exhausted")) == OF::Other);
+
+                int runs = 0, downs = 0;
+                const int32_t rc = voice_qnn::run_stateless_with_io_fallback(
+                    true,
+                    [&]() -> int32_t {
+                        if (++runs == 1) throw std::runtime_error("QNN error handle: 8003");
+                        return 0;
+                    },
+                    [&]() { ++downs; });
+                assert(rc == 0 && runs == 2 && downs == 1);
+
+                for (const char* no_retry : {
+                         "failed to allocate memory",
+                         "memRegister: std::bad_alloc",
+                         "memRegister: OUT_OF_MEMORY",
+                         "memRegister: ENOMEM",
+                         "QnnHtpShared: OOM",
+                         "INVALID_GRAPH",
+                         "memRegister: allocate memory",
+                         "QNN error handle: 8003X",
+                         "mystery"}) {
+                    runs = 0; downs = 0;
+                    bool caught = false;
+                    try {
+                        (void)voice_qnn::run_stateless_with_io_fallback(
+                            true,
+                            [&]() -> int32_t { ++runs; throw std::runtime_error(no_retry); },
+                            [&]() { ++downs; });
+                    } catch (const std::runtime_error&) { caught = true; }
+                    assert(caught && runs == 1 && downs == 0);
+                }
+
+                // Independent (non-shared) open MUST NOT retry on memRegister: OUT_OF_MEMORY.
+                {
+                    int open_calls = 0;
+                    bool caught_oom = false;
+                    try {
+                        (void)voice_qnn::open_shared_session_group(
+                            false, false,
+                            [&](voice_qnn::SharedSessionRole, bool, bool, bool) -> std::unique_ptr<FakeSess> {
+                                ++open_calls;
+                                throw std::runtime_error("memRegister: OUT_OF_MEMORY");
+                            },
+                            [](const char*) {}, true);
+                    } catch (const std::runtime_error&) { caught_oom = true; }
+                    assert(caught_oom && open_calls == 1);
+                }
+
+                float buf[3] = {1.0f, 2.0f, 3.0f};
+                voice_qnn::invalidate_stateless_output(buf, 3u);
+                assert(!voice_qnn::all_f32_finite(buf, 3u));
+
+                // Pre-registration failure (bad_alloc building options) MUST NOT latch dangling.
+                bool dangling = false;
+                bool primary_entered = false;
+                bool threw = false;
+                voice_qnn::SharedSessionGroup<std::unique_ptr<FakeSess>> grp;
+                try {
+                    (void)voice_qnn::try_open_shared_session_group_fail_closed(
+                        true, false, &dangling,
+                        [&](voice_qnn::SharedSessionRole, bool, bool, bool) -> std::unique_ptr<FakeSess> {
+                            throw std::bad_alloc{};
+                        },
+                        [](const char*) {}, &grp, true, &primary_entered);
+                } catch (const std::bad_alloc&) { threw = true; }
+                assert(threw && !primary_entered && !dangling);
+
+                // Post-registration Primary failure MUST latch dangling and MUST NOT retry Primary.
+                int p_calls = 0;
+                const bool ok_post = voice_qnn::try_open_shared_session_group_fail_closed(
+                    true, false, &dangling,
+                    [&](voice_qnn::SharedSessionRole, bool, bool, bool) -> std::unique_ptr<FakeSess> {
+                        ++p_calls;
+                        primary_entered = true;
+                        throw std::runtime_error("QnnHtpShared post-enter failure");
+                    },
+                    [](const char*) {}, &grp, true, &primary_entered);
+                assert(!ok_post && p_calls == 1 && dangling);
             }
 
             // 14g. `stateless_plan_uses_htp_shared` caps oversized stateless I/O to 16 MiB

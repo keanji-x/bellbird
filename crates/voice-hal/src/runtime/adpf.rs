@@ -12,6 +12,11 @@ pub struct ThermalHeadroom {
 }
 
 impl ThermalHeadroom {
+    #[cfg(any(target_os = "android", test))]
+    fn from_sample(value: f32) -> Option<Self> {
+        (value.is_finite() && value >= 0.0).then_some(Self { value })
+    }
+
     /// True when the OS predicts thermal throttling is approaching and the engine should
     /// proactively shift to Perf-only Eco mode before OEM daemons hard-slash clocks.
     #[inline]
@@ -35,10 +40,12 @@ mod imp {
     use super::ThermalHeadroom;
 
     type AcquireThermalFn = unsafe extern "C" fn() -> *mut c_void;
+    type GetStatusFn = unsafe extern "C" fn(*mut c_void) -> c_int;
     type GetHeadroomFn = unsafe extern "C" fn(*mut c_void, c_int) -> f32;
 
     struct AndroidThermalFns {
         acquire_thermal: Option<AcquireThermalFn>,
+        get_status: Option<GetStatusFn>,
         get_headroom: Option<GetHeadroomFn>,
     }
 
@@ -55,6 +62,7 @@ mod imp {
             if handle.is_null() {
                 return AndroidThermalFns {
                     acquire_thermal: None,
+                    get_status: None,
                     get_headroom: None,
                 };
             }
@@ -62,10 +70,12 @@ mod imp {
                 libc::dlsym(handle, name.as_ptr() as *const c_char)
             };
             let p_thm_acq = sym(b"AThermal_acquireManager\0");
+            let p_thm_status = sym(b"AThermal_getCurrentThermalStatus\0");
             let p_thm_head = sym(b"AThermal_getThermalHeadroom\0");
 
             AndroidThermalFns {
                 acquire_thermal: (!p_thm_acq.is_null()).then(|| std::mem::transmute(p_thm_acq)),
+                get_status: (!p_thm_status.is_null()).then(|| std::mem::transmute(p_thm_status)),
                 get_headroom: (!p_thm_head.is_null()).then(|| std::mem::transmute(p_thm_head)),
             }
         })
@@ -75,24 +85,43 @@ mod imp {
         manager: usize, // *mut c_void stored as usize for Send
         last_query: Option<Instant>,
         last_value: Option<ThermalHeadroom>,
+        last_status: Option<(Instant, Option<u8>)>,
     }
 
-    pub fn query_thermal_headroom(forecast_secs: i32) -> Option<ThermalHeadroom> {
+    fn thermal_cache() -> Option<std::sync::MutexGuard<'static, ThermalCache>> {
         static CACHE: OnceLock<Mutex<ThermalCache>> = OnceLock::new();
-        let fns = load_fns();
-        let (acquire, get_headroom) = (fns.acquire_thermal?, fns.get_headroom?);
+        let acquire = load_fns().acquire_thermal?;
         let cache = CACHE.get_or_init(|| {
             let mgr = unsafe { acquire() };
             Mutex::new(ThermalCache {
                 manager: mgr as usize,
                 last_query: None,
                 last_value: None,
+                last_status: None,
             })
         });
-        let mut guard = cache.lock().ok()?;
-        if guard.manager == 0 {
-            return None;
+        let guard = cache.lock().ok()?;
+        (guard.manager != 0).then_some(guard)
+    }
+
+    /// Query Android's current thermal status for CLI/standalone environments without a Java listener.
+    pub fn query_thermal_status() -> Option<u8> {
+        let get = load_fns().get_status?;
+        let mut guard = thermal_cache()?;
+        if let Some((when, value)) = guard.last_status {
+            if when.elapsed() < Duration::from_secs(1) {
+                return value;
+            }
         }
+        let status = unsafe { get(guard.manager as *mut c_void) };
+        let value = (0..=6).contains(&status).then_some(status as u8);
+        guard.last_status = Some((Instant::now(), value));
+        value
+    }
+
+    pub fn query_thermal_headroom(forecast_secs: i32) -> Option<ThermalHeadroom> {
+        let get_headroom = load_fns().get_headroom?;
+        let mut guard = thermal_cache()?;
         // Android recommends polling getThermalHeadroom no more frequently than once every ~10s.
         if let Some(prev) = guard.last_query {
             if prev.elapsed() < Duration::from_secs(10) {
@@ -102,13 +131,9 @@ mod imp {
         let secs = forecast_secs.clamp(0, 60) as c_int;
         let val = unsafe { get_headroom(guard.manager as *mut c_void, secs) };
         guard.last_query = Some(Instant::now());
-        if val.is_finite() && val >= 0.0 {
-            let hr = ThermalHeadroom { value: val };
-            guard.last_value = Some(hr);
-            Some(hr)
-        } else {
-            guard.last_value
-        }
+        // Invalidate stale readings when Android returns NaN/negative/non-finite.
+        guard.last_value = ThermalHeadroom::from_sample(val);
+        guard.last_value
     }
 }
 
@@ -116,9 +141,19 @@ mod imp {
 mod imp {
     use super::ThermalHeadroom;
 
+    pub fn query_thermal_status() -> Option<u8> {
+        None
+    }
+
     pub fn query_thermal_headroom(_forecast_secs: i32) -> Option<ThermalHeadroom> {
         None
     }
+}
+
+/// Query current OS thermal status (`0..=6` matching `ATHERMAL_STATUS_*`), if supported.
+#[inline]
+pub fn query_thermal_status() -> Option<u8> {
+    imp::query_thermal_status()
 }
 
 /// Query predictive OS thermal headroom (rate-limited to <= 1 query / 10s per Android guidance).
@@ -141,7 +176,17 @@ mod tests {
     }
 
     #[test]
+    fn thermal_headroom_from_sample_invalidates_nonfinite_and_negative() {
+        assert_eq!(ThermalHeadroom::from_sample(0.0), Some(ThermalHeadroom { value: 0.0 }));
+        assert_eq!(ThermalHeadroom::from_sample(0.82), Some(ThermalHeadroom { value: 0.82 }));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01] {
+            assert_eq!(ThermalHeadroom::from_sample(bad), None);
+        }
+    }
+
+    #[test]
     fn thermal_host_fallback_is_safe_noop() {
+        let _ = query_thermal_status();
         let _ = query_thermal_headroom(10);
     }
 }

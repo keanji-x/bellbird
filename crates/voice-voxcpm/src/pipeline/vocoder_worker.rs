@@ -68,16 +68,72 @@ pub(super) fn check_pcm_chunk_health(samples: &[f32]) -> Result<f32, &'static st
     Ok(peak)
 }
 
+/// Distinguishes AudioVAE worker/cancel failures (must NOT poison NPU) from
+/// verified NPU bad outputs (may poison NPU and allow pre-PCM CPU fallback).
+#[derive(Debug)]
+pub(super) enum VocoderError {
+    Worker(TtsError),
+    InvalidOutput(&'static str),
+}
+
+impl From<TtsError> for VocoderError {
+    fn from(err: TtsError) -> Self {
+        Self::Worker(err)
+    }
+}
+
 /// Tracks sustained pure digital silence on accelerated synthesis runs so silent HTP failures
 /// trigger automatic graceful fallback to CPU rather than emitting dead air.
+/// Tracks whether non-silent NPU latents were observed so a decoder-only zero output
+/// never misattributes a decoder fault to the NPU backend.
 #[derive(Default)]
 pub(super) struct SilenceWatchdog {
     total_patches: usize,
     consecutive_dead_patches: usize,
     had_voiced_pcm: bool,
+    had_nonzero_latent: bool,
 }
 
 impl SilenceWatchdog {
+    pub(super) fn observe_latent(&mut self, latents: &[f32]) -> Result<(), &'static str> {
+        let mut peak = 0.0f32;
+        for &v in latents {
+            if !v.is_finite() {
+                return Err("HTP produced non-finite latent");
+            }
+            let a = v.abs();
+            if a > peak {
+                peak = a;
+            }
+        }
+        if peak >= DEAD_SILENCE_PEAK_THRESHOLD {
+            self.had_nonzero_latent = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_pcm(
+        &mut self,
+        patches: usize,
+        samples: &[f32],
+        accelerated: bool,
+    ) -> Result<(), VocoderError> {
+        let peak_abs = check_pcm_chunk_health(samples)
+            .map_err(|m| VocoderError::Worker(TtsError::Internal(m.into())))?;
+        if !accelerated {
+            return Ok(());
+        }
+        self.observe(patches, peak_abs).map_err(|m| {
+            if self.had_nonzero_latent {
+                VocoderError::Worker(TtsError::Internal(
+                    "AudioVAE produced sustained silent audio".into(),
+                ))
+            } else {
+                VocoderError::InvalidOutput(m)
+            }
+        })
+    }
+
     pub(super) fn observe(&mut self, patches: usize, peak_abs: f32) -> Result<(), &'static str> {
         self.total_patches = self.total_patches.saturating_add(patches);
         if peak_abs >= DEAD_SILENCE_PEAK_THRESHOLD {
@@ -92,6 +148,28 @@ impl SilenceWatchdog {
         Ok(())
     }
 
+    pub(super) fn finish_sentence(&mut self, accelerated: bool) -> Result<(), VocoderError> {
+        let res = if accelerated
+            && !self.had_voiced_pcm
+            && self.total_patches >= DEAD_SILENCE_EOF_MIN_PATCHES
+        {
+            if self.had_nonzero_latent {
+                Err(VocoderError::Worker(TtsError::Internal(
+                    "AudioVAE produced sustained silent audio".into(),
+                )))
+            } else {
+                Err(VocoderError::InvalidOutput(
+                    "HTP produced sustained silent audio",
+                ))
+            }
+        } else {
+            Ok(())
+        };
+        *self = Self::default();
+        res
+    }
+
+    #[cfg(test)]
     pub(super) fn finish(&self) -> Result<(), &'static str> {
         if !self.had_voiced_pcm && self.total_patches >= DEAD_SILENCE_EOF_MIN_PATCHES {
             return Err("HTP produced sustained silent audio");
@@ -149,7 +227,7 @@ impl PcmEmitter<'_> {
     }
 }
 
-pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), TtsError> {
+pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), VocoderError> {
     let mut voc_pool = ctx.voc_pool;
     let _ = voc_pool.pin_caller_slot();
     let mut decoder = DecoderSession::new(
@@ -180,7 +258,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
 
     while let Ok(msg) = ctx.patch_rx.recv() {
         if ctx.cancel.is_cancelled() || ctx.failed.load(Ordering::Acquire) {
-            return Err(TtsError::Cancelled);
+            return Err(TtsError::Cancelled.into());
         }
         let mut break_pause: Option<(u32, f32)> = None;
         match msg {
@@ -214,6 +292,11 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
                 } else {
                     None
                 };
+                if ctx.htp_offloaded {
+                    silence_watchdog
+                        .observe_latent(&batch_buf)
+                        .map_err(VocoderError::InvalidOutput)?;
+                }
                 let phase = enter(Phase::RunVae);
                 let begin = Instant::now();
                 let decoded = decoder.decode(
@@ -226,13 +309,14 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
                 ctx.trace.update(|s| s.vae += ms);
                 drop(phase);
                 let pcm_native = decoded?;
-                let chunk_peak =
-                    check_pcm_chunk_health(&pcm_native).map_err(|m| TtsError::Internal(m.into()))?;
-                if ctx.htp_offloaded {
-                    silence_watchdog
-                        .observe(batched_patches, chunk_peak)
-                        .map_err(|m| TtsError::Internal(m.into()))?;
+                if ctx.cancel.is_cancelled() || ctx.failed.load(Ordering::Acquire) {
+                    return Err(TtsError::Cancelled.into());
                 }
+                silence_watchdog.validate_pcm(
+                    batched_patches,
+                    &pcm_native,
+                    ctx.htp_offloaded,
+                )?;
                 boundary.push_native(
                     &pcm_native,
                     0.0,
@@ -243,6 +327,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
             }
         }
         if let Some((pause_ms, scale_rate)) = break_pause {
+            silence_watchdog.finish_sentence(ctx.htp_offloaded)?;
             boundary.finish_chunk_with_pause_ms(
                 pause_ms,
                 scale_rate,
@@ -254,11 +339,11 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Tt
         }
     }
 
-    if ctx.htp_offloaded {
-        silence_watchdog
-            .finish()
-            .map_err(|m| TtsError::Internal(m.into()))?;
+    // Do not flush buffered audio or misclassify truncation as silence after producer failure.
+    if ctx.cancel.is_cancelled() || ctx.failed.load(Ordering::Acquire) {
+        return Err(TtsError::Cancelled.into());
     }
+    silence_watchdog.finish_sentence(ctx.htp_offloaded)?;
     boundary.finish_chunk(
         BreakKind::End,
         ctx.speech_rate,
@@ -342,4 +427,58 @@ fn run_anchor_audit(
         s.anchor_health = health;
         s.audit_ms = begin.elapsed().as_secs_f64() * 1000.;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_separates_decoder_silence_from_npu_silence_and_resets_per_sentence() {
+        // Non-zero NPU latent + silent PCM => decoder Worker error (must NOT poison NPU).
+        let mut wd = SilenceWatchdog::default();
+        wd.observe_latent(&[0.25]).unwrap();
+        let err = wd.validate_pcm(12, &[0.0], true).unwrap_err();
+        assert!(matches!(err, VocoderError::Worker(TtsError::Internal(_))));
+
+        // Zero NPU latent + silent PCM => NPU InvalidOutput, then reset for next sentence.
+        let mut wd = SilenceWatchdog::default();
+        wd.observe_latent(&[0.0]).unwrap();
+        wd.validate_pcm(4, &[0.0], true).unwrap();
+        assert!(matches!(wd.finish_sentence(true), Err(VocoderError::InvalidOutput(_))));
+        assert!(wd.finish_sentence(true).is_ok()); // empty sentence after reset
+        assert!(wd.observe_latent(&[f32::NAN]).is_err());
+        assert!(matches!(
+            wd.validate_pcm(1, &[f32::INFINITY], true),
+            Err(VocoderError::Worker(TtsError::Internal(_)))
+        ));
+    }
+
+    #[test]
+    fn queued_silence_counts_as_delivered_and_cancel_stops_later_pcm() {
+        let (tx, rx) = mpsc::sync_channel(2);
+        let sender = StreamSender::new(tx, 24000).unwrap();
+        let cancel = CancelToken::new();
+        let emitted = AtomicBool::new(false);
+        let samples = AtomicUsize::new(0);
+        let mut emitter = PcmEmitter {
+            tx: &sender,
+            cancel: &cancel,
+            trace: &observation::Observation::default(),
+            started: Instant::now(),
+            send: StageTimer::new(Stage::PcmSend, "cpu"),
+            first_send: true,
+            emitted_any_pcm: &emitted,
+            total_pcm_samples: &samples,
+        };
+        emitter.emit(vec![]).unwrap();
+        assert!(!emitted.load(Ordering::Acquire));
+        emitter.emit(vec![0, 0]).unwrap();
+        assert!(emitted.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(StreamItem::PcmBytes(pcm)) if pcm == [0, 0]));
+        cancel.cancel();
+        assert!(matches!(emitter.emit(vec![1, 0]), Err(TtsError::Cancelled)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(samples.load(Ordering::Acquire), 1);
+    }
 }
