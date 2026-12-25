@@ -4,6 +4,7 @@ import io.bellbird.tts.engine.StrictJsonParser
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToLong
 
 private fun parseRequestObject(requestJson: String): Map<String, Any?>? = runCatching {
     StrictJsonParser(
@@ -97,6 +98,44 @@ internal fun resolveAlignedRequestDuration(
     sb.append(targetLiteral)
     sb.append(requestJson, span.last + 1, requestJson.length)
     return sb.toString() to resolvedDurationMs
+}
+
+private const val MAX_REQUEST_DURATION_SECS = 120.0
+
+/**
+ * Parses top-level `"max_duration_secs"` to compute the conservative duration budget
+ * for [StreamingStartGate]. Fails closed to [alignedDurationMs] when [wasClampedDown] is
+ * true, [alignedDurationMs] <= 0, or the JSON field is absent/malformed/duplicate/invalid.
+ */
+internal fun parseStartGateBudgetDurationMs(
+    requestJson: String,
+    alignedDurationMs: Long,
+    wasClampedDown: Boolean,
+    maxCapMs: Long = 0L,
+): Long {
+    if (wasClampedDown || alignedDurationMs <= 0L) {
+        return alignedDurationMs
+    }
+    val strictObj = runCatching {
+        StrictJsonParser(
+            requestJson,
+            allowDuplicateKeys = false,
+            maxDepth = 32,
+            overflowIntToDouble = true,
+            countContainerDepthOnly = true,
+        ).parseRootObject()
+    }.getOrNull() ?: return alignedDurationMs
+    val raw = strictObj["max_duration_secs"] ?: return alignedDurationMs
+    if (raw !is Number) {
+        return alignedDurationMs
+    }
+    val secs = raw.toDouble()
+    if (!secs.isFinite() || secs > MAX_REQUEST_DURATION_SECS || secs <= alignedDurationMs / 1000.0) {
+        return alignedDurationMs
+    }
+    val rawMs = (secs * 1000.0).roundToLong()
+    val capped = if (maxCapMs > 0L) minOf(rawMs, maxCapMs) else rawMs
+    return maxOf(capped, alignedDurationMs)
 }
 
 /**

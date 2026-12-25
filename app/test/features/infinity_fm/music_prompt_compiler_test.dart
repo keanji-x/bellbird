@@ -450,5 +450,51 @@ void main() {
       expect(over.estimatedLyricTokens, greaterThan(_aceV7.lyricsMaxTokens));
       expect((over.lyricTokenLimit, over.compiledLyrics, over.lyricsSnapshot), (_aceV7.lyricsMaxTokens, veryLong, veryLong));
     });
+
+    test('decouples vocal max_duration_secs ceiling without mutating lyrics or instrumental plans', () {
+      const instCap = _aceV7;
+      final inst = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 1,
+        capabilities: instCap,
+      );
+      expect(inst.maxDurationSecs, isNull);
+      expect(jsonDecode(inst.toRequestJson()) as Map<String, dynamic>, isNot(contains('max_duration_secs')));
+
+      final rawLyrics = '[verse]\n末班车开过长街\n窗外灯光慢慢退';
+      final vocal48 = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
+        lyrics: rawLyrics, capabilities: instCap, durationSecsOverride: 48.64,
+      );
+      expect((vocal48.durationSecs, vocal48.maxDurationSecs), (48.64, 77.44));
+      expect(vocal48.compiledLyrics, rawLyrics);
+      expect(vocal48.compiledLyrics, isNot(contains('[outro]')));
+      final reqJson = jsonDecode(vocal48.toRequestJson()) as Map<String, dynamic>;
+      expect(reqJson['max_duration_secs'], 77.44);
+      final warmupJson = jsonDecode(vocal48.toRequestJson(warmupOnly: true)) as Map<String, dynamic>;
+      expect(warmupJson, isNot(contains('max_duration_secs')));
+
+      // Near/at vocal cap omits max_duration_secs when snapped ceiling adds no headroom.
+      final vocal106 = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
+        lyrics: rawLyrics, capabilities: instCap, durationSecsOverride: 106.24,
+      );
+      expect(vocal106.maxDurationSecs, isNull);
+
+      // Smaller device maxDurationMs clamps vocal ceiling cleanly to window boundary.
+      const cap60 = MusicCapabilities(
+        capacity: 2048, windowFrames: 256, windowOverlapFrames: 16, windowStrideFrames: 240,
+        recommendedSegmentMs: 29440, maxDurationMs: 60000, promptMaxTokens: 256,
+        lyricsMaxTokens: 384, textBudgetTokens: 510, usesNpuDecoder: true, supportsIntraSongStreaming: true,
+      );
+      final vocalClamped = MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
+        lyrics: rawLyrics, capabilities: cap60, durationSecsOverride: 48.64,
+      );
+      expect(vocalClamped.maxDurationSecs, 58.24);
+      expect(vocal48 == MusicPromptCompiler.compile(
+        stationId: 'lofi_piano', baseCaption: 'warm piano', bpm: 84, seed: 42,
+        lyrics: rawLyrics, capabilities: instCap, durationSecsOverride: 48.64,
+      ), isTrue);
+    });
   });
 }

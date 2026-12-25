@@ -624,6 +624,7 @@ private fun StereoMusicPlayer.streamIntoSegment(
     isStale: () -> Boolean,
 ): String? {
     if (isStale()) return null
+    val rawRequestedMs = parseEstimatedDurationMs(rawRequestJson)
     val initAndResolved = ensureInitializedAndResolveMusicRequest(
         rawRequestJson = rawRequestJson,
         ensureInitialized = { EngineBridge.ensureInitialized(appContext) },
@@ -648,13 +649,20 @@ private fun StereoMusicPlayer.streamIntoSegment(
         pushState(expectedPlaybackGen = durationPushGen, onlyIfGenerating = true)
     }
     val caps = EngineBridge.musicCapabilities()
+    val wasClampedDown = rawRequestedMs > 0L && resolved.estimatedDurationMs < rawRequestedMs
+    val startGateBudgetMs = parseStartGateBudgetDurationMs(
+        requestJson = resolved.requestJson,
+        alignedDurationMs = resolved.estimatedDurationMs,
+        wasClampedDown = wasClampedDown,
+        maxCapMs = caps?.maxDurationMs ?: 0L,
+    )
     val singleWindowMaxMs = if (caps?.supportsIntraSongStreaming == true) {
         maxOf(StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS, caps.maxDurationMs)
     } else {
         StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS
     }
     val startGateCoord = StartGateCoordinator(
-        estimatedDurationMs = resolved.estimatedDurationMs,
+        estimatedDurationMs = startGateBudgetMs,
         hasRollingReference = false,
         singleWindowMaxMs = singleWindowMaxMs,
         streamStartMs = SystemClock.elapsedRealtime(),

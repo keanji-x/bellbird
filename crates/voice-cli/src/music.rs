@@ -339,6 +339,7 @@ fn parse_args(args: &[String]) -> Result<MusicCliArgs, String> {
             caption,
             lyrics: lyrics.unwrap_or_default(),
             duration_secs: duration_secs.unwrap_or(DEFAULT_DURATION_SECS),
+            max_duration_secs: None,
             bpm,
             keyscale: key,
             timesignature: None,

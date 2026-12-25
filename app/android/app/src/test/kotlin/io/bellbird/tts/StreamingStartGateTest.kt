@@ -4,6 +4,7 @@ import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
 import io.bellbird.tts.music.isLmActiveProgress
 import io.bellbird.tts.music.parseMusicCapabilitiesJson
+import io.bellbird.tts.music.parseStartGateBudgetDurationMs
 import io.bellbird.tts.music.resolveAlignedRequestDuration
 import io.bellbird.tts.music.shouldDispatchSnapshot
 import org.junit.Assert.assertEquals
@@ -2148,5 +2149,67 @@ class StreamingStartGateTest {
         }
         assertTrue(openLatency["v6_cold" to 10]!! >= openLatency["v6_cold" to 6]!!)
         assertTrue(openLatency["v6_hot" to 11]!! >= openLatency["v6_hot" to 3]!!)
+    }
+
+    @Test
+    fun parseStartGateBudgetDurationMsValidatesAndClampsFailClosed() {
+        val req = """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":77.44}"""
+        assertEquals(77_440L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = false, maxCapMs = 115_840L))
+        assertEquals(77_440L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = false, maxCapMs = 0L))
+        // Clamped down or non-positive alignedDurationMs always returns alignedDurationMs.
+        assertEquals(48_640L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = true, maxCapMs = 115_840L))
+        assertEquals(0L, parseStartGateBudgetDurationMs(req, 0L, wasClampedDown = false, maxCapMs = 115_840L))
+        // maxCapMs clamps downward but never below alignedDurationMs.
+        assertEquals(60_000L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = false, maxCapMs = 60_000L))
+        assertEquals(48_640L, parseStartGateBudgetDurationMs(req, 48_640L, wasClampedDown = false, maxCapMs = 30_000L))
+        // Malformed, duplicate, non-numeric, out-of-range, or <= alignedDurationMs fail closed.
+        for (bad in listOf(
+            """{"caption":"lofi","duration_secs":48.64}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":48.64}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":40.0}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":120.1}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":"77.44"}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":null}""",
+            """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":77.44,"max_duration_secs":77.44}""",
+            """{malformed""",
+        )) {
+            assertEquals(48_640L, parseStartGateBudgetDurationMs(bad, 48_640L, wasClampedDown = false, maxCapMs = 115_840L))
+        }
+    }
+
+    @Test
+    fun allNpuDecoupledEosBudget48sMax77sEos63sHasZeroUnderrun() {
+        val softDurMs = 48_640L
+        val maxDurMs = 77_440L
+        val eosAudioMs = 63_160L
+        val req = """{"caption":"lofi","duration_secs":48.64,"max_duration_secs":77.44}"""
+        val budgetMs = parseStartGateBudgetDurationMs(req, softDurMs, wasClampedDown = false, maxCapMs = 115_840L)
+        assertEquals(maxDurMs, budgetMs)
+
+        // Real ace-v6/v7 hot micro-kernel cadence continuing past 48.64s to natural EOS at 63.16s (7 windows).
+        val streamStartMs = 1_000L
+        val availByWin = intArrayOf(248, 488, 728, 968, 1208, 1448, 1579)
+        val events = buildRealAceV5TileArrivals(
+            winNpuEndMs = LongArray(availByWin.size),
+            preMs = 150L,
+            frontPairMs = 310L,
+            tailPairMs = 120L,
+            availByWin = availByWin,
+            tailT = 80,
+            tailStride = 62,
+            sequentialWinLmDitMs = 9_100L,
+            streamStartMs = streamStartMs,
+        )
+        assertEquals(eosAudioMs, events.last().audioMs)
+        val (openTimeMs, _) = replayAceV5With200msReads(
+            events = events,
+            explicitFalse = true,
+            streamStartMs = streamStartMs,
+            npuActiveMs = streamStartMs,
+            estimatedDurationMs = budgetMs,
+            singleWindowMaxMs = 115_840L,
+            usesNpuDecoder = true,
+        )
+        assertTrue("Gate must open before natural EOS at 63.16s", openTimeMs < events.last().readyMs)
     }
 }

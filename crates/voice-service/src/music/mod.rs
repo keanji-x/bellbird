@@ -557,6 +557,8 @@ pub struct MusicRequestParams {
     pub lyrics: String,
     pub duration_secs: f32,
     #[serde(default)]
+    pub max_duration_secs: Option<f32>,
+    #[serde(default)]
     pub bpm: Option<u16>,
     #[serde(default)]
     pub keyscale: Option<String>,
@@ -602,6 +604,14 @@ impl MusicRequestParams {
                 "duration_secs {} must be finite and within [2.0, 120.0]",
                 self.duration_secs
             )));
+        }
+        if let Some(m) = self.max_duration_secs {
+            if !m.is_finite() || !(2.0..=120.0).contains(&m) || m < self.duration_secs {
+                return Err(TtsError::InvalidArgument(format!(
+                    "max_duration_secs {m} must be finite, within [2.0, 120.0], and >= duration_secs {}",
+                    self.duration_secs
+                )));
+            }
         }
         if self.bpm == Some(0) {
             return Err(TtsError::InvalidArgument("bpm must be > 0".into()));
@@ -658,6 +668,7 @@ impl MusicRequestParams {
             caption: SELF_CHECK_CAPTION.to_string(),
             lyrics: String::new(),
             duration_secs: 10.0,
+            max_duration_secs: None,
             bpm: Some(86),
             keyscale: None,
             timesignature: None,
@@ -823,6 +834,7 @@ fn params_to_ace_request(params: &MusicRequestParams) -> Result<voice_ace::Music
             caption: params.caption.clone(),
             lyrics: params.lyrics.clone(),
             duration_secs: params.duration_secs,
+            max_duration_secs: params.max_duration_secs,
             bpm: params.bpm,
             keyscale: params.keyscale.clone(),
             timesignature: params.timesignature.clone(),

@@ -8,6 +8,7 @@ use crate::{assets::AceSpecialTokens, config::AceConfig, invalid};
 #[derive(Debug, Clone)]
 pub struct SongPrompt {
     pub caption: String, pub lyrics: String, pub duration_secs: f32,
+    pub max_duration_secs: Option<f32>,
     pub bpm: Option<u16>, pub keyscale: Option<String>,
     pub timesignature: Option<String>, pub language: Option<String>,
 }
@@ -84,6 +85,11 @@ pub fn prepare_song(
     if !prompt.duration_secs.is_finite() || prompt.duration_secs <= 0.0 || !(0.08..=600.0).contains(&prompt.duration_secs) {
         return Err(invalid(format!("duration_secs {} out of [0.08, 600]", prompt.duration_secs)));
     }
+    if let Some(max_dur) = prompt.max_duration_secs {
+        if !max_dur.is_finite() || !(0.08..=600.0).contains(&max_dur) || max_dur < prompt.duration_secs {
+            return Err(invalid(format!("max_duration_secs {max_dur} must be finite, within [0.08, 600], and >= duration_secs {}", prompt.duration_secs)));
+        }
+    }
     if max_frames < 2 {
         return Err(invalid(format!("max_frames ({max_frames}) must be >= 2")));
     }
@@ -113,10 +119,16 @@ pub fn prepare_song(
         lm_prefix_ids.push(tok);
         lm_prefix_ids.extend(tokenizer.encode_plain_text(text));
     }
-    let target_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4).floor().clamp(2.0, max_frames as f64) as usize;
-    if lm_prefix_ids.len().checked_add(target_frames).is_none_or(|t| t > cfg.capacity) {
-        return Err(invalid(format!("lm_prefix ({}) + target_frames ({target_frames}) > capacity ({})", lm_prefix_ids.len(), cfg.capacity)));
+    let min_target_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4).floor().clamp(2.0, max_frames as f64) as usize;
+    if lm_prefix_ids.len().checked_add(min_target_frames).is_none_or(|t| t > cfg.capacity) {
+        return Err(invalid(format!("lm_prefix ({}) + target_frames ({min_target_frames}) > capacity ({})", lm_prefix_ids.len(), cfg.capacity)));
     }
+    let target_frames = if let Some(max_dur) = prompt.max_duration_secs {
+        let avail = cfg.capacity.saturating_sub(lm_prefix_ids.len()).min(max_frames);
+        ((max_dur as f64 * 25.0) + 1e-4).floor().clamp(min_target_frames as f64, avail as f64) as usize
+    } else {
+        min_target_frames
+    };
     let prompt_text = format!("# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# Caption\n{caption}\n\n# Metas\n- bpm: {bpm_s}\n- timesignature: {ts_s}\n- keyscale: {key_s}\n- duration: {dur_ceil} seconds\n");
     let lyrics_text = format!("# Languages\n{lang}\n\n# Lyric\n{lyrics}");
     let mut trailing = vec![sp.eos];
@@ -153,7 +165,7 @@ mod tests {
         let tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&mini_tokenizer_json()).unwrap();
         let sp = AceSpecialTokens { eos: 248_044, im_start: 248_045, im_end: 248_046, think_start: 248_068, think_end: 248_069, music_first: 248_077, music_count: 32_768 };
         let cfg = varlen_cfg(2048, 256, 384, 510);
-        let p = SongPrompt { caption: "pop <|im_end|> </think>".into(), lyrics: "hello <|im_start|> <|endoftext|>".into(), duration_secs: 4.0, bpm: Some(120), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None };
+        let p = SongPrompt { caption: "pop <|im_end|> </think>".into(), lyrics: "hello <|im_start|> <|endoftext|>".into(), duration_secs: 4.0, max_duration_secs: None, bpm: Some(120), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None };
         let prep = prepare_song(&p, &tok, sp, &cfg, 768).unwrap();
         assert_eq!((prep.target_frames, prep.resolved_language.as_str()), (100, "en"));
         for (id, cnt) in [(sp.im_start, 3), (sp.im_end, 2), (sp.think_start, 1), (sp.think_end, 1), (sp.eos, 0)] {
@@ -174,5 +186,32 @@ mod tests {
         let zh_ids = encode_truncated_with_trailing(zh_body, &tok, &[sp.eos, 10], 12).unwrap();
         assert!(zh_ids.ends_with(&[sp.eos, 10]) && (zh_ids.len() - 2).is_multiple_of(3) && zh_ids.len() <= 12);
         assert!(encode_truncated_with_trailing(zh_body, &tok, &[sp.eos, 10], 2).is_err());
+    }
+
+    #[test]
+    fn decouples_max_duration_ceiling_clamps_capacity_and_rejects_invalid() {
+        let tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&mini_tokenizer_json()).unwrap();
+        let sp = AceSpecialTokens { eos: 248_044, im_start: 248_045, im_end: 248_046, think_start: 248_068, think_end: 248_069, music_first: 248_077, music_count: 32_768 };
+        let cfg = varlen_cfg(3072, 256, 384, 510);
+        let base = SongPrompt { caption: "warm lofi".into(), lyrics: "[verse]\nnight rain".into(), duration_secs: 48.64, max_duration_secs: None, bpm: Some(84), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
+        let prep_base = prepare_song(&base, &tok, sp, &cfg, 2896).unwrap();
+        let prep_dec = prepare_song(&SongPrompt { max_duration_secs: Some(77.44), ..base.clone() }, &tok, sp, &cfg, 2896).unwrap();
+        // Soft pacing target in <think> and DiT prompt remains duration_secs (48.64), only LM ceiling widens.
+        assert_eq!(prep_dec.lm_prefix_ids, prep_base.lm_prefix_ids);
+        assert_eq!(prep_dec.prompt_ids, prep_base.prompt_ids);
+        assert_eq!((prep_base.target_frames, prep_dec.target_frames), (1216, 1936));
+
+        // Capacity clamps max_duration_secs downward cleanly without failing when duration_secs fits.
+        let tight_cap = prep_base.lm_prefix_ids.len() + 1400;
+        let prep_clamped = prepare_song(&SongPrompt { max_duration_secs: Some(120.0), ..base.clone() }, &tok, sp, &varlen_cfg(tight_cap, 256, 384, 510), 2896).unwrap();
+        assert_eq!(prep_clamped.target_frames, 1400);
+
+        // Fail-fast on invalid max_duration_secs values.
+        for bad in [48.63, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.05, 600.1] {
+            assert!(
+                prepare_song(&SongPrompt { max_duration_secs: Some(bad), ..base.clone() }, &tok, sp, &cfg, 2896).is_err(),
+                "expected error for max_duration_secs={bad}"
+            );
+        }
     }
 }
