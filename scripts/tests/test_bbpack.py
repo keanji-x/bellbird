@@ -1144,7 +1144,7 @@ def test_litert_tflite_two_way_bundle_manifest_parity(
     with pytest.raises(bbpack.BbpackError, match="Unsupported accelerator entry path"):
         bbpack.verify_bbpack(bad_ext_arc, public_key_hex=pub, require_signature=True)
 
-    # 6. Oversized accel_bundle_manifest.json (> 256 KiB) rejected during verify streaming.
+    # 6. Oversized accel_bundle_manifest.json (> 64 KiB) rejected during verify streaming.
     oversized_bundle = b" " * (bbpack.MAX_ACCEL_BUNDLE_MANIFEST_BYTES + 1)
     oversized_arc = tmp_path / "litert_oversized.bbpack"
     _write_signed_archive(
@@ -1158,7 +1158,7 @@ def test_litert_tflite_two_way_bundle_manifest_parity(
             "locdit.tflite": tflite_bytes,
         },
     )
-    with pytest.raises(bbpack.BbpackError, match="exceeds 262144 bytes"):
+    with pytest.raises(bbpack.BbpackError, match="exceeds 65536 bytes"):
         bbpack.verify_bbpack(oversized_arc, public_key_hex=pub, require_signature=True)
 
 
@@ -1413,3 +1413,101 @@ def test_verify_and_inspect_legacy_signed_pack_with_prosody_dir(
             "--model", str(tmp_path / "missing.qtts"),
             "--prosody-dir", str(tmp_path),
         ])
+
+
+def test_bundle_manifest_64kib_boundary_and_capability_contract(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    import hashlib
+
+    assert bbpack.MAX_ACCEL_BUNDLE_MANIFEST_BYTES == 65536
+    assert bbpack.MAX_MANIFEST_BYTES == 256 * 1024
+
+    priv = tmp_path / "cap.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+    qtts_bytes = _make_qtts_bytes()
+    graph_bytes = b"graph-payload"
+    graph_sha = hashlib.sha256(graph_bytes).hexdigest()
+
+    def _check_bundle(backend: str, arch: str, fname: str, payload: bytes, extra: dict) -> None:
+        base = {"schema_version": 1, "backend_id": backend, "files": {fname: hashlib.sha256(payload).hexdigest()}}
+        base.update(extra)
+        bundle = json.dumps(base).encode("utf-8")
+        arc = tmp_path / f"{backend}_{abs(hash(bundle)) & 0xFFFF}.bbpack"
+        _write_signed_archive(
+            arc, priv, qtts_bytes, backend, arch,
+            {"accel_bundle_manifest.json": bundle, fname: payload},
+        )
+        assert bbpack.verify_bbpack(arc, public_key_hex=pub, require_signature=True)["ok"] is True
+
+    # 1. Exact 65536 accepted, 65537 rejected.
+    base_bytes = json.dumps(
+        {"schema_version": 1, "backend_id": "qnn", "files": {"graph.bin": graph_sha}}
+    ).encode("utf-8")
+    exact_64k = base_bytes + b" " * (65536 - len(base_bytes))
+    assert len(exact_64k) == 65536
+    arc_64k = tmp_path / "exact64k.bbpack"
+    _write_signed_archive(
+        arc_64k, priv, qtts_bytes, "qnn", "v73",
+        {"accel_bundle_manifest.json": exact_64k, "graph.bin": graph_bytes},
+    )
+    assert bbpack.verify_bbpack(arc_64k, public_key_hex=pub, require_signature=True)["ok"] is True
+
+    arc_over = tmp_path / "over64k.bbpack"
+    _write_signed_archive(
+        arc_over, priv, qtts_bytes, "qnn", "v73",
+        {"accel_bundle_manifest.json": exact_64k + b" ", "graph.bin": graph_bytes},
+    )
+    with pytest.raises(bbpack.BbpackError, match="exceeds 65536 bytes"):
+        bbpack.verify_bbpack(arc_over, public_key_hex=pub, require_signature=True)
+
+    # 2. Legacy replay without requires/graph_variant + valid explicit capability contracts.
+    _check_bundle("qnn", "v73", "graph.bin", graph_bytes, {"target_tag": "qnn:v73", "compile_options": {"htp_arch": "v73", "fp16_precision": True}})
+    _check_bundle("litert", "litert_npu", "m.tflite", b"TFL3", {"target_tag": "litert:npu"})
+    _check_bundle("qnn", "v73", "graph.bin", graph_bytes, {"graph_variant": "int_only", "requires": {"fp16": False, "min_vtcm_mb": 4}, "compile_options": {"htp_arch": "v73", "fp16_precision": False}})
+    _check_bundle("qnn", "v85", "graph.bin", graph_bytes, {"graph_variant": "fp16_mixed", "requires": {"fp16": True, "min_vtcm_mb": 12}})
+
+    # 3. Invalid types, unknown keys, bool-as-int, and contradictions rejected.
+    files_qnn = {"accel/qnn/graph.bin": graph_sha, "accel/qnn/accel_bundle_manifest.json": "0" * 64}
+    files_lt = {"accel/litert/m.tflite": graph_sha, "accel/litert/accel_bundle_manifest.json": "0" * 64}
+    for backend, fmap, extra in [
+        ("qnn", files_qnn, {"graph_variant": "bf16"}),
+        ("qnn", files_qnn, {"graph_variant": None}),
+        ("qnn", files_qnn, {"requires": None}),
+        ("qnn", files_qnn, {"requires": ["fp16"]}),
+        ("qnn", files_qnn, {"requires": {"extra": True}}),
+        ("qnn", files_qnn, {"requires": {"fp16": 1}}),
+        ("qnn", files_qnn, {"requires": {"min_vtcm_mb": True}}),
+        ("qnn", files_qnn, {"requires": {"min_vtcm_mb": False}}),
+        ("qnn", files_qnn, {"requires": {"min_vtcm_mb": -1}}),
+        ("qnn", files_qnn, {"requires": {"min_vtcm_mb": 65}}),
+        ("qnn", files_qnn, {"requires": {"min_vtcm_mb": 4.0}}),
+        ("qnn", files_qnn, {"compile_options": "bad"}),
+        ("qnn", files_qnn, {"compile_options": {"fp16_precision": "true"}}),
+        ("qnn", files_qnn, {"graph_variant": "int_only", "requires": {"fp16": True}}),
+        ("qnn", files_qnn, {"graph_variant": "fp16_mixed", "requires": {"fp16": False}}),
+        ("qnn", files_qnn, {"compile_options": {"fp16_precision": False}, "requires": {"fp16": True}}),
+        ("qnn", files_qnn, {"compile_options": {"fp16_precision": False}, "graph_variant": "fp16_mixed"}),
+        ("qnn", files_qnn, {"compile_options": {"htp_arch": "v73", "fp16_precision": False}}),
+        ("qnn", files_qnn, {"compile_options": {"fp16_precision": True}, "requires": {"fp16": False}}),
+        ("qnn", files_qnn, {"compile_options": {"fp16_precision": True}, "graph_variant": "int_only"}),
+        ("litert", files_lt, {"requires": {"min_vtcm_mb": 4}}),
+        ("litert", files_lt, {"compile_options": {"htp_arch": "v73"}}),
+        ("litert", files_lt, {"graph_variant": "int_only"}),
+        ("litert", files_lt, {"target_tag": "qnn:v73"}),
+        ("qnn", files_qnn, {"backend_id": None}),
+    ]:
+        fname = "graph.bin" if backend == "qnn" else "m.tflite"
+        raw = json.dumps({"schema_version": 1, "backend_id": backend, "files": {fname: graph_sha}, **extra}).encode("utf-8")
+        with pytest.raises(bbpack.BbpackError):
+            bbpack._validate_accel_bundle_manifest(backend, fmap, raw)
+
+    # P2-4: reject raw negative-zero literal in requires.min_vtcm_mb.
+    neg_zero_raw = (
+        f'{{"schema_version":1,"backend_id":"qnn","requires":{{"min_vtcm_mb":-0}},"files":{{"graph.bin":"{graph_sha}"}}}}'
+    ).encode("utf-8")
+    with pytest.raises(bbpack.BbpackError):
+        bbpack._validate_accel_bundle_manifest("qnn", files_qnn, neg_zero_raw)
+    # P1-1 valid explicit requires.fp16=false with compile_options.fp16_precision=false.
+    _check_bundle("qnn", "v73", "graph.bin", graph_bytes, {"requires": {"fp16": False}, "compile_options": {"htp_arch": "v73", "fp16_precision": False}})

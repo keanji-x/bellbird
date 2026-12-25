@@ -319,8 +319,11 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-MAX_ACCEL_BUNDLE_MANIFEST_BYTES = 256 * 1024
+MAX_ACCEL_BUNDLE_MANIFEST_BYTES = 64 * 1024
 ACCEL_BUNDLE_MANIFEST_NAME = "accel_bundle_manifest.json"
+_ALLOWED_GRAPH_VARIANTS = ("fp16_mixed", "int_only")
+_ALLOWED_REQUIRES_KEYS = frozenset(("fp16", "min_vtcm_mb"))
+_MAX_MIN_VTCM_MB = 64
 _SAFE_ACCEL_SUFFIXES = (".onnx", ".onnx.data", ".tflite", ".bin", ".json")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
@@ -332,6 +335,10 @@ _no_dup_bundle_manifest_pairs_hook = _make_no_dup_hook(
 
 
 def _parse_bundle_int(token: str) -> int:
+    if token == "-0":
+        raise BbpackError(
+            f"Negative zero integer rejected in {ACCEL_BUNDLE_MANIFEST_NAME}: {token}"
+        )
     if len(token.lstrip("-")) > 19:
         raise BbpackError(
             f"Integer out of 64-bit signed range in {ACCEL_BUNDLE_MANIFEST_NAME}: {token}"
@@ -401,6 +408,93 @@ def _is_safe_accel_asset_name(name: str) -> bool:
     return any(low.endswith(s) for s in _SAFE_ACCEL_SUFFIXES)
 
 
+def _validate_bundle_requirements(accel_backend: str, root: Mapping[str, Any]) -> None:
+    """Validate optional `graph_variant` / `requires` fields and cross-field contradictions."""
+    graph_variant: str | None = None
+    if "graph_variant" in root:
+        gv = root["graph_variant"]
+        if not isinstance(gv, str) or gv not in _ALLOWED_GRAPH_VARIANTS:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid graph_variant: {gv!r}"
+            )
+        graph_variant = gv
+
+    req_fp16: bool | None = None
+    min_vtcm_mb = 0
+    if "requires" in root:
+        req = root["requires"]
+        if not isinstance(req, dict):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} 'requires' must be a JSON object"
+            )
+        unknown = sorted(set(req.keys()) - _ALLOWED_REQUIRES_KEYS)
+        if unknown:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} unknown keys in 'requires': {unknown}"
+            )
+        if "fp16" in req:
+            v = req["fp16"]
+            if type(v) is not bool:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} requires.fp16 must be a boolean, got {v!r}"
+                )
+            req_fp16 = v
+        if "min_vtcm_mb" in req:
+            v = req["min_vtcm_mb"]
+            if type(v) is not int or v < 0 or v > _MAX_MIN_VTCM_MB:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} requires.min_vtcm_mb must be an integer in 0..{_MAX_MIN_VTCM_MB}, got {v!r}"
+                )
+            min_vtcm_mb = v
+
+    co_fp16: bool | None = None
+    has_qnn_compile_opts = False
+    if "compile_options" in root:
+        co = root["compile_options"]
+        if not isinstance(co, dict):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} 'compile_options' must be a JSON object"
+            )
+        has_qnn_compile_opts = "htp_arch" in co or "fp16_precision" in co
+        if "fp16_precision" in co:
+            v = co["fp16_precision"]
+            if type(v) is not bool:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} compile_options.fp16_precision must be a boolean, got {v!r}"
+                )
+            co_fp16 = v
+
+    target_tag = root.get("target_tag")
+    if accel_backend != "qnn":
+        if min_vtcm_mb > 0 or has_qnn_compile_opts or graph_variant is not None or (
+            isinstance(target_tag, str) and target_tag.startswith("qnn:")
+        ):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} non-QNN backend {accel_backend!r} cannot declare QNN-specific requirements or compile_options"
+            )
+
+    if graph_variant == "int_only" and req_fp16 is True:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} contradiction: graph_variant='int_only' with requires.fp16=true"
+        )
+    if graph_variant == "fp16_mixed" and req_fp16 is False:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} contradiction: graph_variant='fp16_mixed' with requires.fp16=false"
+        )
+    if co_fp16 is False and (
+        req_fp16 is True
+        or graph_variant == "fp16_mixed"
+        or (accel_backend == "qnn" and req_fp16 is not False and graph_variant != "int_only")
+    ):
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} contradiction: compile_options.fp16_precision=false requires explicit graph_variant='int_only' or requires.fp16=false"
+        )
+    if co_fp16 is True and (req_fp16 is False or graph_variant == "int_only"):
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} contradiction: compile_options.fp16_precision=true conflicts with integer-only requirement"
+        )
+
+
 def _validate_accel_bundle_manifest(
     accel_backend: str,
     files_map: Mapping[str, str],
@@ -447,6 +541,7 @@ def _validate_accel_bundle_manifest(
             raise BbpackError(
                 f"{ACCEL_BUNDLE_MANIFEST_NAME} backend_id={root['backend_id']!r} != {accel_backend!r}"
             )
+    _validate_bundle_requirements(accel_backend, root)
 
     declared: dict[str, str] = {}
 
