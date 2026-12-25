@@ -36,11 +36,13 @@ fn worker_affinity_pinning_runs_cleanly_on_linux() {
 #[test]
 fn hot_burst_uses_zero_mutex_wakeups_and_parks_cleanly_on_idle() {
     // Use a generous spin window here so parallel `cargo test` OS scheduling jitter cannot
-    // spuriously expire the spin timer mid-burst; production default is `DEFAULT_SPIN_ITERS` (60k).
+    // spuriously expire the spin timer mid-burst under `[profile.test.package.voice-hal]
+    // opt-level = 2` (500k spins shrink below a ~4 ms Linux timeslice when optimized);
+    // production default is `DEFAULT_SPIN_ITERS` (12_000).
     let pool = ClusterThreadPool::with_cores_and_spin(
         ClusterRole::PerfSteady,
         vec![0, 1, 2, 3],
-        500_000,
+        50_000_000,
     );
     // Warmup dispatch so all background workers are active and spinning.
     pool.parallel_for(128, 16, |_, _| {});
