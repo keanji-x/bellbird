@@ -104,6 +104,7 @@ impl VoxCpm15Pipeline {
             .thermal_status
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
+        let thermal_governor = Arc::clone(&self.thermal_governor);
         let permit = WorkerPermit::acquire_with_cap(&status, 1)?;
         let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(16);
         let cancel_worker = cancel.clone();
@@ -168,7 +169,15 @@ impl VoxCpm15Pipeline {
                 };
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
-                let level = || ThermalLevel::from(status.load(Ordering::Acquire));
+                let level = || thermal::effective_thermal_level(&status);
+                let sample_thermal = || {
+                    thermal::sample_shared_with_floor(
+                        Some(&thermal_governor),
+                        Some(&status),
+                        ThermalLevel::None,
+                    )
+                    .expect("batch status provided")
+                };
 
                 let ar_threads =
                     thermal::select_ar_threads_for_batch(&profile, level(), 4);
@@ -186,16 +195,16 @@ impl VoxCpm15Pipeline {
                 let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
 
                 let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
-                let headroom_hot =
-                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-                let lock_perf_hint = select_stream_perf_hint(
+                let base_perf_hint = select_stream_perf_hint(
                     true,
                     htp_perf_hint,
                     speech_rate,
-                    level(),
-                    headroom_hot,
+                    ThermalLevel::None,
+                    false,
                     rate_adapt,
                 );
+                let lock_decision = sample_thermal();
+                let lock_perf_hint = thermal::apply_perf_hint(base_perf_hint, lock_decision);
                 let mut active_prompt_snap = initial_prompt;
                 if active_prompt_snap.is_none() && !is_custom_voice {
                     active_prompt_snap = shared.get_prompt_snapshot(&prompt_key);
@@ -272,8 +281,9 @@ impl VoxCpm15Pipeline {
                                 voices_dir: &voices_dir,
                                 builtin_anchor_lock: &builtin_anchor_lock,
                                 encode_gate: &encode_gate,
-                                perf_hint: lock_perf_hint,
+                                perf_hint: base_perf_hint,
                                 thermal_status: Some(&status),
+                                thermal_governor: Some(&thermal_governor),
                             },
                             &cancel_worker,
                         ) {
@@ -291,21 +301,11 @@ impl VoxCpm15Pipeline {
                     None => None,
                 };
 
-                let cur_hot =
-                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-                let perf_hint = select_stream_perf_hint(
-                    true,
-                    htp_perf_hint,
-                    speech_rate,
-                    level(),
-                    cur_hot,
-                    rate_adapt,
-                );
                 let cfg = VoxCpmGenerateConfig {
                     retry_badcase: false,
                     seed: 42,
                     prompt: active_prompt,
-                    perf_hint,
+                    perf_hint: base_perf_hint,
                     style_control,
                     ..Default::default()
                 };
@@ -526,6 +526,7 @@ impl VoxCpm15Pipeline {
                                 cfg: &cfg,
                                 thermal: BatchThermalOpts {
                                     thermal_status: Some(&status),
+                                    thermal_governor: Some(&thermal_governor),
                                     feedback: Some(&worker_runway),
                                 },
                             },

@@ -4,6 +4,7 @@
 use voice_contract::TtsError;
 use voice_hal::{ClusterThreadPool, StaticArena};
 use voice_nn::KvCache;
+use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::observation;
 
@@ -26,6 +27,7 @@ pub(super) struct PrefillCtx<'a, 'b> {
     pub(super) enc_seq: &'a mut [f32],
     pub(super) fsq_latent: &'a mut [f32],
     pub(super) scratch: &'a mut MiniCpmScratch,
+    pub(super) prefill_hint: PerfHint,
 }
 
 impl<'a> VoxCpm15Engine<'a> {
@@ -107,7 +109,7 @@ impl<'a> VoxCpm15Engine<'a> {
         };
         let prefix_cond = vec![0.0f32; pd];
         let prefix_hash = hash_ref_audio_prefix(&pr.prompt_patches[..ref_len], &control_tokens);
-        let prefill_hint = cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint);
+        let prefill_hint = ctx.prefill_hint;
         let prefix_hit = !observation::checking() && ext_lm
             .as_deref()
             .is_some_and(|lm| lm.has_cached_prefix(prefix_hash, prefix_len));
@@ -370,7 +372,7 @@ impl<'a> VoxCpm15Engine<'a> {
         let h = self.dims.hidden_size;
         let pd = self.dims.patch_size * self.dims.feat_dim;
         let kv_dim = self.dims.num_kv_heads * self.dims.head_dim;
-        let prefill_hint = cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint);
+        let prefill_hint = ctx.prefill_hint;
 
         let (prompt_tokens, target_text_len) = if let Some(pr) = active_prompt {
             let mut combined = String::with_capacity(pr.prompt_text.len() + sentence.len());

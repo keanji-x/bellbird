@@ -1133,3 +1133,38 @@ fn ming_activate_npu_rechecks_bundle_capabilities() {
     assert!(check_ming_bundle_caps(&dir, &sm8550).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ming_thermal_governor_hysteresis_and_native_rtf() {
+    use std::time::{Duration, Instant};
+    use voice_hal::adpf::ThermalHeadroom;
+    use voice_runtime::thermal::{compute_rtf, native_audio_ms, thermal_max_threads, ThermalGovernor};
+
+    let t0 = Instant::now();
+    let mut gov = ThermalGovernor::new();
+    // 0.80 early warning shifts Ming to Eco without cutting thread cap via headroom_hot.
+    let warn = gov.update(ThermalLevel::Light, Some(ThermalHeadroom { value: 0.80 }), t0);
+    assert!(warn.prefer_eco && !warn.hot_eco && !warn.headroom_hot);
+    assert_eq!(thermal_max_threads(warn.level, warn.headroom_hot).min(MING_LM_MAX_THREADS), 4);
+
+    // First piece with floor=Moderate, live=None, headroom=None enables Eco while keeping 4 threads.
+    let hot = gov.update(ThermalLevel::Moderate, None, t0 + Duration::from_secs(1));
+    assert!(hot.hot_eco && hot.prefer_eco && !hot.headroom_hot);
+    assert_eq!(thermal_max_threads(hot.level, hot.headroom_hot), 4);
+    assert_eq!(thermal_max_threads(hot.level, hot.headroom_hot).min(MING_LM_MAX_THREADS), 4);
+    // Subsequent piece 2s later with Light + no headroom stays Eco with 4-thread Ming cap.
+    let hold = gov.update(ThermalLevel::Light, None, t0 + Duration::from_secs(3));
+    assert!(hold.hot_eco && hold.prefer_eco && !hold.headroom_hot);
+    assert_eq!(thermal_max_threads(hold.level, hold.headroom_hot).min(MING_LM_MAX_THREADS), 4);
+    // Severe or headroom >= 0.95 drops Ming to 2 threads.
+    let severe = gov.update(ThermalLevel::Severe, None, t0 + Duration::from_secs(4));
+    assert_eq!(thermal_max_threads(severe.level, severe.headroom_hot), 2);
+    let hr_hot = gov.update(ThermalLevel::Light, Some(ThermalHeadroom { value: 0.95 }), t0 + Duration::from_secs(5));
+    assert!(hr_hot.headroom_hot);
+    assert_eq!(thermal_max_threads(hr_hot.level, hr_hot.headroom_hot), 2);
+    let done = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(15));
+    assert!(!done.hot_eco && !done.prefer_eco && !done.headroom_hot);
+
+    assert_eq!(native_audio_ms(88_200, 44_100), 2000.0);
+    assert_eq!(compute_rtf(500.0, native_audio_ms(88_200, 44_100)), 0.25);
+}

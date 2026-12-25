@@ -19,11 +19,14 @@ use std::{
     time::Instant,
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
-use voice_hal::{adpf::query_thermal_headroom, ClusterRole, ClusterThreadPool, DeviceProfile};
+use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_nn::{PoolCpuBackend, SplitMix64};
 use voice_runtime::{
     stream::{StreamItem, StreamSender, WorkerPermit, STREAM_CHANNEL_CAPACITY},
-    thermal::thermal_max_threads,
+    thermal::{
+        compute_rtf, native_audio_ms, sample_shared_with_floor, thermal_max_threads,
+        ThermalGovernor,
+    },
     *,
 };
 
@@ -327,6 +330,7 @@ pub struct MingPipeline {
     profile: DeviceProfile,
     pool: Arc<ClusterThreadPool>,
     thermal: Arc<AtomicU8>,
+    thermal_governor: Arc<Mutex<ThermalGovernor>>,
     hint: PerfHint,
     resident: Mutex<Option<Arc<Resident>>>,
     residency_epoch: AtomicU64,
@@ -379,6 +383,7 @@ impl ModelFactory for MingFactory {
             profile: req.device.clone(),
             pool: Arc::new(pool),
             thermal: req.thermal.clone(),
+            thermal_governor: Arc::new(Mutex::new(ThermalGovernor::new())),
             hint: req.config.accel.initial_perf_hint,
             resident: Mutex::new(None),
             residency_epoch: AtomicU64::new(0),
@@ -555,6 +560,7 @@ impl VoicePipeline for MingPipeline {
         let profile = self.profile.clone();
         let pool = self.pool.clone();
         let thermal_state = self.thermal.clone();
+        let thermal_governor = self.thermal_governor.clone();
         let base_hint = self.hint;
         let rate = self.rate;
         let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
@@ -615,17 +621,20 @@ impl VoicePipeline for MingPipeline {
                             pool.update_affinity_mask(&live_mask);
                         }
                         let _ = pool.pin_caller_slot();
-                        let live_thermal =
-                            ThermalLevel::from(thermal_state.load(Ordering::Acquire));
-                        let effective_thermal = if piece_idx == 0 {
-                            thermal.max(live_thermal)
+                        let min_floor = if piece_idx == 0 {
+                            thermal
                         } else {
-                            live_thermal
+                            ThermalLevel::None
                         };
-                        let headroom = query_thermal_headroom(10);
-                        let hot = headroom.is_some_and(|h| h.is_hot());
-                        let eco = effective_thermal >= ThermalLevel::Moderate
-                            || headroom.is_some_and(|h| h.should_prefer_eco());
+                        let decision = sample_shared_with_floor(
+                            Some(&thermal_governor),
+                            Some(&thermal_state),
+                            min_floor,
+                        )
+                        .expect("thermal status provided");
+                        let effective_thermal = decision.level;
+                        let hot = decision.headroom_hot;
+                        let eco = decision.prefer_eco;
                         pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
                         let thread_cap = thermal_max_threads(effective_thermal, hot)
                             .min(MING_LM_MAX_THREADS)
@@ -726,12 +735,8 @@ impl VoicePipeline for MingPipeline {
                 };
                 let result = run();
                 let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-                let audio_ms = (total_stats.sample_count as f64) * 1000.0 / 44_100.0;
-                let rtf = if audio_ms > 0.0 {
-                    wall_ms / audio_ms
-                } else {
-                    0.0
-                };
+                let audio_ms = native_audio_ms(total_stats.sample_count, 44_100);
+                let rtf = compute_rtf(wall_ms, audio_ms);
                 let ttfa_ms = trace_worker.update(|s| {
                     s.total = Some(wall_ms);
                     s.prefill = total_stats.prefill_ms;

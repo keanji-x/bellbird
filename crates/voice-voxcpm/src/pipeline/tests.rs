@@ -1534,6 +1534,110 @@ fn select_stream_and_prefill_perf_hints_honor_rate_thermal_and_toggles() {
 }
 
 #[test]
+fn thermal_governor_hysteresis_gates_vox_rate_adapt_and_native_rtf() {
+    use std::time::{Duration, Instant};
+    use super::stream_driver::{select_prefill_perf_hint, select_stream_perf_hint};
+    use voice_contract::ThermalLevel;
+    use voice_runtime::accel::PerfHint;
+    use voice_runtime::thermal::{compute_rtf, native_audio_ms, ThermalGovernor};
+
+    let t0 = Instant::now();
+    let mut gov = ThermalGovernor::new();
+    let cold = gov.update(ThermalLevel::None, None, t0);
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, cold.level, cold.hot_eco, true),
+        PerfHint::Sustained
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, cold.level, cold.hot_eco, true),
+        Some(PerfHint::Sustained)
+    );
+
+    let hot = gov.update(ThermalLevel::Moderate, None, t0 + Duration::from_secs(1));
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, hot.level, hot.hot_eco, true),
+        PerfHint::Eco
+    );
+    // Still latched during 10s cooldown even when OS reports None.
+    let cooling = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(6));
+    assert!(cooling.hot_eco);
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, cooling.level, cooling.hot_eco, true),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, cooling.level, cooling.hot_eco, true),
+        None
+    );
+
+    let recovered = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(11));
+    assert!(!recovered.hot_eco);
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, recovered.level, recovered.hot_eco, true),
+        PerfHint::Sustained
+    );
+
+    // Per-frame decode hysteresis holds Eco across 1s dip and restores Sustained after 10s.
+    let mut frame_gov = ThermalGovernor::new();
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::None, None, t0), PerfHint::Sustained);
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Moderate, None, t0 + Duration::from_secs(1)), PerfHint::Eco);
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(2)), PerfHint::Eco);
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(11)), PerfHint::Sustained);
+
+    // Shared pipeline governor keeps Eco across consecutive requests within cooldown.
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(ThermalGovernor::new()));
+    assert_eq!(
+        shared.lock().unwrap().resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Moderate, None, t0),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        shared.lock().unwrap().resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(2)),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        shared.lock().unwrap().resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(10)),
+        PerfHint::Sustained
+    );
+
+    // Cold-anchor overheat gates immediate LocEnc preencode to Eco, carries into body (1s Eco),
+    // and recovers to base hint after 10s; hot-start disk-anchor preencode is also throttled.
+    use voice_runtime::thermal::{apply_perf_hint, sample_perf_hint_shared};
+    let base_hint = select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::None, false, true);
+    assert_eq!(base_hint, PerfHint::Sustained);
+    let mut g = ThermalGovernor::new();
+    let d_anchor = g.update(ThermalLevel::Moderate, None, t0);
+    assert_eq!(apply_perf_hint(base_hint, d_anchor), PerfHint::Eco);
+    let d_locenc = g.update(ThermalLevel::Light, None, t0 + Duration::from_millis(50));
+    assert_eq!(apply_perf_hint(base_hint, d_locenc), PerfHint::Eco);
+    let d_body_1s = g.update(ThermalLevel::Light, None, t0 + Duration::from_secs(1));
+    assert_eq!(apply_perf_hint(base_hint, d_body_1s), PerfHint::Eco);
+    let d_body_10s = g.update(ThermalLevel::Light, None, t0 + Duration::from_secs(10));
+    assert_eq!(apply_perf_hint(base_hint, d_body_10s), PerfHint::Sustained);
+    let hot_disk_status = std::sync::atomic::AtomicU8::new(ThermalLevel::Moderate as u8);
+    assert_eq!(sample_perf_hint_shared(Some(&shared), Some(&hot_disk_status), base_hint), PerfHint::Eco);
+
+    // B4 cross-wave: wave-0 last-frame overheat (Moderate or headroom>=0.95) gates wave-1 prefill to Eco,
+    // and starting hot during cooldown recovers both decode and later wave prefill after 10s.
+    for (hot_lvl, hot_hr) in [
+        (ThermalLevel::Moderate, None),
+        (ThermalLevel::Light, Some(voice_hal::adpf::ThermalHeadroom { value: 0.95 })),
+    ] {
+        let mut wg = ThermalGovernor::new();
+        let d_w0_end = wg.update(hot_lvl, hot_hr, t0);
+        assert_eq!(apply_perf_hint(base_hint, d_w0_end), PerfHint::Eco);
+        let d_w1_pre = wg.update(ThermalLevel::Light, None, t0 + Duration::from_secs(2));
+        assert_eq!(apply_perf_hint(base_hint, d_w1_pre), PerfHint::Eco);
+        let d_w1_rec = wg.update(ThermalLevel::Light, None, t0 + Duration::from_secs(10));
+        assert_eq!(apply_perf_hint(base_hint, d_w1_rec), PerfHint::Sustained);
+    }
+
+    // Native-rate duration matches Ming's convention independent of playback speed scaling.
+    let native_ms = native_audio_ms(44_100, 44_100);
+    assert_eq!(native_ms, 1000.0);
+    assert_eq!(compute_rtf(400.0, native_ms), 0.4);
+}
+
+#[test]
 fn pcm_health_and_silence_watchdog_catch_nan_and_dead_htp_silence() {
     use super::vocoder_worker::{check_pcm_chunk_health, SilenceWatchdog};
 

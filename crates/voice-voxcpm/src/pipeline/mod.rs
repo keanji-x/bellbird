@@ -93,6 +93,7 @@ pub struct VoxCpm15Pipeline {
     htp_perf_hint: PerfHint,
     vocoder_precision: VocoderPrecision,
     thermal_status: Option<Arc<AtomicU8>>,
+    thermal_governor: Arc<std::sync::Mutex<voice_runtime::thermal::ThermalGovernor>>,
     shared: Arc<VoxCpmSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
@@ -266,6 +267,9 @@ impl VoxCpm15Pipeline {
             htp_perf_hint,
             vocoder_precision,
             thermal_status: None,
+            thermal_governor: Arc::new(std::sync::Mutex::new(
+                voice_runtime::thermal::ThermalGovernor::new(),
+            )),
             shared,
             profile,
             voices,
@@ -308,12 +312,24 @@ impl VoxCpm15Pipeline {
             encode_gate,
             perf_hint,
             thermal_status,
+            thermal_governor,
         } = *ctx;
-        let embed_ctx = EmbedCacheCtx {
-            eng,
-            ar_pool,
-            shared,
-            perf_hint,
+        let live_hint = || {
+            voice_runtime::thermal::sample_perf_hint_shared(
+                thermal_governor,
+                thermal_status,
+                perf_hint,
+            )
+        };
+        let ensure_embeds = |ver: u64, p: &mut VoxCpmVoicePrompt| {
+            let embed_ctx = EmbedCacheCtx {
+                eng,
+                ar_pool,
+                shared,
+                perf_hint: live_hint(),
+            };
+            ensure_prompt_embeds_cached(&voice.voice_id, ver, p, &embed_ctx, cancel)
+                .map_err(ColdAnchorError::npu)
         };
         if is_valid_custom_voice_id(&voice.voice_id) {
             return Err(ColdAnchorError::non_npu(TtsError::UnknownVoice(
@@ -321,8 +337,7 @@ impl VoxCpm15Pipeline {
             )));
         }
         if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(&voice.voice_id) {
-            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)
-                .map_err(ColdAnchorError::npu)?;
+            ensure_embeds(ver, &mut prompt)?;
             return Ok((ver, prompt));
         }
         if cancel.is_cancelled() {
@@ -334,8 +349,7 @@ impl VoxCpm15Pipeline {
             .map_err(ColdAnchorError::non_npu)?;
         // Double-checked lookup inside lock so concurrent cold starts never duplicate work.
         if let Some((ver, mut prompt)) = shared.get_prompt_snapshot(&voice.voice_id) {
-            ensure_prompt_embeds_cached(&voice.voice_id, ver, &mut prompt, &embed_ctx, cancel)
-                .map_err(ColdAnchorError::npu)?;
+            ensure_embeds(ver, &mut prompt)?;
             return Ok((ver, prompt));
         }
 
@@ -357,7 +371,7 @@ impl VoxCpm15Pipeline {
                     )
                     .map_err(ColdAnchorError::non_npu)?;
                     let cached_embeds = eng
-                        .preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)
+                        .preencode_prompt_patches(ar_pool, &ref_patches, live_hint(), cancel)
                         .map_err(ColdAnchorError::npu)?;
                     if cancel.is_cancelled() {
                         return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
@@ -380,14 +394,7 @@ impl VoxCpm15Pipeline {
                         )));
                     };
                     if !inserted {
-                        ensure_prompt_embeds_cached(
-                            &voice.voice_id,
-                            ver,
-                            &mut winning,
-                            &embed_ctx,
-                            cancel,
-                        )
-                        .map_err(ColdAnchorError::npu)?;
+                        ensure_embeds(ver, &mut winning)?;
                     }
                     return Ok((ver, winning));
                 }
@@ -418,11 +425,12 @@ impl VoxCpm15Pipeline {
                 encode_gate,
                 perf_hint,
                 thermal_status,
+                thermal_governor,
             },
             cancel,
         )?;
         let cached_embeds = eng
-            .preencode_prompt_patches(ar_pool, &ref_patches, perf_hint, cancel)
+            .preencode_prompt_patches(ar_pool, &ref_patches, live_hint(), cancel)
             .map_err(ColdAnchorError::npu)?;
         if cancel.is_cancelled() {
             return Err(ColdAnchorError::non_npu(TtsError::Cancelled));
@@ -441,14 +449,7 @@ impl VoxCpm15Pipeline {
             )));
         };
         if !inserted {
-            ensure_prompt_embeds_cached(
-                &voice.voice_id,
-                ver,
-                &mut winning_prompt,
-                &embed_ctx,
-                cancel,
-            )
-            .map_err(ColdAnchorError::npu)?;
+            ensure_embeds(ver, &mut winning_prompt)?;
             return Ok((ver, winning_prompt));
         }
 
@@ -527,6 +528,7 @@ pub(in crate::pipeline) struct BuiltinAnchorCtx<'a, 'b> {
     pub(in crate::pipeline) encode_gate: &'a BuiltinAnchorGate,
     pub(in crate::pipeline) perf_hint: PerfHint,
     pub(in crate::pipeline) thermal_status: Option<&'a AtomicU8>,
+    pub(in crate::pipeline) thermal_governor: Option<&'a std::sync::Mutex<voice_runtime::thermal::ThermalGovernor>>,
 }
 
 fn send_item_cancellable(tx: &StreamSender, item: StreamItem, cancel: &CancelToken) -> bool {
@@ -700,6 +702,7 @@ impl VoxCpm15Pipeline {
             has_audio_encoder: self.has_audio_encoder,
             profile: self.profile.clone(),
             status,
+            thermal_governor: Arc::clone(&self.thermal_governor),
             output_hz,
             trace: observation.clone(),
         };

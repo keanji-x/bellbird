@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -65,6 +65,7 @@ pub(super) struct StreamJob {
     pub(super) has_audio_encoder: bool,
     pub(super) profile: DeviceProfile,
     pub(super) status: Arc<AtomicU8>,
+    pub(super) thermal_governor: Arc<std::sync::Mutex<thermal::ThermalGovernor>>,
     pub(super) output_hz: u32,
     pub(super) trace: observation::Observation,
 }
@@ -82,35 +83,8 @@ pub(super) fn htp_vocoder_threads_override() -> Option<usize> {
         .map(|n| n.clamp(1, 2))
 }
 
-/// Select dedicated non-overlapping Perf-cluster cores for AudioVAE under HTP offload.
-///
-/// - When cool (`< Severe`) and at least 2 idle Perf cores remain outside `ar_core_ids`,
-///   assigns up to 2 idle Perf cores (measured -33% to -37% AudioVAE time on SM8950/V85).
-/// - Scales down to 1 core on `ThermalLevel::Severe`/`Critical` or smaller Perf clusters,
-///   and never steals Prime cores.
-pub(super) fn select_htp_vocoder_cores(
-    perf_mask: &[usize],
-    ar_core_ids: &[usize],
-    lvl: ThermalLevel,
-    max_override: Option<usize>,
-) -> Vec<usize> {
-    let target = if lvl >= ThermalLevel::Severe {
-        1
-    } else {
-        max_override.unwrap_or(2).clamp(1, 2)
-    };
-    let idle: Vec<usize> = perf_mask
-        .iter()
-        .copied()
-        .filter(|core| !ar_core_ids.contains(core))
-        .take(target)
-        .collect();
-    if !idle.is_empty() {
-        idle
-    } else {
-        perf_mask.iter().copied().take(1).collect()
-    }
-}
+/// Reuse the shared lock-free core planner for dedicated non-overlapping AudioVAE Perf cores.
+pub(super) use voice_runtime::thermal::plan_non_overlapping_cores as select_htp_vocoder_cores;
 
 /// Elevate `Balanced` to `Sustained` when cool (`< Moderate`, `!headroom_hot`) and playback
 /// speed exceeds `1.15x` to eliminate underruns without incurring unnecessary heat at `1.0x`.
@@ -172,7 +146,9 @@ impl StreamJob {
         let mut last_voc_threads = 0usize;
         let mut last_perf_hint = self.htp_perf_hint;
         let mut last_prefill_pulse = false;
+        let mut last_native_sr = 0u32;
         let total_pcm_samples = Arc::new(AtomicUsize::new(0));
+        let native_pcm_samples = Arc::new(AtomicU64::new(0));
         let _check = self.checking.then(observation::public_check);
         let _scope = self.trace.attach();
 
@@ -210,6 +186,7 @@ impl StreamJob {
                 let lm_offloaded = exec_profile.offloads_lm();
                 last_backend_label = eng.loc_dit_backend_name().to_string();
                 last_profile_label = format!("{exec_profile:?}");
+                last_native_sr = eng.dims.sample_rate;
 
                 let (mut ar_pool, voc_pool) = self.build_pools(exec_profile);
                 last_ar_threads = ar_pool.num_threads();
@@ -286,6 +263,7 @@ impl StreamJob {
                         }
                         if try_fallback(&e, is_npu_fault) {
                             drop(resident);
+                            native_pcm_samples.store(0, Ordering::Release);
                             self.initial_prompt = initial_prompt_backup.clone();
                             self.reset_trace_for_retry();
                             continue;
@@ -323,6 +301,7 @@ impl StreamJob {
                         anchor_key: &self.prompt_key,
                         emitted_any_pcm: Arc::clone(&emitted_any_pcm),
                         total_pcm_samples: Arc::clone(&total_pcm_samples),
+                        native_pcm_samples: Arc::clone(&native_pcm_samples),
                     };
                     let voc_handle = s.spawn(move || run_vocoder_worker(voc_ctx));
 
@@ -374,6 +353,7 @@ impl StreamJob {
                         }
                         if try_fallback(&e, is_npu_fault) {
                             drop(resident);
+                            native_pcm_samples.store(0, Ordering::Release);
                             self.initial_prompt = initial_prompt_backup.clone();
                             self.reset_trace_for_retry();
                             continue;
@@ -386,22 +366,17 @@ impl StreamJob {
         };
 
         let wall_ms = self.started.elapsed().as_secs_f64() * 1000.0;
-        let samples = total_pcm_samples.load(Ordering::Acquire);
-        let audio_ms = if self.output_hz > 0 {
-            (samples as f64) * 1000.0 / (self.output_hz as f64)
-        } else {
-            0.0
-        };
-        let rtf = if audio_ms > 0.0 {
-            wall_ms / audio_ms
-        } else {
-            0.0
-        };
+        let samples = total_pcm_samples.load(Ordering::Acquire) as u64;
+        let audio_ms = thermal::native_audio_ms(samples, self.output_hz);
+        let rtf = thermal::compute_rtf(wall_ms, audio_ms);
+        let native_samples = native_pcm_samples.load(Ordering::Acquire);
+        let native_audio_ms = thermal::native_audio_ms(native_samples, last_native_sr);
+        let native_rtf = thermal::compute_rtf(wall_ms, native_audio_ms);
         let ttfa_ms = self.trace.update(|s| s.first_emit_ms.unwrap_or(-1.0));
         let backend_safe = diagnostics::sanitize_label(&last_backend_label);
         diagnostics::log(|| {
             format!(
-                "stage=vox_stream backend={backend_safe} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} fallback_triggered={fallback_triggered} fault={fallback_fault}"
+                "stage=vox_stream backend={backend_safe} profile={last_profile_label} ar_threads={last_ar_threads} voc_threads={last_voc_threads} perf_hint={last_perf_hint:?} prefill_pulse={last_prefill_pulse} ttfa_ms={ttfa_ms:.1} wall_ms={wall_ms:.1} audio_ms={audio_ms:.1} rtf={rtf:.3} native_audio_ms={native_audio_ms:.1} native_rtf={native_rtf:.3} fallback_triggered={fallback_triggered} fault={fallback_fault}"
             )
         });
 
@@ -438,11 +413,6 @@ impl StreamJob {
     }
 
     #[inline]
-    fn thermal_level(&self) -> ThermalLevel {
-        ThermalLevel::from(self.status.load(Ordering::Acquire))
-    }
-
-    #[inline]
     fn select_ar_threads(&self, htp_offloaded: bool, lm_offloaded: bool, lvl: ThermalLevel) -> usize {
         if lm_offloaded {
             // Full-NPU mode: base_lm + res_lm + LocDiT + LocEnc all execute on HTP;
@@ -460,23 +430,38 @@ impl StreamJob {
     }
 
     #[inline]
-    fn perf_hint_for(&self, htp_offloaded: bool, lvl: ThermalLevel) -> PerfHint {
-        let headroom_hot = voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+    fn sample_thermal(&self) -> thermal::ThermalDecision {
+        thermal::sample_shared_with_floor(
+            Some(&self.thermal_governor),
+            Some(&self.status),
+            ThermalLevel::None,
+        )
+        .expect("stream status provided")
+    }
+
+    #[inline]
+    fn base_perf_hint(&self, htp_offloaded: bool) -> PerfHint {
         let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
         select_stream_perf_hint(
             htp_offloaded,
             self.htp_perf_hint,
             self.speech_rate,
-            lvl,
-            headroom_hot,
+            ThermalLevel::None,
+            false,
             rate_adapt,
         )
+    }
+
+    #[inline]
+    fn perf_hint_for(&self, htp_offloaded: bool) -> PerfHint {
+        let decision = self.sample_thermal();
+        thermal::apply_perf_hint(self.base_perf_hint(htp_offloaded), decision)
     }
 
     fn build_pools(&self, exec_profile: ExecutionProfile) -> (ClusterThreadPool, ClusterThreadPool) {
         let htp_offloaded = exec_profile.uses_accel();
         let lm_offloaded = exec_profile.offloads_lm();
-        let lvl = self.thermal_level();
+        let lvl = self.sample_thermal().level;
         let ar_threads = self.select_ar_threads(htp_offloaded, lm_offloaded, lvl);
         let ar_pool =
             ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(ar_threads));
@@ -497,8 +482,7 @@ impl StreamJob {
             );
             ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores)
         } else {
-            let (_, voc_threads) =
-                thermal::select_thermal_threads(&self.profile, self.thermal_level());
+            let (_, voc_threads) = thermal::select_thermal_threads(&self.profile, lvl);
             ClusterThreadPool::for_role(
                 &self.profile,
                 ClusterRole::VocoderAsync,
@@ -523,7 +507,7 @@ impl StreamJob {
         let mut active_prompt = self.initial_prompt.take();
 
         if active_prompt.is_none() && self.is_custom_voice {
-            let anchor_perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
+            let anchor_perf_hint = self.perf_hint_for(htp_offloaded);
             active_prompt = Some(
                 resolve_custom_voice_prompt(
                     &self.voice_id,
@@ -549,7 +533,6 @@ impl StreamJob {
                     self.voice_id.clone(),
                 )));
             };
-            let anchor_perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
             // The anchor has its own AR loop. Never attribute its EOS, tensors,
             // or patches to the caller, even if it fails before publication.
             let cold = observation::Observation::default();
@@ -560,7 +543,7 @@ impl StreamJob {
                     container,
                     eng,
                     ar_pool,
-                    anchor_perf_hint,
+                    htp_offloaded,
                 )
             } else {
                 VoxCpm15Pipeline::ensure_builtin_prompt_locked(
@@ -575,8 +558,9 @@ impl StreamJob {
                         voices_dir: &self.voices_dir,
                         builtin_anchor_lock: &self.builtin_anchor_lock,
                         encode_gate: &self.encode_gate,
-                        perf_hint: anchor_perf_hint,
+                        perf_hint: self.base_perf_hint(htp_offloaded),
                         thermal_status: Some(&self.status),
+                        thermal_governor: Some(&self.thermal_governor),
                     },
                     &self.cancel,
                 )
@@ -649,7 +633,7 @@ impl StreamJob {
         container: &QttsContainer,
         eng: &VoxCpm15Engine<'_>,
         ar_pool: &ClusterThreadPool,
-        anchor_perf_hint: PerfHint,
+        htp_offloaded: bool,
     ) -> Result<(u64, VoxCpmVoicePrompt), ColdAnchorError> {
         let _anchor_guard = self
             .builtin_anchor_lock
@@ -671,8 +655,9 @@ impl StreamJob {
                 eng,
                 ar_pool,
                 encode_gate: &self.encode_gate,
-                perf_hint: anchor_perf_hint,
+                perf_hint: self.base_perf_hint(htp_offloaded),
                 thermal_status: Some(&self.status),
+                thermal_governor: Some(&self.thermal_governor),
             },
             &self.cancel,
         )?;
@@ -715,26 +700,26 @@ impl StreamJob {
                 return Err(TtsError::Cancelled);
             }
             let sentence = &sentence_obj.spoken;
-            let lvl = self.thermal_level();
+            let decision = self.sample_thermal();
+            let lvl = decision.level;
             self.refresh_ar_pool(ar_pool, htp_offloaded, lm_offloaded, lvl);
             if active_prompt.is_none() && !self.is_custom_voice {
                 active_prompt = self.shared.get_prompt_snapshot(&self.prompt_key);
             }
-            let headroom_hot =
-                voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
-            let perf_hint = select_stream_perf_hint(
+            let base_perf_hint = select_stream_perf_hint(
                 htp_offloaded,
                 self.htp_perf_hint,
                 self.speech_rate,
-                lvl,
-                headroom_hot,
+                ThermalLevel::None,
+                false,
                 rate_adapt,
             );
+            let perf_hint = thermal::apply_perf_hint(base_perf_hint, decision);
             let prefill_perf_hint = select_prefill_perf_hint(
                 htp_offloaded,
                 perf_hint,
                 lvl,
-                headroom_hot,
+                decision.hot_eco,
                 pulse_enabled,
             );
             *last_perf_hint = perf_hint;
@@ -773,7 +758,7 @@ impl StreamJob {
                 retry_badcase: false, // Streaming mode yields immediately
                 seed: 42u64.wrapping_add(s_idx as u64),
                 prompt: active_prompt.as_ref().map(|(_, p)| p.clone()),
-                perf_hint,
+                perf_hint: base_perf_hint,
                 prefill_perf_hint,
                 style_control: sent_control,
                 ..Default::default()
@@ -784,6 +769,7 @@ impl StreamJob {
                 &cfg,
                 &self.cancel,
                 Some(&self.status),
+                Some(&self.thermal_governor),
                 |_idx, patch| {
                     if s_idx == 0 && emitted_patches == 0 {
                         self.trace.update(|s| {
