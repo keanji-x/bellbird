@@ -378,6 +378,8 @@
   "radioStatusPaused": "En pausa · pulsa para continuar",
   "radioStatusPlayingPreparing": "∞ Modo infinito · Preparando siguiente…",
   "radioStatusPlayingFavorite": "Reproduciendo clip WAV guardado",
+  "radioStatusLockedPlaying": "Reproduciendo canción fijada",
+  "radioStatusLockedCompleted": "Esta toma terminó",
   "radioStatusSavedClip": "Guardado en WAV local",
   "radioStatusSaveFailed": "Aún no hay audio para guardar",
   "radioStatusError": "Generación pausada · pulsa para reintentar",

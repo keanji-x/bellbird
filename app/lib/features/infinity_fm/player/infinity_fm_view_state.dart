@@ -71,6 +71,8 @@ class InfinityFmViewState {
     this.prebufferedSegmentId,
     this.resumeLyrics = '',
     this.activeTrackLyrics,
+    this.isLockedOneShot = false,
+    this.lockedTrackCompleted = false,
   });
 
   /// Builds a lightweight view snapshot from [controller].
@@ -82,7 +84,10 @@ class InfinityFmViewState {
     final playingCachedId = controller.playingCachedId?.trim() ?? '';
     final activeSource = controller.activeTrackSource;
     final activeSegId = controller.segmentId.trim();
-    if (playingFavId.isNotEmpty) {
+    final frozenLyrics = controller.activeTrackLyrics?.trim();
+    if (frozenLyrics != null && frozenLyrics.isNotEmpty) {
+      activeTrackLyrics = controller.activeTrackLyrics!;
+    } else if (playingFavId.isNotEmpty) {
       MusicFavorite? fav;
       for (final item in controller.favorites) {
         if (item.id == playingFavId) {
@@ -197,7 +202,9 @@ class InfinityFmViewState {
       errorMessage: controller.errorMessage,
       thermalLevel: controller.thermalLevel,
       pausedWaitingCooldown: controller.pausedWaitingCooldown,
-      rollingContinuation: controller.tune.rollingContinuation,
+      rollingContinuation:
+          controller.tune.rollingContinuation &&
+          controller.playbackMode != MusicPlaybackMode.lockedOneShot,
       rollingAccumulatedMs: controller.rollingAccumulatedMs,
       rollingSegmentCount: controller.rollingSegmentCount,
       isFavorited:
@@ -211,6 +218,9 @@ class InfinityFmViewState {
       prebufferedSegmentId: controller.prebufferedSegmentId,
       resumeLyrics: resumeLyrics,
       activeTrackLyrics: activeTrackLyrics,
+      isLockedOneShot:
+          controller.playbackMode == MusicPlaybackMode.lockedOneShot,
+      lockedTrackCompleted: controller.lockedTrackCompleted,
     );
   }
 
@@ -255,7 +265,9 @@ class InfinityFmViewState {
   final String? prebufferedSegmentId;
   final String resumeLyrics;
   /// When non-null, overrides [tune.effectiveLyrics] for an active favorite,
-  /// playing cached track, or idle resume candidate (empty string means
-  /// explicitly instrumental).
+  /// playing cached track, frozen take snapshot, or idle resume candidate
+  /// (empty string means explicitly instrumental).
   final String? activeTrackLyrics;
+  final bool isLockedOneShot;
+  final bool lockedTrackCompleted;
 }

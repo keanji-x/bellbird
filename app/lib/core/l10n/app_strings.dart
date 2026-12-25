@@ -683,6 +683,8 @@ class AppStrings {
   String get radioStatusPaused => _l10n.radioStatusPaused;
   String get radioStatusPlayingPreparing => _l10n.radioStatusPlayingPreparing;
   String get radioStatusPlayingFavorite => _l10n.radioStatusPlayingFavorite;
+  String get radioStatusLockedPlaying => _l10n.radioStatusLockedPlaying;
+  String get radioStatusLockedCompleted => _l10n.radioStatusLockedCompleted;
   String get radioStatusSavedClip => _l10n.radioStatusSavedClip;
   String get radioStatusSaveFailed => _l10n.radioStatusSaveFailed;
   String get radioStatusError => _l10n.radioStatusError;

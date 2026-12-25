@@ -1194,6 +1194,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioStatusPlayingFavorite => '正在播放本地收藏片段';
 
   @override
+  String get radioStatusLockedPlaying => '单曲演唱中';
+
+  @override
+  String get radioStatusLockedCompleted => '这一版已完成';
+
+  @override
   String get radioStatusSavedClip => '已收藏至本地 WAV';
 
   @override

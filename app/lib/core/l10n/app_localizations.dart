@@ -2367,6 +2367,18 @@ abstract class AppLocalizations {
   /// **'Playing saved WAV clip'**
   String get radioStatusPlayingFavorite;
 
+  /// No description provided for @radioStatusLockedPlaying.
+  ///
+  /// In en, this message translates to:
+  /// **'Playing pinned song'**
+  String get radioStatusLockedPlaying;
+
+  /// No description provided for @radioStatusLockedCompleted.
+  ///
+  /// In en, this message translates to:
+  /// **'This take finished'**
+  String get radioStatusLockedCompleted;
+
   /// No description provided for @radioStatusSavedClip.
   ///
   /// In en, this message translates to:

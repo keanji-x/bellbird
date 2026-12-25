@@ -1246,6 +1246,12 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioStatusPlayingFavorite => 'กำลังเล่นคลิป WAV ที่บันทึกไว้';
 
   @override
+  String get radioStatusLockedPlaying => 'กำลังเล่นเพลงที่ปักหมุด';
+
+  @override
+  String get radioStatusLockedCompleted => 'เวอร์ชันนี้เสร็จสิ้นแล้ว';
+
+  @override
   String get radioStatusSavedClip => 'บันทึกเป็นไฟล์ WAV ในเครื่องแล้ว';
 
   @override
