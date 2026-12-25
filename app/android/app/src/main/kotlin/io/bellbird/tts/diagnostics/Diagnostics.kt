@@ -194,8 +194,12 @@ internal class RecentStreams {
     private val entries = ArrayDeque<StreamFacts>()
     private val first = AtomicBoolean(true)
 
-    fun begin(route: Route, sampleRate: Int, modelFamily: ModelFamily = ModelFamily.UNKNOWN) =
-        StreamMeasurement(route, first.getAndSet(false), this, sampleRate, modelFamily)
+    fun begin(
+        route: Route,
+        sampleRate: Int,
+        modelFamily: ModelFamily = ModelFamily.UNKNOWN,
+        channels: Int = 1,
+    ) = StreamMeasurement(route, first.getAndSet(false), this, sampleRate, modelFamily, channels)
 
     @Synchronized fun record(entry: StreamFacts) {
         if (entries.size == 3) entries.removeFirst()
@@ -211,8 +215,10 @@ internal class StreamMeasurement(
     private val history: RecentStreams,
     private val sampleRate: Int,
     private val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
+    channels: Int = 1,
 ) {
-    private val meter = PcmMeter(sampleRate)
+    private val frameBytes = channels * 2
+    private val meter = PcmMeter(sampleRate, channels)
     private val start = System.nanoTime()
     private var latency: Long? = null
     private var observation: Observation? = null
@@ -225,7 +231,7 @@ internal class StreamMeasurement(
 
     fun add(bytes: ByteArray, length: Int) {
         if (latency == null) latency = (System.nanoTime() - start) / 1_000_000
-        samples += length.coerceIn(0, bytes.size) / 2
+        samples += length.coerceIn(0, bytes.size) / frameBytes
         meter.add(bytes, length)
     }
 

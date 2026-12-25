@@ -62,6 +62,20 @@ internal fun computeMusicAudioMs(
     return totalBytes.toDouble() / bytesPerSec * 1000.0
 }
 
+internal enum class SelfCheckModality {
+    TTS,
+    MUSIC;
+
+    companion object {
+        fun fromCode(code: Int): SelfCheckModality? = when (code) {
+            EngineBridge.MODALITY_TTS -> TTS
+            EngineBridge.MODALITY_MUSIC -> MUSIC
+            EngineBridge.MODALITY_UNKNOWN -> null
+            else -> null
+        }
+    }
+}
+
 /** Only the fixed native entry point can produce an exportable recording. */
 internal class PublicSelfCheck private constructor(
     private val pcm: ByteArray,
@@ -69,21 +83,26 @@ internal class PublicSelfCheck private constructor(
     private val rate: Int,
     internal val snapshot: EngineSnapshot,
     internal val htpActive: Boolean,
+    internal val channels: Int = 1,
+    internal val musicResult: MusicSelfCheckResult? = null,
 ) {
     fun writeTo(output: OutputStream) {
-        output.write(wavHeader(size, rate))
+        output.write(wavHeader(size, rate, channels))
         output.write(pcm, 0, size)
     }
 
     companion object {
-        private fun maxBytes(rate: Int) = rate * 2 * 5
+        private fun maxBytes(rate: Int, channels: Int = 1) = rate * channels * 2 * 5
 
-        internal fun wavHeader(size: Int, rate: Int): ByteArray {
-            require(size in 2..maxBytes(rate) && size % 2 == 0)
+        internal fun wavHeader(size: Int, rate: Int, channels: Int = 1): ByteArray {
+            require(channels in 1..2 && rate > 0)
+            val frameBytes = channels * 2
+            require(size in frameBytes..maxBytes(rate, channels) && size % frameBytes == 0)
             return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
                 .put("RIFF".toByteArray()).putInt(36 + size).put("WAVEfmt ".toByteArray())
-                .putInt(16).putShort(1).putShort(1).putInt(rate).putInt(rate * 2)
-                .putShort(2).putShort(16).put("data".toByteArray()).putInt(size).array()
+                .putInt(16).putShort(1).putShort(channels.toShort()).putInt(rate)
+                .putInt(rate * frameBytes).putShort(frameBytes.toShort()).putShort(16)
+                .put("data".toByteArray()).putInt(size).array()
         }
 
         private val perfCaptureDepth = AtomicInteger(0)
@@ -148,61 +167,103 @@ internal class PublicSelfCheck private constructor(
         fun runMusic(context: Context): MusicSelfCheckResult? = withPerfCapture(context) {
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
             if (!ready) return@withPerfCapture null
-            val snapshotGen = EngineBridge.currentSnapshot()?.generation ?: 0L
-            if (!EngineBridge.isMusicModalityActive() || snapshotGen <= 0L) return@withPerfCapture null
-            PlaybackAdmission.npu.withPermit(
-                enabled = EngineBridge.isHtpActiveIfInitialized(),
-                cancelled = { false },
+            val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.isMusic && it.generation > 0L }
+                ?: return@withPerfCapture null
+            runMusicClip(snapshot)?.musicResult
+        }
+
+        private fun runMusicClip(snapshot: EngineSnapshot): PublicSelfCheck? {
+            if (snapshot.generation <= 0L) return null
+            return executeWithAdmission(
+                admission = PlaybackAdmission.npu,
+                enabled = true,
+                cancelled = { Thread.currentThread().isInterrupted },
+                onTimeout = { Log.w(TAG, "Music self-check timed out waiting for NPU permit") },
             ) {
+                val measurement = Diagnostics.streams.begin(
+                    Route.SELF_CHECK,
+                    EngineBridge.MUSIC_SAMPLE_RATE,
+                    modelFamily = readModelFamily(),
+                    channels = EngineBridge.MUSIC_CHANNELS,
+                )
                 val chunkBytes = EngineBridge.MUSIC_SAMPLE_RATE / 5 * EngineBridge.MUSIC_FRAME_BYTES
                 val buffer = ByteBuffer.allocateDirect(chunkBytes)
+                val chunk = ByteArray(chunkBytes)
+                val pcm = ByteArray(maxBytes(EngineBridge.MUSIC_SAMPLE_RATE, EngineBridge.MUSIC_CHANNELS))
                 val meta = IntArray(2)
                 val statusOut = IntArray(1)
-                val cancelPtr = EngineBridge.nativeCancelTokenNew()
-                if (cancelPtr == 0L) return@withPermit null
+                var cancelPtr = 0L
                 var handle = 0L
                 try {
+                    measurement.outcome = Outcome.REJECTED
+                    cancelPtr = EngineBridge.nativeCancelTokenNew()
+                    if (cancelPtr == 0L) return@executeWithAdmission null
                     val startNs = System.nanoTime()
                     handle = EngineBridge.openMusicSelfCheckStream(
                         cancelTokenPtr = cancelPtr,
                         outStatus = statusOut,
-                        expectedGeneration = snapshotGen,
+                        expectedGeneration = snapshot.generation,
                     )
-                    if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@withPermit null
+                    if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@executeWithAdmission null
+                    measurement.outcome = Outcome.READ_FAILED
                     var totalBytes = 0L
                     var firstPcmMs: Long? = null
+                    var size = 0
                     while (true) {
                         val status = EngineBridge.nativeMusicReadPcmInto(handle, buffer, meta)
-                        if (status != EngineBridge.STATUS_OK) return@withPermit null
+                        if (status != EngineBridge.STATUS_OK) return@executeWithAdmission null
                         val count = meta[0]
                         val isFinal = meta[1] != 0
                         if (count < 0 || count > chunkBytes || count % EngineBridge.MUSIC_FRAME_BYTES != 0) {
-                            return@withPermit null
+                            return@executeWithAdmission null
                         }
                         if (count > 0) {
                             if (firstPcmMs == null) firstPcmMs = (System.nanoTime() - startNs) / 1_000_000L
                             totalBytes += count.toLong()
+                            buffer.position(0)
+                            buffer.get(chunk, 0, count)
+                            measurement.add(chunk, count)
+                            val keep = minOf(count, pcm.size - size)
+                            if (keep > 0) {
+                                chunk.copyInto(pcm, size, 0, keep)
+                                size += keep
+                            }
                         }
                         if (isFinal) break
                     }
-                    if (totalBytes <= 0L) return@withPermit null
+                    if (totalBytes <= 0L || size == 0) return@executeWithAdmission null
                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0
                     val audioMs = computeMusicAudioMs(totalBytes)
-                    MusicSelfCheckResult(
+                    val measuredHtp = EngineBridge.refreshRuntimeCapabilities(
+                        expectedGeneration = snapshot.generation,
+                    )?.htpActive ?: snapshot.htpActive
+                    val musicResult = MusicSelfCheckResult(
                         totalBytes = totalBytes,
                         audioMs = audioMs,
                         elapsedMs = elapsedMs,
                         firstPcmMs = firstPcmMs,
                         rtf = computeRealTimeFactor(elapsedMs, audioMs),
                     )
+                    measurement.outcome = Outcome.DONE
+                    PublicSelfCheck(
+                        pcm = pcm,
+                        size = size,
+                        rate = EngineBridge.MUSIC_SAMPLE_RATE,
+                        snapshot = snapshot,
+                        htpActive = measuredHtp,
+                        channels = EngineBridge.MUSIC_CHANNELS,
+                        musicResult = musicResult,
+                    )
                 } finally {
-                    // Always free stream BEFORE cancel token, and finish both BEFORE permit release.
+                    // Free stream BEFORE cancel token, record selfCheck, and finish all BEFORE permit release.
                     try {
-                        if (handle != 0L) {
-                            EngineBridge.nativeMusicStreamFree(handle)
+                        try {
+                            if (handle != 0L) EngineBridge.nativeMusicStreamFree(handle)
+                        } finally {
+                            if (cancelPtr != 0L) EngineBridge.nativeCancelTokenFree(cancelPtr)
                         }
                     } finally {
-                        EngineBridge.nativeCancelTokenFree(cancelPtr)
+                        Diagnostics.selfCheck = measurement.finish(false)
                     }
                 }
             }
@@ -223,14 +284,24 @@ internal class PublicSelfCheck private constructor(
             block = block,
         )
 
-        fun run(context: Context): PublicSelfCheck? = withPerfCapture(context) {
+        internal fun runForActiveModality(context: Context): PublicSelfCheck? = withPerfCapture(context) {
             // Capture starts BEFORE ensureInitialized so cold-init qnn_open/vk_open events are recorded;
             // Diagnostics.streams.begin stays strictly after sampler startup so firstPcmMs is unaffected.
             val ready = runCatching { EngineBridge.ensureInitialized(context) }.getOrDefault(false)
             if (!ready) return@withPerfCapture null
-            val snapshot = EngineBridge.currentSnapshot()?.takeIf { it.outputHz > 0 && !it.isMusic }
-                ?: return@withPerfCapture null
-            executeWithAdmission(
+            val snapshot = EngineBridge.currentSnapshot() ?: return@withPerfCapture null
+            val modality = SelfCheckModality.fromCode(snapshot.modality) ?: return@withPerfCapture null
+            when (modality) {
+                SelfCheckModality.TTS -> runTts(snapshot)
+                SelfCheckModality.MUSIC -> runMusicClip(snapshot)
+            }
+        }
+
+        fun run(context: Context): PublicSelfCheck? = runForActiveModality(context)
+
+        private fun runTts(snapshot: EngineSnapshot): PublicSelfCheck? {
+            if (snapshot.outputHz <= 0) return null
+            return executeWithAdmission(
                 admission = PlaybackAdmission.npu,
                 // Conservatively always acquire the NPU permit for TTS self-check even when
                 // isHtpActiveIfInitialized() is transiently false during slim poison/rebuild.

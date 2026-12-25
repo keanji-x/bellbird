@@ -434,7 +434,7 @@ internal class DiagnosticsChannelHandler(
                 completeReply(pending, null, synchronous = true)
             },
         ) {
-            val clip = runCatching { PublicSelfCheck.run(appContext) }.getOrNull()
+            val clip = runCatching { PublicSelfCheck.runForActiveModality(appContext) }.getOrNull()
             // Capture the completed run before releasing the gate. A later run
             // must never supply the verdict for this clip.
             val snapshot = runCatching { buildDiagnosticSnapshot(appContext) }.getOrNull()
@@ -475,28 +475,17 @@ internal class DiagnosticsChannelHandler(
         ) {
             var payload: Map<String, Any?> = mapOf("ok" to false, "code" to "FAILED")
             try {
-                var initOk = false
-                var isMusic = false
-                var musicResult: io.bellbird.tts.diagnostics.MusicSelfCheckResult? = null
-                var clip: PublicSelfCheck? = null
-                PublicSelfCheck.withPerfCapture(appContext) {
-                    initOk = runCatching { EngineBridge.ensureInitialized(appContext) }.getOrDefault(false)
-                    isMusic = initOk && runCatching { EngineBridge.isMusicModalityActive() }.getOrDefault(false)
-                    musicResult = if (initOk && isMusic) runCatching { PublicSelfCheck.runMusic(appContext) }.getOrNull() else null
-                    clip = if (initOk && !isMusic) runCatching { PublicSelfCheck.run(appContext) }.getOrNull() else null
-                }
-                val check = if (!isMusic) Diagnostics.selfCheck else null
+                val clip = runCatching { PublicSelfCheck.runForActiveModality(appContext) }.getOrNull()
+                val musicResult = clip?.musicResult
+                val check = Diagnostics.selfCheck
                 val snap = clip?.snapshot ?: EngineBridge.currentSnapshot()
+                val isMusic = musicResult != null || snap?.isMusic == true
                 val guide = runCatching { DeviceModelGuide.hardware() }.getOrNull()
                 val rtf = if (isMusic) musicResult?.rtf else computeRealTimeFactor(benchmarkDurationMs(check), check?.audioMs ?: 0.0)
                 val firstPcmMs = if (isMusic) musicResult?.firstPcmMs else check?.firstPcmMs
                 val modelName = snap?.modelName.orEmpty().trim()
                 val modelSourceKey = snap?.modelSourceKey.orEmpty().trim()
-                val htpActive = if (isMusic) {
-                    runCatching { EngineBridge.isHtpActiveIfInitialized() }.getOrDefault(false)
-                } else {
-                    clip?.htpActive == true
-                }
+                val htpActive = clip?.htpActive == true
                 val passed = if (isMusic) {
                     musicResult != null && rtf != null && modelName.isNotEmpty()
                 } else {
