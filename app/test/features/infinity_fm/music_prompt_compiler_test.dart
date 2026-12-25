@@ -309,15 +309,15 @@ void main() {
         final inst = MusicPromptCompiler.compile(
           stationId: st.id, stationRevision: st.stationRevision, baseCaption: st.caption,
           bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
-          seed: 42, mode: MusicPlaybackMode.radio, rollingRequested: true, capabilities: _aceV7,
+          seed: 42, mode: MusicPlaybackMode.radio, capabilities: _aceV7,
         );
-        expect((inst.isVocal, inst.compiledLyrics, inst.durationSecs, inst.allowRolling), (false, '', 58.24, false));
+        expect((inst.isVocal, inst.compiledLyrics, inst.durationSecs), (false, '', 58.24));
         expect(inst.compiledCaption, endsWith(', instrumental'));
 
         final coldIntro = MusicPromptCompiler.compile(
           stationId: st.id, stationRevision: st.stationRevision, baseCaption: st.caption,
           bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
-          seed: 42, mode: MusicPlaybackMode.radio, rollingRequested: false,
+          seed: 42, mode: MusicPlaybackMode.radio,
           capabilities: _aceV7, durationSecsOverride: 29.44,
         );
         expect(coldIntro.durationSecs, 29.44);
@@ -337,11 +337,11 @@ void main() {
         final vocal = MusicPromptCompiler.compile(
           stationId: st.id, stationRevision: st.stationRevision, baseCaption: st.caption,
           bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
-          seed: 42, mode: MusicPlaybackMode.lockedOneShot, rollingRequested: true,
+          seed: 42, mode: MusicPlaybackMode.lockedOneShot,
           lyrics: '[verse]\n晚风吹过安静的街角', lyricId: 'lyric_1', lyricRevision: 3,
           lyricTitleSnapshot: '晚风', capabilities: _aceV7,
         );
-        expect((vocal.isVocal, vocal.allowRolling, vocal.lyricId, vocal.lyricRevision, vocal.lyricTitleSnapshot), (true, false, 'lyric_1', 3, '晚风'));
+        expect((vocal.isVocal, vocal.lyricId, vocal.lyricRevision, vocal.lyricTitleSnapshot), (true, 'lyric_1', 3, '晚风'));
         expect(vocal.compiledCaption, contains('expressive lead vocal'));
         expect(vocal.compiledCaption.toLowerCase(), isNot(endsWith('instrumental')));
         expect(vocal.lyricsSnapshot, vocal.compiledLyrics);

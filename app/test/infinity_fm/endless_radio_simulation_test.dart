@@ -182,7 +182,6 @@ _SimMetrics _runOneHourSimulation({
         wantVocal: true,
         thermalLevel: thermal,
         targetBpm: 88,
-        rollingContinuation: false,
         nowMs: clockMs,
       ),
       catalog: catalog,

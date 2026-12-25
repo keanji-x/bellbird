@@ -170,12 +170,11 @@ void main() {
       expect(warmupJson['warmup_only'], isTrue);
       expect(warmupJson['duration_secs'], 28.16);
 
-      const rollingTune = MusicTuneConfig(
+      const plainTune = MusicTuneConfig(
         presetId: 'lofi_piano',
-        rollingContinuation: true,
       );
       final reqJson =
-          jsonDecode(rollingTune.toRequestJson(seed: 1)) as Map<String, dynamic>;
+          jsonDecode(plainTune.toRequestJson(seed: 1)) as Map<String, dynamic>;
       expect(reqJson['continue_rolling'], isFalse);
       expect(reqJson.containsKey('rolling_session_id'), isFalse);
     });
@@ -892,7 +891,7 @@ void main() {
 
     test('M4 fix P1-7: remote skip_next with buffered rolling segment rotates session ID with zero double-skip', () async {
       await ctrl.applyTune(
-        const MusicTuneConfig(presetId: 'lofi_piano', rollingContinuation: true),
+        const MusicTuneConfig(presetId: 'lofi_piano'),
       );
       await ctrl.togglePlayPause();
       final seg1 = fake.musicStartCalls.first.segmentId;
@@ -1363,12 +1362,11 @@ void main() {
     );
 
     testWidgets(
-      'RadioTuneSheet round-trip preserves studio mode, keyscale, and durationSecs=42.0 while forcing rollingContinuation=false',
+      'RadioTuneSheet round-trip preserves studio mode, keyscale, and durationSecs=42.0',
       (tester) async {
         const initialTune = MusicTuneConfig(
           presetId: 'lofi_piano',
           renderMode: MusicRenderMode.studio,
-          rollingContinuation: true,
           durationSecs: 42.0,
         );
         MusicTuneConfig? appliedTune;
@@ -1411,7 +1409,6 @@ void main() {
         expect(appliedTune, isNotNull);
         expect(appliedTune!.presetId, 'rainy_jazz');
         expect(appliedTune!.renderMode, MusicRenderMode.studio);
-        expect(appliedTune!.rollingContinuation, isFalse);
         expect(appliedTune!.durationSecs, 42.0);
         final json =
             jsonDecode(appliedTune!.toRequestJson(seed: 77))

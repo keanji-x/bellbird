@@ -132,7 +132,7 @@ void main() {
       await ctrl.loadSessionHistory();
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'focus_ambient'), startImmediately: true);
       expect(fake.startCalls.last.lyricId, isNull);
-      await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano', rollingContinuation: true), startImmediately: true);
+      await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
       expect(fake.startCalls.last.lyricId, isNull);
     });
 

@@ -259,9 +259,6 @@ class MusicRadioController extends ChangeNotifier {
     );
   }
 
-  static const int maxPrebufferErrorRetries =
-      MusicAsyncQueueDriver.maxErrorRetries;
-
   final VoicePlatformBridge bridge;
   final Duration savedBannerDuration;
   final Duration latePrebufferTimeout;
@@ -480,13 +477,7 @@ class MusicRadioController extends ChangeNotifier {
       : (_history.resumeCandidate?.durationMs ?? 0);
   List<double> get waveformPeaks => _snap.waveformPeaks;
   String? get errorMessage => _snap.errorMessage;
-  // Read-only UI compatibility stubs; removed in PR 3 once UI Track drops Rolling UI.
-  String? get rollingSessionId => null;
-  int get rollingAccumulatedMs => 0;
-  int get rollingSegmentCount => 0;
   String get thermalLevel => _snap.thermalLevel;
-  double get prebufferTriggerRatio =>
-      prebufferTriggerRatioForThermal(_snap.thermalLevel);
   bool get allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(_snap.thermalLevel);
   bool get isPlaying => _snap.isPlaying;
@@ -1313,7 +1304,6 @@ class MusicRadioController extends ChangeNotifier {
         customLyrics: pinned?.rawLyrics ?? (keepInst ? '' : null),
         activeLyricId: pinned?.id,
         durationSecs: _tune.durationSecs,
-        rollingContinuation: isLocked ? false : _tune.rollingContinuation,
         renderMode: _tune.renderMode,
       ),
       startImmediately: startImmediately ?? false,
@@ -1338,7 +1328,7 @@ class MusicRadioController extends ChangeNotifier {
     _pinnedLyricId = draft.id;
     _lockedTrackCompleted = false;
     await applyTune(
-      src.copyWith(customLyrics: draft.rawLyrics, activeLyricId: draft.id, rollingContinuation: false),
+      src.copyWith(customLyrics: draft.rawLyrics, activeLyricId: draft.id),
       startImmediately: startImmediately,
     );
   }
@@ -1610,12 +1600,6 @@ class MusicRadioController extends ChangeNotifier {
     _notify();
   }
 
-  void clearQueuedNextLyric() {
-    if (_queuedNextLyricId == null || _disposed) return;
-    _queuedNextLyricId = null;
-    _notify();
-  }
-
   Future<void> singLyricImmediately(
     String lyricId, {
     MusicTuneConfig? tune,
@@ -1782,7 +1766,6 @@ class MusicRadioController extends ChangeNotifier {
       stationSnapshot: targetStation,
       customLyrics: '',
       durationSecs: _tune.durationSecs,
-      rollingContinuation: _tune.rollingContinuation,
       renderMode: _tune.renderMode,
     );
     _replay.clearFailedStages();
@@ -2520,7 +2503,6 @@ class MusicRadioController extends ChangeNotifier {
       seed: seed,
       renderMode: _tune.renderMode,
       mode: isLocked ? MusicPlaybackMode.lockedOneShot : MusicPlaybackMode.radio,
-      rollingRequested: false,
       lyrics: rawLyrics,
       lyricId: activeLyricId,
       lyricRevision: activeLyric?.revision,

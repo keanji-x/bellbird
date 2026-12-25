@@ -243,7 +243,6 @@ class _RadioComposerSheetContentState
     bpm: _bpm,
     keyscale: _keyscale,
     durationSecs: widget.initialTune.durationSecs,
-    rollingContinuation: false,
     renderMode: _renderMode,
   );
 

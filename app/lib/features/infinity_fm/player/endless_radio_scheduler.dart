@@ -181,7 +181,6 @@ class RadioSchedulerContext {
     required this.wantVocal,
     required this.thermalLevel,
     this.targetBpm,
-    this.rollingContinuation = false,
     this.forceFreshIntent = false,
     this.consecutiveReplayCount = 0,
     this.consecutiveFreshCount = 0,
@@ -195,7 +194,6 @@ class RadioSchedulerContext {
   final bool wantVocal;
   final String thermalLevel;
   final int? targetBpm;
-  final bool rollingContinuation;
   final bool forceFreshIntent;
   final int consecutiveReplayCount;
   final int consecutiveFreshCount;
@@ -342,7 +340,6 @@ class RadioPlaybackTracker {
     required bool wantVocal,
     required String thermalLevel,
     required int? targetBpm,
-    required bool rollingContinuation,
     required int nowMs,
     bool forceFreshIntent = false,
     Set<String> allowedPoolLyricIds = const {},
@@ -352,7 +349,6 @@ class RadioPlaybackTracker {
     wantVocal: wantVocal,
     thermalLevel: thermalLevel,
     targetBpm: targetBpm,
-    rollingContinuation: rollingContinuation,
     forceFreshIntent: forceFreshIntent,
     consecutiveReplayCount: _consecutiveReplayCount,
     consecutiveFreshCount: _consecutiveFreshCount,

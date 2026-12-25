@@ -7,7 +7,7 @@ import 'dart:math' as math;
 
 import '../../../core/platform/models/music_platform_models.dart';
 
-/// Explicit playback mode governing rolling continuation and lifecycle rules.
+/// Explicit playback mode governing song lifecycle rules.
 enum MusicPlaybackMode { radio, lockedOneShot, localPreview }
 
 /// Immutable compiled track generation plan ready for Rust `MusicRequestParams`.
@@ -25,7 +25,6 @@ class MusicTrackPlan {
     required this.timesignature,
     required this.seed,
     required this.renderMode,
-    required this.allowRolling,
     this.lyricId,
     this.lyricRevision,
     this.lyricTitleSnapshot,
@@ -56,8 +55,7 @@ class MusicTrackPlan {
       combinedTextTokens,
       textBudgetLimit;
   final double durationSecs;
-  final bool allowRolling,
-      isVocal,
+  final bool isVocal,
       exceedsLyricCapacity,
       exceedsPromptCapacity,
       exceedsTextBudget;
@@ -66,7 +64,7 @@ class MusicTrackPlan {
 
   List<Object?> get _props => [
     planId, mode, stationId, stationRevision, compiledCaption, compiledLyrics,
-    durationSecs, bpm, keyscale, timesignature, seed, renderMode, allowRolling,
+    durationSecs, bpm, keyscale, timesignature, seed, renderMode,
     lyricId, lyricRevision, lyricTitleSnapshot, lyricsSnapshot, isVocal,
     estimatedLyricTokens, lyricTokenLimit, exceedsLyricCapacity,
     estimatedPromptTokens, promptTokenLimit, exceedsPromptCapacity,
@@ -471,7 +469,6 @@ class MusicPromptCompiler {
     required int seed,
     MusicRenderMode renderMode = MusicRenderMode.extreme,
     MusicPlaybackMode mode = MusicPlaybackMode.radio,
-    bool rollingRequested = false,
     String? lyrics,
     String? lyricId,
     int? lyricRevision,
@@ -578,7 +575,6 @@ class MusicPromptCompiler {
       timesignature: timesignature.trim().isNotEmpty ? timesignature.trim() : '4',
       seed: safeSeed,
       renderMode: renderMode,
-      allowRolling: false,
       lyricId: cleanLyricId,
       lyricRevision: cleanLyricRev,
       lyricTitleSnapshot: cleanTitle,
