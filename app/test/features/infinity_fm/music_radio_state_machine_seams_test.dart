@@ -8,45 +8,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../../fake_voice_platform_bridge.dart';
 
-MusicCachedTrack _cached(
-  String id, {
-  String presetId = 'lofi_piano',
-  int seed = 1,
-  bool isVocal = false,
-  String? lyricId,
-  int earlySkipCount = 0,
-}) => MusicCachedTrack(
-  id: id,
-  title: id,
-  presetId: presetId,
-  seed: seed,
-  caption: 'warm',
-  durationMs: 29440,
-  sizeBytes: 5800000,
-  createdAtMs: 100,
-  isVocal: isVocal,
-  lyricId: lyricId,
-  stats: MusicTrackStats(earlySkipCount: earlySkipCount),
-);
+MusicCachedTrack _cached(String id, {String presetId = 'lofi_piano', int seed = 1, bool isVocal = false, String? lyricId, int earlySkipCount = 0}) =>
+    MusicCachedTrack(id: id, title: id, presetId: presetId, seed: seed, caption: 'warm', durationMs: 29440, sizeBytes: 5800000, createdAtMs: 100, isVocal: isVocal, lyricId: lyricId, stats: MusicTrackStats(earlySkipCount: earlySkipCount));
 
-MusicFavorite _fav(
-  String id, {
-  String presetId = 'lofi_piano',
-  int seed = 1,
-  bool? isVocal,
-  String? lyricId,
-}) => MusicFavorite(
-  id: id,
-  title: id,
-  presetId: presetId,
-  seed: seed,
-  caption: 'warm',
-  durationMs: 29440,
-  sizeBytes: 5800000,
-  createdAtMs: 100,
-  isVocal: isVocal,
-  lyricId: lyricId,
-);
+MusicFavorite _fav(String id, {String presetId = 'lofi_piano', int seed = 1, bool? isVocal, String? lyricId}) =>
+    MusicFavorite(id: id, title: id, presetId: presetId, seed: seed, caption: 'warm', durationMs: 29440, sizeBytes: 5800000, createdAtMs: 100, isVocal: isVocal, lyricId: lyricId);
 
 void main() {
   test('F06: operationGeneration and singLyricImmediately(tune:) apply atomically and honor critical thermal', () async {
@@ -171,6 +137,10 @@ void main() {
 
     await ctrl.switchToInstrumentalRadio(startImmediately: false);
     expect(ctrl.explicitInstrumentalMode, isTrue);
+    expect(ctrl.activeTrackLyrics, isNull);
+    ctrl.enqueueLyricNext(draft.id);
+    await ctrl.switchToInstrumentalRadio(startImmediately: false);
+    expect(ctrl.queuedNextLyricId, isNull);
     await ctrl.applyTune(ctrl.tune, startImmediately: true);
     expect(ctrl.activeTrackLyrics, isNull);
     await ctrl.selectStation('city_pop', startImmediately: false);
@@ -225,5 +195,79 @@ void main() {
     expect(ctrl.tune.presetId, 'morning_folk');
     expect(bridge.musicStartCalls.length, starts);
     expect(bridge.musicPlayedFavoriteIds, isEmpty);
+  });
+
+  test('R2 regressions: P1/P2 cooldown clean tune & return, stale EOF edits, idle lyrics, and take B cache refresh', () async {
+    // P1 + P2#1: locked private draft never leaks into cooldown radio switch, and switch returns true.
+    final b1 = FakeVoicePlatformBridge(voices: const [])
+      ..musicFavorites = [_fav('fav_city', presetId: 'city_pop', seed: 2)];
+    final c1 = MusicRadioController(bridge: b1);
+    addTearDown(c1.dispose);
+    await c1.activate();
+    final priv = (await c1.saveLyricDraft(title: 'Priv', rawLyrics: '[verse]\nPrivate line'))!;
+    await c1.lockLyric(priv.id, startImmediately: false);
+    c1.enqueueLyricNext(priv.id);
+    b1.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'critical', eventSeq: 2));
+    await pumpEventQueue();
+    final startsBefore = b1.musicStartCalls.length;
+    expect(await c1.switchToCachedStationForCooldown(), isTrue);
+    expect([c1.tune.presetId, c1.tune.customLyrics, c1.tune.activeLyricId, c1.playbackMode, c1.queuedNextLyricId], ['city_pop', '', isNull, MusicPlaybackMode.radio, isNull]);
+    expect(b1.musicStartCalls.length, startsBefore);
+
+    // P2#2 + P2#4 + P2#6: station/lyric edits clear lockedTrackCompleted; idle switch clears activeTrackLyrics;
+    // EOF refreshes history so returning A -> B replays B with 0 NPU.
+    final b2 = FakeVoicePlatformBridge(voices: const []);
+    final c2 = MusicRadioController(bridge: b2);
+    addTearDown(c2.dispose);
+    await c2.activate();
+    final lyr = (await c2.saveLyricDraft(title: 'Song', rawLyrics: '[verse]\nFirst draft'))!;
+    await c2.lockLyric(lyr.id);
+    final segA = b2.musicStartCalls.last.segmentId;
+    b2.musicSessionHistory = MusicSessionHistory(tracks: [_cached(segA, seed: c2.currentSeed, isVocal: true, lyricId: lyr.id)]);
+    await c2.loadSessionHistory();
+    await c2.skipNext();
+    final segB = b2.musicStartCalls.last.segmentId;
+    b2.musicSessionHistory = MusicSessionHistory(tracks: [
+      ...b2.musicSessionHistory.tracks,
+      _cached(segB, seed: c2.currentSeed, isVocal: true, lyricId: lyr.id),
+    ]);
+    b2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: segB, durationMs: 20000, eventSeq: 2));
+    await pumpEventQueue();
+    b2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.idle, segmentId: segB, eventSeq: 3));
+    await pumpEventQueue();
+    expect(c2.lockedTrackCompleted, isTrue);
+    expect(c2.activeTrackLyrics, contains('First draft'));
+    final startsBeforeAB = b2.musicStartCalls.length;
+    await c2.skipPrevious();
+    expect(c2.activeTake?.takeId, segA);
+    await c2.skipNext();
+    expect([c2.activeTake?.takeId, b2.musicStartCalls.length], [segB, startsBeforeAB]);
+
+    b2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: segB, durationMs: 20000, eventSeq: 4));
+    await pumpEventQueue();
+    b2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.idle, segmentId: segB, eventSeq: 5));
+    await pumpEventQueue();
+    expect(c2.lockedTrackCompleted, isTrue);
+    await c2.saveStationEdit(id: 'lofi_piano', bpm: 99);
+    expect(c2.lockedTrackCompleted, isFalse);
+
+    b2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: segB, durationMs: 20000, eventSeq: 6));
+    await pumpEventQueue();
+    b2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.idle, segmentId: segB, eventSeq: 7));
+    await pumpEventQueue();
+    expect(c2.lockedTrackCompleted, isTrue);
+    await c2.saveLyricDraft(id: lyr.id, title: 'Song', rawLyrics: '[verse]\nRevised draft');
+    expect(c2.lockedTrackCompleted, isFalse);
+
+    await c2.unlockLyricToRadio(startImmediately: false);
+    expect(c2.activeTrackLyrics, isNull);
+
+    // P2#5: returnToPreviousStation does not erase a newer concurrent switch's previousStationId.
+    await c2.selectStation('rainy_jazz', startImmediately: false);
+    expect(c2.previousStationId, 'lofi_piano');
+    final retFut = c2.returnToPreviousStation();
+    await c2.selectStation('city_pop', startImmediately: false);
+    await retFut;
+    expect(c2.previousStationId, 'rainy_jazz');
   });
 }

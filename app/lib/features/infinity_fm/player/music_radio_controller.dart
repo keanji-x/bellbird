@@ -277,6 +277,7 @@ class MusicRadioController extends ChangeNotifier {
             _studioController.lyricById(_pinnedLyricId) != null &&
             !_benchmark.isActiveFor(segId)) {
           _lockedTrackCompleted = true;
+          unawaited(loadSessionHistory(expectedGen: _opGen));
         }
       },
     );
@@ -555,6 +556,7 @@ class MusicRadioController extends ChangeNotifier {
 
   void _onStudioStationUpdated(FmStation updated) {
     if (_tune.presetId == updated.id) {
+      if (_tune.station.stationRevision != updated.stationRevision) _lockedTrackCompleted = false;
       final oldPalette = _tune.station.palette;
       _tune = _tune.copyWith(stationSnapshot: updated);
       _snap.applyPaletteTransition(oldPalette, updated.palette);
@@ -576,6 +578,9 @@ class MusicRadioController extends ChangeNotifier {
   void _onStudioLyricSaved(LyricDraft draft) {
     if (_tune.activeLyricId == draft.id) {
       _tune = _tune.copyWith(customLyrics: draft.rawLyrics);
+    }
+    if (_pinnedLyricId == draft.id && activeTake?.lyricRevision != draft.revision) {
+      _lockedTrackCompleted = false;
     }
     _notify();
   }
@@ -1037,6 +1042,7 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (_playbackMode == MusicPlaybackMode.lockedOneShot) {
+      if (!await _refreshTakeCacheIfNeeded()) return;
       final prev = _takeRegistry.previousTake(activeTake?.takeId ?? _snap.segmentId);
       if (prev != null) {
         await selectTake(prev.takeId);
@@ -1195,9 +1201,13 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> selectPreset(String presetId) => selectStation(presetId);
 
-  void _onStationSwitching(String prevPresetId, String nextPresetId) {
+  void _onStationSwitching(
+    String prevPresetId,
+    String nextPresetId, {
+    bool recordPreviousStation = true,
+  }) {
     if (nextPresetId == prevPresetId) return;
-    _previousStationId = prevPresetId;
+    if (recordPreviousStation) _previousStationId = prevPresetId;
     _explicitInstrumentalMode = false;
     _lockedTrackCompleted = false;
     _sessionEpoch++;
@@ -1217,6 +1227,7 @@ class MusicRadioController extends ChangeNotifier {
   Future<void> selectStation(
     String stationId, {
     bool? startImmediately,
+    bool recordPreviousStation = true,
   }) async {
     if (_disposed) return;
     final nextStation = _studioController.stationById(stationId);
@@ -1235,6 +1246,7 @@ class MusicRadioController extends ChangeNotifier {
       startImmediately: startImmediately ?? false,
       allowLocalInstantOpen:
           !isLocked && stationReadiness(nextStation.id) == StationReadiness.ready,
+      recordPreviousStation: recordPreviousStation,
     );
   }
 
@@ -1271,6 +1283,7 @@ class MusicRadioController extends ChangeNotifier {
     _activeTakeId = null;
     _lockedTrackCompleted = false;
     _explicitInstrumentalMode = explicitInstrumental;
+    if (explicitInstrumental) _queuedNextLyricId = null;
     await applyTune(
       explicitInstrumental
           ? _tune.copyWith(customLyrics: '', clearActiveLyricId: true)
@@ -1414,12 +1427,20 @@ class MusicRadioController extends ChangeNotifier {
     return ok;
   }
 
-  Future<void> _advanceOrRerollLockedTake() async {
-    if (_disposed ||
-        !_active ||
-        _playbackMode != MusicPlaybackMode.lockedOneShot) {
-      return;
+  Future<bool> _refreshTakeCacheIfNeeded() async {
+    final cur = _takeRegistry.takeById(activeTake?.takeId ?? _snap.segmentId);
+    if (cur?.lyricId == null ||
+        !_takeRegistry.takesForLyric(cur!.lyricId!, revision: cur.lyricRevision).any((t) => t.cachedTrackId == null)) {
+      return true;
     }
+    final gen = _opGen;
+    await loadSessionHistory(expectedGen: gen);
+    return !_disposed && gen == _opGen && _playbackMode == MusicPlaybackMode.lockedOneShot;
+  }
+
+  Future<void> _advanceOrRerollLockedTake() async {
+    if (_disposed || !_active || _playbackMode != MusicPlaybackMode.lockedOneShot) return;
+    if (!await _refreshTakeCacheIfNeeded()) return;
     var cursor = activeTake?.takeId ?? _snap.segmentId;
     while (true) {
       final next = _takeRegistry.nextTake(cursor);
@@ -1589,8 +1610,7 @@ class MusicRadioController extends ChangeNotifier {
     await cancelIntroPreparation();
     if (_disposed || gen != _opGen) return;
     if (prev != null && prev.isNotEmpty) {
-      await selectStation(prev);
-      _previousStationId = null;
+      await selectStation(prev, recordPreviousStation: false);
     }
   }
 
@@ -1620,6 +1640,7 @@ class MusicRadioController extends ChangeNotifier {
     final candidates = thermalCooldownFallbackStationIds;
     if (candidates.isEmpty) return false;
     final targetId = candidates.first;
+    final targetStation = _studioController.stationById(targetId);
     final track = EndlessRadioScheduler.filterEligibleCandidates(
       catalog: _endless.buildUnifiedCatalog(),
       presetId: targetId,
@@ -1627,14 +1648,31 @@ class MusicRadioController extends ChangeNotifier {
       recentCanonicalIds: _tracker.recentCanonicalIds,
       thermalLevel: _snap.thermalLevel,
       excludedTrackIds: _replay.failedStageTrackIds,
-      allowedPoolLyricIds: _effectivePoolLyricIdsFor(
-        _studioController.stationById(targetId),
-      ),
+      allowedPoolLyricIds: _effectivePoolLyricIdsFor(targetStation),
     ).firstOrNull;
     if (track == null) return false;
-    final gen = _opGen;
-    await selectStation(targetId, startImmediately: false);
-    if (_disposed || _opGen != gen + 1) return false;
+    final oldPalette = palette;
+    _benchmark.clear();
+    _playbackMode = MusicPlaybackMode.radio;
+    _pinnedLyricId = null;
+    _activeTakeId = null;
+    _lockedTrackCompleted = false;
+    _queuedNextLyricId = null;
+    _onStationSwitching(_tune.presetId, targetStation.id);
+    _tune = MusicTuneConfig(
+      presetId: targetStation.id,
+      stationSnapshot: targetStation,
+      customLyrics: '',
+      durationSecs: _tune.durationSecs,
+      rollingContinuation: _tune.rollingContinuation,
+      renderMode: _tune.renderMode,
+    );
+    _replay.clearFailedStages();
+    _eventApplier.clearAwaitingInitialInstance();
+    _earlySkip.clearPendingSkip();
+    _earlySkip.clearPendingEarlySkip();
+    _rolling.resetSession(enabled: _tune.rollingContinuation);
+    _snap.applyPaletteTransition(oldPalette, targetStation.palette);
     return track.isFavorite
         ? playFavorite(track.id, resumeRadioAfter: true, fallbackToFreshOnFailure: false)
         : playCachedTrack(track.id, startPositionMs: 0, resumeRadioAfter: true, fallbackToFreshOnFailure: false);
@@ -1880,6 +1918,7 @@ class MusicRadioController extends ChangeNotifier {
     bool startImmediately = false,
     int? seedOverride,
     bool allowLocalInstantOpen = false,
+    bool recordPreviousStation = true,
   }) async {
     if (_disposed) return;
     _benchmark.clear();
@@ -1887,7 +1926,11 @@ class MusicRadioController extends ChangeNotifier {
         nextTune.stationSnapshot ??
         _studioController.stationById(nextTune.presetId);
     final resolvedTune = nextTune.copyWith(stationSnapshot: resolvedStation);
-    _onStationSwitching(_tune.presetId, resolvedStation.id);
+    _onStationSwitching(
+      _tune.presetId,
+      resolvedStation.id,
+      recordPreviousStation: recordPreviousStation,
+    );
     if (resolvedStation.id == _tune.presetId && resolvedTune != _tune) {
       _previousStationId = null;
     }
@@ -1926,6 +1969,7 @@ class MusicRadioController extends ChangeNotifier {
     _snap.clearActiveTrackOverrides();
     _history.clearResumeCandidate(dismiss: true);
     if (!shouldStart) {
+      _activeTakeId = null;
       _snap.resetIdleTuneMetrics();
       _recomputeReadiness();
       _scheduleWarmup();
