@@ -8,7 +8,9 @@ import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/diagnostics/benchmark_page.dart';
 import 'package:bellbird/features/models/model_selection_page.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
+import 'package:bellbird/core/design/braun_linear_scale.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/features/diagnostics/benchmark_widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -653,6 +655,70 @@ void main() {
         await tester.pumpAndSettle();
         expect(bridge.runModelBenchmarkCalls, 1);
         expect(find.text('RTF 0.790'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'BenchmarkRtfRuler highlights exact effectiveTier boundaries and aligns tick X coordinates',
+      (tester) async {
+        tester.view.physicalSize = const Size(640, 1200);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        const pal = MorandiPalette.oatKhaki;
+        Future<void> pumpRuler({
+          required double rtf,
+          required double threshold,
+          required BenchmarkTier tier,
+        }) async {
+          await tester.pumpWidget(
+            _wrapZh(
+              Scaffold(
+                body: SizedBox(
+                  width: 300,
+                  child: BenchmarkRtfRuler(
+                    rtf: rtf,
+                    threshold: threshold,
+                    effectiveTier: tier,
+                    smoothLabel: 'Smooth',
+                    marginalLabel: 'Marginal',
+                    slowLabel: 'Slow',
+                    pinColor: pal.accent,
+                    pal: pal,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        // TTS 0.800 -> marginal (index 1)
+        await pumpRuler(rtf: 0.800, threshold: 0.8, tier: BenchmarkTier.marginal);
+        expect(
+          tester.widget<BraunLinearScale>(find.byType(BraunLinearScale)).activeLabelIndex,
+          1,
+        );
+        final scaleRect = tester.getRect(find.byType(BraunLinearScale));
+        final tick08 = tester.getCenter(find.byKey(const Key('benchmark_tick_threshold'))).dx;
+        final tick10 = tester.getCenter(find.byKey(const Key('benchmark_tick_1_0'))).dx;
+        final span = scaleRect.width - 8.0;
+        expect(tick08, closeTo(scaleRect.left + 4.0 + span * (0.8 / 1.5), 1.0));
+        expect(tick10, closeTo(scaleRect.left + 4.0 + span * (1.0 / 1.5), 1.0));
+
+        // Music 0.700 -> smooth (index 0)
+        await pumpRuler(rtf: 0.700, threshold: 0.7, tier: BenchmarkTier.smooth);
+        expect(
+          tester.widget<BraunLinearScale>(find.byType(BraunLinearScale)).activeLabelIndex,
+          0,
+        );
+
+        // Music 1.000 -> marginal (index 1)
+        await pumpRuler(rtf: 1.000, threshold: 0.7, tier: BenchmarkTier.marginal);
+        expect(
+          tester.widget<BraunLinearScale>(find.byType(BraunLinearScale)).activeLabelIndex,
+          1,
+        );
       },
     );
   });

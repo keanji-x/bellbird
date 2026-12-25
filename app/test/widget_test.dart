@@ -5,6 +5,7 @@ import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/features/tts_reading/player_controls.dart';
+import 'package:bellbird/features/tts_reading/reading_window.dart';
 import 'package:bellbird/shell/reading_settings_sheet.dart';
 import 'package:bellbird/shell/voice_header.dart';
 
@@ -427,5 +428,43 @@ void main() {
     expect(tester.getCenter(find.text('纸页边角早已微微泛黄')).dy, closeTo(position, 1));
     await tester.tap(find.byKey(const Key('play_pause_btn')));
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('ReadingWindow keeps active hero line visible on 15-line jump', (
+    tester,
+  ) async {
+    final longLines = List<String>.generate(
+      15,
+      (i) => '长文测试第 ${i + 1} 句用于校验跳转可见性',
+    );
+    Widget buildWin(int activeLine) => MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          height: 360,
+          child: ReadingWindow(
+            lines: longLines,
+            activeLine: activeLine,
+            ink: MorandiPalette.slateMist.ink,
+            palette: MorandiPalette.slateMist,
+            onSelect: (_) {},
+          ),
+        ),
+      ),
+    );
+
+    await tester.pumpWidget(buildWin(11));
+    await tester.pump();
+    await tester.pump();
+    final viewport = tester.getRect(find.byType(ReadingWindow));
+    final hero12 = tester.getRect(find.text(longLines[11]));
+    expect(hero12.top, greaterThanOrEqualTo(viewport.top));
+    expect(hero12.bottom, lessThanOrEqualTo(viewport.bottom));
+
+    await tester.pumpWidget(buildWin(13));
+    await tester.pump();
+    await tester.pump();
+    final hero14 = tester.getRect(find.text(longLines[13]));
+    expect(hero14.top, greaterThanOrEqualTo(viewport.top));
+    expect(hero14.bottom, lessThanOrEqualTo(viewport.bottom));
   });
 }

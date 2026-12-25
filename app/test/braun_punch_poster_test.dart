@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/infinity_fm_coordinator.dart';
 import 'package:bellbird/features/infinity_fm/poster/braun_punch_codec.dart';
 import 'package:bellbird/features/infinity_fm/poster/braun_radio_import_sheet.dart';
 import 'package:bellbird/features/infinity_fm/poster/braun_radio_poster.dart';
@@ -433,10 +434,20 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('radio_share_wav_btn')), findsNothing);
         expect(find.byKey(const Key('radio_share_poster_btn')), findsOneWidget);
-        expect(
-          find.byKey(const Key('radio_share_save_gallery_btn')),
-          findsOneWidget,
+        final saveGalleryBtn = find.byKey(
+          const Key('radio_share_save_gallery_btn'),
         );
+        expect(saveGalleryBtn, findsOneWidget);
+        await tester.ensureVisible(saveGalleryBtn);
+        await tester.tap(saveGalleryBtn);
+        for (var i = 0; i < 20 && bridge.musicSavePosterCalls == 0; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.pumpAndSettle();
+        expect(bridge.musicSavePosterCalls, 1);
 
         // Over-capacity payload allows honest one-tap switch to station-only poster.
         final hugeLyrics = List.generate(
@@ -1401,6 +1412,129 @@ void main() {
           expect(parsed.overflow, isNull);
           expect(parsed.errorReason, 'invalid_response');
         }
+      },
+    );
+
+    test(
+      'all 8 poster themes keep glassAccent >= 6:1 on glassBg and exact Kotlin ARGB parity',
+      () {
+        double contrastRatio(Color a, Color b) {
+          final la = a.computeLuminance();
+          final lb = b.computeLuminance();
+          final hi = la > lb ? la : lb;
+          final lo = la > lb ? lb : la;
+          return (hi + 0.05) / (lo + 0.05);
+        }
+
+        const expectedKotlinHex = [
+          // (grillePlate, dotOff) matching MusicWave5PunchPosterTest.kt 1:1
+          (0xFF271314, 0xFF392123), // 0 dustyRose
+          (0xFF0A1C26, 0xFF172C38), // 1 slateMist
+          (0xFF091E17, 0xFF162F26), // 2 sageAsh
+          (0xFFEADFCE, 0xFFDED3C1), // 3 oatKhaki
+          (0xFF1A1627, 0xFF2A2539), // 4 lilacSmoke
+          (0xFF26140D, 0xFF38231A), // 5 terracotta
+          (0xFFD3E4E5, 0xFFC7D8D9), // 6 celadonPorcelain
+          (0xFF121A27, 0xFF1F2939), // 7 indigoInk
+        ];
+        for (var i = 0; i < 8; i++) {
+          final pal = MorandiPalette.byIndex(i);
+          final theme = BraunRadioChassisTheme.fromPalette(pal);
+          expect(
+            contrastRatio(theme.glassAccent, theme.glassBg),
+            greaterThanOrEqualTo(6.0),
+            reason: '${pal.key} glassAccent on glassBg',
+          );
+          expect(
+            theme.grillePlate.toARGB32(),
+            equals(expectedKotlinHex[i].$1),
+            reason: '${pal.key} grillePlate exact ARGB',
+          );
+          expect(
+            theme.dotOff.toARGB32(),
+            equals(expectedKotlinHex[i].$2),
+            reason: '${pal.key} dotOff exact ARGB',
+          );
+          if (pal.isLight) {
+            expect(theme.glassAccent, isNot(equals(theme.accent)));
+          } else {
+            expect(theme.glassAccent, equals(theme.accent));
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'importing legacy built-in poster preserves poster paletteIndex without mutating defaults',
+      (tester) async {
+        final bridge = FakeVoicePlatformBridge(
+          engineStatus: const EngineStatus(
+            ready: true,
+            modality: 'music',
+            modelName: 'ace_flash.bbpack',
+            htpActive: true,
+          ),
+        )..onPickAndDecodePoster = () async => (
+          ok: true,
+          code: 'OK',
+          tier: 0,
+          rotationDeg: 0,
+          payload: <String, Object?>{
+            'isTrack': true,
+            'isRolling': false,
+            'usesBuiltinCaption': true,
+            'paletteIndex': 7, // indigoInk (differs from default lofi_piano=1)
+            'frequencyMhz': 88.4,
+            'bpm': 84,
+            'builtinStationIdx': 0, // lofi_piano
+            'seed': 777,
+            'title': '深夜钢琴',
+            'stationName': '',
+            'caption': '',
+            'lyrics': '',
+          },
+        );
+        final ctrl = MusicRadioController(bridge: bridge);
+        addTearDown(ctrl.dispose);
+        final lang = AppLanguageController(AppLanguage.zh);
+        late BuildContext savedCtx;
+        final coord = InfinityFmFlowCoordinator(
+          controller: ctrl,
+          bridge: bridge,
+          isMounted: () => true,
+          getContext: () => savedCtx,
+          getLanguageController: () => lang,
+          showSnack: (_) {},
+        );
+        addTearDown(coord.dispose);
+
+        await tester.pumpWidget(
+          _wrapApp(
+            lang: lang,
+            Scaffold(
+              body: Builder(
+                builder: (ctx) {
+                  savedCtx = ctx;
+                  return const SizedBox.shrink();
+                },
+              ),
+            ),
+          ),
+        );
+
+        final fut = coord.importPoster();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('radio_import_play_now_btn')));
+        await tester.pumpAndSettle();
+        await fut;
+
+        expect(ctrl.tune.station.id, 'lofi_piano');
+        expect(ctrl.tune.station.paletteIndex, 7);
+        expect(ctrl.palette, equals(MorandiPalette.indigoInk));
+        // Official default table MUST remain unmodified.
+        expect(FmStation.defaultStations.first.paletteIndex, 1);
+        expect(bridge.musicStartCalls, hasLength(1));
+        expect(bridge.musicStartCalls.first.seed, 777);
       },
     );
   });

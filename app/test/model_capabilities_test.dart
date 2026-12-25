@@ -542,6 +542,49 @@ void main() {
           findsOneWidget,
         );
         expect(find.textContaining('does not support voice cloning'), findsNothing);
+
+        // Settings sheet models row hides private .qtts filename, hides poster
+        // import in TTS mode, and updates fallback subtitle live on ZH/ES switch.
+        Navigator.of(tester.element(sheet)).pop();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('system_settings_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('settings_import_poster_row')), findsNothing);
+        expect(find.textContaining('john_doe_private'), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('settings_models_row')),
+            matching: find.text(AppStrings.en.modelInfoLocalModelFallback),
+          ),
+          findsOneWidget,
+        );
+        final switcher = find.byKey(const Key('language_switcher'));
+        for (final (optionKey, expectedStrings) in [
+          (const Key('language_option_zh'), AppStrings.zh),
+          (const Key('language_option_es'), AppStrings.es),
+        ]) {
+          await tester.ensureVisible(switcher);
+          await tester.pumpAndSettle();
+          await tester.tap(switcher);
+          await tester.pumpAndSettle();
+          final opt = find.byKey(optionKey);
+          await tester.ensureVisible(opt);
+          await tester.pumpAndSettle();
+          await tester.tap(opt);
+          await tester.pumpAndSettle();
+          expect(find.textContaining('john_doe_private'), findsNothing);
+          expect(
+            find.descendant(
+              of: find.byKey(const Key('settings_models_row')),
+              matching: find.text(expectedStrings.modelInfoLocalModelFallback),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.text(expectedStrings.settingsEngineSectionTitle),
+            findsOneWidget,
+          );
+        }
         expect(tester.takeException(), isNull);
       },
     );

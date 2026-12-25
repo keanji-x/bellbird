@@ -733,4 +733,112 @@ class BadWidget {
       );
     },
   );
+
+  test(
+    'app/lib contains zero legacy SheetContainer or duplicate tactile symbols (including comments)',
+    () {
+      final forbidden = RegExp(
+        r'\b(SheetContainer|sheetBg|sheetCardBg|sheetInk|sheetMuted|'
+        r'BraunSectionRow|BraunPromptBox|BraunSegmentedDetent|'
+        r'braunHairline|kBraunSectionLabel|BraunDetentToggle)\b',
+      );
+      final violations = <String>[];
+      for (final file in _dartFilesUnder(libRoot)) {
+        final relFile = file.absolute.path
+            .substring(libRoot.length + 1)
+            .replaceAll(Platform.pathSeparator, '/');
+        final lines = file.readAsLinesSync();
+        for (var i = 0; i < lines.length; i++) {
+          if (forbidden.hasMatch(lines[i])) {
+            violations.add('$relFile:${i + 1}: ${lines[i].trim()}');
+          }
+        }
+      }
+      expect(
+        violations,
+        isEmpty,
+        reason: 'Legacy sheet/tactile symbols remain in app/lib:\n'
+            '${violations.join('\n')}',
+      );
+    },
+  );
+
+  test(
+    'app/test forbids adding new wave/ux_wave/ui_polish/pr-named patch test files',
+    () {
+      final testRoot = Directory(libRoot).parent.uri.resolve('test').toFilePath();
+      final testDir = Directory(testRoot);
+      expect(testDir.existsSync(), isTrue);
+
+      // Require a digit after wave/pr so domain names like waveform_render_test,
+      // wavelength_test, and preview_phase_test never false-match.
+      final legacyPatchName = RegExp(
+        r'^(?:wave\d|ux_wave|ui_polish|pr\d)[a-z0-9_]*_test\.dart$',
+      );
+      // Grandfathered Wave 7 files pending cleanup (exact POSIX relative paths);
+      // may only shrink, never grow or exempt nested subdirectories.
+      const allowlist = <String>{
+        'wave7a_step2b_frontend_test.dart',
+        'wave7b_step2b_wiring_test.dart',
+        'wave7c_thermal_cooldown_wiring_test.dart',
+        'wave7d_ux_polish_closure_test.dart',
+        'wave7e_topdown_fixes_test.dart',
+        'wave7f_contract_wiring_test.dart',
+      };
+
+      bool isViolation(String relPath) {
+        final basename = relPath.split('/').last;
+        return legacyPatchName.hasMatch(basename) &&
+            !allowlist.contains(relPath);
+      }
+
+      // Self-test positive and negative regex + relative-path allowlist cases.
+      for (final shouldFlag in const [
+        'wave6b_stages_test.dart',
+        'wave7f_new_test.dart',
+        'ux_wave_b_test.dart',
+        'ui_polish_pr8_test.dart',
+        'pr7_test.dart',
+        'pr123_fix_test.dart',
+        'sub/wave7a_step2b_frontend_test.dart',
+        'nested/pr9_regression_test.dart',
+      ]) {
+        expect(
+          isViolation(shouldFlag),
+          isTrue,
+          reason: 'Expected guard to reject $shouldFlag',
+        );
+      }
+      for (final shouldPass in const [
+        'waveform_render_test.dart',
+        'wavelength_test.dart',
+        'preview_phase_test.dart',
+        'infinity_fm_test.dart',
+        'wave7a_step2b_frontend_test.dart',
+      ]) {
+        expect(
+          isViolation(shouldPass),
+          isFalse,
+          reason: 'Expected guard to allow $shouldPass',
+        );
+      }
+
+      final unexpected = <String>[];
+      for (final file in _dartFilesUnder(testRoot)) {
+        final relPath = file.absolute.path
+            .substring(testDir.absolute.path.length + 1)
+            .replaceAll(Platform.pathSeparator, '/');
+        if (isViolation(relPath)) {
+          unexpected.add(relPath);
+        }
+      }
+      expect(
+        unexpected,
+        isEmpty,
+        reason: 'Do not add PR/wave-named test files under app/test/. '
+            'Add regressions to the owning domain test file instead:\n'
+            '${unexpected.join('\n')}',
+      );
+    },
+  );
 }

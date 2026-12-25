@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:bellbird/core/design/braun_crystal_progress_bar.dart';
@@ -7,8 +8,21 @@ import 'package:bellbird/core/design/braun_script_stage.dart';
 import 'package:bellbird/core/design/braun_signal_triad.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/sheet_container.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/core/platform/models/reading_setup.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/voice_studio/role_api.dart';
+import 'package:bellbird/features/voice_studio/role_trim.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/shell/reading_settings_sheet.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'fake_roles.dart';
+import 'fake_voice_platform_bridge.dart';
 
 double _contrastRatio(Color a, Color b) {
   final la = a.computeLuminance();
@@ -1030,5 +1044,404 @@ void main() {
         );
       }
     });
+  });
+
+  group('Disabled controls, system overlay & seed palette contrast', () {
+    testWidgets('BraunDetentBar(enabled: false) ignores taps and disables InkWell', (
+      tester,
+    ) async {
+      var changed = 0;
+      await tester.pumpWidget(
+        _wrap(
+          BraunDetentBar<String>(
+            palette: MorandiPalette.oatKhaki,
+            selected: 'a',
+            enabled: false,
+            options: const [
+              BraunDetentOption(value: 'a', label: 'A', key: Key('det_a')),
+              BraunDetentOption(value: 'b', label: 'B', key: Key('det_b')),
+            ],
+            onChanged: (_) => changed++,
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('det_b')));
+      await tester.pump();
+      expect(changed, 0);
+      final ink = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('det_b')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(ink.onTap, isNull);
+    });
+
+    testWidgets('SystemUiOverlayStyle uses light icons on dark shell and dark icons on light shells', (
+      tester,
+    ) async {
+      Widget wrapLocalized(Widget home) => AppLanguageScope(
+        controller: AppLanguageController(AppLanguage.zh),
+        child: MaterialApp(
+          locale: const Locale('zh', 'CN'),
+          localizationsDelegates: AppStrings.localizationsDelegates,
+          supportedLocales: AppStrings.supportedLocales,
+          home: home,
+        ),
+      );
+
+      // 1) Dark shell (slateMist)
+      final darkBridge = FakeVoicePlatformBridge(
+        defaultVoiceId: 'natural',
+        voices: [
+          VoiceItem.fromJson({
+            'voice_id': 'natural',
+            'display_name': 'Natural',
+          }),
+        ],
+      );
+      await tester.pumpWidget(
+        wrapLocalized(BraunVoiceHome(key: const ValueKey('dark'), bridge: darkBridge)),
+      );
+      await tester.pumpAndSettle();
+      final darkRegion = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find.byType(AnnotatedRegion<SystemUiOverlayStyle>).first,
+      );
+      expect(darkRegion.value.statusBarIconBrightness, Brightness.light);
+      expect(darkRegion.value.systemNavigationBarIconBrightness, Brightness.light);
+      expect(darkRegion.value.statusBarBrightness, Brightness.dark);
+
+      // 2) Light aluminum (oatKhaki via fast_crisp)
+      final oatBridge = FakeVoicePlatformBridge(
+        defaultVoiceId: 'fast_crisp',
+        voices: [
+          VoiceItem.fromJson({
+            'voice_id': 'fast_crisp',
+            'display_name': 'Fast Crisp',
+          }),
+        ],
+      );
+      await tester.pumpWidget(
+        wrapLocalized(BraunVoiceHome(key: const ValueKey('oat'), bridge: oatBridge)),
+      );
+      await tester.pumpAndSettle();
+      final oatRegion = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find.byType(AnnotatedRegion<SystemUiOverlayStyle>).first,
+      );
+      expect(oatRegion.value.statusBarIconBrightness, Brightness.dark);
+      expect(oatRegion.value.systemNavigationBarIconBrightness, Brightness.dark);
+      expect(oatRegion.value.statusBarBrightness, Brightness.light);
+
+      // 3) Light ceramic (celadonPorcelain via cached cold-start appearance)
+      final coldGate = Completer<void>();
+      final celadonBridge = FakeVoicePlatformBridge(
+        initialization: coldGate.future,
+        cachedPaletteKey: MorandiPalette.celadonPorcelain.key,
+        cachedModality: 'music',
+        cachedTitle: '专注白噪',
+      );
+      await tester.pumpWidget(
+        wrapLocalized(
+          BraunVoiceHome(key: const ValueKey('celadon'), bridge: celadonBridge),
+        ),
+      );
+      await tester.pump();
+      final celadonRegion = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find.byType(AnnotatedRegion<SystemUiOverlayStyle>).first,
+      );
+      expect(celadonRegion.value.statusBarIconBrightness, Brightness.dark);
+      expect(
+        celadonRegion.value.systemNavigationBarIconBrightness,
+        Brightness.dark,
+      );
+      expect(celadonRegion.value.statusBarBrightness, Brightness.light);
+      coldGate.complete();
+      await tester.pumpAndSettle();
+    });
+
+    test(
+      'MorandiPalette.fromSeed semantic tokens pass WCAG AA across full hue wheel',
+      () {
+        for (final isLight in [false, true]) {
+          for (var hue = 0.0; hue < 360.0; hue += 30.0) {
+            final pal = MorandiPalette.fromSeed(
+              paletteIndex: 0,
+              key: 'seed_${hue.round()}',
+              name: 'seed',
+              seedHue: hue,
+              isLight: isLight,
+            );
+            for (final bg in [
+              pal.surfaceTop,
+              pal.surfaceMid,
+              pal.surfaceBottom,
+              pal.sheetBackground,
+            ]) {
+              expect(
+                _contrastRatio(pal.danger, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: 'danger isLight=$isLight hue=$hue bg=$bg',
+              );
+              expect(
+                _contrastRatio(pal.warning, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: 'warning isLight=$isLight hue=$hue bg=$bg',
+              );
+              expect(
+                _contrastRatio(pal.success, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: 'success isLight=$isLight hue=$hue bg=$bg',
+              );
+            }
+          }
+        }
+        final mid = MorandiPalette.lerp(
+          MorandiPalette.slateMist,
+          MorandiPalette.dustyRose,
+          0.5,
+        );
+        expect(mid.danger, MorandiPalette.slateMist.danger);
+        expect(mid == MorandiPalette.slateMist, isFalse);
+        expect(mid.hashCode, isNot(MorandiPalette.slateMist.hashCode));
+      },
+    );
+
+    for (final pal in [
+      MorandiPalette.oatKhaki,
+      MorandiPalette.celadonPorcelain,
+    ]) {
+      testWidgets(
+        'light shell real widgets meet composited WCAG AA >= 4.5:1 on ${pal.key}',
+        (tester) async {
+          double renderedContrast(Color fg, Color bg) =>
+              _contrastRatio(_compositeOver(fg, bg), bg);
+          Widget wrapZh(Widget home) => AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: MaterialApp(
+              locale: const Locale('zh', 'CN'),
+              localizationsDelegates: AppStrings.localizationsDelegates,
+              supportedLocales: AppStrings.supportedLocales,
+              home: Scaffold(body: home),
+            ),
+          );
+          final station = FmStation.defaultStations.firstWhere(
+            (s) => s.paletteIndex == pal.paletteIndex,
+          );
+          final tune = MusicTuneConfig(presetId: station.id);
+
+          // 1) Thermal warning
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.playing,
+                  thermalLevel: 'severe',
+                  durationMs: 28000,
+                  positionMs: 5000,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final thermalColor = tester
+              .widget<Text>(find.byKey(const Key('music_thermal_hint')))
+              .style!
+              .color!;
+          expect(thermalColor, pal.warning);
+          for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
+            expect(
+              renderedContrast(thermalColor, stop),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} thermal over $stop',
+            );
+          }
+
+          // 2) Error text
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.error,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final errorColor = tester
+              .widget<Text>(find.byKey(const Key('music_status_text')))
+              .style!
+              .color!;
+          expect(errorColor, pal.danger);
+          for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
+            expect(
+              renderedContrast(errorColor, stop),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} error over $stop',
+            );
+          }
+
+          // 3) Resume hints (both lines opaque and composited >= 4.5:1)
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.idle,
+                  resumeCandidate: const MusicCachedTrack(
+                    id: 'c1',
+                    title: '晨光',
+                    presetId: 'morning_folk',
+                    caption: 'acoustic guitar',
+                    bpm: 102,
+                    seed: 1,
+                    durationMs: 28000,
+                    sizeBytes: 1024,
+                    createdAtMs: 1000,
+                  ),
+                  recentTrackCount: 3,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final resumeTexts = tester
+              .widgetList<Text>(
+                find.descendant(
+                  of: find.byKey(const Key('music_resume_hint')),
+                  matching: find.byType(Text),
+                ),
+              )
+              .toList();
+          expect(resumeTexts, hasLength(2));
+          expect(resumeTexts[0].style?.color, pal.ink);
+          expect(resumeTexts[1].style?.color, pal.inkSecondary);
+          for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
+            for (final t in resumeTexts) {
+              expect(
+                renderedContrast(t.style!.color!, stop),
+                greaterThanOrEqualTo(4.5),
+                reason: '${pal.key} resume "${t.data}" over $stop',
+              );
+            }
+          }
+
+          // 4) Up-next staged replay source badge (opaque pal.accent)
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.playing,
+                  prebuffering: true,
+                  stagedReplayReady: true,
+                  upNextSource: 'favorite',
+                  durationMs: 28000,
+                  positionMs: 5000,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final badgeColor = tester
+              .widget<Text>(find.byKey(const Key('music_up_next_source_badge')))
+              .style!
+              .color!;
+          expect(badgeColor, pal.accent);
+          expect(badgeColor.a, 1.0);
+          expect(
+            renderedContrast(badgeColor, pal.surfaceMid),
+            greaterThanOrEqualTo(4.5),
+            reason: '${pal.key} up-next source badge over surfaceMid',
+          );
+
+          // 5) ReadingSettingsSheet version footer
+          await tester.pumpWidget(
+            wrapZh(
+              Builder(
+                builder: (ctx) => TextButton(
+                  key: const Key('open_settings'),
+                  onPressed: () => showReadingSettings(
+                    context: ctx,
+                    palette: pal,
+                    setup: const ReadingSetup(enabled: true, autoStart: false),
+                    openBattery: () async => true,
+                    openAutoStart: () async => true,
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.byKey(const Key('open_settings')));
+          await tester.pumpAndSettle();
+          final versionColor = tester
+              .widget<Text>(find.text('Bellbird $kBellbirdDisplayVersion'))
+              .style!
+              .color!;
+          expect(versionColor, pal.iconMuted);
+          expect(versionColor.a, 1.0);
+          expect(
+            renderedContrast(versionColor, pal.sheetBackground),
+            greaterThanOrEqualTo(4.5),
+            reason: '${pal.key} version footer over sheetBackground',
+          );
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+
+          // 6) RoleTrim title, subheading & voice consent text over editorGradient
+          final roleApi = FakeRoles();
+          final clip = ReferenceClip(
+            1,
+            'sample.wav',
+            12000,
+            const [0.2, 0.6, 0.8, 0.4, 0.7, 0.3],
+          );
+          await tester.pumpWidget(
+            wrapZh(
+              RoleTrim(
+                clip: clip,
+                palette: pal,
+                api: roleApi,
+                name: '测试角色',
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final s = AppStrings.forLocale(const Locale('zh', 'CN'));
+          final trimTitleColor =
+              tester.widget<Text>(find.text(s.trimVoiceTitle)).style!.color!;
+          final subheadingColor =
+              tester.widget<Text>(find.text(s.trimSubheading)).style!.color!;
+          final consentColor =
+              tester.widget<Text>(find.text(s.voiceConsentLabel)).style!.color!;
+          expect(trimTitleColor, pal.ink);
+          expect(subheadingColor, pal.inkSecondary);
+          expect(consentColor, pal.inkSecondary);
+          for (final stop in pal.editorGradient.colors) {
+            expect(renderedContrast(trimTitleColor, stop), greaterThanOrEqualTo(4.5));
+            expect(renderedContrast(subheadingColor, stop), greaterThanOrEqualTo(4.5));
+            expect(renderedContrast(consentColor, stop), greaterThanOrEqualTo(4.5));
+          }
+        },
+      );
+    }
   });
 }

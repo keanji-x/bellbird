@@ -422,6 +422,47 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'diagnosticsPrivacy renders completely without truncation at 320dp @ 1.35x',
+    (tester) async {
+      tester.view.physicalSize = const Size(640, 1280);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.reset);
+
+      final bridge = FakeVoicePlatformBridge();
+      final lang = AppLanguageController(AppLanguage.zh);
+      await tester.pumpWidget(
+        AppLanguageScope(
+          controller: lang,
+          child: MaterialApp(
+            locale: const Locale('zh', 'CN'),
+            localizationsDelegates: AppStrings.localizationsDelegates,
+            supportedLocales: AppStrings.supportedLocales,
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                size: const Size(320, 640),
+                textScaler: const TextScaler.linear(1.35),
+              ),
+              child: child ?? const SizedBox.shrink(),
+            ),
+            home: DiagnosticsPage(
+              bridge: bridge,
+              palette: MorandiPalette.oatKhaki,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final privacyText = tester.widget<Text>(
+        find.text(AppStrings.zh.diagnosticsPrivacy),
+      );
+      expect(privacyText.maxLines, isNull);
+      expect(privacyText.overflow, isNot(TextOverflow.ellipsis));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _CrashLoopSpyBridge extends FakeVoicePlatformBridge {
