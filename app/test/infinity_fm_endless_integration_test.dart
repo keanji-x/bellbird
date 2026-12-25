@@ -117,6 +117,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -169,6 +170,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -280,6 +282,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -300,6 +303,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -347,6 +351,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -591,6 +596,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -789,6 +795,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -824,6 +831,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -925,6 +933,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -940,6 +949,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -988,6 +998,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -1278,6 +1289,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -1794,6 +1806,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -1811,6 +1824,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -1846,6 +1860,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -1943,6 +1958,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -2002,6 +2018,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
@@ -2059,6 +2076,7 @@ void main() {
       final controller = MusicRadioController(
         bridge: bridge,
         channelWarmupDebounce: Duration.zero,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
       );
       addTearDown(controller.dispose);
 
