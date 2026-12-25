@@ -259,11 +259,15 @@ class LyricDraft {
   }
 
   /// Tasteful zero-friction starter drafts shipped with the app.
+  /// Public starter samples opt into the radio pool by default so free radio
+  /// can play complete background-rendered vocal songs out of the box, while
+  /// user-authored drafts still strictly default to `inRadioPool: false`.
   static const List<LyricDraft> builtInSamples = [
     LyricDraft(
       id: 'lyric_builtin_last_train',
       title: '末班车',
       isBuiltIn: true,
+      inRadioPool: true,
       rawLyrics:
           '[verse]\n末班车开过微凉的长街\n车窗里亮起淡淡的月色\n\n'
           '[chorus]\n晚风穿过旧街角亮起的窗\n把整座城市的喧嚣轻轻放凉\n耳机里留住这一刻温柔的微光',
@@ -272,6 +276,7 @@ class LyricDraft {
       id: 'lyric_builtin_sea_letter',
       title: '海边来信',
       isBuiltIn: true,
+      inRadioPool: true,
       rawLyrics:
           '[verse]\n潮水退去后的白色长堤\n风把未寄出的信折叠在手心\n\n'
           '[chorus]\n听远方灯塔慢慢数着星光\n所有走散的话都顺着海浪回响',
@@ -280,6 +285,7 @@ class LyricDraft {
       id: 'lyric_builtin_twilight_hum',
       title: 'Twilight Hum',
       isBuiltIn: true,
+      inRadioPool: true,
       rawLyrics:
           '[verse]\nSoft light falls across the quiet floor\nEvening drifts outside the open door\n\n'
           '[chorus]\nStay a little longer in this amber haze\nLet the vinyl turn through the quiet days',
