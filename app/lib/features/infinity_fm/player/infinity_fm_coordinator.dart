@@ -155,6 +155,7 @@ class InfinityFmFlowCoordinator {
         liveAudioHintBuilder: _buildLiveAudioHint,
         hasBuiltInOverride: controller.studio.hasBuiltInOverride,
         lyricsNotebook: controller.lyricsNotebook,
+        liveLyricsNotebook: () => controller.lyricsNotebook,
         probeRecords: controller.probeRecords,
         onCreateStation: (data, paletteIndex, keyscale, timesignature) =>
             controller.createCustomStation(
@@ -183,6 +184,9 @@ class InfinityFmFlowCoordinator {
               title: title,
               rawLyrics: rawLyrics,
             ),
+        onPromoteLyricToRadioPool: (id) =>
+            controller.setLyricInRadioPool(id, true),
+        onDeleteLyricDraft: controller.deleteLyricDraft,
         onProbeRenderMode: (mode, draftTune) =>
             controller.probeRenderMode(mode, baseTune: draftTune),
         onImportPoster: () => unawaited(_pickAndImportPoster()),
@@ -316,26 +320,29 @@ class InfinityFmFlowCoordinator {
         );
         unawaited(controller.applyTune(nextTune));
       },
-      onCreateLyric: () => unawaited(_createLyricFromLibrary()),
+      onCreateLyric: () => unawaited(_openLyricStationeryFlow()),
       onDeleteLyric: controller.deleteLyricDraft,
+      onEditDraft: (draft) =>
+          unawaited(_openLyricStationeryFlow(existing: draft)),
     );
   }
 
   Future<void> openWriteSongSheet() async {
     if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
-    await _createLyricFromLibrary();
+    await _openLyricStationeryFlow();
   }
 
-  Future<void> _createLyricFromLibrary() async {
+  Future<void> _openLyricStationeryFlow({LyricDraft? existing}) async {
     if (!_alive) return;
-    LyricDraft? persistedDraft;
+    LyricDraft? persistedDraft = existing;
     final station = controller.station;
     final bpm = controller.tune.effectiveBpm;
     final res = await showLyricStationerySheet(
       context: getContext(),
       palette: controller.palette,
-      initialTitle: '',
-      initialRawLyrics: '',
+      initialTitle: existing?.title ?? '',
+      initialRawLyrics: existing?.rawLyrics ?? '',
+      existingDraftId: existing?.id,
       liveAudioListenable: controller,
       liveAudioHintBuilder: _buildLiveAudioHint,
       estimateDurationLabel: (raw) =>
@@ -345,6 +352,7 @@ class InfinityFmFlowCoordinator {
       onSaveDraft: (draftResult) async {
         if (!_alive || draftResult.rawLyrics.isEmpty) return true;
         final saved = await controller.saveLyricDraft(
+          id: draftResult.existingDraftId,
           title: draftResult.title,
           rawLyrics: draftResult.rawLyrics,
         );
@@ -352,6 +360,9 @@ class InfinityFmFlowCoordinator {
         persistedDraft = saved;
         return true;
       },
+      onDeleteDraft: (existing != null && !existing.isBuiltIn)
+          ? controller.deleteLyricDraft
+          : null,
     );
     if (!_alive || res == null || res.rawLyrics.isEmpty) return;
     final draft = persistedDraft;
@@ -360,6 +371,10 @@ class InfinityFmFlowCoordinator {
       return;
     }
     if (!res.saveAndSing) return;
+    if (!draft.isBuiltIn && !draft.inRadioPool) {
+      await controller.setLyricInRadioPool(draft.id, true);
+      if (!_alive) return;
+    }
     await controller.singLyricImmediately(draft.id);
   }
 

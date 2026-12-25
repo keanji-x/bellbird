@@ -1848,4 +1848,23 @@ class AppLocalizationsEs extends AppLocalizations {
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station sonando · sigue escribiendo';
   }
+
+  @override
+  String get radioPinLyricResingTooltip => 'Fijar letra para volver a cantar';
+
+  @override
+  String get radioLyricDraftTag => 'Borrador';
+
+  @override
+  String get radioLyricCloseDialogTitle => '¿Guardar borrador?';
+
+  @override
+  String get radioLyricCloseDialogHint =>
+      'Los borradores son privados y no sonarán al azar en la radio';
+
+  @override
+  String get radioLyricSaveAsDraft => 'Guardar borrador';
+
+  @override
+  String get radioLyricDiscardAction => 'Eliminar';
 }

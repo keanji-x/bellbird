@@ -552,5 +552,11 @@
   "radioThermalSwitchCached": "切换到本地有曲频段",
   "radioLyricEstimateDuration": "约 {duration}",
   "radioLyricEstimateOverCapacity": "约 {duration} · 词量偏长",
-  "radioLyricLiveAudioPlayingHint": "{station} 已出声 · 继续写词不打断"
+  "radioLyricLiveAudioPlayingHint": "{station} 已出声 · 继续写词不打断",
+  "radioPinLyricResingTooltip": "固定此词重唱",
+  "radioLyricDraftTag": "草稿",
+  "radioLyricCloseDialogTitle": "保存为草稿？",
+  "radioLyricCloseDialogHint": "草稿仅保存在词本中，不会在电台里随机演唱",
+  "radioLyricSaveAsDraft": "存为草稿",
+  "radioLyricDiscardAction": "删除"
 }

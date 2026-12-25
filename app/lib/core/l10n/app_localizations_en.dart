@@ -1833,4 +1833,23 @@ class AppLocalizationsEn extends AppLocalizations {
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station playing · keep writing';
   }
+
+  @override
+  String get radioPinLyricResingTooltip => 'Pin lyric to re-sing';
+
+  @override
+  String get radioLyricDraftTag => 'Draft';
+
+  @override
+  String get radioLyricCloseDialogTitle => 'Save as draft?';
+
+  @override
+  String get radioLyricCloseDialogHint =>
+      'Drafts stay private in your notebook and won\'t play on radio';
+
+  @override
+  String get radioLyricSaveAsDraft => 'Save as Draft';
+
+  @override
+  String get radioLyricDiscardAction => 'Delete';
 }

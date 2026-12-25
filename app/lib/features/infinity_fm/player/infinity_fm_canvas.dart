@@ -37,6 +37,7 @@ class InfinityFmCanvas extends StatefulWidget {
     this.isFirstTimeTuning = false,
     this.onSkipTuningPrompt,
     this.pinnedLyricTitle,
+    this.pinnedTakeIndex,
     this.onUnpinLyric,
     this.thermalCooldownBlocked = false,
     this.onSwitchToCachedStation,
@@ -64,6 +65,9 @@ class InfinityFmCanvas extends StatefulWidget {
 
   /// Optional pinned lyric title shown above [BraunScriptStage] as a single Pin chip-free row.
   final String? pinnedLyricTitle;
+
+  /// Optional subtle inline `#N` take index shown when multiple takes exist.
+  final int? pinnedTakeIndex;
 
   /// Invoked when tapping the pinned lyric row to unpin it.
   final VoidCallback? onUnpinLyric;
@@ -387,7 +391,9 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                 Center(
                   child: Semantics(
                     button: widget.onUnpinLyric != null,
-                    label: cleanPinnedTitle,
+                    label: widget.pinnedTakeIndex != null
+                        ? '$cleanPinnedTitle #${widget.pinnedTakeIndex}'
+                        : cleanPinnedTitle,
                     child: InkWell(
                       key: const Key('music_pinned_lyric_btn'),
                       borderRadius: BorderRadius.circular(8),
@@ -412,14 +418,21 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                             ),
                             const SizedBox(width: 6),
                             Flexible(
-                              child: Text(
-                                '《$cleanPinnedTitle》',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: pal.inkSecondary,
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w500,
+                              child: ExcludeSemantics(
+                                child: Text(
+                                  widget.pinnedTakeIndex != null
+                                      ? '《$cleanPinnedTitle》 · #${widget.pinnedTakeIndex}'
+                                      : '《$cleanPinnedTitle》',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: pal.inkSecondary,
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
+                                    fontFeatures: widget.pinnedTakeIndex != null
+                                        ? const [FontFeature.tabularFigures()]
+                                        : null,
+                                  ),
                                 ),
                               ),
                             ),

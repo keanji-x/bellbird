@@ -833,5 +833,11 @@
         "type": "String"
       }
     }
-  }
+  },
+  "radioPinLyricResingTooltip": "Pin lyric to re-sing",
+  "radioLyricDraftTag": "Draft",
+  "radioLyricCloseDialogTitle": "Save as draft?",
+  "radioLyricCloseDialogHint": "Drafts stay private in your notebook and won't play on radio",
+  "radioLyricSaveAsDraft": "Save as Draft",
+  "radioLyricDiscardAction": "Delete"
 }

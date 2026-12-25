@@ -754,6 +754,12 @@ class AppStrings {
       _l10n.radioLyricEstimateOverCapacity(duration);
   String radioLyricLiveAudioPlayingHint(String station) =>
       _l10n.radioLyricLiveAudioPlayingHint(station);
+  String get radioPinLyricResingTooltip => _l10n.radioPinLyricResingTooltip;
+  String get radioLyricDraftTag => _l10n.radioLyricDraftTag;
+  String get radioLyricCloseDialogTitle => _l10n.radioLyricCloseDialogTitle;
+  String get radioLyricCloseDialogHint => _l10n.radioLyricCloseDialogHint;
+  String get radioLyricSaveAsDraft => _l10n.radioLyricSaveAsDraft;
+  String get radioLyricDiscardAction => _l10n.radioLyricDiscardAction;
   String get radioStationeryTitleHint => _l10n.radioStationeryTitleHint;
   String get radioStationeryPlaceholder => _l10n.radioStationeryPlaceholder;
   String get radioStationeryHint => _l10n.radioStationeryHint;

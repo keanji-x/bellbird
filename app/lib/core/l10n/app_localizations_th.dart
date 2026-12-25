@@ -1832,4 +1832,23 @@ class AppLocalizationsTh extends AppLocalizations {
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station กำลังเล่น · เขียนต่อได้เลย';
   }
+
+  @override
+  String get radioPinLyricResingTooltip => 'ปักหมุดเนื้อเพลงเพื่อร้องใหม่';
+
+  @override
+  String get radioLyricDraftTag => 'ฉบับร่าง';
+
+  @override
+  String get radioLyricCloseDialogTitle => 'บันทึกเป็นฉบับร่างไหม?';
+
+  @override
+  String get radioLyricCloseDialogHint =>
+      'ฉบับร่างจะเก็บไว้ส่วนตัวและจะไม่ถูกสุ่มเล่นในวิทยุ';
+
+  @override
+  String get radioLyricSaveAsDraft => 'บันทึกเป็นฉบับร่าง';
+
+  @override
+  String get radioLyricDiscardAction => 'ลบ';
 }

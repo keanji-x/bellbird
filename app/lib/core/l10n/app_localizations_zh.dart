@@ -1763,4 +1763,22 @@ class AppLocalizationsZh extends AppLocalizations {
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station 已出声 · 继续写词不打断';
   }
+
+  @override
+  String get radioPinLyricResingTooltip => '固定此词重唱';
+
+  @override
+  String get radioLyricDraftTag => '草稿';
+
+  @override
+  String get radioLyricCloseDialogTitle => '保存为草稿？';
+
+  @override
+  String get radioLyricCloseDialogHint => '草稿仅保存在词本中，不会在电台里随机演唱';
+
+  @override
+  String get radioLyricSaveAsDraft => '存为草稿';
+
+  @override
+  String get radioLyricDiscardAction => '删除';
 }
