@@ -449,6 +449,72 @@ pub fn log_stage(stage: &str, backend: &str, calls: u64, total: Duration, max: D
     });
 }
 
+fn sanitize_sg(raw: &str) -> &str {
+    if is_valid_value("sg", raw) {
+        return raw;
+    }
+    if raw.len() > MAX_VAL_BYTES
+        && !raw.starts_with('.')
+        && !raw.contains("..")
+        && !has_blocked_file_ext(raw)
+        && raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+    {
+        let cut = raw[..MAX_VAL_BYTES].trim_end_matches('.');
+        if is_valid_value("sg", cut) {
+            return cut;
+        }
+    }
+    "unknown"
+}
+
+/// Emit a strictly Zero-PII structured accelerator fault event (never leaks raw text or paths).
+pub fn emit_accel_fault(
+    op: &str,
+    target: &str,
+    subgraph_id: &str,
+    fault: &crate::observation::Fault,
+) {
+    if fault.kind == crate::observation::FaultKind::None {
+        return;
+    }
+    let op_safe = match op {
+        "open" | "run" => op,
+        _ => "other",
+    };
+    let target_safe = if is_valid_target(target) {
+        target
+    } else {
+        "unknown"
+    };
+    let sg_safe = sanitize_sg(subgraph_id);
+    let kind_str = fault.kind.as_str();
+    let fault_u8 = fault.kind as u8;
+    let rc_abs = fault.rc_abs;
+    let vendor_code = fault.vendor_code;
+    emit_kv(|| {
+        format!(
+            "ev=accel_err t_ms={} op={op_safe} target={target_safe} sg={sg_safe} kind={kind_str} fault={fault_u8} rc={rc_abs} vendor={vendor_code}",
+            mono_ms()
+        )
+    });
+}
+
+/// Emit a strictly Zero-PII structured PCM anomaly event (e.g. non-finite output guard).
+pub fn emit_pcm_anomaly(model: &str, reason: &str, fault: crate::observation::FaultKind) {
+    let model_safe = sanitize_label(model);
+    let reason_safe = sanitize_label(reason);
+    let kind_str = fault.as_str();
+    let fault_u8 = fault as u8;
+    emit_kv(|| {
+        format!(
+            "ev=pcm_anomaly t_ms={} model={model_safe} reason={reason_safe} kind={kind_str} fault={fault_u8}",
+            mono_ms()
+        )
+    });
+}
+
 /// RAII scoped duration emitter that records `Instant::now()` only when profiling is enabled.
 pub struct SpanGuard {
     cat: &'static str,
@@ -603,5 +669,47 @@ mod tests {
         assert!(lines[1].starts_with("ev=span t_ms="));
         assert!(lines[2].ends_with("stage=locdit backend=qnn-htp-v79 calls=4 total_us=4000 max_us=1200"));
         assert!(mono_ms() <= mono_ms() && next_run_id() < next_run_id());
+    }
+
+    #[test]
+    fn emit_accel_fault_and_pcm_anomaly_are_structured_and_zero_pii() {
+        use crate::observation::{Fault, FaultKind};
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = CaptureGuard::start();
+
+        emit_accel_fault("run", "qnn:v73", "voxcpm2.base_lm", &Fault::default());
+        assert!(drain_capture_lines().is_empty());
+
+        let ssr = Fault {
+            kind: FaultKind::NpuSsr,
+            op: None,
+            rc_abs: 4,
+            vendor_code: 1007,
+        };
+        emit_accel_fault("run", "qnn:v73", "voxcpm2.base_lm", &ssr);
+        emit_accel_fault(
+            "invalid_op",
+            "aa:bb:cc:dd:ee:ff",
+            "/data/local/tmp/evil.so",
+            &Fault {
+                kind: FaultKind::PluginRuntime,
+                op: None,
+                rc_abs: 4,
+                vendor_code: 8003,
+            },
+        );
+        emit_accel_fault("open", "qnn:v79", &"a".repeat(40), &ssr);
+        emit_accel_fault("open", "qnn:v79", &format!("{}.so_more", "a".repeat(29)), &ssr);
+        emit_pcm_anomaly("ming", "non_finite", FaultKind::NonFinite);
+
+        let lines = drain_capture_lines();
+        assert_eq!(lines.len(), 5);
+        assert!(lines.iter().all(|l| validate_kv_line(l)));
+        assert!(lines[0].contains("ev=accel_err") && lines[0].ends_with("op=run target=qnn:v73 sg=voxcpm2.base_lm kind=npu_ssr fault=8 rc=4 vendor=1007"));
+        assert!(lines[1].ends_with("op=other target=unknown sg=unknown kind=plugin_runtime fault=1 rc=4 vendor=8003"));
+        assert!(!lines[1].contains("evil") && !lines[1].contains("data") && !lines[1].contains("aa:bb"));
+        assert!(lines[2].ends_with(&format!("op=open target=qnn:v79 sg={} kind=npu_ssr fault=8 rc=4 vendor=1007", "a".repeat(32))));
+        assert!(lines[3].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
+        assert!(lines[4].starts_with("ev=pcm_anomaly t_ms=") && lines[4].ends_with("model=ming reason=non_finite kind=non_finite fault=5"));
     }
 }

@@ -23,6 +23,24 @@ pub enum FaultKind {
     Internal = 10,
 }
 
+impl FaultKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PluginRuntime => "plugin_runtime",
+            Self::PluginIo => "plugin_io",
+            Self::PluginUnsup => "plugin_unsup",
+            Self::PluginInvalid => "plugin_invalid",
+            Self::NonFinite => "non_finite",
+            Self::BackendPoisoned => "backend_poisoned",
+            Self::RecoveryExhausted => "recovery_exhausted",
+            Self::NpuSsr => "npu_ssr",
+            Self::OpenFailed => "open_failed",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 /// Strictly numeric, closed-set fault classification for zero-PII diagnostics v2.
 /// Never carries arbitrary text, paths, or user input across FFI.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +83,7 @@ fn parse_plugin_rc_abs(msg: &str) -> u16 {
 
 fn parse_vendor_error_code(msg: &str) -> u32 {
     let lower = msg.to_ascii_lowercase();
-    for needle in ["error code:", "error_code="] {
+    for needle in ["error code:", "error_code=", "qnn error handle:"] {
         let mut rest = lower.as_str();
         while let Some(idx) = rest.find(needle) {
             let after = rest[idx + needle.len()..].trim_start_matches(' ');

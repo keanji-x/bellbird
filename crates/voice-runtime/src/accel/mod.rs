@@ -455,7 +455,15 @@ impl CompiledSubgraph for PluginCompiledSubgraph {
         outputs: &mut [TensorOut],
         params: &AccelRunParams,
     ) -> Result<(), String> {
-        self.handle.run(params, inputs, outputs)
+        self.handle.run(params, inputs, outputs).inspect_err(|msg| {
+            let fault = crate::observation::Fault::from_error_message(None, msg);
+            crate::diagnostics::emit_accel_fault(
+                "run",
+                &self.info.target_tag,
+                &self.subgraph_id,
+                &fault,
+            );
+        })
     }
 }
 
@@ -684,7 +692,16 @@ impl PluginAccelBackend {
             subgraph_id,
             initial_perf_hint.to_abi(),
         )
-        .map_err(TtsError::Internal)?;
+        .map_err(|msg| {
+            let fault = crate::observation::Fault::from_error_message(None, &msg);
+            crate::diagnostics::emit_accel_fault(
+                "open",
+                self.target.as_str(),
+                subgraph_id,
+                &fault,
+            );
+            TtsError::Internal(msg)
+        })?;
         Ok(PluginCompiledSubgraph::new(
             subgraph_id,
             handle,

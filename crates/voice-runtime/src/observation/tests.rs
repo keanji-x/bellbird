@@ -101,6 +101,41 @@ fn fault_classification_extracts_ssr_codes_without_leaking_text() {
 }
 
 #[test]
+fn fault_kind_as_str_and_qnn_error_handle_parsing() {
+    let cases = [
+        (FaultKind::None, "none"),
+        (FaultKind::PluginRuntime, "plugin_runtime"),
+        (FaultKind::PluginIo, "plugin_io"),
+        (FaultKind::PluginUnsup, "plugin_unsup"),
+        (FaultKind::PluginInvalid, "plugin_invalid"),
+        (FaultKind::NonFinite, "non_finite"),
+        (FaultKind::BackendPoisoned, "backend_poisoned"),
+        (FaultKind::RecoveryExhausted, "recovery_exhausted"),
+        (FaultKind::NpuSsr, "npu_ssr"),
+        (FaultKind::OpenFailed, "open_failed"),
+        (FaultKind::Internal, "internal"),
+    ];
+    for (kind, expected) in cases {
+        assert_eq!(kind.as_str(), expected);
+    }
+
+    let handle_err = "voice_accel_run_v3 failed (rc=-4): QNN error handle: 8003";
+    assert_eq!(
+        Fault::from_error_message(Some(Op::P0), handle_err),
+        Fault {
+            kind: FaultKind::PluginRuntime,
+            op: Some(Op::P0),
+            rc_abs: 4,
+            vendor_code: 8003,
+        }
+    );
+    assert_eq!(
+        Fault::from_error_message(None, "QNN error handle: 9999999").vendor_code,
+        0
+    );
+}
+
+#[test]
 fn opened_local_does_not_clobber_latest_inventory() {
     let _guard = LATEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut baseline = Catalog::default();

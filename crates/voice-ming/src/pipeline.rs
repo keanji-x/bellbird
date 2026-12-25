@@ -78,6 +78,7 @@ fn check_ming_bundle_caps(graphs: &Path, npu: &voice_hal::NpuCapability) -> Resu
 
 fn check_ming_pcm(pcm: &[f32]) -> Result<(), TtsError> {
     if pcm.iter().any(|s| !s.is_finite()) {
+        diagnostics::emit_pcm_anomaly("ming", "non_finite", observation::FaultKind::NonFinite);
         return Err(TtsError::Internal("non-finite Ming waveform".into()));
     }
     Ok(())
@@ -857,14 +858,17 @@ impl Resident {
                     Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                     Err(err) => {
                         self.lm_health.poison();
-                        let fault = observation::Fault::from_tts_error(None, &err).kind as u8;
+                        let parsed = observation::Fault::from_tts_error(None, &err);
+                        let fault = parsed.kind as u8;
                         if let Some(slot) = fallback_fault {
                             *slot = fault;
                         }
                         diagnostics::emit_kv(|| {
                             format!(
-                                "ev=fallback t_ms={} stage=ming_fallback component=decode pos={pos} fault={fault}",
+                                "ev=fallback t_ms={} stage=ming_fallback component=decode pos={pos} fault={fault} rc={} vendor={}",
                                 diagnostics::mono_ms(),
+                                parsed.rc_abs,
+                                parsed.vendor_code,
                             )
                         });
                     }
@@ -970,13 +974,16 @@ impl Resident {
                 Err(TtsError::Cancelled) => return Err(TtsError::Cancelled),
                 Err(err) => {
                     self.lm_health.poison();
-                    let fault = observation::Fault::from_tts_error(None, &err).kind as u8;
+                    let parsed = observation::Fault::from_tts_error(None, &err);
+                    let fault = parsed.kind as u8;
                     stats.fallback_triggered = true;
                     stats.fallback_fault = fault;
                     diagnostics::emit_kv(|| {
                         format!(
-                            "ev=fallback t_ms={} stage=ming_fallback component=prefill fault={fault}",
+                            "ev=fallback t_ms={} stage=ming_fallback component=prefill fault={fault} rc={} vendor={}",
                             diagnostics::mono_ms(),
+                            parsed.rc_abs,
+                            parsed.vendor_code,
                         )
                     });
                     self.mutate_scratch(state, |s| {
