@@ -450,7 +450,6 @@ class MusicTuneConfig {
     this.bpm,
     this.keyscale,
     this.durationSecs = kDefaultMusicSegmentDurationSecs,
-    this.rollingContinuation = false,
     this.renderMode = MusicRenderMode.extreme,
   });
 
@@ -471,10 +470,6 @@ class MusicTuneConfig {
   final int? bpm;
   final String? keyscale;
   final double durationSecs;
-
-  /// When enabled, carries trailing latent motifs across segments in the same
-  /// channel session (`continue_rolling` + `rolling_session_id`).
-  final bool rollingContinuation;
 
   /// Semantic render profile (`extreme`/`turbo`/`studio`).
   final MusicRenderMode renderMode;
@@ -525,7 +520,6 @@ class MusicTuneConfig {
       seed: seed,
       renderMode: renderMode,
       mode: MusicPlaybackMode.radio,
-      rollingRequested: false,
       lyrics: effectiveLyrics,
       lyricId: activeLyricId,
       durationSecsOverride: durationSecsOverride ?? effectiveDurationSecs,
@@ -547,7 +541,6 @@ class MusicTuneConfig {
     String? keyscale,
     bool clearKeyscale = false,
     double? durationSecs,
-    bool? rollingContinuation,
     MusicRenderMode? renderMode,
   }) {
     final nextPresetId = presetId ?? this.presetId;
@@ -570,7 +563,6 @@ class MusicTuneConfig {
       bpm: clearBpm ? null : (bpm ?? this.bpm),
       keyscale: clearKeyscale ? null : (keyscale ?? this.keyscale),
       durationSecs: durationSecs ?? this.durationSecs,
-      rollingContinuation: rollingContinuation ?? this.rollingContinuation,
       renderMode: renderMode ?? this.renderMode,
     );
   }
@@ -587,7 +579,6 @@ class MusicTuneConfig {
           other.bpm == bpm &&
           other.keyscale == keyscale &&
           other.durationSecs == durationSecs &&
-          other.rollingContinuation == rollingContinuation &&
           other.renderMode == renderMode;
 
   @override
@@ -600,7 +591,6 @@ class MusicTuneConfig {
     bpm,
     keyscale,
     durationSecs,
-    rollingContinuation,
     renderMode,
   );
 }

@@ -207,7 +207,6 @@ void main() {
             stationSnapshot: created,
             customCaption: created.caption,
             bpm: created.bpm,
-            rollingContinuation: false,
           ),
           startImmediately: true,
           seedOverride: 123456,

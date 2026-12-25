@@ -128,7 +128,6 @@ class MusicEndlessOrchestrator {
       wantVocal: wantVocal,
       thermalLevel: snap.thermalLevel,
       targetBpm: tune.effectiveBpm,
-      rollingContinuation: false,
       forceFreshIntent: forceFreshIntent,
       allowedPoolLyricIds: _effectivePoolLyricIds(),
       enforcePoolForVocals: !_locked,

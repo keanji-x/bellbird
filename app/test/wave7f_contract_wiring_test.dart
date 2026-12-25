@@ -697,10 +697,9 @@ void main() {
         expect(find.text('单曲演唱中'), findsOneWidget);
         expect(find.textContaining('正在准备下一段'), findsNothing);
 
-        // Even if rollingContinuation is enabled on tune while locked, lockedOneShot
-        // never displays the endless ∞ glyph on playing or paused timecodes.
+        // lockedOneShot never displays the endless ∞ glyph on playing or paused timecodes.
         await ctrl.applyTune(
-          ctrl.tune.copyWith(rollingContinuation: true),
+          ctrl.tune,
           startImmediately: false,
         );
         final segLockedRolling = bridge.musicStartCalls.last.segmentId;

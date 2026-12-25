@@ -1899,7 +1899,6 @@ void main() {
         expect(applied?.presetId, equals('lofi_piano'));
         expect(applied?.customCaption, isEmpty);
         expect(applied?.bpm, isNull);
-        expect(applied?.rollingContinuation, isFalse);
       },
     );
   });
