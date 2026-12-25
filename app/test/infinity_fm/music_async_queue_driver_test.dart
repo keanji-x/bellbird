@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:bellbird/features/infinity_fm/player/endless_radio_scheduler.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,6 +34,7 @@ void main() {
         );
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -92,6 +94,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -164,6 +167,7 @@ void main() {
         );
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -215,6 +219,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -229,6 +234,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -301,6 +307,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -340,6 +347,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -390,6 +398,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
@@ -435,6 +444,7 @@ void main() {
       final fake = FakeVoicePlatformBridge();
       final ctrl = MusicRadioController(
         bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         channelWarmupDebounce: Duration.zero,
       );
       addTearDown(ctrl.dispose);
