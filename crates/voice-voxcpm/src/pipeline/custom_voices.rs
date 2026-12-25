@@ -1019,7 +1019,8 @@ impl VoxCpm15Pipeline {
                         thermal_status: Some(&status),
                     },
                     cancel,
-                )?;
+                )
+                .map_err(|e| e.err)?;
                 let (pcm, stopped) = audio.ok_or_else(|| {
                     TtsError::Internal("voice design requires verified audio".into())
                 })?;

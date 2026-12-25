@@ -20,14 +20,14 @@ use voice_runtime::stream::{StreamItem, StreamSender, WorkerPermit};
 use voice_runtime::thermal;
 use voice_runtime::VocoderPrecision;
 
-use super::anchor::{prepare_design_anchor, ColdAnchorEnv, VoiceAnchorMode};
+use super::anchor::{prepare_design_anchor, ColdAnchorEnv, ColdAnchorError, VoiceAnchorMode};
 use super::custom_voices::{resolve_custom_voice_prompt, CustomVoiceResolveCtx};
 use super::pause_policy::{effective_pause_scale_rate, select_sentence_control_for_mode};
 use super::resident::{
     ensure_prompt_embeds_cached, recover_prepared_resident, BuiltinAnchorGate, EmbedCacheCtx,
     PreparedVox, ResidentRecoveryCtx,
 };
-use super::vocoder_worker::{run_vocoder_worker, VocMsg, VocoderWorkerCtx};
+use super::vocoder_worker::{run_vocoder_worker, VocMsg, VocoderError, VocoderWorkerCtx};
 use super::{send_item_cancellable, BuiltinAnchorCtx, VoxCpm15Pipeline};
 use crate::profile::{Stage, StageTimer};
 use crate::{VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache, VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY};
@@ -177,7 +177,7 @@ impl StreamJob {
         let _scope = self.trace.attach();
 
         let final_res: Result<(), TtsError> = 'attempt: {
-            for _attempt in 0..2 {
+            for attempt in 0..2 {
                 last_prefill_pulse = false;
                 let bind_start = Instant::now();
                 let (resident, reused) = match recover_prepared_resident(&ResidentRecoveryCtx {
@@ -240,27 +240,30 @@ impl StreamJob {
                 let emitted_any_pcm = Arc::new(AtomicBool::new(false));
                 let npu_only = self.npu_only;
                 let cancel_check = self.cancel.clone();
-                let mut try_fallback = |err: &TtsError| -> bool {
-                    if let TtsError::Internal(_) = err {
-                        if htp_offloaded && !cancel_check.is_cancelled() {
-                            // Always poison the failing HTP backend latch so subsequent requests
-                            // recover cleanly even if PCM was already emitted on this stream.
-                            resident.borrow_owner().2.poison();
-                            if !npu_only
-                                && !fallback_triggered
-                                && !emitted_any_pcm.load(Ordering::Acquire)
-                            {
-                                fallback_triggered = true;
-                                let backend_safe = diagnostics::sanitize_label(&last_backend_label);
-                                let fault = observation::Fault::from_tts_error(None, err).kind as u8;
-                                fallback_fault = fault;
-                                diagnostics::emit_kv(|| {
-                                    format!(
-                                        "ev=fallback t_ms={} stage=vox_fallback backend={backend_safe} fault={fault} action=retry_cpu_only",
-                                        diagnostics::mono_ms(),
-                                    )
-                                });
-                                return true;
+                let mut try_fallback = |err: &TtsError, is_npu_fault: bool| -> bool {
+                    if is_npu_fault {
+                        if let TtsError::Internal(_) = err {
+                            if htp_offloaded && !cancel_check.is_cancelled() {
+                                // Poison the failing HTP latch so subsequent requests recover
+                                // cleanly even if PCM was already emitted on this stream.
+                                resident.borrow_owner().2.poison();
+                                let fault = observation::Fault::from_tts_error(None, err);
+                                if !npu_only
+                                    && attempt == 0
+                                    && !fallback_triggered
+                                    && !emitted_any_pcm.load(Ordering::Acquire)
+                                {
+                                    fallback_triggered = true;
+                                    let backend_safe = diagnostics::sanitize_label(&last_backend_label);
+                                    fallback_fault = fault.kind as u8;
+                                    diagnostics::emit_kv(|| {
+                                        format!(
+                                            "ev=fallback t_ms={} stage=vox_fallback backend={backend_safe} fault={fallback_fault} action=retry_cpu_only",
+                                            diagnostics::mono_ms(),
+                                        )
+                                    });
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -275,8 +278,13 @@ impl StreamJob {
                     (anchor, anchor_start, setup_ms),
                 ) {
                     Ok(pair) => pair,
-                    Err(e) => {
-                        if try_fallback(&e) {
+                    Err(ColdAnchorError { err: e, is_npu_fault }) => {
+                        if is_npu_fault {
+                            self.trace.update(|s| {
+                                s.record_fault(observation::Fault::from_tts_error(None, &e));
+                            });
+                        }
+                        if try_fallback(&e, is_npu_fault) {
                             drop(resident);
                             self.initial_prompt = initial_prompt_backup.clone();
                             self.reset_trace_for_retry();
@@ -335,19 +343,36 @@ impl StreamJob {
                     ar_done_flag.store(true, Ordering::Release);
                     drop(patch_tx);
 
-                    let voc_res = voc_handle
-                        .join()
-                        .unwrap_or_else(|_| Err(TtsError::Internal("AudioVAE thread panicked".into())));
+                    let voc_res = voc_handle.join().unwrap_or_else(|_| {
+                        Err(VocoderError::Worker(TtsError::Internal(
+                            "AudioVAE thread panicked".into(),
+                        )))
+                    });
                     match (ar_res, voc_res) {
-                        (Err(TtsError::Cancelled), Err(err)) => Err(err),
-                        (ar, voc) => ar.and(voc),
+                        (Err(TtsError::Cancelled), Err(VocoderError::InvalidOutput(msg))) => {
+                            Err((TtsError::Internal(msg.into()), true))
+                        }
+                        (Err(TtsError::Cancelled), Err(VocoderError::Worker(err))) => {
+                            Err((err, false))
+                        }
+                        (Err(err), _) => Err((err, true)),
+                        (Ok(()), Err(VocoderError::InvalidOutput(msg))) => {
+                            Err((TtsError::Internal(msg.into()), true))
+                        }
+                        (Ok(()), Err(VocoderError::Worker(err))) => Err((err, false)),
+                        (Ok(()), Ok(())) => Ok(()),
                     }
                 });
 
                 match res {
                     Ok(()) => break 'attempt Ok(()),
-                    Err(e) => {
-                        if try_fallback(&e) {
+                    Err((e, is_npu_fault)) => {
+                        if is_npu_fault {
+                            self.trace.update(|s| {
+                                s.record_fault(observation::Fault::from_tts_error(None, &e));
+                            });
+                        }
+                        if try_fallback(&e, is_npu_fault) {
                             drop(resident);
                             self.initial_prompt = initial_prompt_backup.clone();
                             self.reset_trace_for_retry();
@@ -406,7 +431,6 @@ impl StreamJob {
             s.tail_peak = 0.0;
             s.latent_bad = 0;
             s.anchor_failed = false;
-            s.fault = Default::default();
             s.first_patch_ms = None;
             s.first_emit_ms = None;
             s.metrics = Default::default();
@@ -491,7 +515,7 @@ impl StreamJob {
         ar_pool: &ClusterThreadPool,
         htp_offloaded: bool,
         anchor_timing: (observation::Guard, Instant, f64),
-    ) -> Result<PromptAndAudit, TtsError> {
+    ) -> Result<PromptAndAudit, ColdAnchorError> {
         let (anchor, anchor_start, setup_ms) = anchor_timing;
         let is_styled_voice_design = self.anchor_mode == VoiceAnchorMode::VoiceDesignPreview
             && !self.is_custom_voice
@@ -500,25 +524,30 @@ impl StreamJob {
 
         if active_prompt.is_none() && self.is_custom_voice {
             let anchor_perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
-            active_prompt = Some(resolve_custom_voice_prompt(
-                &self.voice_id,
-                &CustomVoiceResolveCtx {
-                    cache_dir: &self.cache_dir,
-                    container,
-                    has_audio_encoder: self.has_audio_encoder,
-                    eng,
-                    ar_pool,
-                    shared: &self.shared,
-                    voices_dir: &self.voices_dir,
-                    custom_digests: &self.custom_digests,
-                    encode_gate: &self.encode_gate,
-                    perf_hint: anchor_perf_hint,
-                },
-                &self.cancel,
-            )?);
+            active_prompt = Some(
+                resolve_custom_voice_prompt(
+                    &self.voice_id,
+                    &CustomVoiceResolveCtx {
+                        cache_dir: &self.cache_dir,
+                        container,
+                        has_audio_encoder: self.has_audio_encoder,
+                        eng,
+                        ar_pool,
+                        shared: &self.shared,
+                        voices_dir: &self.voices_dir,
+                        custom_digests: &self.custom_digests,
+                        encode_gate: &self.encode_gate,
+                        perf_hint: anchor_perf_hint,
+                    },
+                    &self.cancel,
+                )
+                .map_err(ColdAnchorError::npu)?,
+            );
         } else if active_prompt.is_none() {
             let Some(ref b_voice) = self.builtin_voice_info else {
-                return Err(TtsError::UnknownVoice(self.voice_id.clone()));
+                return Err(ColdAnchorError::non_npu(TtsError::UnknownVoice(
+                    self.voice_id.clone(),
+                )));
             };
             let anchor_perf_hint = self.perf_hint_for(htp_offloaded, self.thermal_level());
             // The anchor has its own AR loop. Never attribute its EOS, tensors,
@@ -558,12 +587,14 @@ impl StreamJob {
                 s.anchor_ms = anchor_start.elapsed().as_secs_f64() * 1000.;
                 s.anchor_failed = result.is_err();
                 if let Err(ref err) = result {
-                    let cold_fault = cold.update(|a| a.fault);
-                    s.record_fault(if cold_fault.kind != observation::FaultKind::None {
-                        cold_fault
-                    } else {
-                        observation::Fault::from_tts_error(None, err)
-                    });
+                    if err.is_npu_fault {
+                        let cold_fault = cold.update(|a| a.fault);
+                        s.record_fault(if cold_fault.kind != observation::FaultKind::None {
+                            cold_fault
+                        } else {
+                            observation::Fault::from_tts_error(None, &err.err)
+                        });
+                    }
                 }
                 s.setup_ms = Some(setup_ms);
                 s.kind = if is_styled_voice_design {
@@ -598,7 +629,9 @@ impl StreamJob {
                 Some(AnchorOrigin::Bundled | AnchorOrigin::ColdGen)
             )
         {
-            return Err(TtsError::InvalidModel("public anchor unavailable".into()));
+            return Err(ColdAnchorError::non_npu(TtsError::InvalidModel(
+                "public anchor unavailable".into(),
+            )));
         }
         let audit = if self.checking {
             active_prompt
@@ -617,8 +650,11 @@ impl StreamJob {
         eng: &VoxCpm15Engine<'_>,
         ar_pool: &ClusterThreadPool,
         anchor_perf_hint: PerfHint,
-    ) -> Result<(u64, VoxCpmVoicePrompt), TtsError> {
-        let _anchor_guard = self.builtin_anchor_lock.lock_cancellable(&self.cancel)?;
+    ) -> Result<(u64, VoxCpmVoicePrompt), ColdAnchorError> {
+        let _anchor_guard = self
+            .builtin_anchor_lock
+            .lock_cancellable(&self.cancel)
+            .map_err(ColdAnchorError::non_npu)?;
         if let Some(existing) = self.shared.get_prompt_snapshot(&self.prompt_key) {
             return Ok(existing);
         }
@@ -643,7 +679,7 @@ impl StreamJob {
         self.shared
             .publish_anchor(&self.prompt_key, prompt, audio)
             .map(|(version, prompt, _)| (version, prompt))
-            .ok_or_else(|| TtsError::InvalidArgument("invalid design key".into()))
+            .ok_or_else(|| ColdAnchorError::non_npu(TtsError::InvalidArgument("invalid design key".into())))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,7 +1,7 @@
 use super::anchor::{
-    canonical_anchor_text, select_cold_anchor_candidate_with, ColdAnchorPolicy,
-    ColdAnchorSelection, CANONICAL_BUILTIN_ANCHOR_TEXT, COLD_ANCHOR_SEED_OFFSETS,
-    MIN_BUILTIN_ANCHOR_PATCHES,
+    canonical_anchor_text, select_cold_anchor_candidate_attributed,
+    select_cold_anchor_candidate_with, ColdAnchorPolicy, ColdAnchorSelection,
+    CANONICAL_BUILTIN_ANCHOR_TEXT, COLD_ANCHOR_SEED_OFFSETS, MIN_BUILTIN_ANCHOR_PATCHES,
 };
 use super::batch::{
     plan_batch_segments, wait_for_batch_start, BatchChannelStream, BatchStreamItem,
@@ -611,6 +611,28 @@ fn cold_anchor_policy_retries_decode_and_encoder_rejection_and_rejects_unhealthy
     .expect("FailOpen keeps fallback patches on decode error");
     assert!(fail_open.pcm.is_none());
     assert!(!fail_open.encoder_normalized);
+
+    // 6. Fault attribution: decoder errors or silent/unhealthy PCM under valid non-zero NPU
+    //    latents MUST NOT be attributed to NPU; only AR/latent failures blame NPU.
+    let req_no_enc = ColdAnchorSelection {
+        pd,
+        base_seed: 42,
+        policy: ColdAnchorPolicy::RequireHealthy,
+        use_encoder: false,
+    };
+    let ok_p = || Ok((valid_patches(), MIN_BUILTIN_ANCHOR_PATCHES, true));
+    let zero_p = || Ok((vec![vec![0.0; pd]; MIN_BUILTIN_ANCHOR_PATCHES], MIN_BUILTIN_ANCHOR_PATCHES, true));
+    let nan_p = || Ok((vec![vec![f32::NAN; pd]; MIN_BUILTIN_ANCHOR_PATCHES], MIN_BUILTIN_ANCHOR_PATCHES, true));
+    type GenRes = Result<(Vec<Vec<f32>>, usize, bool), TtsError>;
+    let attr = |g: &dyn Fn() -> GenRes, d: &dyn Fn() -> Result<Vec<f32>, TtsError>| {
+        select_cold_anchor_candidate_attributed(&req_no_enc, &cancel, |_| g(), |_| d(), |_| Ok(None))
+            .err().expect("expected cold anchor error").is_npu_fault
+    };
+    assert!(!attr(&ok_p, &|| Err(TtsError::Internal("AudioVAE decode failed".into()))));
+    assert!(!attr(&ok_p, &|| Ok(vec![0.0; 24_000])));
+    assert!(attr(&zero_p, &|| Ok(vec![0.0; 24_000])));
+    assert!(attr(&|| Err(TtsError::Internal("HTP AR fault".into())), &|| Ok(healthy_wave.clone())));
+    assert!(attr(&nan_p, &|| Ok(healthy_wave.clone())));
 }
 
 #[test]

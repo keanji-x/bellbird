@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use voice_hal::plugin_abi::AccelPluginLibrary;
+use voice_hal::plugin_abi::{is_dangling_ctx_error, AccelPluginLibrary};
 use voice_hal::DeviceProfile;
 use voice_runtime::accel::{
     bundle_has_graph_file, read_bundle_manifest_catalog, select_execution_profile,
@@ -144,6 +144,18 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         ) {
             Ok(lib) => Arc::new(lib),
             Err(err) => {
+                if is_dangling_ctx_error(&err) {
+                    diagnostics::log(|| {
+                        format!(
+                            "[voice-hetero] candidate plugin `{backend_id}` reported dangling context ({err}); failing closed"
+                        )
+                    });
+                    return VoxCpmHtpBundle {
+                        catalog,
+                        dangling_ctx: true,
+                        ..Default::default()
+                    };
+                }
                 diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate plugin `{backend_id}` probe failed ({err}); trying next"
@@ -253,6 +265,18 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
                 break;
             }
             Err(err) => {
+                if is_dangling_ctx_error(&err.to_string()) {
+                    diagnostics::log(|| {
+                        format!(
+                            "[voice-hetero] candidate `{backend_id}` reported dangling context on `{locdit_b1_id}` ({err}); failing closed"
+                        )
+                    });
+                    return VoxCpmHtpBundle {
+                        catalog,
+                        dangling_ctx: true,
+                        ..Default::default()
+                    };
+                }
                 diagnostics::log(|| {
                     format!(
                         "[voice-hetero] candidate `{backend_id}` failed to open required `{locdit_b1_id}` ({err}); trying next"
@@ -280,11 +304,23 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
     let health = Arc::clone(loc_dit_b1_sg.health());
     let lib = backend.library();
     let catalog = std::cell::RefCell::new(catalog);
+    let dangling_ctx = std::cell::Cell::new(false);
     let open = |subgraph_id: &str| {
+        if dangling_ctx.get() {
+            return Err(voice_contract::TtsError::InvalidModel(format!(
+                "{} shared EP context group is dangling; aborting optional opens",
+                voice_hal::plugin_abi::DANGLING_CTX_PREFIX
+            )));
+        }
         let op = Op::find_in(subgraph_id, VOXCPM2_OBSERVATION_OPS);
         let _phase = op.map(|op| enter(op.phase()));
         let result =
             backend.open_plugin_subgraph(subgraph_id, &backend_cache_dir, model_fp, init_perf);
+        if let Err(ref err) = result {
+            if is_dangling_ctx_error(&err.to_string()) {
+                dangling_ctx.set(true);
+            }
+        }
         if let Some(op) = op {
             let mut cat = catalog.borrow_mut();
             if publish_progress {
@@ -296,7 +332,7 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         result
     };
     let open_optional = |enabled: bool, subgraph_id: &str, fallback_note: &str| {
-        if !enabled {
+        if !enabled || dangling_ctx.get() {
             return None;
         }
         match open(subgraph_id) {
@@ -495,8 +531,18 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         }
     };
 
+    if dangling_ctx.get() {
+        drop((loc_dit_b1, loc_dit_b4, loc_enc_b1, loc_enc_b4, lm_backbone));
+        return VoxCpmHtpBundle {
+            catalog: catalog.into_inner(),
+            dangling_ctx: true,
+            ..Default::default()
+        };
+    }
+
     VoxCpmHtpBundle {
         catalog: catalog.into_inner(),
+        dangling_ctx: false,
         profile: ep,
         loc_dit_b1: Some(loc_dit_b1),
         loc_dit_b4,

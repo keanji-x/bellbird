@@ -293,6 +293,7 @@ int32_t init_kv_executor(
             VOICE_QNN_LOGW("%s: QnnHtpShared LM buffer allocation failed; falling back to CPU buffers",
                            sg.c_str());
             alloc_m1_bufs(nullptr);
+            release_htp_shared(kv->shared_mem_info, kv->shared_alloc);
         }
     } else {
         alloc_m1_bufs(nullptr);
@@ -396,6 +397,7 @@ int32_t init_kv_executor(
                         VOICE_QNN_LOGW("%s: QnnHtpShared B4 buffer allocation failed; falling back to CPU buffers for B4",
                                        sg.c_str());
                         alloc_b4_bufs(nullptr);
+                        release_htp_shared(b->shared_mem_info, b->shared_alloc);
                     }
                 } else {
                     alloc_b4_bufs(nullptr);
@@ -643,6 +645,7 @@ int32_t run_kv_batch(
     const size_t b4_kv_out_elems = 4u * KV * D;
     if (!voice_qnn::validate_kv_outputs_finite(
             b.lm_x_out_buf.data(), 4u * H, b.lm_k_out_bufs, b.lm_v_out_bufs, b4_kv_out_elems)) {
+        b.positions.fill(0);
         return set_handle_error_cstr(h, VOICE_ACCEL_ERR_RUNTIME, "LM B4 non-finite output (x_out/k_out/v_out)");
     }
     for (size_t i = 0; i < 4; ++i) {

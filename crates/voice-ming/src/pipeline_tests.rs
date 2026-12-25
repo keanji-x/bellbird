@@ -1100,3 +1100,11 @@ fn ming_supported_languages_are_all_registered_and_exclude_thai() {
         );
     }
 }
+
+#[test]
+fn ming_validates_pcm_before_delivery_without_rejecting_short_pauses() {
+    assert!(check_ming_pcm(&[0.0, 0.0, 0.0]).is_ok());
+    for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(check_ming_pcm(&[0.01, s]).is_err());
+    }
+}

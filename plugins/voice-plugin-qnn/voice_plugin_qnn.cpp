@@ -7,6 +7,7 @@
 #include "src/plugin_internal.h"
 
 #include <atomic>
+#include <cstdarg>
 #include <unordered_map>
 
 namespace voice_qnn_plugin {
@@ -386,6 +387,13 @@ void set_global_error_cstr(const char* msg) noexcept {
     std::snprintf(g_last_error, kLastErrorCap, "%s", msg ? msg : "");
 }
 
+void set_global_error_fmt(const char* fmt, ...) noexcept {
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(g_last_error, kLastErrorCap, fmt, args);
+    va_end(args);
+}
+
 void set_global_error(const std::string& msg) noexcept {
     set_global_error_cstr(msg.c_str());
 }
@@ -605,24 +613,16 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             sg,
             std::getenv("VOICE_QNN_DISABLE_SHMEM"),
             std::getenv("VOICE_QNN_STATELESS_SHMEM"));
-        static std::atomic<bool> g_rpc_latency_unsupported{false};
+        // Per-open scope for rpc_control_latency fallback; default remains 100 us.
+        bool rpc_unsupported = false;
         const uint32_t configured_rpc_lat =
             voice_qnn::parse_rpc_control_latency_us(std::getenv("VOICE_QNN_RPC_LATENCY"), 100u);
-        uint32_t active_rpc_lat =
-            g_rpc_latency_unsupported.load(std::memory_order_acquire) ? 0u : configured_rpc_lat;
+        uint32_t active_rpc_lat = configured_rpc_lat;
         auto open_ort_session = [&](const char* path,
                                     bool share_ctx,
                                     bool stop_share,
-                                    bool use_htp_shared) -> std::unique_ptr<Ort::Session> {
-            bool rpc_unsupported = g_rpc_latency_unsupported.load(std::memory_order_acquire);
-            struct PublishLatch {
-                const bool* flag;
-                ~PublishLatch() noexcept {
-                    if (*flag) {
-                        g_rpc_latency_unsupported.store(true, std::memory_order_release);
-                    }
-                }
-            } publish_latch{&rpc_unsupported};
+                                    bool use_htp_shared,
+                                    bool* entered_create) -> std::unique_ptr<Ort::Session> {
             return voice_qnn::open_session_with_rpc_latency_fallback(
                 configured_rpc_lat,
                 share_ctx,
@@ -639,7 +639,8 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                 [&](const char* msg) {
                     VOICE_QNN_LOGW("%s: %s (rpc_lat=%u)",
                                    sg.c_str(), msg, static_cast<unsigned>(configured_rpc_lat));
-                });
+                },
+                entered_create);
         };
         std::unique_ptr<Ort::Session> pending_b4_session;
         {
@@ -661,6 +662,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             }
 
             voice_qnn::SharedSessionGroup<std::unique_ptr<Ort::Session>> group{};
+            bool primary_entered_reg = false;
             const bool group_ok = voice_qnn::try_open_shared_session_group_fail_closed(
                 has_pf16,
                 has_shared_third,
@@ -675,17 +677,27 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     } else if (role == voice_qnn::SharedSessionRole::Batch4) {
                         path = third_path.c_str();
                     }
-                    return open_ort_session(path, share_ctx, stop_share, use_htp_shared);
+                    bool entered = false;
+                    struct SyncPrimary {
+                        voice_qnn::SharedSessionRole role;
+                        const bool* entered;
+                        bool* dst;
+                        ~SyncPrimary() noexcept {
+                            if (role == voice_qnn::SharedSessionRole::Primary && *entered) *dst = true;
+                        }
+                    } sync{role, &entered, &primary_entered_reg};
+                    return open_ort_session(path, share_ctx, stop_share, use_htp_shared, &entered);
                 },
                 [&](const char* msg) {
                     VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
                 },
                 &group,
-                allow_htp_shared);
+                allow_htp_shared,
+                &primary_entered_reg);
             if (!group_ok) {
-                set_global_error(
-                    "voice_accel_open_v3(" + sg +
-                    "): shared EP context group is dangling or failed to close cleanly; failing closed");
+                set_global_error_fmt(
+                    "[E_DANGLING_CTX] voice_accel_open_v3(%s): shared EP context group is dangling or failed to close cleanly; failing closed",
+                    sg.c_str());
                 return VOICE_ACCEL_ERR_RUNTIME;
             }
             h->session = std::move(group.m1);
@@ -702,13 +714,15 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             if (has_aux && paths.aux_is_append) {
                 const size_t n_app = paths.append_paths.size();
                 if (n_app == 0u || n_app > 3u) {
-                    set_global_error("voice_accel_open_v3(" + sg + "): unsupported append sibling count=" +
-                                     std::to_string(n_app));
+                    set_global_error_fmt(
+                        "voice_accel_open_v3(%s): unsupported append sibling count=%zu",
+                        sg.c_str(), n_app);
                     return VOICE_ACCEL_ERR_INVALID;
                 }
                 const bool app_has_pf = (n_app >= 2u);
                 const bool app_has_b4 = (n_app >= 3u);
                 voice_qnn::SharedSessionGroup<std::unique_ptr<Ort::Session>> app_group{};
+                bool app_primary_entered = false;
                 try {
                     const bool app_ok = voice_qnn::try_open_shared_session_group_fail_closed(
                         app_has_pf,
@@ -721,22 +735,41 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                             size_t idx = 0u;
                             if (role == voice_qnn::SharedSessionRole::Prefill) idx = 1u;
                             else if (role == voice_qnn::SharedSessionRole::Batch4) idx = 2u;
+                            bool entered = false;
+                            struct SyncPrimary {
+                                voice_qnn::SharedSessionRole role;
+                                const bool* entered;
+                                bool* dst;
+                                ~SyncPrimary() noexcept {
+                                    if (role == voice_qnn::SharedSessionRole::Primary && *entered) *dst = true;
+                                }
+                            } sync{role, &entered, &app_primary_entered};
                             return open_ort_session(
                                 paths.append_paths[idx].c_str(),
                                 share_ctx,
                                 stop_share,
-                                use_htp_shared);
+                                use_htp_shared,
+                                &entered);
                         },
                         [&](const char* msg) {
                             VOICE_QNN_LOGW("%s: %s", sg.c_str(), msg);
                         },
                         &app_group,
-                        voice_qnn::kv_pair_append_uses_htp_shared());
-                    if (!app_ok || app_group.m1 == nullptr ||
+                        voice_qnn::kv_pair_append_uses_htp_shared(),
+                        &app_primary_entered);
+                    if (!app_ok) {
+                        set_global_error_fmt(
+                            "[E_DANGLING_CTX] voice_accel_open_v3(%s): append shared EP context group is dangling; failing closed",
+                            sg.c_str());
+                        return VOICE_ACCEL_ERR_RUNTIME;
+                    }
+                    if (app_group.m1 == nullptr ||
                         (app_has_pf && app_group.pf16 == nullptr) ||
                         (app_has_b4 && app_group.b4 == nullptr)) {
                         VOICE_QNN_LOGW("%s: mandatory append session group failed", sg.c_str());
-                        set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session group failed");
+                        set_global_error_fmt(
+                            "voice_accel_open_v3(%s): mandatory append session group failed",
+                            sg.c_str());
                         return VOICE_ACCEL_ERR_RUNTIME;
                     }
                     append_htp_shared_enabled = app_group.htp_shared_enabled;
@@ -744,9 +777,15 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
                     h->append_sessions.push_back(std::move(app_group.m1));
                     if (app_has_pf) h->append_sessions.push_back(std::move(app_group.pf16));
                     if (app_has_b4) h->append_sessions.push_back(std::move(app_group.b4));
+                } catch (const std::exception& e) {
+                    VOICE_QNN_LOGW("%s: mandatory append session group failed: %s", sg.c_str(), e.what());
+                    set_global_error_cstr(e.what());
+                    return VOICE_ACCEL_ERR_RUNTIME;
                 } catch (...) {
                     VOICE_QNN_LOGW("%s: mandatory append session group failed", sg.c_str());
-                    set_global_error("voice_accel_open_v3(" + sg + "): mandatory append session group failed");
+                    set_global_error_fmt(
+                        "voice_accel_open_v3(%s): mandatory append session group failed",
+                        sg.c_str());
                     return VOICE_ACCEL_ERR_RUNTIME;
                 }
             }
@@ -812,7 +851,7 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
         std::array<const char*, 3> role_shared{"off", "off", "off"};
         if (auto* kv = std::get_if<std::unique_ptr<KvState>>(&h->state); kv && *kv) {
             const char* p_tag = (*kv)->uses_shared ? "ok" : disabled_or_fallback;
-            role_shared = {p_tag, p_tag, p_tag};
+            role_shared = {p_tag, h->lm_pf16_session ? p_tag : "off", "off"};
             if ((*kv)->b4 != nullptr) {
                 const char* b_tag = (*kv)->b4->uses_shared ? "ok" : disabled_or_fallback;
                 role_shared[2] = b_tag;
@@ -822,18 +861,12 @@ VOICE_PLUGIN_EXPORT int32_t voice_accel_open_v3(
             }
         } else if (auto* st = std::get_if<std::unique_ptr<StatelessState>>(&h->state); st && *st) {
             const char* p_tag = (*st)->uses_shared ? "ok" : disabled_or_fallback;
-            const char* a_tag = "off";
-            if (!(*st)->alts.empty()) {
-                bool any_ok = false;
-                bool any_fallback = false;
-                for (const auto& alt : (*st)->alts) {
-                    if (alt == nullptr) continue;
-                    if (alt->uses_shared) any_ok = true;
-                    else if (allow_htp_shared) any_fallback = true;
-                }
-                a_tag = any_fallback ? "fallback" : (any_ok ? "ok" : "off");
+            role_shared = {p_tag, "off", "off"};
+            for (const auto& alt : (*st)->alts) {
+                if (alt == nullptr) continue;
+                const size_t idx = (alt->session == h->lm_pf16_session.get()) ? 1u : 2u;
+                role_shared[idx] = alt->uses_shared ? "ok" : disabled_or_fallback;
             }
-            role_shared = {p_tag, "off", a_tag};
             htp_shared_tag = p_tag;
         } else if (auto* rec = std::get_if<std::unique_ptr<RecurrentState>>(&h->state); rec && *rec) {
             const char* p_tag = ((*rec)->shared_alloc != nullptr) ? "ok" : disabled_or_fallback;
@@ -961,12 +994,16 @@ VOICE_PLUGIN_EXPORT void voice_accel_close_v3(void* handle) {
 
 VOICE_PLUGIN_EXPORT const char* voice_accel_last_error_v3(void* handle) {
     if (handle != nullptr) {
-        auto* h = static_cast<QnnPluginHandle*>(handle);
-        thread_local char tls_last_error[kLastErrorCap] = "";
-        std::lock_guard<std::mutex> err_lock(h->err_mu);
-        std::memcpy(tls_last_error, h->last_error, sizeof(tls_last_error));
-        tls_last_error[kLastErrorCap - 1u] = '\0';
-        return tls_last_error;
+        try {
+            auto* h = static_cast<QnnPluginHandle*>(handle);
+            thread_local char tls_last_error[kLastErrorCap] = "";
+            std::lock_guard<std::mutex> err_lock(h->err_mu);
+            std::memcpy(tls_last_error, h->last_error, sizeof(tls_last_error));
+            tls_last_error[kLastErrorCap - 1u] = '\0';
+            return tls_last_error;
+        } catch (...) {
+            return g_last_error;
+        }
     }
     return g_last_error;
 }

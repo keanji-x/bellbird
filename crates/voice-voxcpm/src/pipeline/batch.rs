@@ -15,6 +15,7 @@ use super::resident::{ensure_prompt_embeds_cached, EmbedCacheCtx};
 use super::stream_driver::{
     htp_vocoder_threads_override, parse_bool_env, select_htp_vocoder_cores, select_stream_perf_hint,
 };
+use super::vocoder_worker::{SilenceWatchdog, VocoderError};
 use super::super::{
     scheduler, BatchGenRequest, BatchPatchEvent, BatchThermalOpts, VoxCpmGenerateConfig,
     VoxCpmVoicePrompt, VOCODER_JOB_QUEUE_CAPACITY,
@@ -280,7 +281,7 @@ impl VoxCpm15Pipeline {
                             Err(e) => {
                                 let _ = send_batch_cancellable(
                                     &tx,
-                                    BatchStreamItem::Error(e),
+                                    BatchStreamItem::Error(e.err),
                                     &cancel_worker,
                                 );
                                 return;
@@ -316,6 +317,8 @@ impl VoxCpm15Pipeline {
                 let failed = Arc::new(AtomicBool::new(false));
                 let failed_voc = Arc::clone(&failed);
 
+                let output_health = Arc::clone(&resident.borrow_owner().2);
+                let accelerated = eng.execution_profile().uses_accel();
                 let res = std::thread::scope(|s| {
                     let tx_voc = tx.clone();
                     let cancel_voc = cancel_worker.clone();
@@ -337,6 +340,21 @@ impl VoxCpm15Pipeline {
                         let use_rate = (speech_rate - 1.0).abs() >= 1e-3;
                         let mut batch_buf: Vec<f32> = Vec::new();
                         let mut emitted_any = false;
+                        let mut watchdog = SilenceWatchdog::default();
+                        let map_voc_err = |err: VocoderError| -> TtsError {
+                            if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                                return TtsError::Cancelled;
+                            }
+                            match err {
+                                VocoderError::InvalidOutput(detail) => {
+                                    if accelerated {
+                                        output_health.poison();
+                                    }
+                                    TtsError::Internal(detail.into())
+                                }
+                                VocoderError::Worker(e) => e,
+                            }
+                        };
 
                         let emit_bytes = |sentence_idx: usize,
                                           samples: &[f32],
@@ -418,6 +436,9 @@ impl VoxCpm15Pipeline {
                                     )?;
                                 }
                                 BatchPatchEvent::SentenceEnd { sentence_idx } => {
+                                    watchdog
+                                        .finish_sentence(accelerated)
+                                        .map_err(map_voc_err)?;
                                     flush_segment(
                                         sentence_idx,
                                         true,
@@ -454,12 +475,23 @@ impl VoxCpm15Pipeline {
                                         }
                                     }
 
+                                    if accelerated {
+                                        watchdog
+                                            .observe_latent(&batch_buf)
+                                            .map_err(|m| map_voc_err(VocoderError::InvalidOutput(m)))?;
+                                    }
                                     let pcm_native = decoder.decode(
                                         &batch_buf,
                                         batched_patches * p_frames,
                                         &voc_pool,
                                         &cancel_voc,
                                     )?;
+                                    if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                                        return Err(TtsError::Cancelled);
+                                    }
+                                    watchdog
+                                        .validate_pcm(batched_patches, &pcm_native, accelerated)
+                                        .map_err(map_voc_err)?;
                                     let pcm = resampler.convert(&pcm_native, false);
                                     let trimmed = trimmer.push(&pcm);
                                     let scaled = if use_rate {
@@ -473,6 +505,9 @@ impl VoxCpm15Pipeline {
                                     emitted_any = true;
                                 }
                             }
+                        }
+                        if cancel_voc.is_cancelled() || failed_voc.load(Ordering::Acquire) {
+                            return Err(TtsError::Cancelled);
                         }
                         Ok(())
                     });

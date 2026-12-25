@@ -434,6 +434,7 @@ pub trait LmBackboneAccel: Send + Sync {
 #[derive(Default)]
 pub struct VoxCpmHtpBundle {
     pub(crate) catalog: Catalog,
+    pub(crate) dangling_ctx: bool,
     pub profile: ExecutionProfile,
     pub loc_dit_b1: Option<Arc<dyn PatchDiffusionSolver>>,
     pub loc_dit_b4: Option<Arc<dyn PatchDiffusionSolver>>,
@@ -444,6 +445,25 @@ pub struct VoxCpmHtpBundle {
 }
 
 impl VoxCpmHtpBundle {
+    pub(crate) fn require_full_npu(&self) -> Result<(), TtsError> {
+        if self.dangling_ctx {
+            return Err(TtsError::InvalidModel(format!(
+                "{} shared EP context group is dangling; restart the engine process",
+                voice_hal::plugin_abi::DANGLING_CTX_PREFIX
+            )));
+        }
+        if self.profile.offloads_lm()
+            && self.lm_backbone.is_some()
+            && self.loc_enc_b1.is_some()
+            && self.loc_dit_b1.is_some()
+        {
+            return Ok(());
+        }
+        Err(TtsError::InvalidModel(
+            "NPU-only slim VoxCPM2 bundle requires Full-NPU acceleration (CPU fallback weights omitted)".into(),
+        ))
+    }
+
     pub fn cpu_only() -> Self {
         Self::default()
     }
