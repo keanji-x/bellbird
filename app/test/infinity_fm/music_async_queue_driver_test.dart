@@ -2041,6 +2041,23 @@ void main() {
         scheduler.evaluateRunway(ctx: ctx, catalog: existingCatalog, runway: warmRunway).shouldBuildInterlude,
         isFalse,
       );
+      final highRunwayNoLocal = EndlessRadioScheduler.computeRunway(
+        catalog: existingCatalog,
+        presetId: 'lofi_piano',
+        remainingCurrentMs: 130000,
+        queuedLocalDurationMs: 0,
+        thermalLevel: 'normal',
+      );
+      expect(
+        scheduler
+            .evaluateRunway(
+              ctx: ctx,
+              catalog: existingCatalog,
+              runway: highRunwayNoLocal,
+            )
+            .shouldBuildInterlude,
+        isFalse,
+      );
 
       final coldRunway = EndlessRadioScheduler.computeRunway(
         catalog: const [],
@@ -2060,6 +2077,203 @@ void main() {
       );
       expect(coldDecision.shouldSleepNpu, isFalse);
       expect(coldDecision.shouldBuildInterlude, isTrue);
+    });
+
+    test('L1 R3 P1 #1: default 58.24s cached tracks do not trap subsequent turns in sleepCool forever-replay', () async {
+      final fake = FakeVoicePlatformBridge();
+      var rollCount = 0;
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        // Turn 1 picks local replay (0.99); subsequent turns roll fresh (0.10 < 0.20).
+        scheduler: EndlessRadioScheduler(
+          nextRandom01: () => (rollCount++) == 0 ? 0.99 : 0.10,
+        ),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [
+          _cachedTrack('trk_1', seed: 1, durationMs: 58240),
+          _cachedTrack('trk_2', seed: 2, durationMs: 58240),
+        ],
+      );
+      await ctrl.loadSessionHistory();
+      await ctrl.playCachedTrack('trk_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls, isEmpty);
+
+      // Same-turn ticks on 58.24s track stay quiet.
+      for (var i = 1; i <= 10; i++) {
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            segmentId: 'trk_1',
+            positionMs: 1500 + i * 120,
+            durationMs: 58240,
+            seekableMs: 58240,
+            activeTrackSource: 'cached',
+            stagedReplayReady: true,
+            stagedReplayState: 'ready',
+            stagedReplaySource: 'cached',
+            stagedReplayTrackId: 'trk_2',
+            stagedReplayGen: 1,
+            thermalLevel: 'moderate',
+            playbackInstanceId: 1,
+            eventSeq: i,
+          ),
+        );
+      }
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls, isEmpty);
+
+      // Next turn hands off to trk_2 (58.24s, remaining=56.74s): MUST NOT be trapped by sleepCool.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: 'trk_2',
+          positionMs: 1500,
+          durationMs: 58240,
+          seekableMs: 58240,
+          activeTrackSource: 'cached',
+          stagedReplayState: 'idle',
+          stagedReplayHandoff: true,
+          thermalLevel: 'moderate',
+          playbackInstanceId: 2,
+          eventSeq: 11,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
+    });
+
+    test('L1 R3 P1 #2: revoking sole ready staged vocal track immediately reschedules fresh production', () async {
+      final fake = FakeVoicePlatformBridge();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      final draft = (await ctrl.saveLyricDraft(
+        title: 'Sole Staged Vocal',
+        rawLyrics: '[Verse]\n夜风吹过街角灯光',
+      ))!;
+      expect(await ctrl.setLyricInRadioPool(draft.id, true), isTrue);
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [_cachedTrack('inst_1', seed: 10, durationMs: 58240)],
+      );
+      await ctrl.loadSessionHistory();
+
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      final job1 = fake.musicRenderToCacheCalls.single;
+      expect(job1.lyricId, draft.id);
+
+      // Vocal job1 completes and stages as the sole ready staged track while inst_1 plays.
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [
+          _cachedTrack('inst_1', seed: 10, durationMs: 58240),
+          MusicCachedTrack(
+            id: job1.segmentId,
+            title: 'Sole Staged Vocal',
+            presetId: job1.presetId,
+            seed: job1.seed,
+            bpm: 84,
+            caption: 'warm piano',
+            lyricId: draft.id,
+            isVocal: true,
+            durationMs: 48640,
+            sizeBytes: 9 * 1024 * 1024,
+            createdAtMs: 2000,
+          ),
+        ],
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: job1.jobId,
+          segmentId: job1.segmentId,
+          presetId: job1.presetId,
+          seed: job1.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: job1.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: 'inst_1',
+          positionMs: 5000,
+          durationMs: 58240,
+          seekableMs: 58240,
+          activeTrackSource: 'cached',
+          stagedReplayReady: true,
+          stagedReplayState: 'ready',
+          stagedReplaySource: 'cached',
+          stagedReplayTrackId: job1.segmentId,
+          stagedReplayGen: 1,
+          playbackInstanceId: 1,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
+
+      // Revoke draft while inst_1 is in cooldown and no other local track exists:
+      // MUST clear staged slot and immediately start replacement background production!
+      expect(await ctrl.setLyricInRadioPool(draft.id, false), isTrue);
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls, hasLength(2));
+      expect(fake.musicRenderToCacheCalls.last.lyricId, isNull);
+      expect(ctrl.prebuffering, isTrue);
+    });
+
+    test('L1 R3 P2: moderate scheduling rolls RNG exactly once per turn (no double-roll squaring)', () async {
+      final fake = FakeVoicePlatformBridge();
+      var rollCount = 0;
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(
+          nextRandom01: () {
+            rollCount++;
+            // First roll passes 20% moderate threshold; a second roll would fail it!
+            return rollCount == 1 ? 0.15 : 0.99;
+          },
+        ),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [
+          _cachedTrack('trk_1', seed: 1, durationMs: 58240),
+          _cachedTrack('trk_2', seed: 2, durationMs: 58240),
+        ],
+      );
+      await ctrl.loadSessionHistory();
+
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          thermalLevel: 'moderate',
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+
+      rollCount = 0;
+      await ctrl.playCachedTrack('trk_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      expect(rollCount, 1);
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
     });
   });
 }

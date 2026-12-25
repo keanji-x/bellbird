@@ -162,7 +162,7 @@ class MusicAsyncQueueDriver {
 
   /// Starts a background `musicRenderToCache` job if radio mode is active,
   /// NPU is free, thermal permits, no job is in flight, and runway needs work.
-  void ensureProducing({bool force = false}) {
+  void ensureProducing({bool force = false, bool skipSleepCheck = false}) {
     if (!_canProduceMode) return;
     if (!allowAutoPrebuffer) {
       if (snap.isIdle) {
@@ -174,7 +174,9 @@ class MusicAsyncQueueDriver {
     _waitingThermalRecovery = false;
     if (isProducing || _isForegroundNpuBusy) return;
     if (!force && _errorRetries > maxErrorRetries) return;
-    if (!force && _shouldSleepNpu(npuCurrentlySleeping: _npuSleeping)) {
+    if (!force &&
+        !skipSleepCheck &&
+        _shouldSleepNpu(npuCurrentlySleeping: _npuSleeping)) {
       _npuSleeping = true;
       return;
     }

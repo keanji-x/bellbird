@@ -666,7 +666,7 @@ class EndlessRadioScheduler {
   static const int defaultVoiceSwitchPrefillMs = 1500;
   static const int lowRunwayWatermarkMs = 45000;
   static const int fullBankRunwayMs = 95000;
-  static const int wakeRunwayMs = 55000;
+  static const int wakeRunwayMs = 60000;
   static const double highRtfThreshold = 1.32;
   static const double maxSafeRtf = 100.0;
   static const int estimatedInterludeWavBytes = 5800000;
@@ -785,7 +785,7 @@ class EndlessRadioScheduler {
 
   /// Safe-inventory runway scheduler decision balancing fresh creation, local
   /// interlude rotation, cache budget (`24` tracks / `140 MiB`), NPU sleep
-  /// hysteresis (`>= 95s` sleep, `< 55s` wake), and honest `pauseCooldown`
+  /// hysteresis (`>= 95s` sleep, `< 60s` wake), and honest `pauseCooldown`
   /// when `critical` thermal hits a station with zero local assets.
   RadioRunwayDecision evaluateRunway({
     required RadioSchedulerContext ctx,
@@ -844,10 +844,14 @@ class EndlessRadioScheduler {
         !isSevere && runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
 
     // 2. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
+    // Respect maxReplayStreak so long (~96-106s) tracks never starve fresh turns.
     final shouldSleep =
         runway.safeRunwayMs >= fullBankRunwayMs ||
         (npuCurrentlySleeping && runway.safeRunwayMs >= wakeRunwayMs);
-    if (shouldSleep && anyLocalCandidates.isNotEmpty && !ctx.forceFreshIntent) {
+    if (shouldSleep &&
+        ctx.consecutiveReplayCount < maxReplayStreak &&
+        anyLocalCandidates.isNotEmpty &&
+        !ctx.forceFreshIntent) {
       return RadioRunwayDecision(
         directive: RunwayThermalDirective.sleepCool,
         slot: _pickWeighted(anyLocalCandidates, ctx, isGapFill: false),
