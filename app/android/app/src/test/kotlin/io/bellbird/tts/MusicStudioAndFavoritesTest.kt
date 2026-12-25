@@ -134,7 +134,7 @@ class MusicStudioAndFavoritesTest {
             val futures = (1..4).map { idx ->
                 pool.submit<String> {
                     gate.await(2, TimeUnit.SECONDS)
-                    store.saveFavorite(pcm, "T$idx", "lofi_piano", 55L, 84, "c", id = "fav_c$idx", createdAtMs = idx.toLong()).id
+                    store.saveFavorite(pcm, "T$idx", "lofi_piano", 55L, 84, "c", id = "fav_c$idx", createdAtMs = idx.toLong(), lyricId = "lyr_u", lyricRevision = 2).id
                 }
             }
             gate.countDown()
@@ -148,11 +148,29 @@ class MusicStudioAndFavoritesTest {
             val existingId = ids.single()
             File(dir, "$existingId.wav").writeBytes(byteArrayOf(1, 2, 3, 4))
             val cache = MusicSessionCache(cacheDir, minDurationMs = 0L)
-            cache.recordTrack(pcm, "Good", "lofi_piano", 55L, 84, "c", id = "seg_good")!!
+            cache.recordTrack(pcm, "Good", "lofi_piano", 55L, 84, "c", id = "seg_good", lyricId = "lyr_u", lyricRevision = 2)!!
             val repaired = cache.promoteToFavorite("seg_good", store)!!
             assertTrue(MusicSessionCache.isValidWavFile(File(dir, "${repaired.id}.wav")))
             assertTrue(repaired.id != existingId)
             assertFalse(File(dir, "$existingId.wav").exists())
+
+            // R2 P1 #3: shorter valid favorite with same canonicalId upgrades in-place to full length.
+            val fullPcm = ByteArray(48000 * 4 * 2) // 2s vs existing 1s
+            cache.recordTrack(fullPcm, "Full", "lofi_piano", 55L, 84, "c", id = "seg_full", lyricId = "lyr_u", lyricRevision = 2)!!
+            val upgraded = cache.promoteToFavorite("seg_full", store)!!
+            assertEquals(repaired.id, upgraded.id)
+            assertEquals(2000L, upgraded.durationMs)
+            assertEquals(2, upgraded.lyricRevision)
+            assertEquals(1, dir.listFiles { f -> f.name.endsWith(".wav") }?.size ?: 0)
+            assertEquals(1, dir.listFiles { f -> f.name.endsWith(".json") }?.size ?: 0)
+            assertTrue(MusicSessionCache.isValidWavFile(File(dir, "${upgraded.id}.wav")))
+
+            // R2 P2 #1: disk JSON rejects float 2.7 / "2.7" and accepts strict integer string "3".
+            File(dir, "fav_flt.wav").writeBytes(ByteArray(44 + pcm.size))
+            File(dir, "fav_flt.json").writeText("""{"id":"fav_flt","title":"F","presetId":"p","seed":1,"caption":"c","durationMs":1000,"sizeBytes":1,"createdAtMs":1,"lyricId":"l","lyricRevision":2.7}""", Charsets.UTF_8)
+            assertNull(store.listFavorites().first { it.id == "fav_flt" }.lyricRevision)
+            assertNull(MusicSessionCache.parseDiskLyricRevision("2.7"))
+            assertEquals(3, MusicSessionCache.parseDiskLyricRevision("3"))
         } finally {
             pool.shutdownNow()
             dir.deleteRecursively()

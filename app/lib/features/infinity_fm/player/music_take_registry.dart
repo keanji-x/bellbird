@@ -170,6 +170,23 @@ class MusicTakeRegistry {
   MusicTakeRecord? previousTake(String currentTakeId) => _neighborTake(currentTakeId, -1);
   MusicTakeRecord? nextTake(String currentTakeId) => _neighborTake(currentTakeId, 1);
 
+  void removeUnplayedTake(String takeId) {
+    final take = _takes.remove(takeId);
+    if (take == null) return;
+    if (_statuses.containsKey(takeId)) {
+      _statuses = Map<String, TakeFavoriteStatus>.unmodifiable(
+        Map<String, TakeFavoriteStatus>.of(_statuses)..remove(takeId),
+      );
+    }
+    if (take.lyricId != null) {
+      final key = _groupKey(take.lyricId!, take.lyricRevision);
+      final nextIdx = _nextTakeIndexByKey[key];
+      if (nextIdx != null && take.takeIndex == nextIdx - 1) {
+        _nextTakeIndexByKey[key] = nextIdx - 1;
+      }
+    }
+  }
+
   void setFavoriteStatus(String takeId, TakeFavoriteStatus status, {String? favoriteId}) {
     final cur = _takes[takeId];
     if (cur != null) {

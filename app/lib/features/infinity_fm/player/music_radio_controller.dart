@@ -1440,15 +1440,16 @@ class MusicRadioController extends ChangeNotifier {
         latest != null &&
         !latest.isBuiltIn &&
         !latest.inRadioPool) {
+      final expectedAutoSeq = (_poolMutationSeq[lyricId] ?? 0) + 1;
       final promoted = await setLyricInRadioPool(lyricId, true);
       if (promoted && segId.isNotEmpty && !_disposed && _snap.segmentId == segId) {
-        if (_snap.state == MusicPlaybackState.error &&
-            (_poolMutationSeq[lyricId] ?? 0) == seqBefore + 1) {
+        if ((_poolMutationSeq[lyricId] ?? 0) != expectedAutoSeq) return;
+        if (_snap.state == MusicPlaybackState.error) {
           unawaited(setLyricInRadioPool(lyricId, false));
         } else if (!_snap.isPlaying && _snap.state != MusicPlaybackState.idle) {
           _autoPromotedLyricBySegmentId[segId] = (
             lyricId: lyricId,
-            seqAfterPromote: _poolMutationSeq[lyricId] ?? 0,
+            seqAfterPromote: expectedAutoSeq,
           );
         }
       }
@@ -2211,6 +2212,7 @@ class MusicRadioController extends ChangeNotifier {
     );
     final activeSid = rolling.activeSessionId;
     final shouldContinue = rolling.continueRolling;
+    final queuedBefore = _queuedNextLyricId;
     final plan = _compilePlan(
       segmentId: segId,
       seed: seed,
@@ -2220,6 +2222,8 @@ class MusicRadioController extends ChangeNotifier {
       durationSecsOverride: durationSecsOverride,
       isProbe: isProbe,
     );
+    final consumedQueued =
+        queuedBefore != null && _queuedNextLyricId == null ? queuedBefore : null;
     final reqRollingSid = plan.allowRolling ? activeSid : null;
     final reqDuration = plan.durationSecs;
     if (isProbe) {
@@ -2293,6 +2297,11 @@ class MusicRadioController extends ChangeNotifier {
     }
     if (res.thermalBlocked && _snap.segmentId == segId) {
       _earlySkip.clearPendingEarlySkip();
+      _takeRegistry.removeUnplayedTake(segId);
+      _renderTimingBySeg.remove(segId);
+      if (consumedQueued != null && _queuedNextLyricId == null) {
+        _queuedNextLyricId = consumedQueued;
+      }
       _snap.thermalLevel = 'critical';
       _resetToIdleSnapshot(clearError: true);
       _setPendingStartAfterCooldown(gen, seedOverride: seedOverride);

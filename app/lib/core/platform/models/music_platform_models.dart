@@ -686,14 +686,8 @@ class MusicFavorite {
   }
 }
 
-int? _parsePositiveInt(Object? raw) {
-  final int? v = switch (raw) {
-    int n => n,
-    String s => int.tryParse(s.trim()),
-    _ => null,
-  };
-  return (v != null && v >= 1 && v <= 0x7FFFFFFF) ? v : null;
-}
+int? _parsePositiveInt(Object? raw) =>
+    (raw is int && raw >= 1 && raw <= 0x7FFFFFFF) ? raw : null;
 
 String _asTrimmedString(Object? raw) => raw is String ? raw.trim() : '';
 

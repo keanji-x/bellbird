@@ -430,9 +430,10 @@ void main() {
       final fav = MusicFavorite.fromMap({'id': 'fav_r3', 'title': 'T', 'presetId': 'lofi_piano', 'seed': 5, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 10, 'lyricId': 'lyr_x', 'lyricRevision': 3});
       final cached = MusicCachedTrack.fromMap({'id': 'trk_r3', 'title': 'T2', 'presetId': 'lofi_piano', 'seed': 6, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 11, 'lyricId': 'lyr_x', 'lyricRevision': 3});
       final badDouble = MusicFavorite.fromMap({'id': 'fav_d', 'title': 'D', 'presetId': 'lofi_piano', 'seed': 8, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_x', 'lyricRevision': 2.5});
-      final badCached = MusicCachedTrack.fromMap({'id': 'trk_d', 'title': 'D2', 'presetId': 'lofi_piano', 'seed': 9, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 13, 'lyricId': 'lyr_x', 'lyricRevision': 2.5});
+      final badStr = MusicFavorite.fromMap({'id': 'fav_s', 'title': 'S', 'presetId': 'lofi_piano', 'seed': 8, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_x', 'lyricRevision': '3'});
+      final badCached = MusicCachedTrack.fromMap({'id': 'trk_d', 'title': 'D2', 'presetId': 'lofi_piano', 'seed': 9, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 13, 'lyricId': 'lyr_x', 'lyricRevision': '3'});
       final legacy = MusicFavorite.fromMap({'id': 'fav_old', 'title': 'Old', 'presetId': 'lofi_piano', 'seed': 7, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_old'});
-      expect([fav.lyricRevision, cached.lyricRevision, badDouble.lyricRevision, badCached.lyricRevision, legacy.lyricRevision], [3, 3, isNull, isNull, isNull]);
+      expect([fav.lyricRevision, cached.lyricRevision, badDouble.lyricRevision, badStr.lyricRevision, badCached.lyricRevision, legacy.lyricRevision], [3, 3, isNull, isNull, isNull, isNull]);
 
       final reg = MusicTakeRegistry();
       reg.hydrateFromCatalog([fav, legacy], [cached]);
@@ -457,22 +458,43 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
 
-      // P1 #2: sync thermalBlocked sets cooldown wait (not START_FAILED) and auto-retries on recovery.
+      // P1 #2 + R2 P1 #2: sync thermalBlocked removes ghost take, restores queued lyric, defers cleanly, and retries with seedOverride.
       fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 2));
       await pumpEventQueue();
+      final queued = (await ctrl.saveLyricDraft(title: 'Queued', rawLyrics: '[verse]\nKeep me queued'))!;
+      ctrl.enqueueLyricNext(queued.id);
+      await ctrl.unlockLyricToRadio(startImmediately: false);
       fake.musicStartResult = (ok: false, reloading: false, thermalBlocked: true);
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true, seedOverride: 7777);
       await pumpEventQueue();
+      final callsBeforeRecovery = fake.startCalls.length;
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.errorMessage, isNull);
       expect(ctrl.pendingStartAfterCooldown, isTrue);
       expect(ctrl.allowAutoPrebuffer, isFalse);
+      expect(ctrl.queuedNextLyricId, queued.id);
+      expect(ctrl.takesForLyric(queued.id), isEmpty);
 
-      // P2 #2: seedOverride preserved across cooldown recovery.
+      // P2 #2 + R2 P2 #2: cooldown recovery must actually fire a NEW startSegment call with seedOverride 7777.
       fake.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
       fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 3));
       await pumpEventQueue();
+      expect(fake.startCalls.length, callsBeforeRecovery + 1);
       expect(fake.startCalls.last.seed, 7777);
+
+      // R2 P1 #1: explicit user enable while auto-promotion is awaiting prevents async rollback.
+      final raceDraft = (await ctrl.saveLyricDraft(title: 'Race', rawLyrics: '[verse]\nUser keeps me'))!;
+      final gAuto = Completer<bool>();
+      fake.saveStudioGates.add(gAuto);
+      final singFut = ctrl.singLyricImmediately(raceDraft.id);
+      await pumpEventQueue();
+      final userEnableFut = ctrl.setLyricInRadioPool(raceDraft.id, true);
+      final raceSeg = fake.startCalls.last.segmentId;
+      gAuto.complete(true);
+      await Future.wait([singFut, userEnableFut]);
+      fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: raceSeg, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 4));
+      await pumpEventQueue();
+      expect(ctrl.studio.lyricById(raceDraft.id)?.inRadioPool, isTrue);
     });
   });
 }

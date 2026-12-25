@@ -114,37 +114,51 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         val cleanLyricRevision = if (cleanLyricId != null) lyricRevision?.takeIf { it >= 1 } else null
         val cleanCanonicalId = canonicalId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
             ?: canonicalTrackId(cleanPreset, seed, cleanLyricId)
+        val incomingDurationMs = pcm.size.toLong() * 1000L /
+            (StereoCrossfadeMixer.SAMPLE_RATE.toLong() * StereoCrossfadeMixer.FRAME_BYTES)
+        var targetId = id
+        var preservedStats = stats
+        var preservedRev = cleanLyricRevision
         listFavorites().firstOrNull { it.canonicalId == cleanCanonicalId }?.let { existing ->
             val existingWav = safeChild(existing.id, "wav")
-            if (MusicSessionCache.isValidWavFile(existingWav)) return@synchronized existing
-            runCatching { existingWav.delete() }
-            runCatching { safeChild(existing.id, "json").delete() }
+            if (MusicSessionCache.isValidWavFile(existingWav)) {
+                if (existing.durationMs >= incomingDurationMs) return@synchronized existing
+                targetId = existing.id
+                preservedRev = cleanLyricRevision ?: existing.lyricRevision
+                preservedStats = TrackPlaybackStats(
+                    maxOf(existing.stats.completeCount, stats.completeCount),
+                    maxOf(existing.stats.replayCount, stats.replayCount),
+                    maxOf(existing.stats.earlySkipCount, stats.earlySkipCount),
+                    maxOf(existing.stats.lastPlayedAtMs, stats.lastPlayedAtMs),
+                )
+            } else {
+                runCatching { existingWav.delete() }
+                runCatching { safeChild(existing.id, "json").delete() }
+            }
         }
-        val wavFile = safeChild(id, "wav")
-        val jsonFile = safeChild(id, "json")
+        val wavFile = safeChild(targetId, "wav")
+        val jsonFile = safeChild(targetId, "json")
         val wavTmp = File(wavFile.parentFile, "${wavFile.name}.tmp")
         val jsonTmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
         var committedWav = false
         try {
             wavTmp.outputStream().use { StereoWavWriter.writeTo(it, pcm) }
-            val durationMs = pcm.size.toLong() * 1000L /
-                (StereoCrossfadeMixer.SAMPLE_RATE.toLong() * StereoCrossfadeMixer.FRAME_BYTES)
             val meta = MusicFavoriteMeta(
-                id = id,
+                id = targetId,
                 title = title.trim().ifEmpty { "Untitled" }.take(80),
                 presetId = cleanPreset,
                 seed = seed,
                 bpm = bpm,
                 caption = caption.trim().take(512),
-                durationMs = durationMs,
+                durationMs = incomingDurationMs,
                 sizeBytes = wavTmp.length(),
                 createdAtMs = createdAtMs,
                 lyricId = cleanLyricId,
                 isVocal = isVocal,
                 keyscale = keyscale.trim().take(32),
                 canonicalId = cleanCanonicalId,
-                stats = stats,
-                lyricRevision = cleanLyricRevision,
+                stats = preservedStats,
+                lyricRevision = preservedRev,
             )
             jsonTmp.writeText(meta.toJson(), Charsets.UTF_8)
             check(wavTmp.renameTo(wavFile)) { "failed to commit favorite WAV" }
@@ -207,9 +221,7 @@ internal class MusicFavoritesStore(private val rootDir: File) {
                     keyscale = (obj["keyscale"] as? String).orEmpty().trim().take(32),
                     canonicalId = canonicalId,
                     stats = TrackPlaybackStats.extractFromJsonObject(rawText),
-                    lyricRevision = if (lyricId != null) {
-                        parseLong(obj["lyricRevision"])?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
-                    } else null,
+                    lyricRevision = if (lyricId != null) MusicSessionCache.parseDiskLyricRevision(obj["lyricRevision"]) else null,
                 )
             }.getOrNull()
         }.sortedByDescending { it.createdAtMs }
