@@ -11,6 +11,7 @@ abstract class DiagnosticsBridgeApi {
   Future<DiagnosticSnapshot?> getDiagnosticSnapshot();
   Future<SelfCheckResult?> runSelfCheck();
   Future<bool?> exportSelfCheck(String runId);
+  Future<bool?> exportDiagnosticsReport(String report);
   Future<void> discardSelfCheck(String runId);
   Future<ModelBenchmarkRunResult> runModelBenchmark();
   Future<Map<String, ModelBenchmarkRecord>> getModelBenchmarks();
@@ -44,6 +45,10 @@ class AndroidDiagnosticsBridge implements DiagnosticsBridgeApi {
   @override
   Future<bool?> exportSelfCheck(String runId) =>
       _channel.invokeMethod<bool>('exportSelfCheck', runId);
+
+  @override
+  Future<bool?> exportDiagnosticsReport(String report) =>
+      _channel.invokeMethod<bool>('exportDiagnosticsReport', report);
 
   @override
   Future<void> discardSelfCheck(String runId) async {

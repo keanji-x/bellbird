@@ -463,6 +463,123 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('exportReport sends full report, handles states, and guards re-entry', (tester) async {
+    const channel = MethodChannel('io.bellbird.tts/tts');
+    const report = '## Bellbird diagnostics v2\nverdict=HEALTHY';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final exports = <Completer<bool?>>[];
+    final checkPending = Completer<Map<String, String>?>();
+    final exportedPayloads = <Object?>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getDiagnosticSnapshot': return {'report': report};
+        case 'exportDiagnosticsReport':
+          exportedPayloads.add(call.arguments);
+          final c = Completer<bool?>();
+          exports.add(c);
+          return c.future;
+        case 'runSelfCheck': return checkPending.future;
+        default: fail('Unexpected method: ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(MaterialApp(
+      home: AppLanguageScope(
+        controller: AppLanguageController(AppLanguage.en),
+        child: DiagnosticsPage(bridge: AndroidVoicePlatformBridge(), palette: MorandiPalette.slateMist),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final row = find.text('Save report .txt');
+    await tester.tap(row);
+    await tester.tap(row);
+    await tester.pump();
+    expect(exportedPayloads, [report]);
+    exports.last.complete(null);
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.tap(row);
+    await tester.pump();
+    exports.last.complete(true);
+    await tester.pumpAndSettle();
+    expect(find.text('Report saved'), findsOneWidget);
+    await tester.tap(row);
+    await tester.pump();
+    exports.last.complete(false);
+    await tester.pumpAndSettle();
+    expect(find.text('Could not save report'), findsOneWidget);
+    ScaffoldMessenger.of(tester.element(row)).hideCurrentSnackBar();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Run 5s Self-Check'));
+    await tester.pump();
+    expect(find.text('Running…'), findsOneWidget);
+    await tester.tap(row);
+    await tester.pump();
+    expect(exportedPayloads, hasLength(3));
+    checkPending.complete(null);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('saving report resumes LOADING fallback polling after pause/resume', (tester) async {
+    const channel = MethodChannel('io.bellbird.tts/tts');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final exports = <Completer<bool?>>[];
+    var snapshotCalls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      switch (call.method) {
+        case 'getDiagnosticSnapshot':
+          snapshotCalls++;
+          final ready = snapshotCalls >= 3;
+          return {'report': ready ? 'init=READY' : 'init=LOADING', 'initState': ready ? 'READY' : 'LOADING'};
+        case 'exportDiagnosticsReport':
+          final c = Completer<bool?>();
+          exports.add(c);
+          return c.future;
+        default:
+          fail('Unexpected method: ${call.method}');
+      }
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tester.pumpWidget(MaterialApp(
+      home: AppLanguageScope(
+        controller: AppLanguageController(AppLanguage.en),
+        child: DiagnosticsPage(bridge: AndroidVoicePlatformBridge(), palette: MorandiPalette.slateMist),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    final row = find.text('Save report .txt');
+    expect(snapshotCalls, 1);
+
+    // Case 1: completed with true after pause/resume.
+    await tester.tap(row);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    exports.last.complete(true);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+    expect(snapshotCalls, 2);
+    expect(find.text('Report saved'), findsOneWidget);
+    ScaffoldMessenger.of(tester.element(row)).hideCurrentSnackBar();
+    await tester.pumpAndSettle();
+
+    // Case 2: cancelled (null) after pause/resume still resumes polling.
+    await tester.tap(row);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    exports.last.complete(null);
+    await tester.pump();
+    expect(find.byType(SnackBar), findsNothing);
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(snapshotCalls, 3);
+    expect(find.text('init=READY'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _CrashLoopSpyBridge extends FakeVoicePlatformBridge {

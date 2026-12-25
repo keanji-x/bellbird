@@ -1311,6 +1311,24 @@ abstract class AppLocalizations {
   /// **'Could not save test WAV'**
   String get selfCheckSaveFailed;
 
+  /// No description provided for @exportReport.
+  ///
+  /// In en, this message translates to:
+  /// **'Save report .txt'**
+  String get exportReport;
+
+  /// No description provided for @reportSaved.
+  ///
+  /// In en, this message translates to:
+  /// **'Report saved'**
+  String get reportSaved;
+
+  /// No description provided for @reportSaveFailed.
+  ///
+  /// In en, this message translates to:
+  /// **'Could not save report'**
+  String get reportSaveFailed;
+
   /// No description provided for @copyReport.
   ///
   /// In en, this message translates to:
