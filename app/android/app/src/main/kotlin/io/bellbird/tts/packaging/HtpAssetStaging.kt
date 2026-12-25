@@ -164,25 +164,57 @@ private fun extractManifestFileDigests(
     return true
 }
 
-private fun validateBundleRequirements(backend: String, root: Map<String, Any?>): Boolean {
+internal data class BundleCapabilityRequirements(
+    val requiresFp16: Boolean = false,
+    val minVtcmMb: Int = 0,
+)
+
+private data class ParsedBundleManifest(
+    val digests: Map<String, String>,
+    val requirements: BundleCapabilityRequirements,
+)
+
+internal fun checkDeviceCapabilityForBundle(
+    nativeFp16: String,
+    physicalVtcmMb: Int,
+    reqs: BundleCapabilityRequirements,
+): String? {
+    if (reqs.requiresFp16) {
+        when (nativeFp16.trim().lowercase()) {
+            "supported" -> Unit
+            "unsupported" -> return "FP16_UNSUPPORTED"
+            else -> return "FP16_UNKNOWN"
+        }
+    }
+    if (reqs.minVtcmMb > 0) {
+        if (physicalVtcmMb == 0) return "VTCM_UNKNOWN"
+        if (physicalVtcmMb < reqs.minVtcmMb) return "VTCM_INSUFFICIENT"
+    }
+    return null
+}
+
+private fun validateBundleRequirements(
+    backend: String,
+    root: Map<String, Any?>,
+): BundleCapabilityRequirements? {
     var graphVariant: String? = null
     if (root.containsKey("graph_variant")) {
-        val gv = root["graph_variant"] as? String ?: return false
-        if (gv !in ALLOWED_GRAPH_VARIANTS) return false
+        val gv = root["graph_variant"] as? String ?: return null
+        if (gv !in ALLOWED_GRAPH_VARIANTS) return null
         graphVariant = gv
     }
 
     var reqFp16: Boolean? = null
     var minVtcmMb = 0L
     if (root.containsKey("requires")) {
-        val req = root["requires"] as? Map<*, *> ?: return false
-        if (req.keys.any { it !is String || it !in ALLOWED_REQUIRES_KEYS }) return false
+        val req = root["requires"] as? Map<*, *> ?: return null
+        if (req.keys.any { it !is String || it !in ALLOWED_REQUIRES_KEYS }) return null
         if (req.containsKey("fp16")) {
-            reqFp16 = req["fp16"] as? Boolean ?: return false
+            reqFp16 = req["fp16"] as? Boolean ?: return null
         }
         if (req.containsKey("min_vtcm_mb")) {
-            val v = req["min_vtcm_mb"] as? Long ?: return false
-            if (v !in 0L..MAX_MIN_VTCM_MB) return false
+            val v = req["min_vtcm_mb"] as? Long ?: return null
+            if (v !in 0L..MAX_MIN_VTCM_MB) return null
             minVtcmMb = v
         }
     }
@@ -190,10 +222,10 @@ private fun validateBundleRequirements(backend: String, root: Map<String, Any?>)
     var coFp16: Boolean? = null
     var hasQnnCompileOpts = false
     if (root.containsKey("compile_options")) {
-        val co = root["compile_options"] as? Map<*, *> ?: return false
+        val co = root["compile_options"] as? Map<*, *> ?: return null
         hasQnnCompileOpts = co.containsKey("htp_arch") || co.containsKey("fp16_precision")
         if (co.containsKey("fp16_precision")) {
-            coFp16 = co["fp16_precision"] as? Boolean ?: return false
+            coFp16 = co["fp16_precision"] as? Boolean ?: return null
         }
     }
 
@@ -204,29 +236,32 @@ private fun validateBundleRequirements(backend: String, root: Map<String, Any?>)
             graphVariant != null ||
             (targetTag != null && targetTag.startsWith("qnn:"))
         ) {
-            return false
+            return null
         }
     }
 
-    if (graphVariant == "int_only" && reqFp16 == true) return false
-    if (graphVariant == "fp16_mixed" && reqFp16 == false) return false
+    if (graphVariant == "int_only" && reqFp16 == true) return null
+    if (graphVariant == "fp16_mixed" && reqFp16 == false) return null
     if (coFp16 == false && (
             reqFp16 == true ||
                 graphVariant == "fp16_mixed" ||
                 (backend == "qnn" && reqFp16 != false && graphVariant != "int_only")
             )
-    ) return false
-    if (coFp16 == true && (reqFp16 == false || graphVariant == "int_only")) return false
-    return true
+    ) return null
+    if (coFp16 == true && (reqFp16 == false || graphVariant == "int_only")) return null
+    val requiresFp16 = when {
+        reqFp16 != null -> reqFp16
+        backend == "qnn" -> graphVariant != "int_only"
+        else -> false
+    }
+    return BundleCapabilityRequirements(
+        requiresFp16 = requiresFp16,
+        minVtcmMb = minVtcmMb.toInt(),
+    )
 }
 
-private fun parseAndValidateBundleManifestFiles(
-    backend: String,
-    rawBytes: ByteArray,
-): Map<String, String>? {
-    if (rawBytes.isEmpty() || rawBytes.size > MAX_BUNDLE_MANIFEST_BYTES) {
-        return null
-    }
+private fun parseBundleManifestRoot(backend: String, rawBytes: ByteArray): Map<String, Any?>? {
+    if (rawBytes.isEmpty() || rawBytes.size > MAX_BUNDLE_MANIFEST_BYTES) return null
     val text = try {
         Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
@@ -242,19 +277,23 @@ private fun parseAndValidateBundleManifestFiles(
         return null
     }
     // Require exact integer `schema_version == 1` (rejects missing, `"1"`, `01`, `1.0`, `2`, etc.).
-    val schemaVersion = root["schema_version"]
-    if (schemaVersion != 1L) {
-        return null
-    }
-    if (root.containsKey("backend_id")) {
-        val declaredBackend = root["backend_id"] as? String ?: return null
-        if (declaredBackend != backend) {
-            return null
-        }
-    }
-    if (!validateBundleRequirements(backend, root)) {
-        return null
-    }
+    if (root["schema_version"] != 1L) return null
+    if (root.containsKey("backend_id") && root["backend_id"] != backend) return null
+    return root
+}
+
+internal fun parseBundleCapabilityRequirements(
+    backend: String,
+    rawBytes: ByteArray,
+): BundleCapabilityRequirements? =
+    parseBundleManifestRoot(backend, rawBytes)?.let { validateBundleRequirements(backend, it) }
+
+private fun parseAndValidateBundleManifestFiles(
+    backend: String,
+    rawBytes: ByteArray,
+): ParsedBundleManifest? {
+    val root = parseBundleManifestRoot(backend, rawBytes) ?: return null
+    val reqs = validateBundleRequirements(backend, root) ?: return null
     val declared = linkedMapOf<String, String>()
     if (root.containsKey("subgraphs")) {
         val subgraphs = root["subgraphs"] as? Map<*, *> ?: return null
@@ -274,7 +313,7 @@ private fun parseAndValidateBundleManifestFiles(
     } else {
         return null
     }
-    return declared.takeIf { it.isNotEmpty() }
+    return declared.takeIf { it.isNotEmpty() }?.let { ParsedBundleManifest(it, reqs) }
 }
 
 /**
@@ -297,24 +336,29 @@ internal data class AccelStampPlan(
     val expectedDigestsByBackend: Map<String, Map<String, String>>,
     val backendStatuses: Map<String, BackendManifestStatus> = emptyMap(),
     val invalidBackends: Set<String> = emptySet(),
+    val requirementsByBackend: Map<String, BundleCapabilityRequirements> = emptyMap(),
 ) {
     val hasInvalidManifest: Boolean get() = invalidBackends.isNotEmpty()
+}
+
+private fun parseExactBundleManifest(
+    backend: String,
+    nonManifestFiles: Set<String>,
+    rawBytes: ByteArray,
+): ParsedBundleManifest? {
+    if (nonManifestFiles.isEmpty()) return null
+    val parsed = parseAndValidateBundleManifestFiles(backend, rawBytes) ?: return null
+    if (parsed.digests.keys != nonManifestFiles) {
+        return null
+    }
+    return parsed
 }
 
 private fun parseExactBundleManifestDigests(
     backend: String,
     nonManifestFiles: Set<String>,
     rawBytes: ByteArray,
-): Map<String, String>? {
-    if (nonManifestFiles.isEmpty()) return null
-    val declared = parseAndValidateBundleManifestFiles(backend, rawBytes) ?: return null
-    // Exact two-way coverage: every non-manifest asset MUST be declared AND every declared file
-    // MUST be present in the backend asset set (zero missing files, zero undeclared stray files).
-    if (declared.keys != nonManifestFiles) {
-        return null
-    }
-    return declared
-}
+): Map<String, String>? = parseExactBundleManifest(backend, nonManifestFiles, rawBytes)?.digests
 
 /**
  * Compute a deterministic content-addressed staging stamp (`content:<sha256_hex>`) AND exact
@@ -346,6 +390,7 @@ internal fun resolveAccelContentStampAndDigests(
     val outer = MessageDigest.getInstance("SHA-256")
     outer.update("bellbird-accel-content-v1\u0000".toByteArray(Charsets.UTF_8))
     val expectedDigestsByBackend = linkedMapOf<String, Map<String, String>>()
+    val requirementsByBackend = linkedMapOf<String, BundleCapabilityRequirements>()
     val backendStatuses = linkedMapOf<String, BackendManifestStatus>()
     val invalidBackends = linkedSetOf<String>()
     var allBackendsValidManifest = true
@@ -383,12 +428,12 @@ internal fun resolveAccelContentStampAndDigests(
         } catch (_: Exception) {
             null
         }
-        val declaredDigests = if (manifestBytes != null) {
-            parseExactBundleManifestDigests(backend, nonManifestSet, manifestBytes)
+        val parsedManifest = if (manifestBytes != null) {
+            parseExactBundleManifest(backend, nonManifestSet, manifestBytes)
         } else {
             null
         }
-        if (manifestBytes == null || declaredDigests == null) {
+        if (manifestBytes == null || parsedManifest == null) {
             backendStatuses[backend] = BackendManifestStatus.INVALID_MANIFEST
             invalidBackends.add(backend)
             allBackendsValidManifest = false
@@ -396,11 +441,12 @@ internal fun resolveAccelContentStampAndDigests(
         }
 
         val manifestSha = sha256HexBytes(manifestBytes)
-        val fullDigests = LinkedHashMap<String, String>(declaredDigests.size + 1).apply {
-            putAll(declaredDigests)
+        val fullDigests = LinkedHashMap<String, String>(parsedManifest.digests.size + 1).apply {
+            putAll(parsedManifest.digests)
             put(ACCEL_BUNDLE_MANIFEST_NAME, manifestSha)
         }
         expectedDigestsByBackend[backend] = fullDigests
+        requirementsByBackend[backend] = parsedManifest.requirements
         backendStatuses[backend] = BackendManifestStatus.VALID_MANIFEST
 
         if (allBackendsValidManifest) {
@@ -438,6 +484,7 @@ internal fun resolveAccelContentStampAndDigests(
         expectedDigestsByBackend = expectedDigestsByBackend,
         backendStatuses = backendStatuses,
         invalidBackends = emptySet(),
+        requirementsByBackend = requirementsByBackend,
     )
 }
 

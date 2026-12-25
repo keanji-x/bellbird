@@ -97,6 +97,8 @@ internal fun pickLocalImportActivationTarget(
     trustedPublicKeys: List<ByteArray>,
     currentAppVersionCode: Long,
     deviceHexagonArch: String,
+    deviceNativeFp16: String = "",
+    devicePhysicalVtcmMb: Int = 0,
 ): Pair<String, String?>? {
     for (name in imported) {
         if (!BbpackInstaller.isSafePackId(name)) continue
@@ -108,6 +110,8 @@ internal fun pickLocalImportActivationTarget(
             trustedPublicKeys = trustedPublicKeys,
             currentAppVersionCode = currentAppVersionCode,
             deviceHexagonArch = deviceHexagonArch,
+            deviceNativeFp16 = deviceNativeFp16,
+            devicePhysicalVtcmMb = devicePhysicalVtcmMb,
         )
         if (verified != null && verified.compatible) {
             return name to name
@@ -497,12 +501,15 @@ internal class ModelsChannelHandler(
             val dir = modelsDir()
             val active = when {
                 savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> {
+                    val hw = DeviceModelGuide.hardware()
                     val verified = BbpackInstaller.verifyInstalledPackDir(
                         packDir = File(dir, savedPackId),
                         boundaryDir = appContext.filesDir,
                         trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                         currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                        deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                        deviceHexagonArch = hw.hexagonArch,
+                        deviceNativeFp16 = hw.nativeFp16,
+                        devicePhysicalVtcmMb = hw.physicalVtcmMb,
                     )
                     engineReady &&
                         verified != null &&
@@ -521,12 +528,15 @@ internal class ModelsChannelHandler(
                     )
                 }
                 BbpackInstaller.isSafePackId(savedName) -> {
+                    val hw = DeviceModelGuide.hardware()
                     val verified = BbpackInstaller.verifyInstalledPackDir(
                         packDir = File(dir, savedName),
                         boundaryDir = appContext.filesDir,
                         trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                         currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                        deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                        deviceHexagonArch = hw.hexagonArch,
+                        deviceNativeFp16 = hw.nativeFp16,
+                        devicePhysicalVtcmMb = hw.physicalVtcmMb,
                     )
                     engineReady &&
                         verified != null &&
@@ -587,12 +597,15 @@ internal class ModelsChannelHandler(
                 ) {
                     val payload = try {
                         val dir = modelsDir()
+                        val hw = DeviceModelGuide.hardware()
                         val packs = BbpackInstaller.listInstalledPacks(
                             modelsDir = dir,
                             boundaryDir = appContext.filesDir,
                             trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                             currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                            deviceHexagonArch = hw.hexagonArch,
+                            deviceNativeFp16 = hw.nativeFp16,
+                            devicePhysicalVtcmMb = hw.physicalVtcmMb,
                         ).map { it.toLocalModelMap() }
                         val qttsFiles = LocalModelImporter.listInstalledModels(
                             modelsDir = dir,
@@ -636,12 +649,15 @@ internal class ModelsChannelHandler(
                             else -> null
                         }
                         if (bbpackId != null) {
+                            val hw = DeviceModelGuide.hardware()
                             val verified = BbpackInstaller.verifyInstalledPackDir(
                                 packDir = File(dir, bbpackId),
                                 boundaryDir = appContext.filesDir,
                                 trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                                 currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                                deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                                deviceHexagonArch = hw.hexagonArch,
+                                deviceNativeFp16 = hw.nativeFp16,
+                                devicePhysicalVtcmMb = hw.physicalVtcmMb,
                             )
                             when {
                                 verified == null -> mapOf(
@@ -1009,6 +1025,7 @@ internal class ModelsChannelHandler(
                                 activeDownloadTracker.update(token, progress)
                             }
                         }
+                        val hw = DeviceModelGuide.hardware()
                         val transfer = downloader.downloadModel(
                             url = url,
                             fileName = fileName,
@@ -1018,7 +1035,9 @@ internal class ModelsChannelHandler(
                             expectedBytes = expectedBytes,
                             trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
                             currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                            deviceHexagonArch = DeviceModelGuide.hardware().hexagonArch,
+                            deviceHexagonArch = hw.hexagonArch,
+                            deviceNativeFp16 = hw.nativeFp16,
+                            devicePhysicalVtcmMb = hw.physicalVtcmMb,
                             preAcquiredToken = token,
                             emitCompletedOnFinish = false,
                             releaseTokenOnExit = false,
@@ -1178,7 +1197,8 @@ internal class ModelsChannelHandler(
         val requestId = pendingImportRequestIdRef.getAndSet(null)
         val trustedKeys = BbpackInstaller.defaultTrustedPublicKeys()
         val appVersionCode = DeviceModelGuide.appVersionCode(appContext)
-        val hexagonArch = DeviceModelGuide.hardware().hexagonArch
+        val hw = DeviceModelGuide.hardware()
+        val hexagonArch = hw.hexagonArch
         val dir = modelsDir()
         val activationErrorRef = AtomicReference<String?>(null)
         runUnifiedLocalImport(
@@ -1231,6 +1251,8 @@ internal class ModelsChannelHandler(
                     trustedPublicKeys = trustedKeys,
                     currentAppVersionCode = appVersionCode,
                     deviceHexagonArch = hexagonArch,
+                    deviceNativeFp16 = hw.nativeFp16,
+                    devicePhysicalVtcmMb = hw.physicalVtcmMb,
                 )
                 if (target != null) {
                     val outcome = activateInstalledTarget(
@@ -1256,6 +1278,8 @@ internal class ModelsChannelHandler(
                         trustedPublicKeys = trustedKeys,
                         currentAppVersionCode = appVersionCode,
                         deviceHexagonArch = hexagonArch,
+                        deviceNativeFp16 = hw.nativeFp16,
+                        devicePhysicalVtcmMb = hw.physicalVtcmMb,
                         isCancelled = token::isCancelled,
                         commitLock = downloader.commitLock,
                         onCommitted = token::markCommitted,
@@ -1276,6 +1300,8 @@ internal class ModelsChannelHandler(
                         trustedPublicKeys = trustedKeys,
                         currentAppVersionCode = appVersionCode,
                         deviceHexagonArch = hexagonArch,
+                        deviceNativeFp16 = hw.nativeFp16,
+                        devicePhysicalVtcmMb = hw.physicalVtcmMb,
                         isCancelled = token::isCancelled,
                         commitLock = downloader.commitLock,
                         // Only single-file import seals the token after commit; multi-file folder

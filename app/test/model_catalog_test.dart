@@ -436,4 +436,35 @@ void main() {
     ModelCatalog.updateActive(loaded);
     expect(ModelCatalog.active.models.first.id, 'ace_flash');
   });
+
+  test('ModelTargetArtifact parses optional capability fields strictly', () {
+    const base = {
+      'version': 'v1',
+      'fileName': 'vox-v73.bbpack',
+      'sizeBytes': 1024,
+      'sha256': '',
+      'cnPath': '',
+      'intlUrl': '',
+    };
+    final omitted = ModelTargetArtifact.tryFromMap(base)!;
+    expect(omitted.requiresFp16, isNull);
+    expect(omitted.minVtcmMb, 0);
+
+    final valid = ModelTargetArtifact.tryFromMap({
+      ...base,
+      'requiresFp16': true,
+      'minVtcmMb': 12,
+    })!;
+    expect(valid.requiresFp16, isTrue);
+    expect(valid.minVtcmMb, 12);
+
+    for (final bad in [
+      {...base, 'requiresFp16': 'true'},
+      {...base, 'minVtcmMb': -1},
+      {...base, 'minVtcmMb': 65},
+      {...base, 'minVtcmMb': 4.0},
+    ]) {
+      expect(ModelTargetArtifact.tryFromMap(bad), isNull, reason: '$bad');
+    }
+  });
 }

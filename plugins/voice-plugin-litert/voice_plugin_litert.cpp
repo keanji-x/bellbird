@@ -192,10 +192,59 @@ bool ensure_single_non_symlink_dir(const std::string& path) {
     return true;
 }
 
-bool ensure_writable_compile_cache_dir(const std::string& cache_dir, std::string* out_dir) {
+#ifdef VOICE_LITERT_SDK_VERSION
+constexpr const char* kCompiledLiteRtSdkVersion = VOICE_LITERT_SDK_VERSION;
+#else
+constexpr const char* kCompiledLiteRtSdkVersion = nullptr;
+#endif
+
+std::string query_litert_runtime_version(const std::string& lib_litert_path) {
+    using GetVersionFn = const char* (*)();
+    void* handle = ::dlopen(lib_litert_path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    void* sym = handle ? ::dlsym(handle, "LiteRtGetVersion") : ::dlsym(RTLD_DEFAULT, "LiteRtGetVersion");
+    if (handle != nullptr) ::dlclose(handle);
+    std::string runtime_ver;
+    if (sym != nullptr) {
+        const char* raw = reinterpret_cast<GetVersionFn>(sym)();
+        if (raw != nullptr && raw[0] != '\0') runtime_ver = raw;
+    }
+    return voice_litert::select_litert_compat_version(runtime_ver, kCompiledLiteRtSdkVersion);
+}
+
+std::string compute_litert_cache_key_tag(const std::string& lib_litert_path, const std::string& runtime_ver) {
+    struct stat st {};
+    if (::stat(lib_litert_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return {};
+    static std::mutex fp_mu;
+    static std::string cached_path, cached_fp16;
+    static dev_t c_dev = 0; static ino_t c_ino = 0; static off_t c_size = 0;
+    static int64_t c_sec = 0, c_nsec = 0;
+    std::string fp16;
+    {
+        std::lock_guard<std::mutex> lock(fp_mu);
+        const int64_t m_sec = static_cast<int64_t>(st.st_mtim.tv_sec), m_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+        if (cached_path == lib_litert_path && c_dev == st.st_dev && c_ino == st.st_ino &&
+            c_size == st.st_size && c_sec == m_sec && c_nsec == m_nsec && !cached_fp16.empty()) {
+            fp16 = cached_fp16;
+        } else if (const std::string hex = voice_qnn::sha256_file_hex(lib_litert_path); hex.size() >= 16u) {
+            fp16 = cached_fp16 = hex.substr(0, 16u);
+            cached_path = lib_litert_path; c_dev = st.st_dev; c_ino = st.st_ino;
+            c_size = st.st_size; c_sec = m_sec; c_nsec = m_nsec;
+        }
+    }
+    if (fp16.empty()) return {};
+    const std::string ver_tag = runtime_ver.empty() ? std::string() : voice_litert::sanitize_version_tag(runtime_ver);
+    return ver_tag.empty() ? ("lib_" + fp16) : (ver_tag + "_" + fp16.substr(0, 12u));
+}
+
+bool ensure_writable_compile_cache_dir(
+    const std::string& cache_dir,
+    const std::string& cache_key_tag,
+    std::string*       out_dir
+) {
     if (out_dir == nullptr) return false;
     out_dir->clear();
-    const std::string resolved = voice_litert::resolve_litert_compile_cache_dir(cache_dir);
+    const std::string resolved = voice_litert::resolve_litert_compile_cache_dir(
+        cache_dir, cache_key_tag);
     if (resolved.empty()) {
         return false;
     }
@@ -535,11 +584,16 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         h->target_tag = config->target_tag;
         h->subgraph_id = sg;
 
+        const std::string lib_litert_path = voice_qnn::join_path_simple(rdir, "libLiteRt.so");
+        const std::string runtime_ver = query_litert_runtime_version(lib_litert_path);
+        const std::string cache_key_tag = compute_litert_cache_key_tag(lib_litert_path, runtime_ver);
+
         // 1. Verify manifest AND mmap `.tflite` read-only via O_NOFOLLOW (no TOCTOU reopen,
         //    no anonymous heap copy).
         std::string err;
         if (!voice_litert::verify_litert_bundle_manifest(
-                cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map)) {
+                cdir, model_fp, config->target_tag, sg, tflite_fname, &err, &h->model_map,
+                (1024u * 1024u * 1024u), runtime_ver)) {
             set_global_error("open_v3: " + err);
             return VOICE_ACCEL_ERR_IO;
         }
@@ -559,7 +613,7 @@ VOICE_EXPORT int32_t voice_accel_open_v3(
         env_opts.push_back(make_int_option(
             kLiteRtEnvOptionTagAutoRegisterAccelerators,
             static_cast<int64_t>(auto_reg_mask)));
-        if (ensure_writable_compile_cache_dir(cdir, &compiler_cache_dir)) {
+        if (ensure_writable_compile_cache_dir(cdir, cache_key_tag, &compiler_cache_dir)) {
             env_opts.push_back(make_str_option(kLiteRtEnvOptionTagCompilerCacheDir,
                                                compiler_cache_dir.c_str()));
         }

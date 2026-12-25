@@ -1070,3 +1070,51 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
     );
     assert!(matches!(res_unbound, Err(TtsError::InvalidModel(_))));
 }
+
+#[test]
+fn check_bundle_manifest_requirements_enforces_fp16_vtcm_and_invalid() {
+    let npu_for_soc = |model: &str, soc_id: Option<&str>| {
+        let sigs = voice_hal::soc_registry::SocSignals { soc_manufacturer: Some("Qualcomm"), soc_model: Some(model), soc_id, ..Default::default() };
+        let voice_hal::soc_registry::SocIdentityResolution::Matched(e) = voice_hal::soc_registry::resolve_soc_identity(&sigs) else { panic!("no match for {model}"); };
+        voice_hal::NpuCapability {
+            vendor: voice_hal::NpuVendor::QualcommHexagon { arch: e.hexagon_arch },
+            fast_rpc_accessible: true,
+            auth_policy: voice_hal::AccelAuthPolicy::Authoritative { soc_id: e.id, backend_id: e.backend, target_tag: e.target_tag, hexagon_arch: e.hexagon_arch, native_w4a16: true, native_fp16: e.native_fp16, physical_vtcm_mb: e.physical_vtcm_mb },
+        }
+    };
+    let tmp = TempTestDir::new("ace_caps");
+    let (sm7675, sm8550) = (npu_for_soc("SM7675", Some("632")), npu_for_soc("SM8550", Some("519")));
+    let (sm8950, sm8975) = (npu_for_soc("SM8950", Some("735")), npu_for_soc("SM8975", Some("707")));
+    assert!(check_bundle_manifest_requirements(&tmp.0, &sm7675).is_ok());
+
+    let m = tmp.0.join("accel_bundle_manifest.json");
+    std::fs::write(&m, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v73","subgraphs":{"music0":{}}}"#).unwrap();
+    assert!(check_bundle_manifest_requirements(&tmp.0, &sm7675).is_err());
+    assert!(check_bundle_manifest_requirements(&tmp.0, &sm8550).is_ok());
+    std::fs::write(&m, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v85","requires":{"fp16":true,"min_vtcm_mb":12},"subgraphs":{"music0":{}}}"#).unwrap();
+    assert!(check_bundle_manifest_requirements(&tmp.0, &sm8950).is_err());
+    assert!(check_bundle_manifest_requirements(&tmp.0, &sm8975).is_ok());
+    std::fs::write(&m, r#"{"broken":true}"#).unwrap();
+    assert!(check_bundle_manifest_requirements(&tmp.0, &sm8550).is_err());
+
+    // Flash::activate_npu enforces capability checks on both root and nested subgraph dirs.
+    struct NoOpenBackend(Arc<AccelBackendHealth>, std::sync::atomic::AtomicBool);
+    impl AccelBackend for NoOpenBackend {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v73").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.0 }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.1.store(true, Ordering::SeqCst);
+            Err(invalid("must not open"))
+        }
+    }
+    let sg_dir = tmp.0.join("music0");
+    std::fs::create_dir_all(&sg_dir).unwrap();
+    let _ = std::fs::remove_file(&m);
+    std::fs::write(sg_dir.join("audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#)).unwrap();
+    std::fs::write(sg_dir.join("accel_bundle_manifest.json"), r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v85","requires":{"fp16":true,"min_vtcm_mb":12},"subgraphs":{"music0":{}}}"#).unwrap();
+    let be = Arc::new(NoOpenBackend(Arc::new(AccelBackendHealth::new()), std::sync::atomic::AtomicBool::new(false)));
+    let nested_flash = Flash::from_backend(be.clone(), &tmp.0, &["music0"], PerfHint::Balanced, None, false, None, None).unwrap().with_npu(Some(sm8950));
+    assert!(nested_flash.activate_npu().is_err());
+    assert!(!be.1.load(Ordering::SeqCst));
+}

@@ -123,7 +123,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertTrue(res.ok)
         assertEquals("OK", res.code)
@@ -136,7 +136,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertNotNull(verified)
         assertTrue(verified!!.signatureVerified)
@@ -149,7 +149,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertEquals(1, listed.size)
         assertEquals("bbpack", listed[0].toLocalModelMap()["format"])
@@ -168,7 +168,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertFalse(npuRes.ok)
         assertEquals("UNTRUSTED_SIGNATURE", npuRes.code)
@@ -181,7 +181,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertTrue(cpuRes.ok)
         assertFalse(cpuRes.hasAccel)
@@ -191,7 +191,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertNotNull(verifiedCpu)
         assertFalse(verifiedCpu!!.allowsSourceAccel)
@@ -209,7 +209,7 @@ class BbpackInstallerTest {
         )
         assertEquals(
             "SHA256_MISMATCH",
-            BbpackInstaller.installFromZip(tampered, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+            BbpackInstaller.installFromZip(tampered, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).code,
         )
 
         val stray = validSignedNpuZip(
@@ -218,7 +218,7 @@ class BbpackInstallerTest {
         )
         assertEquals(
             "MANIFEST_FILE_MISMATCH",
-            BbpackInstaller.installFromZip(stray, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+            BbpackInstaller.installFromZip(stray, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).code,
         )
 
         val zipSlip = validSignedNpuZip(
@@ -227,7 +227,7 @@ class BbpackInstallerTest {
         )
         assertEquals(
             "PATH_TRAVERSAL",
-            BbpackInstaller.installFromZip(zipSlip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+            BbpackInstaller.installFromZip(zipSlip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).code,
         )
         assertFalse(File(base, "evil.txt").exists())
     }
@@ -240,13 +240,13 @@ class BbpackInstallerTest {
         val v79Zip = validSignedNpuZip(File(base, "v79.bbpack"))
         assertEquals(
             "APP_UPDATE_REQUIRED",
-            BbpackInstaller.installFromZip(v79Zip, modelsDir, base, TRUSTED_KEYS, 9L, "v79").code,
+            BbpackInstaller.installFromZip(v79Zip, modelsDir, base, TRUSTED_KEYS, 9L, "v79", "supported", 8).code,
         )
 
         val v81Zip = validSignedNpuZip(File(base, "v81.bbpack"), manifestJson = M81_JSON, sigHex = SIG81_HEX)
         assertEquals(
             "ARCH_INCOMPATIBLE",
-            BbpackInstaller.installFromZip(v81Zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+            BbpackInstaller.installFromZip(v81Zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).code,
         )
     }
 
@@ -256,7 +256,7 @@ class BbpackInstallerTest {
         val modelsDir = File(base, "models")
 
         val v1 = validSignedNpuZip(File(base, "v1.bbpack"), manifestJson = M1_JSON, sigHex = SIG1_HEX)
-        assertTrue(BbpackInstaller.installFromZip(v1, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(v1, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
         assertEquals(
             "model-v4",
             BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-v4-v79"), base, TRUSTED_KEYS, 10L, "v79")!!.manifest.packVersion,
@@ -269,7 +269,7 @@ class BbpackInstallerTest {
             sigHex = SIG2_HEX,
             graphBytes = "corrupted".toByteArray(StandardCharsets.UTF_8),
         )
-        assertFalse(BbpackInstaller.installFromZip(badV2, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertFalse(BbpackInstaller.installFromZip(badV2, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
         assertEquals(
             "model-v4",
             BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-v4-v79"), base, TRUSTED_KEYS, 10L, "v79")!!.manifest.packVersion,
@@ -277,7 +277,7 @@ class BbpackInstallerTest {
 
         // Valid upgrade atomically replaces model-v4 with model-v5.
         val v2 = validSignedNpuZip(File(base, "v2.bbpack"), manifestJson = M2_JSON, sigHex = SIG2_HEX)
-        assertTrue(BbpackInstaller.installFromZip(v2, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(v2, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
         assertEquals(
             "model-v5",
             BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "voxcpm2-v4-v79"), base, TRUSTED_KEYS, 10L, "v79")!!.manifest.packVersion,
@@ -289,20 +289,20 @@ class BbpackInstallerTest {
         val base = tempFolder.newFolder("load_verify")
         val modelsDir = File(base, "models")
         val zip = validSignedNpuZip(File(base, "v4.bbpack"))
-        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
 
         val packDir = File(modelsDir, "voxcpm2-v4-v79")
         val graph = File(packDir, "accel/qnn/graph.bin")
         val original = graph.readBytes()
         graph.writeBytes("tampered!".toByteArray(StandardCharsets.UTF_8))
-        val afterTamper = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")
+        val afterTamper = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)
         assertNotNull(afterTamper)
         assertFalse(afterTamper!!.allowsSourceAccel)
 
         graph.writeBytes(original)
         val sigFile = File(packDir, "pack_manifest.sig")
         assertTrue(sigFile.delete())
-        val afterNoSig = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")
+        val afterNoSig = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)
         assertNotNull(afterNoSig)
         assertFalse(afterNoSig!!.signatureVerified)
         assertFalse(afterNoSig.allowsSourceAccel)
@@ -319,7 +319,7 @@ class BbpackInstallerTest {
         assertTrue(File(outside, "keep.txt").exists())
 
         val zip = unsignedCpuZip(File(base, "cpu.bbpack"))
-        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
         val symLink = File(modelsDir, "sym-pack")
         Files.createSymbolicLink(symLink.toPath(), outside.toPath())
         assertFalse(BbpackInstaller.deleteInstalledPack(modelsDir, "sym-pack", base))
@@ -342,7 +342,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
             freeSpaceProvider = { 1024L },
         )
         assertFalse(res.ok)
@@ -379,7 +379,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         ) {}
         assertEquals(true, res["ok"])
         assertEquals("voxcpm2-v4-v79", res["packId"])
@@ -396,10 +396,10 @@ class BbpackInstallerTest {
         val base = tempFolder.newFolder("b1_accel_toctou")
         val modelsDir = File(base, "models")
         val zip = validSignedNpuZip(File(base, "v4.bbpack"))
-        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
 
         val packDir = File(modelsDir, "voxcpm2-v4-v79")
-        val verified = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val verified = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertTrue(verified.allowsSourceAccel)
         assertEquals(
             setOf("graph.bin", "accel_bundle_manifest.json"),
@@ -431,7 +431,7 @@ class BbpackInstallerTest {
         // Extra rogue file placed inside accel/qnn/ causes verifyInstalledPackDir to fail closed.
         val rogue = File(packDir, "accel/qnn/evil.bin")
         rogue.writeText("rogue")
-        val afterExtra = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val afterExtra = BbpackInstaller.verifyInstalledPackDir(packDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertFalse(afterExtra.allowsSourceAccel)
         assertTrue(afterExtra.signedAccelFiles.isEmpty())
     }
@@ -448,7 +448,7 @@ class BbpackInstallerTest {
         // Place a regular file with the same name as packId.
         File(modelsDir, "voxcpm2-cpu").writeBytes(qttsBytes())
         val zip = unsignedCpuZip(File(base, "cpu.bbpack"), packId = "voxcpm2-cpu")
-        val res = BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79")
+        val res = BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)
         assertFalse(res.ok)
         assertEquals("CONFLICT_WITH_FILE", res.code)
         assertTrue(File(modelsDir, "voxcpm2-cpu").isFile)
@@ -466,7 +466,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
             isCancelled = {
                 checks += 1
                 checks >= 2
@@ -610,7 +610,7 @@ class BbpackInstallerTest {
         assertTrue(BbpackInstaller.hasSymlinkOrSpecialUnixEntry(zip))
         assertEquals(
             "SYMLINK_REJECTED",
-            BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").code,
+            BbpackInstaller.installFromZip(zip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).code,
         )
     }
 
@@ -730,7 +730,7 @@ class BbpackInstallerTest {
                     boundaryDir = base,
                     trustedPublicKeys = TRUSTED_KEYS,
                     currentAppVersionCode = 10L,
-                    deviceHexagonArch = "v79",
+                    deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
                     isCancelled = cancelled::get,
                     commitLock = commitLock,
                 ),
@@ -765,7 +765,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertTrue(installed.ok)
         val packDir = File(modelsDir, requireNotNull(installed.packId))
@@ -779,7 +779,7 @@ class BbpackInstallerTest {
                         boundaryDir = base,
                         trustedPublicKeys = TRUSTED_KEYS,
                         currentAppVersionCode = 10L,
-                        deviceHexagonArch = "v79",
+                        deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
                     ),
                 )
             } finally {
@@ -853,7 +853,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
             commitLock = commitLock,
             clockMs = { timeMs.also { timeMs += 100L } },
             onProgress = { stage, processed, total ->
@@ -919,7 +919,7 @@ class BbpackInstallerTest {
                 boundaryDir = base,
                 trustedPublicKeys = TRUSTED_KEYS,
                 currentAppVersionCode = 10L,
-                deviceHexagonArch = "v79",
+                deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
                 emitCompletedOnFinish = emitCompleted,
             ) { events.add(it) }
             assertEquals(true, res["ok"])
@@ -958,7 +958,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
             isCancelled = token::isCancelled,
             commitLock = commitLock,
             onCommitted = {
@@ -1006,7 +1006,7 @@ class BbpackInstallerTest {
             expectedBytes = zipBytes.size.toLong(),
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         ) { fastPathEvents.add(it) }
         assertEquals(true, resFast["ok"])
         assertEquals(0, fastPathCalls)
@@ -1043,7 +1043,7 @@ class BbpackInstallerTest {
             expectedBytes = 0L,
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         ) { events416.add(it) }
         assertEquals(true, res416["ok"])
         assertEquals(1, calls416)
@@ -1088,7 +1088,7 @@ class BbpackInstallerTest {
                                     boundaryDir = base,
                                     trustedPublicKeys = TRUSTED_KEYS,
                                     currentAppVersionCode = 10L,
-                                    deviceHexagonArch = "v79",
+                                    deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
                                 )
                             }
                         }
@@ -1153,13 +1153,13 @@ class BbpackInstallerTest {
         val base = tempFolder.newFolder("stale_backup_trash_registry")
         val modelsDir = File(base, "models").apply { mkdirs() }
         val v1 = validSignedNpuZip(File(base, "v1.bbpack"), manifestJson = M1_JSON, sigHex = SIG1_HEX)
-        assertTrue(BbpackInstaller.installFromZip(v1, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(v1, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
 
         val staleBackup = File(modelsDir, "${BbpackInstaller.BACKUP_PREFIX}voxcpm2-v4-v79").apply { mkdirs() }
         File(staleBackup, "old.txt").writeText("stale")
 
         val v2 = validSignedNpuZip(File(base, "v2.bbpack"), manifestJson = M2_JSON, sigHex = SIG2_HEX)
-        assertTrue(BbpackInstaller.installFromZip(v2, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(v2, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
 
         val leftover = modelsDir.listFiles().orEmpty().filter {
             it.name.startsWith(BbpackInstaller.TRASH_PREFIX) ||
@@ -1244,14 +1244,14 @@ class BbpackInstallerTest {
 
         // 1. Valid signed NPU pack -> NOT rejected.
         val npuZip = validSignedNpuZip(File(base, "npu.bbpack"))
-        assertTrue(BbpackInstaller.installFromZip(npuZip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(npuZip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
         val npuPackDir = File(modelsDir, "voxcpm2-v4-v79")
-        val validNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val validNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertTrue(validNpu.signatureVerified)
         assertFalse(validNpu.isSignatureRejected)
 
         // 2. Valid signed NPU pack on incompatible arch -> NOT misblamed as signature rejection.
-        val wrongArchNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v75")!!
+        val wrongArchNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v75", "supported", 8)!!
         assertEquals("ARCH_INCOMPATIBLE", wrongArchNpu.incompatibleReason)
         assertTrue(wrongArchNpu.signatureVerified)
         assertFalse(wrongArchNpu.isSignatureRejected)
@@ -1259,14 +1259,14 @@ class BbpackInstallerTest {
         // 3. NPU pack with corrupted signature -> signatureRejected = true.
         val sigFile = File(npuPackDir, "pack_manifest.sig")
         sigFile.writeText("0".repeat(128))
-        val badSigNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val badSigNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertFalse(badSigNpu.signatureVerified)
         assertFalse(badSigNpu.allowsSourceAccel)
         assertTrue(badSigNpu.isSignatureRejected)
 
         // 4. NPU pack with missing signature -> signatureRejected = true (still CPU-compatible).
         assertTrue(sigFile.delete())
-        val noSigNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val noSigNpu = BbpackInstaller.verifyInstalledPackDir(npuPackDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertFalse(noSigNpu.signatureVerified)
         assertFalse(noSigNpu.allowsSourceAccel)
         assertTrue(noSigNpu.compatible)
@@ -1274,9 +1274,9 @@ class BbpackInstallerTest {
 
         // 5. Unsigned CPU pack (accelBackend = "none", no sig file) -> NO false positive.
         val cpuZip = unsignedCpuZip(File(base, "cpu.bbpack"))
-        assertTrue(BbpackInstaller.installFromZip(cpuZip, modelsDir, base, TRUSTED_KEYS, 10L, "v79").ok)
+        assertTrue(BbpackInstaller.installFromZip(cpuZip, modelsDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8).ok)
         val cpuPackDir = File(modelsDir, "voxcpm2-cpu")
-        val unsignedCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val unsignedCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertFalse(unsignedCpu.signatureVerified)
         assertFalse(unsignedCpu.signaturePresent)
         assertFalse(unsignedCpu.isSignatureRejected)
@@ -1284,7 +1284,7 @@ class BbpackInstallerTest {
         // 6. CPU pack with an invalid signature file present -> signatureRejected = true.
         val cpuSigFile = File(cpuPackDir, "pack_manifest.sig")
         cpuSigFile.writeText("deadbeef")
-        val badSigCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val badSigCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertFalse(badSigCpu.signatureVerified)
         assertTrue(badSigCpu.signaturePresent)
         assertTrue(badSigCpu.isSignatureRejected)
@@ -1293,7 +1293,7 @@ class BbpackInstallerTest {
         assertTrue(cpuSigFile.delete())
         val dummyTarget = File(base, "dummy.sig").apply { writeText("0".repeat(128)) }
         Files.createSymbolicLink(cpuSigFile.toPath(), dummyTarget.toPath())
-        val symSigCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79")!!
+        val symSigCpu = BbpackInstaller.verifyInstalledPackDir(cpuPackDir, base, TRUSTED_KEYS, 10L, "v79", "supported", 8)!!
         assertFalse(symSigCpu.signatureVerified)
         assertTrue(symSigCpu.signaturePresent)
         assertTrue(symSigCpu.isSignatureRejected)
@@ -1350,7 +1350,7 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = trustedKeys,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertTrue("Expected legacy pack with prosody/ to install cleanly: ${res.code}", res.ok)
         assertEquals("voxcpm2-legacy-v79", res.packId)
@@ -1362,10 +1362,39 @@ class BbpackInstallerTest {
             boundaryDir = base,
             trustedPublicKeys = trustedKeys,
             currentAppVersionCode = 10L,
-            deviceHexagonArch = "v79",
+            deviceHexagonArch = "v79", deviceNativeFp16 = "supported", devicePhysicalVtcmMb = 8,
         )
         assertNotNull(verified)
         assertTrue(verified!!.signatureVerified)
         assertTrue(verified.allowsSourceAccel)
+    }
+
+    @Test
+    fun installAndVerifyRejectIncompatibleFp16AndVtcmCapabilities() {
+        val base = tempFolder.newFolder("bbpack_caps")
+        val modelsDir = File(base, "models").apply { mkdirs() }
+        val kp = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val trustedKeys = listOf(kp.public.encoded.takeLast(32).toByteArray())
+        val model = qttsBytes()
+        val graph = "CTX".toByteArray(StandardCharsets.UTF_8)
+        val graphSha = sha256Hex(graph)
+        fun buildPack(name: String, arch: String, accelJson: String): File {
+            val ab = accelJson.toByteArray(StandardCharsets.UTF_8)
+            val files = """"accel/qnn/accel_bundle_manifest.json":"${sha256Hex(ab)}","accel/qnn/graph.bin":"$graphSha","model.qtts":"${sha256Hex(model)}""""
+            val mb = """{"accelBackend":"qnn","files":{$files},"minAppVersionCode":10,"modelFile":"model.qtts","modelFp":"$FP_HEX","modelId":"voxcpm2","packId":"$name","packSchemaVersion":1,"packVersion":"model-v4","qnnSdkVersion":"2.53.0","targetArch":"$arch"}""".toByteArray(StandardCharsets.UTF_8)
+            val sig = java.security.Signature.getInstance("Ed25519").run { initSign(kp.private); update(mb); sign().joinToString("") { "%02x".format(it) } }
+            return writeZip(File(base, "$name.bbpack"), listOf("pack_manifest.json" to mb, "pack_manifest.sig" to sig.toByteArray(StandardCharsets.US_ASCII), "model.qtts" to model, "accel/qnn/graph.bin" to graph, "accel/qnn/accel_bundle_manifest.json" to ab))
+        }
+        val v73Zip = buildPack("vox-v73", "v73", """{"schema_version":1,"backend_id":"qnn","files":{"graph.bin":"$graphSha"}}""")
+        assertEquals("FP16_UNKNOWN", BbpackInstaller.installFromZip(v73Zip, modelsDir, base, trustedKeys, 10L, "v73").code)
+        assertEquals("FP16_UNSUPPORTED", BbpackInstaller.installFromZip(v73Zip, modelsDir, base, trustedKeys, 10L, "v73", "unsupported", 4).code)
+        assertTrue(BbpackInstaller.installFromZip(v73Zip, modelsDir, base, trustedKeys, 10L, "v73", "supported", 0).ok)
+        val ver7675 = BbpackInstaller.verifyInstalledPackDir(File(modelsDir, "vox-v73"), base, trustedKeys, 10L, "v73", "unsupported", 4)!!
+        assertFalse(ver7675.compatible)
+        assertEquals("FP16_UNSUPPORTED", ver7675.incompatibleReason)
+        val v85Zip = buildPack("vox-v85-12m", "v85", """{"schema_version":1,"backend_id":"qnn","requires":{"fp16":true,"min_vtcm_mb":12},"files":{"graph.bin":"$graphSha"}}""")
+        assertEquals("VTCM_UNKNOWN", BbpackInstaller.installFromZip(v85Zip, modelsDir, base, trustedKeys, 10L, "v85", "supported", 0).code)
+        assertEquals("VTCM_INSUFFICIENT", BbpackInstaller.installFromZip(v85Zip, modelsDir, base, trustedKeys, 10L, "v85", "supported", 8).code)
+        assertTrue(BbpackInstaller.installFromZip(v85Zip, modelsDir, base, trustedKeys, 10L, "v85", "supported", 12).ok)
     }
 }

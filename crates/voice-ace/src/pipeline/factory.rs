@@ -267,7 +267,8 @@ impl ModelFactory for AceModelFactory {
                 VK_ACE_MODE_FP32,
                 Some(backend_arc),
             )?
-            .with_thermal(Arc::clone(&req.thermal)),
+            .with_thermal(Arc::clone(&req.thermal))
+            .with_npu(req.device.npu),
         );
         Ok(Arc::new(AceLoadedModel::new(pipeline, model_id)))
     }

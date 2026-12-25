@@ -221,6 +221,15 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
             }
             BundleManifestStatus::Absent => (None, None),
             BundleManifestStatus::Valid(meta) => {
+                if let Err(cap_err) = meta.requirements.check_device(&profile.npu) {
+                    diagnostics::log(|| {
+                        format!(
+                            "[voice-hetero] candidate `{backend_id}` bundle in {} incompatible with device ({cap_err}); trying next",
+                            backend_cache_dir.display()
+                        )
+                    });
+                    continue;
+                }
                 if !meta.subgraphs.iter().any(|s| s == &locdit_b1_id) {
                     diagnostics::log(|| {
                         format!(

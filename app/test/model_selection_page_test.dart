@@ -3635,6 +3635,20 @@ void main() {
           reason: '$vendor should stay unsupported even with LiteRT plugin',
         );
       }
+
+      // Pre-download capability filter: requiresFp16 & minVtcmMb + non-string/int safety.
+      const shaA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      const fp16V73 = ModelTargetArtifact(version: 'v4', fileName: 'vox-v73.bbpack', sizeBytes: 1000, sha256: shaA, cnPath: '', intlUrl: '', requiresFp16: true);
+      const vtcm12V85 = ModelTargetArtifact(version: 'v4', fileName: 'vox-v85.bbpack', sizeBytes: 1000, sha256: shaA, cnPath: '', intlUrl: '', requiresFp16: true, minVtcmMb: 12);
+      const capEntry = ModelCatalogEntry(id: 'voxcpm2', name: 'VoxCPM2', sizeBytes: 1000, capabilities: [ModelCapability.tts], status: ModelCatalogStatus.available, targets: {'v73': fp16V73, 'v85': vtcm12V85});
+      expect(resolveCatalogTargetForDevice(capEntry, const DeviceModelGuideInfo(hexagonArch: 'v73', nativeFp16: 'unsupported')), isNull);
+      expect(resolveCatalogTargetForDevice(capEntry, const DeviceModelGuideInfo(hexagonArch: 'v73', nativeFp16: 'supported')), fp16V73);
+      for (final vtcm in [0, 8]) {
+        expect(resolveCatalogTargetForDevice(capEntry, DeviceModelGuideInfo(hexagonArch: 'v85', nativeFp16: 'supported', physicalVtcmMb: vtcm)), isNull);
+      }
+      expect(resolveCatalogTargetForDevice(capEntry, DeviceModelGuideInfo.fromMap({'hexagonArch': 'v85', 'nativeFp16': 'supported', 'physicalVtcmMb': 12})), vtcm12V85);
+      final malformed = DeviceModelGuideInfo.fromMap({'nativeFp16': 123, 'physicalVtcmMb': '12'});
+      expect((malformed.nativeFp16, malformed.physicalVtcmMb), ('unknown', 0));
     },
   );
 

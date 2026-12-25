@@ -1108,3 +1108,28 @@ fn ming_validates_pcm_before_delivery_without_rejecting_short_pauses() {
         assert!(check_ming_pcm(&[0.01, s]).is_err());
     }
 }
+
+#[test]
+fn ming_activate_npu_rechecks_bundle_capabilities() {
+    let dir = std::env::temp_dir().join(format!("ming_caps_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let npu = |model: &str, soc_id: Option<&str>| {
+        let sigs = voice_hal::soc_registry::SocSignals { soc_manufacturer: Some("Qualcomm"), soc_model: Some(model), soc_id, ..Default::default() };
+        let voice_hal::soc_registry::SocIdentityResolution::Matched(e) = voice_hal::soc_registry::resolve_soc_identity(&sigs) else { panic!("no match"); };
+        voice_hal::NpuCapability {
+            vendor: voice_hal::NpuVendor::QualcommHexagon { arch: e.hexagon_arch },
+            fast_rpc_accessible: true,
+            auth_policy: voice_hal::AccelAuthPolicy::Authoritative { soc_id: e.id, backend_id: e.backend, target_tag: e.target_tag, hexagon_arch: e.hexagon_arch, native_w4a16: true, native_fp16: e.native_fp16, physical_vtcm_mb: e.physical_vtcm_mb },
+        }
+    };
+    let (sm7675, sm8550) = (npu("SM7675", Some("632")), npu("SM8550", Some("519")));
+    assert!(check_ming_bundle_caps(&dir, &sm7675).is_ok());
+    let m = dir.join("accel_bundle_manifest.json");
+    std::fs::write(&m, r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v73","subgraphs":["ming.dit"]}"#).unwrap();
+    assert!(check_ming_bundle_caps(&dir, &sm7675).is_err());
+    assert!(check_ming_bundle_caps(&dir, &sm8550).is_ok());
+    std::fs::write(&m, r#"{"broken":true}"#).unwrap();
+    assert!(check_ming_bundle_caps(&dir, &sm8550).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

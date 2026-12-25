@@ -132,12 +132,22 @@ SYMBOLS_DIR="${SYMBOLS_DIR:-${OUT_DIR}/symbols}"
 DEBUG_SO="${SYMBOLS_DIR}/libvoice_plugin_litert.so.debug"
 mkdir -p "${OUT_DIR}" "${SYMBOLS_DIR}"
 
+EXTRA_DEFS=()
+if [[ -n "${LITERT_VERSION:-}" ]]; then
+    if [[ ! "${LITERT_VERSION}" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$ ]]; then
+        echo "ERROR: Invalid LITERT_VERSION '${LITERT_VERSION}'." >&2
+        exit 1
+    fi
+    EXTRA_DEFS+=("-DVOICE_LITERT_SDK_VERSION=\"${LITERT_VERSION}\"")
+fi
+
 echo "[build] Compiling ${OUT_SO} (target=${TARGET}, 16KB page aligned, -Werror, build-id=sha1)..."
 "${CXX}" \
     -std=c++17 \
     -O3 \
     -g1 \
     "${PREFIX_FLAGS[@]}" \
+    "${EXTRA_DEFS[@]}" \
     -fPIC \
     -fvisibility=hidden \
     -fvisibility-inlines-hidden \

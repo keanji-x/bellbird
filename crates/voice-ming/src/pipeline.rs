@@ -56,6 +56,23 @@ fn resolve_ming_decode_perf_hint(
     decode_perf_hint(base_hint)
 }
 
+fn check_ming_bundle_caps(graphs: &Path, npu: &voice_hal::NpuCapability) -> Result<(), TtsError> {
+    match voice_runtime::accel::read_bundle_manifest_catalog(
+        graphs,
+        &mut observation::Catalog::default(),
+        &[],
+    ) {
+        voice_runtime::accel::BundleManifestStatus::Absent => Ok(()),
+        voice_runtime::accel::BundleManifestStatus::Invalid => Err(TtsError::InvalidModel(
+            format!("invalid accel_bundle_manifest.json in {}", graphs.display()),
+        )),
+        voice_runtime::accel::BundleManifestStatus::Valid(meta) => meta
+            .requirements
+            .check_device(npu)
+            .map_err(|r| TtsError::InvalidModel(format!("device capability mismatch: {r}"))),
+    }
+}
+
 fn check_ming_pcm(pcm: &[f32]) -> Result<(), TtsError> {
     if pcm.iter().any(|s| !s.is_finite()) {
         return Err(TtsError::Internal("non-finite Ming waveform".into()));
@@ -430,6 +447,7 @@ impl LoadedModel for MingPipeline {
         if !self.is_healthy() {
             return Err(TtsError::Internal("reload failed Ming backend".into()));
         }
+        check_ming_bundle_caps(&self.graphs, &self.profile.npu)?;
         let epoch = {
             let slot = self.resident.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_some() {

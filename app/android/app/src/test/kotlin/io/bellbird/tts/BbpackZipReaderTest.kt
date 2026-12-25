@@ -440,6 +440,8 @@ class BbpackZipReaderTest {
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
             deviceHexagonArch = "v79",
+            deviceNativeFp16 = "supported",
+            devicePhysicalVtcmMb = 8,
             alreadyDownloaded = true,
             freeSpaceProvider = { 100L * 1024 * 1024 * 1024 },
         )
@@ -454,6 +456,8 @@ class BbpackZipReaderTest {
             trustedPublicKeys = TRUSTED_KEYS,
             currentAppVersionCode = 10L,
             deviceHexagonArch = "v79",
+            deviceNativeFp16 = "supported",
+            devicePhysicalVtcmMb = 8,
         )
         assertNotNull(verified)
         assertTrue(verified!!.allowsSourceAccel)
