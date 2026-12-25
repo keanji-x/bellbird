@@ -117,6 +117,7 @@ class MusicRadioPlaybackSnapshot {
   }
 
   void resetIdleTuneMetrics() {
+    segmentId = '';
     positionMs = 0;
     lastObservedPosMs = 0;
     durationMs = 0;
