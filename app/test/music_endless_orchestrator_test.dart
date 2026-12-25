@@ -92,7 +92,11 @@ void main() {
         onStartNewSegment: (gen, {continueRolling = false}) async {
           freshStarts.add(gen);
         },
-        onPlayLocalTrack: (track, {required resumeRadioAfter}) async {
+        onPlayLocalTrack: (
+          track, {
+          required resumeRadioAfter,
+          preserveBackgroundQueue = false,
+        }) async {
           localAttempts.add(track.id);
           return onLocalPlay(track, resumeRadioAfter);
         },

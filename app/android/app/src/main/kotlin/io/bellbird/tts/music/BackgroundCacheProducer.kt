@@ -65,7 +65,8 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun tryStart(jobId: String, segmentId: String, presetId: String, seed: Long, sessionEpoch: Long): Pair<StartResult, BackgroundJobSlot?> = synchronized(lock) {
         if (sessionEpoch < 0L || (currentEpoch > 0L && (sessionEpoch == 0L || sessionEpoch < currentEpoch))) {
             val code = if (sessionEpoch < 0L) "INVALID_REQUEST" else "STALE_EPOCH"
-            emit(BackgroundJobEvent(jobId, segmentId, presetId, seed, "cancelled", sessionEpoch, reason = "stale_epoch"))
+            val emittedEpoch = if (code == "STALE_EPOCH") currentEpoch else sessionEpoch
+            emit(BackgroundJobEvent(jobId, segmentId, presetId, seed, "cancelled", emittedEpoch, reason = "stale_epoch"))
             return@synchronized StartResult.Rejected(code) to null
         }
         if (sessionEpoch > currentEpoch) currentEpoch = sessionEpoch

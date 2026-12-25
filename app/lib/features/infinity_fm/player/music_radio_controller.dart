@@ -100,18 +100,24 @@ class MusicRadioController extends ChangeNotifier {
       onNotify: _notify,
       onStartNewSegment: (gen, {continueRolling = false}) =>
           _startNewSegment(gen, continueRolling: continueRolling),
-      onPlayLocalTrack: (candidate, {required resumeRadioAfter}) =>
+      onPlayLocalTrack: (
+        candidate, {
+        required resumeRadioAfter,
+        preserveBackgroundQueue = false,
+      }) =>
           candidate.isFavorite
           ? playFavorite(
               candidate.id,
               resumeRadioAfter: resumeRadioAfter,
               fallbackToFreshOnFailure: false,
+              preserveBackgroundQueue: preserveBackgroundQueue,
             )
           : playCachedTrack(
               candidate.id,
               startPositionMs: 0,
               resumeRadioAfter: resumeRadioAfter,
               fallbackToFreshOnFailure: false,
+              preserveBackgroundQueue: preserveBackgroundQueue,
             ),
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
       isBufferingUnconfirmed: () => _continuation.bufferingPaused,
@@ -130,7 +136,7 @@ class MusicRadioController extends ChangeNotifier {
       isBenchmarkActive: () => _benchmark.hasActiveSegment,
       currentTune: () => _tune,
       currentSessionEpoch: () => _sessionEpoch,
-      bumpSessionEpoch: () => ++_sessionEpoch,
+      bumpSessionEpoch: _bumpSessionEpoch,
       buildMeta: _snapshotMetaForCurrentTune,
       compileNextPlan:
           ({
@@ -172,13 +178,10 @@ class MusicRadioController extends ChangeNotifier {
       },
       onReadinessChanged: _recomputeReadiness,
       onNotify: _notify,
-      isRevokedLyricId: (lyricId) =>
-          lyricId != null &&
-          lyricId.isNotEmpty &&
-          !_effectivePoolLyricIdsFor(
-            _studioController.stationById(_tune.presetId),
-          ).contains(lyricId) &&
-          _studioController.lyricById(lyricId)?.inRadioPool != true,
+      isRevokedLyricId: _isBackgroundLyricRevoked,
+      onObserveSessionEpoch: _observeSessionEpoch,
+      onJobStarted: _recordRenderStartTiming,
+      onJobCompleted: _settleRenderTimingAndRtf,
     );
     _skipCoordinator = MusicSkipCoordinator(
       bridge: bridge,
@@ -244,15 +247,7 @@ class MusicRadioController extends ChangeNotifier {
         _renderTimingBySeg.remove(segId);
         _commitPendingFavoritesForSegment(segId, isRetry: true);
       },
-      onVerifiedRenderComplete: (segId) {
-        final timing = _renderTimingBySeg.remove(segId);
-        if (timing != null && timing.plannedDurationMs > 0) {
-          final elapsedMs = _nowMs() - timing.startedAtMs;
-          if (elapsedMs > 0) {
-            _endless.recordObservedRtf(elapsedMs / timing.plannedDurationMs);
-          }
-        }
-      },
+      onVerifiedRenderComplete: _settleRenderTimingAndRtf,
       onThermalRecoveredFromCooldown: _consumePendingStartAfterCooldown,
       onPlaybackFailed: _onSegmentPlaybackFailed,
       onSegmentPlaying: (segId) {
@@ -314,9 +309,56 @@ class MusicRadioController extends ChangeNotifier {
   bool _active = false;
   int _loadingCachedTrackSeq = 0;
   int? _loadingCachedTrackOpGen;
+  static int _globalSessionEpoch = 0;
+
   int _opGen = 0;
   int _activeEngineGeneration = -1;
-  int _sessionEpoch = 0;
+  int _sessionEpoch = _globalSessionEpoch;
+
+  int _bumpSessionEpoch() {
+    _sessionEpoch = ++_globalSessionEpoch;
+    return _sessionEpoch;
+  }
+
+  void _observeSessionEpoch(int epoch) {
+    if (epoch > _globalSessionEpoch) _globalSessionEpoch = epoch;
+    if (epoch > _sessionEpoch) _sessionEpoch = epoch;
+  }
+
+  void _recordRenderStartTiming(String segmentId, int plannedDurationMs) {
+    if (segmentId.isEmpty || plannedDurationMs <= 0) return;
+    if (_renderTimingBySeg.length >= 4) {
+      _renderTimingBySeg.remove(_renderTimingBySeg.keys.first);
+    }
+    _renderTimingBySeg[segmentId] = (
+      startedAtMs: _nowMs(),
+      plannedDurationMs: plannedDurationMs,
+    );
+  }
+
+  void _settleRenderTimingAndRtf(String segId) {
+    final timing = _renderTimingBySeg.remove(segId);
+    if (timing != null && timing.plannedDurationMs > 0) {
+      final elapsedMs = _nowMs() - timing.startedAtMs;
+      if (elapsedMs > 0) {
+        _endless.recordObservedRtf(elapsedMs / timing.plannedDurationMs);
+      }
+    }
+  }
+
+  bool _isBackgroundLyricRevoked(String? lyricId) {
+    if (lyricId == null || lyricId.isEmpty) return false;
+    if (_explicitInstrumentalMode) return true;
+    if (_studioController.lyricById(lyricId) == null) return true;
+    if (_pendingPoolDisableTokens[lyricId]?.isNotEmpty ?? false) return true;
+    if (_pendingPoolEnableTokens[lyricId]?.isNotEmpty ?? false) return true;
+    if (_tune.activeLyricId == lyricId && _playbackMode == MusicPlaybackMode.radio) {
+      return false;
+    }
+    return !_effectivePoolLyricIdsFor(
+      _studioController.stationById(_tune.presetId),
+    ).contains(lyricId);
+  }
   MusicCapabilities _capabilities = MusicCapabilities.defaultAllNpu;
   MusicPlaybackMode _playbackMode = MusicPlaybackMode.radio;
   String? _pinnedLyricId;
@@ -418,9 +460,15 @@ class MusicRadioController extends ChangeNotifier {
   int get positionMs => _snap.positionMs;
   int get durationMs => _snap.durationMs;
   bool get bufferedNext => _replay.ready;
-  int get bufferedMs => _replay.ready
-      ? (_history.findById(_replay.trackId ?? '')?.durationMs ?? 0)
-      : 0;
+  int get bufferedMs {
+    if (!_replay.ready) return 0;
+    final id = _replay.trackId ?? '';
+    if (id.isEmpty) return 0;
+    final cached = _history.findById(id);
+    if (cached != null) return cached.durationMs;
+    final fav = _favoritesState.favorites.where((f) => f.id == id).firstOrNull;
+    return fav?.durationMs ?? 0;
+  }
   MusicGenStage get prebufferStage => _asyncQueue.stage;
   int get prebufferStageCurrent => _asyncQueue.stageCurrent;
   int get prebufferStageTotal => _asyncQueue.stageTotal;
@@ -1190,7 +1238,7 @@ class MusicRadioController extends ChangeNotifier {
     if (recordPreviousStation) _previousStationId = prevPresetId;
     _explicitInstrumentalMode = false;
     _lockedTrackCompleted = false;
-    _sessionEpoch++;
+    final epoch = _bumpSessionEpoch();
     _queuedNextLyricId = null;
     _clearPendingStartAfterCooldown();
     _lastCompiledWasPoolVocal = false;
@@ -1202,7 +1250,7 @@ class MusicRadioController extends ChangeNotifier {
       _takeRegistry.failPendingForSegment(_snap.segmentId);
     }
     _readiness.clearColdIntro();
-    unawaited(bridge.musicCancelBackgroundJob(minSessionEpoch: _sessionEpoch));
+    unawaited(bridge.musicCancelBackgroundJob(minSessionEpoch: epoch));
   }
 
   Future<void> selectStation(
@@ -1527,16 +1575,20 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<bool> prepareColdStationIntro(String stationId) async {
-    if (_disposed) return false;
+    if (_disposed || !allowAutoPrebuffer) return false;
     final st = _studioController.findById(stationId);
     if (st == null) return false;
-    final epoch = ++_sessionEpoch;
+    final epoch = _bumpSessionEpoch();
     final seed = _rolling.allocateSeed();
     final segId = generateSecureStudioId('intro_');
     final jobId = generateSecureStudioId('job_');
-    final introDurationSecs = _capabilities.recommendedSegmentMs > 0
+    final rawIntroSecs = _capabilities.recommendedSegmentMs > 0
         ? _capabilities.recommendedSegmentMs / 1000.0
         : kDefaultMusicSegmentDurationSecs;
+    final maxSecs = _capabilities.maxDurationMs > 0
+        ? _capabilities.maxDurationMs / 1000.0
+        : 120.0;
+    final introDurationSecs = rawIntroSecs.clamp(2.0, maxSecs);
     final plan = MusicPromptCompiler.compile(
       stationId: st.id,
       stationRevision: st.stationRevision,
@@ -1558,8 +1610,12 @@ class MusicRadioController extends ChangeNotifier {
       jobId: jobId,
       sessionEpoch: epoch,
     );
+    if (res.sessionEpoch > _sessionEpoch) {
+      _observeSessionEpoch(res.sessionEpoch);
+    }
     if (_disposed || epoch != _sessionEpoch) return false;
     if (!res.ok) {
+      if (res.code == 'STALE_EPOCH') _bumpSessionEpoch();
       _readiness.clearColdIntro(state: ColdIntroJobState.failed);
       _recomputeReadiness();
       _notify();
@@ -1577,7 +1633,7 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> cancelIntroPreparation() async {
     if (_disposed) return;
-    final epoch = ++_sessionEpoch;
+    final epoch = _bumpSessionEpoch();
     _readiness.clearColdIntro(state: ColdIntroJobState.cancelled);
     _recomputeReadiness();
     _notify();
@@ -1755,7 +1811,9 @@ class MusicRadioController extends ChangeNotifier {
     }
     final catalog = _endless.buildUnifiedCatalog();
     final matched = catalog.where((t) => t.id == segId).firstOrNull;
-    if (matched != null && !_isRevokedSegmentId(segId)) {
+    if (matched != null &&
+        !_isRevokedSegmentId(segId) &&
+        !_isBackgroundLyricRevoked(matched.lyricId)) {
       unawaited(
         _endless.stageSlot(
           ScheduledRadioSlot(source: matched.source, track: matched),
@@ -1802,6 +1860,7 @@ class MusicRadioController extends ChangeNotifier {
         _endless.startLocalRadioSlot(
           localSlot.track!,
           resumeRadioAfter: true,
+          preserveBackgroundQueue: true,
         ),
       );
       return;
@@ -1820,6 +1879,9 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   void _onProductionJobEvent(MusicPlaybackEvent event) {
+    if (event.productionSessionEpoch > _sessionEpoch) {
+      _observeSessionEpoch(event.productionSessionEpoch);
+    }
     if (_asyncQueue.matchesEvent(event)) {
       _asyncQueue.handleProductionJobEvent(event);
       return;
@@ -2348,9 +2410,13 @@ class MusicRadioController extends ChangeNotifier {
         (activeLyricId != null ? _studioController.lyricById(activeLyricId) : null);
     final isColdStart =
         stationReadiness(activeStation.id) == StationReadiness.cold;
-    final recInstSecs = _capabilities.recommendedSegmentMs > 0
+    final rawRecInstSecs = _capabilities.recommendedSegmentMs > 0
         ? _capabilities.recommendedSegmentMs / 1000.0
         : kDefaultMusicSegmentDurationSecs;
+    final maxCapSecs = _capabilities.maxDurationMs > 0
+        ? _capabilities.maxDurationMs / 1000.0
+        : 120.0;
+    final recInstSecs = rawRecInstSecs.clamp(2.0, maxCapSecs);
     final hasExplicitDuration =
         (_tune.durationSecs - kDefaultMusicSegmentDurationSecs).abs() > 1e-6;
     final effectiveDurationOverride = isProbe
@@ -2385,13 +2451,7 @@ class MusicRadioController extends ChangeNotifier {
     );
     if (!isProbe) {
       final plannedMs = (plan.durationSecs * 1000).round();
-      if (_renderTimingBySeg.length >= 4) {
-        _renderTimingBySeg.remove(_renderTimingBySeg.keys.first);
-      }
-      _renderTimingBySeg[segmentId] = (
-        startedAtMs: _nowMs(),
-        plannedDurationMs: plannedMs,
-      );
+      _recordRenderStartTiming(segmentId, plannedMs);
       _takeRegistry.recordTake(
         takeId: segmentId,
         segmentId: segmentId,

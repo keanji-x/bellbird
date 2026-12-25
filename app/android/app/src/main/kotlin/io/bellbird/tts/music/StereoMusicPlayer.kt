@@ -59,7 +59,7 @@ internal class StereoMusicPlayer(
     @Volatile private var lastDispatchedStateSeq: Long = 0L
     @Volatile private var lastServiceDispatchedStateSeq: Long = 0L
     internal val stateLock = Any()
-    internal val slotCoord = DualSlotPlaybackCoordinator(
+    internal val slotCoord: DualSlotPlaybackCoordinator = DualSlotPlaybackCoordinator(
         stateLock = stateLock,
         genGuard = genGuard,
         producerGen = producerGen,
@@ -68,13 +68,14 @@ internal class StereoMusicPlayer(
         thermalGate = thermalGate,
         destroyed = destroyed,
         nowMs = SystemClock::elapsedRealtime,
+        backgroundJobActive = { backgroundCacheProducer.isActive() },
     )
     internal val warmupCoord = MusicWarmupCoordinator(stateLock)
     internal val inFlightHandles = HashSet<StreamProducerHandle>()
     internal val streamDrainTracker = InFlightStreamTracker()
     internal val reloadDrainGate = ReloadDrainGate()
     internal val thermalHandles = ThermalMonitorHandles()
-    internal val backgroundCacheProducer = BackgroundCacheProducer(
+    internal val backgroundCacheProducer: BackgroundCacheProducer = BackgroundCacheProducer(
         appContext = appContext,
         mainHandler = mainHandler,
         stateLock = stateLock,
@@ -89,11 +90,7 @@ internal class StereoMusicPlayer(
                 !thermalGate.canStartPrebuffer() -> "THERMAL_CRITICAL"
                 slotCoord.transitionInProgress ||
                     slotCoord.launchingBufferedNext ||
-                    slotCoord.pendingStreamingHandoff != null ||
-                    slotCoord.rollingSessionId.isNotBlank() ||
-                    slotCoord.activeForegroundHandle?.segment?.rollingSessionId?.isNotBlank() == true ||
-                    slotCoord.bufferedNext?.rollingSessionId?.isNotBlank() == true ||
-                    slotCoord.activePrebufferHandle?.segment?.rollingSessionId?.isNotBlank() == true -> "ROLLING_ACTIVE"
+                    slotCoord.pendingStreamingHandoff != null -> "ROLLING_ACTIVE"
                 foregroundHoldsNpuLocked() -> "NPU_BUSY"
                 else -> null
             }
@@ -309,7 +306,7 @@ internal class StereoMusicPlayer(
             val (ok, _) = executeCrossfadePlan(planToRun)
             if (!ok) {
                 synchronized(stateLock) {
-                    if (!destroyed.get() && slotCoord.prebufferInFlight) {
+                    if (!destroyed.get() && (slotCoord.prebufferInFlight || backgroundCacheProducer.isActive())) {
                         changedToWait = true
                         remoteHandled = true
                     } else {

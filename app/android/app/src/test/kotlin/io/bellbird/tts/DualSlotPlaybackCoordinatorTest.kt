@@ -34,6 +34,7 @@ class DualSlotPlaybackCoordinatorTest {
         val thermalGate = MusicPrebufferThermalGate()
         val destroyed = AtomicBoolean(false)
         var clockMs = 1_000L
+        var bgJobActive = false
         val coord = DualSlotPlaybackCoordinator(
             stateLock = lock,
             genGuard = genGuard,
@@ -43,6 +44,7 @@ class DualSlotPlaybackCoordinatorTest {
             thermalGate = thermalGate,
             destroyed = destroyed,
             nowMs = { clockMs },
+            backgroundJobActive = { bgJobActive },
         )
 
         fun makeBuffered(id: String = "seg_buf", ms: Int = 100): BufferedMusicSegment {
@@ -464,6 +466,51 @@ class DualSlotPlaybackCoordinatorTest {
             assertEquals("paused", snap["state"])
             assertEquals(true, snap["bufferingPaused"])
             assertEquals("seg_snap", snap["segmentId"])
+        }
+    }
+
+    @Test
+    fun automaticCrossfadeRejectedWithoutRetiringActiveForeground() {
+        val h = Harness()
+        val (fg, _) = h.makeBgHandle("seg_fg")
+        val initialProdGen = h.producerGen.get()
+        synchronized(h.lock) {
+            h.coord.activeForegroundHandle = fg
+            h.coord.state = "playing"
+            h.coord.playLoopExiting = false
+            h.coord.bufferedNext = h.makeBuffered("seg_next")
+            val plan = h.coord.prepareCrossfadeOrPromotionLocked(
+                automatic = true,
+                activePlayLoop = true,
+            )
+            assertEquals(CrossfadePlan.Rejected("ALREADY_PLAYING"), plan)
+            assertSame(fg, h.coord.activeForegroundHandle)
+            assertEquals(initialProdGen, h.producerGen.get())
+            assertFalse(fg.segment.isCancelled())
+            assertNotNull(h.coord.bufferedNext)
+        }
+    }
+
+    @Test
+    fun pauseAndResumeRespectActiveBackgroundDiskJob() {
+        val h = Harness()
+        h.bgJobActive = true
+        synchronized(h.lock) {
+            h.coord.state = "idle"
+            val pauseRes = h.coord.resolvePauseLocked()
+            assertTrue(pauseRes.isLatePrebufferPause)
+            assertTrue(h.coord.bufferingPaused)
+            val snap = h.coord.buildStateSnapshotLocked()
+            assertEquals("paused", snap["state"])
+            assertEquals(true, snap["bufferingPaused"])
+
+            val resumeRes = h.coord.resolveResumeLocked(
+                remoteAction = "play",
+                activePlayLoop = false,
+            )
+            assertTrue(resumeRes.remoteHandled)
+            assertTrue(resumeRes.changedToWait)
+            assertFalse(h.coord.bufferingPaused)
         }
     }
 }

@@ -43,6 +43,9 @@ class MusicAsyncQueueDriver {
     required this._onReadinessChanged,
     required this._onNotify,
     this._isRevokedLyricId,
+    this._onObserveSessionEpoch,
+    this._onJobStarted,
+    this._onJobCompleted,
   });
 
   static const int maxErrorRetries = 1;
@@ -82,6 +85,9 @@ class MusicAsyncQueueDriver {
   final void Function() _onReadinessChanged;
   final void Function() _onNotify;
   final bool Function(String? lyricId)? _isRevokedLyricId;
+  final void Function(int epoch)? _onObserveSessionEpoch;
+  final void Function(String segmentId, int plannedDurationMs)? _onJobStarted;
+  final void Function(String segmentId)? _onJobCompleted;
 
   String? _activeJobId;
   String? _activeSegmentId;
@@ -121,7 +127,8 @@ class MusicAsyncQueueDriver {
 
   bool get _isForegroundNpuBusy {
     if (_snapIsLocal) return false;
-    return snap.isGenerating && !continuation.npuReleased;
+    return (snap.isGenerating || snap.isPlaying || snap.isPaused) &&
+        !continuation.npuReleased;
   }
 
   bool get _snapIsLocal =>
@@ -196,6 +203,7 @@ class MusicAsyncQueueDriver {
     _stage = MusicGenStage.encodingText;
     _stageCurrent = 0;
     _stageTotal = 0;
+    _onJobStarted?.call(segId, (plan.durationSecs * 1000).round());
     _onReadinessChanged();
     _onNotify();
 
@@ -215,11 +223,17 @@ class MusicAsyncQueueDriver {
             sessionEpoch: epoch,
           )
           .then((res) {
+            if (res.sessionEpoch > _currentSessionEpoch()) {
+              _onObserveSessionEpoch?.call(res.sessionEpoch);
+            }
             if (_isDisposed() ||
                 seq != _nextStartSeq ||
                 _activeJobId != jobId ||
                 res.ok) {
               return;
+            }
+            if (res.code == 'STALE_EPOCH') {
+              _bumpSessionEpoch();
             }
             _handleJobFailure(segId);
           })
@@ -233,6 +247,9 @@ class MusicAsyncQueueDriver {
   }
 
   void handleProductionJobEvent(MusicPlaybackEvent event) {
+    if (event.productionSessionEpoch > _currentSessionEpoch()) {
+      _onObserveSessionEpoch?.call(event.productionSessionEpoch);
+    }
     if (!matchesEvent(event)) return;
     final segId = event.segmentId.isNotEmpty
         ? event.segmentId
@@ -247,7 +264,11 @@ class MusicAsyncQueueDriver {
         _stage = MusicGenStage.encodingText;
         _onNotify();
       case 'generating':
-        _stage = MusicGenStage.renderingFlow;
+        if (event.stage != MusicGenStage.none) {
+          _stage = event.stage;
+          _stageCurrent = event.stageCurrent;
+          _stageTotal = event.stageTotal;
+        }
         _onNotify();
       case 'cached':
         if (!event.productionCacheCommitted) {
@@ -255,7 +276,7 @@ class MusicAsyncQueueDriver {
           return;
         }
         final epoch = _currentSessionEpoch();
-        final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
+        _onJobCompleted?.call(segId);
         _clearActiveJob();
         _errorRetries = 0;
         _onReadinessChanged();
@@ -263,7 +284,19 @@ class MusicAsyncQueueDriver {
         unawaited(() async {
           await _onLoadSessionHistory();
           if (_isDisposed() || epoch != _currentSessionEpoch()) return;
-          _onCommitPendingFavorites(segId);
+          if (!_isActive() ||
+              _isLocked() ||
+              _isBenchmarkActive() ||
+              snap.playingFavoriteId != null ||
+              presetId != _currentTune().presetId) {
+            return;
+          }
+          // Re-verify lyric eligibility AFTER await so revocations/deletions
+          // occurring during history reload never stage or play stale audio.
+          final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
+          if (!revoked) {
+            _onCommitPendingFavorites(segId);
+          }
           // Hard invariant: NEVER interrupt a playing or paused foreground track.
           if (snap.isPlaying || snap.isPaused) {
             if (!revoked) {

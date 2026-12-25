@@ -61,6 +61,7 @@ class MusicEndlessOrchestrator {
   final Future<bool> Function(
     RadioCatalogTrack track, {
     required bool resumeRadioAfter,
+    bool preserveBackgroundQueue,
   })
   _onPlayLocalTrack;
   final bool Function()? _isLockedOneShot;
@@ -301,6 +302,7 @@ class MusicEndlessOrchestrator {
     RadioCatalogTrack track, {
     required bool resumeRadioAfter,
     int? expectedGen,
+    bool preserveBackgroundQueue = false,
   }) async {
     if (_isDisposed() || (expectedGen != null && expectedGen != _currentOpGen())) {
       return false;
@@ -309,6 +311,7 @@ class MusicEndlessOrchestrator {
     final ok = await _onPlayLocalTrack(
       track,
       resumeRadioAfter: resumeRadioAfter,
+      preserveBackgroundQueue: preserveBackgroundQueue,
     );
     if (_isDisposed() || _currentOpGen() != callGen) return false;
     if (ok ||
@@ -333,6 +336,7 @@ class MusicEndlessOrchestrator {
       final altOk = await _onPlayLocalTrack(
         alt,
         resumeRadioAfter: resumeRadioAfter,
+        preserveBackgroundQueue: preserveBackgroundQueue,
       );
       if (_isDisposed() || _currentOpGen() != callGen) return false;
       if (altOk ||

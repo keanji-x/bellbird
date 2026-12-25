@@ -493,8 +493,12 @@ class MusicPromptCompiler {
     final analysis = _analyzeLyrics(normLyrics);
     final isVocal = analysis.hasVocalText;
     final compiledLyrics = isVocal ? normLyrics : '';
+    final maxAllowedSecs =
+        (capabilities != null && capabilities.maxDurationMs > 0)
+        ? (capabilities.maxDurationMs / 1000.0).clamp(2.0, 120.0)
+        : 120.0;
     final durationSecs = (durationSecsOverride != null && durationSecsOverride.isFinite)
-        ? durationSecsOverride.clamp(2.0, 120.0)
+        ? durationSecsOverride.clamp(2.0, maxAllowedSecs)
         : isVocal
         ? estimateVocalDurationSecs(
             rawLyrics: compiledLyrics,
@@ -513,12 +517,17 @@ class MusicPromptCompiler {
               capabilities.windowStrideFrames > 0
                   ? capabilities.windowStrideFrames
                   : defaultWindowStrideFrames,
-              capabilities.maxDurationMs / 1000.0,
+              maxAllowedSecs,
             ),
           )
         : (capabilities != null && capabilities.recommendedSegmentMs > 0)
-        ? _roundHundredths((capabilities.recommendedSegmentMs / 1000.0).clamp(2.0, 120.0))
-        : defaultInstrumentalDurationSecs;
+        ? _roundHundredths(
+            (capabilities.recommendedSegmentMs / 1000.0).clamp(
+              2.0,
+              maxAllowedSecs,
+            ),
+          )
+        : math.min(defaultInstrumentalDurationSecs, maxAllowedSecs);
     final compiledCaption = compileCaption(
       baseCaption: baseCaption,
       isVocal: isVocal,

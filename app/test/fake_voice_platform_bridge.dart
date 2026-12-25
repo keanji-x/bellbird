@@ -759,6 +759,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   List<int> musicSeekCalls = [];
   MusicSessionHistory musicSessionHistory = const MusicSessionHistory();
+  Future<MusicSessionHistory> Function()? musicGetSessionHistoryOverride;
   List<({String id, int startPositionMs})> musicPlayedCachedTracks = [];
   List<String> musicPromotedCachedIds = [];
   Completer<({bool ok, String code})>? musicPlayCachedCompleter;
@@ -770,8 +771,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<MusicSessionHistory> musicGetSessionHistory() async =>
-      musicSessionHistory;
+  Future<MusicSessionHistory> musicGetSessionHistory() async {
+    final override = musicGetSessionHistoryOverride;
+    if (override != null) return override();
+    return musicSessionHistory;
+  }
 
   @override
   Future<({bool ok, String code})> musicPlayCachedTrack(

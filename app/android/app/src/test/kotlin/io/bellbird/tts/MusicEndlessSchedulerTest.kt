@@ -259,16 +259,27 @@ class MusicEndlessSchedulerTest {
     }
 
     @Test
-    fun rollingModeBypassesStagedReplayUnlessThermalCritical() {
+    fun rollingModeAllowsStagedReplayUnderNormalAndCriticalThermal() {
         val h = Harness()
         synchronized(h.lock) {
             h.genGuard.nextPlayback()
             h.coord.activePresetId = "lofi_piano"
             h.coord.beginRollingOrResetLocked("roll_1")
-            // Normal thermal: Rolling strictly bypasses replay staging.
-            assertNull(h.coord.beginStageLocalNextLocked("lofi_piano"))
+            // P1 #3: Decoupled async queue allows local WAV staging even in rolling mode.
+            val normalRes = h.coord.beginStageLocalNextLocked("lofi_piano")
+            assertNotNull(normalRes)
+            assertTrue(
+                h.coord.commitStagedReplayLocked(
+                    reservation = normalRes!!,
+                    segment = h.makeBuffered("normal_roll_stage"),
+                    source = "cached",
+                    transitionStyle = TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                ),
+            )
+            assertTrue(h.coord.hasEligibleStagedReplayLocked())
+            assertEquals("normal_roll_stage", h.coord.popStagedReplayForEofGapFillLocked()?.segmentId)
 
-            // Critical thermal: allows local replay rescue even when rollingSessionId is set.
+            // Critical thermal also continues to allow local replay rescue.
             h.coord.handleThermalStateChangedLocked(
                 osStatus = MusicThermalPolicy.STATUS_CRITICAL,
                 batteryTenthsC = 470,

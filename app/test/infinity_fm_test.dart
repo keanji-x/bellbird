@@ -952,13 +952,14 @@ void main() {
       await ctrl.togglePlayPause();
       final seg1 = fake.musicStartCalls.first.segmentId;
 
-      // Normal active playback triggers background prebuffer.
+      // Normal active playback releases NPU and triggers background production.
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
           positionMs: 12000,
           durationMs: 30000,
           segmentId: seg1,
+          npuReleased: true,
         ),
       );
       await pumpEventQueue();
@@ -1006,6 +1007,7 @@ void main() {
           positionMs: 12000,
           durationMs: 30000,
           segmentId: seg1,
+          npuReleased: true,
         ),
       );
       await pumpEventQueue();
@@ -1048,6 +1050,7 @@ void main() {
           positionMs: 12000,
           durationMs: 30000,
           segmentId: seg1,
+          npuReleased: true,
           eventSeq: 18,
         ),
       );
@@ -1353,6 +1356,7 @@ void main() {
             durationMs: 30000,
             segmentId: fake.musicStartCalls.last.segmentId,
             thermalLevel: 'normal',
+            npuReleased: true,
           ),
         );
         await tester.pump();

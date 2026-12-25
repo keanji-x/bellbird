@@ -344,7 +344,13 @@ class MusicEventApplier {
         if (event.npuReleased && event.segmentId.isNotEmpty) {
           endless.scheduleNextForCurrentTurn(event.segmentId);
         }
-        asyncQueue.ensureProducing();
+        final isLocalActive =
+            snap.playingCachedId != null ||
+            replay.activeTrackSource == 'cached' ||
+            replay.activeTrackSource == 'favorite';
+        if (isLocalActive || event.npuReleased || continuation.npuReleased) {
+          asyncQueue.ensureProducing();
+        }
       }
     }
     _onNotify();
@@ -530,12 +536,18 @@ class MusicEventApplier {
       snap.lastObservedPosMs = 0;
       unawaited(_onLoadSessionHistory(expectedGen: _currentOpGen()));
     } else if (event.hasAuthoritativeRolling && _isStandardRadioMode()) {
+      final keepRollingAcrossEof =
+          event.state == MusicPlaybackState.idle &&
+          !continuation.explicitlyStopped &&
+          continuation.continuousRadioActive &&
+          _isRollingRadioSession();
       _onSyncAuthoritativeRolling(
         event,
         requirePositiveProgressForEnable: true,
         clearWhenEmpty:
             (event.state == MusicPlaybackState.idle &&
-                !asyncQueue.isProducing) ||
+                !asyncQueue.isProducing &&
+                !keepRollingAcrossEof) ||
             event.state == MusicPlaybackState.error,
       );
     }
