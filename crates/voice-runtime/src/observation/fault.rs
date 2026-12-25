@@ -143,13 +143,17 @@ impl Fault {
                 .strip_prefix('-')
                 .and_then(|s| parse_bounded_digits(s, 3, 999))
                 .unwrap_or(0) as u16;
-            if rc_abs != 4 {
+            if rc_abs != 4
+                || raw_detail.starts_with("[E_DANGLING_CTX]")
+                || raw_detail.starts_with("voice_accel_open_v3:")
+                || raw_detail.starts_with("voice_accel_prepare_cache_v3:")
+            {
                 return Self { kind: FaultKind::OpenFailed, op: None, rc_abs, vendor_code: 0 };
             }
             let inner = format!("voice_accel_open_v3({subgraph_id})");
             let detail = raw_detail
                 .strip_prefix(&inner)
-                .and_then(|s| s.strip_prefix(": ").or_else(|| s.strip_prefix(' ')))
+                .and_then(|s| s.strip_prefix(": ").or_else(|| s.strip_prefix(':')).or_else(|| s.strip_prefix(' ')))
                 .unwrap_or(raw_detail);
             if detail.starts_with("missing precompiled context ")
                 || detail.starts_with("failed to hash source ONNX graph:")
