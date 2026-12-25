@@ -6340,25 +6340,37 @@ void main() {
     );
 
     testWidgets(
-      'switching station with identical segmentId immediately resets monotonic latch',
+      'monotonic latch ignores same-segment regressions and resets on new segment or station',
       (tester) async {
-        await tester.pumpWidget(
-          wrapCanvas(
-            InfinityFmCanvas(
-              palette: MorandiPalette.slateMist,
-              viewState: InfinityFmViewState(
-                station: FmStation.defaultStations[0],
-                tune: const MusicTuneConfig(customLyrics: ''),
-                state: MusicPlaybackState.generating,
-                isPromotedBuffering: true,
-                segmentId: 'seg_same',
-                stage: MusicGenStage.renderingFlow,
-                stageCurrent: 80,
-                stageTotal: 100,
-              ),
-              onOpenTune: () {},
-              onFavorite: () {},
+        Widget buildGen({
+          required FmStation station,
+          required String segmentId,
+          required MusicGenStage stage,
+          required int current,
+        }) => wrapCanvas(
+          InfinityFmCanvas(
+            palette: station.palette,
+            viewState: InfinityFmViewState(
+              station: station,
+              tune: const MusicTuneConfig(customLyrics: ''),
+              state: MusicPlaybackState.generating,
+              isPromotedBuffering: true,
+              segmentId: segmentId,
+              stage: stage,
+              stageCurrent: current,
+              stageTotal: 100,
             ),
+            onOpenTune: () {},
+            onFavorite: () {},
+          ),
+        );
+
+        await tester.pumpWidget(
+          buildGen(
+            station: FmStation.defaultStations[0],
+            segmentId: 'seg_same',
+            stage: MusicGenStage.renderingFlow,
+            current: 80,
           ),
         );
         await tester.pump();
@@ -6367,24 +6379,57 @@ void main() {
           const [TriadLedState.done, TriadLedState.active, TriadLedState.idle],
         );
 
-        // Same segmentId on a DIFFERENT station must reset latch immediately.
+        // Out-of-order backward callback within SAME segmentId must NOT regress.
         await tester.pumpWidget(
-          wrapCanvas(
-            InfinityFmCanvas(
-              palette: MorandiPalette.lilacSmoke,
-              viewState: InfinityFmViewState(
-                station: FmStation.defaultStations[1],
-                tune: const MusicTuneConfig(customLyrics: ''),
-                state: MusicPlaybackState.generating,
-                isPromotedBuffering: true,
-                segmentId: 'seg_same',
-                stage: MusicGenStage.composingLm,
-                stageCurrent: 10,
-                stageTotal: 100,
-              ),
-              onOpenTune: () {},
-              onFavorite: () {},
-            ),
+          buildGen(
+            station: FmStation.defaultStations[0],
+            segmentId: 'seg_same',
+            stage: MusicGenStage.composingLm,
+            current: 10,
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.widget<BraunSignalTriad>(find.byKey(const Key('music_stage_stepper'))).states,
+          const [TriadLedState.done, TriadLedState.active, TriadLedState.idle],
+        );
+
+        // New segmentId on SAME station immediately resets latch.
+        await tester.pumpWidget(
+          buildGen(
+            station: FmStation.defaultStations[0],
+            segmentId: 'seg_next',
+            stage: MusicGenStage.composingLm,
+            current: 10,
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.widget<BraunSignalTriad>(find.byKey(const Key('music_stage_stepper'))).states,
+          const [TriadLedState.active, TriadLedState.idle, TriadLedState.idle],
+        );
+
+        // Advance again, then switch station with IDENTICAL segmentId -> resets latch.
+        await tester.pumpWidget(
+          buildGen(
+            station: FmStation.defaultStations[0],
+            segmentId: 'seg_next',
+            stage: MusicGenStage.renderingFlow,
+            current: 80,
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.widget<BraunSignalTriad>(find.byKey(const Key('music_stage_stepper'))).states,
+          const [TriadLedState.done, TriadLedState.active, TriadLedState.idle],
+        );
+
+        await tester.pumpWidget(
+          buildGen(
+            station: FmStation.defaultStations[1],
+            segmentId: 'seg_next',
+            stage: MusicGenStage.composingLm,
+            current: 10,
           ),
         );
         await tester.pump();

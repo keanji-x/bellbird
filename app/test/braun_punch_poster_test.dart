@@ -434,10 +434,20 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('radio_share_wav_btn')), findsNothing);
         expect(find.byKey(const Key('radio_share_poster_btn')), findsOneWidget);
-        expect(
-          find.byKey(const Key('radio_share_save_gallery_btn')),
-          findsOneWidget,
+        final saveGalleryBtn = find.byKey(
+          const Key('radio_share_save_gallery_btn'),
         );
+        expect(saveGalleryBtn, findsOneWidget);
+        await tester.ensureVisible(saveGalleryBtn);
+        await tester.tap(saveGalleryBtn);
+        for (var i = 0; i < 20 && bridge.musicSavePosterCalls == 0; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.pumpAndSettle();
+        expect(bridge.musicSavePosterCalls, 1);
 
         // Over-capacity payload allows honest one-tap switch to station-only poster.
         final hugeLyrics = List.generate(

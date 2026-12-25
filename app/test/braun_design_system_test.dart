@@ -9,8 +9,12 @@ import 'package:bellbird/core/design/braun_signal_triad.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/sheet_container.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/core/platform/models/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
+import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:bellbird/shell/reading_settings_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -1198,5 +1202,166 @@ void main() {
         expect(mid.hashCode, isNot(MorandiPalette.slateMist.hashCode));
       },
     );
+
+    for (final pal in [
+      MorandiPalette.oatKhaki,
+      MorandiPalette.celadonPorcelain,
+    ]) {
+      testWidgets(
+        'light shell real widgets meet WCAG AA >= 4.5:1 on ${pal.key}',
+        (tester) async {
+          Widget wrapZh(Widget home) => AppLanguageScope(
+            controller: AppLanguageController(AppLanguage.zh),
+            child: MaterialApp(
+              locale: const Locale('zh', 'CN'),
+              localizationsDelegates: AppStrings.localizationsDelegates,
+              supportedLocales: AppStrings.supportedLocales,
+              home: Scaffold(body: home),
+            ),
+          );
+          final station = FmStation.defaultStations.firstWhere(
+            (s) => s.paletteIndex == pal.paletteIndex,
+          );
+          final tune = MusicTuneConfig(presetId: station.id);
+
+          // 1) Thermal warning
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.playing,
+                  thermalLevel: 'severe',
+                  durationMs: 28000,
+                  positionMs: 5000,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final thermalColor = tester
+              .widget<Text>(find.byKey(const Key('music_thermal_hint')))
+              .style!
+              .color!;
+          for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
+            expect(
+              _contrastRatio(thermalColor, stop),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} thermal over $stop',
+            );
+          }
+
+          // 2) Error text
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.error,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final errorColor = tester
+              .widget<Text>(find.byKey(const Key('music_status_text')))
+              .style!
+              .color!;
+          for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
+            expect(
+              _contrastRatio(errorColor, stop),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} error over $stop',
+            );
+          }
+
+          // 3) Resume hints (both lines opaque >= 4.5:1)
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.idle,
+                  resumeCandidate: const MusicCachedTrack(
+                    id: 'c1',
+                    title: '晨光',
+                    presetId: 'morning_folk',
+                    caption: 'acoustic guitar',
+                    bpm: 102,
+                    seed: 1,
+                    durationMs: 28000,
+                    sizeBytes: 1024,
+                    createdAtMs: 1000,
+                  ),
+                  recentTrackCount: 3,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final resumeTexts = tester
+              .widgetList<Text>(
+                find.descendant(
+                  of: find.byKey(const Key('music_resume_hint')),
+                  matching: find.byType(Text),
+                ),
+              )
+              .toList();
+          expect(resumeTexts, hasLength(2));
+          for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
+            for (final t in resumeTexts) {
+              expect(
+                _contrastRatio(t.style!.color!, stop),
+                greaterThanOrEqualTo(4.5),
+                reason: '${pal.key} resume "${t.data}" over $stop',
+              );
+            }
+          }
+
+          // 4) ReadingSettingsSheet version footer
+          await tester.pumpWidget(
+            wrapZh(
+              Builder(
+                builder: (ctx) => TextButton(
+                  key: const Key('open_settings'),
+                  onPressed: () => showReadingSettings(
+                    context: ctx,
+                    palette: pal,
+                    setup: const ReadingSetup(enabled: true, autoStart: false),
+                    openBattery: () async => true,
+                    openAutoStart: () async => true,
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.byKey(const Key('open_settings')));
+          await tester.pumpAndSettle();
+          final versionColor = tester
+              .widget<Text>(find.text('Bellbird $kBellbirdDisplayVersion'))
+              .style!
+              .color!;
+          expect(versionColor.a, 1.0);
+          expect(
+            _contrastRatio(versionColor, pal.sheetBackground),
+            greaterThanOrEqualTo(4.5),
+            reason: '${pal.key} version footer over sheetBackground',
+          );
+        },
+      );
+    }
   });
 }
