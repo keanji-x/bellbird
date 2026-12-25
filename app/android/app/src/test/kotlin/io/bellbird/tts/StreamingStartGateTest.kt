@@ -304,43 +304,6 @@ class StreamingStartGateTest {
     }
 
     @Test
-    fun shouldDispatchSnapshotChecksPrebufferGenerationWhenProvided() {
-        assertTrue(
-            shouldDispatchSnapshot(
-                capturedPlaybackGen = 3L,
-                currentPlaybackGen = 3L,
-                destroyed = false,
-                onlyIfGenerating = false,
-                currentState = "idle",
-                capturedPrebufferGen = 7L,
-                currentPrebufferGen = 7L,
-            ),
-        )
-        assertFalse(
-            shouldDispatchSnapshot(
-                capturedPlaybackGen = 3L,
-                currentPlaybackGen = 3L,
-                destroyed = false,
-                onlyIfGenerating = false,
-                currentState = "idle",
-                capturedPrebufferGen = 7L,
-                currentPrebufferGen = 8L,
-            ),
-        )
-        assertTrue(
-            shouldDispatchSnapshot(
-                capturedPlaybackGen = 3L,
-                currentPlaybackGen = 3L,
-                destroyed = false,
-                onlyIfGenerating = false,
-                currentState = "playing",
-                capturedPrebufferGen = null,
-                currentPrebufferGen = 8L,
-            ),
-        )
-    }
-
-    @Test
     fun parseContinueRollingParsesBooleanAndStringAndDefaultsFalse() {
         assertTrue(parseContinueRolling("""{"duration_secs":30,"continue_rolling":true}"""))
         assertTrue(parseContinueRolling("""{"duration_secs":30,"continue_rolling":"true"}"""))

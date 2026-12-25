@@ -1,7 +1,6 @@
 package io.bellbird.tts.music
 
 import java.lang.ref.WeakReference
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Immutable now-playing snapshot shared between `StereoMusicPlayer` and `MusicPlaybackService`. */
 internal data class MusicNowPlayingSnapshot(
@@ -27,27 +26,23 @@ internal object MusicServiceSnapshotPolicy {
     fun resolve(
         title: String,
         playerState: String,
-        prebufferInFlight: Boolean,
-        hasBufferedNext: Boolean,
+        hasStagedNext: Boolean = false,
         positionMs: Long,
         durationMs: Long,
         bufferingPaused: Boolean = false,
-        launchingBufferedNext: Boolean = false,
-        awaitingForegroundStart: Boolean = false,
-        continuousRadioBgActive: Boolean = false,
+        launchingNext: Boolean = false,
+        backgroundJobActive: Boolean = false,
     ): MusicNowPlayingSnapshot {
         val isBufferingPaused = resolveEffectiveBufferingPaused(
             state = playerState,
             bufferingPaused = bufferingPaused,
-            prebufferInFlight = prebufferInFlight,
-            hasBufferedNext = hasBufferedNext,
-            awaitingForegroundStart = awaitingForegroundStart,
-            backgroundJobActive = continuousRadioBgActive,
+            hasStagedNext = hasStagedNext,
+            backgroundJobActive = backgroundJobActive,
         )
         val effectiveState = when {
             isBufferingPaused -> "paused"
             playerState == "idle" &&
-                (prebufferInFlight || hasBufferedNext || launchingBufferedNext || continuousRadioBgActive) ->
+                (hasStagedNext || launchingNext || backgroundJobActive) ->
                 "generating" // STATE_BUFFERING
             else -> playerState
         }
@@ -115,14 +110,6 @@ internal object MusicServiceSnapshotPolicy {
         action()
         return true
     }
-
-    /** R3 P1-4: Commit `bufferedNext` only when prebuffer generation matches AND thermal is not critical. */
-    fun canCommitPrebuffer(
-        isPrebufferCurrent: Boolean,
-        taskAlreadyNotified: Boolean,
-        allowPrebuffer: Boolean,
-        destroyed: Boolean,
-    ): Boolean = !destroyed && !taskAlreadyNotified && isPrebufferCurrent && allowPrebuffer
 }
 
 /** Decisions for `MusicPlaybackService.syncState` / `stopService` companion entrypoints. */
@@ -233,17 +220,6 @@ internal object MusicServiceLifecyclePolicy {
         wasAlreadyPromoted -> MusicServiceStartAction.NO_OP
         else -> MusicServiceStartAction.ENSURE_FOREGROUND_AND_STOP
     }
-}
-
-/** Per-prebuffer task tracking with exactly-once cancellation/failure notification (R2 P1-5 / P2). */
-internal class PrebufferTaskState(
-    val playGen: Long,
-    val prebufGen: Long,
-    val segmentId: String,
-) {
-    val notified = AtomicBoolean(false)
-
-    fun claimCancellationEmit(): Boolean = notified.compareAndSet(false, true)
 }
 
 /** Remote transport callback implemented by `StereoMusicPlayer`. */

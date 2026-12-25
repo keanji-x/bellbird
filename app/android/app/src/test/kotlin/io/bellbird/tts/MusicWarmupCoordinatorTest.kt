@@ -1049,7 +1049,6 @@ class MusicWarmupCoordinatorTest {
                 streamSlot = ActiveStreamSlot {},
                 initialPlayGen = myPlayGen,
                 initialProducerGen = myProdGen,
-                isBackgroundInitial = false,
             )
             synchronized(lock) {
                 slotCoord.activeForegroundHandle = fgHandle

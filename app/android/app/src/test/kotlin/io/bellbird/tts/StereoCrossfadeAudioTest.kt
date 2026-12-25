@@ -9,14 +9,13 @@ import io.bellbird.tts.music.MusicFavoritesStore
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.PauseCrossfadeSignal
-import io.bellbird.tts.music.PrebufferAdmissionResult
 import io.bellbird.tts.music.RollingStereoPcmBuffer
 import io.bellbird.tts.music.StereoCrossfadeMixer
 import io.bellbird.tts.music.StereoWavWriter
 import io.bellbird.tts.music.StreamingLoopOutcome
 import io.bellbird.tts.music.StreamingMusicSegment
+import io.bellbird.tts.music.TrackTransitionStyle
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
-import io.bellbird.tts.music.evaluatePrebufferAdmission
 import io.bellbird.tts.music.parseEstimatedDurationMs
 import io.bellbird.tts.music.runForegroundProducer
 import io.bellbird.tts.music.runStreamingSegmentLoop
@@ -202,21 +201,14 @@ class StereoCrossfadeAudioTest {
     }
 
     @Test
-    fun generationGuardDiscardsStalePrebuffer() {
+    fun generationGuardTracksPlaybackGenerationAndInvalidatesOld() {
         val guard = MusicGenerationGuard()
         val p1 = guard.nextPlayback()
-        val (pbPlay, pbGen1) = guard.nextPrebuffer()
-        assertEquals(p1, pbPlay)
-        assertTrue(guard.isPrebufferCurrent(pbPlay, pbGen1))
-
-        val (_, pbGen2) = guard.nextPrebuffer()
-        assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen1))
-        assertTrue(guard.isPrebufferCurrent(pbPlay, pbGen2))
+        assertTrue(guard.isPlaybackCurrent(p1))
 
         val p2 = guard.nextPlayback()
         assertFalse(guard.isPlaybackCurrent(p1))
         assertTrue(guard.isPlaybackCurrent(p2))
-        assertFalse(guard.isPrebufferCurrent(pbPlay, pbGen2))
     }
 
     @Test
@@ -444,7 +436,7 @@ class StereoCrossfadeAudioTest {
                 isCurrent = { true },
                 awaitIfPaused = {},
                 consumeCrossfade = { false },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { data, off, len ->
                     written.write(data, off, len)
                     if (written.size() >= 3_840) chunk1Played.countDown()
@@ -466,13 +458,12 @@ class StereoCrossfadeAudioTest {
         assertNull(outcome?.streamErrorCode)
         assertFalse(outcome?.writeFailed ?: true)
 
-        // End-of-stream rolling splice into bufferedNext blends tail of A with head of B.
+        // End-of-stream harmonic soft blend into stagedReplayNext blends tail of A with head of B.
         val segCf = StreamingMusicSegment(
             "s2",
             "lofi",
             2L,
             estimatedDurationMs = 2_000L,
-            rollingSessionId = "roll_test_1",
         )
         val tailSrc = constantStereoPcm(20_000, 10_000, 10_000)
         val nextSeg = BufferedMusicSegment(
@@ -480,8 +471,7 @@ class StereoCrossfadeAudioTest {
             "lofi",
             3L,
             constantStereoPcm(20_000, -10_000, -10_000),
-            hasRollingReference = true,
-            rollingSessionId = "roll_test_1",
+            preferredTransitionStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
         )
         segCf.append(tailSrc)
         segCf.markEof()
@@ -491,21 +481,16 @@ class StereoCrossfadeAudioTest {
             seg = segCf,
             stepBytes = 3_840,
             crossfadeBytes = 10_000 * 4,
-            rollingSpliceFrames = 10_000,
             isCurrent = { true },
             awaitIfPaused = {},
             consumeCrossfade = { false },
-            takeBufferedNext = { val b = pendingNext; pendingNext = null; b },
+            takeStagedReplay = { val b = pendingNext; pendingNext = null; b },
             writeChunk = { data, off, len -> cfOut.write(data, off, len); len },
             onProgress = { _, _ -> },
         )
         assertEquals(nextSeg, cfOutcome.nextSegment)
-        assertEquals(10_000 * 4, cfOutcome.nextOffset)
-        val cfBytes = cfOut.toByteArray()
-        assertEquals(tailSrc.size, cfBytes.size)
-        // Midpoint of equal-power crossfade between +10000 and -10000 is ~0.
-        val midSample = readSample(cfBytes, 15_000, 0).toInt()
-        assertTrue("midSample=$midSample", abs(midSample) < 50)
+        assertEquals(TrackTransitionStyle.HARMONIC_SOFT_BLEND, cfOutcome.handoffTransitionStyle)
+        assertTrue(cfOutcome.nextOffset > 0)
     }
 
     @Test
@@ -524,7 +509,7 @@ class StereoCrossfadeAudioTest {
                 isCurrent = { active.get() },
                 awaitIfPaused = { pauseSignal.awaitIfPaused { !active.get() } },
                 consumeCrossfade = { pauseSignal.consumeCrossfade() },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { _, _, len -> wroteFirst.countDown(); len },
                 onProgress = { _, _ -> },
             )
@@ -556,7 +541,7 @@ class StereoCrossfadeAudioTest {
             isCurrent = { true },
             awaitIfPaused = {},
             consumeCrossfade = { false },
-            takeBufferedNext = { null },
+            takeStagedReplay = { null },
             writeChunk = { _, _, len -> bytesPlayed += len; len },
             onProgress = { _, _ -> },
         )
@@ -587,7 +572,7 @@ class StereoCrossfadeAudioTest {
                     isCurrent = { true },
                     awaitIfPaused = {},
                     consumeCrossfade = { false },
-                    takeBufferedNext = { null },
+                    takeStagedReplay = { null },
                     writeChunk = { data, off, len -> written.write(data, off, len); len },
                     onProgress = { _, _ -> },
                 )
@@ -634,7 +619,7 @@ class StereoCrossfadeAudioTest {
                 isCurrent = { true },
                 awaitIfPaused = {},
                 consumeCrossfade = { false },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { _, _, len -> len },
                 onProgress = { _, _ -> },
             )
@@ -683,7 +668,7 @@ class StereoCrossfadeAudioTest {
                     }
                 },
                 consumeCrossfade = { pauseSignal.consumeCrossfade() },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { _, _, len -> wroteFirst.countDown(); len },
                 onProgress = { _, _ -> },
             )
@@ -733,83 +718,7 @@ class StereoCrossfadeAudioTest {
     }
 
     @Test
-    fun r3RegressionPrebufferAdmissionCrossfadeLockAndPollerDispatchGuard() {
-        // R3 P1: Allow idle/paused/playing recovery, reject only destroyed or error with explicit reason.
-        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "idle", thermalAllowed = true))
-        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "paused", thermalAllowed = true))
-        assertEquals(PrebufferAdmissionResult.ACCEPT, evaluatePrebufferAdmission(false, "playing", thermalAllowed = true))
-        assertEquals(PrebufferAdmissionResult.REJECT_ERROR, evaluatePrebufferAdmission(false, "error", thermalAllowed = true))
-        assertEquals(PrebufferAdmissionResult.REJECT_THERMAL, evaluatePrebufferAdmission(false, "idle", thermalAllowed = false))
-        assertEquals(PrebufferAdmissionResult.REJECT_DESTROYED, evaluatePrebufferAdmission(true, "playing", thermalAllowed = true))
-
-        // R3 P1: Exercise prebuffer submission emission contract on idle accept vs error reject.
-        val emitted = mutableListOf<Map<String, Any?>>()
-        fun simulatePrebuffer(destroyed: Boolean, state: String, segmentId: String, submitOk: Boolean = true): Boolean {
-            return when (evaluatePrebufferAdmission(destroyed, state, thermalAllowed = true)) {
-                PrebufferAdmissionResult.REJECT_DESTROYED -> false
-                PrebufferAdmissionResult.REJECT_STOPPED -> {
-                    emitted.add(
-                        linkedMapOf(
-                            "prebufferCancelled" to true,
-                            "prebufferSegmentId" to segmentId,
-                            "bufferedNext" to false,
-                            "reason" to "stopped",
-                        ),
-                    )
-                    false
-                }
-                PrebufferAdmissionResult.REJECT_ERROR -> {
-                    emitted.add(
-                        linkedMapOf(
-                            "prebufferCancelled" to true,
-                            "prebufferSegmentId" to segmentId,
-                            "bufferedNext" to false,
-                            "reason" to "error",
-                        ),
-                    )
-                    false
-                }
-                PrebufferAdmissionResult.REJECT_THERMAL -> {
-                    emitted.add(
-                        linkedMapOf(
-                            "prebufferCancelled" to true,
-                            "prebufferSegmentId" to segmentId,
-                            "bufferedNext" to false,
-                            "reason" to "thermal_critical",
-                        ),
-                    )
-                    false
-                }
-                PrebufferAdmissionResult.ACCEPT -> {
-                    if (!submitOk) {
-                        emitted.add(
-                            linkedMapOf(
-                                "prebufferCancelled" to true,
-                                "prebufferSegmentId" to segmentId,
-                                "bufferedNext" to false,
-                                "reason" to "error",
-                            ),
-                        )
-                        false
-                    } else {
-                        true
-                    }
-                }
-            }
-        }
-        assertTrue(simulatePrebuffer(destroyed = false, state = "idle", segmentId = "seg_idle_retry"))
-        assertTrue(emitted.isEmpty())
-        assertFalse(simulatePrebuffer(destroyed = false, state = "error", segmentId = "seg_err"))
-        assertEquals(1, emitted.size)
-        assertEquals(true, emitted[0]["prebufferCancelled"])
-        assertEquals("seg_err", emitted[0]["prebufferSegmentId"])
-        assertEquals(false, emitted[0]["bufferedNext"])
-        assertEquals("error", emitted[0]["reason"])
-        assertFalse(simulatePrebuffer(destroyed = false, state = "playing", segmentId = "seg_exec_reject", submitOk = false))
-        assertEquals(2, emitted.size)
-        assertEquals("seg_exec_reject", emitted[1]["prebufferSegmentId"])
-        assertEquals("error", emitted[1]["reason"])
-
+    fun r3RegressionCrossfadeLockAndPollerDispatchGuard() {
         // R3 P2-1: Crossfade track.play() executes under the same lock as pause()/stop(),
         // so concurrent pause/stop prevents track.play() from running afterward.
         val lock = Any()
@@ -864,78 +773,6 @@ class StereoCrossfadeAudioTest {
         assertFalse(shouldDispatchSnapshot(5L, 6L, destroyed = false, onlyIfGenerating = true, currentState = "generating"))
         assertFalse(shouldDispatchSnapshot(5L, 5L, destroyed = true, onlyIfGenerating = false, currentState = "playing"))
         assertTrue(shouldDispatchSnapshot(5L, 5L, destroyed = false, onlyIfGenerating = false, currentState = "playing"))
-    }
-
-    @Test
-    fun r4RegressionExplicitStopRejectsLatePrebufferWhileNaturalEofAllowsIt() {
-        assertEquals(
-            PrebufferAdmissionResult.REJECT_STOPPED,
-            evaluatePrebufferAdmission(
-                destroyed = false,
-                state = "idle",
-                thermalAllowed = true,
-                explicitlyStopped = true,
-            ),
-        )
-        assertEquals(
-            PrebufferAdmissionResult.ACCEPT,
-            evaluatePrebufferAdmission(
-                destroyed = false,
-                state = "idle",
-                thermalAllowed = true,
-                explicitlyStopped = false,
-            ),
-        )
-
-        var state = "playing"
-        var explicitlyStopped = false
-        var npuCalls = 0
-        var fgsSyncCalls = 0
-        val emitted = mutableListOf<Map<String, Any?>>()
-
-        fun prebuffer(segmentId: String): Boolean {
-            return when (evaluatePrebufferAdmission(false, state, thermalAllowed = true, explicitlyStopped = explicitlyStopped)) {
-                PrebufferAdmissionResult.REJECT_DESTROYED -> false
-                PrebufferAdmissionResult.REJECT_STOPPED -> {
-                    emitted.add(
-                        linkedMapOf(
-                            "prebufferCancelled" to true,
-                            "prebufferSegmentId" to segmentId,
-                            "bufferedNext" to false,
-                            "reason" to "stopped",
-                        ),
-                    )
-                    if (!explicitlyStopped) fgsSyncCalls++
-                    false
-                }
-                PrebufferAdmissionResult.REJECT_ERROR -> false
-                PrebufferAdmissionResult.REJECT_THERMAL -> false
-                PrebufferAdmissionResult.ACCEPT -> {
-                    npuCalls++
-                    true
-                }
-            }
-        }
-
-        // 1. Explicit stop() -> idle with explicitlyStopped=true rejects late prebufferNext()
-        //    with zero NPU invocation and zero FGS start/sync.
-        state = "idle"
-        explicitlyStopped = true
-        assertFalse(prebuffer("late_after_stop"))
-        assertEquals(0, npuCalls)
-        assertEquals(0, fgsSyncCalls)
-        assertEquals(1, emitted.size)
-        assertEquals(true, emitted[0]["prebufferCancelled"])
-        assertEquals("late_after_stop", emitted[0]["prebufferSegmentId"])
-        assertEquals(false, emitted[0]["bufferedNext"])
-        assertEquals("stopped", emitted[0]["reason"])
-
-        // 2. Starting new playback clears explicitlyStopped -> natural EOF idle (explicitlyStopped=false)
-        //    still accepts prebufferNext() for thermal recovery / late retry.
-        explicitlyStopped = false
-        state = "idle"
-        assertTrue(prebuffer("natural_eof_retry"))
-        assertEquals(1, npuCalls)
     }
 
     @Test

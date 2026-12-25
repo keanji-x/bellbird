@@ -11,7 +11,6 @@ import io.bellbird.tts.music.MusicServiceReconcileAction
 import io.bellbird.tts.music.MusicServiceSnapshotPolicy
 import io.bellbird.tts.music.MusicServiceStartAction
 import io.bellbird.tts.music.MusicThermalPolicy
-import io.bellbird.tts.music.PrebufferTaskState
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -168,39 +167,36 @@ class MusicThermalAndSessionTest {
     }
 
     @Test
-    fun serviceSnapshotPolicyKeepsBufferingDuringLatePrebufferAndGuardsStaleGen() {
-        // P1-5: Natural playback completion while prebuffer is in flight stays in STATE_BUFFERING ("generating").
+    fun serviceSnapshotPolicyKeepsBufferingDuringBackgroundJobOrStagedNextAndGuardsStaleGen() {
         val buffering = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = true,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 30_000L,
             durationMs = 30_000L,
+            backgroundJobActive = true,
         )
         assertEquals("generating", buffering.state)
         assertTrue(buffering.isActive)
 
-        // Buffered next clip waiting for crossfade also keeps service alive.
         val readyNext = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = false,
-            hasBufferedNext = true,
+            hasStagedNext = true,
             positionMs = 30_000L,
             durationMs = 30_000L,
+            backgroundJobActive = false,
         )
         assertEquals("generating", readyNext.state)
         assertTrue(readyNext.isActive)
 
-        // When prebuffer fails/cancels with no buffered next, idle stops the service.
         val stopped = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = false,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 0L,
             durationMs = 0L,
+            backgroundJobActive = false,
         )
         assertEquals("idle", stopped.state)
         assertFalse(stopped.isActive)
@@ -347,60 +343,37 @@ class MusicThermalAndSessionTest {
         val pausedWaiting = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = true,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 30_000L,
             durationMs = 30_000L,
             bufferingPaused = true,
+            backgroundJobActive = true,
         )
         assertEquals("paused", pausedWaiting.state)
         assertTrue(pausedWaiting.isActive)
 
-        // Prebuffer completes while still bufferingPaused -> stays paused!
         val pausedReady = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = false,
-            hasBufferedNext = true,
+            hasStagedNext = true,
             positionMs = 30_000L,
             durationMs = 30_000L,
             bufferingPaused = true,
+            backgroundJobActive = false,
         )
         assertEquals("paused", pausedReady.state)
         assertTrue(pausedReady.isActive)
 
-        // Remote play clears bufferingPaused -> transitions back to buffering/playing.
         val resumed = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = true,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 30_000L,
             durationMs = 30_000L,
             bufferingPaused = false,
+            backgroundJobActive = true,
         )
         assertEquals("generating", resumed.state)
-    }
-
-    @Test
-    fun r2PrebufferTaskStateGuaranteesExactlyOnceCancelAndErrorReceipt() {
-        val guard = MusicGenerationGuard()
-        val (pg, bg) = guard.nextPrebuffer()
-        val task = PrebufferTaskState(pg, bg, "seg_next_9")
-
-        // Critical escalation bumps prebufferGen and claims the single cancellation emission.
-        guard.nextPrebuffer()
-        assertFalse(guard.isPrebufferCurrent(pg, bg))
-        assertTrue(task.claimCancellationEmit())
-        // Subsequent worker catch/finally MUST NOT emit a duplicate receipt.
-        assertFalse(task.claimCancellationEmit())
-
-        // Non-thermal error task also emits exactly once.
-        val (pg2, bg2) = guard.nextPrebuffer()
-        val errTask = PrebufferTaskState(pg2, bg2, "seg_err_1")
-        assertTrue(guard.isPrebufferCurrent(pg2, bg2))
-        assertTrue(errTask.claimCancellationEmit())
-        assertFalse(errTask.claimCancellationEmit())
     }
 
     @Test
@@ -440,74 +413,41 @@ class MusicThermalAndSessionTest {
     }
 
     @Test
-    fun r3CommitGuardBlocksBufferedNextWhenThermalIsCriticalAtCommitBoundary() {
-        val guard = MusicGenerationGuard()
-        val (pg, bg) = guard.nextPrebuffer()
-        val task = PrebufferTaskState(pg, bg, "seg_commit_race")
-
-        // Critical arrived before worker acquired commit lock: even if prebufferGen still matches,
-        // allowPrebuffer=false blocks commit and permits exactly one cancellation emit.
-        assertFalse(
-            MusicServiceSnapshotPolicy.canCommitPrebuffer(
-                isPrebufferCurrent = guard.isPrebufferCurrent(pg, bg),
-                taskAlreadyNotified = task.notified.get(),
-                allowPrebuffer = false,
-                destroyed = false,
-            ),
-        )
-        assertTrue(task.claimCancellationEmit())
-        assertFalse(task.claimCancellationEmit())
-
-        // Normal thermal with matching gen & unnotified task commits cleanly.
-        assertTrue(
-            MusicServiceSnapshotPolicy.canCommitPrebuffer(
-                isPrebufferCurrent = guard.isPrebufferCurrent(pg, bg),
-                taskAlreadyNotified = false,
-                allowPrebuffer = true,
-                destroyed = false,
-            ),
-        )
-    }
-
-    @Test
     fun r4HandoffKeepsBufferingAndUnifiedResumeClearsBufferingPaused() {
-        // R4 P2-1: Between consuming bufferedNext and playLoop confirming playing, FGS stays STATE_BUFFERING.
         val handoff = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = false,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 30_000L,
             durationMs = 30_000L,
             bufferingPaused = false,
-            launchingBufferedNext = true,
+            launchingNext = true,
+            backgroundJobActive = false,
         )
         assertEquals("generating", handoff.state)
         assertTrue(handoff.isActive)
 
-        // Once handoff finishes and no prebuffer/buffer remains, idle stops FGS cleanly.
         val finished = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = false,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 0L,
             durationMs = 0L,
             bufferingPaused = false,
-            launchingBufferedNext = false,
+            launchingNext = false,
+            backgroundJobActive = false,
         )
         assertEquals("idle", finished.state)
         assertFalse(finished.isActive)
 
-        // R4 P1-1: Resuming from bufferingPaused while prebuffer is still in flight transitions back to STATE_BUFFERING.
         val resumedWait = MusicServiceSnapshotPolicy.resolve(
             title = "lofi_piano",
             playerState = "idle",
-            prebufferInFlight = true,
-            hasBufferedNext = false,
+            hasStagedNext = false,
             positionMs = 30_000L,
             durationMs = 30_000L,
             bufferingPaused = false,
+            backgroundJobActive = true,
         )
         assertEquals("generating", resumedWait.state)
         assertTrue(resumedWait.isActive)
@@ -571,25 +511,19 @@ class MusicThermalAndSessionTest {
             nowMs = { 0L },
         )
         synchronized(lock) {
-            val (pg, bg) = guard.nextPrebuffer()
-            coord.activePrebufferTask = PrebufferTaskState(pg, bg, "seg_bat_1")
-            coord.prebufferInFlight = true
             val osModerate = coord.handleThermalStateChangedLocked(osStatus = 2, batteryTenthsC = 350)
             assertFalse(osModerate.isCritical)
             assertEquals("normal", osModerate.levelName)
             assertEquals(0L, gate.currentAdvice().prebufferCooldownMs)
             assertEquals(0.30, gate.currentAdvice().prebufferTriggerRatio, 1e-9)
-            assertTrue(coord.prebufferInFlight)
 
             val softLanding = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 435)
             assertFalse(softLanding.isCritical)
             assertEquals("normal", softLanding.levelName)
-            assertTrue(coord.prebufferInFlight)
 
             val critical = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 465)
             assertTrue(critical.isCritical)
             assertEquals("critical", critical.levelName)
-            assertFalse(coord.prebufferInFlight)
         }
     }
 

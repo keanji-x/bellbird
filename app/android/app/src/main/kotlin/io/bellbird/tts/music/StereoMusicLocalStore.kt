@@ -103,7 +103,7 @@ internal fun StereoMusicPlayer.putSegmentMetaLocked(segmentId: String, meta: Tra
     val iter = segmentMetaById.entries.iterator()
     while (iter.hasNext() && segmentMetaById.size > maxSegmentMetaEntries) {
         val key = iter.next().key
-        if (key != slotCoord.activeSegmentId && key != slotCoord.activePrebufferSegmentId) {
+        if (key != slotCoord.activeSegmentId) {
             iter.remove()
         }
     }
@@ -126,31 +126,6 @@ internal fun StereoMusicPlayer.resetSeekBufferLocked(
         slotCoord.seekableMs = 0L
         slotCoord.waveformPeaks = emptyList()
     }
-    lastPeaksUpdateMs = SystemClock.elapsedRealtime()
-    return true
-}
-
-internal fun StereoMusicPlayer.adoptSeekBufferLocked(
-    expectedPlayGen: Long,
-    handle: StreamProducerHandle,
-): Boolean {
-    val currentGen = genGuard.currentPlayback()
-    val alreadyComplete = handle.segment.isEof() &&
-        !handle.segment.isError() &&
-        !handle.segment.isCancelled()
-    if (!activeSeekBuffer.adoptFromForGeneration(
-            playGen = expectedPlayGen,
-            currentPlayGen = currentGen,
-            segmentId = handle.segment.segmentId,
-            source = handle.seekBuffer,
-            alreadyComplete = alreadyComplete,
-        )
-    ) {
-        return false
-    }
-    pendingSeekOffset.set(-1)
-    slotCoord.seekableMs = activeSeekBuffer.bufferedMs()
-    slotCoord.waveformPeaks = activeSeekBuffer.waveformPeaks()
     lastPeaksUpdateMs = SystemClock.elapsedRealtime()
     return true
 }
@@ -238,19 +213,11 @@ internal fun StereoMusicPlayer.runStageLocalNext(
         }
         val (seed, pcm) = loaded
         val committed = synchronized(stateLock) {
-            val activeSid = slotCoord.rollingSessionId.trim()
-            val curPreset = slotCoord.activePresetId.trim()
-            val samePreset = curPreset.isEmpty() ||
-                reservation.presetId.isEmpty() ||
-                curPreset == reservation.presetId
-            val keepRolling = activeSid.isNotEmpty() && samePreset
             val seg = BufferedMusicSegment(
                 segmentId = cleanId,
                 presetId = reservation.presetId,
                 seed = seed,
                 pcm = pcm,
-                rollingSessionId = if (keepRolling) activeSid else "",
-                hasRollingReference = keepRolling,
                 sourceKind = cleanSource,
                 preferredTransitionStyle = style,
             )
@@ -329,12 +296,9 @@ internal fun StereoMusicPlayer.runSaveFavoriteWav(
         when {
             destroyed.get() -> SaveFavoriteSource.Unavailable("DESTROYED")
             cleanTarget != null -> {
-                val bufNext = slotCoord.bufferedNext
-                val live = sequenceOf(slotCoord.activeForegroundHandle, slotCoord.activePrebufferHandle)
-                    .firstOrNull { it != null && it.segment.segmentId == cleanTarget }
+                val live = slotCoord.activeForegroundHandle
+                    ?.takeIf { it.segment.segmentId == cleanTarget }
                 when {
-                    bufNext?.segmentId == cleanTarget && bufNext.pcm.isNotEmpty() ->
-                        SaveFavoriteSource.SavePcm(bufNext.pcm.copyOf())
                     live != null && (live.segment.isError() || live.segment.isCancelled()) ->
                         SaveFavoriteSource.Unavailable("STREAM_FAILED")
                     live != null && !live.segment.isEof() ->
@@ -343,7 +307,7 @@ internal fun StereoMusicPlayer.runSaveFavoriteWav(
                         val bytes = if (activeSeekBuffer.activeSegmentId() == cleanTarget) {
                             activeSeekBuffer.snapshotBytesForSegment(cleanTarget)
                         } else {
-                            live.seekBuffer.snapshotBytes()
+                            ByteArray(0)
                         }
                         if (bytes.size >= StereoCrossfadeMixer.FRAME_BYTES) SaveFavoriteSource.SavePcm(bytes)
                         else SaveFavoriteSource.Unavailable("EMPTY_BUFFER")

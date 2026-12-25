@@ -74,8 +74,7 @@ internal fun StereoMusicPlayer.unregisterThermalMonitor() {
 
 private enum class ThermalUpdateSource { INIT, OS, BATTERY }
 
-// R3 P1-4: Serialize thermal status updates, active prebuffer invalidation,
-// and bufferedNext commits under the SAME stateLock.
+// Serialize thermal status updates and background cache cancellation under the SAME stateLock.
 private fun StereoMusicPlayer.handleOsThermalStatusChanged(osStatus: Int) {
     val batteryTenths = synchronized(stateLock) { lastBatteryTenthsC }
     handleThermalInputsChanged(osStatus, batteryTenths, source = ThermalUpdateSource.OS)
@@ -148,10 +147,7 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
         backgroundCacheProducer.cancel(reason = "thermal_critical")
     }
     if (!emitUpdate) return
-    val cancelledTask = decision.cancelledTask
-    if (cancelledTask != null) {
-        emitPrebufferCancelledOnce(cancelledTask, "thermal_critical")
-    } else if (shouldLog) {
+    if (shouldLog) {
         pushState(forceServiceSync = (decision.isCritical && decision.syncIdle))
     }
 }

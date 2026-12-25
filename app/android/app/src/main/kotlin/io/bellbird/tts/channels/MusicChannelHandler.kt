@@ -66,19 +66,6 @@ internal class MusicChannelHandler(
                     }
                 }
             }
-            "musicPrebufferNext" -> {
-                val requestJson = call.argument<String>("requestJson").orEmpty()
-                val segmentId = call.argument<String>("segmentId").orEmpty()
-                val presetId = call.argument<String>("presetId").orEmpty()
-                val seed = (call.argument<Number>("seed")?.toLong() ?: 0L)
-                val lyricId = call.argument<String>("lyricId")?.trim()?.takeIf { it.isNotEmpty() }
-                if (requestJson.isBlank()) {
-                    result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
-                } else {
-                    musicPlayer.prebufferNext(requestJson, segmentId, presetId, seed, lyricId = lyricId, lyricRevision = parseLyricRevision(call))
-                    result.success(mapOf("ok" to true, "code" to "OK"))
-                }
-            }
             "musicRenderToCache" -> {
                 val out = musicPlayer.renderToCache(
                     call.argument<String>("requestJson").orEmpty(), call.argument<String>("segmentId").orEmpty(),
@@ -159,7 +146,7 @@ internal class MusicChannelHandler(
                 val id = call.argument<String>("id").orEmpty()
                 val startPositionMs = (call.argument<Number>("startPositionMs")?.toLong() ?: 0L).coerceAtLeast(0L)
                 val continuousRadio = call.argument<Boolean>("continuousRadio") ?: false
-                val reservedGen = musicPlayer.reservePlaybackGeneration(preserveRolling = continuousRadio)
+                val reservedGen = musicPlayer.reservePlaybackGeneration()
                 if (reservedGen <= 0L) {
                     result.success(mapOf("ok" to false, "code" to "DESTROYED"))
                 } else {
