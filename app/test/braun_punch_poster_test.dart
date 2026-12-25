@@ -940,8 +940,8 @@ void main() {
           ),
         );
         await Future<void>.delayed(Duration.zero);
-        expect(bridge.musicPrebufferCalls, isNotEmpty);
-        final prebufSeed = bridge.musicPrebufferCalls.last.seed;
+        expect(bridge.musicRenderToCacheCalls, isNotEmpty);
+        final prebufSeed = bridge.musicRenderToCacheCalls.last.seed;
         expect(prebufSeed, isNot(1001));
         expect(prebufSeed, isNot(afterSkipSeed));
 

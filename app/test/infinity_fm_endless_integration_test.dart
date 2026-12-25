@@ -69,6 +69,7 @@ void main() {
       // First call starts from idle resume candidate; now switch active station!
       await controller.togglePlayPause();
       bridge.musicStartCalls.clear();
+      bridge.musicRenderToCacheCalls.clear();
       bridge.musicPrebufferCalls.clear();
       bridge.musicPlayedCachedTracks.clear();
       bridge.musicStageLocalNextCalls.clear();
@@ -85,8 +86,9 @@ void main() {
       expect(bridge.musicPlayedCachedTracks.length, 1);
       expect(bridge.musicStartCalls, isEmpty);
       expect(controller.continuousRadioActive, isTrue);
-      // Also triggered background Fresh prebuffer AND staged the other track!
-      expect(bridge.musicPrebufferCalls.length, 1);
+      // Also triggered background Fresh async cache job AND staged the other track!
+      expect(bridge.musicRenderToCacheCalls.length, 1);
+      expect(bridge.musicPrebufferCalls, isEmpty);
       expect(bridge.musicStageLocalNextCalls.length, 1);
       expect(
         bridge.musicStageLocalNextCalls.single.id,
@@ -329,21 +331,20 @@ void main() {
       expect(controller.upNextSource, 'favorite');
       expect(controller.prebuffering, isTrue);
 
-      // Once Fresh finishes into bufferedNext, upNextSource flips to 'fresh'.
+      // Once staged replay clears, upNextSource returns null (async disk queue does not use bufferedNext).
       bridge.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
           segmentId: segId,
           positionMs: 18000,
           durationMs: 29440,
-          bufferedNext: true,
-          bufferedMs: 29440,
           stagedReplayReady: false,
           eventSeq: 6,
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(controller.upNextSource, 'fresh');
+      expect(controller.upNextSource, isNull);
+      expect(controller.prebuffering, isTrue);
     });
 
     test('P1-1: A -> Replay handoff keeps Replay identity even when Fresh B finishes before Replay emits playing', () async {
@@ -662,6 +663,7 @@ void main() {
 
       await controller.activate();
       await controller.togglePlayPause();
+      bridge.musicRenderToCacheCalls.clear();
       bridge.musicPrebufferCalls.clear();
       bridge.musicStartCalls.clear();
 
@@ -684,11 +686,12 @@ void main() {
         await Future<void>.delayed(Duration.zero);
         expect(bridge.musicStageLocalNextCalls.length, 1);
       }
+      expect(bridge.musicRenderToCacheCalls, isEmpty);
       expect(bridge.musicPrebufferCalls, isEmpty);
       expect(bridge.musicStartCalls, isEmpty);
       expect(controller.continuousRadioActive, isTrue);
 
-      // Normal steady-state with N=6 and RNG=0.99 -> scheduleNext chooses Replay -> NO musicPrebufferNext!
+      // Normal steady-state with N=6 and RNG=0.99 -> stages replay AND unlocks background async cache render!
       final bridge2 = FakeVoicePlatformBridge();
       bridge2.musicSessionHistory = MusicSessionHistory(
         tracks: List.generate(
@@ -776,8 +779,9 @@ void main() {
       completer.complete((ok: true, code: 'OK'));
       await playFuture;
       await Future<void>.delayed(Duration.zero);
-      expect(bridge.musicPrebufferCalls.length, 1);
+      expect(bridge.musicRenderToCacheCalls.length, 1);
       expect(bridge.musicStageLocalNextCalls.length, 1);
+      expect(bridge.musicPrebufferCalls, isEmpty);
     });
 
     test('R3-4: reattaching to cached single-track playback does not become continuous radio', () async {
@@ -1090,8 +1094,8 @@ void main() {
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(bridge.musicPrebufferCalls.length, 1);
-      final segB = bridge.musicPrebufferCalls.single.segmentId;
+      expect(bridge.musicRenderToCacheCalls.length, 1);
+      final segB = bridge.musicRenderToCacheCalls.single.segmentId;
 
       // Fresh A transitions to playing with SAME playbackInstanceId=1 -> must keep B and NOT start C!
       bridge.emitMusicEvent(
@@ -1101,18 +1105,15 @@ void main() {
           presetId: 'lofi_piano',
           npuReleased: true,
           playbackInstanceId: 1,
-          prebufferSegmentId: segB,
-          prebufferStage: MusicGenStage.renderingFlow,
-          prebufferStageCurrent: 2,
-          prebufferStageTotal: 8,
           positionMs: 120,
           durationMs: 29440,
           eventSeq: 2,
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(bridge.musicPrebufferCalls.length, 1);
+      expect(bridge.musicRenderToCacheCalls.length, 1);
       expect(controller.prebuffering, isTrue);
+      expect(controller.prebufferedSegmentId, segB);
     });
 
     test('R5-2 (R4-2): critical single corrupt local track retries staging only once per turn', () async {
@@ -1350,8 +1351,8 @@ void main() {
       await controller.activate();
       // Method receipt completes BEFORE native emits first playing(instanceId=42).
       await controller.playCachedTrack('loc_r6_1', resumeRadioAfter: true);
-      expect(bridge.musicPrebufferCalls.length, 1);
-      final firstPrebufId = bridge.musicPrebufferCalls.single.segmentId;
+      expect(bridge.musicRenderToCacheCalls.length, 1);
+      final firstPrebufId = bridge.musicRenderToCacheCalls.single.segmentId;
       bridge.musicStageLocalNextCalls.clear();
 
       // First native playing snapshot arrives with playbackInstanceId=42.
@@ -1370,8 +1371,8 @@ void main() {
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      // MUST NOT double-schedule or launch a second Fresh prebuffer!
-      expect(bridge.musicPrebufferCalls.length, 1);
+      // MUST NOT double-schedule or launch a second background cache render!
+      expect(bridge.musicRenderToCacheCalls.length, 1);
       expect(bridge.musicStageLocalNextCalls, isEmpty);
 
       // Subsequent genuine R->R loop (instanceId=43) DOES advance the turn!
@@ -1594,7 +1595,7 @@ void main() {
       );
     });
 
-    test('R7-2 (R6-2): rejected crossfade never logs early_skip; Fresh-only pending skip survives until bufferedNext', () async {
+    test('R7-2: rejected crossfade never logs early_skip', () async {
       final bridge = FakeVoicePlatformBridge();
       final controller = MusicRadioController(
         bridge: bridge,
@@ -1626,66 +1627,6 @@ void main() {
       bridge.musicFeedbackCalls.clear();
       await controller.skipNext();
       expect(bridge.musicFeedbackCalls.where((e) => e.event == 'early_skip'), isEmpty);
-
-      // Fresh-only in-flight skip -> does not kill Fresh B, waits for bufferedNext, logs early_skip once confirmed.
-      bridge.musicCrossfadeResult = (ok: true, code: 'OK');
-      bridge.musicCrossfadeCount = 0;
-      final startsBefore = bridge.musicStartCalls.length;
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segA,
-          presetId: 'lofi_piano',
-          npuReleased: true,
-          positionMs: 600,
-          durationMs: 29440,
-          stagedReplayReady: false,
-          stagedReplayState: 'idle',
-          eventSeq: 2,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(controller.prebuffering, isTrue);
-      await controller.skipNext();
-      expect(bridge.musicStartCalls.length, startsBefore);
-      expect(bridge.musicCrossfadeCount, 0);
-      expect(bridge.musicFeedbackCalls.where((e) => e.event == 'early_skip'), isEmpty);
-
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segA,
-          presetId: 'lofi_piano',
-          bufferedNext: true,
-          bufferedMs: 29440,
-          positionMs: 1200,
-          durationMs: 29440,
-          eventSeq: 3,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(bridge.musicCrossfadeCount, 1);
-      expect(
-        bridge.musicFeedbackCalls.where((e) => e.id == segA && e.event == 'early_skip'),
-        isEmpty,
-      );
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: bridge.musicPrebufferCalls.last.segmentId,
-          presetId: 'lofi_piano',
-          activeTrackSource: 'fresh',
-          activeContinuousRadio: true,
-          positionMs: 80,
-          durationMs: 29440,
-          eventSeq: 4,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(
-        bridge.musicFeedbackCalls.where((e) => e.id == segA && e.event == 'early_skip').length,
-        1,
-      );
     });
 
     test('R7-3 (R6-3 + P2): stage failure dedups stagedReplayGen, retries next local candidate, and obeys same-frame critical', () async {
@@ -2123,107 +2064,5 @@ void main() {
       );
     });
 
-    test('R10-1: late ok receipt for Fresh B after C starts prebuffering settles A once and preserves slot C', () async {
-      final bridge = FakeVoicePlatformBridge();
-      final crossfadeGate = Completer<({bool ok, String code})>();
-      bridge.musicCrossfadeGate = crossfadeGate;
-      final controller = MusicRadioController(
-        bridge: bridge,
-        channelWarmupDebounce: Duration.zero,
-        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.activate();
-      await controller.togglePlayPause();
-      final segA = controller.segmentId;
-
-      // Trigger prebuffer B and mark it bufferedNext=true.
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segA,
-          presetId: 'lofi_piano',
-          npuReleased: true,
-          positionMs: 500,
-          durationMs: 29440,
-          eventSeq: 1,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      final segB = bridge.musicPrebufferCalls.single.segmentId;
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segA,
-          presetId: 'lofi_piano',
-          bufferedNext: true,
-          bufferedMs: 29440,
-          positionMs: 600,
-          durationMs: 29440,
-          eventSeq: 2,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      bridge.musicFeedbackCalls.clear();
-
-      // User taps skipNext -> musicCrossfadeToNext held pending.
-      final skipFuture = controller.skipNext();
-
-      // Fresh B starts playing AND already begins prebuffering C BEFORE A's receipt resolves!
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segB,
-          presetId: 'lofi_piano',
-          activeTrackSource: 'fresh',
-          activeContinuousRadio: true,
-          npuReleased: true,
-          playbackInstanceId: 2,
-          positionMs: 50,
-          durationMs: 29440,
-          eventSeq: 3,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(bridge.musicPrebufferCalls.length, 2);
-      final segC = bridge.musicPrebufferCalls.last.segmentId;
-      expect(segC, isNot(segB));
-      expect(controller.prebuffering, isTrue);
-      // Handoff receipt hasn't arrived yet -> early_skip still 0.
-      expect(
-        bridge.musicFeedbackCalls.where((e) => e.id == segA && e.event == 'early_skip'),
-        isEmpty,
-      );
-
-      // Late ok=true receipt arrives -> MUST settle A once AND keep C's prebuffer slot intact!
-      crossfadeGate.complete((ok: true, code: 'OK'));
-      await skipFuture;
-      await Future<void>.delayed(Duration.zero);
-      expect(
-        bridge.musicFeedbackCalls.where((e) => e.id == segA && e.event == 'early_skip').length,
-        1,
-      );
-      expect(controller.prebuffering, isTrue);
-      expect(controller.bufferedNext, isFalse);
-      // Confirm slot C was NOT cleared by markCrossfadeStarted().
-      bridge.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segB,
-          presetId: 'lofi_piano',
-          prebufferSegmentId: segC,
-          prebufferStage: MusicGenStage.renderingFlow,
-          prebufferStageCurrent: 3,
-          prebufferStageTotal: 8,
-          positionMs: 200,
-          durationMs: 29440,
-          eventSeq: 4,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(controller.prebuffering, isTrue);
-      expect(controller.prebufferStageCurrent, 3);
-    });
   });
 }

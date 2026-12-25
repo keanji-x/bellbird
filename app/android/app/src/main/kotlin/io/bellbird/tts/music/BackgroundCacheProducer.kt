@@ -179,9 +179,9 @@ internal class BackgroundCacheProducer(
         lyricRevision: Int? = null,
     ): BackgroundStartOutcome {
         val cleanId = segmentId.trim()
-        if (requestJson.isBlank() || !MusicSessionCache.isSafeId(cleanId) ||
-            parseContinueRolling(requestJson) || parseRollingSessionId(requestJson).isNotBlank()
-        ) return BackgroundStartOutcome(false, "INVALID_REQUEST")
+        if (requestJson.isBlank() || !MusicSessionCache.isSafeId(cleanId)) {
+            return BackgroundStartOutcome(false, "INVALID_REQUEST")
+        }
         val resolvedJobId = jobId?.trim()?.takeIf { it.isNotEmpty() } ?: "job_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
         val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
         // Single stateLock -> jobState.lock section: admission, activeJob publish, and drain enter are atomic.

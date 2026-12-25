@@ -206,13 +206,13 @@ void main() {
       );
       fake.emitMusicEvent(playing);
       await pumpEventQueue();
-      expect(fake.prebufferCalls.last.lyricId, pool.id);
-      final revokedSegId = fake.prebufferCalls.last.segmentId;
+      expect(fake.musicRenderToCacheCalls.last.lyricId, pool.id);
+      final revokedSegId = fake.musicRenderToCacheCalls.last.segmentId;
 
       await ctrl.setLyricInRadioPool(pool.id, false);
       await pumpEventQueue();
-      expect(fake.prebufferCalls.last.segmentId, isNot(revokedSegId));
-      expect(fake.prebufferCalls.last.lyricId, isNull);
+      expect(fake.musicRenderToCacheCalls.last.segmentId, isNot(revokedSegId));
+      expect(fake.musicRenderToCacheCalls.last.lyricId, isNull);
 
       // Re-test delete with staged vocal replay.
       await ctrl.setLyricInRadioPool(pool.id, true);
@@ -242,7 +242,7 @@ void main() {
         positionMs: 14000, durationMs: 29440, seekableMs: 29440, npuReleased: true, eventSeq: 2,
       ));
       await pumpEventQueue();
-      final lateId = fake.prebufferCalls.last.segmentId;
+      final lateId = fake.musicRenderToCacheCalls.last.segmentId;
       await ctrl.togglePlayPause();
       await ctrl.setLyricInRadioPool(p2.id, false);
       final startsBefore = fake.startCalls.length, stopsPaused = fake.musicStopCount;

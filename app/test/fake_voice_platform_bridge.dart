@@ -515,6 +515,22 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicStartCalls = [];
   final List<String?> musicStartLyricIds = [];
+  final List<
+    ({
+      String requestJson,
+      String segmentId,
+      String presetId,
+      int seed,
+      String? lyricId,
+      int? lyricRevision,
+      String jobId,
+      int sessionEpoch,
+    })
+  >
+  musicRenderToCacheCalls = [];
+  final List<({String? jobId, int minSessionEpoch})>
+  musicCancelBackgroundJobCalls = [];
+  bool musicRenderToCacheResult = true;
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicPrebufferCalls = [];
   final List<String?> musicPrebufferLyricIds = [];
@@ -639,19 +655,38 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
-  }) async => (
-    ok: true,
-    code: 'OK',
-    jobId: jobId ?? 'fake_job_1',
-    segmentId: segmentId,
-    sessionEpoch: sessionEpoch,
-  );
+  }) async {
+    final resolvedJobId = jobId ?? 'fake_job_${musicRenderToCacheCalls.length + 1}';
+    musicRenderToCacheCalls.add((
+      requestJson: requestJson,
+      segmentId: segmentId,
+      presetId: presetId,
+      seed: seed,
+      lyricId: lyricId,
+      lyricRevision: lyricRevision,
+      jobId: resolvedJobId,
+      sessionEpoch: sessionEpoch,
+    ));
+    return (
+      ok: musicRenderToCacheResult,
+      code: musicRenderToCacheResult ? 'OK' : 'BUSY',
+      jobId: musicRenderToCacheResult ? resolvedJobId : '',
+      segmentId: musicRenderToCacheResult ? segmentId : '',
+      sessionEpoch: sessionEpoch,
+    );
+  }
 
   @override
   Future<({bool ok, String code, bool cancelled})> musicCancelBackgroundJob({
     String? jobId,
     int minSessionEpoch = 0,
-  }) async => (ok: true, code: 'OK', cancelled: false);
+  }) async {
+    musicCancelBackgroundJobCalls.add((
+      jobId: jobId,
+      minSessionEpoch: minSessionEpoch,
+    ));
+    return (ok: true, code: 'OK', cancelled: false);
+  }
 
   @override
   Future<({bool ok, String code})> musicCrossfadeToNext({

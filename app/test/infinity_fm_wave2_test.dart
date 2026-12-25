@@ -557,19 +557,44 @@ void main() {
           positionMs: 12000,
           durationMs: 28160,
           segmentId: seg1,
+          npuReleased: true,
         ),
       );
       await pumpEventQueue();
-      final prebufSeg = fake.musicPrebufferCalls.last.segmentId;
+      final bgJob = fake.musicRenderToCacheCalls.last;
+      final bgSeg = bgJob.segmentId;
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [
+          MusicCachedTrack(
+            id: bgSeg,
+            title: '雨夜茶屋',
+            presetId: custom.id,
+            seed: bgJob.seed,
+            bpm: 78,
+            caption: 'warm cello in rain',
+            durationMs: 29440,
+            sizeBytes: 1024,
+            createdAtMs: 10,
+            lyricId: draft2.id,
+          ),
+        ],
+      );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          positionMs: 100,
-          durationMs: 28160,
-          segmentId: prebufSeg,
+          productionJobEvent: true,
+          productionJobId: bgJob.jobId,
+          segmentId: bgSeg,
+          presetId: custom.id,
+          seed: bgJob.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: bgJob.sessionEpoch,
         ),
       );
       await pumpEventQueue();
+      // Background completion must NOT cut seg1; explicit play loads the cached track.
+      expect(ctrl.segmentId, seg1);
+      await ctrl.playCachedTrack(bgSeg, resumeRadioAfter: true);
       await ctrl.deleteLyricDraft(draft2.id);
       await ctrl.deleteCustomStation(custom.id);
       expect(await ctrl.saveCurrentClip(title: 'fallback'), isTrue);
@@ -578,7 +603,8 @@ void main() {
       expect(saved.title, '雨夜茶屋');
       expect(saved.caption, 'warm cello in rain');
       expect(saved.bpm, 78);
-      expect(saved.lyricId, isNull);
+      expect(saved.lyricId, draft2.id);
+      expect(ctrl.lyricForFavorite(saved), isNull);
       ctrl.dispose();
     });
 
