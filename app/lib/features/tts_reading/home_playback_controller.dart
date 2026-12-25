@@ -6,8 +6,10 @@ import 'package:flutter/services.dart' show PlatformException;
 
 import '../../core/l10n/app_strings.dart';
 import '../../core/capabilities/model_capabilities.dart';
+import '../../core/platform/models/language_registry_gen.dart';
 import '../../core/platform/models/model_guide_info.dart';
 import 'passage_timeline.dart';
+import 'reading_language_policy.dart';
 import '../../core/platform/models/reading_setup.dart';
 import '../../core/platform/voice_models.dart';
 import '../voice_studio/role_api.dart';
@@ -53,6 +55,7 @@ class HomePlaybackController extends ChangeNotifier {
   bool _disposed = false;
   int _languageRevision = 0;
   String? _lastLanguageCode;
+  String? _preferredReadingLanguage;
   RoleCatalog? _catalog;
   bool _initialCleanup = true;
   StreamSubscription<PreviewPlaybackEvent>? _playbackSub;
@@ -134,6 +137,11 @@ class HomePlaybackController extends ChangeNotifier {
     voiceCount: _voices.length,
     roleCatalogAvailable: _catalog != null,
   );
+  ReadingLanguageResolution get readingLanguage => resolveReadingLanguage(
+    supportedLanguages: capabilities.supportedLanguages,
+    uiLanguageCode: _languageCode(),
+    preferredLanguageCode: _preferredReadingLanguage,
+  );
   DeviceModelGuideInfo? get modelGuideInfo => _modelGuideInfo;
   bool get recheckingModel => _recheckingModel;
   PassageTimeline get timeline => _timeline;
@@ -172,7 +180,14 @@ class HomePlaybackController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  /// Keeps the default sample passage aligned with the effective app locale.
+  void _invalidatePendingVoiceSelection() {
+    ++_selectionRevision;
+    ++_voiceActionEpoch;
+    _pendingVoice = null;
+  }
+
+  /// Keeps the default sample passage aligned with the effective app locale
+  /// and active model's supported reading languages.
   void syncDefaultPassageForLocale(
     String languageCode, {
     bool stopIfChanged = false,
@@ -186,18 +201,74 @@ class HomePlaybackController extends ChangeNotifier {
     if (expected.id != passage.id) {
       _timeline = PassageTimeline(expected);
       _progress = 0.0;
+      _retryProgress = 0.0;
+      _scrubProgress = null;
       _recomputeEstimatedSeconds();
-      if (stopIfChanged && phase.active) {
-        unawaited(stopPreview());
-      } else if (notify) {
+      if (stopIfChanged) {
+        ++_requestId;
+        _invalidatePendingVoiceSelection();
+        if (phase.active) {
+          unawaited(stopPreview());
+          return;
+        }
+      }
+      if (!phase.active && phase == PreviewPhase.failed) {
+        _setPreview(PreviewPhase.ready);
+      }
+      if (notify) {
         _notify();
       }
     }
   }
 
+  /// Explicitly selects the active TTS reading language for the session,
+  /// switches the audition passage to that language, invalidates all pending
+  /// requests (including delayed `selectVoice` callbacks), and cleanly stops
+  /// any in-flight preview.
+  Future<void> selectReadingLanguage(String code) async {
+    final norm =
+        LanguageRegistryGen.canonicalCode(code) ??
+        LanguageRegistryGen.primarySubtag(code) ??
+        code.trim().toLowerCase();
+    if (norm.isEmpty) return;
+    final supported = capabilities.supportedLanguages;
+    if (supported.isNotEmpty && !capabilities.supportsLanguage(norm)) {
+      return;
+    }
+    ++_requestId;
+    _invalidatePendingVoiceSelection();
+    _preferredReadingLanguage = norm;
+    _timeline = PassageTimeline(SamplePassage.forReadingLanguage(norm));
+    _progress = 0.0;
+    _retryProgress = 0.0;
+    _scrubProgress = null;
+    _recomputeEstimatedSeconds();
+    if (phase.active) {
+      await stopPreview();
+    } else {
+      if (phase == PreviewPhase.failed) {
+        _setPreview(PreviewPhase.ready);
+      }
+      _notify();
+    }
+  }
+
   bool get _passageIsCustom => passage.isCustom;
 
-  SamplePassage _defaultPassageFor(VoiceItem voice, String languageCode) {
+  SamplePassage _defaultPassageFor(
+    VoiceItem voice,
+    String languageCode, {
+    List<String>? supportedLanguages,
+  }) {
+    final supported = supportedLanguages ?? capabilities.supportedLanguages;
+    if (supported.isNotEmpty) {
+      final res = resolveReadingLanguage(
+        supportedLanguages: supported,
+        uiLanguageCode: languageCode,
+        preferredLanguageCode: _preferredReadingLanguage,
+      );
+      return SamplePassage.forReadingLanguage(res.activeCode);
+    }
     final voiceLang = voice.style == null && !voice.isPlaceholder
         ? voice.languageTag
         : null;
@@ -405,9 +476,7 @@ class HomePlaybackController extends ChangeNotifier {
       _catalog = null;
       _voices = const [];
       _lastRecordedAppearance = null;
-      _voiceActionEpoch++;
-      _selectionRevision++;
-      _pendingVoice = null;
+      _invalidatePendingVoiceSelection();
       _stopLoadingHintTimer();
       _loading = false;
       _fromPalette = MorandiPalette.defaultSurface;
@@ -442,10 +511,18 @@ class HomePlaybackController extends ChangeNotifier {
     final languageCode = _languageCode();
     _saveUiAppearance(activeVoice, status: status);
 
+    final prevEngineStatus = _engineStatus;
     if (revision == _refreshRevision) {
       _engineStatus = status;
       _modelGuideInfo = null;
       reading.refresh(startup.readingSetup, modelReady: true);
+    }
+    if (status.engineGeneration != prevEngineStatus.engineGeneration ||
+        !listEquals(
+          status.supportedLanguages,
+          prevEngineStatus.supportedLanguages,
+        )) {
+      _invalidatePendingVoiceSelection();
     }
     _catalog = catalog;
     _voices = voices;
@@ -459,10 +536,30 @@ class HomePlaybackController extends ChangeNotifier {
           : PreviewPhase.ready,
       amplitude: 0.0,
     );
+    final nextSupported =
+        ModelModality.fromRaw(status.modality) == ModelModality.music
+        ? const <String>[]
+        : status.supportedLanguages;
+    if (nextSupported.isNotEmpty && _preferredReadingLanguage != null) {
+      final pref =
+          LanguageRegistryGen.canonicalCode(_preferredReadingLanguage) ??
+          LanguageRegistryGen.primarySubtag(_preferredReadingLanguage);
+      if (pref == null || !nextSupported.contains(pref)) {
+        _preferredReadingLanguage = null;
+      }
+    }
     if (!passage.isCustom) {
-      _timeline = PassageTimeline(
-        _defaultPassageFor(activeVoice, languageCode),
+      final nextPassage = _defaultPassageFor(
+        activeVoice,
+        languageCode,
+        supportedLanguages: nextSupported,
       );
+      if (nextPassage.id != passage.id) {
+        _progress = 0.0;
+        _retryProgress = 0.0;
+        _scrubProgress = null;
+      }
+      _timeline = PassageTimeline(nextPassage);
     }
     _recomputeEstimatedSeconds();
     _notify();
@@ -500,6 +597,7 @@ class HomePlaybackController extends ChangeNotifier {
   Future<void> reloadVoices() async {
     if (_loading) return;
     ++_refreshRevision;
+    _invalidatePendingVoiceSelection();
     _loading = true;
     _initProgress = null;
     _startupSnapshot = null;
@@ -768,6 +866,24 @@ class HomePlaybackController extends ChangeNotifier {
       _onUnavailableHaptic?.call();
       return;
     }
+    if (!passage.isCustom &&
+        capabilities.hasSupportedLanguages &&
+        !capabilities.supportsLanguage(passage.languageCode)) {
+      _timeline = PassageTimeline(
+        SamplePassage.forReadingLanguage(readingLanguage.activeCode),
+      );
+      _progress = 0.0;
+      _retryProgress = 0.0;
+      _scrubProgress = null;
+      _recomputeEstimatedSeconds();
+    }
+    if (_timeline.text.trim().isEmpty) {
+      _progress = 0.0;
+      _retryProgress = 0.0;
+      _setPreview(PreviewPhase.ready);
+      _notify();
+      return;
+    }
     _progress = _retryProgress;
     _setPreview(PreviewPhase.generating);
     _notify();
@@ -810,11 +926,41 @@ class HomePlaybackController extends ChangeNotifier {
       startPreview(startProgress: _timeline.startOf(lineIndex));
 
   void selectPassage(SamplePassage nextPassage) {
+    _invalidatePendingVoiceSelection();
+    if (!nextPassage.isCustom &&
+        capabilities.hasSupportedLanguages &&
+        !capabilities.supportsLanguage(nextPassage.languageCode)) {
+      ++_requestId;
+      _timeline = PassageTimeline(
+        SamplePassage.forReadingLanguage(readingLanguage.activeCode),
+      );
+      _progress = 0.0;
+      _retryProgress = 0.0;
+      _scrubProgress = null;
+      _recomputeEstimatedSeconds();
+      if (phase.active) {
+        unawaited(stopPreview());
+      } else {
+        _notify();
+      }
+      return;
+    }
+    if (!nextPassage.isCustom &&
+        capabilities.hasSupportedLanguages &&
+        capabilities.supportsLanguage(nextPassage.languageCode)) {
+      _preferredReadingLanguage =
+          LanguageRegistryGen.canonicalCode(nextPassage.languageCode) ??
+          LanguageRegistryGen.primarySubtag(nextPassage.languageCode);
+    }
     _timeline = PassageTimeline(nextPassage);
     _progress = 0.0;
+    _retryProgress = 0.0;
+    _scrubProgress = null;
     _recomputeEstimatedSeconds();
     _notify();
-    unawaited(startPreview(startProgress: 0.0));
+    if (nextPassage.hasContent) {
+      unawaited(startPreview(startProgress: 0.0));
+    }
   }
 
   void applyCatalogAfterRoleChange(RoleCatalog next) {

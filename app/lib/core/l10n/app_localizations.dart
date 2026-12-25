@@ -3426,6 +3426,57 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Audio waveform'**
   String get radioWaveformSemantics;
+
+  /// No description provided for @readingLanguageSheetTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Reading Language'**
+  String get readingLanguageSheetTitle;
+
+  /// No description provided for @readingLanguageTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch reading language'**
+  String get readingLanguageTooltip;
+
+  /// No description provided for @readingLanguageFallbackNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Current model doesn\'t support {unsupportedLang}. Switched to {fallbackLang}.'**
+  String readingLanguageFallbackNotice(
+    String unsupportedLang,
+    String fallbackLang,
+  );
+
+  /// No description provided for @modelInfoLanguagesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Languages'**
+  String get modelInfoLanguagesLabel;
+
+  /// No description provided for @modelLanguageCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} languages'**
+  String modelLanguageCount(int count);
+
+  /// No description provided for @readingLanguageCountSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'Current model supports {count} languages'**
+  String readingLanguageCountSummary(int count);
+
+  /// No description provided for @unlistedLanguageCustomHint.
+  ///
+  /// In en, this message translates to:
+  /// **'No built-in sample for {language} yet. Enter custom text to preview.'**
+  String unlistedLanguageCustomHint(String language);
+
+  /// No description provided for @unlistedLanguageCustomAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter text'**
+  String get unlistedLanguageCustomAction;
 }
 
 class _AppLocalizationsDelegate

@@ -1766,4 +1766,39 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioWaveformSemantics => '音频波形';
+
+  @override
+  String get readingLanguageSheetTitle => '朗读语言';
+
+  @override
+  String get readingLanguageTooltip => '切换朗读语言';
+
+  @override
+  String readingLanguageFallbackNotice(
+    String unsupportedLang,
+    String fallbackLang,
+  ) {
+    return '当前模型不支持 $unsupportedLang，已自动切换为 $fallbackLang 试听';
+  }
+
+  @override
+  String get modelInfoLanguagesLabel => '支持语言';
+
+  @override
+  String modelLanguageCount(int count) {
+    return '$count 种语言';
+  }
+
+  @override
+  String readingLanguageCountSummary(int count) {
+    return '当前模型支持 $count 种语言';
+  }
+
+  @override
+  String unlistedLanguageCustomHint(String language) {
+    return '暂无 $language 内置例句，请输入自定义文本试听';
+  }
+
+  @override
+  String get unlistedLanguageCustomAction => '输入试听文本';
 }

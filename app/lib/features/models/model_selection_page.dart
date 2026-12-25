@@ -199,6 +199,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   String _capabilitiesLabel(ModelCatalogEntry entry, AppStrings s) {
     final labels = <String>[];
+    if (entry.languages.isNotEmpty) {
+      labels.add(s.modelLanguageCount(entry.languages.length));
+    }
     for (final cap in entry.capabilities) {
       switch (cap) {
         case ModelCapability.voiceClone:

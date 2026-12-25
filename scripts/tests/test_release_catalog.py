@@ -805,3 +805,42 @@ def test_sync_release_detect_and_guardrails(archive_manifest):
     missing_digest["assets"][0]["digest"] = None
     with pytest.raises(ValueError, match="Missing sha256 digest"):
         sync_release(data, "v0.4.0", release=missing_digest, ignore_unmanaged=True)
+
+
+def test_validate_models_catalog_optional_languages(manifest, tmp_path):
+    manifest["stable"]["core_qcom"].update(
+        tag="v0.4.0", file="bellbird-v0.4.0-qcom-arm64.apk", version_code=40099
+    )
+    site_models = tmp_path / "site_models.json"
+    asset_models = tmp_path / "asset_models.json"
+
+    def write_pair(doc: dict) -> None:
+        raw = json.dumps(doc, indent=2) + "\n"
+        site_models.write_text(raw, encoding="utf-8")
+        asset_models.write_text(raw, encoding="utf-8")
+
+    def base_doc(languages=None) -> dict:
+        entry = {
+            "id": "voxcpm2",
+            "name": "VoxCPM2 2.0B",
+            "sizeBytes": 1681376732,
+            "capabilities": ["tts"],
+            "status": "available",
+            "targets": {},
+        }
+        if languages is not None:
+            entry["languages"] = languages
+        return {"schemaVersion": 1, "updatedAt": "2026-12-25", "models": [entry]}
+
+    # Omitted is allowed (e.g., music_gen compatibility).
+    write_pair(base_doc(None))
+    validate_models_catalog(manifest, site_models, asset_models)
+
+    # Valid unique 2-3 letter lowercase codes pass.
+    write_pair(base_doc(["zh", "en", "fil"]))
+    validate_models_catalog(manifest, site_models, asset_models)
+
+    for bad in ([], ["zh", "zh"], ["EN"], ["zh-CN"], ["a"], ["abcd"], [123], "zh"):
+        write_pair(base_doc(bad))
+        with pytest.raises(ValueError, match="language"):
+            validate_models_catalog(manifest, site_models, asset_models)

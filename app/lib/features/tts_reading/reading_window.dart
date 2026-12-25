@@ -2,11 +2,18 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/design/braun_script_stage.dart';
 import '../../core/design/morandi_palettes.dart';
+import 'reading_language_policy.dart';
 
-/// Returns true when the active locale or transcript contains Southeast Asian
-/// tall-script characters (Thai, Lao, Myanmar, Khmer) whose stacked above/below
-/// vowels and tone marks clip vertically at tight CJK/Latin line metrics.
-bool usesTallScriptMetrics(Locale? locale, List<String> lines) {
+/// Returns true when the active reading language, locale, or transcript
+/// contains Southeast Asian tall-script characters (Thai, Lao, Myanmar, Khmer)
+/// whose stacked above/below vowels and tone marks clip vertically at tight
+/// CJK/Latin line metrics.
+bool usesTallScriptMetrics(
+  Locale? locale,
+  List<String> lines, {
+  String? readingLanguageCode,
+}) {
+  if (isTallScriptLanguage(readingLanguageCode)) return true;
   if (locale?.languageCode.toLowerCase() == 'th') return true;
   for (final line in lines) {
     for (final rune in line.runes) {
@@ -32,6 +39,7 @@ class ReadingWindow extends StatefulWidget {
     required this.onSelect,
     this.palette,
     this.metaTitle,
+    this.readingLanguageCode,
   });
 
   final List<String> lines;
@@ -40,6 +48,7 @@ class ReadingWindow extends StatefulWidget {
   final ValueChanged<int> onSelect;
   final MorandiPalette? palette;
   final String? metaTitle;
+  final String? readingLanguageCode;
 
   @override
   State<ReadingWindow> createState() => _ReadingWindowState();
@@ -145,7 +154,9 @@ class _ReadingWindowState extends State<ReadingWindow> {
     final tallScript = usesTallScriptMetrics(
       Localizations.maybeLocaleOf(context),
       widget.lines,
+      readingLanguageCode: widget.readingLanguageCode,
     );
+    final isRtl = isRtlLanguageOrText(widget.readingLanguageCode, widget.lines);
     final title = widget.metaTitle?.trim() ?? '';
     final indexLabel = '${safeActive + 1} / $total';
     final metaLabel = title.isNotEmpty ? '$title · $indexLabel' : indexLabel;
@@ -155,7 +166,7 @@ class _ReadingWindowState extends State<ReadingWindow> {
         final topPad = (bounds.maxHeight * 0.36).clamp(24.0, 220.0);
         final bottomPad = (bounds.maxHeight * 0.48).clamp(32.0, 280.0);
         return Align(
-          alignment: Alignment.topLeft,
+          alignment: isRtl ? Alignment.topRight : Alignment.topLeft,
           child: BraunScriptStage(
             palette: pal,
             metaLabel: metaLabel,
@@ -166,8 +177,9 @@ class _ReadingWindowState extends State<ReadingWindow> {
             activeHeroKey: _activeHeroKey,
             lineHeight: tallScript ? 1.48 : 1.32,
             letterSpacing: tallScript ? 0.0 : null,
+            textDirection: isRtl ? TextDirection.rtl : null,
             scrollController: _scroll,
-            padding: EdgeInsets.fromLTRB(26, topPad, 34, bottomPad),
+            padding: EdgeInsets.fromLTRB(26, topPad, isRtl ? 58 : 34, bottomPad),
             onTapPrevIndex: widget.onSelect,
             onTapHero: (_) => widget.onSelect(safeActive),
             onTapNext: (i) => widget.onSelect(safeActive + 1 + i),

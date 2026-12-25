@@ -88,6 +88,18 @@ object LanguageRegistryGen {
         return if (out.isEmpty()) DEFAULT_SUPPORTED_LANGUAGES else out.toList()
     }
 
+    private val FUTURE_TAG_RE = Regex("^[a-z]{2,3}$")
+
+    fun normalizeRuntimeLanguageCodes(raw: Iterable<String>): List<String> {
+        val out = linkedSetOf<String>()
+        for (item in raw) {
+            val sub = primarySubtag(item) ?: continue
+            val canonical = BY_TAG[sub]?.code ?: if (FUTURE_TAG_RE.matches(sub)) sub else null
+            if (canonical != null) out.add(canonical)
+        }
+        return out.toList()
+    }
+
     fun sampleTextFor(tag: String?): String =
         (lookupByTag(tag) ?: BY_CODE.getValue("zh")).sampleText
 }

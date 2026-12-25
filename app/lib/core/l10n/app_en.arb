@@ -834,5 +834,44 @@
   "radioLyricDiscardAction": "Delete",
   "closeTooltip": "Close",
   "radioDeleteLyricTooltip": "Delete lyrics",
-  "radioWaveformSemantics": "Audio waveform"
+  "radioWaveformSemantics": "Audio waveform",
+  "readingLanguageSheetTitle": "Reading Language",
+  "readingLanguageTooltip": "Switch reading language",
+  "readingLanguageFallbackNotice": "Current model doesn't support {unsupportedLang}. Switched to {fallbackLang}.",
+  "@readingLanguageFallbackNotice": {
+    "placeholders": {
+      "unsupportedLang": {
+        "type": "String"
+      },
+      "fallbackLang": {
+        "type": "String"
+      }
+    }
+  },
+  "modelInfoLanguagesLabel": "Languages",
+  "modelLanguageCount": "{count} languages",
+  "@modelLanguageCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "readingLanguageCountSummary": "Current model supports {count} languages",
+  "@readingLanguageCountSummary": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "unlistedLanguageCustomHint": "No built-in sample for {language} yet. Enter custom text to preview.",
+  "@unlistedLanguageCustomHint": {
+    "placeholders": {
+      "language": {
+        "type": "String"
+      }
+    }
+  },
+  "unlistedLanguageCustomAction": "Enter text"
 }

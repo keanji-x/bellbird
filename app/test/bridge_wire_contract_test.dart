@@ -60,10 +60,12 @@ void main() {
     final tts = await bridge.getEngineStatus();
     expect((tts.ready, tts.modality, tts.engineGeneration, tts.modelName, tts.modelSourceKey, tts.localFileStamp, tts.htpActive, tts.supportsStyleControl, tts.supportsVoiceCloning, tts.initState, tts.recovery, tts.isCrashLoopDeferred),
         (true, 'tts', 3, 'voxcpm2.qtts', 'bbpack:voxcpm2-v79:abcdef012345', 'stamp_01', true, true, true, 'READY', 'NONE', false));
+    expect(tts.supportedLanguages, ['zh', 'en']);
     mockTts({'getEngineStatus': wire('engine_status_music')});
     final mus = await bridge.getEngineStatus();
     expect((mus.ready, mus.modality, mus.engineGeneration, mus.localFileStamp, mus.supportsStyleControl, mus.supportsVoiceCloning, mus.initState, mus.recovery, mus.isCrashLoopDeferred),
         (true, 'music', 4, 'stamp_02', false, false, 'DEFERRED', 'CRASH_LOOP', true));
+    expect(mus.supportedLanguages, isEmpty);
     mockTts({'getStartupSnapshot': wire('startup_snapshot'), 'listInstalledLocalModels': [wire('installed_local_model')], 'getActiveModelDownload': wire('model_download_progress')});
     final s = await bridge.getStartupSnapshot();
     expect((s.appLanguage, s.readingSetup.enabled, s.readingSetup.opened, s.readingSetup.autoStart, s.paletteKey, s.title, s.lastModality, s.modelLabel),

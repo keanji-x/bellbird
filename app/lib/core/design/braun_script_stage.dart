@@ -20,6 +20,7 @@ class BraunScriptStage extends StatelessWidget {
     this.nextLines = const [],
     this.lineHeight,
     this.letterSpacing,
+    this.textDirection,
     this.onTap,
     this.onTapPrev,
     this.onTapPrevIndex,
@@ -39,6 +40,7 @@ class BraunScriptStage extends StatelessWidget {
   final List<String> nextLines;
   final double? lineHeight;
   final double? letterSpacing;
+  final TextDirection? textDirection;
   final VoidCallback? onTap;
   final VoidCallback? onTapPrev;
   final ValueChanged<int>? onTapPrevIndex;
@@ -167,11 +169,12 @@ class BraunScriptStage extends StatelessWidget {
       ],
     ];
 
+    final isRtl = textDirection == TextDirection.rtl;
     Widget stage = SingleChildScrollView(
       controller: scrollController,
       padding: padding,
       child: Align(
-        alignment: Alignment.centerLeft,
+        alignment: AlignmentDirectional.centerStart,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -179,6 +182,12 @@ class BraunScriptStage extends StatelessWidget {
         ),
       ),
     );
+
+    if (textDirection != null) {
+      stage = Directionality(textDirection: textDirection!, child: stage);
+    } else if (isRtl) {
+      stage = Directionality(textDirection: TextDirection.rtl, child: stage);
+    }
 
     if (onTap != null) {
       stage = GestureDetector(

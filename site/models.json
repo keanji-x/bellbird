@@ -10,6 +10,38 @@
         "tts",
         "voice_clone"
       ],
+      "languages": [
+        "zh",
+        "en",
+        "th",
+        "es",
+        "ja",
+        "ko",
+        "de",
+        "fr",
+        "vi",
+        "id",
+        "ar",
+        "ru",
+        "pt",
+        "it",
+        "tr",
+        "pl",
+        "nl",
+        "hi",
+        "ms",
+        "tl",
+        "sv",
+        "da",
+        "fi",
+        "no",
+        "el",
+        "he",
+        "sw",
+        "my",
+        "km",
+        "lo"
+      ],
       "status": "available",
       "targets": {
         "v79": {
@@ -65,6 +97,15 @@
       "sizeBytes": 2170092084,
       "capabilities": [
         "tts"
+      ],
+      "languages": [
+        "zh",
+        "en",
+        "de",
+        "es",
+        "fr",
+        "ko",
+        "ja"
       ],
       "status": "available",
       "targets": {

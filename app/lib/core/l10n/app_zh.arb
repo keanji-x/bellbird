@@ -553,5 +553,13 @@
   "radioLyricDiscardAction": "删除",
   "closeTooltip": "关闭",
   "radioDeleteLyricTooltip": "删除词稿",
-  "radioWaveformSemantics": "音频波形"
+  "radioWaveformSemantics": "音频波形",
+  "readingLanguageSheetTitle": "朗读语言",
+  "readingLanguageTooltip": "切换朗读语言",
+  "readingLanguageFallbackNotice": "当前模型不支持 {unsupportedLang}，已自动切换为 {fallbackLang} 试听",
+  "modelInfoLanguagesLabel": "支持语言",
+  "modelLanguageCount": "{count} 种语言",
+  "readingLanguageCountSummary": "当前模型支持 {count} 种语言",
+  "unlistedLanguageCustomHint": "暂无 {language} 内置例句，请输入自定义文本试听",
+  "unlistedLanguageCustomAction": "输入试听文本"
 }

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -10,6 +11,7 @@ import '../voice_studio/role_editor.dart';
 import '../voice_studio/role_menu.dart';
 import 'excerpt_editor_sheet.dart';
 import 'home_playback_controller.dart';
+import 'reading_language_picker_sheet.dart';
 import 'voice_list_sheet.dart';
 
 /// Coordinates TTS reading sheets and voice-studio role management flows
@@ -203,15 +205,113 @@ class TtsReadingFlowCoordinator {
     }
   }
 
+  void _removeRouteIfActive(ModalRoute<dynamic>? route) {
+    if (route != null && route.isActive) {
+      route.navigator?.removeRoute(route);
+    }
+  }
+
+  void _scheduleRemoveRouteIfActive(ModalRoute<dynamic>? route) {
+    if (route == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _removeRouteIfActive(route);
+    });
+  }
+
+  void openReadingLanguageSheet() {
+    if (!_alive) return;
+    final supported = controller.capabilities.supportedLanguages;
+    if (supported.isEmpty) return;
+    final openGen = controller.engineStatus.engineGeneration;
+    final openLangs = List<String>.unmodifiable(supported);
+    ModalRoute<dynamic>? sheetRoute;
+    var invalidated = false;
+    var finished = false;
+    void onModelChanged() {
+      if (finished || invalidated) return;
+      final genChanged = controller.engineStatus.engineGeneration != openGen;
+      final langsChanged = !listEquals(
+        controller.capabilities.supportedLanguages,
+        openLangs,
+      );
+      if (genChanged || langsChanged) {
+        invalidated = true;
+        _removeRouteIfActive(sheetRoute);
+      }
+    }
+
+    controller.addListener(onModelChanged);
+    showReadingLanguagePickerSheet(
+      context: getContext(),
+      palette: controller.currentVoice.palette,
+      supportedLanguages: openLangs,
+      activeLanguageCode: controller.readingLanguage.activeCode,
+      languageController: getLanguageController(),
+      onSheetContext: (ctx) {
+        final route = ModalRoute.of(ctx);
+        sheetRoute = route;
+        if (invalidated) _scheduleRemoveRouteIfActive(route);
+      },
+      onSelectLanguage: (code) => controller.selectReadingLanguage(code),
+    ).whenComplete(() {
+      finished = true;
+      controller.removeListener(onModelChanged);
+    });
+  }
+
   void openExcerptSheet() {
     if (!_alive) return;
+    final openGen = controller.engineStatus.engineGeneration;
+    final openLangs = List<String>.unmodifiable(
+      controller.capabilities.supportedLanguages,
+    );
+    final resolution = controller.readingLanguage;
+    ModalRoute<dynamic>? excerptRoute;
+    ModalRoute<dynamic>? pickerRoute;
+    var invalidated = false;
+    var finished = false;
+
+    void onModelChanged() {
+      if (finished || invalidated) return;
+      final genChanged = controller.engineStatus.engineGeneration != openGen;
+      final langsChanged = !listEquals(
+        controller.capabilities.supportedLanguages,
+        openLangs,
+      );
+      if (genChanged || langsChanged) {
+        invalidated = true;
+        _removeRouteIfActive(pickerRoute);
+        _removeRouteIfActive(excerptRoute);
+      }
+    }
+
+    controller.addListener(onModelChanged);
     showExcerptEditorSheet(
       context: getContext(),
       palette: controller.currentVoice.palette,
       currentPassage: controller.passage,
       languageController: getLanguageController(),
+      supportedLanguages: openLangs,
+      activeReadingLanguageCode: resolution.activeCode,
+      fallbackFromLanguageCode: resolution.didFallback
+          ? resolution.unsupportedLanguageCode
+          : null,
+      onSheetContext: (ctx) {
+        final route = ModalRoute.of(ctx);
+        excerptRoute = route;
+        if (invalidated) _scheduleRemoveRouteIfActive(route);
+      },
+      onNestedLanguagePickerContext: (ctx) {
+        final route = ModalRoute.of(ctx);
+        pickerRoute = route;
+        if (invalidated) _scheduleRemoveRouteIfActive(route);
+      },
+      onSelectReadingLanguage: (code) => controller.selectReadingLanguage(code),
       onSelectPassage: controller.selectPassage,
-    );
+    ).whenComplete(() {
+      finished = true;
+      controller.removeListener(onModelChanged);
+    });
   }
 
   Future<void> openModelInfoSheet() async {

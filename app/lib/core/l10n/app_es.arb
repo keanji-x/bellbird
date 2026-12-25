@@ -553,5 +553,13 @@
   "radioLyricDiscardAction": "Eliminar",
   "closeTooltip": "Cerrar",
   "radioDeleteLyricTooltip": "Eliminar letra",
-  "radioWaveformSemantics": "Forma de onda de audio"
+  "radioWaveformSemantics": "Forma de onda de audio",
+  "readingLanguageSheetTitle": "Idioma de lectura",
+  "readingLanguageTooltip": "Cambiar idioma de lectura",
+  "readingLanguageFallbackNotice": "El modelo actual no admite {unsupportedLang}. Se cambió a {fallbackLang}.",
+  "modelInfoLanguagesLabel": "Idiomas",
+  "modelLanguageCount": "{count} idiomas",
+  "readingLanguageCountSummary": "El modelo actual admite {count} idiomas",
+  "unlistedLanguageCustomHint": "Aún no hay ejemplo integrado para {language}. Escribe un texto personalizado para probar.",
+  "unlistedLanguageCustomAction": "Escribir texto"
 }

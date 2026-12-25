@@ -847,4 +847,17 @@ class AppStrings {
   String get radioPosterScanStationCaption => _l10n.radioPosterScanStationCaption;
   String get radioPosterRollingBadge => _l10n.radioPosterRollingBadge;
   String get radioPosterOnAirBadge => _l10n.radioPosterOnAirBadge;
+  String get readingLanguageSheetTitle => _l10n.readingLanguageSheetTitle;
+  String get readingLanguageTooltip => _l10n.readingLanguageTooltip;
+  String readingLanguageFallbackNotice(
+    String unsupportedLang,
+    String fallbackLang,
+  ) => _l10n.readingLanguageFallbackNotice(unsupportedLang, fallbackLang);
+  String get modelInfoLanguagesLabel => _l10n.modelInfoLanguagesLabel;
+  String modelLanguageCount(int count) => _l10n.modelLanguageCount(count);
+  String readingLanguageCountSummary(int count) =>
+      _l10n.readingLanguageCountSummary(count);
+  String unlistedLanguageCustomHint(String language) =>
+      _l10n.unlistedLanguageCustomHint(language);
+  String get unlistedLanguageCustomAction => _l10n.unlistedLanguageCustomAction;
 }

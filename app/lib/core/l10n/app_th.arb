@@ -553,5 +553,13 @@
   "radioLyricDiscardAction": "ลบ",
   "closeTooltip": "ปิด",
   "radioDeleteLyricTooltip": "ลบเนื้อเพลง",
-  "radioWaveformSemantics": "คลื่นเสียง"
+  "radioWaveformSemantics": "คลื่นเสียง",
+  "readingLanguageSheetTitle": "ภาษาสำหรับอ่าน",
+  "readingLanguageTooltip": "เปลี่ยนภาษาสำหรับอ่าน",
+  "readingLanguageFallbackNotice": "โมเดลปัจจุบันไม่รองรับ {unsupportedLang} เปลี่ยนเป็น {fallbackLang} แล้ว",
+  "modelInfoLanguagesLabel": "ภาษาที่รองรับ",
+  "modelLanguageCount": "{count} ภาษา",
+  "readingLanguageCountSummary": "โมเดลปัจจุบันรองรับ {count} ภาษา",
+  "unlistedLanguageCustomHint": "ยังไม่มีตัวอย่างในตัวสำหรับ {language} กรุณาพิมพ์ข้อความเพื่อทดลองฟัง",
+  "unlistedLanguageCustomAction": "พิมพ์ข้อความ"
 }

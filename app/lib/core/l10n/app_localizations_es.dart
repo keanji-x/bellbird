@@ -1852,4 +1852,39 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioWaveformSemantics => 'Forma de onda de audio';
+
+  @override
+  String get readingLanguageSheetTitle => 'Idioma de lectura';
+
+  @override
+  String get readingLanguageTooltip => 'Cambiar idioma de lectura';
+
+  @override
+  String readingLanguageFallbackNotice(
+    String unsupportedLang,
+    String fallbackLang,
+  ) {
+    return 'El modelo actual no admite $unsupportedLang. Se cambió a $fallbackLang.';
+  }
+
+  @override
+  String get modelInfoLanguagesLabel => 'Idiomas';
+
+  @override
+  String modelLanguageCount(int count) {
+    return '$count idiomas';
+  }
+
+  @override
+  String readingLanguageCountSummary(int count) {
+    return 'El modelo actual admite $count idiomas';
+  }
+
+  @override
+  String unlistedLanguageCustomHint(String language) {
+    return 'Aún no hay ejemplo integrado para $language. Escribe un texto personalizado para probar.';
+  }
+
+  @override
+  String get unlistedLanguageCustomAction => 'Escribir texto';
 }

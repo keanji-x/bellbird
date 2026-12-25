@@ -55,8 +55,9 @@ void main() {
       // subtitle (only incremental capabilities or coming_soon).
       expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
       expect(find.text('1.51 GB'), findsOneWidget);
-      expect(find.text('音色克隆'), findsOneWidget);
+      expect(find.text('30 种语言 · 音色克隆'), findsOneWidget);
       expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
+      expect(find.text('7 种语言'), findsOneWidget);
       expect(find.textContaining('文字转语音'), findsNothing);
       expect(find.text('音乐生成'), findsOneWidget);
       expect(find.text('即将支持'), findsOneWidget);
@@ -2384,7 +2385,7 @@ void main() {
       expect(find.byKey(const Key('model_row_ming_dense')), findsNothing);
       expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
       expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
-      expect(find.text('音色克隆'), findsOneWidget);
+      expect(find.text('30 种语言 · 音色克隆'), findsOneWidget);
       expect(find.textContaining('文字转语音'), findsNothing);
       expect(
         find.descendant(
