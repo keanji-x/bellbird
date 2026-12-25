@@ -1526,6 +1526,16 @@ void main() {
         }
         await pumpEventQueue();
 
+        // Immediately BEFORE stale cancelled receipt arrives: state is already idle
+        // and B was explicitly cancelled with bumped sessionEpoch.
+        expect(ctrl.state, MusicPlaybackState.idle);
+        expect(fake.musicCancelBackgroundJobCalls, isNotEmpty);
+        expect(fake.musicCancelBackgroundJobCalls.last.jobId, jobB.jobId);
+        expect(
+          fake.musicCancelBackgroundJobCalls.last.minSessionEpoch,
+          greaterThan(jobB.sessionEpoch),
+        );
+
         // Stale cancelled receipt for B arrives (filtered by bumped epoch) -> MUST NOT stay stuck in generating.
         fake.emitMusicEvent(
           MusicPlaybackEvent(
@@ -1686,6 +1696,137 @@ void main() {
           _cachedTrack(jobC.segmentId, seed: jobC.seed),
           _cachedTrack('inst_1', seed: 10),
         ],
+      );
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: jobC.jobId,
+          segmentId: jobC.segmentId,
+          presetId: jobC.presetId,
+          seed: jobC.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: jobC.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+      expect(fake.musicPlayedCachedTracks.last.id, jobC.segmentId);
+    });
+
+    test('R4 P2: real normal->critical->normal thermal transition during remote-resume wait resets idle, cancels B, enters cooldown, and recovers on normal', () async {
+      final fake = FakeVoicePlatformBridge();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // Start fresh foreground A (no local cached tracks exist on this station).
+      await ctrl.togglePlayPause();
+      await pumpEventQueue();
+      final segA = fake.musicStartCalls.single.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: segA,
+          positionMs: 10000,
+          durationMs: 29440,
+          npuReleased: true,
+          thermalLevel: 'normal',
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final jobB = fake.musicRenderToCacheCalls.single;
+      fake.musicCancelBackgroundJobCalls.clear();
+
+      // A reaches EOF while B is still in flight; user pauses, then remote Play enters generating wait.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA,
+          positionMs: 29440,
+          durationMs: 29440,
+          thermalLevel: 'normal',
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      await ctrl.togglePlayPause();
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA,
+          remoteAction: 'play',
+          remoteActionSeq: 1,
+          remoteHandled: true,
+          bufferingPaused: false,
+          thermalLevel: 'normal',
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.generating);
+
+      // Real thermal transition normal -> critical while waiting in generating!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA,
+          thermalLevel: 'critical',
+          eventSeq: 4,
+        ),
+      );
+      await pumpEventQueue();
+
+      // Immediately resets to idle, enters pausedWaitingCooldown, cancels B with bumped epoch, 0 new jobs.
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.pausedWaitingCooldown, isTrue);
+      expect(fake.musicCancelBackgroundJobCalls, hasLength(1));
+      expect(fake.musicCancelBackgroundJobCalls.single.jobId, jobB.jobId);
+      expect(
+        fake.musicCancelBackgroundJobCalls.single.minSessionEpoch,
+        greaterThan(jobB.sessionEpoch),
+      );
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
+
+      // Stale cancelled receipt for B is ignored without clobbering cooldown wait.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: jobB.jobId,
+          segmentId: jobB.segmentId,
+          presetId: jobB.presetId,
+          seed: jobB.seed,
+          productionJobState: 'cancelled',
+          reason: 'thermal_critical',
+          productionSessionEpoch: jobB.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.pausedWaitingCooldown, isTrue);
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
+
+      // Thermal cools back down critical -> normal -> automatically resumes production and plays C!
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA,
+          thermalLevel: 'normal',
+          eventSeq: 5,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.pausedWaitingCooldown, isFalse);
+      expect(fake.musicRenderToCacheCalls, hasLength(2));
+      final jobC = fake.musicRenderToCacheCalls.last;
+      expect(jobC.segmentId, isNot(jobB.segmentId));
+
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [_cachedTrack(jobC.segmentId, seed: jobC.seed)],
       );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
