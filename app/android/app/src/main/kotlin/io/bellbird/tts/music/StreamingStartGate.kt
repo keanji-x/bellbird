@@ -80,23 +80,48 @@ internal fun resolveAlignedRequestDuration(
     if (!dur.isFinite() || dur <= 0.0) {
         return requestJson to parsedMs
     }
+    val maxDurRaw = strictObj["max_duration_secs"]
+    val allowsDefaultUpgrade = when {
+        !strictObj.containsKey("max_duration_secs") -> true
+        maxDurRaw is Number -> {
+            val maxDur = maxDurRaw.toDouble()
+            maxDur.isFinite() && maxDur >= 29.44
+        }
+        else -> false
+    }
     val isDefaultUpgrade = resolvedDurationMs == ALIGNED_NPU_SEGMENT_MS &&
-        abs(dur - DEFAULT_RADIO_SEGMENT_SECS) <= DEFAULT_RADIO_DURATION_EPS
+        abs(dur - DEFAULT_RADIO_SEGMENT_SECS) <= DEFAULT_RADIO_DURATION_EPS &&
+        allowsDefaultUpgrade
     val isDownwardClamp = resolvedDurationMs in MIN_CLAMP_DURATION_MS until parsedMs
     if (!isDefaultUpgrade && !isDownwardClamp) {
         return requestJson to parsedMs
     }
-    val scanner = TopLevelObjectSpanScanner(requestJson)
-    val matches = scanner.findTopLevelValueSpans("duration_secs")
+    val matches = TopLevelObjectSpanScanner(requestJson).findTopLevelValueSpans("duration_secs")
     if (matches.size != 1) {
         return requestJson to parsedMs
     }
-    val span = matches[0]
     val targetLiteral = formatDurationSecs(resolvedDurationMs)
-    val sb = StringBuilder(requestJson.length + targetLiteral.length)
-    sb.append(requestJson, 0, span.first)
-    sb.append(targetLiteral)
-    sb.append(requestJson, span.last + 1, requestJson.length)
+    val spansToRewrite = mutableListOf(matches[0])
+    if (isDownwardClamp && strictObj.containsKey("max_duration_secs")) {
+        if (maxDurRaw !is Number) {
+            return requestJson to parsedMs
+        }
+        val maxVal = maxDurRaw.toDouble()
+        if (!maxVal.isFinite()) {
+            return requestJson to parsedMs
+        }
+        if (maxVal > resolvedDurationMs / 1000.0) {
+            val maxSpans = TopLevelObjectSpanScanner(requestJson).findTopLevelValueSpans("max_duration_secs")
+            if (maxSpans.size != 1) {
+                return requestJson to parsedMs
+            }
+            spansToRewrite.add(maxSpans[0])
+        }
+    }
+    val sb = StringBuilder(requestJson)
+    for (span in spansToRewrite.sortedByDescending { it.first }) {
+        sb.replace(span.first, span.last + 1, targetLiteral)
+    }
     return sb.toString() to resolvedDurationMs
 }
 

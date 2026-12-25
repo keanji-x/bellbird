@@ -420,7 +420,10 @@ impl AceMusicPipeline {
                 MAX_REQUEST_DURATION_FRAMES as f64,
             ) as usize;
         if is_default_radio {
-            if self.uses_npu_decoder() && self.cfg.frames == 256 {
+            if self.uses_npu_decoder()
+                && self.cfg.frames == 256
+                && prompt.max_duration_secs.is_none_or(|m| m >= 29.44f32)
+            {
                 let mut candidate = base.clone();
                 candidate.duration_secs = 29.44;
                 if let Ok(p) = prepare_song(

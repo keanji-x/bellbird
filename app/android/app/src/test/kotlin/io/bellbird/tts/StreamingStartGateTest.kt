@@ -2212,4 +2212,57 @@ class StreamingStartGateTest {
         )
         assertTrue("Gate must open before natural EOS at 63.16s", openTimeMs < events.last().readyMs)
     }
+
+    @Test
+    fun resolveAlignedRequestDurationGuardsDefaultUpgradeAndClampsMaxDurationSecs() {
+        // P1 #1: explicit max_duration_secs < 29.44 (or non-numeric) suppresses 28.16 -> 29.44 upgrade.
+        val def29 = """{"caption":"lofi","duration_secs":28.16,"max_duration_secs":29.0}"""
+        val (def29Json, def29Ms) = resolveAlignedRequestDuration(def29, 29_440L)
+        assertEquals(def29, def29Json)
+        assertEquals(28_160L, def29Ms)
+        assertEquals(
+            29_000L,
+            parseStartGateBudgetDurationMs(def29Json, def29Ms, wasClampedDown = false, maxCapMs = 115_840L),
+        )
+        for (badMax in listOf("\"29.0\"", "null", "true")) {
+            val bad = """{"caption":"lofi","duration_secs":28.16,"max_duration_secs":$badMax}"""
+            assertEquals(bad to 28_160L, resolveAlignedRequestDuration(bad, 29_440L))
+        }
+        // Valid max_duration_secs >= 29.44 still upgrades default 28.16 -> 29.44 and preserves max.
+        val def77 = """{"caption":"lofi","duration_secs":28.16,"max_duration_secs":77.44}"""
+        val (def77Json, def77Ms) = resolveAlignedRequestDuration(def77, 29_440L)
+        assertEquals("""{"caption":"lofi","duration_secs":29.44,"max_duration_secs":77.44}""", def77Json)
+        assertEquals(29_440L, def77Ms)
+        assertEquals(
+            77_440L,
+            parseStartGateBudgetDurationMs(def77Json, def77Ms, wasClampedDown = false, maxCapMs = 115_840L),
+        )
+
+        // P1 #2: non-window-aligned 1900 usable frames -> 77.44/106.24 clamped to 67.84/67.84 in either key order.
+        val req1 = """{"caption":"lofi","duration_secs":77.44,"max_duration_secs":106.24,"seed":18446744073709551615}"""
+        val (out1, ms1) = resolveAlignedRequestDuration(req1, 67_840L)
+        assertEquals(67_840L, ms1)
+        assertEquals(
+            """{"caption":"lofi","duration_secs":67.84,"max_duration_secs":67.84,"seed":18446744073709551615}""",
+            out1,
+        )
+        assertEquals(
+            67_840L,
+            parseStartGateBudgetDurationMs(out1, ms1, wasClampedDown = true, maxCapMs = 115_840L),
+        )
+
+        val rev = """{"max_duration_secs":106.24,"meta":{"max_duration_secs":106.24},"duration_secs":77.44}"""
+        val (outRev, msRev) = resolveAlignedRequestDuration(rev, 67_840L)
+        assertEquals(67_840L, msRev)
+        assertEquals(
+            """{"max_duration_secs":67.84,"meta":{"max_duration_secs":106.24},"duration_secs":67.84}""",
+            outRev,
+        )
+
+        // Non-numeric or duplicate max_duration_secs fails closed untouched on downward clamp.
+        val nonNum = """{"duration_secs":77.44,"max_duration_secs":"106.24"}"""
+        assertEquals(nonNum to 77_440L, resolveAlignedRequestDuration(nonNum, 67_840L))
+        val dupMax = """{"duration_secs":77.44,"max_duration_secs":106.24,"max_duration_secs":106.24}"""
+        assertEquals(dupMax to 77_440L, resolveAlignedRequestDuration(dupMax, 67_840L))
+    }
 }

@@ -206,6 +206,12 @@ mod tests {
         let prep_clamped = prepare_song(&SongPrompt { max_duration_secs: Some(120.0), ..base.clone() }, &tok, sp, &varlen_cfg(tight_cap, 256, 384, 510), 2896).unwrap();
         assert_eq!(prep_clamped.target_frames, 1400);
 
+        // Non-window-aligned 1900 usable frames: after clamping both fields to 67.84 (1696f),
+        // prepare_song stops at 1696f rather than expanding to 1900f.
+        let cap_1900 = prep_base.lm_prefix_ids.len() + 1900;
+        let aligned_67 = SongPrompt { duration_secs: 67.84, max_duration_secs: Some(67.84), ..base.clone() };
+        assert_eq!(prepare_song(&aligned_67, &tok, sp, &varlen_cfg(cap_1900, 256, 384, 510), 2896).unwrap().target_frames, 1696);
+
         // Fail-fast on invalid max_duration_secs values.
         for bad in [48.63, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.05, 600.1] {
             assert!(

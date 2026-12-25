@@ -4769,7 +4769,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let pipe_1936 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_1936, tmp.0.clone(), mk_cfg(cap_1936, 256, true, None, true),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
-        meta,
+        meta.clone(),
     );
     let req_105 = SongPrompt { duration_secs: 105.0, ..probe.clone() };
     assert_eq!(pipe_1936.resolve_segment_duration_ms(&req_105), 77_440);
@@ -4786,10 +4786,109 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         assert_eq!(pipe_v7.resolve_segment_duration_ms(&bad), 0, "bad_max={bad_max}");
     }
 
+    // 9. P1 #1: explicit max_duration_secs in [28.16, 29.44) suppresses default 28.16 -> 29.44 upgrade.
+    let def_29 = SongPrompt { duration_secs: 28.16, max_duration_secs: Some(29.0), ..probe.clone() };
+    let def_2944 = SongPrompt { duration_secs: 28.16, max_duration_secs: Some(29.44), ..probe.clone() };
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&def_29), 28_160);
+    assert_eq!(pipe_v7.resolve_segment_duration_ms(&def_2944), 29_440);
+
+    // 10. P1 #2: non-window-aligned 1900 usable frames clamps 77.44/106.24 to 67.84 (1696f).
+    let cap_1900 = pref_1936 + 1900;
+    let assets_1900 = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("c1900.qtts"), cap_1900, 256, pmax, lmax, budget, fp,
+    ));
+    let pipe_1900 = AceMusicPipeline::with_backend_and_npu_decoder(
+        assets_1900.clone(), tmp.0.clone(), mk_cfg(cap_1900, 256, true, None, true),
+        Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+        meta,
+    );
+    let req_77_106 = SongPrompt { duration_secs: 77.44, max_duration_secs: Some(106.24), ..probe.clone() };
+    assert_eq!(pipe_1900.resolve_segment_duration_ms(&req_77_106), 67_840);
+    let clamped_67 = SongPrompt { duration_secs: 67.84, max_duration_secs: Some(67.84), ..probe };
+    assert_eq!(
+        prepare_song(&clamped_67, assets_1900.tokenizer(), assets_1900.special_tokens(), &mk_cfg(cap_1900, 256, true, None, true), 2896)
+            .unwrap()
+            .target_frames,
+        1696
+    );
+
     // Exhaustive round-trip check across all 12 aligned 256f windows (256..=2896) and all 50..=3000.
     for frames in 50usize..=3000 {
         let dur_f32 = ((frames as f64) / 25.0) as f32;
         let roundtrip = ((dur_f32 as f64 * 25.0) + 1e-4).floor() as usize;
         assert_eq!(roundtrip, frames, "f64/25 -> f32 roundtrip failed for frames={frames}");
     }
+}
+
+#[test]
+fn stateful_lm_early_eos_emits_final_reconciled_progress() {
+    struct EosStatefulSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        eos_at: usize,
+        prefix_len: usize,
+    }
+    impl CompiledSubgraph for EosStatefulSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], params: &AccelRunParams) -> Result<(), String> {
+            let pos = (params.seq_pos & 0x00FF_FFFF) as usize;
+            for o in outs {
+                o.data.fill(0.0);
+                if self.id == "music5" && o.name.to_str().unwrap_or("") == "hidden_out" {
+                    let rows = o.data.len() / LM_WIDTH;
+                    for r in 0..rows {
+                        if pos + r >= self.prefix_len && (pos + r - self.prefix_len) >= self.eos_at {
+                            o.data[r * LM_WIDTH] = 50.0;
+                        }
+                    }
+                } else if self.id == "head" {
+                    o.data[1] = 1.0;
+                }
+            }
+            Ok(())
+        }
+    }
+    struct EosStatefulBe { health: Arc<AccelBackendHealth>, eos_at: usize, prefix_len: usize }
+    impl AccelBackend for EosStatefulBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(EosStatefulSg { id: id.to_string(), health: self.health.clone(), info, eos_at: self.eos_at, prefix_len: self.prefix_len }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("stateful_eos_prog");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
+    let cfg = AceConfig {
+        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    let prompt = SongPrompt { caption: "early eos".into(), lyrics: "".into(), duration_secs: 2.0, max_duration_secs: None, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
+    let lm_prefix_ids = prepare_song(&prompt, assets.tokenizer(), assets.special_tokens(), &cfg, 72).unwrap().lm_prefix_ids;
+    let be: Arc<dyn AccelBackend> = Arc::new(EosStatefulBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 4, prefix_len: lm_prefix_ids.len() });
+    let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
+    let flash = Flash::from_backend(
+        be, &tmp.0, music::shard_ids(), PerfHint::Burst, Some(exp),
+        cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
+    ).unwrap();
+    flash.activate_npu().unwrap();
+    let mut prog = Vec::new();
+    let mut cb = |cur: usize, tot: usize| prog.push((cur, tot));
+    let toks = music::generate_stateful_in_memory(
+        &flash, &assets, &cfg, &lm_prefix_ids, 20, 7,
+        SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
+        Some(&mut cb), &CancelToken::new(),
+    ).unwrap();
+    assert!(toks.len() < 20 && !toks.is_empty(), "expected early EOS, got len={}", toks.len());
+    assert_eq!(prog.last().copied(), Some((toks.len(), toks.len())));
 }

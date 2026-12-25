@@ -234,7 +234,38 @@ fn dspark_partial_commits_tail_fp16_sync_and_stochastic_rejection() {
     let mut fe = FakeDspark::new(8, 8, 64, 6, 4, target.clone(), target.clone());
     fe.eos_at = Some(5);
     let ce = fe.cancel.clone();
-    assert_eq!(generate_dspark_in_memory(&mut fe, &mh, 4, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], target.len(), 7, greedy, None, &ce).unwrap().tokens, target[..5]);
+    let mut prog = Vec::new();
+    let mut on_prog = |cur: usize, tot: usize| prog.push((cur, tot));
+    assert_eq!(generate_dspark_in_memory(&mut fe, &mh, 4, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], target.len(), 7, greedy, Some(&mut on_prog), &ce).unwrap().tokens, target[..5]);
+    assert_eq!(prog.last().copied(), Some((5, 5)));
+
+    // Single-step tail early EOS emits final reconciled (len, len) progress.
+    struct SingleEosBackend(FakeDspark);
+    impl DsparkBackend for SingleEosBackend {
+        fn block_size(&self) -> usize { self.0.block_size() }
+        fn vocab_size(&self) -> usize { self.0.vocab_size() }
+        fn capacity(&self) -> usize { self.0.capacity() }
+        fn gdn_layers_per_shard(&self) -> usize { self.0.gdn_layers_per_shard() }
+        fn num_visits(&self) -> usize { self.0.num_visits() }
+        fn draft_logits(&mut self, pos: usize, a: usize, c: &CancelToken) -> Result<Vec<f32>, TtsError> { self.0.draft_logits(pos, a, c) }
+        fn verify_block(&mut self, pos: usize, toks: &[usize], ov: &[Option<&[f32]>], c: &CancelToken) -> Result<VerifyOutput, TtsError> { self.0.verify_block(pos, toks, ov, c) }
+        fn verify_single(&mut self, pos: usize, t: usize, ov: &[Option<&[f32]>], c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+            let mut out = self.0.verify_single(pos, t, ov, c)?;
+            out.eos_logit = (20.0, -10.0);
+            Ok(out)
+        }
+        fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, c: &CancelToken) -> Result<(), TtsError> { self.0.append_kv(pos, taps, m, c) }
+    }
+    let mut fse = SingleEosBackend(FakeDspark::new(8, 8, 12, 6, 4, target.clone(), target.clone()));
+    let cse = fse.0.cancel.clone();
+    let mut s_prog = Vec::new();
+    let mut on_s_prog = |cur: usize, tot: usize| s_prog.push((cur, tot));
+    // prefix=4, cap=12, block_size=8: pos=4, 4+8=12 <= 12 -> runs verify_block; use prefix=5 so pos+8=13 > 12 -> verify_single!
+    fse.0.prefix_len = 5;
+    let res_se = generate_dspark_in_memory(&mut fse, &mh, 5, target[0], vec![vec![0.0; GDN_LAYER_ELEMS]; 6], 6, 7, greedy, Some(&mut on_s_prog), &cse).unwrap();
+    assert_eq!(fse.0.single_calls, 2);
+    assert_eq!(res_se.tokens.len(), 2); // first token + 1 accepted before step=2 unmasks EOS
+    assert_eq!(s_prog.last().copied(), Some((2, 2)));
     let mut fc = FakeDspark::new(8, 8, 64, 6, 4, target.clone(), draft);
     fc.cancel_after = Some(1);
     let cc = fc.cancel.clone();

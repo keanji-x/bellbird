@@ -333,6 +333,11 @@ pub fn generate_stateful_in_memory(
         append_eos_logits(&mut logits, step, eos_l, im_l)?;
         let id = choose(logits, &history, &params, &mut rng_seed);
         if id >= LM_VOCAB {
+            if history.len() < max_tokens {
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb(history.len(), history.len());
+                }
+            }
             break; // eos (LM_VOCAB) or im_end (LM_VOCAB + 1)
         }
         history.push(id);
