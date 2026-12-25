@@ -31,6 +31,7 @@ internal data class BackgroundJobEvent(
 internal class BackgroundJobSlot(
     val token: Long, val jobId: String, val segmentId: String, val presetId: String,
     val seed: Long, val sessionEpoch: Long,
+    val rollingSessionId: String = "",
     val cancelled: AtomicBoolean = AtomicBoolean(false),
     val terminalEmitted: AtomicBoolean = AtomicBoolean(false),
 ) {
@@ -59,16 +60,30 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     private var currentEpoch = 0L
     private var nextToken = 0L
     private var activeJob: BackgroundJobSlot? = null
+    private var lastCommittedRollingSessionId: String = ""
 
     fun currentEpoch(): Long = synchronized(lock) { currentEpoch }
     fun isActive(): Boolean = synchronized(lock) { activeJob != null }
     fun activeSegmentId(): String? = synchronized(lock) { activeJob?.segmentId }
+    fun activeOrCommittedRollingSessionId(): String = synchronized(lock) {
+        activeJob?.rollingSessionId?.takeIf { it.isNotEmpty() } ?: lastCommittedRollingSessionId
+    }
+    fun clearLastCommittedRollingSession() = synchronized(lock) {
+        lastCommittedRollingSessionId = ""
+    }
     fun isCurrentToken(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
         cur != null && cur.token == token && !cur.cancelled.get()
     }
 
-    fun tryStart(jobId: String, segmentId: String, presetId: String, seed: Long, sessionEpoch: Long): Pair<StartResult, BackgroundJobSlot?> = synchronized(lock) {
+    fun tryStart(
+        jobId: String,
+        segmentId: String,
+        presetId: String,
+        seed: Long,
+        sessionEpoch: Long,
+        rollingSessionId: String = "",
+    ): Pair<StartResult, BackgroundJobSlot?> = synchronized(lock) {
         if (sessionEpoch < 0L || (currentEpoch > 0L && (sessionEpoch == 0L || sessionEpoch < currentEpoch))) {
             val code = if (sessionEpoch < 0L) "INVALID_REQUEST" else "STALE_EPOCH"
             val emittedEpoch = if (code == "STALE_EPOCH") currentEpoch else sessionEpoch
@@ -81,7 +96,10 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
             prev.cancelled.set(true)
             if (prev.terminalEmitted.compareAndSet(false, true)) emit(prev.event("cancelled", reason = "superseded"))
         }
-        val job = BackgroundJobSlot(++nextToken, jobId, segmentId, presetId, seed, sessionEpoch)
+        val job = BackgroundJobSlot(++nextToken, jobId, segmentId, presetId, seed, sessionEpoch, rollingSessionId.trim())
+        if (lastCommittedRollingSessionId != job.rollingSessionId) {
+            lastCommittedRollingSessionId = ""
+        }
         activeJob = job
         emit(job.event("warming"))
         StartResult.Accepted(job) to prev
@@ -103,7 +121,11 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun tryClaimFinalCommit(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
         if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
-        else { activeJob = null; true }
+        else {
+            if (cur.rollingSessionId.isNotEmpty()) lastCommittedRollingSessionId = cur.rollingSessionId
+            activeJob = null
+            true
+        }
     }
 
     fun emitFinalAfterCommit(
@@ -115,7 +137,10 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun finishWriteResult(job: BackgroundJobSlot, finalClaimed: Boolean, producedMs: Long?): Boolean = synchronized(lock) {
         when {
             finalClaimed && producedMs != null -> emitFinalLocked(job, "cached", cacheCommitted = true, producedMs = producedMs)
-            finalClaimed -> emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
+            finalClaimed -> {
+                if (lastCommittedRollingSessionId == job.rollingSessionId) lastCommittedRollingSessionId = ""
+                emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
+            }
             activeJob === job && !job.cancelled.get() -> {
                 activeJob = null
                 emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
@@ -133,6 +158,9 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
 
     fun cancel(jobId: String? = null, minSessionEpoch: Long = 0L, reason: String = "cancelled"): CancelResult = synchronized(lock) {
         if (minSessionEpoch > currentEpoch) currentEpoch = minSessionEpoch
+        if (jobId.isNullOrBlank()) {
+            lastCommittedRollingSessionId = ""
+        }
         val cur = activeJob ?: return@synchronized CancelResult(false)
         val filterId = jobId?.trim()?.takeIf { it.isNotEmpty() }
         if (filterId != null && cur.jobId != filterId && !(minSessionEpoch > 0L && cur.sessionEpoch < currentEpoch)) {
@@ -185,6 +213,8 @@ internal class BackgroundCacheProducer(
 
     fun isActive(): Boolean = jobState.isActive()
     fun activeSegmentId(): String? = jobState.activeSegmentId()
+    fun activeRollingSessionId(): String = jobState.activeOrCommittedRollingSessionId()
+    fun clearLastCommittedRollingSession() = jobState.clearLastCommittedRollingSession()
 
     fun start(
         requestJson: String, segmentId: String, presetId: String, seed: Long,
@@ -197,11 +227,12 @@ internal class BackgroundCacheProducer(
         }
         val resolvedJobId = jobId?.trim()?.takeIf { it.isNotEmpty() } ?: "job_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
         val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
+        val rollingSid = parseRollingSessionId(requestJson).trim()
         // Single stateLock -> jobState.lock section: admission, activeJob publish, and drain enter are atomic.
         val (result, prevJob) = synchronized(stateLock) {
             if (destroyed.get()) return BackgroundStartOutcome(false, "DESTROYED")
             admitLocked()?.let { return BackgroundStartOutcome(false, it) }
-            jobState.tryStart(resolvedJobId, cleanId, presetId, seed, sessionEpoch).also { (res, _) ->
+            jobState.tryStart(resolvedJobId, cleanId, presetId, seed, sessionEpoch, rollingSid).also { (res, _) ->
                 if (res is BackgroundCacheJobState.StartResult.Accepted) streamDrainTracker.enter()
             }
         }

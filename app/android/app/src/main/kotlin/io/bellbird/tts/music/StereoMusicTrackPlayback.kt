@@ -728,7 +728,7 @@ private fun StereoMusicPlayer.playTrackLoop(
                             slotCoord.npuReleased = false
                             slotCoord.transitionInProgress = false
                             slotCoord.lastHandoffCompletedAtMs = 0L
-                            slotCoord.resetRollingIfNoPendingContinuationLocked()
+                            slotCoord.resetRollingIfNoPendingContinuationLocked(backgroundCacheProducer.activeRollingSessionId())
                             slotCoord.state = "idle"
                             slotCoord.amplitude = 0.0
                         },
@@ -1139,7 +1139,7 @@ private fun StereoMusicPlayer.playTrackLoop(
                 slotCoord.lastHandoffCompletedAtMs = 0L
                 slotCoord.state = "idle"
                 slotCoord.amplitude = 0.0
-                slotCoord.resetRollingIfNoPendingContinuationLocked()
+                slotCoord.resetRollingIfNoPendingContinuationLocked(backgroundCacheProducer.activeRollingSessionId())
                 shouldEmit = true
             }
         }

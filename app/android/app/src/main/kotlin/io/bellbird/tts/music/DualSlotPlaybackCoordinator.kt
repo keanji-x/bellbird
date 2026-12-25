@@ -272,15 +272,21 @@ internal class DualSlotPlaybackCoordinator(
         pendingRollingFromDurationMs = 0L
     }
 
-    /** Caller must hold [stateLock]. Clears rolling state unless a same-session prebuffer is still active. */
-    fun resetRollingIfNoPendingContinuationLocked() {
+    /** Caller must hold [stateLock]. Clears rolling state unless a same-session continuation is still active. */
+    fun resetRollingIfNoPendingContinuationLocked(
+        activeBackgroundRollingSessionId: String = "",
+    ) {
         val sid = rollingSessionId.trim()
         val hasSameSessionPending = sid.isNotEmpty() && (
             bufferedNext?.rollingSessionId?.trim() == sid ||
-                activePrebufferHandle?.segment?.rollingSessionId?.trim() == sid
+                activePrebufferHandle?.segment?.rollingSessionId?.trim() == sid ||
+                stagedReplayNext?.segment?.rollingSessionId?.trim() == sid ||
+                activeBackgroundRollingSessionId.trim() == sid
             )
         if (!hasSameSessionPending) {
             resetRollingStateLocked()
+        } else if (pendingRollingFromDurationMs <= 0L) {
+            pendingRollingFromDurationMs = durationMs.takeIf { it > 0L } ?: positionMs
         }
     }
 

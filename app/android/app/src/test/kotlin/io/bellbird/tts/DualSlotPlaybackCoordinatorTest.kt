@@ -653,4 +653,53 @@ class DualSlotPlaybackCoordinatorTest {
             assertFalse(stoppedSnap.isActive)
         }
     }
+
+    @Test
+    fun r4_p1_1_eofPreservesRollingForSameSessionBgDiskJobAndCommitsOnce() {
+        val h = Harness()
+        val playGen = h.genGuard.nextPlayback()
+        synchronized(h.lock) {
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.activeSegmentId = "seg_a"
+            h.coord.durationMs = 29_440L
+            h.coord.positionMs = 29_440L
+            h.coord.beginRollingOrResetLocked("roll_async_1")
+            assertEquals("roll_async_1", h.coord.rollingSessionId)
+            assertEquals(1, h.coord.rollingSegmentIndex)
+            assertEquals(0L, h.coord.rollingAccumulatedMs)
+
+            // Both legacy dual-slot holders are empty, only BackgroundCacheProducer holds roll_async_1.
+            assertEquals(null, h.coord.bufferedNext)
+            assertEquals(null, h.coord.activePrebufferHandle)
+            assertEquals(null, h.coord.stagedReplayNext)
+
+            // Natural EOF preserves rolling session and records A's duration once.
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_async_1")
+            assertEquals("roll_async_1", h.coord.rollingSessionId)
+            assertEquals(29_440L, h.coord.pendingRollingFromDurationMs)
+
+            // Direct cached B playback consumes pendingRollingFromDurationMs and advances A -> B once.
+            val fromMs = h.coord.pendingRollingFromDurationMs
+            h.coord.pendingRollingFromDurationMs = 0L
+            assertTrue(
+                h.coord.commitRollingHandoffIfCurrentLocked(
+                    expectedPlayGen = playGen,
+                    fromRollingSessionId = "roll_async_1",
+                    toRollingSessionId = "roll_async_1",
+                    toHasRollingReference = true,
+                    fromDurationMs = fromMs,
+                    overlapMs = 0L,
+                ),
+            )
+            assertEquals("roll_async_1", h.coord.rollingSessionId)
+            assertEquals(2, h.coord.rollingSegmentIndex)
+            assertEquals(29_440L, h.coord.rollingAccumulatedMs)
+
+            // Natural EOF with no matching background rolling job clears rolling cleanly.
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_other")
+            assertEquals("", h.coord.rollingSessionId)
+            assertEquals(0, h.coord.rollingSegmentIndex)
+            assertEquals(0L, h.coord.rollingAccumulatedMs)
+        }
+    }
 }

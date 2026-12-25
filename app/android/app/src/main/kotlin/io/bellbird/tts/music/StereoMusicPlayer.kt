@@ -613,7 +613,9 @@ internal class StereoMusicPlayer(
         }
         val keepRolling = preserveRolling && slotCoord.rollingSessionId.trim().isNotEmpty()
         val prevRollingDurMs = if (keepRolling) {
-            slotCoord.durationMs.takeIf { it > 0L } ?: slotCoord.positionMs
+            slotCoord.pendingRollingFromDurationMs.takeIf { it > 0L }
+                ?: slotCoord.durationMs.takeIf { it > 0L }
+                ?: slotCoord.positionMs
         } else 0L
         slotCoord.explicitlyStopped = false
         pauseSignal.reset()
@@ -684,6 +686,7 @@ internal class StereoMusicPlayer(
                 val keepRolling = continuousRadio && activeSid.isNotEmpty() && samePreset
                 val fromMs = slotCoord.pendingRollingFromDurationMs
                 slotCoord.pendingRollingFromDurationMs = 0L
+                backgroundCacheProducer.clearLastCommittedRollingSession()
                 val pendingRolling = if (keepRolling) {
                     RollingHandoffCommit(
                         fromRollingSessionId = activeSid,
