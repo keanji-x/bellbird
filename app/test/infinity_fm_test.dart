@@ -8,6 +8,7 @@ import 'package:bellbird/core/platform/models/model_benchmark.dart';
 import 'package:bellbird/features/models/model_catalog.dart';
 import 'package:bellbird/core/platform/models/model_guide_info.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/studio/braun_tactile_controls.dart';
 import 'package:bellbird/features/infinity_fm/studio/radio_tune_sheet.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/diagnostics/benchmark_page.dart';
@@ -1297,20 +1298,14 @@ void main() {
           find.byKey(const Key('radio_tune_caption_field')),
           'rainy rooftop rhodes chords',
         );
-        // Select indie_vocal (107.4 MHz) directly on the unified FM ruler inside radio_tune_sheet.
+        // Select indie_vocal (107.4 MHz) directly on the vertical station wheel inside radio_tune_sheet.
         final rulerFinder = find.byKey(const Key('radio_fm_ruler'));
-        final rulerRect = tester.getRect(rulerFinder);
-        const indieNorm = (107.4 - 88.0) / 20.0;
-        await tester.tapAt(
-          Offset(
-            rulerRect.left + 8.0 + (rulerRect.width - 16.0) * indieNorm,
-            rulerRect.center.dy,
-          ),
-        );
+        final wheel = tester.widget<BraunStationWheel>(rulerFinder);
+        wheel.onSelectStation!(FmStation.byId('indie_vocal'));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 200));
         expect(find.byKey(const Key('fm_band_directory_sheet')), findsNothing);
-        expect(find.textContaining('FM 107.4'), findsOneWidget);
+        expect(find.textContaining('107.4'), findsOneWidget);
         // Switch render mode across the 3-stop detent toggle and enable rolling mode.
         await tester.ensureVisible(
           find.byKey(const Key('radio_tune_render_studio')),
@@ -1322,12 +1317,8 @@ void main() {
         await tester.pump();
         await tester.tap(find.byKey(const Key('radio_tune_render_studio')));
         await tester.pump();
-        await tester.ensureVisible(
-          find.byKey(const Key('radio_play_mode_rolling')),
-        );
-        await tester.pump();
-        await tester.tap(find.byKey(const Key('radio_play_mode_rolling')));
-        await tester.pump();
+        expect(find.byKey(const Key('radio_play_mode_toggle')), findsNothing);
+        expect(find.byKey(const Key('radio_play_mode_rolling')), findsNothing);
         await tester.ensureVisible(
           find.byKey(const Key('radio_tune_apply_btn')),
         );
@@ -1345,24 +1336,9 @@ void main() {
         expect(appliedReq.containsKey('loop_depth'), isFalse);
         expect(appliedReq.containsKey('dit_steps'), isFalse);
         expect(appliedReq.containsKey('dit_cache'), isFalse);
-        expect(appliedReq['rolling_session_id'], isNotEmpty);
+        expect(appliedReq.containsKey('rolling_session_id'), isFalse);
 
-        // Rolling continuation status & thermal backoff hint render gently in existing status band.
-        fake.emitMusicEvent(
-          MusicPlaybackEvent(
-            state: MusicPlaybackState.playing,
-            stage: MusicGenStage.done,
-            positionMs: 12000,
-            durationMs: 30000,
-            segmentId: fake.musicStartCalls.last.segmentId,
-            thermalLevel: 'normal',
-            npuReleased: true,
-          ),
-        );
-        await tester.pump();
-        expect(find.byKey(const Key('music_up_next_preparing_text')), findsOneWidget);
-        expect(find.text('正在编曲下一首 · 编曲'), findsOneWidget);
-
+        // Thermal backoff hint still renders gently in existing status band.
         fake.emitMusicEvent(
           MusicPlaybackEvent(
             state: MusicPlaybackState.playing,
@@ -1412,7 +1388,7 @@ void main() {
     );
 
     testWidgets(
-      'RadioTuneSheet round-trip preserves studio mode, rollingContinuation=true, keyscale, and durationSecs=42.0 when switching station',
+      'RadioTuneSheet round-trip preserves studio mode, keyscale, and durationSecs=42.0 while forcing rollingContinuation=false',
       (tester) async {
         const initialTune = MusicTuneConfig(
           presetId: 'lofi_piano',
@@ -1446,16 +1422,13 @@ void main() {
         await tester.tap(find.byKey(const Key('open_tune_sheet')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
+        expect(find.byKey(const Key('radio_play_mode_toggle')), findsNothing);
 
-        // Switch station to rainy_jazz (91.8 MHz) directly on the unified FM ruler.
-        final rulerRect = tester.getRect(find.byKey(const Key('radio_fm_ruler')));
-        const jazzNorm = (91.8 - 88.0) / 20.0;
-        await tester.tapAt(
-          Offset(
-            rulerRect.left + 8.0 + (rulerRect.width - 16.0) * jazzNorm,
-            rulerRect.center.dy,
-          ),
+        // Switch station to rainy_jazz (91.8 MHz) directly on the vertical station wheel.
+        final wheel = tester.widget<BraunStationWheel>(
+          find.byKey(const Key('radio_fm_ruler')),
         );
+        wheel.onSelectStation!(FmStation.byId('rainy_jazz'));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
         await tester.pumpAndSettle();
@@ -1463,23 +1436,17 @@ void main() {
         expect(appliedTune, isNotNull);
         expect(appliedTune!.presetId, 'rainy_jazz');
         expect(appliedTune!.renderMode, MusicRenderMode.studio);
-        expect(appliedTune!.rollingContinuation, isTrue);
+        expect(appliedTune!.rollingContinuation, isFalse);
         expect(appliedTune!.durationSecs, 42.0);
         final json =
-            jsonDecode(
-                  appliedTune!.toRequestJson(
-                    seed: 77,
-                    rollingSessionId: 'roll_42',
-                    continueRolling: true,
-                  ),
-                )
+            jsonDecode(appliedTune!.toRequestJson(seed: 77))
                 as Map<String, dynamic>;
         expect(json['quality_profile'], 'studio');
         expect(json['language'], 'auto');
         expect(json['keyscale'], 'F major');
         expect(json['duration_secs'], 42.0);
-        expect(json['continue_rolling'], isTrue);
-        expect(json['rolling_session_id'], 'roll_42');
+        expect(json['continue_rolling'], isFalse);
+        expect(json.containsKey('rolling_session_id'), isFalse);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1663,11 +1630,7 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
-          await tester.ensureVisible(
-            find.byKey(const Key('radio_play_mode_rolling')),
-          );
-          await tester.pump();
-          expect(tester.takeException(), isNull);
+          expect(find.byKey(const Key('radio_play_mode_toggle')), findsNothing);
           await tester.ensureVisible(
             find.byKey(const Key('radio_tune_render_studio')),
           );

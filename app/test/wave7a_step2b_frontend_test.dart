@@ -199,7 +199,9 @@ void main() {
         );
         await tester.tap(find.byKey(const Key('open')));
         await tester.pumpAndSettle();
-        final ruler = tester.widget<BraunFmRuler>(find.byType(BraunFmRuler));
+        final ruler = tester.widget<BraunStationWheel>(
+          find.byType(BraunStationWheel),
+        );
         expect(ruler.stationReadiness, equals(readiness));
         expect(tester.takeException(), isNull);
         } finally {

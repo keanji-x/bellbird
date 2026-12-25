@@ -550,11 +550,320 @@ class _FmRulerPainter extends CustomPainter {
       old.fontFamily != fontFamily;
 }
 
-/// Frameless Braun precision horizontal numeric BPM wheel (`60 — 160 BPM`).
+/// Borderless translucent glass band centered behind vertical drum wheels.
 ///
-/// Zero outer box chrome, zero `AnimationController`/`Ticker`/`Timer`. Supports
-/// smooth horizontal drag (`~10dp` per 1 BPM with detent haptics), left/right
-/// tap stepping (`±2 BPM`), and full slider semantics.
+/// Pure static vertical gradient with zero `Border` and zero `BackdropFilter`
+/// so idle frames stay strictly at `0 fps`.
+class _WheelGlassBand extends StatelessWidget {
+  const _WheelGlassBand({required this.palette, required this.height});
+
+  final MorandiPalette palette;
+  final double height;
+
+  @override
+  Widget build(BuildContext context) {
+    final topColor = palette.isLight
+        ? Colors.white.withValues(alpha: 0.72)
+        : Colors.white.withValues(alpha: 0.095);
+    final bottomColor = palette.isLight
+        ? Colors.white.withValues(alpha: 0.58)
+        : Colors.white.withValues(alpha: 0.065);
+    return IgnorePointer(
+      child: Container(
+        height: height,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(11),
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [topColor, bottomColor],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Borderless Apple-style vertical station drum wheel using native
+/// [ListWheelScrollView.useDelegate] with zero `BackdropFilter` and zero custom
+/// `Ticker`/`AnimationController` (`0 fps` at rest).
+class BraunStationWheel extends StatefulWidget {
+  const BraunStationWheel({
+    super.key,
+    required this.palette,
+    required this.stations,
+    required this.activeStationId,
+    this.stationReadiness,
+    this.onSelectStation,
+    this.onTapActiveStation,
+  });
+
+  static const double wheelHeight = 120.0;
+  static const double itemExtent = 40.0;
+
+  final MorandiPalette palette;
+  final List<FmStation> stations;
+  final String activeStationId;
+  final Map<String, FmStationReadiness>? stationReadiness;
+  final ValueChanged<FmStation>? onSelectStation;
+  final VoidCallback? onTapActiveStation;
+
+  @override
+  State<BraunStationWheel> createState() => _BraunStationWheelState();
+}
+
+class _BraunStationWheelState extends State<BraunStationWheel> {
+  late List<FmStation> _sortedStations;
+  late FixedExtentScrollController _controller;
+  late String _lastReportedStationId;
+  bool _syncingFromWidget = false;
+  int _syncGeneration = 0;
+
+  List<FmStation> _sortStations(List<FmStation> list) =>
+      List<FmStation>.of(list)
+        ..sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
+
+  bool _orderChanged(List<FmStation> a, List<FmStation> b) {
+    if (a.length != b.length) return true;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].id != b[i].id || a[i].frequencyMhz != b[i].frequencyMhz) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  int _indexForId(String id) {
+    if (_sortedStations.isEmpty) return 0;
+    final idx = _sortedStations.indexWhere((st) => st.id == id);
+    return idx >= 0 ? idx : 0;
+  }
+
+  void _jumpToIndexSafely(int targetIdx) {
+    if (!mounted || !_controller.hasClients || _sortedStations.isEmpty) return;
+    final clamped = targetIdx.clamp(0, _sortedStations.length - 1);
+    if (_controller.selectedItem == clamped) return;
+    _syncingFromWidget = true;
+    try {
+      _controller.jumpToItem(clamped);
+    } finally {
+      _syncingFromWidget = false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _sortedStations = _sortStations(widget.stations);
+    _lastReportedStationId = widget.activeStationId;
+    _controller = FixedExtentScrollController(
+      initialItem: _indexForId(widget.activeStationId),
+    );
+  }
+
+  @override
+  void didUpdateWidget(BraunStationWheel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextSorted = _sortStations(widget.stations);
+    final orderChanged = _orderChanged(_sortedStations, nextSorted);
+    _sortedStations = nextSorted;
+    final idChanged = oldWidget.activeStationId != widget.activeStationId;
+    if (idChanged) {
+      _lastReportedStationId = widget.activeStationId;
+    }
+    if ((orderChanged || idChanged) && _sortedStations.isNotEmpty) {
+      final gen = ++_syncGeneration;
+      if (orderChanged) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || gen != _syncGeneration || _sortedStations.isEmpty) {
+            return;
+          }
+          _jumpToIndexSafely(_indexForId(widget.activeStationId));
+        });
+      } else {
+        _jumpToIndexSafely(_indexForId(widget.activeStationId));
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _handleSelectedItemChanged(int index) {
+    if (_syncingFromWidget) return;
+    if (index < 0 || index >= _sortedStations.length) return;
+    final st = _sortedStations[index];
+    if (st.id == _lastReportedStationId) return;
+    _lastReportedStationId = st.id;
+    HapticFeedback.selectionClick();
+    widget.onSelectStation?.call(st);
+  }
+
+  void _stepToIndex(int index) {
+    if (index < 0 || index >= _sortedStations.length) return;
+    final st = _sortedStations[index];
+    if (st.id == _lastReportedStationId) return;
+    _lastReportedStationId = st.id;
+    HapticFeedback.selectionClick();
+    widget.onSelectStation?.call(st);
+    _jumpToIndexSafely(index);
+  }
+
+  String _describeStation(AppStrings s, FmStation st) =>
+      'FM ${st.formattedFrequency} ${st.shortDisplayName(s)}';
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context);
+    final pal = widget.palette;
+    if (_sortedStations.isEmpty) {
+      return const SizedBox(height: BraunStationWheel.wheelHeight);
+    }
+    final activeIdx = _indexForId(widget.activeStationId);
+    final activeStation = _sortedStations[activeIdx];
+    final nextStation = activeIdx < _sortedStations.length - 1
+        ? _sortedStations[activeIdx + 1]
+        : null;
+    final prevStation = activeIdx > 0 ? _sortedStations[activeIdx - 1] : null;
+
+    return Semantics(
+      slider: widget.onSelectStation != null,
+      label: s.radioFmFrequencyLabel,
+      value: _describeStation(s, activeStation),
+      increasedValue: nextStation != null
+          ? _describeStation(s, nextStation)
+          : null,
+      decreasedValue: prevStation != null
+          ? _describeStation(s, prevStation)
+          : null,
+      onIncrease: nextStation != null && widget.onSelectStation != null
+          ? () => _stepToIndex(activeIdx + 1)
+          : null,
+      onDecrease: prevStation != null && widget.onSelectStation != null
+          ? () => _stepToIndex(activeIdx - 1)
+          : null,
+      child: SizedBox(
+        height: BraunStationWheel.wheelHeight,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            _WheelGlassBand(
+              palette: pal,
+              height: BraunStationWheel.itemExtent,
+            ),
+            ListWheelScrollView.useDelegate(
+              controller: _controller,
+              itemExtent: BraunStationWheel.itemExtent,
+              diameterRatio: 1.8,
+              perspective: 0.0025,
+              overAndUnderCenterOpacity: pal.isLight ? 0.72 : 0.62,
+              physics: const FixedExtentScrollPhysics(),
+              onSelectedItemChanged: _handleSelectedItemChanged,
+              childDelegate: ListWheelChildBuilderDelegate(
+                childCount: _sortedStations.length,
+                builder: (context, index) {
+                  if (index < 0 || index >= _sortedStations.length) return null;
+                  final st = _sortedStations[index];
+                  final isActive = index == activeIdx;
+                  final targetPal = st.palette;
+                  final swatchColor = targetPal.isLight && !pal.isLight
+                      ? targetPal.surfaceTop
+                      : targetPal.accent;
+
+                  final row = Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Row(
+                      children: [
+                        Container(
+                          key: isActive
+                              ? const Key('radio_station_preview_swatch')
+                              : null,
+                          width: 9,
+                          height: 9,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: swatchColor,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            st.shortDisplayName(s),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: pal.ink,
+                              fontSize: isActive ? 15.0 : 12.5,
+                              fontWeight: isActive
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          st.formattedFrequency,
+                          style: TextStyle(
+                            color: pal.ink,
+                            fontSize: isActive ? 12.5 : 11.5,
+                            fontWeight: isActive
+                                ? FontWeight.w500
+                                : FontWeight.w400,
+                            fontFeatures: kTabularNums,
+                          ),
+                        ),
+                        if (isActive) ...[
+                          const SizedBox(width: 2),
+                          Text(
+                            '›',
+                            style: TextStyle(
+                              color: pal.iconMuted.withValues(alpha: 0.78),
+                              fontSize: 15,
+                              height: 1.0,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  );
+
+                  return GestureDetector(
+                    key: isActive
+                        ? const Key('radio_band_directory_btn')
+                        : null,
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      if (isActive) {
+                        widget.onTapActiveStation?.call();
+                      } else if (_controller.hasClients) {
+                        _controller.animateToItem(
+                          index,
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                        );
+                      }
+                    },
+                    child: SizedBox(
+                      height: BraunStationWheel.itemExtent,
+                      child: Center(child: row),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Borderless vertical numeric BPM drum wheel (`60 — 160 BPM`) using native
+/// [ListWheelScrollView.useDelegate] with zero `BackdropFilter` and zero custom
+/// `Ticker`/`AnimationController` (`0 fps` at rest).
 class BraunBpmRuler extends StatefulWidget {
   const BraunBpmRuler({
     super.key,
@@ -566,7 +875,8 @@ class BraunBpmRuler extends StatefulWidget {
 
   static const int minBpm = 60;
   static const int maxBpm = 160;
-  static const double _pxPerBpm = 10.0;
+  static const double wheelHeight = 120.0;
+  static const double itemExtent = 40.0;
 
   final MorandiPalette palette;
   final int bpm;
@@ -578,226 +888,179 @@ class BraunBpmRuler extends StatefulWidget {
 }
 
 class _BraunBpmRulerState extends State<BraunBpmRuler> {
-  double _dragAccumDx = 0.0;
-  int? _gestureBpm;
+  static const int _itemCount = BraunBpmRuler.maxBpm - BraunBpmRuler.minBpm + 1;
 
-  void _emitBpm(int target, {bool haptic = true}) {
-    final clamped = target.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
-    if (clamped == widget.bpm) return;
-    if (haptic) HapticFeedback.selectionClick();
-    widget.onChanged(clamped);
+  late FixedExtentScrollController _controller;
+  late int _lastReportedBpm;
+  bool _syncingFromWidget = false;
+
+  int _clampBpm(int bpm) =>
+      bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
+
+  int _indexForBpm(int bpm) => _clampBpm(bpm) - BraunBpmRuler.minBpm;
+
+  void _jumpToIndexSafely(int targetIdx) {
+    if (!mounted || !_controller.hasClients) return;
+    final clamped = targetIdx.clamp(0, _itemCount - 1);
+    if (_controller.selectedItem == clamped) return;
+    _syncingFromWidget = true;
+    try {
+      _controller.jumpToItem(clamped);
+    } finally {
+      _syncingFromWidget = false;
+    }
   }
 
-  void _handleDragStart(DragStartDetails details) {
-    _dragAccumDx = 0.0;
-    _gestureBpm = widget.bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
-  }
-
-  void _handleDragUpdate(DragUpdateDetails details) {
-    _dragAccumDx += details.delta.dx;
-    final steps = (_dragAccumDx / BraunBpmRuler._pxPerBpm).truncate();
-    if (steps == 0) return;
-    _dragAccumDx -= steps * BraunBpmRuler._pxPerBpm;
-    final base = _gestureBpm ??
-        widget.bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
-    // Dragging left brings larger right-side numbers to the center marker;
-    // dragging right brings smaller left-side numbers to the center marker.
-    final next = (base - steps).clamp(
-      BraunBpmRuler.minBpm,
-      BraunBpmRuler.maxBpm,
+  @override
+  void initState() {
+    super.initState();
+    _lastReportedBpm = _clampBpm(widget.bpm);
+    _controller = FixedExtentScrollController(
+      initialItem: _indexForBpm(_lastReportedBpm),
     );
-    if (next == base) return;
-    _gestureBpm = next;
+  }
+
+  @override
+  void didUpdateWidget(BraunBpmRuler oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.bpm != widget.bpm) {
+      _lastReportedBpm = _clampBpm(widget.bpm);
+      _jumpToIndexSafely(_indexForBpm(_lastReportedBpm));
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _handleSelectedItemChanged(int index) {
+    if (_syncingFromWidget) return;
+    final next = _clampBpm(BraunBpmRuler.minBpm + index);
+    if (next == _lastReportedBpm) return;
+    _lastReportedBpm = next;
     HapticFeedback.selectionClick();
     widget.onChanged(next);
   }
 
-  void _handleDragEnd(DragEndDetails details) {
-    _dragAccumDx = 0.0;
-    _gestureBpm = null;
-  }
-
-  void _handleDragCancel() {
-    _dragAccumDx = 0.0;
-    _gestureBpm = null;
-  }
-
-  void _handleTapUp(TapUpDetails details, double width) {
-    final dx = details.localPosition.dx;
-    final center = width * 0.5;
-    if ((dx - center).abs() < 24.0) return;
-    _emitBpm(dx > center ? widget.bpm + 2 : widget.bpm - 2);
+  void _stepTo(int target) {
+    final clamped = _clampBpm(target);
+    if (clamped == _lastReportedBpm) return;
+    _lastReportedBpm = clamped;
+    HapticFeedback.selectionClick();
+    widget.onChanged(clamped);
+    _jumpToIndexSafely(_indexForBpm(clamped));
   }
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
+    final pal = widget.palette;
     final bpm = widget.bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
+    final activeIdx = _indexForBpm(bpm);
     final canInc = bpm < BraunBpmRuler.maxBpm;
     final canDec = bpm > BraunBpmRuler.minBpm;
+
     return Semantics(
       slider: true,
       label: s.radioTuneBpmLabel,
       value: '$bpm BPM',
       increasedValue: canInc ? '${bpm + 1} BPM' : null,
       decreasedValue: canDec ? '${bpm - 1} BPM' : null,
-      onIncrease: canInc ? () => _emitBpm(bpm + 1) : null,
-      onDecrease: canDec ? () => _emitBpm(bpm - 1) : null,
-      child: LayoutBuilder(
-        builder: (_, c) {
-          final w = c.maxWidth.isFinite ? c.maxWidth : 280.0;
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onHorizontalDragStart: _handleDragStart,
-            onHorizontalDragUpdate: _handleDragUpdate,
-            onHorizontalDragEnd: _handleDragEnd,
-            onHorizontalDragCancel: _handleDragCancel,
-            onTapUp: (d) => _handleTapUp(d, w),
-            child: SizedBox(
-              width: w,
-              height: 40,
-              child: RepaintBoundary(
-                child: CustomPaint(
-                  painter: _BpmWheelPainter(
-                    palette: widget.palette,
-                    bpm: bpm,
-                    isCustomized: widget.isCustomized,
-                    fontFamily: DefaultTextStyle.of(context).style.fontFamily,
-                  ),
-                ),
+      onIncrease: canInc ? () => _stepTo(bpm + 1) : null,
+      onDecrease: canDec ? () => _stepTo(bpm - 1) : null,
+      child: SizedBox(
+        height: BraunBpmRuler.wheelHeight,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            _WheelGlassBand(
+              palette: pal,
+              height: BraunBpmRuler.itemExtent,
+            ),
+            ListWheelScrollView.useDelegate(
+              controller: _controller,
+              itemExtent: BraunBpmRuler.itemExtent,
+              diameterRatio: 1.8,
+              perspective: 0.0025,
+              overAndUnderCenterOpacity: pal.isLight ? 0.72 : 0.62,
+              physics: const FixedExtentScrollPhysics(),
+              onSelectedItemChanged: _handleSelectedItemChanged,
+              childDelegate: ListWheelChildBuilderDelegate(
+                childCount: _itemCount,
+                builder: (context, index) {
+                  if (index < 0 || index >= _itemCount) return null;
+                  final value = BraunBpmRuler.minBpm + index;
+                  final isActive = index == activeIdx;
+                  final label = isActive
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text.rich(
+                              TextSpan(
+                                children: [
+                                  TextSpan(
+                                    text: '$value',
+                                    style: TextStyle(
+                                      color: pal.ink,
+                                      fontSize: 17.0,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: kTabularNums,
+                                    ),
+                                  ),
+                                  TextSpan(
+                                    text: ' BPM',
+                                    style: TextStyle(
+                                      color: widget.isCustomized
+                                          ? pal.accent
+                                          : pal.iconMuted,
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 0.3,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              maxLines: 1,
+                            ),
+                          ),
+                        )
+                      : Text(
+                          '$value',
+                          style: TextStyle(
+                            color: pal.ink,
+                            fontSize: 13.0,
+                            fontWeight: FontWeight.w400,
+                            fontFeatures: kTabularNums,
+                          ),
+                        );
+
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      if (!isActive && _controller.hasClients) {
+                        _controller.animateToItem(
+                          index,
+                          duration: const Duration(milliseconds: 180),
+                          curve: Curves.easeOutCubic,
+                        );
+                      }
+                    },
+                    child: SizedBox(
+                      height: BraunBpmRuler.itemExtent,
+                      child: Center(child: label),
+                    ),
+                  );
+                },
               ),
             ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _BpmWheelPainter extends CustomPainter {
-  const _BpmWheelPainter({
-    required this.palette,
-    required this.bpm,
-    required this.isCustomized,
-    this.fontFamily,
-  });
-
-  final MorandiPalette palette;
-  final int bpm;
-  final bool isCustomized;
-  final String? fontFamily;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    if (w <= 0 || h <= 0) return;
-    final cx = w * 0.5;
-    final cy = h * 0.5;
-    const topY = 2.0;
-    final botY = h - 2.0;
-    final ink = palette.ink;
-    final accent = palette.accent;
-
-    // Top & bottom subtle horizontal etched rails (no left/right box frame).
-    final railPaint = Paint()
-      ..color = palette.hairline
-      ..strokeWidth = 0.8;
-    canvas.drawLine(Offset(0, topY), Offset(w, topY), railPaint);
-    canvas.drawLine(Offset(0, botY), Offset(w, botY), railPaint);
-
-    // Subtle faded knurled micro-ticks along top & bottom rails.
-    final knurlPaint = Paint()..strokeWidth = 0.8;
-    const tickSpacing = 12.0;
-    final maxHalfTicks = (w * 0.5 / tickSpacing).floor();
-    for (var i = -maxHalfTicks; i <= maxHalfTicks; i++) {
-      if (i == 0) continue;
-      final x = cx + i * tickSpacing;
-      final edgeFade = (1.0 - (x - cx).abs() / (w * 0.5)).clamp(0.0, 1.0);
-      knurlPaint.color = ink.withValues(alpha: 0.14 * edgeFade);
-      canvas.drawLine(Offset(x, topY), Offset(x, topY + 2.8), knurlPaint);
-      canvas.drawLine(Offset(x, botY - 2.8), Offset(x, botY), knurlPaint);
-    }
-
-    // Center alignment index notches (`2px x 5px`).
-    final notchPaint = Paint()
-      ..color = isCustomized ? accent : ink.withValues(alpha: 0.72)
-      ..strokeWidth = 2.0
-      ..strokeCap = StrokeCap.round;
-    canvas.drawLine(Offset(cx, topY), Offset(cx, topY + 5.0), notchPaint);
-    canvas.drawLine(Offset(cx, botY - 5.0), Offset(cx, botY), notchPaint);
-
-    // Drum numeric slots (`bpm - 4`, `bpm - 2`, `bpm`, `bpm + 2`, `bpm + 4`).
-    final sideGap = math.min(64.0, w * 0.21);
-    final outerGap = math.min(122.0, w * 0.40);
-    final slots = <(int delta, double dx, double alpha, double fontSize)>[
-      (-4, -outerGap, 0.24, 11.5),
-      (-2, -sideGap, 0.48, 12.5),
-      (2, sideGap, 0.48, 12.5),
-      (4, outerGap, 0.24, 11.5),
-    ];
-
-    for (final (delta, dx, alpha, fontSize) in slots) {
-      final value = bpm + delta;
-      if (value < BraunBpmRuler.minBpm || value > BraunBpmRuler.maxBpm) {
-        continue;
-      }
-      final tp = TextPainter(
-        text: TextSpan(
-          text: '$value',
-          style: TextStyle(
-            color: ink.withValues(alpha: alpha),
-            fontSize: fontSize,
-            fontWeight: FontWeight.w500,
-            fontFamily: fontFamily,
-            fontFeatures: kTabularNums,
-          ),
+          ],
         ),
-        textDirection: TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, Offset(cx + dx - tp.width * 0.5, cy - tp.height * 0.5));
-    }
-
-    // Center focused BPM + micro `BPM` label.
-    final centerTp = TextPainter(
-      text: TextSpan(
-        children: [
-          TextSpan(
-            text: '$bpm',
-            style: TextStyle(
-              color: ink,
-              fontSize: 15.5,
-              fontWeight: FontWeight.w700,
-              fontFamily: fontFamily,
-              fontFeatures: kTabularNums,
-            ),
-          ),
-          TextSpan(
-            text: ' BPM',
-            style: TextStyle(
-              color: isCustomized ? accent : palette.iconMuted,
-              fontSize: 9.0,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 0.4,
-              fontFamily: fontFamily,
-            ),
-          ),
-        ],
       ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    centerTp.paint(
-      canvas,
-      Offset(cx - centerTp.width * 0.5, cy - centerTp.height * 0.5),
     );
   }
-
-  @override
-  bool shouldRepaint(_BpmWheelPainter old) =>
-      old.palette != palette ||
-      old.bpm != bpm ||
-      old.isCustomized != isCustomized ||
-      old.fontFamily != fontFamily;
 }
 
 /// 8-dot OKLCH chassis palette selector adapted to [MorandiPalette] polarity.

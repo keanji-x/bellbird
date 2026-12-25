@@ -1309,22 +1309,34 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioComposerGenerate => 'Aplicar y reproducir';
 
   @override
+  String get radioComposerCreativeSection => 'Creación';
+
+  @override
+  String get radioComposerPlaybackSection => 'Calidad';
+
+  @override
+  String get radioStationCreateShort => 'Nuevo';
+
+  @override
+  String get radioBpmShortLabel => 'Tempo';
+
+  @override
+  String get radioBpmResetShort => 'Restablecer';
+
+  @override
+  String get radioComposerLyricsLabel => 'Letra';
+
+  @override
+  String get radioLyricWriteOneShort => 'Escribir';
+
+  @override
   String get radioFmFrequencyLabel => 'Frecuencia';
 
   @override
   String get radioBpmAutoTag => 'Auto';
 
   @override
-  String get radioBpmAutoChannel => 'Auto · Predeterminado';
-
-  @override
   String get radioBpmResetDefault => 'Restablecer';
-
-  @override
-  String get radioPlayModeRadio => 'Radio continua';
-
-  @override
-  String get radioPlayModeRolling => '∞ Pista infinita';
 
   @override
   String get radioQualityI => 'I Rápido';
@@ -1340,14 +1352,6 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioWriteLyricsEntry => 'Escribir letra';
-
-  @override
-  String get radioCurrentInstrumental => 'Instrumental · Toca para escribir a pantalla completa';
-
-  @override
-  String radioCurrentLyricEntry(String title) {
-    return 'Letra: «$title»';
-  }
 
   @override
   String get radioStationCreateTitle => 'Nueva emisora';

@@ -1297,22 +1297,34 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioComposerGenerate => 'ใช้และเล่น';
 
   @override
+  String get radioComposerCreativeSection => 'เนื้อหา';
+
+  @override
+  String get radioComposerPlaybackSection => 'คุณภาพ';
+
+  @override
+  String get radioStationCreateShort => 'สร้าง';
+
+  @override
+  String get radioBpmShortLabel => 'จังหวะ';
+
+  @override
+  String get radioBpmResetShort => 'รีเซ็ต';
+
+  @override
+  String get radioComposerLyricsLabel => 'เนื้อเพลง';
+
+  @override
+  String get radioLyricWriteOneShort => 'เขียนเพลง';
+
+  @override
   String get radioFmFrequencyLabel => 'ความถี่ FM';
 
   @override
   String get radioBpmAutoTag => 'อัตโนมัติ';
 
   @override
-  String get radioBpmAutoChannel => 'อัตโนมัติ · ค่าเริ่มต้นช่อง';
-
-  @override
   String get radioBpmResetDefault => 'รีเซ็ตค่าเริ่มต้น';
-
-  @override
-  String get radioPlayModeRadio => 'วิทยุต่อเนื่อง';
-
-  @override
-  String get radioPlayModeRolling => '∞ ต่อเพลงไม่สิ้นสุด';
 
   @override
   String get radioQualityI => 'I เร็ว';
@@ -1328,14 +1340,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioWriteLyricsEntry => 'เขียนเนื้อเพลง';
-
-  @override
-  String get radioCurrentInstrumental => 'เพลงบรรเลง · แตะเพื่อเปิดหน้าเขียนเนื้อเพลงเต็มจอ';
-
-  @override
-  String radioCurrentLyricEntry(String title) {
-    return 'เนื้อเพลง: “$title”';
-  }
 
   @override
   String get radioStationCreateTitle => 'สร้างสถานีใหม่';

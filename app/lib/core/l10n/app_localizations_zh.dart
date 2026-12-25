@@ -1245,22 +1245,34 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioComposerGenerate => '应用并播放';
 
   @override
+  String get radioComposerCreativeSection => '创作内容';
+
+  @override
+  String get radioComposerPlaybackSection => '音质';
+
+  @override
+  String get radioStationCreateShort => '刻录';
+
+  @override
+  String get radioBpmShortLabel => '速度';
+
+  @override
+  String get radioBpmResetShort => '恢复';
+
+  @override
+  String get radioComposerLyricsLabel => '歌词';
+
+  @override
+  String get radioLyricWriteOneShort => '去写一首';
+
+  @override
   String get radioFmFrequencyLabel => '电台频率';
 
   @override
   String get radioBpmAutoTag => '自动';
 
   @override
-  String get radioBpmAutoChannel => '自动 · 沿用频道';
-
-  @override
   String get radioBpmResetDefault => '恢复默认';
-
-  @override
-  String get radioPlayModeRadio => '电台连播';
-
-  @override
-  String get radioPlayModeRolling => '∞ 无限续写';
 
   @override
   String get radioQualityI => 'I 极速';
@@ -1276,14 +1288,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioWriteLyricsEntry => '写一段歌词';
-
-  @override
-  String get radioCurrentInstrumental => '当前：纯器乐 · 点此进入全屏作词页';
-
-  @override
-  String radioCurrentLyricEntry(String title) {
-    return '当前词稿：《$title》';
-  }
 
   @override
   String get radioStationCreateTitle => '刻录新电台';

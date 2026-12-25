@@ -1,3 +1,4 @@
+import 'package:bellbird/core/design/braun_primitives.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/sheet_container.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
@@ -79,16 +80,22 @@ void main() {
         final addStationRect = tester.getRect(
           find.byKey(const Key('radio_add_station_btn')),
         );
+        final stationWheelRect = tester.getRect(
+          find.byKey(const Key('radio_fm_ruler')),
+        );
         final bpmAutoRect = tester.getRect(
           find.byKey(const Key('radio_tune_bpm_auto')),
         );
+        final bpmWheelRect = tester.getRect(
+          find.byKey(const Key('radio_bpm_ruler')),
+        );
 
-        // Must hug the right edge cleanly (never floating near the 50% midline).
+        // Must hug the right edge of its own column / sheet cleanly.
         expect(sheetRect.right - closeRect.right, inInclusiveRange(0, 26));
         expect(closeRect.left - scanRect.right, lessThanOrEqualTo(16));
-        expect(sheetRect.right - addStationRect.right, inInclusiveRange(18, 22));
+        expect((stationWheelRect.right - addStationRect.right).abs(), lessThanOrEqualTo(1.5));
         expect(sheetRect.right - bpmAutoRect.right, inInclusiveRange(18, 22));
-        expect(addStationRect.right, greaterThan(sheetRect.width * 0.85));
+        expect((bpmWheelRect.left - stationWheelRect.right), closeTo(12.0, 1.0));
         expect(bpmAutoRect.right, greaterThan(sheetRect.width * 0.85));
       },
     );
@@ -134,12 +141,11 @@ void main() {
 
         expect(currentSheetColor(), equals(darkPal.sheetBackground));
 
-        // Tap morning_folk (95.2 MHz, light aluminum).
-        final ruler = find.byKey(const Key('radio_fm_ruler'));
-        final rulerRect = tester.getRect(ruler);
-        final folkX =
-            rulerRect.left + 8.0 + (rulerRect.width - 16.0) * ((95.2 - 88.0) / 20.0);
-        await tester.tapAt(Offset(folkX, rulerRect.center.dy));
+        // Select morning_folk (95.2 MHz, light aluminum) via station wheel.
+        final wheelFinder = find.byKey(const Key('radio_fm_ruler'));
+        tester.widget<BraunStationWheel>(wheelFinder).onSelectStation!(
+          FmStation.byId('morning_folk'),
+        );
         await tester.pumpAndSettle();
 
         expect(currentSheetColor(), equals(darkPal.sheetBackground));
@@ -148,12 +154,12 @@ void main() {
         );
         final folkDeco = folkSwatch.decoration! as BoxDecoration;
         expect(folkDeco.color, equals(folkPal.surfaceTop));
-        expect(folkDeco.border, isNotNull);
+        expect(folkDeco.border, isNull);
 
-        // Tap focus_ambient (98.6 MHz, light celadon porcelain).
-        final porcelainX =
-            rulerRect.left + 8.0 + (rulerRect.width - 16.0) * ((98.6 - 88.0) / 20.0);
-        await tester.tapAt(Offset(porcelainX, rulerRect.center.dy));
+        // Select focus_ambient (98.6 MHz, light celadon porcelain) via station wheel.
+        tester.widget<BraunStationWheel>(wheelFinder).onSelectStation!(
+          FmStation.byId('focus_ambient'),
+        );
         await tester.pumpAndSettle();
 
         expect(currentSheetColor(), equals(darkPal.sheetBackground));
@@ -162,7 +168,7 @@ void main() {
         );
         final porcelainDeco = porcelainSwatch.decoration! as BoxDecoration;
         expect(porcelainDeco.color, equals(porcelainPal.surfaceTop));
-        expect(porcelainDeco.border, isNotNull);
+        expect(porcelainDeco.border, isNull);
       },
     );
 
@@ -197,32 +203,32 @@ void main() {
         await tester.tap(find.byKey(const Key('open_tune')));
         await tester.pumpAndSettle();
 
-        expect(find.text('自动 · 沿用频道'), findsOneWidget);
+        expect(find.text('自动'), findsOneWidget);
         final bpmWheel = find.byKey(const Key('radio_bpm_ruler'));
         final wheelWidget = tester.widget<BraunBpmRuler>(bpmWheel);
         expect(wheelWidget.bpm, equals(84));
 
-        // Drag left (+BPM).
-        await tester.drag(bpmWheel, const Offset(-60, 0));
+        // Drag up vertically (+BPM).
+        await tester.drag(bpmWheel, const Offset(0, -180));
         await tester.pumpAndSettle();
-        expect(find.text('恢复默认 ›'), findsOneWidget);
+        expect(find.text('恢复 ›'), findsOneWidget);
         final afterDrag = tester.widget<BraunBpmRuler>(bpmWheel).bpm;
         expect(afterDrag, greaterThan(84));
 
-        // Tap right edge (+2 BPM) and left edge (-2 BPM).
+        // Tap bottom neighbor row (+1 BPM) and top neighbor row (-1 BPM).
         final rect = tester.getRect(bpmWheel);
-        await tester.tapAt(Offset(rect.right - 20, rect.center.dy));
+        await tester.tapAt(Offset(rect.center.dx, rect.bottom - 18));
         await tester.pumpAndSettle();
-        expect(tester.widget<BraunBpmRuler>(bpmWheel).bpm, equals(afterDrag + 2));
+        expect(tester.widget<BraunBpmRuler>(bpmWheel).bpm, equals(afterDrag + 1));
 
-        await tester.tapAt(Offset(rect.left + 20, rect.center.dy));
+        await tester.tapAt(Offset(rect.center.dx, rect.top + 18));
         await tester.pumpAndSettle();
         expect(tester.widget<BraunBpmRuler>(bpmWheel).bpm, equals(afterDrag));
 
         // Reset back to auto.
         await tester.tap(find.byKey(const Key('radio_tune_bpm_auto')));
         await tester.pumpAndSettle();
-        expect(find.text('自动 · 沿用频道'), findsOneWidget);
+        expect(find.text('自动'), findsOneWidget);
         expect(tester.widget<BraunBpmRuler>(bpmWheel).bpm, equals(84));
 
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
@@ -715,7 +721,7 @@ void main() {
     );
 
     testWidgets(
-      'BPM wheel preserves consecutive drag steps within the same frame and reverses immediately at 60/160 bounds',
+      'vertical BPM wheel scrolls smoothly, clamps at 60/160 bounds, and syncs external resets without callback loops',
       (tester) async {
         final emitted = <int>[];
         var currentBpm = 84;
@@ -724,14 +730,17 @@ void main() {
             home: StatefulBuilder(
               builder: (_, setState) => Scaffold(
                 body: Center(
-                  child: BraunBpmRuler(
-                    key: const Key('bpm_unit'),
-                    palette: MorandiPalette.slateMist,
-                    bpm: currentBpm,
-                    onChanged: (next) {
-                      emitted.add(next);
-                      setState(() => currentBpm = next);
-                    },
+                  child: SizedBox(
+                    width: 110,
+                    child: BraunBpmRuler(
+                      key: const Key('bpm_unit'),
+                      palette: MorandiPalette.slateMist,
+                      bpm: currentBpm,
+                      onChanged: (next) {
+                        emitted.add(next);
+                        setState(() => currentBpm = next);
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -739,66 +748,79 @@ void main() {
           ),
         );
 
-        final center = tester.getCenter(find.byKey(const Key('bpm_unit')));
-        final g = await tester.startGesture(center);
-        // Cross kTouchSlop (18dp) to engage HorizontalDragGestureRecognizer, then
-        // deliver two consecutive -10dp updates WITHOUT pumping in between.
-        await g.moveBy(const Offset(-20, 0));
-        emitted.clear();
-        final baseAfterSlop = currentBpm;
-        await g.moveBy(const Offset(-10, 0));
-        await g.moveBy(const Offset(-10, 0));
-        await g.up();
-        await tester.pump();
-        expect(emitted, equals([baseAfterSlop + 1, baseAfterSlop + 2]));
+        final bpmFinder = find.byKey(const Key('bpm_unit'));
+        // Drag up several items -> increases BPM strictly within bounds.
+        await tester.drag(bpmFinder, const Offset(0, -160));
+        await tester.pumpAndSettle();
+        expect(emitted, isNotEmpty);
+        expect(currentBpm, greaterThan(84));
+        expect(currentBpm, lessThanOrEqualTo(BraunBpmRuler.maxBpm));
 
-        // Hit upper bound 160 and immediately reverse +10dp -> 159.
+        // External jump to upper bound 160 must NOT emit a loop callback.
         emitted.clear();
         currentBpm = 160;
         await tester.pumpWidget(
           _app(
-            home: Scaffold(
-              body: Center(
-                child: BraunBpmRuler(
-                  key: const Key('bpm_unit'),
-                  palette: MorandiPalette.slateMist,
-                  bpm: currentBpm,
-                  onChanged: emitted.add,
+            home: StatefulBuilder(
+              builder: (_, setState) => Scaffold(
+                body: Center(
+                  child: SizedBox(
+                    width: 110,
+                    child: BraunBpmRuler(
+                      key: const Key('bpm_unit'),
+                      palette: MorandiPalette.slateMist,
+                      bpm: currentBpm,
+                      onChanged: (next) {
+                        emitted.add(next);
+                        setState(() => currentBpm = next);
+                      },
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
         );
-        final gMax = await tester.startGesture(center);
-        await gMax.moveBy(const Offset(-20, 0));
-        await gMax.moveBy(const Offset(-10, 0));
-        await gMax.moveBy(const Offset(10, 0));
-        await gMax.up();
-        expect(emitted, equals([159]));
+        expect(emitted, isEmpty);
 
-        // Hit lower bound 60 and immediately reverse -10dp -> 61.
+        // Pulling further up past 160 clamps at 160; dragging down yields 159..
+        await tester.drag(bpmFinder, const Offset(0, -120));
+        await tester.pumpAndSettle();
+        expect(currentBpm, equals(160));
+
+        await tester.drag(bpmFinder, const Offset(0, 60));
+        await tester.pumpAndSettle();
+        expect(currentBpm, lessThan(160));
+
+        // Lower bound 60 clamps cleanly without callback loop.
         emitted.clear();
         currentBpm = 60;
         await tester.pumpWidget(
           _app(
-            home: Scaffold(
-              body: Center(
-                child: BraunBpmRuler(
-                  key: const Key('bpm_unit'),
-                  palette: MorandiPalette.slateMist,
-                  bpm: currentBpm,
-                  onChanged: emitted.add,
+            home: StatefulBuilder(
+              builder: (_, setState) => Scaffold(
+                body: Center(
+                  child: SizedBox(
+                    width: 110,
+                    child: BraunBpmRuler(
+                      key: const Key('bpm_unit'),
+                      palette: MorandiPalette.slateMist,
+                      bpm: currentBpm,
+                      onChanged: (next) {
+                        emitted.add(next);
+                        setState(() => currentBpm = next);
+                      },
+                    ),
+                  ),
                 ),
               ),
             ),
           ),
         );
-        final gMin = await tester.startGesture(center);
-        await gMin.moveBy(const Offset(20, 0));
-        await gMin.moveBy(const Offset(10, 0));
-        await gMin.moveBy(const Offset(-10, 0));
-        await gMin.up();
-        expect(emitted, equals([61]));
+        expect(emitted, isEmpty);
+        await tester.drag(bpmFinder, const Offset(0, 120));
+        await tester.pumpAndSettle();
+        expect(currentBpm, equals(60));
       },
     );
 
@@ -1220,6 +1242,664 @@ void main() {
           equals('续写第二段'),
         );
         expect(tester.takeException(), isNull);
+      },
+    );
+  });
+
+  group('Wave 8B borderless glass composer & dual vertical wheels', () {
+    testWidgets(
+      'dual wheels sit side-by-side (67/33 with 12dp gap), drop redundant ready label, and keep all controls borderless',
+      (tester) async {
+        tester.view.physicalSize = const Size(390 * 2, 844 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(
+          _app(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_8b'),
+                  onPressed: () => showRadioTuneSheet(
+                    context: ctx,
+                    palette: FmStation.byId('lofi_piano').palette,
+                    currentTune: const MusicTuneConfig(presetId: 'lofi_piano'),
+                    hooks: const RadioComposerHooks(
+                      stationReadiness: {
+                        'lofi_piano': FmStationReadiness.ready,
+                        'rainy_jazz': FmStationReadiness.cold,
+                      },
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_tune_8b')));
+        await tester.pumpAndSettle();
+
+        final stationRect = tester.getRect(find.byKey(const Key('radio_fm_ruler')));
+        final bpmRect = tester.getRect(find.byKey(const Key('radio_bpm_ruler')));
+        expect(stationRect.height, equals(120.0));
+        expect(bpmRect.height, equals(120.0));
+        expect(stationRect.top, closeTo(bpmRect.top, 0.5));
+        expect(bpmRect.left - stationRect.right, closeTo(12.0, 1.0));
+        expect(stationRect.width / (stationRect.width + bpmRect.width), closeTo(0.67, 0.02));
+
+        // Redundant "本地已就绪" status row must never appear visually.
+        expect(find.textContaining('本地已就绪'), findsNothing);
+
+        // Sheet dividers must be disabled and no BackdropFilter may be used.
+        final scaffold = tester.widget<BraunSheetScaffold>(
+          find.byKey(const Key('radio_tune_sheet')),
+        );
+        expect(scaffold.showDividers, isFalse);
+        expect(find.byType(BackdropFilter), findsNothing);
+
+        // Rolling segment toggle is retired; only borderless Quality bar remains.
+        expect(find.byKey(const Key('radio_play_mode_toggle')), findsNothing);
+        expect(find.byKey(const Key('radio_play_mode_rolling')), findsNothing);
+        expect(find.text('音质'), findsOneWidget);
+        final renderMode = tester.widget<BraunDetentBar<MusicRenderMode>>(
+          find.byKey(const Key('radio_render_mode_toggle')),
+        );
+        expect(renderMode.borderless, isTrue);
+
+        // No Container inside Composer may carry an outer BoxBorder.
+        final sheetContainers = tester.widgetList<Container>(
+          find.descendant(
+            of: find.byKey(const Key('radio_tune_sheet')),
+            matching: find.byType(Container),
+          ),
+        );
+        for (final c in sheetContainers) {
+          final deco = c.decoration;
+          if (deco is BoxDecoration) {
+            expect(deco.border, isNull);
+          }
+        }
+
+        // Caption TextField uses InputBorder.none.
+        final captionField = tester.widget<TextField>(
+          find.byKey(const Key('radio_tune_caption_field')),
+        );
+        expect(captionField.decoration?.border, equals(InputBorder.none));
+        expect(captionField.decoration?.enabledBorder, equals(InputBorder.none));
+        expect(captionField.decoration?.focusedBorder, equals(InputBorder.none));
+      },
+    );
+
+    testWidgets(
+      'scrolling station wheel updates caption hintText live without mutating controller.text; reset clears override',
+      (tester) async {
+        tester.view.physicalSize = const Size(390 * 2, 844 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        MusicTuneConfig? applied;
+        await tester.pumpWidget(
+          _app(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_caption'),
+                  onPressed: () async {
+                    applied = await showRadioTuneSheet(
+                      context: ctx,
+                      palette: FmStation.byId('lofi_piano').palette,
+                      currentTune: const MusicTuneConfig(presetId: 'lofi_piano'),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_tune_caption')));
+        await tester.pumpAndSettle();
+
+        TextField captionField() => tester.widget<TextField>(
+          find.byKey(const Key('radio_tune_caption_field')),
+        );
+
+        final lofi = FmStation.byId('lofi_piano');
+        final jazz = FmStation.byId('rainy_jazz');
+        expect(captionField().controller?.text, isEmpty);
+        expect(captionField().decoration?.hintText, equals(lofi.caption));
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsNothing);
+
+        // Real vertical drag to next station (rainy_jazz).
+        await tester.drag(find.byKey(const Key('radio_fm_ruler')), const Offset(0, -60));
+        await tester.pumpAndSettle();
+        expect(captionField().controller?.text, isEmpty);
+        expect(captionField().decoration?.hintText, equals(jazz.caption));
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsNothing);
+
+        // Typing custom caption shows reset button; tapping it restores empty controller + live hint.
+        await tester.enterText(
+          find.byKey(const Key('radio_tune_caption_field')),
+          '自定义暖调氛围',
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('radio_caption_reset_btn')));
+        await tester.pump();
+        expect(captionField().controller?.text, isEmpty);
+        expect(captionField().decoration?.hintText, equals(jazz.caption));
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsNothing);
+
+        // Applying keeps customCaption empty so pure station switches stay 0-NPU.
+        await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
+        await tester.pumpAndSettle();
+        expect(applied?.presetId, equals('rainy_jazz'));
+        expect(applied?.customCaption, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'tapping active centered station row opens station editor and lyric row shows instrumental vs quoted title',
+      (tester) async {
+        tester.view.physicalSize = const Size(390 * 2, 844 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        await tester.pumpWidget(
+          _app(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_edit'),
+                  onPressed: () => showRadioTuneSheet(
+                    context: ctx,
+                    palette: FmStation.byId('lofi_piano').palette,
+                    currentTune: const MusicTuneConfig(presetId: 'lofi_piano'),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_tune_edit')));
+        await tester.pumpAndSettle();
+
+        expect(find.text('歌词'), findsOneWidget);
+        expect(find.text('去写一首'), findsOneWidget);
+        expect(find.text('纯器乐'), findsNothing);
+        expect(find.byKey(const Key('radio_tune_write_lyric_btn')), findsOneWidget);
+
+        // Tap active centered row to open station editor.
+        await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('fm_station_editor_sheet')), findsOneWidget);
+
+        // Dismiss editor and reopen composer with an active lyric title.
+        Navigator.of(tester.element(find.byKey(const Key('fm_station_editor_sheet')))).pop();
+        await tester.pumpAndSettle();
+        Navigator.of(tester.element(find.byKey(const Key('radio_tune_sheet')))).pop();
+        await tester.pumpAndSettle();
+
+        await tester.pumpWidget(
+          _app(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_with_lyric'),
+                  onPressed: () => showRadioTuneSheet(
+                    context: ctx,
+                    palette: MorandiPalette.oatKhaki,
+                    currentTune: const MusicTuneConfig(
+                      presetId: 'morning_folk',
+                      activeLyricId: 'sample_1',
+                      customLyrics: '[verse]\n晚风吹过旧站台',
+                    ),
+                    hooks: const RadioComposerHooks(
+                      lyricsNotebook: [
+                        LyricDraft(
+                          id: 'sample_1',
+                          title: '末班车',
+                          rawLyrics: '[verse]\n晚风吹过旧站台',
+                          isBuiltIn: false,
+                          updatedAtMs: 1,
+                        ),
+                      ],
+                    ),
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.tap(find.byKey(const Key('open_tune_with_lyric')));
+        await tester.pumpAndSettle();
+        expect(find.text('歌词'), findsOneWidget);
+        expect(find.text('《末班车》'), findsOneWidget);
+        expect(find.text('去写一首'), findsNothing);
+      },
+    );
+
+    testWidgets(
+      '4 locales render borderless composer with zero overflow at 320dp @ 1.35x',
+      (tester) async {
+        tester.view.physicalSize = const Size(320 * 2, 740 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        for (final locale in const [
+          Locale('zh', 'CN'),
+          Locale('en', 'US'),
+          Locale('es', 'ES'),
+          Locale('th', 'TH'),
+        ]) {
+          await tester.pumpWidget(
+            _app(
+              locale: locale,
+              textScale: 1.35,
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: TextButton(
+                    key: Key('open_320_${locale.languageCode}'),
+                    onPressed: () => showRadioTuneSheet(
+                      context: ctx,
+                      palette: locale.languageCode == 'es'
+                          ? MorandiPalette.oatKhaki
+                          : MorandiPalette.slateMist,
+                      currentTune: const MusicTuneConfig(
+                        presetId: 'lofi_piano',
+                        customCaption: 'Warm analog synth pad in light rain',
+                        activeLyricId: 'l_long',
+                        customLyrics: '[verse]\nA very long lyric line',
+                      ),
+                      hooks: RadioComposerHooks(
+                        onImportPoster: () {},
+                        lyricsNotebook: const [
+                          LyricDraft(
+                            id: 'l_long',
+                            title: 'A Very Long Song Title For Narrow Screens',
+                            rawLyrics: '[verse]\nA very long lyric line',
+                            isBuiltIn: false,
+                            updatedAtMs: 1,
+                          ),
+                        ],
+                      ),
+                    ),
+                    child: const Text('open'),
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.tap(find.byKey(Key('open_320_${locale.languageCode}')));
+          await tester.pumpAndSettle();
+          expect(
+            tester.takeException(),
+            isNull,
+            reason: 'Overflow in locale ${locale.languageCode}',
+          );
+          Navigator.of(tester.element(find.byKey(const Key('radio_tune_sheet')))).pop();
+          await tester.pumpAndSettle();
+        }
+      },
+    );
+
+    testWidgets(
+      'R1: both drum wheels deliver same-frame round-trip callbacks without dropping the return step',
+      (tester) async {
+        final stationCalls = <String>[];
+        final stations = [
+          FmStation.byId('lofi_piano'),
+          FmStation.byId('rainy_jazz'),
+          FmStation.byId('morning_folk'),
+        ];
+        await tester.pumpWidget(
+          _app(
+            home: Scaffold(
+              body: SizedBox(
+                width: 240,
+                child: BraunStationWheel(
+                  palette: MorandiPalette.slateMist,
+                  stations: stations,
+                  activeStationId: 'lofi_piano',
+                  onSelectStation: (st) => stationCalls.add(st.id),
+                ),
+              ),
+            ),
+          ),
+        );
+        final stationWheel = tester.widget<ListWheelScrollView>(
+          find.descendant(
+            of: find.byType(BraunStationWheel),
+            matching: find.byType(ListWheelScrollView),
+          ),
+        );
+        stationWheel.onSelectedItemChanged!(1);
+        stationWheel.onSelectedItemChanged!(0);
+        expect(stationCalls, equals(['rainy_jazz', 'lofi_piano']));
+
+        final bpmCalls = <int>[];
+        await tester.pumpWidget(
+          _app(
+            home: Scaffold(
+              body: SizedBox(
+                width: 110,
+                child: BraunBpmRuler(
+                  palette: MorandiPalette.slateMist,
+                  bpm: 84,
+                  onChanged: bpmCalls.add,
+                ),
+              ),
+            ),
+          ),
+        );
+        final bpmWheel = tester.widget<ListWheelScrollView>(
+          find.descendant(
+            of: find.byType(BraunBpmRuler),
+            matching: find.byType(ListWheelScrollView),
+          ),
+        );
+        // Index 24 == 84 BPM, index 25 == 85 BPM.
+        bpmWheel.onSelectedItemChanged!(25);
+        bpmWheel.onSelectedItemChanged!(24);
+        expect(bpmCalls, equals([85, 84]));
+      },
+    );
+
+    testWidgets(
+      'R1: appending a station at the end syncs post-frame so first pull-back fires onSelectStation',
+      (tester) async {
+        final base = [
+          FmStation.byId('lofi_piano'),
+          FmStation.byId('rainy_jazz'),
+        ];
+        final customEnd = const FmStation(
+          id: 'custom_end',
+          frequencyMhz: 107.8,
+          customName: '深夜尾台',
+          caption: 'warm tape echo',
+          bpm: 90,
+          keyscale: 'C major',
+          timesignature: '4',
+          paletteIndex: 2,
+          isBuiltIn: false,
+        );
+        var stations = base;
+        var activeId = 'lofi_piano';
+        final emitted = <String>[];
+        late StateSetter outerSetState;
+
+        await tester.pumpWidget(
+          _app(
+            home: StatefulBuilder(
+              builder: (_, setState) {
+                outerSetState = setState;
+                return Scaffold(
+                  body: Center(
+                    child: SizedBox(
+                      width: 240,
+                      child: BraunStationWheel(
+                        palette: MorandiPalette.slateMist,
+                        stations: stations,
+                        activeStationId: activeId,
+                        onSelectStation: (st) {
+                          emitted.add(st.id);
+                          setState(() => activeId = st.id);
+                        },
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+
+        outerSetState(() {
+          stations = [...base, customEnd];
+          activeId = customEnd.id;
+        });
+        await tester.pumpAndSettle();
+
+        final listWheel = tester.widget<ListWheelScrollView>(
+          find.descendant(
+            of: find.byType(BraunStationWheel),
+            matching: find.byType(ListWheelScrollView),
+          ),
+        );
+        final ctrl = listWheel.controller! as FixedExtentScrollController;
+        expect(ctrl.selectedItem, equals(2));
+
+        // First pull-back from newly appended end station must report rainy_jazz.
+        await tester.drag(find.byType(BraunStationWheel), const Offset(0, 60));
+        await tester.pumpAndSettle();
+        expect(emitted, equals(['rainy_jazz']));
+        expect(activeId, equals('rainy_jazz'));
+      },
+    );
+
+    testWidgets(
+      'R1: all 8 MorandiPalettes meet WCAG AA >= 4.5:1 for adjacent wheel rows',
+      (tester) async {
+        double contrastRatio(Color fg, Color bg) {
+          final l1 = fg.computeLuminance();
+          final l2 = bg.computeLuminance();
+          final hi = l1 > l2 ? l1 : l2;
+          final lo = l1 > l2 ? l2 : l1;
+          return (hi + 0.05) / (lo + 0.05);
+        }
+
+        for (final pal in MorandiPalette.allPalettes) {
+          await tester.pumpWidget(
+            _app(
+              home: Scaffold(
+                body: Row(
+                  children: [
+                    SizedBox(
+                      width: 220,
+                      child: BraunStationWheel(
+                        palette: pal,
+                        stations: FmStation.defaultStations,
+                        activeStationId: 'lofi_piano',
+                        onSelectStation: (_) {},
+                      ),
+                    ),
+                    SizedBox(
+                      width: 110,
+                      child: BraunBpmRuler(
+                        palette: pal,
+                        bpm: 84,
+                        onChanged: (_) {},
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+
+          final wheels = tester.widgetList<ListWheelScrollView>(
+            find.byType(ListWheelScrollView),
+          );
+          expect(wheels.length, equals(2));
+          for (final w in wheels) {
+            final expectedAlpha = pal.isLight ? 0.72 : 0.62;
+            expect(w.overAndUnderCenterOpacity, equals(expectedAlpha));
+            final overSheet = Color.alphaBlend(
+              pal.ink.withValues(alpha: expectedAlpha),
+              pal.sheetBackground,
+            );
+            expect(
+              contrastRatio(overSheet, pal.sheetBackground),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} sheet contrast',
+            );
+            final glassBg = Color.alphaBlend(
+              Colors.white.withValues(alpha: pal.isLight ? 0.72 : 0.095),
+              pal.sheetBackground,
+            );
+            final overGlass = Color.alphaBlend(
+              pal.ink.withValues(alpha: expectedAlpha),
+              glassBg,
+            );
+            expect(
+              contrastRatio(overGlass, glassBg),
+              greaterThanOrEqualTo(4.5),
+              reason: '${pal.key} glass contrast',
+            );
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'R1: BraunStationWheel Semantics omits English readiness enums and steps cleanly',
+      (tester) async {
+        final stations = [
+          FmStation.byId('lofi_piano'),
+          FmStation.byId('rainy_jazz'),
+          FmStation.byId('morning_folk'),
+        ];
+        final readiness = {
+          'lofi_piano': FmStationReadiness.ready,
+          'rainy_jazz': FmStationReadiness.loading,
+          'morning_folk': FmStationReadiness.cold,
+        };
+        final semHandle = tester.ensureSemantics();
+        try {
+          var activeId = 'rainy_jazz';
+          final emitted = <String>[];
+          await tester.pumpWidget(
+            _app(
+              home: Scaffold(
+                body: SizedBox(
+                  width: 240,
+                  child: BraunStationWheel(
+                    palette: MorandiPalette.slateMist,
+                    stations: stations,
+                    activeStationId: activeId,
+                    stationReadiness: readiness,
+                    onSelectStation: (st) {
+                      emitted.add(st.id);
+                      activeId = st.id;
+                    },
+                  ),
+                ),
+              ),
+            ),
+          );
+          final sem = tester.widget<Semantics>(
+            find.descendant(
+              of: find.byType(BraunStationWheel),
+              matching: find.byWidgetPredicate(
+                (w) => w is Semantics && w.properties.slider == true,
+              ),
+            ),
+          );
+          for (final text in [
+            sem.properties.value,
+            sem.properties.increasedValue,
+            sem.properties.decreasedValue,
+          ]) {
+            expect(text, isNotNull);
+            expect(text, isNot(contains('ready')));
+            expect(text, isNot(contains('cold')));
+            expect(text, isNot(contains('loading')));
+          }
+          sem.properties.onIncrease?.call();
+          sem.properties.onDecrease?.call();
+          expect(emitted, equals(['morning_folk', 'lofi_piano']));
+        } finally {
+          semHandle.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'R1: deleting active custom station clears residual caption and BPM for fallback station',
+      (tester) async {
+        tester.view.physicalSize = const Size(390 * 2, 844 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        final custom = const FmStation(
+          id: 'custom_del',
+          frequencyMhz: 106.0,
+          customName: '临时自建台',
+          caption: 'custom station texture',
+          bpm: 110,
+          keyscale: 'D major',
+          timesignature: '4',
+          paletteIndex: 1,
+          isBuiltIn: false,
+        );
+        final stations = [FmStation.byId('lofi_piano'), custom];
+        MusicTuneConfig? applied;
+
+        await tester.pumpWidget(
+          _app(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_del'),
+                  onPressed: () async {
+                    applied = await showRadioTuneSheet(
+                      context: ctx,
+                      palette: MorandiPalette.slateMist,
+                      currentTune: const MusicTuneConfig(
+                        presetId: 'custom_del',
+                        customCaption: '临时覆盖描述',
+                        bpm: 128,
+                      ),
+                      hooks: RadioComposerHooks(
+                        stations: stations,
+                        onDeleteCustomStation: (_) async => true,
+                      ),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_tune_del')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsOneWidget);
+        expect(find.text('恢复 ›'), findsOneWidget);
+
+        // Open station editor for active custom station and delete it.
+        await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('删除电台'));
+        await tester.tap(find.text('删除电台'));
+        await tester.pumpAndSettle();
+
+        // Fallback station must have empty caption controller, hidden reset, and auto BPM.
+        final captionField = tester.widget<TextField>(
+          find.byKey(const Key('radio_tune_caption_field')),
+        );
+        expect(captionField.controller?.text, isEmpty);
+        expect(
+          captionField.decoration?.hintText,
+          equals(FmStation.byId('lofi_piano').caption),
+        );
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsNothing);
+        expect(find.text('自动'), findsOneWidget);
+
+        await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
+        await tester.pumpAndSettle();
+        expect(applied?.presetId, equals('lofi_piano'));
+        expect(applied?.customCaption, isEmpty);
+        expect(applied?.bpm, isNull);
+        expect(applied?.rollingContinuation, isFalse);
       },
     );
   });

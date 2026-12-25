@@ -2469,6 +2469,48 @@ abstract class AppLocalizations {
   /// **'Apply & Play'**
   String get radioComposerGenerate;
 
+  /// No description provided for @radioComposerCreativeSection.
+  ///
+  /// In en, this message translates to:
+  /// **'Creative'**
+  String get radioComposerCreativeSection;
+
+  /// No description provided for @radioComposerPlaybackSection.
+  ///
+  /// In en, this message translates to:
+  /// **'Quality'**
+  String get radioComposerPlaybackSection;
+
+  /// No description provided for @radioStationCreateShort.
+  ///
+  /// In en, this message translates to:
+  /// **'New'**
+  String get radioStationCreateShort;
+
+  /// No description provided for @radioBpmShortLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Tempo'**
+  String get radioBpmShortLabel;
+
+  /// No description provided for @radioBpmResetShort.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset'**
+  String get radioBpmResetShort;
+
+  /// No description provided for @radioComposerLyricsLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Lyrics'**
+  String get radioComposerLyricsLabel;
+
+  /// No description provided for @radioLyricWriteOneShort.
+  ///
+  /// In en, this message translates to:
+  /// **'Write one'**
+  String get radioLyricWriteOneShort;
+
   /// No description provided for @radioFmFrequencyLabel.
   ///
   /// In en, this message translates to:
@@ -2481,29 +2523,11 @@ abstract class AppLocalizations {
   /// **'Auto'**
   String get radioBpmAutoTag;
 
-  /// No description provided for @radioBpmAutoChannel.
-  ///
-  /// In en, this message translates to:
-  /// **'Auto · Channel default'**
-  String get radioBpmAutoChannel;
-
   /// No description provided for @radioBpmResetDefault.
   ///
   /// In en, this message translates to:
   /// **'Reset default'**
   String get radioBpmResetDefault;
-
-  /// No description provided for @radioPlayModeRadio.
-  ///
-  /// In en, this message translates to:
-  /// **'Radio flow'**
-  String get radioPlayModeRadio;
-
-  /// No description provided for @radioPlayModeRolling.
-  ///
-  /// In en, this message translates to:
-  /// **'∞ Endless track'**
-  String get radioPlayModeRolling;
 
   /// No description provided for @radioQualityI.
   ///
@@ -2534,18 +2558,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Write lyrics'**
   String get radioWriteLyricsEntry;
-
-  /// No description provided for @radioCurrentInstrumental.
-  ///
-  /// In en, this message translates to:
-  /// **'Instrumental · Tap for fullscreen lyric page'**
-  String get radioCurrentInstrumental;
-
-  /// No description provided for @radioCurrentLyricEntry.
-  ///
-  /// In en, this message translates to:
-  /// **'Lyrics: “{title}”'**
-  String radioCurrentLyricEntry(String title);
 
   /// No description provided for @radioStationCreateTitle.
   ///
