@@ -24,7 +24,7 @@
     <meta name="twitter:image:alt" content="Bellbird · 让每一本书，都娓娓道来。" />
     <title>Bellbird · 让每一本书，都娓娓道来。</title>
     <link rel="icon" href="bellbird_logo.svg" />
-    <link rel="stylesheet" href="style.css?v=9" />
+    <link rel="stylesheet" href="style.css?v=12" />
   </head>
   <body class="screen gallery">
     <svg class="symbols" xmlns="http://www.w3.org/2000/svg">
@@ -46,6 +46,11 @@
           stroke="currentColor"
           stroke-width="1.8"
           stroke-linecap="round"
+        />
+      </symbol>
+      <symbol id="apple" viewBox="0 0 24 24">
+        <path
+          d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"
         />
       </symbol>
     </svg>
@@ -148,6 +153,16 @@
         <a id="guide-bottom" href="download.html?lang=zh"
           >查看支持芯片与安装指南 ↗</a
         >
+        <span class="home-guide-sep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          id="ios-trigger"
+          class="ios-trigger"
+          aria-haspopup="dialog"
+        >
+          <svg aria-hidden="true"><use href="#apple" /></svg>
+          <span>iOS 版预约</span>
+        </button>
       </div>
     </section>
     <main aria-label="Bellbird 朗读试听">
@@ -235,9 +250,58 @@
       >
       <small id="sample-origin">网页试听音频均在小米 15（VoxCPM2 2.0B 原生 48 kHz Full-NPU）真机离线直出。</small>
     </dialog>
+    <dialog
+      id="ios-waitlist"
+      class="ios-dialog"
+      aria-labelledby="ios-dialog-title"
+    >
+      <form method="dialog">
+        <button class="close" aria-label="关闭">×</button>
+      </form>
+      <div class="ios-dialog-head">
+        <span class="ios-badge" aria-hidden="true">
+          <svg><use href="#apple" /></svg>
+        </span>
+        <div>
+          <h2 id="ios-dialog-title" data-waitlist-dialog-title>Bellbird for iOS</h2>
+          <p class="ios-dialog-sub" data-waitlist-dialog-sub>TestFlight 预约</p>
+        </div>
+      </div>
+      <p class="ios-dialog-desc" data-waitlist-desc>
+        iPhone / Apple Silicon 版本即将开放 TestFlight，留下邮箱第一时间获取体验资格。
+      </p>
+      <form
+        class="waitlist-form"
+        data-waitlist-source="home-dialog"
+        novalidate
+      >
+        <input
+          type="text"
+          name="company"
+          class="waitlist-hp"
+          tabindex="-1"
+          autocomplete="off"
+          aria-hidden="true"
+        />
+        <input
+          type="email"
+          name="email"
+          autocomplete="email"
+          inputmode="email"
+          placeholder="输入邮箱地址"
+          aria-label="电子邮箱"
+          required
+        />
+        <button type="submit" class="ios-submit">加入预约</button>
+      </form>
+      <p class="waitlist-note" data-waitlist-note role="status" aria-live="polite">
+        仅用于 iOS TestFlight 与上架通知，绝无其他邮件。
+      </p>
+    </dialog>
     <audio preload="metadata"></audio>
     <script src="releases.js?v=6"></script>
-    <script src="player.js?v=11"></script>
+    <script src="player.js?v=12"></script>
+    <script src="waitlist.js?v=3"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>

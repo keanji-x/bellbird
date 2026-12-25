@@ -682,19 +682,161 @@ body:not(.gallery) .top-links {
 }
 .home-guide {
   margin-top: clamp(20px, 3.2svh, 34px);
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 14px;
 }
-.home-guide a {
+.home-guide a,
+.home-guide .ios-trigger {
   font-size: 14px;
   color: #fff6e8c7;
   border-bottom: 1px solid #e7c29a66;
   padding-bottom: 3px;
+  gap: 6px;
   transition:
     color 0.2s,
     border-color 0.2s;
 }
-.home-guide a:hover {
+.home-guide .ios-trigger svg {
+  width: 14px;
+  height: 14px;
+  transform: translateY(-1px);
+  opacity: 0.9;
+}
+.home-guide a:hover,
+.home-guide .ios-trigger:hover {
   color: var(--accent);
   border-color: var(--accent);
+}
+.home-guide-sep {
+  color: #fff6e852;
+  user-select: none;
+}
+
+/* iOS Waitlist Dialog */
+.ios-dialog {
+  width: min(420px, 92%);
+  padding: 28px 28px 24px;
+  text-align: left;
+}
+.ios-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 2px;
+  margin-bottom: 14px;
+}
+.ios-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: #ffffff10;
+  border: 1px solid #ffffff24;
+  color: #fffaf6;
+}
+.ios-badge svg {
+  width: 21px;
+  height: 21px;
+  transform: translateY(-1px);
+}
+.ios-dialog h2 {
+  margin: 0;
+  font-size: 19px;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.ios-dialog-sub {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--accent);
+  letter-spacing: 0.04em;
+}
+.ios-dialog-desc {
+  margin: 0 0 20px;
+  font-size: 14px;
+  line-height: 1.62;
+  color: #fffaf6c7;
+}
+.ios-dialog .waitlist-form {
+  display: grid;
+  gap: 14px;
+}
+.waitlist-hp {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+.ios-dialog .waitlist-form input[type="email"] {
+  width: 100%;
+  height: 44px;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 1px solid #ffffff45;
+  border-radius: 0;
+  background: transparent;
+  color: #fffaf6;
+  font:
+    15px/1.4 Arial,
+    "Noto Sans CJK SC",
+    sans-serif;
+  outline: none;
+  transition: border-color 0.2s;
+}
+.ios-dialog .waitlist-form input[type="email"]::placeholder {
+  color: #fffaf666;
+}
+.ios-dialog .waitlist-form input[type="email"]:focus {
+  border-bottom-color: var(--accent);
+}
+.ios-dialog .ios-submit {
+  width: 100%;
+  height: 46px;
+  border-radius: 25px;
+  background: #fffaf1;
+  color: var(--bottom);
+  font:
+    600 14.5px/1 Arial,
+    "Noto Sans CJK SC",
+    sans-serif;
+  transition:
+    background 0.2s,
+    color 0.2s,
+    opacity 0.2s;
+}
+.ios-dialog .ios-submit:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--bottom);
+}
+.ios-dialog .ios-submit:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+.ios-dialog .waitlist-form.is-done .ios-submit {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 52%, transparent);
+  color: var(--accent);
+  opacity: 1;
+}
+.ios-dialog .waitlist-note {
+  margin: 14px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #fffaf680;
+}
+.ios-dialog .waitlist-note[data-state="ok"] {
+  color: var(--accent);
+}
+.ios-dialog .waitlist-note[data-state="error"] {
+  color: #ffb4a2;
 }
 .top {
   display: flex;
@@ -757,7 +899,8 @@ html[lang="en"] #home p {
     font-size: 14px;
     gap: 4px;
   }
-  .home-guide a {
+  .home-guide a,
+  .home-guide .ios-trigger {
     font-size: 13px;
   }
 }
