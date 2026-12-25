@@ -545,7 +545,6 @@
   "radioOnboardingPickTitle": "Elige una emisora",
   "radioOnboardingSelectedTag": "Elegida",
   "radioOnboardingLoadStation": "Cargar emisora",
-  "radioTuningWriteSongAction": "Escribir una canción",
   "radioThermalCooldownBlocked": "Equipo caliente · Enfriando",
   "radioThermalSwitchCached": "Cambiar a emisora en caché",
   "radioLyricEstimateDuration": "~{duration}",

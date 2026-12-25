@@ -545,7 +545,6 @@
   "radioOnboardingPickTitle": "先挑一个频段",
   "radioOnboardingSelectedTag": "已选",
   "radioOnboardingLoadStation": "加载频段",
-  "radioTuningWriteSongAction": "尝试写一首歌",
   "radioThermalCooldownBlocked": "机身偏热 · 等待降温",
   "radioThermalSwitchCached": "切换到本地有曲频段",
   "radioLyricEstimateDuration": "约 {duration}",

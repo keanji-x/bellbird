@@ -35,7 +35,6 @@ class InfinityFmCanvas extends StatefulWidget {
     this.onSelectStation,
     this.onSkip,
     this.previousFrequencyMhz,
-    this.onWriteSong,
     this.pinnedLyricTitle,
     this.pinnedTakeIndex,
     this.onUnpinLyric,
@@ -53,9 +52,6 @@ class InfinityFmCanvas extends StatefulWidget {
 
   /// Optional starting frequency for Act I of [BraunRadioTuneChoreography].
   final double? previousFrequencyMhz;
-
-  /// Optional CTA inside tuning choreography opening the guided songwriting sheet.
-  final VoidCallback? onWriteSong;
 
   /// Optional pinned lyric title shown above [BraunScriptStage] as a single Pin chip-free row.
   final String? pinnedLyricTitle;
@@ -273,7 +269,6 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             sessionKey: '${_vs.station.id}:${_vs.segmentId}',
             active: true,
             height: compact ? 128.0 : 156.0,
-            onWriteSong: widget.onWriteSong,
             generationProgress: genProgress,
             statusLabel: stageLabel,
             triadStates: stageTriad,
@@ -286,7 +281,6 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             active: true,
             startInBreathing: true,
             height: waveHeight,
-            onWriteSong: null,
           );
         } else if (showLyrics) {
           final focal = _extractFocalLyrics(effectiveLyrics, s);
