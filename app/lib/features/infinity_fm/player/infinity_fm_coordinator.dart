@@ -373,17 +373,20 @@ class InfinityFmFlowCoordinator {
         hasTargetLyrics &&
         (targetLyricId != beforeTune.activeLyricId || isUnpromotedPrivateDraft);
     if (shouldSingLyricAtomically) {
+      final keepLocked =
+          controller.playbackMode == MusicPlaybackMode.lockedOneShot &&
+          targetLyricId == beforeTune.activeLyricId;
       final onlyLyricChanged =
           nextTune.presetId == beforeTune.presetId &&
           nextTune.customCaption.trim() == beforeTune.customCaption.trim() &&
           nextTune.bpm == beforeTune.bpm &&
           nextTune.keyscale == beforeTune.keyscale &&
           nextTune.renderMode == beforeTune.renderMode;
-      if (onlyLyricChanged) {
-        await controller.singLyricImmediately(targetLyricId);
-      } else {
-        await controller.singLyricImmediately(targetLyricId, tune: nextTune);
-      }
+      await controller.singLyricImmediately(
+        targetLyricId,
+        tune: onlyLyricChanged ? null : nextTune,
+        lock: keepLocked,
+      );
       return;
     }
     await controller.applyTune(nextTune, startImmediately: true);
@@ -429,7 +432,7 @@ class InfinityFmFlowCoordinator {
       onPlayCachedTrack: (id) => unawaited(controller.playCachedTrack(id)),
       onPromoteCachedToFavorite: controller.promoteCachedToFavorite,
       onSelectLyric: (draft) {
-        unawaited(controller.lockLyric(draft.id, startImmediately: true));
+        unawaited(controller.singLyricImmediately(draft.id));
       },
       onSwitchToInstrumental: () {
         unawaited(

@@ -413,24 +413,25 @@ void main() {
       await ctrl.skipNext();
       await ctrl.rerollLockedLyric();
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
+      expect(ctrl.pendingStartAfterCooldown, isTrue);
+      // Fail-Fast: unlocked singLyricImmediately under critical clears pending retry and resets cleanly.
       await ctrl.singLyricImmediately(draft.id);
       await pumpEventQueue();
       expect(fake.startCalls, isEmpty);
       expect(ctrl.takesForLyric(draft.id), isEmpty);
-      expect(ctrl.pendingStartAfterCooldown, isTrue);
+      expect(ctrl.pendingStartAfterCooldown, isFalse);
+      expect(ctrl.playbackMode, MusicPlaybackMode.radio);
       expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
 
-      // stop() clears cooldown start intent; recovery does not start.
-      await ctrl.stop();
-      expect(ctrl.pendingStartAfterCooldown, isFalse);
+      // Recovery does NOT auto-start the failed-fast vocal request.
       fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 2));
       await pumpEventQueue();
       expect(fake.startCalls, isEmpty);
 
-      // Re-enter critical, trigger start, then selectStation cancels old intent; re-request and recover auto-starts.
+      // Re-enter critical, trigger locked start, then selectStation cancels old intent; re-request and recover auto-starts.
       fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'critical', eventSeq: 3));
       await pumpEventQueue();
-      await ctrl.singLyricImmediately(draft.id);
+      await ctrl.lockLyric(draft.id, startImmediately: true);
       expect(ctrl.pendingStartAfterCooldown, isTrue);
       await ctrl.selectStation('rainy_jazz');
       expect(ctrl.pendingStartAfterCooldown, isFalse);

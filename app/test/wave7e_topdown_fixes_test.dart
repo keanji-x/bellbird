@@ -1189,7 +1189,7 @@ void main() {
           rawLyrics: '[verse]\n雨落在钢琴上',
         ))!;
         bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
-        await ctrl.singLyricImmediately(draft.id);
+        await ctrl.lockLyric(draft.id, startImmediately: true);
         expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
         expect(ctrl.pinnedLyricId, draft.id);
         expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
@@ -1246,7 +1246,7 @@ void main() {
           rawLyrics: '[verse]\n夜色安静流淌',
         ))!;
         bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
-        await ctrl.singLyricImmediately(titleDraft.id);
+        await ctrl.lockLyric(titleDraft.id, startImmediately: true);
         expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
         expect(ctrl.pinnedLyricId, titleDraft.id);
         expect(ctrl.studio.lyricById(titleDraft.id)?.inRadioPool, isFalse);
