@@ -2466,7 +2466,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioComposerGenerate.
   ///
   /// In en, this message translates to:
-  /// **'Generate'**
+  /// **'Apply & Play'**
   String get radioComposerGenerate;
 
   /// No description provided for @radioFmFrequencyLabel.
@@ -2480,6 +2480,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Auto'**
   String get radioBpmAutoTag;
+
+  /// No description provided for @radioBpmAutoChannel.
+  ///
+  /// In en, this message translates to:
+  /// **'Auto · Channel default'**
+  String get radioBpmAutoChannel;
+
+  /// No description provided for @radioBpmResetDefault.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset default'**
+  String get radioBpmResetDefault;
 
   /// No description provided for @radioPlayModeRadio.
   ///
@@ -2526,7 +2538,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioCurrentInstrumental.
   ///
   /// In en, this message translates to:
-  /// **'Instrumental · Freeform phrasing'**
+  /// **'Instrumental · Tap for fullscreen lyric page'**
   String get radioCurrentInstrumental;
 
   /// No description provided for @radioCurrentLyricEntry.
@@ -2667,11 +2679,23 @@ abstract class AppLocalizations {
   /// **'Leave blank lines naturally · Tap margin line to tag structure'**
   String get radioStationeryPlaceholder;
 
+  /// No description provided for @radioSectionIntro.
+  ///
+  /// In en, this message translates to:
+  /// **'Intro'**
+  String get radioSectionIntro;
+
   /// No description provided for @radioSectionVerse.
   ///
   /// In en, this message translates to:
   /// **'Verse'**
   String get radioSectionVerse;
+
+  /// No description provided for @radioSectionPreChorus.
+  ///
+  /// In en, this message translates to:
+  /// **'Pre-chorus'**
+  String get radioSectionPreChorus;
 
   /// No description provided for @radioSectionChorus.
   ///
@@ -3313,17 +3337,47 @@ abstract class AppLocalizations {
   /// **'The hook you want sung…'**
   String get radioGuideChorusHint;
 
+  /// No description provided for @radioAddIntroAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Intro'**
+  String get radioAddIntroAction;
+
   /// No description provided for @radioAddVerseAction.
   ///
   /// In en, this message translates to:
-  /// **'+ Add verse'**
+  /// **'+ Verse'**
   String get radioAddVerseAction;
+
+  /// No description provided for @radioAddPreChorusAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Pre-chorus'**
+  String get radioAddPreChorusAction;
 
   /// No description provided for @radioAddChorusAction.
   ///
   /// In en, this message translates to:
-  /// **'+ Add chorus'**
+  /// **'+ Chorus'**
   String get radioAddChorusAction;
+
+  /// No description provided for @radioAddBridgeAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Bridge'**
+  String get radioAddBridgeAction;
+
+  /// No description provided for @radioAddInterludeAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Interlude'**
+  String get radioAddInterludeAction;
+
+  /// No description provided for @radioAddOutroAction.
+  ///
+  /// In en, this message translates to:
+  /// **'+ Outro'**
+  String get radioAddOutroAction;
 
   /// No description provided for @radioOnboardingPickTitle.
   ///

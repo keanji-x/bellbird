@@ -84,7 +84,7 @@ class BraunSheetScaffold extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Container(
-            padding: const EdgeInsets.fromLTRB(20, 2, 8, 8),
+            padding: const EdgeInsets.fromLTRB(20, 2, 10, 8),
             decoration: BoxDecoration(
               border: Border(
                 bottom: BorderSide(color: palette.hairline, width: 0.8),
@@ -106,8 +106,8 @@ class BraunSheetScaffold extends StatelessWidget {
                   ),
                 ),
                 if (headerExtra != null) ...[
-                  const SizedBox(width: 8),
-                  Flexible(child: headerExtra!),
+                  const SizedBox(width: 4),
+                  headerExtra!,
                 ],
                 Semantics(
                   button: true,

@@ -90,6 +90,7 @@ class BraunFmRuler extends StatelessWidget {
     this.onSelectStation,
     this.onLongPressStation,
     this.onPickFrequency,
+    this.needleColor,
     this.height = 46,
   });
 
@@ -102,6 +103,7 @@ class BraunFmRuler extends StatelessWidget {
   final ValueChanged<FmStation>? onSelectStation;
   final ValueChanged<FmStation>? onLongPressStation;
   final ValueChanged<double>? onPickFrequency;
+  final Color? needleColor;
   final double height;
 
   static double _norm(double f) =>
@@ -358,6 +360,7 @@ class BraunFmRuler extends StatelessWidget {
                     activeStationId: activeStationId,
                     stationReadiness: stationReadiness,
                     occupied: occupiedFrequencies,
+                    needleColor: needleColor,
                     fontFamily: DefaultTextStyle.of(context).style.fontFamily,
                   ),
                 ),
@@ -378,6 +381,7 @@ class _FmRulerPainter extends CustomPainter {
     required this.activeStationId,
     required this.stationReadiness,
     required this.occupied,
+    this.needleColor,
     this.fontFamily,
   });
 
@@ -387,6 +391,7 @@ class _FmRulerPainter extends CustomPainter {
   final String? activeStationId;
   final Map<String, FmStationReadiness>? stationReadiness;
   final List<double>? occupied;
+  final Color? needleColor;
   final String? fontFamily;
 
   @override
@@ -396,7 +401,7 @@ class _FmRulerPainter extends CustomPainter {
     if (usable <= 0) return;
     const cy = 16.0;
     final ink = palette.ink;
-    final accent = palette.accent;
+    final accent = needleColor ?? palette.accent;
     canvas.drawLine(
       Offset(left, cy),
       Offset(left + usable, cy),
@@ -541,124 +546,257 @@ class _FmRulerPainter extends CustomPainter {
       !mapEquals(old.stationReadiness, stationReadiness) ||
       old.stations != stations ||
       old.occupied != occupied ||
+      old.needleColor != needleColor ||
       old.fontFamily != fontFamily;
 }
 
-/// Linear etched tempo ruler (`60 — 160 BPM`).
-/// Adapts seamlessly to dark and light [MorandiPalette] shells.
-class BraunBpmRuler extends StatelessWidget {
+/// Frameless Braun precision horizontal numeric BPM wheel (`60 — 160 BPM`).
+///
+/// Zero outer box chrome, zero `AnimationController`/`Ticker`/`Timer`. Supports
+/// smooth horizontal drag (`~10dp` per 1 BPM with detent haptics), left/right
+/// tap stepping (`±2 BPM`), and full slider semantics.
+class BraunBpmRuler extends StatefulWidget {
   const BraunBpmRuler({
     super.key,
     required this.palette,
     required this.bpm,
     required this.onChanged,
+    this.isCustomized = false,
   });
 
   static const int minBpm = 60;
   static const int maxBpm = 160;
+  static const double _pxPerBpm = 10.0;
 
   final MorandiPalette palette;
   final int bpm;
   final ValueChanged<int> onChanged;
+  final bool isCustomized;
 
-  void _update(double dx, double w) {
-    final next =
-        (minBpm +
-                ((dx - 8.0) / (w - 16.0).clamp(1.0, double.infinity)).clamp(
-                      0.0,
-                      1.0,
-                    ) *
-                    (maxBpm - minBpm))
-            .round()
-            .clamp(minBpm, maxBpm);
-    if (next != bpm) {
-      if ((next - bpm).abs() >= 2 || next % 5 == 0) {
-        HapticFeedback.selectionClick();
-      }
-      onChanged(next);
-    }
+  @override
+  State<BraunBpmRuler> createState() => _BraunBpmRulerState();
+}
+
+class _BraunBpmRulerState extends State<BraunBpmRuler> {
+  double _dragAccumDx = 0.0;
+  int? _gestureBpm;
+
+  void _emitBpm(int target, {bool haptic = true}) {
+    final clamped = target.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
+    if (clamped == widget.bpm) return;
+    if (haptic) HapticFeedback.selectionClick();
+    widget.onChanged(clamped);
+  }
+
+  void _handleDragStart(DragStartDetails details) {
+    _dragAccumDx = 0.0;
+    _gestureBpm = widget.bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
+  }
+
+  void _handleDragUpdate(DragUpdateDetails details) {
+    _dragAccumDx += details.delta.dx;
+    final steps = (_dragAccumDx / BraunBpmRuler._pxPerBpm).truncate();
+    if (steps == 0) return;
+    _dragAccumDx -= steps * BraunBpmRuler._pxPerBpm;
+    final base = _gestureBpm ??
+        widget.bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
+    // Dragging left brings larger right-side numbers to the center marker;
+    // dragging right brings smaller left-side numbers to the center marker.
+    final next = (base - steps).clamp(
+      BraunBpmRuler.minBpm,
+      BraunBpmRuler.maxBpm,
+    );
+    if (next == base) return;
+    _gestureBpm = next;
+    HapticFeedback.selectionClick();
+    widget.onChanged(next);
+  }
+
+  void _handleDragEnd(DragEndDetails details) {
+    _dragAccumDx = 0.0;
+    _gestureBpm = null;
+  }
+
+  void _handleDragCancel() {
+    _dragAccumDx = 0.0;
+    _gestureBpm = null;
+  }
+
+  void _handleTapUp(TapUpDetails details, double width) {
+    final dx = details.localPosition.dx;
+    final center = width * 0.5;
+    if ((dx - center).abs() < 24.0) return;
+    _emitBpm(dx > center ? widget.bpm + 2 : widget.bpm - 2);
   }
 
   @override
   Widget build(BuildContext context) {
-    final norm = (bpm.clamp(minBpm, maxBpm) - minBpm) / (maxBpm - minBpm);
-    return LayoutBuilder(
-      builder: (_, c) {
-        final w = c.maxWidth.isFinite ? c.maxWidth : 280.0;
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (d) => _update(d.localPosition.dx, w),
-          onHorizontalDragUpdate: (d) => _update(d.localPosition.dx, w),
-          child: SizedBox(
-            width: w,
-            height: 44,
-            child: RepaintBoundary(
-              child: CustomPaint(
-                painter: _BpmRulerPainter(
-                  palette: palette,
-                  norm: norm,
-                  fontFamily: DefaultTextStyle.of(context).style.fontFamily,
+    final s = AppStrings.of(context);
+    final bpm = widget.bpm.clamp(BraunBpmRuler.minBpm, BraunBpmRuler.maxBpm);
+    final canInc = bpm < BraunBpmRuler.maxBpm;
+    final canDec = bpm > BraunBpmRuler.minBpm;
+    return Semantics(
+      slider: true,
+      label: s.radioTuneBpmLabel,
+      value: '$bpm BPM',
+      increasedValue: canInc ? '${bpm + 1} BPM' : null,
+      decreasedValue: canDec ? '${bpm - 1} BPM' : null,
+      onIncrease: canInc ? () => _emitBpm(bpm + 1) : null,
+      onDecrease: canDec ? () => _emitBpm(bpm - 1) : null,
+      child: LayoutBuilder(
+        builder: (_, c) {
+          final w = c.maxWidth.isFinite ? c.maxWidth : 280.0;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onHorizontalDragStart: _handleDragStart,
+            onHorizontalDragUpdate: _handleDragUpdate,
+            onHorizontalDragEnd: _handleDragEnd,
+            onHorizontalDragCancel: _handleDragCancel,
+            onTapUp: (d) => _handleTapUp(d, w),
+            child: SizedBox(
+              width: w,
+              height: 40,
+              child: RepaintBoundary(
+                child: CustomPaint(
+                  painter: _BpmWheelPainter(
+                    palette: widget.palette,
+                    bpm: bpm,
+                    isCustomized: widget.isCustomized,
+                    fontFamily: DefaultTextStyle.of(context).style.fontFamily,
+                  ),
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }
 
-class _BpmRulerPainter extends CustomPainter {
-  const _BpmRulerPainter({
+class _BpmWheelPainter extends CustomPainter {
+  const _BpmWheelPainter({
     required this.palette,
-    required this.norm,
+    required this.bpm,
+    required this.isCustomized,
     this.fontFamily,
   });
+
   final MorandiPalette palette;
-  final double norm;
+  final int bpm;
+  final bool isCustomized;
   final String? fontFamily;
 
   @override
   void paint(Canvas canvas, Size size) {
-    const left = 8.0;
-    final usable = size.width - left * 2;
-    if (usable <= 0) return;
+    final w = size.width;
+    final h = size.height;
+    if (w <= 0 || h <= 0) return;
+    final cx = w * 0.5;
+    final cy = h * 0.5;
+    const topY = 2.0;
+    final botY = h - 2.0;
     final ink = palette.ink;
-    final rail = Paint()
-      ..color = ink.withValues(alpha: palette.isLight ? 0.22 : 0.14)
+    final accent = palette.accent;
+
+    // Top & bottom subtle horizontal etched rails (no left/right box frame).
+    final railPaint = Paint()
+      ..color = palette.hairline
       ..strokeWidth = 0.8;
-    canvas.drawLine(Offset(left, 6), Offset(left + usable, 6), rail);
-    canvas.drawLine(Offset(left, 24), Offset(left + usable, 24), rail);
-    final tick = Paint()..strokeCap = StrokeCap.round;
-    for (var i = 0; i <= 20; i++) {
-      final x = left + usable * (i / 20.0);
-      final major = i % 4 == 0;
-      final hh = major ? 8.2 : 4.2;
-      tick
-        ..color = ink.withValues(alpha: major ? 0.40 : 0.20)
-        ..strokeWidth = major ? 1.0 : 0.8;
-      canvas.drawLine(Offset(x, 15 - hh), Offset(x, 15 + hh), tick);
+    canvas.drawLine(Offset(0, topY), Offset(w, topY), railPaint);
+    canvas.drawLine(Offset(0, botY), Offset(w, botY), railPaint);
+
+    // Subtle faded knurled micro-ticks along top & bottom rails.
+    final knurlPaint = Paint()..strokeWidth = 0.8;
+    const tickSpacing = 12.0;
+    final maxHalfTicks = (w * 0.5 / tickSpacing).floor();
+    for (var i = -maxHalfTicks; i <= maxHalfTicks; i++) {
+      if (i == 0) continue;
+      final x = cx + i * tickSpacing;
+      final edgeFade = (1.0 - (x - cx).abs() / (w * 0.5)).clamp(0.0, 1.0);
+      knurlPaint.color = ink.withValues(alpha: 0.14 * edgeFade);
+      canvas.drawLine(Offset(x, topY), Offset(x, topY + 2.8), knurlPaint);
+      canvas.drawLine(Offset(x, botY - 2.8), Offset(x, botY), knurlPaint);
     }
-    _drawRulerNeedle(canvas, left + usable * norm, 4, 26, palette.accent);
-    _drawAxisLabels(
+
+    // Center alignment index notches (`2px x 5px`).
+    final notchPaint = Paint()
+      ..color = isCustomized ? accent : ink.withValues(alpha: 0.72)
+      ..strokeWidth = 2.0
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(Offset(cx, topY), Offset(cx, topY + 5.0), notchPaint);
+    canvas.drawLine(Offset(cx, botY - 5.0), Offset(cx, botY), notchPaint);
+
+    // Drum numeric slots (`bpm - 4`, `bpm - 2`, `bpm`, `bpm + 2`, `bpm + 4`).
+    final sideGap = math.min(64.0, w * 0.21);
+    final outerGap = math.min(122.0, w * 0.40);
+    final slots = <(int delta, double dx, double alpha, double fontSize)>[
+      (-4, -outerGap, 0.24, 11.5),
+      (-2, -sideGap, 0.48, 12.5),
+      (2, sideGap, 0.48, 12.5),
+      (4, outerGap, 0.24, 11.5),
+    ];
+
+    for (final (delta, dx, alpha, fontSize) in slots) {
+      final value = bpm + delta;
+      if (value < BraunBpmRuler.minBpm || value > BraunBpmRuler.maxBpm) {
+        continue;
+      }
+      final tp = TextPainter(
+        text: TextSpan(
+          text: '$value',
+          style: TextStyle(
+            color: ink.withValues(alpha: alpha),
+            fontSize: fontSize,
+            fontWeight: FontWeight.w500,
+            fontFamily: fontFamily,
+            fontFeatures: kTabularNums,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, Offset(cx + dx - tp.width * 0.5, cy - tp.height * 0.5));
+    }
+
+    // Center focused BPM + micro `BPM` label.
+    final centerTp = TextPainter(
+      text: TextSpan(
+        children: [
+          TextSpan(
+            text: '$bpm',
+            style: TextStyle(
+              color: ink,
+              fontSize: 15.5,
+              fontWeight: FontWeight.w700,
+              fontFamily: fontFamily,
+              fontFeatures: kTabularNums,
+            ),
+          ),
+          TextSpan(
+            text: ' BPM',
+            style: TextStyle(
+              color: isCustomized ? accent : palette.iconMuted,
+              fontSize: 9.0,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.4,
+              fontFamily: fontFamily,
+            ),
+          ),
+        ],
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    centerTp.paint(
       canvas,
-      size,
-      left,
-      usable,
-      const [60, 80, 100, 120, 140, 160],
-      (v) =>
-          (v - BraunBpmRuler.minBpm) /
-          (BraunBpmRuler.maxBpm - BraunBpmRuler.minBpm),
-      29,
-      palette.iconMuted,
-      fontFamily,
+      Offset(cx - centerTp.width * 0.5, cy - centerTp.height * 0.5),
     );
   }
 
   @override
-  bool shouldRepaint(_BpmRulerPainter old) =>
+  bool shouldRepaint(_BpmWheelPainter old) =>
       old.palette != palette ||
-      old.norm != norm ||
+      old.bpm != bpm ||
+      old.isCustomized != isCustomized ||
       old.fontFamily != fontFamily;
 }
 

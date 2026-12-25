@@ -1294,13 +1294,19 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioComposerTitle => 'สตูดิโอ';
 
   @override
-  String get radioComposerGenerate => 'สร้าง';
+  String get radioComposerGenerate => 'ใช้และเล่น';
 
   @override
   String get radioFmFrequencyLabel => 'ความถี่ FM';
 
   @override
   String get radioBpmAutoTag => 'อัตโนมัติ';
+
+  @override
+  String get radioBpmAutoChannel => 'อัตโนมัติ · ค่าเริ่มต้นช่อง';
+
+  @override
+  String get radioBpmResetDefault => 'รีเซ็ตค่าเริ่มต้น';
 
   @override
   String get radioPlayModeRadio => 'วิทยุต่อเนื่อง';
@@ -1324,7 +1330,7 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioWriteLyricsEntry => 'เขียนเนื้อเพลง';
 
   @override
-  String get radioCurrentInstrumental => 'เพลงบรรเลง · อิสระตามวลีเพลง';
+  String get radioCurrentInstrumental => 'เพลงบรรเลง · แตะเพื่อเปิดหน้าเขียนเนื้อเพลงเต็มจอ';
 
   @override
   String radioCurrentLyricEntry(String title) {
@@ -1401,7 +1407,13 @@ class AppLocalizationsTh extends AppLocalizations {
       'เว้นบรรทัดตามสบาย · แตะเส้นข้างเพื่อเลือกท่อน';
 
   @override
+  String get radioSectionIntro => 'อินโทร';
+
+  @override
   String get radioSectionVerse => 'เวิร์ส';
+
+  @override
+  String get radioSectionPreChorus => 'พรีคอรัส';
 
   @override
   String get radioSectionChorus => 'ฮุก';
@@ -1773,10 +1785,25 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioGuideChorusHint => 'ท่อนเด่นที่อยากให้ร้อง…';
 
   @override
-  String get radioAddVerseAction => '+ เพิ่มเวิร์ส';
+  String get radioAddIntroAction => '+ อินโทร';
 
   @override
-  String get radioAddChorusAction => '+ เพิ่มฮุก';
+  String get radioAddVerseAction => '+ เวิร์ส';
+
+  @override
+  String get radioAddPreChorusAction => '+ พรีคอรัส';
+
+  @override
+  String get radioAddChorusAction => '+ ฮุก';
+
+  @override
+  String get radioAddBridgeAction => '+ บริดจ์';
+
+  @override
+  String get radioAddInterludeAction => '+ อินเทอร์ลูด';
+
+  @override
+  String get radioAddOutroAction => '+ เอาต์โทร';
 
   @override
   String get radioOnboardingPickTitle => 'เลือกคลื่นก่อน';

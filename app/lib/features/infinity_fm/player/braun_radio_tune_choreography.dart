@@ -57,6 +57,7 @@ class BraunRadioTuneChoreography extends StatefulWidget {
     required this.targetFrequencyMhz,
     this.fromFrequencyMhz,
     this.active = true,
+    this.startInBreathing = false,
     this.height = 156,
     this.onWriteSong,
     this.isFirstTime = false,
@@ -78,6 +79,12 @@ class BraunRadioTuneChoreography extends StatefulWidget {
   final double targetFrequencyMhz;
   final double? fromFrequencyMhz;
   final bool active;
+
+  /// When `true`, skips Acts I–IIb and starts directly in continuous calm
+  /// Act III monochromatic radial dot-matrix breathing (`introProgress = 1.0`)
+  /// using the exact same `>= 70ms` (`<= 14.3fps`) gate and `0fps` stop rules.
+  final bool startInBreathing;
+
   final double height;
   final VoidCallback? onWriteSong;
   final bool isFirstTime;
@@ -148,7 +155,9 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
     super.initState();
     _frameNotifier = ValueNotifier<TuneChoreographyFrame>(
       TuneChoreographyFrame(
-        introProgress: (widget.initialProgress ?? 0.0).clamp(0.0, 1.0),
+        introProgress: widget.initialProgress != null
+            ? widget.initialProgress!.clamp(0.0, 1.0)
+            : (widget.startInBreathing ? 1.0 : 0.0),
         breathePhase: widget.initialBreathePhase,
       ),
     );
@@ -173,13 +182,29 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
         breathePhase: widget.initialBreathePhase,
       );
     }
+    if (widget.startInBreathing != oldWidget.startInBreathing) {
+      _stopTicker();
+      _lastRepaintElapsedUs = -1;
+      _repaintCount = 0;
+      if (widget.initialProgress == null) {
+        _frameNotifier.value = TuneChoreographyFrame(
+          introProgress: widget.startInBreathing ? 1.0 : 0.0,
+          breathePhase: widget.initialBreathePhase,
+        );
+      }
+      _syncPlaybackState();
+      return;
+    }
     if (widget.targetFrequencyMhz != oldWidget.targetFrequencyMhz ||
         widget.fromFrequencyMhz != oldWidget.fromFrequencyMhz) {
       _stopTicker();
       _lastRepaintElapsedUs = -1;
       _repaintCount = 0;
       if (widget.active && !_reduceMotion && widget.initialProgress == null) {
-        _frameNotifier.value = const TuneChoreographyFrame(introProgress: 0.0);
+        _frameNotifier.value = TuneChoreographyFrame(
+          introProgress: widget.startInBreathing ? 1.0 : 0.0,
+          breathePhase: widget.initialBreathePhase,
+        );
         _ticker.start();
       }
       return;
@@ -236,6 +261,15 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
 
     final introUs = BraunRadioTuneChoreography.cycleDuration.inMicroseconds;
     final breathePeriodUs = BraunRadioTuneChoreography.breathePeriodMs * 1000;
+    if (widget.startInBreathing) {
+      final breathe =
+          ((elapsedUs / breathePeriodUs) * (math.pi * 2.0)) % (math.pi * 2.0);
+      _frameNotifier.value = TuneChoreographyFrame(
+        introProgress: 1.0,
+        breathePhase: breathe,
+      );
+      return;
+    }
     final intro = (elapsedUs / introUs).clamp(0.0, 1.0);
     // Keep angular velocity smooth through t = 1.0 into continuous 0 -> 2π breathing.
     final bloomStartUs = introUs * 0.55;

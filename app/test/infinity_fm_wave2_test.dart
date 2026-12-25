@@ -1004,7 +1004,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('[bridge]'), findsNothing);
-      expect(find.textContaining('桥段'), findsOneWidget);
+      expect(find.text('03 · 桥段'), findsOneWidget);
     });
 
     testWidgets('P1-5: Archive never mislabels unlinked vocal song as Instrumental', (tester) async {

@@ -587,8 +587,8 @@ void main() {
       expect(lyricOverText.data, isNot(contains('描述与词量偏长')));
       expect(lyricOverText.style?.color, ctrl.palette.warning);
 
-      // Close write-song sheet (discard) and verify openTuneSheet forwards custom capabilities.
-      await tester.tap(find.byIcon(Icons.close_rounded).first);
+      // Close write-song page (discard) and verify openTuneSheet forwards custom capabilities.
+      await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('lyric_close_discard_btn')));
       await tester.pumpAndSettle();
@@ -700,12 +700,7 @@ void main() {
         expect(tester.widget<Text>(estFinder).style?.color, ctrl.palette.warning);
 
         // Close stationery (discard) and close tune sheet.
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const Key('lyric_stationery_sheet')),
-            matching: find.byIcon(Icons.close_rounded),
-          ),
-        );
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('lyric_close_discard_btn')));
         await tester.pumpAndSettle();

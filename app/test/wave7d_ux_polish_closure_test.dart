@@ -93,9 +93,8 @@ MusicCachedTrack _cachedTrack({
   isVocal: isVocal || (lyricId != null && lyricId.isNotEmpty),
 );
 
-Finder _closeStationeryBtn() => find.descendant(
-  of: find.byKey(const Key('lyric_stationery_sheet')),
-  matching: find.byIcon(Icons.close_rounded),
+Finder _closeStationeryBtn() => find.byKey(
+  const Key('lyric_stationery_back_btn'),
 );
 
 Widget _app({
@@ -218,7 +217,7 @@ void main() {
           '写一半不想要了',
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.tap(_closeStationeryBtn());
         await tester.pumpAndSettle();
         expect(
           find.byKey(const Key('lyric_close_confirm_sheet')),
@@ -1357,7 +1356,7 @@ void main() {
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('open_confirm_narrow')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.tap(_closeStationeryBtn());
         await tester.pumpAndSettle();
         final confirmFinder = find.byKey(
           const Key('lyric_close_confirm_sheet'),

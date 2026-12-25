@@ -1242,13 +1242,19 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioComposerTitle => '创作台';
 
   @override
-  String get radioComposerGenerate => '生成';
+  String get radioComposerGenerate => '应用并播放';
 
   @override
   String get radioFmFrequencyLabel => '电台频率';
 
   @override
   String get radioBpmAutoTag => '自动';
+
+  @override
+  String get radioBpmAutoChannel => '自动 · 沿用频道';
+
+  @override
+  String get radioBpmResetDefault => '恢复默认';
 
   @override
   String get radioPlayModeRadio => '电台连播';
@@ -1272,7 +1278,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioWriteLyricsEntry => '写一段歌词';
 
   @override
-  String get radioCurrentInstrumental => '当前：纯器乐 · 自由书写，引擎自动唱完';
+  String get radioCurrentInstrumental => '当前：纯器乐 · 点此进入全屏作词页';
 
   @override
   String radioCurrentLyricEntry(String title) {
@@ -1346,7 +1352,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioStationeryPlaceholder => '像写信一样自由空行 · 轻点左侧竖线可标结构';
 
   @override
+  String get radioSectionIntro => '前奏';
+
+  @override
   String get radioSectionVerse => '主歌';
+
+  @override
+  String get radioSectionPreChorus => '预副歌';
 
   @override
   String get radioSectionChorus => '副歌';
@@ -1705,10 +1717,25 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioGuideChorusHint => '最想唱出的高潮…';
 
   @override
-  String get radioAddVerseAction => '+ 添加主歌';
+  String get radioAddIntroAction => '+ 前奏';
 
   @override
-  String get radioAddChorusAction => '+ 添加副歌';
+  String get radioAddVerseAction => '+ 主歌';
+
+  @override
+  String get radioAddPreChorusAction => '+ 预副歌';
+
+  @override
+  String get radioAddChorusAction => '+ 副歌';
+
+  @override
+  String get radioAddBridgeAction => '+ 桥段';
+
+  @override
+  String get radioAddInterludeAction => '+ 间奏';
+
+  @override
+  String get radioAddOutroAction => '+ 尾声';
 
   @override
   String get radioOnboardingPickTitle => '先挑一个频段';
