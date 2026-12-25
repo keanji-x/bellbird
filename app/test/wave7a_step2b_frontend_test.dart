@@ -311,9 +311,12 @@ void main() {
         expect(find.byKey(const Key('lyric_stationery_sheet')), findsOneWidget);
         expect(closeCount, 1);
 
-        // P1-2: failed save on X keeps sheet open, preserves typed text, and shows danger error + discard link.
+        // P1-2: X opens 2-option confirm sheet; choosing Save as Draft on failed save keeps sheet open, preserves typed text, and shows danger error + discard link.
         saveShouldSucceed = false;
         await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lyric_close_confirm_sheet')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lyric_close_save_draft_btn')));
         await tester.pumpAndSettle();
         expect(closeCount, 1);
         expect(saveCalls, 1);
@@ -324,9 +327,12 @@ void main() {
         expect(find.text('晚风掠过阳台的灯'), findsOneWidget);
         expect(find.byKey(const Key('lyric_discard_btn')), findsOneWidget);
 
-        // Retry with succeeding save on X auto-saves cleanly.
+        // Retry with succeeding save via X -> Save as Draft.
         saveShouldSucceed = true;
         await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lyric_close_confirm_sheet')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lyric_close_save_draft_btn')));
         await tester.pumpAndSettle();
         expect(closeCount, 2);
         expect(saveCalls, 2);
@@ -386,6 +392,9 @@ void main() {
         expect(instrumentalClosed, isFalse);
         expect(instrumentalRes, isNull);
         await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lyric_close_confirm_sheet')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lyric_close_discard_btn')));
         await tester.pumpAndSettle();
 
         // 2. Pending save freezes fields & blocks section mutations until Completer resolves.

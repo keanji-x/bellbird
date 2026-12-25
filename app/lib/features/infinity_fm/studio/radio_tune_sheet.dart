@@ -28,12 +28,15 @@ class RadioComposerHooks {
     this.liveAudioHintBuilder,
     this.hasBuiltInOverride,
     this.lyricsNotebook = LyricDraft.builtInSamples,
+    this.liveLyricsNotebook,
     this.probeRecords = const {},
     this.onCreateStation,
     this.onSaveStationEdit,
     this.onRestoreBuiltInStation,
     this.onDeleteCustomStation,
     this.onSaveLyricDraft,
+    this.onPromoteLyricToRadioPool,
+    this.onDeleteLyricDraft,
     this.onProbeRenderMode,
     this.onImportPoster,
     this.onShareStation,
@@ -51,6 +54,7 @@ class RadioComposerHooks {
   final String? Function(BuildContext context)? liveAudioHintBuilder;
   final bool Function(String id)? hasBuiltInOverride;
   final List<LyricDraft> lyricsNotebook;
+  final List<LyricDraft> Function()? liveLyricsNotebook;
   final Map<MusicRenderMode, MusicQualityProbeRecord> probeRecords;
   final Future<FmStation?> Function(
     FmStationSaved data,
@@ -69,6 +73,8 @@ class RadioComposerHooks {
     required String rawLyrics,
   })?
   onSaveLyricDraft;
+  final Future<bool> Function(String lyricId)? onPromoteLyricToRadioPool;
+  final Future<bool> Function(String lyricId)? onDeleteLyricDraft;
   final Future<void> Function(MusicRenderMode mode, MusicTuneConfig draftTune)?
   onProbeRenderMode;
   final VoidCallback? onImportPoster;
@@ -337,10 +343,25 @@ class _RadioComposerSheetContentState
     }
   }
 
+  LyricDraft? _lookupLyric(String id) {
+    final notebook =
+        widget.hooks.liveLyricsNotebook?.call() ?? widget.hooks.lyricsNotebook;
+    return notebook.where((d) => d.id == id).firstOrNull;
+  }
+
   Future<void> _openStationery() async {
     final active = _activeStation;
     final activeBpm = (_bpm ?? active.bpm).clamp(60, 160);
+    final existingDraft = _activeLyricId == null
+        ? null
+        : _lookupLyric(_activeLyricId!);
+    final canDeleteExisting =
+        _activeLyricId != null &&
+        existingDraft != null &&
+        !existingDraft.isBuiltIn &&
+        widget.hooks.onDeleteLyricDraft != null;
     LyricDraft? persistedDraft;
+    String? deletedDraftId;
     final res = await showLyricStationerySheet(
       context: context,
       palette: _sheetPalette,
@@ -357,29 +378,88 @@ class _RadioComposerSheetContentState
           : (raw) =>
                 widget.hooks.isDurationOverCapacity!(raw, active, activeBpm),
       languageController: widget.languageController,
-      onSaveDraft: widget.hooks.onSaveLyricDraft == null
+      onSaveDraft:
+          (widget.hooks.onSaveLyricDraft == null &&
+              widget.hooks.onPromoteLyricToRadioPool == null)
           ? null
           : (draftResult) async {
               if (draftResult.rawLyrics.isEmpty) return true;
-              final saved = await widget.hooks.onSaveLyricDraft!(
-                id: draftResult.existingDraftId,
-                title: draftResult.title,
-                rawLyrics: draftResult.rawLyrics,
-              );
-              if (saved == null) return false;
-              persistedDraft = saved;
+              if (widget.hooks.onSaveLyricDraft != null) {
+                final saveAsNewCopy =
+                    existingDraft != null &&
+                    (existingDraft.isBuiltIn ||
+                        (!draftResult.saveAndSing &&
+                            existingDraft.inRadioPool));
+                final saved = await widget.hooks.onSaveLyricDraft!(
+                  id: saveAsNewCopy ? null : draftResult.existingDraftId,
+                  title: draftResult.title,
+                  rawLyrics: draftResult.rawLyrics,
+                );
+                if (saved == null) return false;
+                persistedDraft = saved;
+              }
+              if (draftResult.saveAndSing &&
+                  widget.hooks.onPromoteLyricToRadioPool != null) {
+                final targetId =
+                    persistedDraft?.id ?? draftResult.existingDraftId;
+                final targetDraft =
+                    persistedDraft ??
+                    (targetId == null ? null : _lookupLyric(targetId));
+                final shouldPromote =
+                    targetId != null &&
+                    (targetDraft == null ||
+                        (!targetDraft.isBuiltIn && !targetDraft.inRadioPool));
+                if (shouldPromote) {
+                  try {
+                    await widget.hooks.onPromoteLyricToRadioPool!(targetId);
+                  } catch (_) {
+                    // Best-effort promotion; never block singing.
+                  }
+                }
+              }
               return true;
             },
+      onDeleteDraft: canDeleteExisting
+          ? (id) async {
+              final ok = await widget.hooks.onDeleteLyricDraft!(id);
+              if (ok) deletedDraftId = id;
+              return ok;
+            }
+          : null,
     );
-    if (!mounted || res == null) return;
+    if (!mounted) return;
+    if (deletedDraftId != null) {
+      setState(() {
+        _saveError = null;
+        _customLyrics = '';
+        _activeLyricId = null;
+        _activeLyricTitle = null;
+      });
+      return;
+    }
+    if (res == null) return;
+    if (!res.saveAndSing && res.rawLyrics.isNotEmpty) {
+      // Save-only (`×` -> 「存为草稿」) keeps composer selection untouched so
+      // tapping `生成` cannot accidentally promote a private draft.
+      return;
+    }
+    if (res.rawLyrics.isEmpty) {
+      setState(() {
+        _saveError = null;
+        _customLyrics = '';
+        _activeLyricId = null;
+        _activeLyricTitle = null;
+      });
+      return;
+    }
     final savedId = persistedDraft?.id ?? res.existingDraftId;
     setState(() {
       _saveError = null;
       _customLyrics = res.rawLyrics;
-      _activeLyricId = res.rawLyrics.isEmpty ? null : savedId;
-      _activeLyricTitle = res.rawLyrics.isEmpty ? null : res.title;
+      _activeLyricId = savedId;
+      _activeLyricTitle = res.title;
     });
-    if (res.saveAndSing) _apply();
+    _apply();
   }
 
   Future<void> _runProbe() async {

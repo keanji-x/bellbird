@@ -3420,6 +3420,42 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'{station} playing · keep writing'**
   String radioLyricLiveAudioPlayingHint(String station);
+
+  /// No description provided for @radioPinLyricResingTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Pin lyric to re-sing'**
+  String get radioPinLyricResingTooltip;
+
+  /// No description provided for @radioLyricDraftTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Draft'**
+  String get radioLyricDraftTag;
+
+  /// No description provided for @radioLyricCloseDialogTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Save as draft?'**
+  String get radioLyricCloseDialogTitle;
+
+  /// No description provided for @radioLyricCloseDialogHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Drafts stay private in your notebook and won\'t play on radio'**
+  String get radioLyricCloseDialogHint;
+
+  /// No description provided for @radioLyricSaveAsDraft.
+  ///
+  /// In en, this message translates to:
+  /// **'Save as Draft'**
+  String get radioLyricSaveAsDraft;
+
+  /// No description provided for @radioLyricDiscardAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete'**
+  String get radioLyricDiscardAction;
 }
 
 class _AppLocalizationsDelegate

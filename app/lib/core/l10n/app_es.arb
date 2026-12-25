@@ -552,5 +552,11 @@
   "radioThermalSwitchCached": "Cambiar a emisora en caché",
   "radioLyricEstimateDuration": "~{duration}",
   "radioLyricEstimateOverCapacity": "~{duration} · letra larga",
-  "radioLyricLiveAudioPlayingHint": "{station} sonando · sigue escribiendo"
+  "radioLyricLiveAudioPlayingHint": "{station} sonando · sigue escribiendo",
+  "radioPinLyricResingTooltip": "Fijar letra para volver a cantar",
+  "radioLyricDraftTag": "Borrador",
+  "radioLyricCloseDialogTitle": "¿Guardar borrador?",
+  "radioLyricCloseDialogHint": "Los borradores son privados y no sonarán al azar en la radio",
+  "radioLyricSaveAsDraft": "Guardar borrador",
+  "radioLyricDiscardAction": "Eliminar"
 }

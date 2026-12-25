@@ -21,9 +21,11 @@ class LyricStationeryResult {
   final String? existingDraftId;
 }
 
+enum _LyricCloseChoice { saveDraft, discard }
+
 /// Guided bracket-free songwriting drawer (`写一首歌`), pre-seeding
-/// `01 · 主歌` + `02 · 副歌` when empty and auto-saving non-empty drafts on
-/// `✕` / system Back without any redundant "save draft" button or privacy toggle.
+/// `01 · 主歌` + `02 · 副歌` when empty and offering a clean 2-option
+/// confirmation (`存为草稿` vs `删除`) when closing with non-empty lyrics.
 ///
 /// Swipe-down and barrier dismissal are disabled (`enableDrag: false`,
 /// `isDismissible: false`) so typed lyrics can never be silently dropped.
@@ -39,6 +41,7 @@ Future<LyricStationeryResult?> showLyricStationerySheet({
   String? Function(String rawLyrics)? estimateDurationLabel,
   bool Function(String rawLyrics)? isDurationOverCapacity,
   Future<bool> Function(LyricStationeryResult result)? onSaveDraft,
+  Future<bool> Function(String draftId)? onDeleteDraft,
   AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<LyricStationeryResult>(
@@ -60,6 +63,8 @@ Future<LyricStationeryResult?> showLyricStationerySheet({
         estimateDurationLabel: estimateDurationLabel,
         isDurationOverCapacity: isDurationOverCapacity,
         onSaveDraft: onSaveDraft,
+        onDeleteDraft: onDeleteDraft,
+        languageController: languageController,
       );
       return languageController == null
           ? sheet
@@ -94,6 +99,8 @@ class _LyricStationeryContent extends StatefulWidget {
     this.estimateDurationLabel,
     this.isDurationOverCapacity,
     this.onSaveDraft,
+    this.onDeleteDraft,
+    this.languageController,
   });
 
   final MorandiPalette palette;
@@ -106,6 +113,8 @@ class _LyricStationeryContent extends StatefulWidget {
   final String? Function(String rawLyrics)? estimateDurationLabel;
   final bool Function(String rawLyrics)? isDurationOverCapacity;
   final Future<bool> Function(LyricStationeryResult result)? onSaveDraft;
+  final Future<bool> Function(String draftId)? onDeleteDraft;
+  final AppLanguageController? languageController;
 
   @override
   State<_LyricStationeryContent> createState() =>
@@ -118,6 +127,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
   int? _openMenuIndex;
   bool _popped = false;
   bool _saving = false;
+  bool _confirmingClose = false;
   bool _hasLyrics = false;
   String? _saveError;
 
@@ -187,6 +197,115 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
     if (_popped || _saving) return;
     _popped = true;
     Navigator.of(context).pop();
+  }
+
+  Future<void> _requestClose() async {
+    if (_popped || _saving || _confirmingClose) return;
+    final compiled = _compiledLyrics();
+    if (compiled.isEmpty) {
+      _popped = true;
+      if (widget.initialRawLyrics.trim().isNotEmpty) {
+        Navigator.of(context).pop(
+          const LyricStationeryResult(
+            title: '',
+            rawLyrics: '',
+            saveAndSing: false,
+            existingDraftId: null,
+          ),
+        );
+      } else {
+        Navigator.of(context).pop();
+      }
+      return;
+    }
+
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _confirmingClose = true;
+      _openMenuIndex = null;
+    });
+    _LyricCloseChoice? choice;
+    try {
+      final pal = widget.palette;
+      final lang = widget.languageController;
+      choice = await showModalBottomSheet<_LyricCloseChoice>(
+        context: context,
+        backgroundColor: Colors.transparent,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (confirmCtx) {
+          final cs = AppStrings.of(confirmCtx);
+          final confirmSheet = BraunSheetScaffold(
+            key: const Key('lyric_close_confirm_sheet'),
+            palette: pal,
+            title: cs.radioLyricCloseDialogTitle,
+            primaryButtonLabel: cs.radioLyricSaveAsDraft,
+            primaryButtonKey: const Key('lyric_close_save_draft_btn'),
+            onPrimaryPressed: () =>
+                Navigator.of(confirmCtx).pop(_LyricCloseChoice.saveDraft),
+            secondaryLinkLabel: cs.radioLyricDiscardAction,
+            secondaryLinkKey: const Key('lyric_close_discard_btn'),
+            onSecondaryLink: () =>
+                Navigator.of(confirmCtx).pop(_LyricCloseChoice.discard),
+            child: Material(
+              type: MaterialType.transparency,
+              child: Text(
+                cs.radioLyricCloseDialogHint,
+                style: TextStyle(
+                  color: pal.inkSecondary,
+                  fontSize: 13.5,
+                  height: 1.45,
+                ),
+              ),
+            ),
+          );
+          return lang == null
+              ? confirmSheet
+              : AppLanguageScope(controller: lang, child: confirmSheet);
+        },
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _confirmingClose = false);
+      } else {
+        _confirmingClose = false;
+      }
+    }
+
+    if (!mounted || choice == null) return;
+    if (choice == _LyricCloseChoice.saveDraft) {
+      await _finish(saveAndSing: false);
+      return;
+    }
+
+    final existingId = widget.existingDraftId;
+    final deleteCb = widget.onDeleteDraft;
+    if (existingId != null && deleteCb != null) {
+      setState(() {
+        _saving = true;
+        _saveError = null;
+      });
+      var ok = false;
+      try {
+        ok = await deleteCb(existingId);
+      } catch (_) {
+        ok = false;
+      }
+      if (!mounted) return;
+      if (!ok) {
+        setState(() {
+          _saving = false;
+          _saveError = AppStrings.of(context).radioStudioSaveFailed;
+        });
+        return;
+      }
+      _popped = true;
+      HapticFeedback.lightImpact();
+      Navigator.of(context).pop();
+      return;
+    }
+
+    _discardAndClose();
   }
 
   Future<void> _finish({required bool saveAndSing}) async {
@@ -406,7 +525,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
-          _finish(saveAndSing: false);
+          _requestClose();
         }
       },
       child: Padding(
@@ -417,12 +536,12 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
           key: const Key('lyric_stationery_sheet'),
           palette: pal,
           title: s.radioWriteSongTitle,
-          onClose: () => _finish(saveAndSing: false),
+          onClose: _requestClose,
           primaryButtonLabel: s.radioStartSingingAction,
           primaryButtonKey: const Key('lyric_stationery_sing_btn'),
-          primaryEnabled: _hasLyrics && !_saving,
+          primaryEnabled: _hasLyrics && !_saving && !_confirmingClose,
           primaryBusy: _saving,
-          onPrimaryPressed: (_hasLyrics && !_saving)
+          onPrimaryPressed: (_hasLyrics && !_saving && !_confirmingClose)
               ? () => _finish(saveAndSing: true)
               : null,
           child: Material(
@@ -491,9 +610,9 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                     widget.liveAudioHint?.trim() ?? '',
                   ),
                 ExcludeFocus(
-                  excluding: _saving,
+                  excluding: _saving || _confirmingClose,
                   child: AbsorbPointer(
-                    absorbing: _saving,
+                    absorbing: _saving || _confirmingClose,
                     child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -502,7 +621,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                         palette: pal,
                         fieldKey: const Key('stationery_title_field'),
                         controller: _titleCtrl,
-                        readOnly: _saving,
+                        readOnly: _saving || _confirmingClose,
                         maxLength: 32,
                         hintText: s.radioStationeryTitleHint,
                       ),
@@ -528,7 +647,7 @@ class _LyricStationeryContentState extends State<_LyricStationeryContent> {
                               block: _blocks[i],
                               headerLabel: '$numStr · $kindLabel',
                               hintText: _hintForKind(s, _blocks[i].kind),
-                              readOnly: _saving,
+                              readOnly: _saving || _confirmingClose,
                               menuOpen: _openMenuIndex == i,
                               onToggleMenu: () {
                                 if (_saving) return;

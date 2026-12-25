@@ -25,6 +25,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     this.isFirstTimeTuning = false,
     this.onSkipTuningPrompt,
     this.pinnedLyricTitle,
+    this.pinnedTakeIndex,
     this.onUnpinLyric,
     this.thermalCooldownBlocked,
     this.onSwitchToCachedStation,
@@ -46,6 +47,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final bool isFirstTimeTuning;
   final VoidCallback? onSkipTuningPrompt;
   final String? pinnedLyricTitle;
+  final int? pinnedTakeIndex;
   final VoidCallback? onUnpinLyric;
   final bool? thermalCooldownBlocked;
   final VoidCallback? onSwitchToCachedStation;
@@ -88,6 +90,12 @@ class InfinityFmWorkspace extends TerminalWorkspace {
         _resolveStationFrequency(controller, controller.previousStationId);
     final resolvedPinnedTitle =
         pinnedLyricTitle ?? _resolvePinnedLyricTitle(controller);
+    final overrideTakeIndex = pinnedTakeIndex;
+    final resolvedPinnedTakeIndex = resolvedPinnedTitle == null
+        ? null
+        : ((overrideTakeIndex != null && overrideTakeIndex > 0)
+              ? overrideTakeIndex
+              : _resolvePinnedTakeIndex(controller));
     final resolvedOnUnpin =
         onUnpinLyric ??
         (resolvedPinnedTitle != null
@@ -95,6 +103,13 @@ class InfinityFmWorkspace extends TerminalWorkspace {
                 controller.unlockLyricToRadio(startImmediately: false),
               )
             : null);
+    final resolvedOnSkipTuning = isFirstTimeTuning
+        ? null
+        : (onSkipTuningPrompt ??
+              _resolveOnSkipTuningPrompt(
+                controller,
+                isFirstTimeTuning: false,
+              ));
     final resolvedThermalBlocked =
         thermalCooldownBlocked ?? viewState.pausedWaitingCooldown;
     final cachedTargetIds =
@@ -120,8 +135,9 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       previousFrequencyMhz: resolvedPrevFreq,
       onWriteSong: onWriteSong,
       isFirstTimeTuning: isFirstTimeTuning,
-      onSkipTuningPrompt: onSkipTuningPrompt,
+      onSkipTuningPrompt: resolvedOnSkipTuning,
       pinnedLyricTitle: resolvedPinnedTitle,
+      pinnedTakeIndex: resolvedPinnedTakeIndex,
       onUnpinLyric: resolvedOnUnpin,
       thermalCooldownBlocked: resolvedThermalBlocked,
       onSwitchToCachedStation: resolvedOnSwitchToCached,
@@ -265,6 +281,37 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       if (clean.isNotEmpty && !clean.startsWith('[')) return clean;
     }
     return null;
+  }
+
+  static int? _resolvePinnedTakeIndex(MusicRadioController controller) {
+    if (controller.playbackMode != MusicPlaybackMode.lockedOneShot) {
+      return null;
+    }
+    final pinned = controller.pinnedLyric;
+    final activeTake = controller.activeTake;
+    if (pinned == null || activeTake == null) return null;
+    if (activeTake.lyricId != pinned.id ||
+        activeTake.lyricRevision != pinned.revision) {
+      return null;
+    }
+    final takes = controller.takesForLyric(
+      pinned.id,
+      revision: pinned.revision,
+    );
+    if (takes.length <= 1) return null;
+    return activeTake.takeIndex;
+  }
+
+  static VoidCallback? _resolveOnSkipTuningPrompt(
+    MusicRadioController controller, {
+    required bool isFirstTimeTuning,
+  }) {
+    if (isFirstTimeTuning) return null;
+    final prevId = controller.previousStationId?.trim() ?? '';
+    if (prevId.isEmpty || prevId == controller.station.id) return null;
+    final exists = controller.stations.any((st) => st.id == prevId);
+    if (!exists) return null;
+    return () => unawaited(controller.returnToPreviousStation());
   }
 
   @override

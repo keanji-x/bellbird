@@ -39,6 +39,7 @@ Future<void> showRadioStationLibrarySheet({
   required VoidCallback onSwitchToInstrumental,
   VoidCallback? onCreateLyric,
   Future<bool> Function(String id)? onDeleteLyric,
+  ValueChanged<LyricDraft>? onEditDraft,
   int initialTab = 0,
   String? initialLyricFilterId,
   AppLanguageController? languageController,
@@ -88,6 +89,12 @@ Future<void> showRadioStationLibrarySheet({
                 onCreateLyric();
               },
         onDeleteLyric: onDeleteLyric,
+        onEditDraft: onEditDraft == null
+            ? null
+            : (d) {
+                Navigator.of(ctx).pop();
+                onEditDraft(d);
+              },
       );
       return languageController == null
           ? sheet
@@ -125,6 +132,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     required this.onSwitchToInstrumental,
     this.onCreateLyric,
     this.onDeleteLyric,
+    this.onEditDraft,
   });
 
   final MorandiPalette palette;
@@ -154,6 +162,7 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final VoidCallback onSwitchToInstrumental;
   final VoidCallback? onCreateLyric;
   final Future<bool> Function(String id)? onDeleteLyric;
+  final ValueChanged<LyricDraft>? onEditDraft;
 
   @override
   State<_RadioArchiveSheetContent> createState() =>
@@ -377,7 +386,14 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             if (isSongs)
               _buildSongs(s, pal, favorites, lyrics, stations, activeFavId, favState)
             else
-              _buildLyrics(s, pal, favorites, lyrics, showInlineSwitch: !hasLyricCreate),
+              _buildLyrics(
+                s,
+                pal,
+                favorites,
+                _effectiveRecentTracks,
+                lyrics,
+                showInlineSwitch: !hasLyricCreate,
+              ),
           ],
         ),
       ),
@@ -425,6 +441,36 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     );
   }
 
+  static List<MusicCachedTrack> _uniqueRecentTracksForLyric(
+    String lyricId,
+    List<MusicFavorite> favorites,
+    List<MusicCachedTrack> recentTracks,
+  ) {
+    // Match EndlessRadioScheduler.buildUnifiedCatalog: favorite-first dedupe
+    // by both storage ID and canonical ID (falling back to presetId+seed+lyricId).
+    final seenIds = <String>{};
+    final seenCanonical = <String>{};
+    for (final fav in favorites) {
+      if (fav.id.isNotEmpty) seenIds.add(fav.id);
+      seenCanonical.add(
+        fav.toCatalogTrack(fallbackIsVocal: false).canonicalId,
+      );
+    }
+    final unique = <MusicCachedTrack>[];
+    for (final track in recentTracks) {
+      if (track.lyricId != lyricId) continue;
+      final canon = track.toCatalogTrack().canonicalId;
+      if ((track.id.isNotEmpty && seenIds.contains(track.id)) ||
+          seenCanonical.contains(canon)) {
+        continue;
+      }
+      if (track.id.isNotEmpty) seenIds.add(track.id);
+      seenCanonical.add(canon);
+      unique.add(track);
+    }
+    return unique;
+  }
+
   Widget _buildSongs(
     AppStrings s,
     MorandiPalette pal,
@@ -441,6 +487,13 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final visible = filter == null
         ? favorites
         : favorites.where((f) => f.lyricId == filter.id).toList(growable: false);
+    final filteredRecent = filter == null
+        ? const <MusicCachedTrack>[]
+        : _uniqueRecentTracksForLyric(
+            filter.id,
+            favorites,
+            _effectiveRecentTracks,
+          );
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -475,7 +528,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ],
             ),
           ),
-        if (visible.isEmpty)
+        if (visible.isEmpty && filteredRecent.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 12),
             child: Column(
@@ -512,6 +565,17 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
         else
           for (final fav in visible)
             _songRow(s, pal, fav, lyrics, stations, activeFavId, favState),
+        if (filter != null && filteredRecent.isNotEmpty) ...[
+          if (visible.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            BraunSectionLabel(
+              palette: pal,
+              label: s.radioRecentCacheEntry(filteredRecent.length),
+            ),
+          ],
+          for (final cached in filteredRecent)
+            _recentTrackRow(s, pal, cached, lyrics, stations),
+        ],
         if (filter == null && _effectiveRecentTracks.isNotEmpty) ...[
           const SizedBox(height: 12),
           KeyedSubtree(
@@ -530,7 +594,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           ),
           if (_recentExpanded)
             for (final cached in _effectiveRecentTracks)
-              _recentTrackRow(s, pal, cached, stations),
+              _recentTrackRow(s, pal, cached, lyrics, stations),
         ],
       ],
     );
@@ -540,9 +604,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     AppStrings s,
     MorandiPalette pal,
     MusicCachedTrack track,
+    List<LyricDraft> lyrics,
     List<FmStation> stations,
   ) {
     final st = _stationFor(track.presetId, stations);
+    final origin = _lyricFor(track.lyricId, lyrics);
     final sanitized = sanitizeFavoriteTitle(track.title);
     final title = sanitized.isNotEmpty
         ? sanitized
@@ -582,10 +648,27 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ),
             ),
           ),
+          if (origin != null)
+            IconButton(
+              key: Key('radio_recent_pin_${track.id}'),
+              tooltip: s.radioPinLyricResingTooltip,
+              padding: EdgeInsets.zero,
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                widget.onSelectLyric(origin);
+              },
+              constraints: const BoxConstraints.tightFor(width: 40, height: 48),
+              icon: PlayerIcon(
+                PlayerSymbol.pin,
+                size: 17,
+                color: pal.iconMuted,
+              ),
+            ),
           if (widget.onPromoteCachedToFavorite != null)
             IconButton(
               key: Key('radio_recent_promote_${track.id}'),
               tooltip: s.radioPromoteFavoriteTooltip,
+              padding: EdgeInsets.zero,
               onPressed: () async {
                 HapticFeedback.heavyImpact();
                 final ok = await widget.onPromoteCachedToFavorite!(track.id);
@@ -593,7 +676,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
                   setState(() => _actionError = s.radioStudioSaveFailed);
                 }
               },
-              constraints: const BoxConstraints.tightFor(width: 44, height: 48),
+              constraints: const BoxConstraints.tightFor(width: 40, height: 48),
               icon: PlayerIcon(
                 PlayerSymbol.heart,
                 size: 18,
@@ -676,15 +759,32 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ),
             ),
           ),
+          if (origin != null)
+            IconButton(
+              key: Key('radio_fav_pin_${fav.id}'),
+              tooltip: s.radioPinLyricResingTooltip,
+              padding: EdgeInsets.zero,
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                widget.onSelectLyric(origin);
+              },
+              constraints: const BoxConstraints.tightFor(width: 40, height: 48),
+              icon: PlayerIcon(
+                PlayerSymbol.pin,
+                size: 17,
+                color: pal.iconMuted,
+              ),
+            ),
           if (widget.onShareFavorite != null)
             IconButton(
               key: Key('radio_fav_share_${fav.id}'),
               tooltip: s.radioSharePosterTooltip,
+              padding: EdgeInsets.zero,
               onPressed: () {
                 HapticFeedback.selectionClick();
                 widget.onShareFavorite!(fav);
               },
-              constraints: const BoxConstraints.tightFor(width: 44, height: 48),
+              constraints: const BoxConstraints.tightFor(width: 40, height: 48),
               icon: PlayerIcon(
                 PlayerSymbol.share,
                 size: 18,
@@ -694,8 +794,9 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           IconButton(
             key: Key('radio_fav_delete_${fav.id}'),
             tooltip: s.radioDeleteFavoriteTooltip,
+            padding: EdgeInsets.zero,
             onPressed: () => _deleteFavorite(fav.id),
-            constraints: const BoxConstraints.tightFor(width: 44, height: 48),
+            constraints: const BoxConstraints.tightFor(width: 40, height: 48),
             icon: PlayerIcon(
               PlayerSymbol.trash,
               size: 18,
@@ -711,6 +812,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     AppStrings s,
     MorandiPalette pal,
     List<MusicFavorite> favorites,
+    List<MusicCachedTrack> recentTracks,
     List<LyricDraft> lyrics, {
     required bool showInlineSwitch,
   }) {
@@ -744,7 +846,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           )
         else
           for (final draft in lyrics)
-            _lyricRow(s, pal, draft, favorites),
+            _lyricRow(s, pal, draft, favorites, recentTracks),
         if (showInlineSwitch) ...[
           const SizedBox(height: 12),
           Center(
@@ -778,11 +880,24 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     MorandiPalette pal,
     LyricDraft draft,
     List<MusicFavorite> favorites,
+    List<MusicCachedTrack> recentTracks,
   ) {
-    final count = favorites.where((f) => f.lyricId == draft.id).length;
-    final sub = draft.previewLine.isNotEmpty
+    final favCount = favorites.where((f) => f.lyricId == draft.id).length;
+    final uniqueRecent = _uniqueRecentTracksForLyric(
+      draft.id,
+      favorites,
+      recentTracks,
+    );
+    final count = favCount + uniqueRecent.length;
+    final isDraft = !draft.isBuiltIn && !draft.inRadioPool;
+    final baseSub = draft.previewLine.isNotEmpty
         ? draft.previewLine
         : (draft.isBuiltIn ? s.radioLyricBuiltinHint : '');
+    final sub = (isDraft && count > 0)
+        ? (baseSub.isNotEmpty
+              ? '${s.radioLyricDraftTag} · $baseSub'
+              : s.radioLyricDraftTag)
+        : baseSub;
 
     return Container(
       decoration: BoxDecoration(
@@ -797,11 +912,24 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
                 palette: pal,
                 title: draft.title,
                 subtitle: sub.isNotEmpty ? sub : null,
+                trailingText: count == 0
+                    ? (isDraft
+                          ? s.radioLyricDraftTag
+                          : (draft.isBuiltIn ? null : s.radioLyricNoSongsYet))
+                    : null,
+                trailingKey: count == 0 && isDraft
+                    ? Key('radio_lyric_draft_${draft.id}')
+                    : null,
+                showChevron: count == 0 && (isDraft || draft.isBuiltIn),
                 showBottomBorder: false,
                 contentPadding: const EdgeInsets.symmetric(vertical: 10),
                 onTap: () {
                   HapticFeedback.selectionClick();
-                  widget.onSelectLyric(draft);
+                  if (isDraft && widget.onEditDraft != null) {
+                    widget.onEditDraft!(draft);
+                  } else {
+                    widget.onSelectLyric(draft);
+                  }
                 },
               ),
             ),
@@ -815,7 +943,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               }),
               borderRadius: BorderRadius.circular(8),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 12),
                 child: Text(
                   '${s.radioLyricSongCount(count)} ›',
                   style: TextStyle(
@@ -826,21 +954,14 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
                   ),
                 ),
               ),
-            )
-          else
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Text(
-                draft.isBuiltIn ? '›' : s.radioLyricNoSongsYet,
-                style: TextStyle(color: pal.iconMuted, fontSize: 12),
-              ),
             ),
           if (!draft.isBuiltIn && widget.onDeleteLyric != null)
             IconButton(
               key: Key('radio_lyric_delete_${draft.id}'),
               tooltip: s.radioDeleteFavoriteTooltip,
+              padding: EdgeInsets.zero,
               onPressed: () => _deleteLyric(draft.id),
-              constraints: const BoxConstraints.tightFor(width: 44, height: 48),
+              constraints: const BoxConstraints.tightFor(width: 40, height: 48),
               icon: PlayerIcon(
                 PlayerSymbol.trash,
                 size: 17,
