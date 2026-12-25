@@ -665,7 +665,6 @@ class EndlessRadioScheduler {
   static const int defaultTransitionOverlapMs = 2000;
   static const int defaultVoiceSwitchPrefillMs = 1500;
   static const int lowRunwayWatermarkMs = 45000;
-  static const int expandInterludeRunwayMs = 120000;
   static const int fullBankRunwayMs = 95000;
   static const int wakeRunwayMs = 55000;
   static const double highRtfThreshold = 1.32;
@@ -904,14 +903,9 @@ class EndlessRadioScheduler {
       );
     }
 
-    // 7. Steady-state: alternate fresh vocal with cached local interlude, and
-    // expand interlude pool only when safe runway & cache headroom are healthy.
-    final expandInterlude =
-        ctx.thermalLevel == 'normal' &&
-        runway.safeRunwayMs >= expandInterludeRunwayMs &&
-        runway.interludeCount < runway.recommendedInterludeTarget &&
-        runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
-
+    // 7. Steady-state: alternate fresh vocal with cached local interlude.
+    // Duty-cycle cooling prioritizes resting NPU once a station already has an
+    // interlude instead of spending extra background NPU runs expanding the pool.
     if (ctx.wantVocal) {
       if (!ctx.forceFreshIntent &&
           ctx.consecutiveFreshCount >= 1 &&
@@ -919,7 +913,7 @@ class EndlessRadioScheduler {
         return RadioRunwayDecision(
           directive: RunwayThermalDirective.normal,
           slot: _pickWeighted(interludeCandidates, ctx, isGapFill: false),
-          shouldBuildInterlude: expandInterlude,
+          shouldBuildInterlude: false,
           shouldSleepNpu: false,
           snapshot: runway,
         );
@@ -927,7 +921,7 @@ class EndlessRadioScheduler {
       return RadioRunwayDecision(
         directive: RunwayThermalDirective.normal,
         slot: const ScheduledRadioSlot.fresh(),
-        shouldBuildInterlude: expandInterlude,
+        shouldBuildInterlude: false,
         shouldSleepNpu: false,
         snapshot: runway,
       );
@@ -941,7 +935,7 @@ class EndlessRadioScheduler {
     return RadioRunwayDecision(
       directive: RunwayThermalDirective.normal,
       slot: slot,
-      shouldBuildInterlude: expandInterlude,
+      shouldBuildInterlude: false,
       // When instrumental H-EARS intentionally picks a local replay turn, rest NPU.
       shouldSleepNpu: slot.source != RadioSlotSource.fresh,
       snapshot: runway,

@@ -310,15 +310,16 @@ class MusicEventApplier {
           unawaited(endless.stageBestReplayIfEligible());
         }
       } else if (snap.isPlaying || (event.npuReleased && snap.isGenerating)) {
-        if (event.npuReleased && event.segmentId.isNotEmpty) {
-          endless.scheduleNextForCurrentTurn(event.segmentId);
-        }
         final isLocalActive =
             snap.playingCachedId != null ||
             replay.activeTrackSource == 'cached' ||
             replay.activeTrackSource == 'favorite';
-        if (isLocalActive || event.npuReleased || continuation.npuReleased) {
-          asyncQueue.ensureProducing();
+        final segId = event.segmentId.isNotEmpty
+            ? event.segmentId
+            : snap.segmentId;
+        if ((isLocalActive || event.npuReleased || continuation.npuReleased) &&
+            segId.isNotEmpty) {
+          endless.scheduleNextForCurrentTurn(segId);
         }
       }
     }
