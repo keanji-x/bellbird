@@ -20,7 +20,7 @@
     <meta name="twitter:description" content="Listen to three English samples from an open-source, offline AI narration engine for Android." />
     <meta name="twitter:image" content="https://keanji-x.github.io/bellbird/social/en.jpg" />
     <meta name="twitter:image:alt" content="Bellbird · Give every book a voice." />
-    <script>location.replace("./index.html?lang=en")</script>
+    <script>const q=new URLSearchParams(location.search);q.set("lang","en");location.replace("./index.html?"+q+location.hash)</script>
   </head>
   <body>
     <a href="./index.html?lang=en">Listen to Bellbird in English</a>
