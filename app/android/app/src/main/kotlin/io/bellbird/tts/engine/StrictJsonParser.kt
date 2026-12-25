@@ -18,6 +18,7 @@ internal class StrictJsonParser(
     private val maxDepth: Int = 16,
     private val overflowIntToDouble: Boolean = false,
     private val countContainerDepthOnly: Boolean = false,
+    private val rejectNegativeZeroInt: Boolean = false,
 ) {
     private var pos = 0
 
@@ -290,6 +291,9 @@ internal class StrictJsonParser(
             if (!d.isFinite()) throw IllegalArgumentException("Non-finite JSON float: $token")
             d
         } else {
+            if (rejectNegativeZeroInt && token == "-0") {
+                throw IllegalArgumentException("Negative zero integer not allowed: $token")
+            }
             token.toLongOrNull() ?: if (overflowIntToDouble) {
                 val d = token.toDoubleOrNull()
                     ?: throw IllegalArgumentException("Invalid JSON integer: $token")

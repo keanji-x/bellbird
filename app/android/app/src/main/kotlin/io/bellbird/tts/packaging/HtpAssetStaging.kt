@@ -13,7 +13,10 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
 internal const val ACCEL_BUNDLE_MANIFEST_NAME = "accel_bundle_manifest.json"
-internal const val MAX_BUNDLE_MANIFEST_BYTES = 256 * 1024
+internal const val MAX_BUNDLE_MANIFEST_BYTES = 64 * 1024
+private val ALLOWED_GRAPH_VARIANTS = setOf("fp16_mixed", "int_only")
+private val ALLOWED_REQUIRES_KEYS = setOf("fp16", "min_vtcm_mb")
+private const val MAX_MIN_VTCM_MB = 64L
 private const val CONTENT_STAMP_PREFIX = "content:"
 private const val LEGACY_HTP_MANIFEST_NAME = ".htp_staged_manifest"
 internal const val ACCEL_STAGED_MANIFEST_NAME = ".accel_staged_manifest"
@@ -161,6 +164,62 @@ private fun extractManifestFileDigests(
     return true
 }
 
+private fun validateBundleRequirements(backend: String, root: Map<String, Any?>): Boolean {
+    var graphVariant: String? = null
+    if (root.containsKey("graph_variant")) {
+        val gv = root["graph_variant"] as? String ?: return false
+        if (gv !in ALLOWED_GRAPH_VARIANTS) return false
+        graphVariant = gv
+    }
+
+    var reqFp16: Boolean? = null
+    var minVtcmMb = 0L
+    if (root.containsKey("requires")) {
+        val req = root["requires"] as? Map<*, *> ?: return false
+        if (req.keys.any { it !is String || it !in ALLOWED_REQUIRES_KEYS }) return false
+        if (req.containsKey("fp16")) {
+            reqFp16 = req["fp16"] as? Boolean ?: return false
+        }
+        if (req.containsKey("min_vtcm_mb")) {
+            val v = req["min_vtcm_mb"] as? Long ?: return false
+            if (v !in 0L..MAX_MIN_VTCM_MB) return false
+            minVtcmMb = v
+        }
+    }
+
+    var coFp16: Boolean? = null
+    var hasQnnCompileOpts = false
+    if (root.containsKey("compile_options")) {
+        val co = root["compile_options"] as? Map<*, *> ?: return false
+        hasQnnCompileOpts = co.containsKey("htp_arch") || co.containsKey("fp16_precision")
+        if (co.containsKey("fp16_precision")) {
+            coFp16 = co["fp16_precision"] as? Boolean ?: return false
+        }
+    }
+
+    val targetTag = root["target_tag"] as? String
+    if (backend != "qnn") {
+        if (minVtcmMb > 0L ||
+            hasQnnCompileOpts ||
+            graphVariant != null ||
+            (targetTag != null && targetTag.startsWith("qnn:"))
+        ) {
+            return false
+        }
+    }
+
+    if (graphVariant == "int_only" && reqFp16 == true) return false
+    if (graphVariant == "fp16_mixed" && reqFp16 == false) return false
+    if (coFp16 == false && (
+            reqFp16 == true ||
+                graphVariant == "fp16_mixed" ||
+                (backend == "qnn" && reqFp16 != false && graphVariant != "int_only")
+            )
+    ) return false
+    if (coFp16 == true && (reqFp16 == false || graphVariant == "int_only")) return false
+    return true
+}
+
 private fun parseAndValidateBundleManifestFiles(
     backend: String,
     rawBytes: ByteArray,
@@ -178,7 +237,7 @@ private fun parseAndValidateBundleManifestFiles(
         return null
     }
     val root = try {
-        StrictJsonParser(text).parseRootObject()
+        StrictJsonParser(text, rejectNegativeZeroInt = true).parseRootObject()
     } catch (_: Exception) {
         return null
     }
@@ -192,6 +251,9 @@ private fun parseAndValidateBundleManifestFiles(
         if (declaredBackend != backend) {
             return null
         }
+    }
+    if (!validateBundleRequirements(backend, root)) {
+        return null
     }
     val declared = linkedMapOf<String, String>()
     if (root.containsKey("subgraphs")) {
@@ -262,7 +324,7 @@ private fun parseExactBundleManifestDigests(
  * 1. `LEGACY_NO_MANIFEST`: `accel_bundle_manifest.json` is absent from that backend's asset list.
  *    The overall stamp falls back to [fallbackStamp], while all other `VALID_MANIFEST` backends
  *    RETAIN their full per-file SHA-256 verification maps.
- * 2. `VALID_MANIFEST`: manifest is present, readable (`<= 256 KiB`), valid UTF-8/JSON, matches
+ * 2. `VALID_MANIFEST`: manifest is present, readable (`<= 64 KiB`), valid UTF-8/JSON, matches
  *    optional `backend_id`, and achieves exact two-way coverage (`declared.keys == nonManifestFiles`)
  *    with valid 64-char hex SHA-256 digests.
  * 3. `INVALID_MANIFEST`: manifest is present in that backend's asset list BUT unreadable, malformed,

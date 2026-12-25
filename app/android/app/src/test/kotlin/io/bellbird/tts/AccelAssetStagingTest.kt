@@ -700,7 +700,7 @@ class AccelAssetStagingTest {
         // 2. Malformed JSON
         assertInvalidManifest("malformed JSON", assets, { "{not json".toByteArray() })
 
-        // 3. Oversized manifest (> 256 KiB)
+        // 3. Oversized manifest (> 64 KiB)
         val oversized = ByteArray(MAX_BUNDLE_MANIFEST_BYTES + 1) { ' '.code.toByte() }
         assertInvalidManifest("oversized manifest", assets, { oversized })
 
@@ -1095,5 +1095,74 @@ class AccelAssetStagingTest {
         } finally {
             cache.deleteRecursively()
         }
+    }
+
+    @Test
+    fun bundleManifest64KiBBoundaryAndCapabilityContractParity() {
+        assertEquals(65536, MAX_BUNDLE_MANIFEST_BYTES)
+        val gSha = sha256("PAYLOAD".toByteArray())
+        val qnnAssets = mapOf("qnn" to listOf("g.onnx", ACCEL_BUNDLE_MANIFEST_NAME))
+        val ltAssets = mapOf("litert" to listOf("m.tflite", ACCEL_BUNDLE_MANIFEST_NAME))
+
+        // 1. Exact 65536 bytes accepted, 65537 rejected.
+        val base = "{\"schema_version\":1,\"backend_id\":\"qnn\",\"files\":{\"g.onnx\":\"$gSha\"}}"
+        val exact = base.toByteArray(Charsets.UTF_8) + ByteArray(65536 - base.length) { ' '.code.toByte() }
+        assertEquals(65536, exact.size)
+        assertFalse(resolveAccelContentStampAndDigests(qnnAssets, { exact }, "1:1").hasInvalidManifest)
+        val over = exact + ByteArray(1) { ' '.code.toByte() }
+        assertEquals(65537, over.size)
+        assertTrue(resolveAccelContentStampAndDigests(qnnAssets, { over }, "1:1").hasInvalidManifest)
+
+        // 2. Valid legacy & explicit capability contracts.
+        val validCases = listOf(
+            qnnAssets to "{\"schema_version\":1,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v73\",\"compile_options\":{\"htp_arch\":\"v73\",\"fp16_precision\":true},\"files\":{\"g.onnx\":\"$gSha\"}}",
+            ltAssets to "{\"schema_version\":1,\"backend_id\":\"litert\",\"target_tag\":\"litert:npu\",\"files\":{\"m.tflite\":\"$gSha\"}}",
+            qnnAssets to "{\"schema_version\":1,\"backend_id\":\"qnn\",\"graph_variant\":\"int_only\",\"requires\":{\"fp16\":false,\"min_vtcm_mb\":4},\"compile_options\":{\"htp_arch\":\"v73\",\"fp16_precision\":false},\"files\":{\"g.onnx\":\"$gSha\"}}",
+            qnnAssets to "{\"schema_version\":1,\"backend_id\":\"qnn\",\"requires\":{\"fp16\":false},\"compile_options\":{\"htp_arch\":\"v73\",\"fp16_precision\":false},\"files\":{\"g.onnx\":\"$gSha\"}}",
+            qnnAssets to "{\"schema_version\":1,\"backend_id\":\"qnn\",\"graph_variant\":\"fp16_mixed\",\"requires\":{\"fp16\":true,\"min_vtcm_mb\":12},\"files\":{\"g.onnx\":\"$gSha\"}}",
+        )
+        for ((assets, json) in validCases) {
+            val plan = resolveAccelContentStampAndDigests(assets, { json.toByteArray(Charsets.UTF_8) }, "1:1")
+            assertFalse("expected valid for $json", plan.hasInvalidManifest)
+        }
+
+        // 3. Invalid types, unknown keys, out-of-range VTCM, nulls, and contradictions rejected.
+        val invalidCases = listOf(
+            qnnAssets to "\"graph_variant\":\"bf16\"",
+            qnnAssets to "\"graph_variant\":null",
+            qnnAssets to "\"requires\":null",
+            qnnAssets to "\"requires\":[]",
+            qnnAssets to "\"requires\":{\"unknown\":true}",
+            qnnAssets to "\"requires\":{\"fp16\":1}",
+            qnnAssets to "\"requires\":{\"fp16\":null}",
+            qnnAssets to "\"requires\":{\"min_vtcm_mb\":true}",
+            qnnAssets to "\"requires\":{\"min_vtcm_mb\":-1}",
+            qnnAssets to "\"requires\":{\"min_vtcm_mb\":-0}",
+            qnnAssets to "\"requires\":{\"min_vtcm_mb\":65}",
+            qnnAssets to "\"requires\":{\"min_vtcm_mb\":4.0}",
+            qnnAssets to "\"compile_options\":{\"fp16_precision\":\"true\"}",
+            qnnAssets to "\"graph_variant\":\"int_only\",\"requires\":{\"fp16\":true}",
+            qnnAssets to "\"graph_variant\":\"fp16_mixed\",\"requires\":{\"fp16\":false}",
+            qnnAssets to "\"compile_options\":{\"fp16_precision\":false},\"requires\":{\"fp16\":true}",
+            qnnAssets to "\"compile_options\":{\"fp16_precision\":false},\"graph_variant\":\"fp16_mixed\"",
+            qnnAssets to "\"compile_options\":{\"htp_arch\":\"v73\",\"fp16_precision\":false}",
+            qnnAssets to "\"compile_options\":{\"fp16_precision\":true},\"requires\":{\"fp16\":false}",
+            qnnAssets to "\"compile_options\":{\"fp16_precision\":true},\"graph_variant\":\"int_only\"",
+            ltAssets to "\"requires\":{\"min_vtcm_mb\":4}",
+            ltAssets to "\"compile_options\":{\"htp_arch\":\"v73\"}",
+            ltAssets to "\"graph_variant\":\"int_only\"",
+            ltAssets to "\"target_tag\":\"qnn:v73\"",
+        )
+        for ((assets, extra) in invalidCases) {
+            val isQnn = assets.containsKey("qnn")
+            val backend = if (isQnn) "qnn" else "litert"
+            val fname = if (isQnn) "g.onnx" else "m.tflite"
+            val raw = "{\"schema_version\":1,\"backend_id\":\"$backend\",$extra,\"files\":{\"$fname\":\"$gSha\"}}".toByteArray(Charsets.UTF_8)
+            val plan = resolveAccelContentStampAndDigests(assets, { raw }, "1:1")
+            assertTrue("expected invalid for $backend {$extra}", plan.hasInvalidManifest)
+        }
+        // P2-3: explicit backend_id: null rejected.
+        val nullBackend = "{\"schema_version\":1,\"backend_id\":null,\"files\":{\"g.onnx\":\"$gSha\"}}".toByteArray(Charsets.UTF_8)
+        assertTrue(resolveAccelContentStampAndDigests(qnnAssets, { nullBackend }, "1:1").hasInvalidManifest)
     }
 }

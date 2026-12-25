@@ -661,7 +661,7 @@ inline bool verify_litert_bundle_manifest(
     const std::string manifest_path =
         voice_qnn::join_path_simple(bundle_dir, "accel_bundle_manifest.json");
     std::string raw;
-    if (!voice_qnn::read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, err_out)) {
+    if (!voice_qnn::read_regular_file_bounded(manifest_path, voice_qnn::kMaxBundleManifestBytes, &raw, err_out)) {
         if (err_out && err_out->empty()) {
             *err_out = "missing accel_bundle_manifest.json in " + bundle_dir;
         }

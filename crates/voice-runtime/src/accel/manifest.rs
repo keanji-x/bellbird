@@ -15,8 +15,50 @@ const ACCEL_BACKEND_MANIFEST_FILENAME: &str = ".accel_backend_manifest";
 const ACCEL_INCOMPLETE_STAMP: &str = "INCOMPLETE";
 
 /// Maximum size (64 KiB) accepted when reading `accel_bundle_manifest.json` from `backend_cache_dir`.
-const MAX_BUNDLE_MANIFEST_BYTES: u64 = 64 * 1024;
+pub const MAX_BUNDLE_MANIFEST_BYTES: u64 = 64 * 1024;
 const ACCEL_BUNDLE_MANIFEST_FILENAME: &str = "accel_bundle_manifest.json";
+const MAX_MIN_VTCM_MB: u64 = 64;
+
+/// Optional graph quantization / precision variant declared in `accel_bundle_manifest.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphVariant {
+    Fp16Mixed,
+    IntOnly,
+}
+
+/// Hardware capability requirements declared by (or implicitly derived for) a bundle manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BundleRequirements {
+    pub requires_fp16: bool,
+    pub min_vtcm_mb: u8,
+}
+
+impl BundleRequirements {
+    /// Fail-closed check against HAL-reported effective SoC capabilities.
+    pub fn check_device(&self, npu: &voice_hal::NpuCapability) -> Result<(), &'static str> {
+        let caps = npu.hexagon_capabilities();
+        if self.requires_fp16 {
+            let fp16 = caps
+                .map(|c| c.native_fp16)
+                .unwrap_or(voice_hal::CapabilitySupport::Unknown);
+            match fp16 {
+                voice_hal::CapabilitySupport::Supported => {}
+                voice_hal::CapabilitySupport::Unsupported => return Err("fp16_unsupported"),
+                voice_hal::CapabilitySupport::Unknown => return Err("fp16_unknown"),
+            }
+        }
+        if self.min_vtcm_mb > 0 {
+            let vtcm_mb = caps.map(|c| c.physical_vtcm_mb).unwrap_or(0);
+            if vtcm_mb == 0 {
+                return Err("vtcm_unknown");
+            }
+            if vtcm_mb < self.min_vtcm_mb {
+                return Err("vtcm_insufficient");
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Bounds enforced when parsing optional `compile_options.lm_max_seq` from a bundle manifest.
 pub const MIN_MANIFEST_LM_MAX_SEQ: usize = 64;
@@ -48,6 +90,105 @@ impl BundleManifestStatus {
 pub struct BundleManifestMeta {
     pub subgraphs: Vec<String>,
     pub lm_max_seq: Option<usize>,
+    pub graph_variant: Option<GraphVariant>,
+    pub requirements: BundleRequirements,
+}
+
+fn parse_bundle_requirements(
+    root: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(Option<GraphVariant>, BundleRequirements)> {
+    let graph_variant = match root.get("graph_variant") {
+        None => None,
+        Some(v) => match v.as_str()? {
+            "fp16_mixed" => Some(GraphVariant::Fp16Mixed),
+            "int_only" => Some(GraphVariant::IntOnly),
+            _ => return None,
+        },
+    };
+
+    let mut req_fp16: Option<bool> = None;
+    let mut min_vtcm_mb: u8 = 0;
+    if let Some(req_val) = root.get("requires") {
+        let req = req_val.as_object()?;
+        for (k, v) in req {
+            match k.as_str() {
+                "fp16" => req_fp16 = Some(v.as_bool()?),
+                "min_vtcm_mb" => {
+                    let n = v.as_u64()?;
+                    if n > MAX_MIN_VTCM_MB {
+                        return None;
+                    }
+                    min_vtcm_mb = n as u8;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let mut co_fp16: Option<bool> = None;
+    let mut has_qnn_compile_opts = false;
+    if let Some(co_val) = root.get("compile_options") {
+        let co = co_val.as_object()?;
+        has_qnn_compile_opts = co.contains_key("htp_arch") || co.contains_key("fp16_precision");
+        if let Some(v) = co.get("fp16_precision") {
+            co_fp16 = Some(v.as_bool()?);
+        }
+    }
+
+    let backend_id = match root.get("backend_id") {
+        None => None,
+        Some(v) => Some(v.as_str()?),
+    };
+    let target_tag = root.get("target_tag").and_then(|v| v.as_str());
+    let is_non_qnn = match backend_id {
+        Some(b) => b != "qnn",
+        None => target_tag.is_some_and(|t| !t.starts_with("qnn:")),
+    };
+    if is_non_qnn
+        && (min_vtcm_mb > 0
+            || has_qnn_compile_opts
+            || graph_variant.is_some()
+            || target_tag.is_some_and(|t| t.starts_with("qnn:")))
+    {
+        return None;
+    }
+
+    if graph_variant == Some(GraphVariant::IntOnly) && req_fp16 == Some(true) {
+        return None;
+    }
+    if graph_variant == Some(GraphVariant::Fp16Mixed) && req_fp16 == Some(false) {
+        return None;
+    }
+    if co_fp16 == Some(true)
+        && (req_fp16 == Some(false) || graph_variant == Some(GraphVariant::IntOnly))
+    {
+        return None;
+    }
+
+    let is_qnn = !is_non_qnn
+        && (backend_id == Some("qnn")
+            || target_tag.is_some_and(|t| t.starts_with("qnn:"))
+            || has_qnn_compile_opts);
+    if co_fp16 == Some(false)
+        && (req_fp16 == Some(true)
+            || graph_variant == Some(GraphVariant::Fp16Mixed)
+            || (is_qnn && req_fp16 != Some(false) && graph_variant != Some(GraphVariant::IntOnly)))
+    {
+        return None;
+    }
+    let requires_fp16 = match req_fp16 {
+        Some(explicit) => explicit,
+        None if is_qnn => graph_variant != Some(GraphVariant::IntOnly),
+        None => false,
+    };
+
+    Some((
+        graph_variant,
+        BundleRequirements {
+            requires_fp16,
+            min_vtcm_mb,
+        },
+    ))
 }
 
 fn is_safe_staged_asset_name(name: &str) -> bool {
@@ -237,6 +378,50 @@ pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize
         .and_then(|m| m.lm_max_seq)
 }
 
+fn parse_json_no_duplicate_keys(buf: &[u8]) -> Option<serde_json::Value> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    struct UniqueVal;
+    impl<'de> DeserializeSeed<'de> for UniqueVal {
+        type Value = serde_json::Value;
+        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = serde_json::Value;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON value without duplicate object keys")
+                }
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> { Ok(v.into()) }
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> { Ok(v.into()) }
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> { Ok(v.into()) }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                    serde_json::Number::from_f64(v).map(Into::into).ok_or_else(|| E::custom("non-finite"))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> { Ok(v.into()) }
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> { Ok(v.into()) }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(serde_json::Value::Null) }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(v) = seq.next_element_seed(UniqueVal)? { out.push(v); }
+                    Ok(serde_json::Value::Array(out))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = serde_json::Map::new();
+                    while let Some(k) = map.next_key::<String>()? {
+                        if out.contains_key(&k) { return Err(serde::de::Error::custom("duplicate key")); }
+                        out.insert(k, map.next_value_seed(UniqueVal)?);
+                    }
+                    Ok(serde_json::Value::Object(out))
+                }
+            }
+            de.deserialize_any(V)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(buf);
+    let val = UniqueVal.deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(val)
+}
+
 /// Read `accel_bundle_manifest.json` and populate the observation [`Catalog`] SDK metadata
 /// for caller-supplied `op_bindings` (skipped when empty), explicitly distinguishing an absent
 /// manifest from an invalid/unsafe one.
@@ -270,13 +455,16 @@ pub fn read_bundle_manifest_catalog(
     if buf.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
         return BundleManifestStatus::Invalid;
     }
-    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+    let Some(parsed) = parse_json_no_duplicate_keys(&buf) else {
         return BundleManifestStatus::Invalid;
     };
     if !op_bindings.is_empty() {
         catalog.manifest(&parsed, op_bindings);
     }
     let Some(root) = parsed.as_object() else {
+        return BundleManifestStatus::Invalid;
+    };
+    let Some((graph_variant, requirements)) = parse_bundle_requirements(root) else {
         return BundleManifestStatus::Invalid;
     };
     let lm_max_seq = root
@@ -323,6 +511,8 @@ pub fn read_bundle_manifest_catalog(
     BundleManifestStatus::Valid(BundleManifestMeta {
         subgraphs: declared,
         lm_max_seq,
+        graph_variant,
+        requirements,
     })
 }
 
@@ -530,5 +720,171 @@ mod tests {
         assert!(!bundle_has_graph_file(&gen_dir, "../model.stage.b1"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn npu_from_registry_entry(model: &str, soc_id: Option<&str>) -> voice_hal::NpuCapability {
+        let res = voice_hal::soc_registry::resolve_soc_identity(&voice_hal::soc_registry::SocSignals {
+            soc_manufacturer: Some("Qualcomm"),
+            soc_model: Some(model),
+            soc_id,
+            ..Default::default()
+        });
+        let voice_hal::soc_registry::SocIdentityResolution::Matched(entry) = res else {
+            panic!("expected Matched entry for {model}, got {res:?}");
+        };
+        voice_hal::NpuCapability {
+            vendor: voice_hal::NpuVendor::QualcommHexagon {
+                arch: entry.hexagon_arch,
+            },
+            fast_rpc_accessible: true,
+            auth_policy: voice_hal::AccelAuthPolicy::Authoritative {
+                soc_id: entry.id,
+                backend_id: entry.backend,
+                target_tag: entry.target_tag,
+                hexagon_arch: entry.hexagon_arch,
+                native_w4a16: true,
+                native_fp16: entry.native_fp16,
+                physical_vtcm_mb: entry.physical_vtcm_mb,
+            },
+        }
+    }
+
+    fn parse_meta(dir: &Path, json: &str) -> BundleManifestStatus {
+        std::fs::write(dir.join(ACCEL_BUNDLE_MANIFEST_FILENAME), json).unwrap();
+        read_bundle_manifest_catalog(dir, &mut Catalog::default(), &[])
+    }
+
+    #[test]
+    fn bundle_manifest_exact_64kib_size_boundary() {
+        let dir = temp_dir("cap_64k");
+        let base = r#"{"schema_version":1,"backend_id":"qnn","subgraphs":{"sg.a":{}}}"#;
+        let pad_len = MAX_BUNDLE_MANIFEST_BYTES as usize - base.len();
+        let exact = format!("{base}{}", " ".repeat(pad_len));
+        assert_eq!(exact.len(), 65536);
+        assert!(matches!(parse_meta(&dir, &exact), BundleManifestStatus::Valid(_)));
+
+        let over = format!("{exact} ");
+        assert_eq!(over.len(), 65537);
+        assert_eq!(parse_meta(&dir, &over), BundleManifestStatus::Invalid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_replay_and_capability_requirements_matrix() {
+        let dir = temp_dir("caps_matrix");
+        let sm8550 = npu_from_registry_entry("SM8550", Some("519"));
+        let sm7675 = npu_from_registry_entry("SM7675", Some("632"));
+        let sm8635 = npu_from_registry_entry("SM8635", None);
+        let sm8735 = npu_from_registry_entry("SM8735", None);
+        let sm8950 = npu_from_registry_entry("SM8950", Some("735"));
+        let sm8975 = npu_from_registry_entry("SM8975", Some("707"));
+        let unknown_v73 = voice_hal::NpuCapability::qualcomm(73, true);
+
+        // Historical model-v4 (qnn:v73, qnn:v79) & ming-v2 (qnn:v73, litert:npu) replay.
+        for (tag, json) in [
+            ("model_v4_v73", r#"{"schema_version":1,"runtime_abi":3,"backend_id":"qnn","target_tag":"qnn:v73","compile_options":{"htp_arch":"v73","fp16_precision":true},"subgraphs":{"voxcpm2.locdit.b1":{"files":{}}}}"#),
+            ("model_v4_v79", r#"{"schema_version":1,"runtime_abi":3,"backend_id":"qnn","target_tag":"qnn:v79","compile_options":{"htp_arch":"v79","fp16_precision":true},"subgraphs":{"voxcpm2.locdit.b1":{"files":{}}}}"#),
+            ("ming_v2_v73", r#"{"schema_version":1,"runtime_abi":3,"backend_id":"qnn","target_tag":"qnn:v73","subgraphs":{"ming.dit":{"files":{}}}}"#),
+        ] {
+            let meta = parse_meta(&dir, json).into_meta().expect(tag);
+            assert_eq!(meta.graph_variant, None, "{tag}");
+            assert_eq!(meta.requirements, BundleRequirements { requires_fp16: true, min_vtcm_mb: 0 }, "{tag}");
+            assert_eq!(meta.requirements.check_device(&sm8550), Ok(()), "{tag}");
+            assert_eq!(meta.requirements.check_device(&sm7675), Err("fp16_unsupported"), "{tag}");
+            assert_eq!(meta.requirements.check_device(&sm8635), Err("fp16_unsupported"), "{tag}");
+            assert_eq!(meta.requirements.check_device(&sm8735), Err("fp16_unsupported"), "{tag}");
+            assert_eq!(meta.requirements.check_device(&unknown_v73), Err("fp16_unknown"), "{tag}");
+        }
+
+        // Legacy ming-v2 litert:npu omits requires -> does not force FP16.
+        let litert_meta = parse_meta(
+            &dir,
+            r#"{"schema_version":1,"runtime_abi":3,"backend_id":"litert","target_tag":"litert:npu","subgraphs":{"ming.dit":{"files":{}}}}"#,
+        )
+        .into_meta()
+        .expect("litert legacy");
+        assert_eq!(litert_meta.requirements, BundleRequirements { requires_fp16: false, min_vtcm_mb: 0 });
+        assert_eq!(litert_meta.requirements.check_device(&unknown_v73), Ok(()));
+
+        // int_only (fp16=false, min_vtcm_mb=4) accepts SM7675 (4 MB), rejects SM8635 (0/unknown).
+        let int_meta = parse_meta(
+            &dir,
+            r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v73","graph_variant":"int_only","requires":{"fp16":false,"min_vtcm_mb":4},"compile_options":{"htp_arch":"v73","fp16_precision":false},"subgraphs":{"sg.a":{}}}"#,
+        )
+        .into_meta()
+        .expect("int_only valid");
+        assert_eq!(int_meta.graph_variant, Some(GraphVariant::IntOnly));
+        assert_eq!(int_meta.requirements.check_device(&sm7675), Ok(()));
+        assert_eq!(int_meta.requirements.check_device(&sm8635), Err("vtcm_unknown"));
+
+        // Implicit fp16=false only from explicit graph_variant=int_only (never co.fp16_precision=false alone).
+        let implicit_int = parse_meta(
+            &dir,
+            r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v73","graph_variant":"int_only","subgraphs":{"sg.a":{}}}"#,
+        )
+        .into_meta()
+        .expect("implicit int_only");
+        assert!(!implicit_int.requirements.requires_fp16);
+        let explicit_req_false = parse_meta(
+            &dir,
+            r#"{"schema_version":1,"backend_id":"qnn","requires":{"fp16":false},"compile_options":{"htp_arch":"v73","fp16_precision":false},"subgraphs":{"sg.a":{}}}"#,
+        )
+        .into_meta()
+        .expect("explicit req false with co false");
+        assert!(!explicit_req_false.requirements.requires_fp16);
+
+        // min_vtcm_mb=12 rejects SM8950 (8 MB), accepts SM8975 (12 MB).
+        let vtcm12 = parse_meta(
+            &dir,
+            r#"{"schema_version":1,"backend_id":"qnn","target_tag":"qnn:v85","graph_variant":"fp16_mixed","requires":{"fp16":true,"min_vtcm_mb":12},"subgraphs":{"sg.a":{}}}"#,
+        )
+        .into_meta()
+        .expect("vtcm 12 valid");
+        assert_eq!(vtcm12.graph_variant, Some(GraphVariant::Fp16Mixed));
+        assert_eq!(vtcm12.requirements.check_device(&sm8950), Err("vtcm_insufficient"));
+        assert_eq!(vtcm12.requirements.check_device(&sm8975), Ok(()));
+
+        // Invalid types, unknown keys, out-of-range VTCM, nulls, and contradictions fail closed.
+        for bad in [
+            r#"{"backend_id":"qnn","graph_variant":"bf16","subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","graph_variant":null,"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":null,"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":[],"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"unknown":true},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"fp16":1},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"fp16":null},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"min_vtcm_mb":true},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"min_vtcm_mb":65},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"min_vtcm_mb":-1},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"min_vtcm_mb":4.0},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","compile_options":{"fp16_precision":"true"},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","graph_variant":"int_only","requires":{"fp16":true},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","graph_variant":"fp16_mixed","requires":{"fp16":false},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","compile_options":{"fp16_precision":false},"requires":{"fp16":true},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","compile_options":{"fp16_precision":false},"graph_variant":"fp16_mixed","subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","compile_options":{"fp16_precision":true},"requires":{"fp16":false},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","compile_options":{"fp16_precision":true},"graph_variant":"int_only","subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"litert","requires":{"min_vtcm_mb":4},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"litert","compile_options":{"htp_arch":"v73"},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"litert","graph_variant":"int_only","subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"litert","target_tag":"qnn:v73","subgraphs":{"sg":{}}}"#,
+            // P1-1: co.fp16_precision=false without explicit int_only or requires.fp16=false.
+            r#"{"backend_id":"qnn","compile_options":{"htp_arch":"v73","fp16_precision":false},"subgraphs":{"sg":{}}}"#,
+            // P1-2: duplicate keys at top level and nested inside requires (including \u escape).
+            r#"{"backend_id":"qnn","backend_id":"qnn","subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"fp16":true,"fp16":false},"subgraphs":{"sg":{}}}"#,
+            r#"{"backend_id":"qnn","requires":{"fp16":true,"\u0066p16":false},"subgraphs":{"sg":{}}}"#,
+            // P2-3: null backend_id and omitted backend_id with non-qnn target_tag carrying QNN fields.
+            r#"{"backend_id":null,"subgraphs":{"sg":{}}}"#,
+            r#"{"target_tag":"litert:npu","requires":{"min_vtcm_mb":4},"subgraphs":{"sg":{}}}"#,
+            r#"{"target_tag":"litert:npu","graph_variant":"int_only","subgraphs":{"sg":{}}}"#,
+            r#"{"target_tag":"litert:npu","compile_options":{"htp_arch":"v73"},"subgraphs":{"sg":{}}}"#,
+            // P2-4: negative zero literal rejected.
+            r#"{"requires":{"min_vtcm_mb":-0}}"#,
+            r#"{"backend_id":"qnn","requires":{"min_vtcm_mb":-0},"subgraphs":{"sg":{}}}"#,
+        ] {
+            assert_eq!(parse_meta(&dir, bad), BundleManifestStatus::Invalid, "expected Invalid for {bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

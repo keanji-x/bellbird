@@ -2964,6 +2964,33 @@ int main() {
         assert(voice_qnn::arch_enables_b4_sibling(85u, nullptr));
     }
 
+    // kMaxBundleManifestBytes (64 KiB) exact boundary check for both manifest readers
+    {
+        static_assert(voice_qnn::kMaxBundleManifestBytes == 65536u, "bundle manifest cap must be 64 KiB");
+        const std::string cdir = tmp + "/cap_64k";
+        assert(::mkdir(cdir.c_str(), 0755) == 0);
+        const std::string csg = "cap.sg", cctx = csg + ".ctx.onnx";
+        write_file(cdir + "/" + cctx, make_epctx_onnx(1, "embedded", 10, "v2.48.40.260702151143"));
+        const std::string csha = voice_qnn::sha256_file_hex(cdir + "/" + cctx);
+        const std::string base =
+            "{\"schema_version\":1,\"runtime_abi\":3,\"backend_id\":\"qnn\",\"target_tag\":\"qnn:v79\","
+            "\"model_fp\":\"" + fp_hex + "\"," + copts_ok + ","
+            "\"subgraphs\":{\"" + csg + "\":{\"files\":{\"" + cctx + "\":\"" + csha + "\"}}}}";
+        assert(base.size() < voice_qnn::kMaxBundleManifestBytes);
+        const std::string exact64k = base + std::string(voice_qnn::kMaxBundleManifestBytes - base.size(), ' ');
+        assert(exact64k.size() == 65536u);
+        write_file(cdir + "/accel_bundle_manifest.json", exact64k);
+        std::string cerr;
+        assert(voice_qnn::manifest_declares_subgraph(cdir, csg) == 1);
+        assert(voice_qnn::verify_precompiled_bundle_manifest(cdir, fp, "qnn", "qnn:v79", csg, cctx, "", &cerr));
+
+        const std::string over64k = exact64k + " ";
+        assert(over64k.size() == 65537u);
+        write_file(cdir + "/accel_bundle_manifest.json", over64k);
+        assert(voice_qnn::manifest_declares_subgraph(cdir, csg) == -1);
+        assert(!voice_qnn::verify_precompiled_bundle_manifest(cdir, fp, "qnn", "qnn:v79", csg, cctx, "", &cerr));
+    }
+
     // Cleanup temp files
     std::error_code rm_ec;
     std::filesystem::remove_all(tmp, rm_ec);

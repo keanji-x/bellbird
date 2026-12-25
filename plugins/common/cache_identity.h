@@ -1248,12 +1248,15 @@ inline bool extract_onnx_external_refs(
     return true;
 }
 
+// Maximum size (64 KiB) accepted when reading `accel_bundle_manifest.json` (shared across Rust/Python/Kotlin/C++).
+inline constexpr size_t kMaxBundleManifestBytes = 64u * 1024u;
+
 // Query whether a valid `accel_bundle_manifest.json` in `bundle_dir` declares `subgraph_id`.
 // Returns 1 if declared, 0 if manifest is valid JSON/object and omits `subgraph_id`, -1 if missing/corrupt.
 inline int manifest_declares_subgraph(const std::string& bundle_dir, const std::string& subgraph_id) {
     const std::string manifest_path = join_path_simple(bundle_dir, "accel_bundle_manifest.json");
     std::string raw;
-    if (!read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, nullptr)) {
+    if (!read_regular_file_bounded(manifest_path, kMaxBundleManifestBytes, &raw, nullptr)) {
         return -1;
     }
     MiniJson root;
@@ -1289,7 +1292,7 @@ inline bool verify_precompiled_bundle_manifest(
     }
     const std::string manifest_path = join_path_simple(bundle_dir, "accel_bundle_manifest.json");
     std::string raw;
-    if (!read_regular_file_bounded(manifest_path, 1024u * 1024u, &raw, err_out)) {
+    if (!read_regular_file_bounded(manifest_path, kMaxBundleManifestBytes, &raw, err_out)) {
         if (err_out && err_out->empty()) {
             *err_out = "missing precompiled graph identity manifest: " + manifest_path;
         }
