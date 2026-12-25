@@ -624,27 +624,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<bool> musicPrebufferNext({
-    required String requestJson,
-    required String segmentId,
-    required String presetId,
-    required int seed,
-    String? lyricId,
-    int? lyricRevision,
-  }) async {
-    musicPrebufferCalls.add((
-      requestJson: requestJson,
-      segmentId: segmentId,
-      presetId: presetId,
-      seed: seed,
-    ));
-    musicPrebufferLyricIds.add(lyricId);
-    final gate = musicPrebufferGate;
-    if (gate != null) return gate.future;
-    return musicPrebufferResult;
-  }
-
-  @override
   Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
   musicRenderToCache({
     required String requestJson,

@@ -311,7 +311,7 @@ void main() {
           bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
           seed: 42, mode: MusicPlaybackMode.radio, rollingRequested: true, capabilities: _aceV7,
         );
-        expect((inst.isVocal, inst.compiledLyrics, inst.durationSecs, inst.allowRolling), (false, '', 58.24, true));
+        expect((inst.isVocal, inst.compiledLyrics, inst.durationSecs, inst.allowRolling), (false, '', 58.24, false));
         expect(inst.compiledCaption, endsWith(', instrumental'));
 
         final coldIntro = MusicPromptCompiler.compile(
@@ -345,7 +345,7 @@ void main() {
         expect(vocal.compiledCaption, contains('expressive lead vocal'));
         expect(vocal.compiledCaption.toLowerCase(), isNot(endsWith('instrumental')));
         expect(vocal.lyricsSnapshot, vocal.compiledLyrics);
-        final req = jsonDecode(vocal.toRequestJson(rollingSessionId: 'roll_9', continueRolling: true)) as Map<String, dynamic>;
+        final req = jsonDecode(vocal.toRequestJson()) as Map<String, dynamic>;
         expect(req['continue_rolling'], isFalse);
       }
     });

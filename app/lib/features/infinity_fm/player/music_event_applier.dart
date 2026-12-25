@@ -14,7 +14,6 @@ import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
 import 'music_radio_policy.dart';
 import 'music_resume_ack_gate.dart';
-import 'music_rolling_state.dart';
 import 'music_session_history_state.dart';
 import 'music_session_reattach_tracker.dart';
 import 'music_skip_coordinator.dart';
@@ -34,7 +33,7 @@ class MusicEventApplier {
     required this.history,
     required this.reattach,
     required this.snap,
-    required this.rolling,
+    required this.seeds,
     required this.benchmark,
     required this.favoritesState,
     required this.studioController,
@@ -47,13 +46,11 @@ class MusicEventApplier {
     required this._bumpOpGen,
     required this._currentTune,
     required this._isStandardRadioMode,
-    required this._isRollingRadioSession,
     required this._isBenchmarkSegmentActive,
     required this._onNotify,
     required this._onClearResumeAck,
     required this._onResetToIdleSnapshot,
     required this._onSyncStationPreset,
-    required this._onSyncAuthoritativeRolling,
     required this._onLoadSessionHistory,
     required this._onStartNewSegment,
     required this._onStopInternal,
@@ -80,7 +77,7 @@ class MusicEventApplier {
   final MusicSessionHistoryState history;
   final MusicSessionReattachTracker reattach;
   final MusicRadioPlaybackSnapshot snap;
-  final MusicRollingState rolling;
+  final MusicSeedAllocator seeds;
   final MusicBenchmarkTracker benchmark;
   final MusicFavoritesState favoritesState;
   final MusicStudioController studioController;
@@ -94,21 +91,13 @@ class MusicEventApplier {
   final int Function() _bumpOpGen;
   final MusicTuneConfig Function() _currentTune;
   final bool Function() _isStandardRadioMode;
-  final bool Function() _isRollingRadioSession;
   final bool Function() _isBenchmarkSegmentActive;
   final void Function() _onNotify;
   final void Function() _onClearResumeAck;
   final void Function({required bool clearError}) _onResetToIdleSnapshot;
   final void Function(String resolvedPresetId) _onSyncStationPreset;
-  final void Function(
-    MusicPlaybackEvent event, {
-    required bool requirePositiveProgressForEnable,
-    required bool clearWhenEmpty,
-  })
-  _onSyncAuthoritativeRolling;
   final Future<void> Function({int? expectedGen}) _onLoadSessionHistory;
-  final Future<void> Function(int gen, {bool continueRolling})
-  _onStartNewSegment;
+  final Future<void> Function(int gen) _onStartNewSegment;
   final Future<void> Function(int gen, {required bool clearError})
   _onStopInternal;
   final void Function(MusicPlaybackEvent event)? _onProductionJobEvent;
@@ -173,28 +162,16 @@ class MusicEventApplier {
         snap.playingCachedId = activeSegId;
         endless.replay.activeTrackSource = 'cached';
         endless.replay.authoritativeContinuousRadio = false;
-        rolling.resetCounters();
         continuation.disableContinuousRadio();
       case RestoredSessionKind.favorite:
         snap.playingFavoriteId = activeSegId;
         snap.favoriteHasStartedPlaying = snap.isPlaying;
-        rolling.resetCounters();
         continuation.disableContinuousRadio();
       case RestoredSessionKind.probe:
         benchmark.attachRestored(activeSegId);
-        rolling.resetCounters();
         continuation.disableContinuousRadio();
       case RestoredSessionKind.continuous:
         continuation.onRestoreContinuousSession(activeSegId);
-        if (snapshot.hasAuthoritativeRolling) {
-          _onSyncAuthoritativeRolling(
-            snapshot,
-            requirePositiveProgressForEnable: false,
-            clearWhenEmpty: true,
-          );
-        } else if (_currentTune().rollingContinuation) {
-          rolling.ensureSegmentCountAtLeastOne();
-        }
       case RestoredSessionKind.none:
         break;
     }
@@ -242,14 +219,11 @@ class MusicEventApplier {
           currentSegmentId: snap.segmentId,
           prebufferedSegmentId: asyncQueue.activeSegmentId,
           playingFavoriteId: snap.playingFavoriteId,
-          incomingRollingSessionId: event.rollingSessionId,
-          currentRollingSessionId: rolling.sessionId ?? '',
           stagedReplayTrackId: replay.trackId,
           handoffReplaySegmentId: replay.handoffSegmentId,
           handoffTargetSegmentId: event.handoffTargetSegmentId.isNotEmpty
               ? event.handoffTargetSegmentId
               : replay.handoffSegmentId,
-          isStrictlyNewerEventSeq: seqCheck.strictlyNewer,
         );
     if (!forSession) return;
     if (!isOneShot) reattach.markLiveEventReceived();
@@ -414,12 +388,7 @@ class MusicEventApplier {
           !continuation.explicitlyStopped &&
           snap.playingFavoriteId == null) {
         if (_allowAutoPrebuffer) {
-          unawaited(
-            _onStartNewSegment(
-              playOpGen,
-              continueRolling: _currentTune().rollingContinuation,
-            ),
-          );
+          unawaited(_onStartNewSegment(playOpGen));
         }
       } else if (!locked && continuation.continuousRadioActive) {
         asyncQueue.ensureProducing();
@@ -498,14 +467,13 @@ class MusicEventApplier {
         );
         shouldScheduleAfterReplayTakeover =
             continuation.continuousRadioActive &&
-            snap.playingFavoriteId == null &&
-            (!tune.rollingContinuation || !_allowAutoPrebuffer);
+            snap.playingFavoriteId == null;
       } else {
         replay.onFreshTurn();
         final resolvedPreset = event.presetId.isNotEmpty
             ? event.presetId
             : tune.presetId;
-        final resolvedSeed = event.seed > 0 ? event.seed : rolling.currentSeed;
+        final resolvedSeed = event.seed > 0 ? event.seed : seeds.currentSeed;
         tracker.beginTurn(
           canonicalId: computeCanonicalTrackId(
             presetId: resolvedPreset,
@@ -516,49 +484,12 @@ class MusicEventApplier {
       }
       replay.feedbackSent = false;
       history.recordPreviousTrack(leavingId, nextId: event.segmentId);
-      final prevRollingSid = rolling.activeMeta?.rollingSessionId;
       if (snap.playingCachedId != null &&
           event.segmentId != snap.playingCachedId) {
         snap.playingCachedId = null;
       }
-      rolling.promotePrebufferedMeta(event.segmentId);
-      if (event.hasAuthoritativeRolling) {
-        final keepRollingAcrossCachedHandoff =
-            isReplayTakeover &&
-            snap.playingFavoriteId == null &&
-            !continuation.explicitlyStopped &&
-            continuation.continuousRadioActive &&
-            _isRollingRadioSession();
-        _onSyncAuthoritativeRolling(
-          event,
-          requirePositiveProgressForEnable: true,
-          clearWhenEmpty: !keepRollingAcrossCachedHandoff,
-        );
-      } else {
-        rolling.reconcileLocalSegmentChange(
-          prevRollingSessionId: prevRollingSid,
-          isRollingRadioSession: _isRollingRadioSession(),
-          lastObservedPosMs: snap.lastObservedPosMs,
-          durationMs: snap.durationMs,
-        );
-      }
       snap.lastObservedPosMs = 0;
       unawaited(_onLoadSessionHistory(expectedGen: _currentOpGen()));
-    } else if (event.hasAuthoritativeRolling &&
-        (_isStandardRadioMode() || _isRollingRadioSession())) {
-      final keepRollingAcrossEof =
-          !continuation.explicitlyStopped &&
-          continuation.continuousRadioActive &&
-          _isRollingRadioSession();
-      _onSyncAuthoritativeRolling(
-        event,
-        requirePositiveProgressForEnable: true,
-        clearWhenEmpty:
-            (event.state == MusicPlaybackState.idle &&
-                !asyncQueue.isProducing &&
-                !keepRollingAcrossEof) ||
-            event.state == MusicPlaybackState.error,
-      );
     }
 
     final prevSegId = snap.segmentId;
@@ -573,7 +504,7 @@ class MusicEventApplier {
       isPlayingFavorite: _locked || snap.playingFavoriteId != null,
     );
     if (_locked) continuation.disableContinuousRadio();
-    if (event.seed > 0) rolling.setCurrentSeed(event.seed);
+    if (event.seed > 0) seeds.setCurrentSeed(event.seed);
     snap.applyEventTelemetry(event);
     if (prevState != snap.state || segmentChanged) {
       if (segmentChanged) _onActiveSegmentChanged?.call();
@@ -706,7 +637,7 @@ class MusicEventApplier {
             opGen: nextGen,
             isBenchmarkActive: isBenchmarkActive,
           );
-          unawaited(_onStartNewSegment(nextGen, continueRolling: false));
+          unawaited(_onStartNewSegment(nextGen));
         } else {
           unawaited(
             _onStopInternal(_bumpOpGen(), clearError: true).then(

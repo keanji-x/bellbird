@@ -264,42 +264,6 @@ void main() {
       expect(controller.favorites.length, beforeFavCount + 1);
     });
 
-    test('Rolling continuation never stages replay tracks when not critical', () async {
-      final bridge = FakeVoicePlatformBridge();
-      bridge.musicSessionHistory = MusicSessionHistory(
-        tracks: [
-          MusicCachedTrack(
-            id: 'trk_1',
-            title: 'A',
-            presetId: 'lofi_piano',
-            seed: 1,
-            durationMs: 29440,
-            sizeBytes: 5652524,
-            caption: 'p',
-            createdAtMs: 1,
-            isVocal: false,
-          ),
-        ],
-      );
-      final controller = MusicRadioController(
-        bridge: bridge,
-        channelWarmupDebounce: Duration.zero,
-        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.activate();
-      await controller.applyTune(
-        const MusicTuneConfig(
-          presetId: 'lofi_piano',
-          rollingContinuation: true,
-        ),
-        startImmediately: true,
-      );
-      expect(bridge.musicStartCalls.length, 1);
-      expect(bridge.musicStageLocalNextCalls, isEmpty);
-    });
-
     test('EOF staged replay event updates upNextSource without cancelling Fresh prebuffer state', () async {
       final bridge = FakeVoicePlatformBridge();
       final controller = MusicRadioController(

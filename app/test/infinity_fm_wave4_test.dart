@@ -2,21 +2,10 @@ import 'package:bellbird/core/design/braun_play_button.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_localizations.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
-import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
-import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-
-import 'fake_voice_platform_bridge.dart';
-
-EngineStatus _musicReadyStatus() => const EngineStatus(
-  ready: true,
-  modelName: 'music-test.qtts',
-  htpActive: true,
-  modality: 'music',
-);
 
 Widget _wrap({
   required Widget child,
@@ -38,134 +27,6 @@ Widget _wrap({
 
 void main() {
   group('Wave 4 Rolling continuous timecode & Up Next', () {
-    test('accumulates timecode across 3 rolling segments and resets on switch/skip/stop/mode off', () async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      await ctrl.applyTune(
-        ctrl.tune.copyWith(rollingContinuation: true),
-        startImmediately: true,
-      );
-      final seg1 = fake.musicStartCalls.last.segmentId;
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 1);
-
-      // Segment 1 plays up to 28.16s and releases NPU -> prebuffers seg2 in same rolling session.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 28160,
-          durationMs: 28160,
-          seekableMs: 28160,
-          npuReleased: true,
-          eventSeq: 1,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicRenderToCacheCalls, isNotEmpty);
-      final job2 = fake.musicRenderToCacheCalls.last;
-      final seg2 = job2.segmentId;
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 1);
-
-      // Job 2 finishes committing to disk cache, then Segment 2 plays seamlessly.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          productionJobEvent: true,
-          productionJobId: job2.jobId,
-          segmentId: seg2,
-          presetId: job2.presetId,
-          seed: job2.seed,
-          productionJobState: 'cached',
-          productionCacheCommitted: true,
-          productionSessionEpoch: job2.sessionEpoch,
-        ),
-      );
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg2,
-          handoffTargetSegmentId: seg2,
-          positionMs: 0,
-          durationMs: 28160,
-          seekableMs: 28160,
-          eventSeq: 2,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.rollingAccumulatedMs, 28160);
-      expect(ctrl.rollingSegmentCount, 2);
-
-      // Segment 2 plays to 28160ms and renders seg3 in async queue.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg2,
-          positionMs: 28160,
-          durationMs: 28160,
-          seekableMs: 28160,
-          npuReleased: true,
-          eventSeq: 3,
-        ),
-      );
-      await pumpEventQueue();
-      final job3 = fake.musicRenderToCacheCalls.last;
-      final seg3 = job3.segmentId;
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          productionJobEvent: true,
-          productionJobId: job3.jobId,
-          segmentId: seg3,
-          presetId: job3.presetId,
-          seed: job3.seed,
-          productionJobState: 'cached',
-          productionCacheCommitted: true,
-          productionSessionEpoch: job3.sessionEpoch,
-        ),
-      );
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg3,
-          handoffTargetSegmentId: seg3,
-          positionMs: 12000,
-          durationMs: 28160,
-          seekableMs: 28160,
-          eventSeq: 4,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.rollingAccumulatedMs, 56320);
-      expect(ctrl.rollingSegmentCount, 3);
-      expect(ctrl.rollingAccumulatedMs + ctrl.positionMs, 68320);
-
-      // Manual skip resets accumulated timecode and segment count.
-      await ctrl.skipNext();
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 1);
-
-      // Switching station resets counters.
-      await ctrl.selectPreset('city_pop');
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 1);
-
-      // Turning rolling off clears counters completely.
-      await ctrl.applyTune(
-        ctrl.tune.copyWith(rollingContinuation: false),
-        startImmediately: true,
-      );
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 0);
-
-      // Stop clears everything cleanly.
-      await ctrl.stop();
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 0);
-      ctrl.dispose();
-    });
-
     testWidgets('renders standard MM:SS timecode without ∞ rolling UI and preserves replay source badge', (tester) async {
       final viewState = InfinityFmViewState(
         station: FmStation.defaultStations.first,
@@ -445,91 +306,6 @@ void main() {
           }
         }
       }
-    });
-
-    test('P1-2/P1-3: recreated controller restores native rollingAccumulatedMs & rollingSegmentIndex with zero double-count', () async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      fake.musicState = MusicPlaybackEvent.fromMap(const {
-        'state': 'playing',
-        'segmentId': 'seg_r3',
-        'presetId': 'lofi_piano',
-        'positionMs': 8400,
-        'durationMs': 28160,
-        'seekableMs': 28160,
-        'rollingSessionId': 'roll_native_99',
-        'rollingAccumulatedMs': 55920, // 2 x (28160 - 200)
-        'rollingSegmentIndex': 3,
-        'eventSeq': 10,
-      });
-
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      // Exact restoration including tune.rollingContinuation = true!
-      expect(ctrl.tune.rollingContinuation, isTrue);
-      expect(ctrl.rollingSessionId, 'roll_native_99');
-      expect(ctrl.rollingAccumulatedMs, 55920);
-      expect(ctrl.rollingSegmentCount, 3);
-      expect(ctrl.positionMs, 8400);
-
-      // Subsequent native heartbeat for seg_r3 never drifts or double-counts.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent.fromMap(const {
-          'state': 'playing',
-          'segmentId': 'seg_r3',
-          'presetId': 'lofi_piano',
-          'positionMs': 12000,
-          'durationMs': 28160,
-          'seekableMs': 28160,
-          'rollingSessionId': 'roll_native_99',
-          'rollingAccumulatedMs': 55920,
-          'rollingSegmentIndex': 3,
-          'eventSeq': 11,
-        }),
-      );
-      await pumpEventQueue();
-      expect(ctrl.rollingAccumulatedMs, 55920);
-      expect(ctrl.rollingSegmentCount, 3);
-
-      // Seamless transition to seg_r4 uses native exact value (zero double-count!).
-      fake.emitMusicEvent(
-        MusicPlaybackEvent.fromMap(const {
-          'state': 'playing',
-          'segmentId': 'seg_r4',
-          'presetId': 'lofi_piano',
-          'positionMs': 0,
-          'durationMs': 28160,
-          'seekableMs': 28160,
-          'rollingSessionId': 'roll_native_99',
-          'rollingAccumulatedMs': 83880, // 3 x (28160 - 200)
-          'rollingSegmentIndex': 4,
-          'eventSeq': 12,
-        }),
-      );
-      await pumpEventQueue();
-      expect(ctrl.rollingAccumulatedMs, 83880);
-      expect(ctrl.rollingSegmentCount, 4);
-      expect(ctrl.positionMs, 0);
-
-      // Native stop/clear snapshot resets rolling session & counters cleanly.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent.fromMap(const {
-          'state': 'idle',
-          'segmentId': 'seg_r4',
-          'remoteAction': 'stop',
-          'remoteHandled': true,
-          'remoteActionSeq': 1,
-          'rollingSessionId': '',
-          'rollingAccumulatedMs': 0,
-          'rollingSegmentIndex': 0,
-          'eventSeq': 13,
-        }),
-      );
-      await pumpEventQueue();
-      expect(ctrl.rollingSessionId, isNull);
-      expect(ctrl.rollingAccumulatedMs, 0);
-      expect(ctrl.rollingSegmentCount, 0);
-      ctrl.dispose();
     });
 
     testWidgets('late prebuffer wait hides resume hint and never shows ∞ rolling timecode', (tester) async {

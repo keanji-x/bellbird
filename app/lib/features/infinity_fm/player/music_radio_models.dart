@@ -511,8 +511,6 @@ class MusicTuneConfig {
   /// preserving [effectiveDurationSecs] unless [durationSecsOverride] is passed.
   String toRequestJson({
     required int seed,
-    String? rollingSessionId,
-    bool? continueRolling,
     double? durationSecsOverride,
     bool warmupOnly = false,
   }) {
@@ -527,16 +525,12 @@ class MusicTuneConfig {
       seed: seed,
       renderMode: renderMode,
       mode: MusicPlaybackMode.radio,
-      rollingRequested: continueRolling ?? rollingContinuation,
+      rollingRequested: false,
       lyrics: effectiveLyrics,
       lyricId: activeLyricId,
       durationSecsOverride: durationSecsOverride ?? effectiveDurationSecs,
     );
-    return plan.toRequestJson(
-      rollingSessionId: rollingSessionId,
-      continueRolling: continueRolling,
-      warmupOnly: warmupOnly,
-    );
+    return plan.toRequestJson(warmupOnly: warmupOnly);
   }
 
   MusicTuneConfig copyWith({
@@ -609,4 +603,148 @@ class MusicTuneConfig {
     rollingContinuation,
     renderMode,
   );
+}
+
+/// Immutable metadata snapshot captured when a segment is queued or started so
+/// deleting a playing custom station or lyric draft never misattributes a
+/// subsequently saved favorite clip.
+class SegmentMetaSnapshot {
+  const SegmentMetaSnapshot({
+    required this.segmentId,
+    required this.presetId,
+    required this.stationName,
+    required this.caption,
+    required this.bpm,
+    required this.lyricId,
+  });
+
+  factory SegmentMetaSnapshot.fromTune({
+    required String segmentId,
+    required String presetId,
+    required String stationName,
+    required String caption,
+    required int bpm,
+    required String effectiveLyrics,
+    required String? activeLyricId,
+  }) => SegmentMetaSnapshot(
+    segmentId: segmentId,
+    presetId: presetId,
+    stationName: stationName,
+    caption: caption,
+    bpm: bpm,
+    lyricId: effectiveLyrics.trim().isNotEmpty ? activeLyricId : null,
+  );
+
+  final String segmentId;
+  final String presetId;
+  final String stationName;
+  final String caption;
+  final int bpm;
+  final String? lyricId;
+
+  SegmentMetaSnapshot clearLyricId() => SegmentMetaSnapshot(
+    segmentId: segmentId,
+    presetId: presetId,
+    stationName: stationName,
+    caption: caption,
+    bpm: bpm,
+    lyricId: null,
+  );
+}
+
+/// 32-bit seed allocator (with pinned-seed deduplication) and segment metadata holder.
+class MusicSeedAllocator {
+  MusicSeedAllocator({int initialSeed = 1001}) : _nextSeed = initialSeed;
+
+  static const int _maxPinnedSeeds = 64;
+
+  int _currentSeed = 0;
+  int _nextSeed;
+  final List<int> _pinnedSeedsToSkip = <int>[];
+  SegmentMetaSnapshot? _activeMeta;
+
+  int get currentSeed => _currentSeed;
+  int get nextSeed => _nextSeed;
+  SegmentMetaSnapshot? get activeMeta => _activeMeta;
+
+  void setCurrentSeed(int seed) {
+    _currentSeed = seed;
+  }
+
+  void setNextSeed(int seed) {
+    _nextSeed = seed;
+  }
+
+  void setActiveMeta(SegmentMetaSnapshot? meta) {
+    _activeMeta = meta;
+  }
+
+  void clearMeta() {
+    _activeMeta = null;
+  }
+
+  void clearLyricId(String lyricId) {
+    if (_activeMeta?.lyricId == lyricId) {
+      _activeMeta = _activeMeta!.clearLyricId();
+    }
+  }
+
+  ({
+    String title,
+    String presetId,
+    int bpm,
+    String caption,
+    String? lyricId,
+  })
+  resolveFavoriteMetadata({
+    required String segmentId,
+    required String fallbackTitle,
+    required String fallbackPresetId,
+    required int fallbackBpm,
+    required String fallbackCaption,
+    required String? fallbackLyricId,
+    required bool Function(String lyricId) lyricExists,
+    required bool Function(String presetId) stationExists,
+  }) {
+    final meta =
+        (_activeMeta != null && _activeMeta!.segmentId == segmentId)
+        ? _activeMeta
+        : null;
+    final rawLyricId = meta != null ? meta.lyricId : fallbackLyricId;
+    final validLyricId =
+        (rawLyricId != null && lyricExists(rawLyricId)) ? rawLyricId : null;
+    final stationMissing = meta != null && !stationExists(meta.presetId);
+    final resolvedTitle =
+        (stationMissing && meta.stationName.isNotEmpty)
+        ? meta.stationName
+        : fallbackTitle;
+    return (
+      title: resolvedTitle,
+      presetId: meta?.presetId ?? fallbackPresetId,
+      bpm: meta?.bpm ?? fallbackBpm,
+      caption: meta?.caption ?? fallbackCaption,
+      lyricId: validLyricId,
+    );
+  }
+
+  int allocateSeed({int? preferredSeed}) {
+    if (preferredSeed != null) {
+      final chosen = preferredSeed & 0xFFFFFFFF;
+      _pinnedSeedsToSkip.remove(chosen);
+      _pinnedSeedsToSkip.add(chosen);
+      if (_pinnedSeedsToSkip.length > _maxPinnedSeeds) {
+        _pinnedSeedsToSkip.removeAt(0);
+      }
+      if ((_nextSeed & 0xFFFFFFFF) == chosen) {
+        _nextSeed = (chosen + 1) & 0xFFFFFFFF;
+      }
+      return chosen;
+    }
+    while (_pinnedSeedsToSkip.contains(_nextSeed & 0xFFFFFFFF)) {
+      _nextSeed = (_nextSeed + 1) & 0xFFFFFFFF;
+    }
+    final allocated = _nextSeed & 0xFFFFFFFF;
+    _nextSeed = (allocated + 1) & 0xFFFFFFFF;
+    return allocated;
+  }
 }

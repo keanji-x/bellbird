@@ -174,25 +174,10 @@ void main() {
         presetId: 'lofi_piano',
         rollingContinuation: true,
       );
-      final seg1Json =
-          jsonDecode(
-                rollingTune.toRequestJson(
-                  seed: 1,
-                  rollingSessionId: 'roll_7',
-                  continueRolling: false,
-                ),
-              )
-              as Map<String, dynamic>;
-      expect(seg1Json['continue_rolling'], isFalse);
-      expect(seg1Json['rolling_session_id'], 'roll_7');
-
-      final seg2Json =
-          jsonDecode(
-                rollingTune.toRequestJson(seed: 2, rollingSessionId: 'roll_7'),
-              )
-              as Map<String, dynamic>;
-      expect(seg2Json['continue_rolling'], isTrue);
-      expect(seg2Json['rolling_session_id'], 'roll_7');
+      final reqJson =
+          jsonDecode(rollingTune.toRequestJson(seed: 1)) as Map<String, dynamic>;
+      expect(reqJson['continue_rolling'], isFalse);
+      expect(reqJson.containsKey('rolling_session_id'), isFalse);
     });
 
     test('MusicPlaybackEvent parses M2 snake_case stages and clamps invalid values', () {
@@ -914,8 +899,6 @@ void main() {
       );
       await ctrl.togglePlayPause();
       final seg1 = fake.musicStartCalls.first.segmentId;
-      final req1 = jsonDecode(fake.musicStartCalls.first.requestJson) as Map<String, dynamic>;
-      final sid1 = req1['rolling_session_id'] as String?;
 
       // Buffered rolling segment is already present.
       fake.emitMusicEvent(
@@ -941,12 +924,11 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      // Must NOT crossfade stale rolling buffer; must start a fresh segment with rotated session ID.
       expect(fake.musicCrossfadeCount, 0);
       expect(fake.musicStartCalls.length, 2);
       final req2 = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
-      expect(req2['rolling_session_id'], isNot(sid1));
       expect(req2['continue_rolling'], isFalse);
+      expect(req2.containsKey('rolling_session_id'), isFalse);
     });
 
     test('R3 P1-3: remote pause during active playing with background prebuffer keeps bufferingPaused false and resumes current track', () async {
@@ -1336,6 +1318,7 @@ void main() {
         expect(appliedReq.containsKey('loop_depth'), isFalse);
         expect(appliedReq.containsKey('dit_steps'), isFalse);
         expect(appliedReq.containsKey('dit_cache'), isFalse);
+        expect(appliedReq['continue_rolling'], isFalse);
         expect(appliedReq.containsKey('rolling_session_id'), isFalse);
 
         // Thermal backoff hint still renders gently in existing status band.

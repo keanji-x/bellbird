@@ -56,8 +56,7 @@ class MusicEndlessOrchestrator {
   final void Function(String forSegmentId) _onEnsureProducing;
   final void Function() _onEnterThermalWait;
   final void Function() _onNotify;
-  final Future<void> Function(int gen, {bool continueRolling})
-  _onStartNewSegment;
+  final Future<void> Function(int gen) _onStartNewSegment;
   final Future<bool> Function(
     RadioCatalogTrack track, {
     required bool resumeRadioAfter,
@@ -129,7 +128,7 @@ class MusicEndlessOrchestrator {
       wantVocal: wantVocal,
       thermalLevel: snap.thermalLevel,
       targetBpm: tune.effectiveBpm,
-      rollingContinuation: tune.rollingContinuation,
+      rollingContinuation: false,
       forceFreshIntent: forceFreshIntent,
       allowedPoolLyricIds: _effectivePoolLyricIds(),
       enforcePoolForVocals: !_locked,
@@ -283,9 +282,7 @@ class MusicEndlessOrchestrator {
   }
 
   ScheduledRadioSlot? pickInstantLocalSlot({String? extraExcludeId}) {
-    if (_locked ||
-        (_currentTune().rollingContinuation &&
-            allowsAutoPrebufferForThermal(snap.thermalLevel))) {
+    if (_locked) {
       return null;
     }
     final excluded = extraExcludeId != null && extraExcludeId.isNotEmpty
@@ -354,7 +351,7 @@ class MusicEndlessOrchestrator {
       _onNotify();
       return false;
     }
-    await _onStartNewSegment(_bumpOpGen(), continueRolling: false);
+    await _onStartNewSegment(_bumpOpGen());
     return false;
   }
 

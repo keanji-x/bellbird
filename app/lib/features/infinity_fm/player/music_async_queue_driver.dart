@@ -7,7 +7,6 @@ import 'music_continuation_state.dart';
 import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
 import 'music_radio_policy.dart';
-import 'music_rolling_state.dart';
 
 /// Pure decoupled async disk-queue producer for Infinity FM.
 ///
@@ -21,7 +20,7 @@ class MusicAsyncQueueDriver {
   MusicAsyncQueueDriver({
     required this.bridge,
     required this.continuation,
-    required this.rolling,
+    required this.seeds,
     required this.replay,
     required this.snap,
     required this._isDisposed,
@@ -52,7 +51,7 @@ class MusicAsyncQueueDriver {
 
   final VoicePlatformBridge bridge;
   final MusicContinuationState continuation;
-  final MusicRollingState rolling;
+  final MusicSeedAllocator seeds;
   final ReplaySlotState replay;
   final MusicRadioPlaybackSnapshot snap;
 
@@ -65,14 +64,11 @@ class MusicAsyncQueueDriver {
   final int Function() _bumpSessionEpoch;
   final SegmentMetaSnapshot Function({
     required String segmentId,
-    required String? rollingSessionId,
   })
   _buildMeta;
   final MusicTrackPlan Function({
     required String segmentId,
     required int seed,
-    required String? rollingSessionId,
-    required bool continueRolling,
   })
   _compileNextPlan;
   final bool Function({required bool npuCurrentlySleeping}) _shouldSleepNpu;
@@ -182,24 +178,16 @@ class MusicAsyncQueueDriver {
   }
 
   void _launchBackgroundJob() {
-    final tune = _currentTune();
     final epoch = _currentSessionEpoch();
     final seq = ++_nextStartSeq;
-    final seed = rolling.allocateSeed();
+    final seed = seeds.allocateSeed();
     final segId = generateSecureStudioId('seg_');
     final jobId = generateSecureStudioId('job_');
-    if (tune.rollingContinuation && rolling.sessionId == null) {
-      rolling.resetSession(enabled: true);
-    }
-    final activeSid = tune.rollingContinuation ? rolling.sessionId : null;
     final plan = _compileNextPlan(
       segmentId: segId,
       seed: seed,
-      rollingSessionId: activeSid,
-      continueRolling: activeSid != null,
     );
-    final reqRollingSid = plan.allowRolling ? activeSid : null;
-    final rawMeta = _buildMeta(segmentId: segId, rollingSessionId: reqRollingSid);
+    final rawMeta = _buildMeta(segmentId: segId);
     final meta = SegmentMetaSnapshot(
       segmentId: segId,
       presetId: plan.stationId,
@@ -207,7 +195,6 @@ class MusicAsyncQueueDriver {
       caption: rawMeta.caption,
       bpm: plan.bpm,
       lyricId: plan.lyricId,
-      rollingSessionId: reqRollingSid,
     );
 
     _activeJobId = jobId;
@@ -225,10 +212,7 @@ class MusicAsyncQueueDriver {
     unawaited(
       bridge
           .musicRenderToCache(
-            requestJson: plan.toRequestJson(
-              rollingSessionId: reqRollingSid,
-              continueRolling: plan.allowRolling && reqRollingSid != null,
-            ),
+            requestJson: plan.toRequestJson(),
             segmentId: segId,
             presetId: plan.stationId,
             seed: seed,

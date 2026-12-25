@@ -119,8 +119,8 @@ void main() {
     expect((c.capacity, c.windowFrames, c.windowOverlapFrames, c.windowStrideFrames, c.recommendedSegmentMs, c.maxDurationMs, c.promptMaxTokens, c.lyricsMaxTokens, c.textBudgetTokens, c.shortDitTextBudgetTokens, c.usesNpuDecoder, c.supportsIntraSongStreaming),
         (3072, 256, 16, 240, 29440, 115840, 256, 384, 510, 126, true, true));
     final st = (await bridge.musicGetState())!;
-    expect((st.state, st.stage, st.stageCurrent, st.positionMs, st.durationMs, st.bufferedNext, st.bufferedMs, st.prebufferStage, st.amplitude, st.thermalLevel, st.npuReleased, st.renderComplete, st.seekableMs, st.rollingSessionId, st.rollingAccumulatedMs, st.rollingSegmentIndex, st.activeTrackSource, st.playbackInstanceId, st.activeContinuousRadio, st.stagedReplayState, st.stagedReplayTrackId, st.handoffTargetSegmentId, st.stagedReplayHandoff, st.error),
-        (MusicPlaybackState.playing, MusicGenStage.renderingFlow, 2, 4500, 29440, true, 12000, MusicGenStage.decodingAudio, 0.65, 'moderate', true, true, 18000, 'roll_01', 30000, 2, 'cached', 9, true, 'failed', 'seg_003', 'seg_003', true, 'timeout'));
+    expect((st.state, st.stage, st.stageCurrent, st.positionMs, st.durationMs, st.amplitude, st.thermalLevel, st.npuReleased, st.renderComplete, st.seekableMs, st.activeTrackSource, st.playbackInstanceId, st.activeContinuousRadio, st.stagedReplayState, st.stagedReplayTrackId, st.handoffTargetSegmentId, st.stagedReplayHandoff, st.error),
+        (MusicPlaybackState.playing, MusicGenStage.renderingFlow, 2, 4500, 29440, 0.65, 'moderate', true, true, 18000, 'cached', 9, true, 'failed', 'seg_003', 'seg_003', true, 'timeout'));
     expect(st.waveformPeaks, [0.1, 0.45, 0.8]);
     final job = MusicPlaybackEvent.fromMap(wire('music_background_job_event'));
     expect((job.productionJobEvent, job.productionJobId, job.productionJobState, job.productionSessionEpoch, job.productionCacheCommitted, job.productionProducedMs, job.reason, job.error, job.stage, job.stageCurrent, job.stageTotal),

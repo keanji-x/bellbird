@@ -570,16 +570,12 @@ class EndlessRadioScheduler {
   }
 
   /// Picks the best local replay track to pre-stage into native `stagedReplayNext`
-  /// (or instant-start on cold start / channel switch). Returns `null` when
-  /// Rolling mode should stay pure or no eligible local track exists.
+  /// (or instant-start on cold start / channel switch).
   ScheduledRadioSlot? pickStageableReplay({
     required RadioSchedulerContext ctx,
     required List<RadioCatalogTrack> catalog,
     Set<String> excludedTrackIds = const {},
   }) {
-    if (ctx.rollingContinuation && allowsAutoPrebufferForThermal(ctx.thermalLevel)) {
-      return null;
-    }
     final candidates = filterEligibleCandidates(
       catalog: catalog,
       presetId: ctx.presetId,
@@ -620,12 +616,7 @@ class EndlessRadioScheduler {
     bool inFlightFreshReady = false,
     Set<String> excludedTrackIds = const {},
   }) {
-    // 1. Rolling continuation bypasses replay mixing unless thermal is critical.
-    if (ctx.rollingContinuation && allowsAutoPrebufferForThermal(ctx.thermalLevel)) {
-      return const ScheduledRadioSlot.fresh();
-    }
-
-    // 2. Explicit user creative intent always generates Fresh (outside EOF gap-fill).
+    // 1. Explicit user creative intent always generates Fresh (outside EOF gap-fill).
     if (ctx.forceFreshIntent && !isEofGapFill) {
       return const ScheduledRadioSlot.fresh();
     }
@@ -862,22 +853,11 @@ class EndlessRadioScheduler {
       );
     }
 
-    // 2. Rolling continuation stays pure when thermal allows NPU.
-    if (ctx.rollingContinuation) {
-      return RadioRunwayDecision(
-        directive: RunwayThermalDirective.normal,
-        slot: const ScheduledRadioSlot.fresh(),
-        shouldBuildInterlude: false,
-        shouldSleepNpu: false,
-        snapshot: runway,
-      );
-    }
-
     final isSevere = ctx.thermalLevel == 'severe';
     final canBuildInterlude =
         !isSevere && runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
 
-    // 3. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
+    // 2. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
     final shouldSleep =
         runway.safeRunwayMs >= fullBankRunwayMs ||
         (npuCurrentlySleeping && runway.safeRunwayMs >= wakeRunwayMs);

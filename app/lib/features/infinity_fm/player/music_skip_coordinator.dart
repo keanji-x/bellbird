@@ -6,10 +6,8 @@ import 'music_async_queue_driver.dart';
 import 'music_continuation_state.dart';
 import 'music_early_skip_tracker.dart';
 import 'music_endless_orchestrator.dart';
-import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
 import 'music_radio_policy.dart';
-import 'music_rolling_state.dart';
 import 'music_session_history_state.dart';
 
 /// Coordinates explicit user `skipNext` transitions against the staged disk
@@ -21,14 +19,12 @@ class MusicSkipCoordinator {
     required this.continuation,
     required this.history,
     required this.benchmark,
-    required this.rolling,
     required this.snap,
     required this.endless,
     required this.earlySkip,
     required this._currentOpGen,
     required this._bumpOpGen,
     required this._isDisposed,
-    required this._currentTune,
     required this._onNotify,
     required this._onClearResumeAck,
     required this._onClearLoadingCachedTrack,
@@ -44,7 +40,6 @@ class MusicSkipCoordinator {
   final MusicContinuationState continuation;
   final MusicSessionHistoryState history;
   final MusicBenchmarkTracker benchmark;
-  final MusicRollingState rolling;
   final MusicRadioPlaybackSnapshot snap;
   final MusicEndlessOrchestrator endless;
   final MusicEarlySkipTracker earlySkip;
@@ -52,13 +47,11 @@ class MusicSkipCoordinator {
   final int Function() _currentOpGen;
   final int Function() _bumpOpGen;
   final bool Function() _isDisposed;
-  final MusicTuneConfig Function() _currentTune;
   final void Function() _onNotify;
   final void Function() _onClearResumeAck;
   final void Function() _onClearLoadingCachedTrack;
   final Future<void> Function({int? expectedGen}) _onLoadSessionHistory;
-  final Future<void> Function(int gen, {bool continueRolling})
-  _onStartNewSegment;
+  final Future<void> Function(int gen) _onStartNewSegment;
   final Future<void> Function(int gen, {required bool clearError})
   _onStopInternal;
   final bool Function()? _isLockedOneShot;
@@ -89,7 +82,6 @@ class MusicSkipCoordinator {
       await _onRerollLockedLyric();
       return;
     }
-    final tune = _currentTune();
     final replay = endless.replay;
     final skipTurnId = endless.tracker.playTurnId;
     final skipId = snap.segmentId;
@@ -98,8 +90,7 @@ class MusicSkipCoordinator {
 
     if (replay.ready &&
         replay.trackId != null &&
-        snap.playingFavoriteId == null &&
-        (!tune.rollingContinuation || !_allowAutoPrebuffer)) {
+        snap.playingFavoriteId == null) {
       earlySkip.clearPendingSkip();
       final targetReplayId = replay.trackId!;
       final gen = _currentOpGen();
@@ -169,9 +160,7 @@ class MusicSkipCoordinator {
       return;
     }
 
-    if (snap.playingFavoriteId == null &&
-        replay.loading &&
-        (!tune.rollingContinuation || !_allowAutoPrebuffer)) {
+    if (snap.playingFavoriteId == null && replay.loading) {
       earlySkip.setPendingSkip(
         opGen: _currentOpGen(),
         turnId: skipTurnId,
@@ -193,9 +182,8 @@ class MusicSkipCoordinator {
       opGen: gen,
       isBenchmarkActive: benchmark.isActiveFor(snap.segmentId),
     );
-    rolling.resetSession(enabled: tune.rollingContinuation);
     unawaited(asyncQueue.cancel(reason: 'manual_skip'));
     unawaited(_onLoadSessionHistory(expectedGen: gen));
-    await _onStartNewSegment(gen, continueRolling: false);
+    await _onStartNewSegment(gen);
   }
 }
