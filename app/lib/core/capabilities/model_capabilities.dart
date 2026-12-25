@@ -1,3 +1,6 @@
+import 'package:flutter/foundation.dart' show listEquals;
+
+import '../platform/models/language_registry_gen.dart';
 import '../platform/voice_models.dart';
 
 /// Primary media modality of the active on-device model.
@@ -31,6 +34,7 @@ class ModelCapabilities {
     this.roleCatalogAvailable = false,
     this.systemTtsEligible = true,
     this.benchmarkKind = BenchmarkKind.ttsRtf,
+    this.supportedLanguages = const [],
   });
 
   final ModelModality modality;
@@ -40,10 +44,21 @@ class ModelCapabilities {
   final bool roleCatalogAvailable;
   final bool systemTtsEligible;
   final BenchmarkKind benchmarkKind;
+  final List<String> supportedLanguages;
 
   bool get canCreateRole =>
       roleCatalogAvailable && (supportsVoiceCloning || supportsStyleControl);
   bool get hasVoiceListAction => supportsVoiceSwitching || canCreateRole;
+  bool get hasSupportedLanguages => supportedLanguages.isNotEmpty;
+  bool get hasMultipleLanguages => supportedLanguages.length > 1;
+
+  bool supportsLanguage(String code) {
+    final target =
+        LanguageRegistryGen.canonicalCode(code) ??
+        LanguageRegistryGen.primarySubtag(code);
+    if (target == null) return false;
+    return supportedLanguages.contains(target);
+  }
 
   factory ModelCapabilities.resolve({
     required EngineStatus status,
@@ -63,6 +78,9 @@ class ModelCapabilities {
         : isMusic
         ? BenchmarkKind.musicRtf
         : BenchmarkKind.ttsRtf;
+    final supportedLanguages = (!status.ready || isMusic)
+        ? const <String>[]
+        : List<String>.unmodifiable(status.supportedLanguages);
     return ModelCapabilities(
       modality: modality,
       supportsVoiceSwitching: supportsVoiceSwitching,
@@ -71,6 +89,7 @@ class ModelCapabilities {
       roleCatalogAvailable: resolvedCatalogAvailable,
       systemTtsEligible: systemTtsEligible,
       benchmarkKind: benchmarkKind,
+      supportedLanguages: supportedLanguages,
     );
   }
 
@@ -84,7 +103,8 @@ class ModelCapabilities {
           other.supportsStyleControl == supportsStyleControl &&
           other.roleCatalogAvailable == roleCatalogAvailable &&
           other.systemTtsEligible == systemTtsEligible &&
-          other.benchmarkKind == benchmarkKind;
+          other.benchmarkKind == benchmarkKind &&
+          listEquals(other.supportedLanguages, supportedLanguages);
 
   @override
   int get hashCode => Object.hash(
@@ -95,5 +115,6 @@ class ModelCapabilities {
     roleCatalogAvailable,
     systemTtsEligible,
     benchmarkKind,
+    Object.hashAll(supportedLanguages),
   );
 }

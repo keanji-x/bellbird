@@ -58,6 +58,8 @@ void main() {
     expect(vox.sizeBytes, greaterThan(0));
     expect(vox.status, ModelCatalogStatus.available);
     expect(vox.capabilities, [ModelCapability.tts, ModelCapability.voiceClone]);
+    expect(vox.languages, hasLength(30));
+    expect(vox.languages, containsAll(['zh', 'en', 'th', 'es', 'ar', 'he', 'my', 'km', 'lo']));
     expect(vox.targets.keys, containsAll(['v73', 'v75', 'v79', 'v81', 'v85']));
     expect(
       vox.targets['v79']!.fileName,
@@ -77,6 +79,8 @@ void main() {
     expect(ming.sizeBytes, greaterThan(0));
     expect(ming.status, ModelCatalogStatus.available);
     expect(ming.capabilities, [ModelCapability.tts]);
+    expect(ming.languages, ['zh', 'en', 'de', 'es', 'fr', 'ko', 'ja']);
+    expect(ming.languages, isNot(contains('th')));
     expect(ming.targets.keys, containsAll(['v73', 'v75', 'v79', 'v81', 'v85', 'litert_npu']));
     expect(ming.targets['v79']!.fileName, 'bellbird-ming-v79.bbpack');
     expect(ming.targets['v79']!.sizeBytes, greaterThan(0));
@@ -89,7 +93,36 @@ void main() {
     expect(music.id, 'music_gen');
     expect(music.status, ModelCatalogStatus.comingSoon);
     expect(music.capabilities, [ModelCapability.musicGeneration]);
+    expect(music.languages, isEmpty);
     expect(music.targets, isEmpty);
+  });
+
+  test('validates optional model languages field strictly', () {
+    final valid = _validCatalogMap();
+    (valid['models'] as List).first['languages'] = ['zh', 'en', 'fil'];
+    expect(
+      ModelCatalog.tryParseJson(jsonEncode(valid))!.models.first.languages,
+      ['zh', 'en', 'fil'],
+    );
+
+    for (final bad in [
+      [],
+      ['zh', 'zh'],
+      ['EN'],
+      ['zh-CN'],
+      ['a'],
+      ['abcd'],
+      [123],
+      'zh',
+    ]) {
+      final map = _validCatalogMap();
+      (map['models'] as List).first['languages'] = bad;
+      expect(
+        ModelCatalog.tryParseJson(jsonEncode(map)),
+        isNull,
+        reason: 'languages=$bad',
+      );
+    }
   });
 
   test('maps unknown capabilities to ModelCapability.unknown', () {

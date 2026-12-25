@@ -31,6 +31,7 @@ _SEMVER_RELEASE_RE = re.compile(
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_CATALOG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_LANGUAGE_CODE_RE = re.compile(r"^[a-z]{2,3}$")
 _SAFE_MODEL_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FORBIDDEN_PERCENT_ESCAPE_RE = re.compile(r"%(00|25|2e|2f|5c)", re.IGNORECASE)
 _MALFORMED_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
@@ -291,6 +292,17 @@ def validate_models_catalog(
         caps = entry.get("capabilities")
         if not isinstance(caps, list) or any(not isinstance(c, str) or not c for c in caps):
             raise ValueError(f"models.json entry {mid} has invalid capabilities: {caps!r}")
+        if "languages" in entry:
+            langs = entry["languages"]
+            if not isinstance(langs, list) or not langs:
+                raise ValueError(f"models.json entry {mid} has invalid languages: {langs!r}")
+            seen_langs: set[str] = set()
+            for lang in langs:
+                if not isinstance(lang, str) or not _SAFE_LANGUAGE_CODE_RE.fullmatch(lang):
+                    raise ValueError(f"models.json entry {mid} has invalid language code: {lang!r}")
+                if lang in seen_langs:
+                    raise ValueError(f"models.json entry {mid} has duplicate language code: {lang!r}")
+                seen_langs.add(lang)
         status = entry.get("status")
         if not isinstance(status, str) or status not in ("available", "coming_soon"):
             raise ValueError(f"Invalid model status for {mid}: {status!r}")

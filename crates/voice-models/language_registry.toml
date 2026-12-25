@@ -3,6 +3,7 @@
 # Drives:
 #   - Rust:   crates/voice-models/build.rs -> OUT_DIR/language_registry_gen.rs
 #   - Kotlin: scripts/gen_language_registry.py -> app/android/app/src/main/kotlin/io/bellbird/tts/speech/LanguageRegistryGen.kt
+#   - Dart:   scripts/gen_language_registry.py -> app/lib/core/platform/models/language_registry_gen.dart
 #
 # Declares the 30 official VoxCPM2 languages (strict superset of Ming 3.0's 7 languages).
 # Every `sample_text` is short, neutral, literary, BMP-safe, and free of quotes/escapes.

@@ -116,6 +116,7 @@ internal fun buildEngineStatusMap(
         "supportsBatch4" to (effectiveReady && !isMusic && snap.supportsBatch4),
         "supportsStyleControl" to (effectiveReady && !isMusic && snap.supportsStyleControl),
         "supportsVoiceCloning" to (effectiveReady && !isMusic && snap.supportsVoiceCloning),
+        "supportedLanguages" to if (effectiveReady && !isMusic) snap.supportedLanguages else emptyList<String>(),
         "initState" to Diagnostics.engine.init.name,
         "recovery" to CrashLoopGuard.state.name,
     )
@@ -1735,18 +1736,16 @@ object EngineBridge {
         return nativeListVoicesJson()
     }
 
-    private fun parseSupportedLanguagesJson(raw: String?): List<String>? {
+    internal fun parseSupportedLanguagesJson(raw: String?): List<String>? {
         if (raw.isNullOrBlank()) return null
         return try {
-            val arr = JSONArray(raw)
-            val codes = mutableListOf<String>()
-            for (i in 0 until arr.length()) {
-                val code = arr.optString(i).trim()
-                if (code.isNotEmpty()) codes.add(code)
+            val arr = io.bellbird.tts.engine.StrictJsonParser(raw).parseRootArray()
+            val codes = arr.mapNotNull { item ->
+                (item as? String)?.trim()?.takeIf { it.isNotEmpty() }
             }
-            if (codes.isEmpty()) null else LanguageRegistryGen.normalizeSupportedLanguages(codes)
+            if (codes.isEmpty()) null else LanguageRegistryGen.normalizeRuntimeLanguageCodes(codes).takeIf { it.isNotEmpty() }
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to parse supported languages JSON: ${e.message}")
+            runCatching { Log.w(TAG, "Failed to parse supported languages JSON: ${e.message}") }
             null
         }
     }

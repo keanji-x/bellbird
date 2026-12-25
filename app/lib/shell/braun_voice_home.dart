@@ -559,6 +559,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       onOpenVoiceSheet: _ttsCoordinator.openVoiceSheet,
       onCreateRole: () => _ttsCoordinator.manageRole(null),
       onOpenExcerptSheet: _ttsCoordinator.openExcerptSheet,
+      onOpenReadingLanguageSheet: _ttsCoordinator.openReadingLanguageSheet,
       onOpenSettings: _openSettings,
       onEnableReading: _enableReading,
       onSwitchVoiceByDelta: (delta) =>

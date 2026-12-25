@@ -29,6 +29,7 @@ enum ModelCatalogStatus {
 }
 
 final RegExp _safeIdRegex = RegExp(r'^[a-z0-9][a-z0-9_-]{0,63}$');
+final RegExp _safeLanguageCodeRegex = RegExp(r'^[a-z]{2,3}$');
 final RegExp _safeFilenameRegex = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$');
 final RegExp _sha256HexRegex = RegExp(r'^[0-9a-f]{64}$');
 final RegExp _forbiddenPercentEscapeRegex = RegExp(
@@ -229,6 +230,7 @@ class ModelCatalogEntry {
     required this.name,
     required this.sizeBytes,
     required this.capabilities,
+    this.languages = const [],
     required this.status,
     required this.targets,
   });
@@ -237,6 +239,7 @@ class ModelCatalogEntry {
   final String name;
   final int sizeBytes;
   final List<ModelCapability> capabilities;
+  final List<String> languages;
   final ModelCatalogStatus status;
   final Map<String, ModelTargetArtifact> targets;
 
@@ -263,6 +266,21 @@ class ModelCatalogEntry {
       if (cap is! String || cap.isEmpty) return null;
       capabilities.add(ModelCapability.fromWire(cap));
     }
+    List<String> languages = const [];
+    if (raw.containsKey('languages')) {
+      final rawLangs = raw['languages'];
+      if (rawLangs is! List || rawLangs.isEmpty) return null;
+      final seen = <String>{};
+      final parsedLangs = <String>[];
+      for (final item in rawLangs) {
+        if (item is! String || !_safeLanguageCodeRegex.hasMatch(item)) {
+          return null;
+        }
+        if (!seen.add(item)) return null;
+        parsedLangs.add(item);
+      }
+      languages = List.unmodifiable(parsedLangs);
+    }
     if (rawStatus is! String) return null;
     final status = ModelCatalogStatus.tryFromWire(rawStatus);
     if (status == null) return null;
@@ -282,6 +300,7 @@ class ModelCatalogEntry {
       name: name,
       sizeBytes: sizeBytes,
       capabilities: List.unmodifiable(capabilities),
+      languages: languages,
       status: status,
       targets: Map.unmodifiable(targets),
     );

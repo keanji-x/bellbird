@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate or verify Kotlin language metadata from `crates/voice-models/language_registry.toml`.
+"""Generate or verify Kotlin and Dart language metadata from `crates/voice-models/language_registry.toml`.
+
+Outputs:
+    - `app/android/app/src/main/kotlin/io/bellbird/tts/speech/LanguageRegistryGen.kt`
+    - `app/lib/core/platform/models/language_registry_gen.dart`
 
 Usage:
     python3 scripts/gen_language_registry.py --write
@@ -21,8 +25,17 @@ KOTLIN_GEN_PATH = (
     REPO_ROOT
     / "app/android/app/src/main/kotlin/io/bellbird/tts/speech/LanguageRegistryGen.kt"
 )
+DART_GEN_PATH = (
+    REPO_ROOT / "app/lib/core/platform/models/language_registry_gen.dart"
+)
 
 ALLOWED_SCRIPT_CLASSES = frozenset({"cjk", "spaced", "unspaced_seasia", "rtl"})
+_DART_SCRIPT_CLASS = {
+    "cjk": "cjk",
+    "spaced": "spaced",
+    "unspaced_seasia": "unspacedSeasia",
+    "rtl": "rtl",
+}
 ALLOWED_KEYS = frozenset(
     {
         "code",
@@ -43,15 +56,57 @@ _RE_ISO3166_3 = re.compile(r"^[A-Z]{3}$")
 
 
 def _kt_str(value: str) -> str:
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("$", "\\$")
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+    """Return a safely escaped Kotlin double-quoted string literal."""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected string for Kotlin literal, got {type(value).__name__}")
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "$":
+            out.append("\\$")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _dart_str(value: str) -> str:
+    """Return a safely escaped Dart single-quoted string literal."""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected string for Dart literal, got {type(value).__name__}")
+    out: list[str] = ["'"]
+    for ch in value:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == "'":
+            out.append("\\'")
+        elif ch == "$":
+            out.append("\\$")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append("'")
+    return "".join(out)
 
 
 def load_language_registry(registry_path: Path = REGISTRY_PATH) -> dict[str, Any]:
@@ -164,12 +219,158 @@ def render_kotlin(data: dict[str, Any]) -> str:
         "        return if (out.isEmpty()) DEFAULT_SUPPORTED_LANGUAGES else out.toList()",
         "    }",
         "",
+        '    private val FUTURE_TAG_RE = Regex("^[a-z]{2,3}$")',
+        "",
+        "    fun normalizeRuntimeLanguageCodes(raw: Iterable<String>): List<String> {",
+        "        val out = linkedSetOf<String>()",
+        "        for (item in raw) {",
+        "            val sub = primarySubtag(item) ?: continue",
+        "            val canonical = BY_TAG[sub]?.code ?: if (FUTURE_TAG_RE.matches(sub)) sub else null",
+        "            if (canonical != null) out.add(canonical)",
+        "        }",
+        "        return out.toList()",
+        "    }",
+        "",
         "    fun sampleTextFor(tag: String?): String =",
         '        (lookupByTag(tag) ?: BY_CODE.getValue("zh")).sampleText',
         "}",
         "",
     ]
     return "\n".join(lines)
+
+
+def render_dart(data: dict[str, Any]) -> str:
+    lines = [
+        "// AUTO-GENERATED from crates/voice-models/language_registry.toml. DO NOT EDIT BY HAND.",
+        "// Regenerate with: python3 scripts/gen_language_registry.py --write",
+        "// Verify sync with: python3 scripts/gen_language_registry.py --check",
+        "",
+        "enum LanguageScriptClass { cjk, spaced, unspacedSeasia, rtl }",
+        "",
+        "class LanguageMetadata {",
+        "  const LanguageMetadata({",
+        "    required this.code,",
+        "    required this.defaultRegion,",
+        "    required this.endonym,",
+        "    required this.scriptClass,",
+        "    required this.sampleText,",
+        "  });",
+        "",
+        "  final String code;",
+        "  final String defaultRegion;",
+        "  final String endonym;",
+        "  final LanguageScriptClass scriptClass;",
+        "  final String sampleText;",
+        "",
+        "  bool get isRtl => scriptClass == LanguageScriptClass.rtl;",
+        "  bool get isTallScript => scriptClass == LanguageScriptClass.unspacedSeasia;",
+        "}",
+        "",
+        "abstract final class LanguageRegistryGen {",
+        "  static const List<String> defaultSupportedLanguages = ['zh', 'en'];",
+        "",
+        "  static final RegExp _futureTagRe = RegExp(r'^[a-z]{2,3}$');",
+        "",
+    ]
+    for e in data["language"]:
+        dart_script = _DART_SCRIPT_CLASS[e["script_class"]]
+        const_name = f"_{e['code']}"
+        lines.append(
+            f"  static const LanguageMetadata {const_name} = LanguageMetadata("
+            f"code: {_dart_str(e['code'])}, "
+            f"defaultRegion: {_dart_str(e['default_region'])}, "
+            f"endonym: {_dart_str(e['endonym'])}, "
+            f"scriptClass: LanguageScriptClass.{dart_script}, "
+            f"sampleText: {_dart_str(e['sample_text'])});"
+        )
+    lines += [
+        "",
+        "  static const List<LanguageMetadata> all = [",
+    ]
+    for e in data["language"]:
+        lines.append(f"    _{e['code']},")
+    lines += [
+        "  ];",
+        "",
+        "  static const Map<String, LanguageMetadata> byCode = {",
+    ]
+    for e in data["language"]:
+        lines.append(f"    {_dart_str(e['code'])}: _{e['code']},")
+    lines += [
+        "  };",
+        "",
+        "  static const Map<String, String> aliasToCode = {",
+    ]
+    for e in data["language"]:
+        code = e["code"]
+        tags = [code, e["iso639_3"], *e.get("iso639_aliases", [])]
+        for tag in tags:
+            lines.append(f"    {_dart_str(tag)}: {_dart_str(code)},")
+    lines += [
+        "  };",
+        "",
+        "  static String? primarySubtag(String? tag) {",
+        "    if (tag == null) return null;",
+        "    final norm = tag.trim().toLowerCase();",
+        "    if (norm.isEmpty) return null;",
+        "    final dashIdx = norm.indexOf('-');",
+        "    final underIdx = norm.indexOf('_');",
+        "    var sep = -1;",
+        "    if (dashIdx >= 0 && underIdx >= 0) {",
+        "      sep = dashIdx < underIdx ? dashIdx : underIdx;",
+        "    } else if (dashIdx >= 0) {",
+        "      sep = dashIdx;",
+        "    } else if (underIdx >= 0) {",
+        "      sep = underIdx;",
+        "    }",
+        "    final sub = sep >= 0 ? norm.substring(0, sep) : norm;",
+        "    return sub.isEmpty ? null : sub;",
+        "  }",
+        "",
+        "  static String? canonicalCode(String? tag) {",
+        "    final sub = primarySubtag(tag);",
+        "    if (sub == null) return null;",
+        "    return aliasToCode[sub];",
+        "  }",
+        "",
+        "  static LanguageMetadata? lookup(String? tag) {",
+        "    final code = canonicalCode(tag);",
+        "    return code == null ? null : byCode[code];",
+        "  }",
+        "",
+        "  static List<String> normalizeSupportedLanguages(Iterable<Object?> raw) {",
+        "    final seen = <String>{};",
+        "    final out = <String>[];",
+        "    for (final item in raw) {",
+        "      if (item is! String) continue;",
+        "      final sub = primarySubtag(item);",
+        "      if (sub == null) continue;",
+        "      final canonical = aliasToCode[sub] ?? (_futureTagRe.hasMatch(sub) ? sub : null);",
+        "      if (canonical != null && seen.add(canonical)) {",
+        "        out.add(canonical);",
+        "      }",
+        "    }",
+        "    if (out.isEmpty) return const [];",
+        "    return List.unmodifiable(out);",
+        "  }",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def rendered_outputs(data: dict[str, Any]) -> dict[Path, str]:
+    return {
+        KOTLIN_GEN_PATH: render_kotlin(data),
+        DART_GEN_PATH: render_dart(data),
+    }
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(REPO_ROOT))
+    except ValueError:
+        return str(path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -179,17 +380,23 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
 
-    rendered = render_kotlin(load_language_registry())
+    outputs = rendered_outputs(load_language_registry())
     if args.write:
-        KOTLIN_GEN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        KOTLIN_GEN_PATH.write_text(rendered, encoding="utf-8")
-        print(f"[wrote] {KOTLIN_GEN_PATH.relative_to(REPO_ROOT)}")
+        for path, rendered in outputs.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(rendered.encode("utf-8"))
+            print(f"[wrote] {_display_path(path)}")
         return 0
-    if not KOTLIN_GEN_PATH.exists() or KOTLIN_GEN_PATH.read_text(encoding="utf-8") != rendered:
-        print(f"[out-of-sync] {KOTLIN_GEN_PATH.relative_to(REPO_ROOT)} (run --write)", file=sys.stderr)
-        return 1
-    print(f"[ok] {KOTLIN_GEN_PATH.relative_to(REPO_ROOT)} is in sync with language_registry.toml")
-    return 0
+
+    stale = False
+    for path, rendered in outputs.items():
+        rel = _display_path(path)
+        if not path.is_file() or path.read_bytes() != rendered.encode("utf-8"):
+            print(f"[out-of-sync] {rel} (run --write)", file=sys.stderr)
+            stale = True
+            continue
+        print(f"[ok] {rel} is in sync with language_registry.toml")
+    return 1 if stale else 0
 
 
 if __name__ == "__main__":

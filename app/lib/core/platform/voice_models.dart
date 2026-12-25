@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart' show StringCharacters;
 
 import '../design/morandi_palettes.dart';
+import 'models/language_registry_gen.dart';
 
 /// Shared role-editor input and storage bounds mirrored in `VoicePreferences` and Rust `style.rs`.
 abstract final class RoleLimits {
@@ -365,6 +367,7 @@ class SamplePassage {
   bool get isEnglish => languageCode == 'en';
   bool get isSpanish => languageCode == 'es';
   bool get isThai => languageCode == 'th';
+  bool get hasContent => lines.isNotEmpty;
 
   String separatorAfter(int index) {
     final seps = lineSeparators;
@@ -740,6 +743,92 @@ class SamplePassage {
     };
   }
 
+  /// Splits a short literary registry sample cleanly at clause punctuation
+  /// (CJK, Latin, Arabic, Devanagari, Myanmar, Khmer) or word boundaries while
+  /// keeping `lines.join(sep)` faithful to the original text.
+  static (List<String>, List<String>) _wrapRegistrySample(String sampleText) {
+    final text = sampleText.trim();
+    if (text.isEmpty) return (const [''], const []);
+    final punctBreak = RegExp(
+      r'[^，。！？；、,.!?;،؛؟।။។]+[，。！？；、,.!?;،؛؟।။។]+|[^，。！？；、,.!?;،؛؟।။។]+',
+    );
+    final rawClauses = punctBreak.allMatches(text).toList();
+    if (rawClauses.length >= 2) {
+      final lines = <String>[];
+      final seps = <String>[];
+      var prevEnd = 0;
+      for (final m in rawClauses) {
+        final slice = m.group(0)!;
+        final leadWs = slice.length - slice.trimLeft().length;
+        final trimRightLen = slice.trimRight().length;
+        final clause = slice.trim();
+        if (clause.isEmpty) continue;
+        if (lines.isNotEmpty) {
+          seps.add(text.substring(prevEnd, m.start + leadWs));
+        }
+        lines.add(clause);
+        prevEnd = m.start + trimRightLen;
+      }
+      if (lines.length >= 2) return (lines, seps);
+    }
+
+    // Fall back to balanced word-boundary splitting for single-clause spaced text.
+    final wordRe = RegExp(r'\S+');
+    final words = wordRe.allMatches(text).toList();
+    if (words.length >= 5) {
+      final mid = (words.length / 2).ceil();
+      final splitBoundary = words[mid].start;
+      final prevWordEnd = words[mid - 1].end;
+      return (
+        [text.substring(0, prevWordEnd), text.substring(splitBoundary)],
+        [text.substring(prevWordEnd, splitBoundary)],
+      );
+    }
+    return ([text], const []);
+  }
+
+  /// Resolves a preview passage for any TTS reading language code:
+  /// - `zh`/`en`/`es`/`th` return curated multi-line passages;
+  /// - other registry languages wrap `LanguageRegistryGen.sampleText`;
+  /// - unknown future language codes fall back safely without throwing.
+  factory SamplePassage.forReadingLanguage(String code) {
+    final norm =
+        LanguageRegistryGen.canonicalCode(code) ??
+        LanguageRegistryGen.primarySubtag(code) ??
+        code.trim().toLowerCase();
+    switch (norm) {
+      case 'zh':
+        return curatedPassages.first;
+      case 'en':
+        return englishDefault;
+      case 'es':
+        return spanishDefault;
+      case 'th':
+        return thaiDefault;
+    }
+    final spec = LanguageRegistryGen.lookup(norm);
+    if (spec != null) {
+      final (lines, seps) = _wrapRegistrySample(spec.sampleText);
+      return SamplePassage(
+        id: 'registry_${spec.code}',
+        title: spec.endonym,
+        lines: lines,
+        lineSeparators: seps,
+        isCustom: false,
+        languageCode: spec.code,
+      );
+    }
+    final safeCode = norm.isEmpty ? 'und' : norm;
+    return SamplePassage(
+      id: 'unlisted_$safeCode',
+      title: safeCode.toUpperCase(),
+      lines: const [],
+      lineSeparators: const [],
+      isCustom: false,
+      languageCode: safeCode,
+    );
+  }
+
   static List<SamplePassage> curatedForLanguage({
     String? languageCode,
     bool preferEnglish = false,
@@ -820,6 +909,7 @@ class EngineStatus {
     this.htpActive,
     this.supportsStyleControl = false,
     this.supportsVoiceCloning = false,
+    this.supportedLanguages = const [],
     this.modality = 'tts',
     this.initState = 'UNKNOWN',
     this.recovery = 'NONE',
@@ -836,6 +926,7 @@ class EngineStatus {
   final bool? htpActive;
   final bool supportsStyleControl;
   final bool supportsVoiceCloning;
+  final List<String> supportedLanguages;
   final String modality;
   final String initState;
   final String recovery;
@@ -851,6 +942,11 @@ class EngineStatus {
     return 'tts';
   }
 
+  static List<String> _parseSupportedLanguages(Object? raw) {
+    if (raw is! List) return const [];
+    return LanguageRegistryGen.normalizeSupportedLanguages(raw);
+  }
+
   EngineStatus withAcceleration(bool? active) {
     if (!ready || active == null || active == htpActive) return this;
     return EngineStatus(
@@ -863,6 +959,7 @@ class EngineStatus {
       htpActive: active,
       supportsStyleControl: supportsStyleControl,
       supportsVoiceCloning: supportsVoiceCloning,
+      supportedLanguages: supportedLanguages,
       modality: modality,
       initState: initState,
       recovery: recovery,
@@ -880,9 +977,45 @@ class EngineStatus {
       error: map['error'] as String?,
       supportsStyleControl: map['supportsStyleControl'] == true,
       supportsVoiceCloning: map['supportsVoiceCloning'] == true,
+      supportedLanguages: _parseSupportedLanguages(map['supportedLanguages']),
       modality: _parseModality(map['modality']),
       initState: (map['initState'] as String?) ?? 'UNKNOWN',
       recovery: (map['recovery'] as String?) ?? 'NONE',
     );
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EngineStatus &&
+          other.ready == ready &&
+          other.engineGeneration == engineGeneration &&
+          other.modelName == modelName &&
+          other.modelSourceKey == modelSourceKey &&
+          other.localFileStamp == localFileStamp &&
+          other.error == error &&
+          other.htpActive == htpActive &&
+          other.supportsStyleControl == supportsStyleControl &&
+          other.supportsVoiceCloning == supportsVoiceCloning &&
+          listEquals(other.supportedLanguages, supportedLanguages) &&
+          other.modality == modality &&
+          other.initState == initState &&
+          other.recovery == recovery;
+
+  @override
+  int get hashCode => Object.hash(
+    ready,
+    engineGeneration,
+    modelName,
+    modelSourceKey,
+    localFileStamp,
+    error,
+    htpActive,
+    supportsStyleControl,
+    supportsVoiceCloning,
+    Object.hashAll(supportedLanguages),
+    modality,
+    initState,
+    recovery,
+  );
 }

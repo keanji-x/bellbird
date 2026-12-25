@@ -514,6 +514,7 @@ class VoiceCatalogTest {
         assertEquals(true, ttsMap["supportsBatch4"])
         assertEquals(true, ttsMap["supportsStyleControl"])
         assertEquals(true, ttsMap["supportsVoiceCloning"])
+        assertEquals(listOf("zh", "en"), ttsMap["supportedLanguages"])
         val ttsReadiness = evaluateAidlTtsReadiness(initialized = true, snap = ttsSnap, initError = null)
         assertTrue(ttsReadiness.ready)
         assertFalse(ttsReadiness.isMusic)
@@ -533,16 +534,18 @@ class VoiceCatalogTest {
         assertEquals(false, musicMap["supportsBatch4"])
         assertEquals(false, musicMap["supportsStyleControl"])
         assertEquals(false, musicMap["supportsVoiceCloning"])
+        assertEquals(emptyList<String>(), musicMap["supportedLanguages"])
         val musicReadiness = evaluateAidlTtsReadiness(initialized = true, snap = musicSnap, initError = null)
         assertFalse(musicReadiness.ready)
         assertTrue(musicReadiness.isMusic)
         assertNotNull(musicReadiness.error)
 
-        // Both cold/unready and ready maps carry the exact same key set (including supportsBatch4).
+        // Both cold/unready and ready maps carry the exact same key set (including supportsBatch4 and supportedLanguages).
         val coldMap = buildEngineStatusMap(ready = false, snap = null, error = "missing")
         assertEquals("unknown", coldMap["modality"])
         assertEquals(false, coldMap["ready"])
         assertEquals(false, coldMap["supportsBatch4"])
+        assertEquals(emptyList<String>(), coldMap["supportedLanguages"])
         assertEquals(ttsMap.keys, musicMap.keys)
         assertEquals(ttsMap.keys, coldMap.keys)
 

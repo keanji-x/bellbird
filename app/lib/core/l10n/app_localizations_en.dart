@@ -1837,4 +1837,39 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioWaveformSemantics => 'Audio waveform';
+
+  @override
+  String get readingLanguageSheetTitle => 'Reading Language';
+
+  @override
+  String get readingLanguageTooltip => 'Switch reading language';
+
+  @override
+  String readingLanguageFallbackNotice(
+    String unsupportedLang,
+    String fallbackLang,
+  ) {
+    return 'Current model doesn\'t support $unsupportedLang. Switched to $fallbackLang.';
+  }
+
+  @override
+  String get modelInfoLanguagesLabel => 'Languages';
+
+  @override
+  String modelLanguageCount(int count) {
+    return '$count languages';
+  }
+
+  @override
+  String readingLanguageCountSummary(int count) {
+    return 'Current model supports $count languages';
+  }
+
+  @override
+  String unlistedLanguageCustomHint(String language) {
+    return 'No built-in sample for $language yet. Enter custom text to preview.';
+  }
+
+  @override
+  String get unlistedLanguageCustomAction => 'Enter text';
 }

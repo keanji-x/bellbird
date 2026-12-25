@@ -1835,4 +1835,39 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioWaveformSemantics => 'คลื่นเสียง';
+
+  @override
+  String get readingLanguageSheetTitle => 'ภาษาสำหรับอ่าน';
+
+  @override
+  String get readingLanguageTooltip => 'เปลี่ยนภาษาสำหรับอ่าน';
+
+  @override
+  String readingLanguageFallbackNotice(
+    String unsupportedLang,
+    String fallbackLang,
+  ) {
+    return 'โมเดลปัจจุบันไม่รองรับ $unsupportedLang เปลี่ยนเป็น $fallbackLang แล้ว';
+  }
+
+  @override
+  String get modelInfoLanguagesLabel => 'ภาษาที่รองรับ';
+
+  @override
+  String modelLanguageCount(int count) {
+    return '$count ภาษา';
+  }
+
+  @override
+  String readingLanguageCountSummary(int count) {
+    return 'โมเดลปัจจุบันรองรับ $count ภาษา';
+  }
+
+  @override
+  String unlistedLanguageCustomHint(String language) {
+    return 'ยังไม่มีตัวอย่างในตัวสำหรับ $language กรุณาพิมพ์ข้อความเพื่อทดลองฟัง';
+  }
+
+  @override
+  String get unlistedLanguageCustomAction => 'พิมพ์ข้อความ';
 }

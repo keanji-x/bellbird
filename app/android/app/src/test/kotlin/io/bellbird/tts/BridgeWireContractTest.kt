@@ -48,8 +48,12 @@ class BridgeWireContractTest {
                 }
             }
             is List<*> -> {
-                assertTrue("$path expected non-empty List, got ${actual?.javaClass}", actual is List<*> && expected.isNotEmpty() && actual.isNotEmpty())
-                (actual as List<*>).forEachIndexed { idx, item -> assertType("$path[$idx]", expected[0], item) }
+                if (expected.isEmpty()) {
+                    assertTrue("$path expected empty List, got $actual", actual is List<*> && actual.isEmpty())
+                } else {
+                    assertTrue("$path expected non-empty List, got ${actual?.javaClass}", actual is List<*> && actual.isNotEmpty())
+                    (actual as List<*>).forEachIndexed { idx, item -> assertType("$path[$idx]", expected[0], item) }
+                }
             }
         }
     }
