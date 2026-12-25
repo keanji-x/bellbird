@@ -1443,19 +1443,25 @@ class MusicRadioController extends ChangeNotifier {
         _recordRevokedSegmentId(handoffId, lyricId);
       }
     }
-    final canRescheduleFreeRadio =
-        _playbackMode == MusicPlaybackMode.radio &&
-        _snap.playingFavoriteId == null &&
-        _continuation.continuousRadioActive &&
-        !_continuation.bufferingPaused &&
-        !_continuation.explicitlyStopped &&
-        (_snap.isPlaying || _snap.isIdle);
     if (_asyncQueue.activeJobMeta?.lyricId == lyricId) {
+      final wasWaitingResume =
+          _asyncQueue.isWaitingForResume && _snap.isGenerating;
+      if (wasWaitingResume) {
+        _asyncQueue.clearWaitingResumeForCommit();
+        _snap.state = MusicPlaybackState.idle;
+      }
       _recordRevokedSegmentId(_asyncQueue.activeSegmentId, lyricId);
       unawaited(_asyncQueue.cancel(reason: 'lyric_revoked'));
+      final canRescheduleFreeRadio =
+          _playbackMode == MusicPlaybackMode.radio &&
+          _snap.playingFavoriteId == null &&
+          _continuation.continuousRadioActive &&
+          !_continuation.bufferingPaused &&
+          !_continuation.explicitlyStopped &&
+          (_snap.isPlaying || _snap.isIdle);
       if (canRescheduleFreeRadio) {
         if (allowAutoPrebuffer) {
-          _asyncQueue.ensureProducing();
+          _asyncQueue.ensureProducing(force: wasWaitingResume);
         } else if (_snap.isIdle) {
           final alt = _endless.pickInstantLocalSlot();
           if (alt != null && alt.track != null) {

@@ -317,11 +317,16 @@ class MusicAsyncQueueDriver {
             } else if ((snap.isIdle ||
                     (snap.isGenerating && _waitingResumeForCommit)) &&
                 _canProduceMode) {
+              final wasWaitingResume =
+                  snap.isGenerating && _waitingResumeForCommit;
               _waitingResumeForCommit = false;
               if (!revoked) {
                 _onPlayCachedIfWaiting(segId);
               } else {
-                ensureProducing();
+                if (wasWaitingResume) {
+                  snap.state = MusicPlaybackState.idle;
+                }
+                ensureProducing(force: wasWaitingResume);
               }
             }
             _onReadinessChanged();
@@ -375,6 +380,9 @@ class MusicAsyncQueueDriver {
     final nextAllowed = allowsAutoPrebufferForThermal(nextThermal);
     if (prevAllowed && !nextAllowed) {
       if (isProducing) {
+        if (_waitingResumeForCommit && snap.isGenerating) {
+          snap.state = MusicPlaybackState.idle;
+        }
         unawaited(cancel(reason: 'thermal_critical'));
       }
       if (snap.isIdle && _canProduceMode) {
