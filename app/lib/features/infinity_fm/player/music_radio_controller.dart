@@ -1247,7 +1247,6 @@ class MusicRadioController extends ChangeNotifier {
         _snap.isPlaying &&
         _snap.playingFavoriteId == null;
     final catalog = _endless.buildUnifiedCatalog();
-    var clearReplay = false;
     final stagedId = _replay.trackId;
     if (stagedId != null &&
         stagedId.isNotEmpty &&
@@ -1255,7 +1254,10 @@ class MusicRadioController extends ChangeNotifier {
       final t = catalog.where((c) => c.id == stagedId).firstOrNull;
       if (t == null || t.lyricId == lyricId) {
         _recordRevokedSegmentId(stagedId, lyricId);
-        clearReplay = true;
+        _replay.clearStagedOnly();
+        if (isActiveFreeRadio && _replay.handoffSegmentId == null) {
+          unawaited(_endless.stageBestReplayIfEligible());
+        }
       }
     }
     final handoffId = _replay.handoffSegmentId;
@@ -1263,12 +1265,7 @@ class MusicRadioController extends ChangeNotifier {
       final t = catalog.where((c) => c.id == handoffId).firstOrNull;
       if (t == null || t.lyricId == lyricId) {
         _recordRevokedSegmentId(handoffId, lyricId);
-        clearReplay = true;
       }
-    }
-    if (clearReplay) {
-      _replay.clearAll();
-      if (isActiveFreeRadio) unawaited(_endless.stageBestReplayIfEligible());
     }
     if (_rolling.prebufferedMeta?.lyricId == lyricId) {
       _recordRevokedSegmentId(
@@ -1311,13 +1308,20 @@ class MusicRadioController extends ChangeNotifier {
     }
     (_pendingPoolDisableTokens[lyricId] ??= <int>{}).add(token);
     _invalidateQueuedTracksForLyric(lyricId);
+    var ok = false;
     try {
-      return await _studioController.setLyricInRadioPool(lyricId, false);
+      ok = await _studioController.setLyricInRadioPool(lyricId, false);
+      return ok;
     } finally {
       final tokens = _pendingPoolDisableTokens[lyricId];
       tokens?.remove(token);
       if (tokens != null && tokens.isEmpty) {
         _pendingPoolDisableTokens.remove(lyricId);
+      }
+      if (!ok &&
+          (_pendingPoolDisableTokens[lyricId]?.isEmpty ?? true) &&
+          _studioController.lyricById(lyricId)?.inRadioPool == true) {
+        _revokedSegmentLyricIds.removeWhere((_, v) => v == lyricId);
       }
     }
   }

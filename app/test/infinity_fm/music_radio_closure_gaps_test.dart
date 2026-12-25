@@ -273,7 +273,8 @@ void main() {
       await pumpEventQueue();
       expect([fake.startCalls.length, fake.startCalls.last.lyricId], [startsRe + 1, isNull]);
 
-      // Re-enable clears _revokedSegmentLyricIds for p2 so v_ho can play cleanly after being revoked & re-authorized.
+      // Re-enable clears _revokedSegmentLyricIds while preserving handoff identity so v_ho is ADOPTED cleanly.
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
       fake.emitMusicEvent(const MusicPlaybackEvent(
         state: MusicPlaybackState.playing, segmentId: 'inst_1', presetId: 'lofi_piano',
         positionMs: 15000, durationMs: 29440, npuReleased: true, stagedReplayHandoff: true,
@@ -285,10 +286,31 @@ void main() {
       final startsOk = fake.startCalls.length;
       fake.emitMusicEvent(const MusicPlaybackEvent(
         state: MusicPlaybackState.playing, segmentId: 'v_ho', presetId: 'lofi_piano',
-        positionMs: 100, durationMs: 29440, eventSeq: 7,
+        positionMs: 1500, durationMs: 29440, eventSeq: 7,
       ));
       await pumpEventQueue();
-      expect(fake.startCalls.length, startsOk);
+      expect([fake.startCalls.length, ctrl.segmentId, ctrl.state, ctrl.positionMs], [startsOk, 'v_ho', MusicPlaybackState.playing, 1500]);
+
+      // R5 P2: failed disable rollback clears _revokedSegmentLyricIds so subsequent playing is legitimately adopted.
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'inst_1', presetId: 'lofi_piano',
+        positionMs: 16000, durationMs: 29440, npuReleased: true, stagedReplayHandoff: true,
+        stagedReplayGen: 4, stagedReplayTrackId: 'v_ho', stagedReplaySource: 'cached', eventSeq: 8,
+      ));
+      await pumpEventQueue();
+      final failDisable = Completer<bool>();
+      fake.saveStudioGates.add(failDisable);
+      final disableFut = ctrl.setLyricInRadioPool(p2.id, false);
+      failDisable.complete(false);
+      expect(await disableFut, isFalse);
+      final startsRollback = fake.startCalls.length;
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'v_ho', presetId: 'lofi_piano',
+        positionMs: 2200, durationMs: 29440, eventSeq: 9,
+      ));
+      await pumpEventQueue();
+      expect([fake.startCalls.length, ctrl.segmentId, ctrl.state, ctrl.positionMs], [startsRollback, 'v_ho', MusicPlaybackState.playing, 2200]);
     });
 
     test('cached pool vocal track is eligible only while opted-in and excluded from interludeCount', () {
