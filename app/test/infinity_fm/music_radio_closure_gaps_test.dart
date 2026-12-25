@@ -57,11 +57,15 @@ MusicCachedTrack _cachedTrack({
 
 void main() {
   group('GAP 1: lyric pool sampling, ref-counted opt-in, promotion & invalidation', () {
-    test('alternates opted-in pool lyrics with LRU rotation, delete cleanup, and zero tune mutation', () async {
+    test('alternates opted-in pool lyrics strictly in background disk queue with LRU rotation, delete cleanup, and zero tune mutation', () async {
       final fake = _ClosureBridge()
         ..stageLocalOk = false
         ..musicSessionHistory = MusicSessionHistory(tracks: [_cachedTrack(id: 'inst_1')]);
-      final ctrl = MusicRadioController(bridge: fake, initialSeed: 100);
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        initialSeed: 100,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+      );
       addTearDown(ctrl.dispose);
       await ctrl.activate();
 
@@ -71,30 +75,41 @@ void main() {
       await ctrl.setLyricInRadioPool(poolA.id, true);
       await ctrl.setLyricInRadioPool(poolB.id, true);
 
+      // Foreground live stream stays instrumental so pooled vocals only play after full disk write.
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
       await pumpEventQueue();
-      final first = fake.startCalls.last;
+      expect(fake.startCalls.last.lyricId, isNull);
+
+      // Background disk job #1 picks opted-in user lyric (never private draft).
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      final first = fake.musicRenderToCacheCalls.last;
       expect(first.lyricId, isIn([poolA.id, poolB.id]));
       expect(first.lyricId, isNot(priv.id));
       expect(((jsonDecode(first.requestJson) as Map)['lyrics'] as String).trim(), isNotEmpty);
       expect([ctrl.tune.customLyrics, ctrl.tune.activeLyricId], [isNull, isNull]);
 
-      await ctrl.skipNext();
+      // Background job #2 alternates back to instrumental.
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
       await pumpEventQueue();
-      expect(fake.startCalls.last.lyricId, isNull);
-      expect((jsonDecode(fake.startCalls.last.requestJson) as Map)['lyrics'], '');
+      final second = fake.musicRenderToCacheCalls.last;
+      expect(second.lyricId, isNull);
+      expect((jsonDecode(second.requestJson) as Map)['lyrics'], '');
 
-      await ctrl.skipNext();
+      // Background job #3 rotates LRU to the other user pool lyric.
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
       await pumpEventQueue();
-      expect(fake.startCalls.last.lyricId, isIn([poolA.id, poolB.id]));
-      expect(fake.startCalls.last.lyricId, isNot(first.lyricId));
+      final third = fake.musicRenderToCacheCalls.last;
+      expect(third.lyricId, isIn([poolA.id, poolB.id]));
+      expect(third.lyricId, isNot(first.lyricId));
 
+      // Deleting poolA leaves poolB as sole user pool lyric on the next vocal turn.
       await ctrl.deleteLyricDraft(poolA.id);
-      await ctrl.skipNext();
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
       await pumpEventQueue();
-      await ctrl.skipNext();
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
       await pumpEventQueue();
-      expect(fake.startCalls.last.lyricId, poolB.id);
+      expect(fake.musicRenderToCacheCalls.last.lyricId, poolB.id);
     });
 
     test('guards private/cold/no-vocal/rolling and concurrent ref-counted opt-in persistence', () async {
@@ -145,8 +160,12 @@ void main() {
       final draft = (await ctrl.saveLyricDraft(title: 'Promo', rawLyrics: '[verse]\nPromote me now'))!;
       await ctrl.singLyricImmediately(draft.id);
       expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isTrue);
-      await ctrl.singLyricImmediately(LyricDraft.builtInSamples.first.id);
-      expect(ctrl.studio.lyricById(LyricDraft.builtInSamples.first.id)?.inRadioPool, isFalse);
+      // Built-in sample explicitly opted out stays opted out even after singLyricImmediately.
+      final builtInId = LyricDraft.builtInSamples.first.id;
+      expect(ctrl.studio.lyricById(builtInId)?.inRadioPool, isTrue);
+      await ctrl.setLyricInRadioPool(builtInId, false);
+      await ctrl.singLyricImmediately(builtInId);
+      expect(ctrl.studio.lyricById(builtInId)?.inRadioPool, isFalse);
 
       final cancelled = (await ctrl.saveLyricDraft(title: 'Cancelled', rawLyrics: '[verse]\nStop mid lock'))!;
       fake.nextStartGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();

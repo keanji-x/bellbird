@@ -264,7 +264,9 @@ void main() {
       expect((store.lyricById(draft.id)!.inRadioPool, store.lyricById(draft.id)!.revision), (true, 1));
 
       final builtInId = LyricDraft.builtInSamples.first.id;
-      expect(store.lyricById(builtInId)!.inRadioPool, isFalse);
+      expect(store.lyricById(builtInId)!.inRadioPool, isTrue);
+      expect(store.setLyricInRadioPool(builtInId, false), isTrue);
+      expect(store.allLyrics.firstWhere((d) => d.id == builtInId).inRadioPool, isFalse);
       expect(store.setLyricInRadioPool(builtInId, true), isTrue);
       expect(store.allLyrics.firstWhere((d) => d.id == builtInId).inRadioPool, isTrue);
 
@@ -278,6 +280,17 @@ void main() {
       expect(reloaded.lyricById(builtInId)!.inRadioPool, isTrue);
       expect(reloaded.setLyricInRadioPool(builtInId, false), isTrue);
       expect(reloaded.lyricById(builtInId)!.inRadioPool, isFalse);
+      // Explicit opt-out of built-in sample (including all 3 -> empty array) persists across JSON reload.
+      final reloadedOptOut = FmStationStore()..loadFromJsonString(reloaded.toJsonString());
+      expect(reloadedOptOut.lyricById(builtInId)!.inRadioPool, isFalse);
+      for (final s in LyricDraft.builtInSamples) {
+        expect(reloadedOptOut.setLyricInRadioPool(s.id, false), isTrue);
+      }
+      final reloadedAllEmpty = FmStationStore()..loadFromJsonString(reloadedOptOut.toJsonString());
+      expect(reloadedAllEmpty.allLyrics.where((d) => d.isBuiltIn && d.inRadioPool), isEmpty);
+      // Legacy JSON without `builtInLyricsInRadioPool` key defaults public samples to true.
+      final legacyLoaded = FmStationStore()..loadFromJsonString('{"version":1}');
+      expect(legacyLoaded.lyricById(builtInId)!.inRadioPool, isTrue);
       expect(reloaded.setLyricInRadioPool('nonexistent_id', true), isFalse);
 
       // Both MusicStudioController & MusicRadioController preserve/update keyscale & timesignature.

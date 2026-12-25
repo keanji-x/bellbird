@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:bellbird/features/infinity_fm/player/endless_radio_scheduler.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/infinity_fm/studio/lyrics_notebook.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../fake_voice_platform_bridge.dart';
@@ -49,8 +50,13 @@ void main() {
 
       final job1 = fake.musicRenderToCacheCalls.single;
       final job1Req = jsonDecode(job1.requestJson) as Map<String, dynamic>;
-      // Regular free-radio instrumental defaults to full 58.24 s on cap=3072.
-      expect(job1Req['duration_secs'], 58.24);
+      // Out of the box, background disk production samples a public built-in
+      // starter lyric (rendered 100% to disk before playback, zero stutter).
+      expect(
+        job1.lyricId,
+        isIn([for (final s in LyricDraft.builtInSamples) s.id]),
+      );
+      expect((job1Req['lyrics'] as String).trim(), isNotEmpty);
 
       // Simulate job #1 finishing and committing to MusicSessionCache mid-song.
       fake.musicSessionHistory = MusicSessionHistory(
@@ -519,7 +525,14 @@ void main() {
       final fake = FakeVoicePlatformBridge()
         ..musicCapabilities = tinyCaps
         ..musicSessionHistory = MusicSessionHistory(
-          tracks: [_cachedTrack('trk_1', seed: 1, durationMs: 20000)],
+          tracks: [
+            _cachedTrack(
+              'trk_1',
+              presetId: 'focus_ambient',
+              seed: 1,
+              durationMs: 20000,
+            ),
+          ],
         );
       final ctrl = MusicRadioController(
         bridge: fake,
@@ -528,6 +541,7 @@ void main() {
       );
       addTearDown(ctrl.dispose);
       await ctrl.activate();
+      await ctrl.selectStation('focus_ambient', startImmediately: false);
 
       await ctrl.playCachedTrack('trk_1', resumeRadioAfter: true);
       await pumpEventQueue();
@@ -613,8 +627,11 @@ void main() {
       expect(fake.musicRenderToCacheCalls, hasLength(1));
       final bgJob = fake.musicRenderToCacheCalls.single;
       final bgReq = jsonDecode(bgJob.requestJson) as Map<String, dynamic>;
-      expect(bgJob.lyricId, isNull);
-      expect((bgReq['lyrics'] as String? ?? '').trim(), isEmpty);
+      expect(bgJob.lyricId, isNot(privateDraft.id));
+      expect(
+        (bgReq['lyrics'] as String? ?? ''),
+        isNot(contains('Only for private singing')),
+      );
     });
 
     test('R3 P0 #2: revoking staged background track sends clear sentinel to native even while paused', () async {
@@ -2491,6 +2508,89 @@ void main() {
       expect(fake.musicRenderToCacheCalls, hasLength(2));
       expect(fake.musicRenderToCacheCalls.last.lyricId, isNull);
       expect(ctrl.prebuffering, isTrue);
+    });
+
+    test('free-radio vocal pool runs strictly in background disk queue (0 foreground stutter) with built-in starters & user-first priority', () async {
+      final fake = FakeVoicePlatformBridge()
+        ..musicSessionHistory = MusicSessionHistory(
+          tracks: [_cachedTrack('inst_1', seed: 1, durationMs: 58240)],
+        );
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // 1. Foreground _startNewSegment in free radio MUST stay instrumental (never live-stream pool vocals).
+      await ctrl.applyTune(
+        const MusicTuneConfig(presetId: 'lofi_piano'),
+        startImmediately: true,
+      );
+      await pumpEventQueue();
+      expect(
+        (jsonDecode(fake.musicStartCalls.single.requestJson) as Map)['lyrics'],
+        '',
+      );
+
+      // 2. Background disk producer samples a public built-in starter lyric out of the box.
+      expect(await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true), isTrue);
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
+      final bgBuiltIn = fake.musicRenderToCacheCalls.last;
+      expect(
+        bgBuiltIn.lyricId,
+        isIn([for (final s in LyricDraft.builtInSamples) s.id]),
+      );
+      expect(
+        ((jsonDecode(bgBuiltIn.requestJson) as Map)['lyrics'] as String).trim(),
+        isNotEmpty,
+      );
+
+      // 3. Alternating background turn produces full 58.24s instrumental on cap=3072.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: bgBuiltIn.jobId,
+          segmentId: bgBuiltIn.segmentId,
+          presetId: bgBuiltIn.presetId,
+          seed: bgBuiltIn.seed,
+          productionJobState: 'cancelled',
+          productionSessionEpoch: bgBuiltIn.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      final bgInst = fake.musicRenderToCacheCalls.last;
+      expect(bgInst.lyricId, isNull);
+      expect(
+        (jsonDecode(bgInst.requestJson) as Map)['duration_secs'],
+        58.24,
+      );
+
+      // 4. Once user confirms their own lyric, background pool prioritizes user's lyric over built-ins.
+      final mine = (await ctrl.saveLyricDraft(
+        title: 'My Song',
+        rawLyrics: '[verse]\n晚风里的第一行自定义歌词',
+      ))!;
+      expect(await ctrl.setLyricInRadioPool(mine.id, true), isTrue);
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: bgInst.jobId,
+          segmentId: bgInst.segmentId,
+          presetId: bgInst.presetId,
+          seed: bgInst.seed,
+          productionJobState: 'cancelled',
+          productionSessionEpoch: bgInst.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue();
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls.last.lyricId, mine.id);
     });
   });
 }

@@ -124,13 +124,28 @@ void main() {
   test('F07 + F09: explicit instrumental suppresses pool vocals and activeTrackLyrics freezes snapshot', () async {
     final bridge = FakeVoicePlatformBridge(voices: const [])
       ..musicSessionHistory = MusicSessionHistory(tracks: [_cached('inst_1', presetId: 'lofi_piano', seed: 1)]);
-    final ctrl = MusicRadioController(bridge: bridge, initialSeed: 10);
+    final ctrl = MusicRadioController(
+      bridge: bridge,
+      initialSeed: 10,
+      scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+    );
     addTearDown(ctrl.dispose);
     await ctrl.activate();
     final draft = (await ctrl.saveLyricDraft(title: 'Rain', rawLyrics: '[verse]\nFrozen rain line'))!;
     await ctrl.setLyricInRadioPool(draft.id, true);
 
-    await ctrl.applyTune(ctrl.tune, startImmediately: true);
+    // Pooled vocal is compiled strictly in background disk queue, then plays with frozen lyricsSnapshot.
+    await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+    await pumpEventQueue();
+    final vocalJob = bridge.musicRenderToCacheCalls.last;
+    expect(vocalJob.lyricId, draft.id);
+    bridge.musicSessionHistory = MusicSessionHistory(tracks: [
+      _cached('inst_1', presetId: 'lofi_piano', seed: 1),
+      _cached(vocalJob.segmentId, presetId: 'lofi_piano', seed: vocalJob.seed, isVocal: true, lyricId: draft.id),
+    ]);
+    await ctrl.loadSessionHistory();
+    await ctrl.playCachedTrack(vocalJob.segmentId, resumeRadioAfter: true);
+    await pumpEventQueue();
     expect(ctrl.activeTrackLyrics, contains('Frozen rain line'));
     await ctrl.saveLyricDraft(id: draft.id, title: 'Rain', rawLyrics: '[verse]\nEdited later');
     expect(ctrl.activeTrackLyrics, contains('Frozen rain line'));
@@ -141,7 +156,9 @@ void main() {
     ctrl.enqueueLyricNext(draft.id);
     await ctrl.switchToInstrumentalRadio(startImmediately: false);
     expect(ctrl.queuedNextLyricId, isNull);
-    await ctrl.applyTune(ctrl.tune, startImmediately: true);
+    await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+    await pumpEventQueue();
+    expect(bridge.musicRenderToCacheCalls.last.lyricId, isNull);
     expect(ctrl.activeTrackLyrics, isNull);
     await ctrl.selectStation('city_pop', startImmediately: false);
     expect(ctrl.explicitInstrumentalMode, isFalse);

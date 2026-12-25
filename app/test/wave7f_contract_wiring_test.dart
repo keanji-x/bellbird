@@ -5,6 +5,7 @@ import 'package:bellbird/core/design/braun_signal_triad.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/features/infinity_fm/player/endless_radio_scheduler.dart';
 import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
 import 'package:bellbird/features/infinity_fm/player/infinity_fm_coordinator.dart';
 import 'package:bellbird/features/infinity_fm/player/infinity_fm_workspace.dart';
@@ -479,13 +480,14 @@ void main() {
         );
 
         // Control: with same-station instrumental cache and seed 10, normal Pin
-        // unlock (unlockLyricToRadio) DOES sample the pooled vocal lyric.
+        // unlock (unlockLyricToRadio) DOES sample the pooled vocal lyric in background.
         final controlBridge = _Wave7FBridge()
           ..musicSessionHistory = instHistory;
         final controlCtrl = MusicRadioController(
           bridge: controlBridge,
           channelWarmupDebounce: Duration.zero,
           initialSeed: 10,
+          scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         );
         addTearDown(controlCtrl.dispose);
         await controlCtrl.activate();
@@ -496,12 +498,10 @@ void main() {
         await controlCtrl.setLyricInRadioPool(controlDraft.id, true);
         await controlCtrl.lockLyric(controlDraft.id, startImmediately: false);
         await controlCtrl.unlockLyricToRadio(startImmediately: false);
-        await controlCtrl.applyTune(controlCtrl.tune, startImmediately: true);
+        await controlCtrl.playCachedTrack('inst_cache_1', resumeRadioAfter: true);
+        await tester.pump();
         expect(controlCtrl.explicitInstrumentalMode, isFalse);
-        expect(
-          controlCtrl.activeTrackLyrics,
-          contains('Should stay suppressed'),
-        );
+        expect(controlBridge.musicRenderToCacheCalls.last.lyricId, controlDraft.id);
 
         // Subject: identical setup, but switching via library "Back to
         // instrumental" calls switchToInstrumentalRadio and suppresses vocals.
@@ -510,6 +510,7 @@ void main() {
           bridge: bridge,
           channelWarmupDebounce: Duration.zero,
           initialSeed: 10,
+          scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         );
         addTearDown(ctrl.dispose);
         await ctrl.activate();
@@ -562,7 +563,9 @@ void main() {
         expect(ctrl.explicitInstrumentalMode, isTrue);
         expect(ctrl.pinnedLyricId, isNull);
 
-        await ctrl.applyTune(ctrl.tune, startImmediately: true);
+        await ctrl.playCachedTrack('inst_cache_1', resumeRadioAfter: true);
+        await tester.pump();
+        expect(bridge.musicRenderToCacheCalls.last.lyricId, isNull);
         expect(ctrl.activeTrackLyrics, isNull);
       },
     );
@@ -589,6 +592,7 @@ void main() {
           bridge: bridge,
           channelWarmupDebounce: Duration.zero,
           initialSeed: 10,
+          scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
         );
         addTearDown(ctrl.dispose);
         await ctrl.activate();
@@ -599,17 +603,40 @@ void main() {
         ))!;
         await ctrl.setLyricInRadioPool(draft.id, true);
 
-        // Free radio draws pooled vocal; transition to playing and verify canvas displays frozen lyrics.
-        await ctrl.applyTune(ctrl.tune, startImmediately: true);
-        final activeSeg = ctrl.segmentId;
+        // Free radio renders pooled vocal in background to disk, then plays with frozen lyrics.
+        await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+        await tester.pump();
+        final vocalJob = bridge.musicRenderToCacheCalls.last;
+        expect(vocalJob.lyricId, draft.id);
+        bridge.musicSessionHistory = MusicSessionHistory(
+          tracks: [
+            bridge.musicSessionHistory.tracks.first,
+            MusicCachedTrack(
+              id: vocalJob.segmentId,
+              title: 'Frozen',
+              presetId: ctrl.station.id,
+              seed: vocalJob.seed,
+              caption: 'warm',
+              durationMs: 39040,
+              sizeBytes: 7500000,
+              createdAtMs: 200,
+              isVocal: true,
+              lyricId: draft.id,
+            ),
+          ],
+        );
+        await ctrl.loadSessionHistory();
+        await ctrl.playCachedTrack(vocalJob.segmentId, resumeRadioAfter: true);
+        final activeSeg = vocalJob.segmentId;
         bridge.emitMusicEvent(
           MusicPlaybackEvent(
             state: MusicPlaybackState.playing,
             segmentId: activeSeg,
             presetId: ctrl.station.id,
             positionMs: 1200,
-            durationMs: 24000,
-            seekableMs: 24000,
+            durationMs: 39040,
+            seekableMs: 39040,
+            activeTrackSource: 'cached',
             eventSeq: 1,
           ),
         );

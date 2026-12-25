@@ -80,11 +80,16 @@ class FmStationStore {
        _customStations = List<FmStation>.of(customStations ?? const []),
        _userLyrics = List<LyricDraft>.of(userLyrics ?? const []),
        _builtInLyricsInRadioPool = Set<String>.of(
-         builtInLyricsInRadioPool ?? const <String>{},
+         builtInLyricsInRadioPool ?? _defaultBuiltInPoolIds,
        ),
        _probeRecords = Map<MusicRenderMode, MusicQualityProbeRecord>.of(
          probeRecords ?? {},
        );
+
+  static Set<String> get _defaultBuiltInPoolIds => <String>{
+    for (final s in LyricDraft.builtInSamples)
+      if (s.inRadioPool) s.id,
+  };
 
   static const int schemaVersion = 1;
   static const int maxCustomStations = 24;
@@ -178,9 +183,9 @@ class FmStationStore {
     return List<LyricDraft>.unmodifiable([
       ...userSorted,
       for (final sample in LyricDraft.builtInSamples)
-        _builtInLyricsInRadioPool.contains(sample.id)
-            ? sample.copyWith(inRadioPool: true)
-            : sample,
+        sample.copyWith(
+          inRadioPool: _builtInLyricsInRadioPool.contains(sample.id),
+        ),
     ]);
   }
 
@@ -218,9 +223,9 @@ class FmStationStore {
     }
     for (final sample in LyricDraft.builtInSamples) {
       if (sample.id == id) {
-        return _builtInLyricsInRadioPool.contains(sample.id)
-            ? sample.copyWith(inRadioPool: true)
-            : sample;
+        return sample.copyWith(
+          inRadioPool: _builtInLyricsInRadioPool.contains(sample.id),
+        );
       }
     }
     return null;
@@ -588,9 +593,8 @@ class FmStationStore {
         for (final d in _userLyrics)
           if (d.id != excludeLyricId) d.toJson(),
       ],
-      if (_builtInLyricsInRadioPool.isNotEmpty)
-        'builtInLyricsInRadioPool':
-            _builtInLyricsInRadioPool.toList()..sort(),
+      'builtInLyricsInRadioPool':
+          _builtInLyricsInRadioPool.toList()..sort(),
       'probes': <String, Object?>{
         for (final e in _probeRecords.entries) e.key.name: e.value.toJson(),
       },
@@ -728,16 +732,20 @@ class FmStationStore {
       final builtInSampleIds = <String>{
         for (final s in LyricDraft.builtInSamples) s.id,
       };
-      final rawPool = decoded['builtInLyricsInRadioPool'];
-      if (rawPool is List) {
-        for (final item in rawPool) {
-          if (item is String) {
-            final clean = item.trim();
-            if (builtInSampleIds.contains(clean)) {
-              _builtInLyricsInRadioPool.add(clean);
+      if (decoded.containsKey('builtInLyricsInRadioPool')) {
+        final rawPool = decoded['builtInLyricsInRadioPool'];
+        if (rawPool is List) {
+          for (final item in rawPool) {
+            if (item is String) {
+              final clean = item.trim();
+              if (builtInSampleIds.contains(clean)) {
+                _builtInLyricsInRadioPool.add(clean);
+              }
             }
           }
         }
+      } else {
+        _builtInLyricsInRadioPool.addAll(_defaultBuiltInPoolIds);
       }
 
       final rawProbes = decoded['probes'];
