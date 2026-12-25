@@ -64,8 +64,6 @@ class MusicEventApplier {
     this._isLockedOneShot,
     this._onReadinessStateChanged,
     this._onActiveSegmentChanged,
-    this._onCancelBackgroundFill,
-    this._onAfterPostApply,
   });
 
   final VoicePlatformBridge bridge;
@@ -116,8 +114,6 @@ class MusicEventApplier {
   final bool Function()? _isLockedOneShot;
   final void Function()? _onReadinessStateChanged;
   final void Function()? _onActiveSegmentChanged;
-  final void Function()? _onCancelBackgroundFill;
-  final void Function()? _onAfterPostApply;
   bool get _locked => _isLockedOneShot?.call() ?? false;
 
   String? _awaitingInitialInstanceSegmentId;
@@ -376,7 +372,6 @@ class MusicEventApplier {
       isBenchmarkSegment:
           _locked || benchmark.matchesEither(snap.segmentId, event.segmentId),
     );
-    _onAfterPostApply?.call();
   }
 
   bool _handleRemoteActionEvent(MusicPlaybackEvent event) {
@@ -391,7 +386,6 @@ class MusicEventApplier {
     snap.thermalLevel = event.thermalLevel;
     if (remote == 'stop') {
       _bumpOpGen();
-      _onCancelBackgroundFill?.call();
       continuation.onStop();
       _onResetToIdleSnapshot(clearError: false);
       _onNotify();
@@ -399,7 +393,6 @@ class MusicEventApplier {
     }
     if (remote == 'pause') {
       _bumpOpGen();
-      _onCancelBackgroundFill?.call();
       earlySkip.clearPendingSkip();
       continuation.onRemotePause(bufferingPaused: event.bufferingPaused);
       if (event.bufferingPaused) {

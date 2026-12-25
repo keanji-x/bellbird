@@ -34,7 +34,7 @@ class MusicRadioPrebufferDriver {
     required this._onCriticalLocalFallback,
     required this._onRefillReplayIfCritical,
     this._compilePrebufferPlan,
-    this._onBeforePrebuffer,
+    this._isRevokedSegmentId,
   });
 
   final VoicePlatformBridge bridge;
@@ -68,7 +68,7 @@ class MusicRadioPrebufferDriver {
     required bool continueRolling,
   })?
   _compilePrebufferPlan;
-  final void Function()? _onBeforePrebuffer;
+  final bool Function(String? segmentId)? _isRevokedSegmentId;
 
   bool get allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -282,7 +282,13 @@ class MusicRadioPrebufferDriver {
   }
 
   Future<void> crossfadeOrRestart(int expectedGen) async {
-    prebuffer.setAwaitingStartSegmentId(prebuffer.prebufferedSegmentId);
+    final targetPrebufId = prebuffer.prebufferedSegmentId;
+    if (_isRevokedSegmentId?.call(targetPrebufId) ?? false) {
+      prebuffer.clearAll();
+      if (allowAutoPrebuffer) await _onStartNewSegment(_bumpOpGen());
+      return;
+    }
+    prebuffer.setAwaitingStartSegmentId(targetPrebufId);
     final res = await bridge.musicCrossfadeToNext(automatic: true);
     if (_isDisposed() || expectedGen != _currentOpGen()) return;
     if (res.ok) {
@@ -314,7 +320,6 @@ class MusicRadioPrebufferDriver {
 
   void triggerPrebuffer(String forSegmentId) {
     if (!allowAutoPrebuffer) return;
-    _onBeforePrebuffer?.call();
     final tune = _currentTune();
     final myOpGen = _currentOpGen();
     final nextSeed = rolling.allocateSeed();

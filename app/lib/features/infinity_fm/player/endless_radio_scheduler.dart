@@ -25,7 +25,6 @@ class RadioRunwaySnapshot {
     required this.safeRunwayMs,
     required this.forecastRunwayMs,
     required this.interludeCount,
-    this.remainingCurrentMs = 0,
     this.effectiveRtf = 1.25,
     this.thermalLevel = 'normal',
     this.cacheTrackCount = 0,
@@ -37,7 +36,6 @@ class RadioRunwaySnapshot {
   final int safeRunwayMs;
   final int forecastRunwayMs;
   final int interludeCount;
-  final int remainingCurrentMs;
   final double effectiveRtf;
   final String thermalLevel;
   final int cacheTrackCount;
@@ -780,7 +778,6 @@ class EndlessRadioScheduler {
       safeRunwayMs: safeMs,
       forecastRunwayMs: safeMs + inFlight,
       interludeCount: interludes,
-      remainingCurrentMs: rem,
       effectiveRtf: (effectiveRtf.isFinite && effectiveRtf >= 0.1)
           ? min(effectiveRtf, maxSafeRtf)
           : 1.25,
