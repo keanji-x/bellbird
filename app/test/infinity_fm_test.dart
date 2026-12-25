@@ -2464,6 +2464,7 @@ void main() {
 
         final ctrl = MusicRadioController(bridge: fake);
         await ctrl.activate();
+        await ctrl.setLyricInRadioPool(favDraft.id, true);
         await ctrl.applyTune(
           ctrl.tune.copyWith(customLyrics: tuneDraft.rawLyrics),
           startImmediately: true,
