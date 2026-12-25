@@ -186,6 +186,7 @@ class RadioSchedulerContext {
     this.consecutiveReplayCount = 0,
     this.consecutiveFreshCount = 0,
     this.recentCanonicalIds = const [],
+    this.allowedPoolLyricIds = const {},
     this.nowMs = 0,
   });
 
@@ -200,6 +201,10 @@ class RadioSchedulerContext {
 
   /// Canonical IDs played in this session, oldest first / newest last.
   final List<String> recentCanonicalIds;
+
+  /// Committed `inRadioPool == true` lyric IDs eligible for vocal replay in
+  /// free instrumental radio turns (empty when `allowsRandomVocals == false`).
+  final Set<String> allowedPoolLyricIds;
   final int nowMs;
 }
 
@@ -334,6 +339,7 @@ class RadioPlaybackTracker {
     required bool rollingContinuation,
     required int nowMs,
     bool forceFreshIntent = false,
+    Set<String> allowedPoolLyricIds = const {},
   }) => RadioSchedulerContext(
     presetId: presetId,
     wantVocal: wantVocal,
@@ -344,6 +350,7 @@ class RadioPlaybackTracker {
     consecutiveReplayCount: _consecutiveReplayCount,
     consecutiveFreshCount: _consecutiveFreshCount,
     recentCanonicalIds: recentCanonicalIds,
+    allowedPoolLyricIds: allowedPoolLyricIds,
     nowMs: nowMs,
   );
 }
@@ -412,13 +419,20 @@ class EndlessRadioScheduler {
     required List<RadioCatalogTrack> catalog,
     required String presetId,
     required bool wantVocal,
+    Set<String> allowedPoolLyricIds = const {},
   }) {
     final targetPreset = presetId.trim();
     if (targetPreset.isEmpty) return const [];
     return catalog
         .where((t) {
           if (t.presetId.trim() != targetPreset) return false;
-          if (t.isVocal != wantVocal) return false;
+          final matchesPolarity =
+              t.isVocal == wantVocal ||
+              (!wantVocal &&
+                  t.isVocal &&
+                  t.lyricId != null &&
+                  allowedPoolLyricIds.contains(t.lyricId));
+          if (!matchesPolarity) return false;
           if (!t.isFavorite && t.stats.earlySkipCount >= earlySkipBanThreshold) {
             return false;
           }
@@ -438,11 +452,13 @@ class EndlessRadioScheduler {
     required List<String> recentCanonicalIds,
     required String thermalLevel,
     Set<String> excludedTrackIds = const {},
+    Set<String> allowedPoolLyricIds = const {},
   }) {
     final pool = stationPool(
       catalog: catalog,
       presetId: presetId,
       wantVocal: wantVocal,
+      allowedPoolLyricIds: allowedPoolLyricIds,
     ).where((t) => !excludedTrackIds.contains(t.id)).toList(growable: false);
     if (pool.isEmpty) return const [];
 
@@ -559,6 +575,7 @@ class EndlessRadioScheduler {
       recentCanonicalIds: ctx.recentCanonicalIds,
       thermalLevel: ctx.thermalLevel,
       excludedTrackIds: excludedTrackIds,
+      allowedPoolLyricIds: ctx.allowedPoolLyricIds,
     );
     if (candidates.isNotEmpty) {
       return _pickWeighted(candidates, ctx, isGapFill: false);
@@ -604,6 +621,7 @@ class EndlessRadioScheduler {
       catalog: catalog,
       presetId: ctx.presetId,
       wantVocal: ctx.wantVocal,
+      allowedPoolLyricIds: ctx.allowedPoolLyricIds,
     );
     final candidates = filterEligibleCandidates(
       catalog: catalog,
@@ -612,6 +630,7 @@ class EndlessRadioScheduler {
       recentCanonicalIds: ctx.recentCanonicalIds,
       thermalLevel: ctx.thermalLevel,
       excludedTrackIds: excludedTrackIds,
+      allowedPoolLyricIds: ctx.allowedPoolLyricIds,
     );
 
     // 3. Zero-gap EOF rescue: pop local replay without cancelling in-flight Fresh.
@@ -702,6 +721,7 @@ class EndlessRadioScheduler {
     required List<String> recentCanonicalIds,
     required String thermalLevel,
     Set<String> excludedTrackIds = const {},
+    Set<String> allowedPoolLyricIds = const {},
   }) {
     if (filterEligibleCandidates(
       catalog: catalog,
@@ -710,6 +730,7 @@ class EndlessRadioScheduler {
       recentCanonicalIds: recentCanonicalIds,
       thermalLevel: thermalLevel,
       excludedTrackIds: excludedTrackIds,
+      allowedPoolLyricIds: allowedPoolLyricIds,
     ).isNotEmpty) {
       return true;
     }
@@ -786,6 +807,7 @@ class EndlessRadioScheduler {
       recentCanonicalIds: ctx.recentCanonicalIds,
       thermalLevel: ctx.thermalLevel,
       excludedTrackIds: excludedTrackIds,
+      allowedPoolLyricIds: ctx.allowedPoolLyricIds,
     );
     final interludeCandidates = ctx.wantVocal
         ? filterEligibleCandidates(
@@ -970,10 +992,12 @@ class EndlessRadioScheduler {
     required String presetId,
     required bool wantVocal,
     required String excludeId,
+    Set<String> allowedPoolLyricIds = const {},
   }) => stationPool(
     catalog: catalog,
     presetId: presetId,
     wantVocal: wantVocal,
+    allowedPoolLyricIds: allowedPoolLyricIds,
   ).where((c) => c.id != excludeId).toList(growable: false);
 
   ScheduledRadioSlot _pickWeighted(

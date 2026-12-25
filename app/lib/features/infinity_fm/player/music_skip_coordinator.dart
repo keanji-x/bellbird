@@ -38,6 +38,7 @@ class MusicSkipCoordinator {
     required this._onStopInternal,
     this._isLockedOneShot,
     this._onRerollLockedLyric,
+    this._isRevokedSegmentId,
   });
 
   final VoicePlatformBridge bridge;
@@ -64,6 +65,7 @@ class MusicSkipCoordinator {
   _onStopInternal;
   final bool Function()? _isLockedOneShot;
   final Future<void> Function()? _onRerollLockedLyric;
+  final bool Function(String? segmentId)? _isRevokedSegmentId;
 
   bool get _allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
@@ -117,6 +119,13 @@ class MusicSkipCoordinator {
       return;
     }
     final targetPrebufId = prebuffer.prebufferedSegmentId;
+    if (_isRevokedSegmentId?.call(targetPrebufId) ?? false) {
+      prebuffer.clearAll();
+      if (_allowAutoPrebuffer) {
+        await _onStartNewSegment(_bumpOpGen(), continueRolling: false);
+      }
+      return;
+    }
     final gen = fallbackOnMissing ? _bumpOpGen() : _currentOpGen();
     if (fallbackOnMissing) {
       prepareSkipTransitionState(targetPrebufId);

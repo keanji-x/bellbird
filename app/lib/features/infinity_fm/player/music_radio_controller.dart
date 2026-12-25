@@ -122,6 +122,8 @@ class MusicRadioController extends ChangeNotifier {
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
       isBufferingUnconfirmed: () =>
           _continuation.isPromotedBuffering || _continuation.bufferingPaused,
+      allowedPoolLyricIds: () =>
+          _allowedPoolLyricIdsFor(_studioController.stationById(_tune.presetId)),
     );
     _prebufferDriver = MusicRadioPrebufferDriver(
       bridge: bridge,
@@ -181,6 +183,7 @@ class MusicRadioController extends ChangeNotifier {
             consumeQueuedLyric: true,
             allowInterludeBootstrap: true,
           ),
+      isRevokedSegmentId: _isRevokedSegmentId,
     );
     _skipCoordinator = MusicSkipCoordinator(
       bridge: bridge,
@@ -204,7 +207,8 @@ class MusicRadioController extends ChangeNotifier {
           _startNewSegment(gen, continueRolling: continueRolling),
       onStopInternal: _stopInternal,
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
-      onRerollLockedLyric: rerollLockedLyric,
+      onRerollLockedLyric: _advanceOrRerollLockedTake,
+      isRevokedSegmentId: _isRevokedSegmentId,
     );
     _eventApplier = MusicEventApplier(
       bridge: bridge,
@@ -260,6 +264,7 @@ class MusicRadioController extends ChangeNotifier {
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
       onReadinessStateChanged: _recomputeReadiness,
       onActiveSegmentChanged: () => _activeTakeId = null,
+      onRevokedSegmentStarted: _handleRevokedSegmentStarted,
     );
   }
 
@@ -312,8 +317,16 @@ class MusicRadioController extends ChangeNotifier {
   int? _pendingStartAfterCooldownOpGen;
   final Map<String, ({int startedAtMs, int plannedDurationMs})>
       _renderTimingBySeg = {};
+  static const int _maxRevokedSegmentIds = 32;
   String? _previousStationId;
   String? _queuedNextLyricId;
+  final List<String> _recentPoolLyricIds = <String>[];
+  final Map<String, Set<int>> _pendingPoolEnableTokens = <String, Set<int>>{};
+  final Map<String, Set<int>> _pendingPoolDisableTokens = <String, Set<int>>{};
+  final Map<String, int> _poolMutationSeq = <String, int>{};
+  int _nextPoolEnableToken = 0;
+  final Map<String, String> _revokedSegmentLyricIds = <String, String>{};
+  bool _lastCompiledWasPoolVocal = false;
   MusicTuneConfig _tune = const MusicTuneConfig();
 
   // --- Public read-only getters ---
@@ -548,6 +561,8 @@ class MusicRadioController extends ChangeNotifier {
       _playbackMode = MusicPlaybackMode.radio;
     }
     if (_queuedNextLyricId == deletedId) _queuedNextLyricId = null;
+    _poolMutationSeq[deletedId] = (_poolMutationSeq[deletedId] ?? 0) + 1;
+    _invalidateQueuedTracksForLyric(deletedId);
     if (hadActiveOrPinned) {
       _pendingStartAfterCooldownOpGen = null;
       _tune = _tune.copyWith(customLyrics: '', clearActiveLyricId: true);
@@ -1127,6 +1142,8 @@ class MusicRadioController extends ChangeNotifier {
     _sessionEpoch++;
     _queuedNextLyricId = null;
     _pendingStartAfterCooldownOpGen = null;
+    _lastCompiledWasPoolVocal = false;
+    _revokedSegmentLyricIds.clear();
     _endless.resetRunwayState();
     _renderTimingBySeg.clear();
     if (_snap.segmentId.isNotEmpty) {
@@ -1183,8 +1200,156 @@ class MusicRadioController extends ChangeNotifier {
     );
   }
 
-  Future<bool> setLyricInRadioPool(String lyricId, bool inRadioPool) =>
-      _studioController.setLyricInRadioPool(lyricId, inRadioPool);
+  bool _isRevokedSegmentId(String? segmentId) =>
+      segmentId != null &&
+      segmentId.isNotEmpty &&
+      _revokedSegmentLyricIds.containsKey(segmentId);
+
+  void _recordRevokedSegmentId(String? segmentId, String lyricId) {
+    if (segmentId == null || segmentId.isEmpty) return;
+    _revokedSegmentLyricIds[segmentId] = lyricId;
+    while (_revokedSegmentLyricIds.length > _maxRevokedSegmentIds) {
+      _revokedSegmentLyricIds.remove(_revokedSegmentLyricIds.keys.first);
+    }
+  }
+
+  bool _handleRevokedSegmentStarted(String segId, String eventThermalLevel) {
+    if (_revokedSegmentLyricIds.remove(segId) == null) return false;
+    if (_playbackMode != MusicPlaybackMode.radio ||
+        _snap.playingFavoriteId != null) {
+      return false;
+    }
+    if (eventThermalLevel.isNotEmpty) _snap.thermalLevel = eventThermalLevel;
+    if (_snap.isPaused ||
+        _continuation.bufferingPaused ||
+        _continuation.explicitlyStopped ||
+        !_continuation.continuousRadioActive) {
+      unawaited(_stopInternal(_bumpOpGen(), clearError: true).then((_) => _notify()));
+      return true;
+    }
+    if (allowAutoPrebuffer) {
+      unawaited(_startNewSegment(_bumpOpGen(), continueRolling: false));
+    } else {
+      final alt = _endless.pickInstantLocalSlot(extraExcludeId: segId);
+      if (alt != null && alt.track != null) {
+        unawaited(_endless.startLocalRadioSlot(alt.track!, resumeRadioAfter: true));
+      } else {
+        unawaited(_stopInternal(_bumpOpGen(), clearError: true).then((_) => _notify()));
+      }
+    }
+    return true;
+  }
+
+  void _invalidateQueuedTracksForLyric(String lyricId) {
+    _recentPoolLyricIds.remove(lyricId);
+    final isActiveFreeRadio =
+        _playbackMode == MusicPlaybackMode.radio &&
+        _snap.isPlaying &&
+        _snap.playingFavoriteId == null;
+    final catalog = _endless.buildUnifiedCatalog();
+    final stagedId = _replay.trackId;
+    if (stagedId != null &&
+        stagedId.isNotEmpty &&
+        (_replay.ready || _replay.loading)) {
+      final t = catalog.where((c) => c.id == stagedId).firstOrNull;
+      if (t == null || t.lyricId == lyricId) {
+        _recordRevokedSegmentId(stagedId, lyricId);
+        _replay.clearStagedOnly();
+        if (isActiveFreeRadio && _replay.handoffSegmentId == null) {
+          unawaited(_endless.stageBestReplayIfEligible());
+        }
+      }
+    }
+    final handoffId = _replay.handoffSegmentId;
+    if (handoffId != null && handoffId.isNotEmpty) {
+      final t = catalog.where((c) => c.id == handoffId).firstOrNull;
+      if (t == null || t.lyricId == lyricId) {
+        _recordRevokedSegmentId(handoffId, lyricId);
+      }
+    }
+    if (_rolling.prebufferedMeta?.lyricId == lyricId) {
+      _recordRevokedSegmentId(
+        _prebuffer.prebufferedSegmentId ?? _rolling.prebufferedMeta?.segmentId,
+        lyricId,
+      );
+      _rolling.setPrebufferedMeta(null);
+      _prebuffer.clearAll();
+      if (isActiveFreeRadio &&
+          _continuation.continuousRadioActive &&
+          allowAutoPrebuffer &&
+          _snap.segmentId.isNotEmpty) {
+        _prebufferDriver.triggerPrebuffer(_snap.segmentId);
+      }
+    }
+  }
+
+  Future<bool> setLyricInRadioPool(String lyricId, bool inRadioPool) async {
+    if (_disposed) return false;
+    final seq = (_poolMutationSeq[lyricId] ?? 0) + 1;
+    _poolMutationSeq[lyricId] = seq;
+    final token = ++_nextPoolEnableToken;
+    if (inRadioPool) {
+      (_pendingPoolEnableTokens[lyricId] ??= <int>{}).add(token);
+      try {
+        final ok = await _studioController.setLyricInRadioPool(lyricId, true);
+        if (ok &&
+            (_poolMutationSeq[lyricId] ?? 0) == seq &&
+            !(_pendingPoolDisableTokens[lyricId]?.isNotEmpty ?? false)) {
+          _revokedSegmentLyricIds.removeWhere((_, lid) => lid == lyricId);
+        }
+        return ok;
+      } finally {
+        final tokens = _pendingPoolEnableTokens[lyricId];
+        tokens?.remove(token);
+        if (tokens != null && tokens.isEmpty) {
+          _pendingPoolEnableTokens.remove(lyricId);
+        }
+      }
+    }
+    (_pendingPoolDisableTokens[lyricId] ??= <int>{}).add(token);
+    _invalidateQueuedTracksForLyric(lyricId);
+    var ok = false;
+    try {
+      ok = await _studioController.setLyricInRadioPool(lyricId, false);
+      return ok;
+    } finally {
+      final tokens = _pendingPoolDisableTokens[lyricId];
+      tokens?.remove(token);
+      if (tokens != null && tokens.isEmpty) {
+        _pendingPoolDisableTokens.remove(lyricId);
+      }
+      if (!ok &&
+          (_pendingPoolDisableTokens[lyricId]?.isEmpty ?? true) &&
+          _studioController.lyricById(lyricId)?.inRadioPool == true) {
+        _revokedSegmentLyricIds.removeWhere((_, v) => v == lyricId);
+      }
+    }
+  }
+
+  Future<void> _advanceOrRerollLockedTake() async {
+    if (_disposed ||
+        !_active ||
+        _playbackMode != MusicPlaybackMode.lockedOneShot) {
+      return;
+    }
+    var cursor = activeTake?.takeId ?? _snap.segmentId;
+    while (true) {
+      final next = _takeRegistry.nextTake(cursor);
+      if (next == null) {
+        await rerollLockedLyric();
+        return;
+      }
+      final beforeGen = _opGen;
+      if (await selectTake(next.takeId)) return;
+      if (_disposed ||
+          !_active ||
+          _playbackMode != MusicPlaybackMode.lockedOneShot ||
+          _opGen != beforeGen + 1) {
+        return;
+      }
+      cursor = next.takeId;
+    }
+  }
 
   Future<void> rerollLockedLyric() async {
     if (_disposed || _pinnedLyricId == null) return;
@@ -1236,10 +1401,28 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> singLyricImmediately(String lyricId) async {
     if (_disposed) return;
+    final seqBefore = _poolMutationSeq[lyricId] ?? 0;
     final gen = _bumpOpGen();
     await cancelIntroPreparation();
     if (_disposed || gen != _opGen) return;
+    final draft = _studioController.lyricById(lyricId);
+    if (draft == null) return;
+    final beforeLockGen = _opGen;
     await lockLyric(lyricId, startImmediately: true);
+    final latest = _studioController.lyricById(lyricId);
+    if (!_disposed &&
+        _active &&
+        _opGen == beforeLockGen + 1 &&
+        _playbackMode == MusicPlaybackMode.lockedOneShot &&
+        _pinnedLyricId == lyricId &&
+        _snap.state != MusicPlaybackState.idle &&
+        _snap.state != MusicPlaybackState.error &&
+        (_poolMutationSeq[lyricId] ?? 0) == seqBefore &&
+        latest != null &&
+        !latest.isBuiltIn &&
+        !latest.inRadioPool) {
+      await setLyricInRadioPool(lyricId, true);
+    }
   }
 
   Future<bool> prepareColdStationIntro(String stationId) async {
@@ -1781,6 +1964,51 @@ class MusicRadioController extends ChangeNotifier {
     _recomputeReadiness();
   }
 
+  Set<String> _allowedPoolLyricIdsFor(FmStation station) {
+    if (!station.allowsRandomVocals ||
+        _playbackMode == MusicPlaybackMode.lockedOneShot) {
+      return const <String>{};
+    }
+    return _studioController.allLyrics
+        .where(
+          (d) =>
+              d.inRadioPool &&
+              !(_pendingPoolEnableTokens[d.id]?.isNotEmpty ?? false) &&
+              !(_pendingPoolDisableTokens[d.id]?.isNotEmpty ?? false) &&
+              stripLyricStructureTags(d.rawLyrics).trim().isNotEmpty,
+        )
+        .map((d) => d.id)
+        .toSet();
+  }
+
+  LyricDraft? _pickPoolLyric(FmStation station, int seed) {
+    if (!station.allowsRandomVocals || _lastCompiledWasPoolVocal) return null;
+    final allowedIds = _allowedPoolLyricIdsFor(station);
+    if (allowedIds.isEmpty) return null;
+    final hasLocalInst = EndlessRadioScheduler.stationPool(
+      catalog: _endless.buildUnifiedCatalog(),
+      presetId: station.id,
+      wantVocal: false,
+    ).isNotEmpty;
+    if (!hasLocalInst) return null;
+    final eligible = _studioController.allLyrics
+        .where((d) => allowedIds.contains(d.id))
+        .toList(growable: false);
+    var minRank = _recentPoolLyricIds.length;
+    for (final d in eligible) {
+      final rank = _recentPoolLyricIds.indexOf(d.id);
+      if (rank < minRank) minRank = rank;
+    }
+    final tied = eligible
+        .where((d) => _recentPoolLyricIds.indexOf(d.id) == minRank)
+        .toList(growable: false);
+    final chosen = tied[(seed < 0 ? 0 : seed) % tied.length];
+    _recentPoolLyricIds
+      ..remove(chosen.id)
+      ..add(chosen.id);
+    return chosen;
+  }
+
   MusicTrackPlan _compilePlan({
     required String segmentId,
     required int seed,
@@ -1806,8 +2034,20 @@ class MusicRadioController extends ChangeNotifier {
         (_tune.customLyrics ?? '').trim().isEmpty &&
         _tune.activeLyricId == null &&
         _endless.consumeBuildInterludeSuggestion();
+    final canSamplePool =
+        !isProbe &&
+        !isLocked &&
+        !buildInterlude &&
+        queuedDraft == null &&
+        (_tune.customLyrics ?? '').trim().isEmpty &&
+        _tune.activeLyricId == null &&
+        !_tune.rollingContinuation;
+    final sampledPoolDraft =
+        canSamplePool ? _pickPoolLyric(activeStation, seed) : null;
+    if (!isProbe) _lastCompiledWasPoolVocal = sampledPoolDraft != null;
     final pinned = isLocked ? pinnedLyric : null;
-    final chosenDraft = buildInterlude ? null : (queuedDraft ?? pinned);
+    final chosenDraft =
+        buildInterlude ? null : (queuedDraft ?? pinned ?? sampledPoolDraft);
     final rawLyrics =
         buildInterlude ? '' : (chosenDraft?.rawLyrics ?? _tune.effectiveLyrics);
     final activeLyricId =
@@ -2015,6 +2255,8 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<void> _stopInternal(int gen, {required bool clearError}) async {
     _warmup.cancel();
+    _lastCompiledWasPoolVocal = false;
+    _revokedSegmentLyricIds.clear();
     _pendingStartAfterCooldownOpGen = null;
     _endless.resetRunwayState();
     _renderTimingBySeg.clear();

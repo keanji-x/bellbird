@@ -37,6 +37,7 @@ class MusicEndlessOrchestrator {
     required this._onPlayLocalTrack,
     this._isLockedOneShot,
     this._isBufferingUnconfirmed,
+    this._allowedPoolLyricIds,
   });
 
   final VoicePlatformBridge bridge;
@@ -67,9 +68,14 @@ class MusicEndlessOrchestrator {
   _onPlayLocalTrack;
   final bool Function()? _isLockedOneShot;
   final bool Function()? _isBufferingUnconfirmed;
+  final Set<String> Function()? _allowedPoolLyricIds;
 
   bool get _locked => _isLockedOneShot?.call() ?? false;
   bool get _unconfirmedBuffering => _isBufferingUnconfirmed?.call() ?? false;
+  Set<String> _effectivePoolLyricIds(bool wantVocal) =>
+      (!_locked && !wantVocal)
+      ? (_allowedPoolLyricIds?.call() ?? const <String>{})
+      : const <String>{};
 
   String? lastLocalStartErrorCode;
   bool _npuSleeping = false;
@@ -121,13 +127,15 @@ class MusicEndlessOrchestrator {
 
   RadioSchedulerContext schedulerContext({bool forceFreshIntent = false}) {
     final tune = _currentTune();
+    final wantVocal = tune.effectiveLyrics.trim().isNotEmpty;
     return tracker.buildContext(
       presetId: tune.presetId,
-      wantVocal: tune.effectiveLyrics.trim().isNotEmpty,
+      wantVocal: wantVocal,
       thermalLevel: snap.thermalLevel,
       targetBpm: tune.effectiveBpm,
       rollingContinuation: tune.rollingContinuation,
       forceFreshIntent: forceFreshIntent,
+      allowedPoolLyricIds: _effectivePoolLyricIds(wantVocal),
       nowMs: _nowMs(),
     );
   }
@@ -212,13 +220,15 @@ class MusicEndlessOrchestrator {
   bool get pausedWaitingCooldown {
     if (_allowAutoPrebuffer || snap.isPlaying || snap.isPaused) return false;
     final tune = _currentTune();
+    final wantVocal = tune.effectiveLyrics.trim().isNotEmpty;
     return !EndlessRadioScheduler.hasEligibleLocalForThermal(
       catalog: buildUnifiedCatalog(),
       presetId: tune.presetId,
-      wantVocal: tune.effectiveLyrics.trim().isNotEmpty,
+      wantVocal: wantVocal,
       recentCanonicalIds: tracker.recentCanonicalIds,
       thermalLevel: snap.thermalLevel,
       excludedTrackIds: replay.failedStageTrackIds,
+      allowedPoolLyricIds: _effectivePoolLyricIds(wantVocal),
     );
   }
 
@@ -319,11 +329,13 @@ class MusicEndlessOrchestrator {
       return ok;
     }
     final tune = _currentTune();
+    final wantVocal = tune.effectiveLyrics.trim().isNotEmpty;
     final remaining = EndlessRadioScheduler.remainingLocalCandidates(
       catalog: buildUnifiedCatalog(),
       presetId: tune.presetId,
-      wantVocal: tune.effectiveLyrics.trim().isNotEmpty,
+      wantVocal: wantVocal,
       excludeId: track.id,
+      allowedPoolLyricIds: _effectivePoolLyricIds(wantVocal),
     );
     for (final alt in remaining) {
       if (_isDisposed() || _currentOpGen() != callGen) return false;
