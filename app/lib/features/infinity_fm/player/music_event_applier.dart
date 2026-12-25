@@ -544,9 +544,9 @@ class MusicEventApplier {
       }
       snap.lastObservedPosMs = 0;
       unawaited(_onLoadSessionHistory(expectedGen: _currentOpGen()));
-    } else if (event.hasAuthoritativeRolling && _isStandardRadioMode()) {
+    } else if (event.hasAuthoritativeRolling &&
+        (_isStandardRadioMode() || _isRollingRadioSession())) {
       final keepRollingAcrossEof =
-          event.state == MusicPlaybackState.idle &&
           !continuation.explicitlyStopped &&
           continuation.continuousRadioActive &&
           _isRollingRadioSession();

@@ -70,6 +70,8 @@ class MusicEndlessOrchestrator {
 
   bool get _locked => _isLockedOneShot?.call() ?? false;
   bool get _unconfirmedBuffering => _isBufferingUnconfirmed?.call() ?? false;
+  bool get _automaticWantVocal =>
+      _locked ? _currentTune().effectiveLyrics.trim().isNotEmpty : false;
   Set<String> _effectivePoolLyricIds(bool wantVocal) =>
       (!_locked && !wantVocal)
       ? (_allowedPoolLyricIds?.call() ?? const <String>{})
@@ -125,7 +127,7 @@ class MusicEndlessOrchestrator {
 
   RadioSchedulerContext schedulerContext({bool forceFreshIntent = false}) {
     final tune = _currentTune();
-    final wantVocal = tune.effectiveLyrics.trim().isNotEmpty;
+    final wantVocal = _automaticWantVocal;
     return tracker.buildContext(
       presetId: tune.presetId,
       wantVocal: wantVocal,
@@ -218,7 +220,7 @@ class MusicEndlessOrchestrator {
   bool get pausedWaitingCooldown {
     if (_allowAutoPrebuffer || snap.isPlaying || snap.isPaused) return false;
     final tune = _currentTune();
-    final wantVocal = tune.effectiveLyrics.trim().isNotEmpty;
+    final wantVocal = _automaticWantVocal;
     return !EndlessRadioScheduler.hasEligibleLocalForThermal(
       catalog: buildUnifiedCatalog(),
       presetId: tune.presetId,
@@ -322,7 +324,7 @@ class MusicEndlessOrchestrator {
       return ok;
     }
     final tune = _currentTune();
-    final wantVocal = tune.effectiveLyrics.trim().isNotEmpty;
+    final wantVocal = _automaticWantVocal;
     final remaining = EndlessRadioScheduler.remainingLocalCandidates(
       catalog: buildUnifiedCatalog(),
       presetId: tune.presetId,

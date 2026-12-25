@@ -158,7 +158,8 @@ internal class MusicChannelHandler(
             "musicPlayCachedTrack" -> {
                 val id = call.argument<String>("id").orEmpty()
                 val startPositionMs = (call.argument<Number>("startPositionMs")?.toLong() ?: 0L).coerceAtLeast(0L)
-                val reservedGen = musicPlayer.reservePlaybackGeneration()
+                val continuousRadio = call.argument<Boolean>("continuousRadio") ?: false
+                val reservedGen = musicPlayer.reservePlaybackGeneration(preserveRolling = continuousRadio)
                 if (reservedGen <= 0L) {
                     result.success(mapOf("ok" to false, "code" to "DESTROYED"))
                 } else {
@@ -175,7 +176,7 @@ internal class MusicChannelHandler(
                             seed = loaded.first.seed,
                             startPositionMs = startPositionMs,
                             sourceKind = "cached",
-                            continuousRadio = call.argument<Boolean>("continuousRadio") ?: false,
+                            continuousRadio = continuousRadio,
                         )
                         if (ok) {
                             musicPlayer.touchCachedTrack(loaded.first.id)

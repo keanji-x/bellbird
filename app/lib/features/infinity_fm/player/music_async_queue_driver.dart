@@ -76,7 +76,7 @@ class MusicAsyncQueueDriver {
   })
   _compileNextPlan;
   final bool Function({required bool npuCurrentlySleeping}) _shouldSleepNpu;
-  final Future<void> Function() _onLoadSessionHistory;
+  final Future<void> Function(int expectedSessionEpoch) _onLoadSessionHistory;
   final void Function(String segmentId, String presetId) _onStageTrackIfIdle;
   final void Function(String segmentId) _onPlayCachedIfWaiting;
   final void Function(String segmentId) _onCommitPendingFavorites;
@@ -300,7 +300,7 @@ class MusicAsyncQueueDriver {
         _onNotify();
         unawaited(() async {
           try {
-            await _onLoadSessionHistory();
+            await _onLoadSessionHistory(epoch);
             if (_isDisposed() || epoch != _currentSessionEpoch()) return;
             if (!_isActive() ||
                 _isLocked() ||

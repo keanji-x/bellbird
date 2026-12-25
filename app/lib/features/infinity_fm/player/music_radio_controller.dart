@@ -157,7 +157,8 @@ class MusicRadioController extends ChangeNotifier {
           _endless.shouldSleepNpuForRunway(
             npuCurrentlySleeping: npuCurrentlySleeping,
           ),
-      onLoadSessionHistory: () => loadSessionHistory(expectedGen: _opGen),
+      onLoadSessionHistory: (epoch) =>
+          loadSessionHistory(expectedSessionEpoch: epoch),
       onStageTrackIfIdle: _stageCompletedBackgroundTrackIfIdle,
       onPlayCachedIfWaiting: (segId) {
         unawaited(
@@ -528,7 +529,13 @@ class MusicRadioController extends ChangeNotifier {
       _playbackMode == MusicPlaybackMode.radio &&
       _snap.hasNoTrackOverride(hasActiveBenchmark: _benchmark.hasActiveSegment);
   bool get _isRollingRadioSession =>
-      _tune.rollingContinuation && _isStandardRadioMode;
+      _tune.rollingContinuation &&
+      (_isStandardRadioMode ||
+          (_playbackMode == MusicPlaybackMode.radio &&
+              !_benchmark.hasActiveSegment &&
+              _snap.playingFavoriteId == null &&
+              _continuation.continuousRadioActive &&
+              (_rolling.sessionId?.isNotEmpty ?? false)));
   bool get _isBenchmarkSegmentActive => _benchmark.isActiveFor(_snap.segmentId);
   bool get _canRunIdleWarmup =>
       !_disposed &&
@@ -734,10 +741,18 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   /// Loads the persistent 5-track LRU session cache & resume cursor.
-  Future<void> loadSessionHistory({int? expectedGen}) async {
+  Future<void> loadSessionHistory({
+    int? expectedGen,
+    int? expectedSessionEpoch,
+  }) async {
     try {
       final history = await bridge.musicGetSessionHistory();
-      if (_disposed || (expectedGen != null && expectedGen != _opGen)) return;
+      if (_disposed ||
+          (expectedGen != null && expectedGen != _opGen) ||
+          (expectedSessionEpoch != null &&
+              expectedSessionEpoch != _sessionEpoch)) {
+        return;
+      }
       final prevIds = _history.recentTracks.map((t) => t.id).join(',');
       final nextIds = history.tracks.map((t) => t.id).join(',');
       _history.replaceHistory(history);
@@ -1166,7 +1181,13 @@ class MusicRadioController extends ChangeNotifier {
     }
     _clearBufferState(clearAsyncQueue: !preserveBackgroundQueue);
     _history.clearResumeCandidate();
-    _rolling.resetCounters();
+    final keepRollingSession =
+        resumeRadioAfter &&
+        _tune.rollingContinuation &&
+        (_rolling.sessionId?.isNotEmpty ?? false);
+    if (!keepRollingSession) {
+      _rolling.resetCounters();
+    }
     _continuation.clearExplicitlyStopped();
     _applyLocalStartMode(
       nextId: id,
@@ -1421,13 +1442,33 @@ class MusicRadioController extends ChangeNotifier {
         _recordRevokedSegmentId(handoffId, lyricId);
       }
     }
+    final canRescheduleFreeRadio =
+        _playbackMode == MusicPlaybackMode.radio &&
+        _snap.playingFavoriteId == null &&
+        _continuation.continuousRadioActive &&
+        !_continuation.bufferingPaused &&
+        !_continuation.explicitlyStopped &&
+        (_snap.isPlaying || _snap.isIdle);
     if (_asyncQueue.activeJobMeta?.lyricId == lyricId) {
       _recordRevokedSegmentId(_asyncQueue.activeSegmentId, lyricId);
       unawaited(_asyncQueue.cancel(reason: 'lyric_revoked'));
-      if (isActiveFreeRadio &&
-          _continuation.continuousRadioActive &&
-          allowAutoPrebuffer) {
-        _asyncQueue.ensureProducing();
+      if (canRescheduleFreeRadio) {
+        if (allowAutoPrebuffer) {
+          _asyncQueue.ensureProducing();
+        } else if (_snap.isIdle) {
+          final alt = _endless.pickInstantLocalSlot();
+          if (alt != null && alt.track != null) {
+            unawaited(
+              _endless.startLocalRadioSlot(
+                alt.track!,
+                resumeRadioAfter: true,
+                preserveBackgroundQueue: true,
+              ),
+            );
+          } else {
+            _asyncQueue.onThermalLevelChanged('normal', _snap.thermalLevel);
+          }
+        }
       }
     }
   }

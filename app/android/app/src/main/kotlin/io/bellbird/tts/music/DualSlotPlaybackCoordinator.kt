@@ -258,6 +258,7 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var rollingSessionId: String = ""
     @Volatile var rollingAccumulatedMs: Long = 0L
     @Volatile var rollingSegmentIndex: Int = 0
+    var pendingRollingFromDurationMs: Long = 0L
     @Volatile var transitionInProgress: Boolean = false
     @Volatile var lastHandoffCompletedAtMs: Long = 0L
     var explicitlyStopped: Boolean = false
@@ -268,6 +269,7 @@ internal class DualSlotPlaybackCoordinator(
         rollingSessionId = ""
         rollingAccumulatedMs = 0L
         rollingSegmentIndex = 0
+        pendingRollingFromDurationMs = 0L
     }
 
     /** Caller must hold [stateLock]. Clears rolling state unless a same-session prebuffer is still active. */
@@ -1320,6 +1322,7 @@ internal class DualSlotPlaybackCoordinator(
         bufferingPaused = bufferingPaused,
         launchingBufferedNext = launchingBufferedNext,
         awaitingForegroundStart = isAwaitingForegroundStartLocked(),
+        continuousRadioBgActive = backgroundJobActive() && activeContinuousRadio && !explicitlyStopped,
     )
 }
 

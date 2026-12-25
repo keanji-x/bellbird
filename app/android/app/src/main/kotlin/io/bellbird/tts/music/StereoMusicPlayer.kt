@@ -602,8 +602,8 @@ internal class StereoMusicPlayer(
 
     fun deleteFavorite(id: String): Boolean = favorites.deleteFavorite(id)
 
-    /** Reserve a fresh playback generation synchronously before reading a favorite WAV off disk. */
-    fun reservePlaybackGeneration(): Long = synchronized(stateLock) {
+    /** Reserve a fresh playback generation synchronously before reading a favorite/cached WAV off disk. */
+    fun reservePlaybackGeneration(preserveRolling: Boolean = false): Long = synchronized(stateLock) {
         if (destroyed.get() || reloadDrainGate.isDraining()) return@synchronized -1L
         val myPlayGen = withLivenessTransition(livenessTransitionSeq) {
             val g = genGuard.nextPlayback()
@@ -611,6 +611,10 @@ internal class StereoMusicPlayer(
             markAllHandlesCancelledLocked()
             g
         }
+        val keepRolling = preserveRolling && slotCoord.rollingSessionId.trim().isNotEmpty()
+        val prevRollingDurMs = if (keepRolling) {
+            slotCoord.durationMs.takeIf { it > 0L } ?: slotCoord.positionMs
+        } else 0L
         slotCoord.explicitlyStopped = false
         pauseSignal.reset()
         prebufferNpuHandoff.wakeAll()
@@ -635,7 +639,11 @@ internal class StereoMusicPlayer(
         slotCoord.amplitude = 0.0
         slotCoord.positionMs = 0L
         slotCoord.durationMs = 0L
-        slotCoord.resetRollingStateLocked()
+        if (keepRolling) {
+            slotCoord.pendingRollingFromDurationMs = prevRollingDurMs
+        } else {
+            slotCoord.resetRollingStateLocked()
+        }
         myPlayGen
     }
 
@@ -659,14 +667,6 @@ internal class StereoMusicPlayer(
         if (reservedGen <= 0L || pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return false
         val alignedLen = (pcm.size / StereoCrossfadeMixer.FRAME_BYTES) * StereoCrossfadeMixer.FRAME_BYTES
         val alignedPcm = if (alignedLen == pcm.size) pcm else pcm.copyOf(alignedLen)
-        val seg = BufferedMusicSegment(
-            segmentId = segmentId,
-            presetId = presetId,
-            seed = seed,
-            pcm = alignedPcm,
-            sourceKind = sourceKind,
-            continuousRadio = continuousRadio,
-        )
         val maxOffset = (alignedLen - StereoCrossfadeMixer.FRAME_BYTES).coerceAtLeast(0)
         val rawOffset = (startPositionMs.coerceAtLeast(0L) *
             StereoCrossfadeMixer.SAMPLE_RATE.toLong() *
@@ -678,13 +678,49 @@ internal class StereoMusicPlayer(
             if (destroyed.get() || !genGuard.isPlaybackCurrent(reservedGen)) {
                 false
             } else {
+                val activeSid = slotCoord.rollingSessionId.trim()
+                val curPreset = slotCoord.activePresetId.trim()
+                val samePreset = curPreset.isEmpty() || presetId.isBlank() || curPreset == presetId.trim()
+                val keepRolling = continuousRadio && activeSid.isNotEmpty() && samePreset
+                val fromMs = slotCoord.pendingRollingFromDurationMs
+                slotCoord.pendingRollingFromDurationMs = 0L
+                val pendingRolling = if (keepRolling) {
+                    RollingHandoffCommit(
+                        fromRollingSessionId = activeSid,
+                        toRollingSessionId = activeSid,
+                        toHasRollingReference = true,
+                        fromDurationMs = fromMs,
+                        overlapMs = 0L,
+                    )
+                } else {
+                    slotCoord.resetRollingStateLocked()
+                    null
+                }
+                val seg = BufferedMusicSegment(
+                    segmentId = segmentId,
+                    presetId = presetId,
+                    seed = seed,
+                    pcm = alignedPcm,
+                    rollingSessionId = if (keepRolling) activeSid else "",
+                    hasRollingReference = keepRolling,
+                    sourceKind = sourceKind,
+                    continuousRadio = continuousRadio,
+                )
                 slotCoord.explicitlyStopped = false
                 slotCoord.activeTrackSource = sourceKind
                 slotCoord.activeContinuousRadio = continuousRadio
                 resetSeekBufferLocked(reservedGen, segmentId, alignedPcm)
                 slotCoord.positionMs = bytesToDurationMs(alignedOffset.toLong())
                 submitIfNotDestroyed(destroyed, playExecutor) {
-                    launchTrackLoop(ActivePlayItem.Buffered(seg, alignedOffset, isPrebuffered = false), reservedGen)
+                    launchTrackLoop(
+                        ActivePlayItem.Buffered(
+                            seg,
+                            alignedOffset,
+                            isPrebuffered = false,
+                            pendingRolling = pendingRolling,
+                        ),
+                        reservedGen,
+                    )
                 }
             }
         }

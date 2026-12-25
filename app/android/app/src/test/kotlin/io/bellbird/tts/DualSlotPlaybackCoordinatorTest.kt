@@ -620,4 +620,37 @@ class DualSlotPlaybackCoordinatorTest {
             assertEquals("seg_b", (resumeRes.launchPlan as CrossfadePlan.LaunchBuffered).segment.segmentId)
         }
     }
+
+    @Test
+    fun r4_p1_4_serviceSnapshotStaysActiveOnlyForContinuousRadioBgJob() {
+        val h = Harness()
+        h.bgJobActive = true
+        synchronized(h.lock) {
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.state = "idle"
+            // Standalone non-radio cold intro MUST NOT start the foreground MediaSession service.
+            h.coord.activeContinuousRadio = false
+            val coldSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("idle", coldSnap.state)
+            assertFalse(coldSnap.isActive)
+
+            // Continuous-radio EOF wait keeps the service alive in buffering ("generating") state.
+            h.coord.activeContinuousRadio = true
+            val radioSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("generating", radioSnap.state)
+            assertTrue(radioSnap.isActive)
+
+            // When paused during continuous-radio EOF wait, service stays alive in "paused" state.
+            h.coord.bufferingPaused = true
+            val pausedSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("paused", pausedSnap.state)
+            assertTrue(pausedSnap.isActive)
+
+            // Explicit stop always reports inactive so service stops cleanly.
+            h.coord.explicitlyStopped = true
+            val stoppedSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("idle", stoppedSnap.state)
+            assertFalse(stoppedSnap.isActive)
+        }
+    }
 }

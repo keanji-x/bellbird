@@ -1069,5 +1069,294 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.observedRtf, closeTo(1.2, 1e-6));
     });
+
+    test('R4 P0: automatic local WAV replay never picks private or revoked vocal tracks even when _tune has private lyrics', () async {
+      final fake = FakeVoicePlatformBridge();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      final priv = (await ctrl.saveLyricDraft(
+        title: 'Private Vocal',
+        rawLyrics: '[Verse]\nOnly private draft line',
+      ))!;
+      expect(priv.inRadioPool, isFalse);
+
+      // Put private lyric in _tune in free-radio mode, with only a private cached vocal track on this station.
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [
+          MusicCachedTrack(
+            id: 'priv_vocal_1',
+            title: 'Private Vocal',
+            presetId: 'lofi_piano',
+            seed: 9,
+            bpm: 84,
+            caption: 'warm piano',
+            lyricId: priv.id,
+            isVocal: true,
+            durationMs: 48640,
+            sizeBytes: 9 * 1024 * 1024,
+            createdAtMs: 1000,
+          ),
+        ],
+      );
+      await ctrl.loadSessionHistory();
+      await ctrl.applyTune(
+        ctrl.tune.copyWith(customLyrics: priv.rawLyrics, activeLyricId: priv.id),
+        startImmediately: false,
+      );
+      expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+
+      // Automatic staging on togglePlayPause MUST skip private vocal track and start fresh generation.
+      await ctrl.togglePlayPause();
+      expect(fake.musicPlayedCachedTracks, isEmpty);
+      expect(fake.musicStartCalls, hasLength(1));
+
+      // Under critical thermal with only private vocal cached, pausedWaitingCooldown MUST be true (0 eligible tracks).
+      await ctrl.stop();
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          thermalLevel: 'critical',
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.pausedWaitingCooldown, isTrue);
+
+      // Promoting draft into pool makes the cached vocal track eligible for automatic free-radio replay.
+      expect(await ctrl.setLyricInRadioPool(priv.id, true), isTrue);
+      expect(ctrl.pausedWaitingCooldown, isFalse);
+    });
+
+    test('R4 P1 #1: late-arriving rolling B via playCachedTrack preserves rollingSessionId in both event orderings', () async {
+      for (final playingBeforeReturn in [true, false]) {
+        final fake = FakeVoicePlatformBridge();
+        final ctrl = MusicRadioController(
+          bridge: fake,
+          scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+          channelWarmupDebounce: Duration.zero,
+        );
+        addTearDown(ctrl.dispose);
+        await ctrl.activate();
+
+        await ctrl.applyTune(
+          ctrl.tune.copyWith(rollingContinuation: true),
+          startImmediately: true,
+        );
+        final sid = ctrl.rollingSessionId!;
+        final segA = fake.musicStartCalls.single;
+
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            segmentId: segA.segmentId,
+            positionMs: 12000,
+            durationMs: 29440,
+            npuReleased: true,
+            rollingSessionId: sid,
+            rollingSegmentIndex: 1,
+            rollingAccumulatedMs: 0,
+            eventSeq: 1,
+          ),
+        );
+        await pumpEventQueue();
+        final jobB = fake.musicRenderToCacheCalls.single;
+
+        // A hits EOF before B finishes -> waits cleanly.
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            state: MusicPlaybackState.idle,
+            segmentId: segA.segmentId,
+            positionMs: 29440,
+            durationMs: 29440,
+            eventSeq: 2,
+          ),
+        );
+        await pumpEventQueue();
+
+        final playCompleter = Completer<({bool ok, String code})>();
+        fake.musicPlayCachedCompleter = playCompleter;
+        fake.musicSessionHistory = MusicSessionHistory(
+          tracks: [_cachedTrack(jobB.segmentId, seed: jobB.seed, durationMs: 29440)],
+        );
+        fake.emitMusicEvent(
+          MusicPlaybackEvent(
+            productionJobEvent: true,
+            productionJobId: jobB.jobId,
+            segmentId: jobB.segmentId,
+            presetId: jobB.presetId,
+            seed: jobB.seed,
+            productionJobState: 'cached',
+            productionCacheCommitted: true,
+            productionSessionEpoch: jobB.sessionEpoch,
+          ),
+        );
+        await pumpEventQueue();
+
+        final playingB = MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: jobB.segmentId,
+          activeTrackSource: 'cached',
+          playbackInstanceId: 2,
+          positionMs: 500,
+          durationMs: 29440,
+          hasRollingSnapshot: true,
+          rollingSessionId: sid,
+          rollingSegmentIndex: 2,
+          rollingAccumulatedMs: 29440,
+          eventSeq: 3,
+        );
+        if (playingBeforeReturn) {
+          fake.emitMusicEvent(playingB);
+          await pumpEventQueue();
+          playCompleter.complete((ok: true, code: 'OK'));
+          await pumpEventQueue();
+        } else {
+          playCompleter.complete((ok: true, code: 'OK'));
+          await pumpEventQueue();
+          fake.emitMusicEvent(playingB);
+          await pumpEventQueue();
+        }
+
+        expect(
+          ctrl.rollingSessionId,
+          sid,
+          reason: 'playingBeforeReturn=$playingBeforeReturn',
+        );
+        expect(ctrl.rollingSegmentCount, 2);
+        expect(ctrl.rollingAccumulatedMs, 29440);
+        final jobC = fake.musicRenderToCacheCalls.last;
+        expect(jobC.segmentId, isNot(jobB.segmentId));
+        expect(jsonDecode(jobC.requestJson)['rolling_session_id'], sid);
+      }
+    });
+
+    test('R4 P1 #2: pausing while loadSessionHistory awaits after B cached keeps B and resumes into B', () async {
+      final fake = FakeVoicePlatformBridge();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      await ctrl.togglePlayPause();
+      final segA = fake.musicStartCalls.single;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: segA.segmentId,
+          positionMs: 12000,
+          durationMs: 29440,
+          npuReleased: true,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      final jobB = fake.musicRenderToCacheCalls.single;
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: segA.segmentId,
+          positionMs: 29440,
+          durationMs: 29440,
+          eventSeq: 2,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      final historyGate = Completer<MusicSessionHistory>();
+      fake.musicGetSessionHistoryOverride = () => historyGate.future;
+      final completedHistory = MusicSessionHistory(
+        tracks: [_cachedTrack(jobB.segmentId, seed: jobB.seed, durationMs: 29440)],
+      );
+      fake.musicSessionHistory = completedHistory;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: jobB.jobId,
+          segmentId: jobB.segmentId,
+          presetId: jobB.presetId,
+          seed: jobB.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: jobB.sessionEpoch,
+        ),
+      );
+      await pumpEventQueue(); // Enter await loadSessionHistory(expectedSessionEpoch: epoch).
+
+      // Pause bumps _opGen while loadSessionHistory is awaiting (same station/sessionEpoch).
+      await ctrl.togglePlayPause();
+      expect(ctrl.bufferingPaused, isTrue);
+
+      historyGate.complete(completedHistory);
+      await pumpEventQueue();
+      expect(ctrl.recentTracks.any((t) => t.id == jobB.segmentId), isTrue);
+
+      // Resume plays B immediately without starting a fresh foreground regeneration!
+      final startsBefore = fake.musicStartCalls.length;
+      await ctrl.togglePlayPause();
+      await pumpEventQueue();
+      expect(fake.musicPlayedCachedTracks.last.id, jobB.segmentId);
+      expect(fake.musicStartCalls.length, startsBefore);
+      expect(ctrl.state, MusicPlaybackState.playing);
+      expect(ctrl.continuousRadioActive, isTrue);
+    });
+
+    test('R4 P1 #3: revoking in-flight vocal B before cached while A is idle at EOF immediately reschedules', () async {
+      final fake = FakeVoicePlatformBridge();
+      final ctrl = MusicRadioController(
+        bridge: fake,
+        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.01),
+        channelWarmupDebounce: Duration.zero,
+      );
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      final draft = (await ctrl.saveLyricDraft(
+        title: 'Revoke In Flight',
+        rawLyrics: '[Verse]\n夜风吹过街角灯光',
+      ))!;
+      expect(await ctrl.setLyricInRadioPool(draft.id, true), isTrue);
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [_cachedTrack('inst_1', seed: 10)],
+      );
+      await ctrl.loadSessionHistory();
+
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      await pumpEventQueue();
+      final jobB = fake.musicRenderToCacheCalls.single;
+      expect(jobB.lyricId, draft.id);
+
+      // A finishes at EOF while vocal B is still generating.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: 'inst_1',
+          positionMs: 58240,
+          durationMs: 58240,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
+      expect(ctrl.waitingForLatePrebuffer, isTrue);
+
+      // Revoke B's lyric BEFORE cached -> cancels B and immediately launches replacement job C (instrumental).
+      expect(await ctrl.setLyricInRadioPool(draft.id, false), isTrue);
+      await pumpEventQueue();
+      expect(fake.musicRenderToCacheCalls.length, 2);
+      final jobC = fake.musicRenderToCacheCalls.last;
+      expect(jobC.segmentId, isNot(jobB.segmentId));
+      expect(jobC.lyricId, isNull);
+      expect(ctrl.prebuffering, isTrue);
+    });
   });
 }
