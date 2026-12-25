@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:bellbird/core/design/braun_play_button.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/l10n/app_localizations.dart';
@@ -66,16 +64,30 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isNotEmpty);
-      final seg2 = fake.musicPrebufferCalls.last.segmentId;
+      expect(fake.musicRenderToCacheCalls, isNotEmpty);
+      final job2 = fake.musicRenderToCacheCalls.last;
+      final seg2 = job2.segmentId;
       expect(ctrl.rollingAccumulatedMs, 0);
       expect(ctrl.rollingSegmentCount, 1);
 
-      // Segment 2 starts seamlessly -> accumulated jumps to 28160ms, count becomes 2.
+      // Job 2 finishes committing to disk cache, then Segment 2 plays seamlessly.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: job2.jobId,
+          segmentId: seg2,
+          presetId: job2.presetId,
+          seed: job2.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: job2.sessionEpoch,
+        ),
+      );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
           segmentId: seg2,
+          handoffTargetSegmentId: seg2,
           positionMs: 0,
           durationMs: 28160,
           seekableMs: 28160,
@@ -86,7 +98,7 @@ void main() {
       expect(ctrl.rollingAccumulatedMs, 28160);
       expect(ctrl.rollingSegmentCount, 2);
 
-      // Segment 2 plays to 28160ms and prebuffers seg3.
+      // Segment 2 plays to 28160ms and renders seg3 in async queue.
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
@@ -99,11 +111,25 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      final seg3 = fake.musicPrebufferCalls.last.segmentId;
+      final job3 = fake.musicRenderToCacheCalls.last;
+      final seg3 = job3.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          productionJobEvent: true,
+          productionJobId: job3.jobId,
+          segmentId: seg3,
+          presetId: job3.presetId,
+          seed: job3.seed,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: job3.sessionEpoch,
+        ),
+      );
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
           segmentId: seg3,
+          handoffTargetSegmentId: seg3,
           positionMs: 12000,
           durationMs: 28160,
           seekableMs: 28160,
@@ -414,107 +440,6 @@ void main() {
       }
     });
 
-    test('P1-5: Rolling mode Up Next handoff calls musicCrossfadeToNext(automatic: false) with 0 extra musicStartSegment', () async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      await ctrl.applyTune(
-        ctrl.tune.copyWith(rollingContinuation: true),
-        startImmediately: true,
-      );
-      final seg1 = fake.musicStartCalls.last.segmentId;
-      final sid = ctrl.rollingSessionId;
-      expect(fake.musicStartCalls.length, 1);
-      expect(sid, isNotNull);
-      expect(sid, isNotEmpty);
-
-      // Segment 1 plays and prebuffers seg2 which becomes bufferedNext=true.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 12000,
-          durationMs: 28160,
-          seekableMs: 12000,
-          npuReleased: true,
-          rollingSessionId: sid!,
-          rollingAccumulatedMs: 0,
-          rollingSegmentIndex: 1,
-          eventSeq: 1,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls.length, 1);
-      final seg2 = fake.musicPrebufferCalls.last.segmentId;
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 16000,
-          durationMs: 28160,
-          seekableMs: 16000,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 0,
-          rollingSegmentIndex: 1,
-          eventSeq: 2,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.bufferedNext, isTrue);
-
-      // Tapping Up Next (handoffPrebufferedNext) MUST call crossfade(automatic: false) and NEVER recompute!
-      await ctrl.handoffPrebufferedNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-      expect(fake.musicStartCalls.length, 1);
-      expect(ctrl.rollingSessionId, sid);
-
-      // Native emits seg2 starting with exact accumulatedMs and positionMs=0.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg2,
-          positionMs: 0,
-          durationMs: 28160,
-          seekableMs: 28160,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 16000,
-          rollingSegmentIndex: 2,
-          eventSeq: 3,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.rollingSessionId, sid);
-      expect(ctrl.rollingAccumulatedMs, 16000);
-      expect(ctrl.rollingSegmentCount, 2);
-
-      // Transport skipNext() in Rolling mode still rotates session ID for a fresh motif (M4 P1-7 contract).
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg2,
-          positionMs: 14000,
-          durationMs: 28160,
-          seekableMs: 28160,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 16000,
-          rollingSegmentIndex: 2,
-          eventSeq: 4,
-        ),
-      );
-      await pumpEventQueue();
-      await ctrl.skipNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-      expect(fake.musicStartCalls.length, 2);
-      expect(ctrl.rollingSessionId, isNot(sid));
-      ctrl.dispose();
-    });
-
     test('P1-2/P1-3: recreated controller restores native rollingAccumulatedMs & rollingSegmentIndex with zero double-count', () async {
       final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
       fake.musicState = MusicPlaybackEvent.fromMap(const {
@@ -597,181 +522,6 @@ void main() {
       expect(ctrl.rollingSessionId, isNull);
       expect(ctrl.rollingAccumulatedMs, 0);
       expect(ctrl.rollingSegmentCount, 0);
-      ctrl.dispose();
-    });
-
-    test('R2 P1-4: Up Next / skipNext during automatic transition returning ALREADY_TRANSITIONING triggers 0 musicStartSegment', () async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      await ctrl.togglePlayPause();
-      final seg1 = fake.musicStartCalls.last.segmentId;
-      expect(fake.musicStartCalls.length, 1);
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 14000,
-          durationMs: 28160,
-          seekableMs: 14000,
-          npuReleased: true,
-          eventSeq: 1,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls.length, 1);
-      final seg2 = fake.musicPrebufferCalls.last.segmentId;
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 26000,
-          durationMs: 28160,
-          seekableMs: 26000,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          eventSeq: 2,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.bufferedNext, isTrue);
-
-      // Automatic transition already started on native side -> manual crossfade returns ALREADY_TRANSITIONING.
-      fake.musicCrossfadeResult = (ok: false, code: 'ALREADY_TRANSITIONING');
-      await ctrl.skipNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-      expect(fake.musicStartCalls.length, 1);
-
-      // Duplicate Up Next tap while awaiting transition start is strictly idempotent (no extra crossfade or restart).
-      await ctrl.handoffPrebufferedNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-      expect(fake.musicStartCalls.length, 1);
-
-      // New segment takes over cleanly.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg2,
-          positionMs: 0,
-          durationMs: 28160,
-          seekableMs: 28160,
-          eventSeq: 3,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.segmentId, seg2);
-      expect(fake.musicStartCalls.length, 1);
-      ctrl.dispose();
-    });
-
-    test('R3 P1-3: Up Next tapped during auto-handoff window returning NO_BUFFERED_NEXT or NO_BUFFERED_SEGMENT triggers 0 musicStartSegment', () async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      await ctrl.applyTune(
-        ctrl.tune.copyWith(rollingContinuation: true),
-        startImmediately: true,
-      );
-      final seg1 = fake.musicStartCalls.last.segmentId;
-      final sid = ctrl.rollingSessionId!;
-      expect(fake.musicStartCalls.length, 1);
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 14000,
-          durationMs: 28160,
-          seekableMs: 14000,
-          npuReleased: true,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 0,
-          rollingSegmentIndex: 1,
-          eventSeq: 1,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls.length, 1);
-      final seg2 = fake.musicPrebufferCalls.last.segmentId;
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 26000,
-          durationMs: 28160,
-          seekableMs: 26000,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 0,
-          rollingSegmentIndex: 1,
-          eventSeq: 2,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.bufferedNext, isTrue);
-
-      // Native auto-grabbed seg2 right before Up Next tap -> returns NO_BUFFERED_NEXT.
-      fake.musicCrossfadeResult = (ok: false, code: 'NO_BUFFERED_NEXT');
-      await ctrl.handoffPrebufferedNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-      expect(fake.musicStartCalls.length, 1);
-      expect(ctrl.bufferedNext, isFalse);
-      expect(ctrl.rollingSessionId, sid);
-
-      // Second tap with bufferedNext == false must NOT fall through to skipNext() / _startNewSegment()!
-      await ctrl.handoffPrebufferedNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-      expect(fake.musicStartCalls.length, 1);
-      expect(ctrl.rollingSessionId, sid);
-
-      // Re-arm bufferedNext and test NO_BUFFERED_SEGMENT as well -> still 0 recompute!
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg1,
-          positionMs: 27000,
-          durationMs: 28160,
-          seekableMs: 27000,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 0,
-          rollingSegmentIndex: 1,
-          eventSeq: 3,
-        ),
-      );
-      await pumpEventQueue();
-      fake.musicCrossfadeResult = (ok: false, code: 'NO_BUFFERED_SEGMENT');
-      await ctrl.handoffPrebufferedNext();
-      expect(fake.musicCrossfadeAutomaticCalls, [false, false]);
-      expect(fake.musicStartCalls.length, 1);
-      expect(ctrl.bufferedNext, isFalse);
-      expect(ctrl.rollingSessionId, sid);
-
-      // Incoming native event for seg2 finishes handoff seamlessly.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: seg2,
-          positionMs: 0,
-          durationMs: 28160,
-          seekableMs: 28160,
-          rollingSessionId: sid,
-          rollingAccumulatedMs: 27960,
-          rollingSegmentIndex: 2,
-          eventSeq: 4,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.segmentId, seg2);
-      expect(ctrl.rollingAccumulatedMs, 27960);
-      expect(fake.musicStartCalls.length, 1);
       ctrl.dispose();
     });
 
@@ -866,183 +616,5 @@ void main() {
       expect(find.byKey(const Key('music_resume_hint')), findsNothing);
     });
 
-    testWidgets('R4 P1-1: recreated controller in promotedBuffering wait shows 00:56 ∞ and primary tap pauses instead of stopping', (tester) async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      fake.musicState = MusicPlaybackEvent.fromMap(const {
-        'state': 'generating',
-        'promotedBuffering': true,
-        'segmentId': 'seg_3',
-        'presetId': 'lofi_piano',
-        'stage': 'decoding_audio',
-        'positionMs': 0,
-        'durationMs': 28160,
-        'seekableMs': 0,
-        'rollingSessionId': 'roll_wait_56',
-        'rollingAccumulatedMs': 56000,
-        'rollingSegmentIndex': 2,
-        'eventSeq': 1,
-      });
-
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      expect(ctrl.state, MusicPlaybackState.generating);
-      expect(ctrl.isPromotedBuffering, isTrue);
-      expect(ctrl.tune.rollingContinuation, isTrue);
-      expect(ctrl.rollingSessionId, 'roll_wait_56');
-      expect(ctrl.rollingAccumulatedMs, 56000);
-      expect(ctrl.rollingSegmentCount, 2);
-
-      await tester.pumpWidget(
-        _wrap(
-          locale: const Locale('zh'),
-          child: InfinityFmCanvas(
-            palette: MorandiPalette.slateMist,
-            viewState: InfinityFmViewState.fromController(ctrl),
-            onOpenTune: () {},
-            onFavorite: () {},
-          ),
-        ),
-      );
-      expect(find.text('00:56 ∞'), findsOneWidget);
-      expect(find.text('00:00'), findsNothing);
-
-      await ctrl.togglePlayPause();
-      expect(fake.musicPauseCount, 1);
-      expect(fake.musicStopCount, 0);
-      expect(ctrl.state, MusicPlaybackState.paused);
-
-      ctrl.dispose();
-    });
-
-    test('R4 P2: late handoffPrebufferedNext receipt preserves next round C prebuffer state', () async {
-      final crossfadeGate = Completer<({bool ok, String code})>();
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus())
-        ..musicCrossfadeGate = crossfadeGate;
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-
-      await ctrl.togglePlayPause();
-      final segA = fake.musicStartCalls.last.segmentId;
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segA,
-          positionMs: 10000,
-          durationMs: 28160,
-          seekableMs: 10000,
-          npuReleased: true,
-          eventSeq: 1,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isNotEmpty);
-      final segB = fake.musicPrebufferCalls.last.segmentId;
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segA,
-          positionMs: 18000,
-          durationMs: 28160,
-          seekableMs: 18000,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          prebufferSegmentId: segB,
-          eventSeq: 2,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.bufferedNext, isTrue);
-
-      // Start Up Next handoff for B (held in flight by crossfadeGate).
-      final handoffFuture = ctrl.handoffPrebufferedNext();
-      await pumpEventQueue();
-      expect(fake.musicCrossfadeCount, 1);
-      expect(fake.musicCrossfadeAutomaticCalls, [false]);
-
-      // Meanwhile native transitions to B and prebuffers C to completion!
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segB,
-          positionMs: 5000,
-          durationMs: 28160,
-          seekableMs: 28160,
-          npuReleased: true,
-          eventSeq: 3,
-        ),
-      );
-      await pumpEventQueue();
-      final segC = fake.musicPrebufferCalls.last.segmentId;
-      expect(segC, isNot(segB));
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segB,
-          positionMs: 15000,
-          durationMs: 28160,
-          seekableMs: 28160,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          prebufferSegmentId: segC,
-          eventSeq: 4,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.bufferedNext, isTrue);
-      expect(ctrl.bufferedMs, 28160);
-
-      // Now B's stale handoff receipt arrives as NO_BUFFERED_SEGMENT -> MUST NOT clear C!
-      crossfadeGate.complete((ok: false, code: 'NO_BUFFERED_SEGMENT'));
-      await handoffFuture;
-      await pumpEventQueue();
-
-      expect(ctrl.segmentId, segB);
-      expect(ctrl.bufferedNext, isTrue);
-      expect(ctrl.bufferedMs, 28160);
-
-      // Sibling check: even if stale receipt returns OK while C is buffered, C stays intact.
-      final gateOk = Completer<({bool ok, String code})>();
-      fake.musicCrossfadeGate = gateOk;
-      final handoffC = ctrl.handoffPrebufferedNext();
-      await pumpEventQueue();
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segC,
-          positionMs: 4000,
-          durationMs: 28160,
-          seekableMs: 28160,
-          npuReleased: true,
-          eventSeq: 5,
-        ),
-      );
-      await pumpEventQueue();
-      final segD = fake.musicPrebufferCalls.last.segmentId;
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segC,
-          positionMs: 12000,
-          durationMs: 28160,
-          seekableMs: 28160,
-          bufferedNext: true,
-          bufferedMs: 28160,
-          prebufferSegmentId: segD,
-          eventSeq: 6,
-        ),
-      );
-      await pumpEventQueue();
-      gateOk.complete((ok: true, code: 'OK'));
-      await handoffC;
-      await pumpEventQueue();
-      expect(ctrl.segmentId, segC);
-      expect(ctrl.bufferedNext, isTrue);
-      expect(ctrl.bufferedMs, 28160);
-
-      ctrl.dispose();
-    });
   });
 }

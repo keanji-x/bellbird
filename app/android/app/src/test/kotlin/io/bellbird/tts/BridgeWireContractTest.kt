@@ -81,7 +81,7 @@ class BridgeWireContractTest {
         val coord = DualSlotPlaybackCoordinator(Any(), MusicGenerationGuard(), AtomicLong(0L), AtomicLong(0L), PauseCrossfadeSignal(), MusicPrebufferThermalGate(), AtomicBoolean(false), { 1000L })
         coord.waveformPeaks = listOf(0.1, 0.45, 0.8); coord.lastError = "timeout"
         assertShape("music_state_snapshot", contract("music_state_snapshot"), coord.buildStateSnapshotLocked())
-        assertShape("music_background_job_event", contract("music_background_job_event"), BackgroundJobEvent("job_01", "seg_001", "ambient_rain", 42L, "failed", 5L, true, 6000L, "thermal", "oom").toMap())
+        assertShape("music_background_job_event", contract("music_background_job_event"), BackgroundJobEvent("job_01", "seg_001", "ambient_rain", 42L, "failed", 5L, true, 6000L, "thermal", "oom", "rendering_flow", 7L, 18L).toMap())
         val stats = TrackPlaybackStats(2, 1, 3, 1700000005000L)
         val track = CachedTrackMeta("seg_001", "Rain Signal", "ambient_rain", 42L, 88, "warm tape rain", 29440L, 5652524L, 1700000000000L, 1700000005000L, "lyr_01", true, "C minor", "cid_0123456789abcdef", stats, lyricRevision = 2)
         assertShape("music_session_history", contract("music_session_history"), MusicSessionHistory("seg_001", 12000L, listOf(track)).toMap())

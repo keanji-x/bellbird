@@ -1956,4 +1956,110 @@ class MusicWave4TransitionsTest {
             assertEquals(false, coord.buildStateSnapshotLocked()["promotedBuffering"])
         }
     }
+
+    @Test
+    fun automaticTriggerNeverCutsStreamingOrBufferedSegmentMidSong() {
+        val framesA = StereoCrossfadeMixer.SAMPLE_RATE * 2 // 2.0s
+        val pcmA = constantStereoPcm(framesA, 3_000)
+        val pcmB = constantStereoPcm(StereoCrossfadeMixer.SAMPLE_RATE / 2, -3_000)
+        val candB = BufferedMusicSegment("seg_b", "lofi_piano", 2L, pcmB)
+
+        // 1. Streaming segment: AUTOMATIC trigger mid-song must be ignored until EOF.
+        val segA = StreamingMusicSegment("seg_a", "lofi_piano", 1L, 2_000L)
+        segA.append(pcmA)
+        segA.markEof()
+        var streamTriggerFired = false
+        var streamWritten = 0
+        val streamOut = runStreamingSegmentLoop(
+            seg = segA,
+            stepBytes = 3_840,
+            crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+            gapFrames = 0,
+            headFadeFrames = 0,
+            tailFadeFrames = 0,
+            isCurrent = { true },
+            awaitIfPaused = {},
+            consumeCrossfade = { false },
+            consumeCrossfadeTrigger = {
+                if (!streamTriggerFired) {
+                    streamTriggerFired = true
+                    CrossfadeTrigger.AUTOMATIC
+                } else {
+                    CrossfadeTrigger.NONE
+                }
+            },
+            takeBufferedNext = { candB },
+            writeChunk = { _, _, l -> streamWritten += l; l },
+            onProgress = { _, _ -> },
+        )
+        assertTrue(streamTriggerFired)
+        assertTrue(streamOut.nextSegment === candB)
+        assertEquals(TrackTransitionStyle.ALBUM_BREATHING_GAP, streamOut.handoffTransitionStyle)
+        assertEquals(pcmA.size, streamWritten)
+
+        // 2. Buffered segment: AUTOMATIC trigger mid-song must be ignored until tail lookahead.
+        val bufA = BufferedMusicSegment("buf_a", "lofi_piano", 1L, pcmA)
+        var bufTriggerFired = false
+        var bufWritten = 0
+        val bufOut = runBufferedSegmentLoop(
+            activeSeg = bufA,
+            startOffset = 0,
+            stepBytes = 3_840,
+            crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+            gapFrames = 0,
+            headFadeFrames = 0,
+            tailFadeFrames = 0,
+            isCurrent = { true },
+            awaitIfPaused = {},
+            consumeCrossfade = { false },
+            consumeCrossfadeTrigger = {
+                if (!bufTriggerFired) {
+                    bufTriggerFired = true
+                    CrossfadeTrigger.AUTOMATIC
+                } else {
+                    CrossfadeTrigger.NONE
+                }
+            },
+            hasBufferedNext = { true },
+            takeCrossfadeCandidate = { candB to null },
+            writeChunk = { _, _, l -> bufWritten += l; l },
+            onProgress = { _ -> },
+        )
+        assertTrue(bufTriggerFired)
+        assertTrue(bufOut.nextBuffered === candB)
+        assertEquals(TrackTransitionStyle.ALBUM_BREATHING_GAP, bufOut.handoffTransitionStyle)
+        assertEquals(pcmA.size, bufWritten)
+
+        // 3. Control: MANUAL trigger MAY still cut mid-song.
+        var manualTriggerFired = false
+        var manualWritten = 0
+        val manualOut = runBufferedSegmentLoop(
+            activeSeg = bufA,
+            startOffset = 0,
+            stepBytes = 3_840,
+            crossfadeBytes = StereoCrossfadeMixer.ALBUM_TAIL_FADE_BYTES,
+            gapFrames = 0,
+            headFadeFrames = 0,
+            tailFadeFrames = 0,
+            isCurrent = { true },
+            awaitIfPaused = {},
+            consumeCrossfade = { false },
+            consumeCrossfadeTrigger = {
+                if (!manualTriggerFired) {
+                    manualTriggerFired = true
+                    CrossfadeTrigger.MANUAL
+                } else {
+                    CrossfadeTrigger.NONE
+                }
+            },
+            hasBufferedNext = { true },
+            takeCrossfadeCandidate = { candB to null },
+            writeChunk = { _, _, l -> manualWritten += l; l },
+            onProgress = { _ -> },
+        )
+        assertTrue(manualTriggerFired)
+        assertTrue(manualOut.nextBuffered === candB)
+        assertEquals(TrackTransitionStyle.MANUAL_SKIP_CROSSFADE, manualOut.handoffTransitionStyle)
+        assertTrue(manualWritten < pcmA.size / 2)
+    }
 }

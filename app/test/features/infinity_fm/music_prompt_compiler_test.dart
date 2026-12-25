@@ -311,8 +311,28 @@ void main() {
           bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
           seed: 42, mode: MusicPlaybackMode.radio, rollingRequested: true, capabilities: _aceV7,
         );
-        expect((inst.isVocal, inst.compiledLyrics, inst.durationSecs, inst.allowRolling), (false, '', 29.44, true));
+        expect((inst.isVocal, inst.compiledLyrics, inst.durationSecs, inst.allowRolling), (false, '', 58.24, true));
         expect(inst.compiledCaption, endsWith(', instrumental'));
+
+        final coldIntro = MusicPromptCompiler.compile(
+          stationId: st.id, stationRevision: st.stationRevision, baseCaption: st.caption,
+          bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
+          seed: 42, mode: MusicPlaybackMode.radio, rollingRequested: false,
+          capabilities: _aceV7, durationSecsOverride: 29.44,
+        );
+        expect(coldIntro.durationSecs, 29.44);
+
+        const shortCap = MusicCapabilities(
+          capacity: 1152, windowFrames: 256, windowOverlapFrames: 16, windowStrideFrames: 240,
+          recommendedSegmentMs: 29440, maxDurationMs: 39040, promptMaxTokens: 256,
+          lyricsMaxTokens: 384, textBudgetTokens: 510, usesNpuDecoder: true, supportsIntraSongStreaming: true,
+        );
+        final shortInst = MusicPromptCompiler.compile(
+          stationId: st.id, stationRevision: st.stationRevision, baseCaption: st.caption,
+          bpm: st.bpm, keyscale: st.keyscale, timesignature: st.timesignature,
+          seed: 42, mode: MusicPlaybackMode.radio, capabilities: shortCap,
+        );
+        expect(shortInst.durationSecs, 29.44);
 
         final vocal = MusicPromptCompiler.compile(
           stationId: st.id, stationRevision: st.stationRevision, baseCaption: st.caption,
@@ -375,6 +395,11 @@ void main() {
       final slow = MusicPromptCompiler.compile(stationId: 'tea_chamber', baseCaption: 'ballad', bpm: 68, seed: 17, lyrics: midLyrics, capabilities: _aceV7);
       final fast = MusicPromptCompiler.compile(stationId: 'city_pop', baseCaption: 'pop', bpm: 136, seed: 17, lyrics: midLyrics, capabilities: _aceV7);
       expect(slow.durationSecs, greaterThan(fast.durationSecs));
+      // Calibrated ~2.1 syl/s + 8.0 s cushion gives 110 CJK chars ample room to finish via EOS.
+      expect(
+        MusicPromptCompiler.estimateVocalDurationSecs(rawLyrics: midLyrics, bpm: 96, capabilities: _aceV7),
+        greaterThanOrEqualTo(67.84),
+      );
 
       for (final (override, expected) in [(28.125, 28.125), (199.75, 120.0), (0.75, 2.0)]) {
         expect(MusicPromptCompiler.compile(stationId: 'lofi_piano', baseCaption: 'piano', bpm: 84, seed: 14, durationSecsOverride: override).durationSecs, expected);

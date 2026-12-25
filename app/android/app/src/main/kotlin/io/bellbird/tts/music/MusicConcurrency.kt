@@ -563,8 +563,9 @@ internal fun shouldEnterBufferingPaused(
     prebufferInFlight: Boolean,
     hasBufferedNext: Boolean,
     awaitingForegroundStart: Boolean = false,
+    backgroundJobActive: Boolean = false,
 ): Boolean =
-    (state == "idle" && (prebufferInFlight || hasBufferedNext)) ||
+    (state == "idle" && (prebufferInFlight || hasBufferedNext || backgroundJobActive)) ||
         (state == "generating" && awaitingForegroundStart)
 
 /** Returns `true` while snapshots must consistently report `state="paused"` with `bufferingPaused=true`. */
@@ -574,9 +575,10 @@ internal fun resolveEffectiveBufferingPaused(
     prebufferInFlight: Boolean,
     hasBufferedNext: Boolean,
     awaitingForegroundStart: Boolean = false,
+    backgroundJobActive: Boolean = false,
 ): Boolean =
     bufferingPaused &&
-        ((state == "idle" && (prebufferInFlight || hasBufferedNext)) ||
+        ((state == "idle" && (prebufferInFlight || hasBufferedNext || backgroundJobActive)) ||
             (state == "generating" && awaitingForegroundStart))
 
 /**
@@ -695,16 +697,17 @@ internal fun resolveMusicResumeAction(
     launchingBufferedNext: Boolean,
     pauseSignalPaused: Boolean,
     awaitingForegroundStart: Boolean = false,
+    backgroundJobActive: Boolean = false,
 ): MusicResumeAction = when {
     bufferingPaused && awaitingForegroundStart && state == "generating" ->
         MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     bufferingPaused && hasBufferedNext -> MusicResumeAction.LAUNCH_BUFFERED
-    bufferingPaused && prebufferInFlight -> MusicResumeAction.WAIT_FOR_PREBUFFER
+    bufferingPaused && (prebufferInFlight || backgroundJobActive) -> MusicResumeAction.WAIT_FOR_PREBUFFER
     bufferingPaused -> MusicResumeAction.NONE
     state == "paused" -> MusicResumeAction.RESUME_TRACK
     launchingBufferedNext && state == "idle" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
     state == "generating" && pauseSignalPaused -> MusicResumeAction.CLEAR_LAUNCHING_PAUSE
-    state == "idle" && prebufferInFlight && !hasBufferedNext && !launchingBufferedNext ->
+    state == "idle" && (prebufferInFlight || backgroundJobActive) && !hasBufferedNext && !launchingBufferedNext ->
         MusicResumeAction.WAIT_FOR_PREBUFFER
     else -> MusicResumeAction.NONE
 }

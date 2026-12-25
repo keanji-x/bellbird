@@ -21,6 +21,7 @@ internal class DualSlotPlaybackCoordinator(
     private val thermalGate: MusicPrebufferThermalGate,
     private val destroyed: AtomicBoolean,
     private val nowMs: () -> Long,
+    private val backgroundJobActive: () -> Boolean = { false },
 ) {
     // --- Dual-slot handle & prebuffer tracking state (guarded by stateLock) ---
     @Volatile var activeForegroundHandle: StreamProducerHandle? = null
@@ -102,9 +103,6 @@ internal class DualSlotPlaybackCoordinator(
      */
     fun beginStageLocalNextLocked(expectedPresetId: String): StageReservation? {
         if (destroyed.get() || explicitlyStopped) return null
-        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) {
-            return null
-        }
         val nextStageGen = stageGen.incrementAndGet()
         // Keep Java Heap bounded to at most one staged replay segment.
         stagedReplayNext = null
@@ -154,9 +152,6 @@ internal class DualSlotPlaybackCoordinator(
         ) {
             return false
         }
-        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) {
-            return false
-        }
         if (bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked()) {
             stagedReplayNext = null
             stagedReplayState = "idle"
@@ -184,7 +179,9 @@ internal class DualSlotPlaybackCoordinator(
         if (destroyed.get() || explicitlyStopped || !segment.isLocalReplay) return false
         if (segment.originStageGen <= 0L || stageGen.get() != segment.originStageGen) return false
         if (bufferedNext != null || stagedReplayNext != null) return false
-        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) return false
+        val sid = rollingSessionId.trim()
+        val sameRollingSession = sid.isNotEmpty() && segment.rollingSessionId.trim() == sid
+        if (sid.isNotEmpty() && !sameRollingSession && thermalGate.canStartPrebuffer()) return false
         val style = segment.preferredTransitionStyle ?: TrackTransitionStyle.ALBUM_BREATHING_GAP
         stagedReplayNext = StagedReplaySlot(
             segment = segment,
@@ -213,9 +210,6 @@ internal class DualSlotPlaybackCoordinator(
             clearStagedReplayLocked(clearHandoff = false)
             return null
         }
-        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) {
-            return null
-        }
         val slot = stagedReplayNext ?: return null
         val curPreset = activePresetId.trim()
         if (curPreset.isNotEmpty() &&
@@ -236,7 +230,6 @@ internal class DualSlotPlaybackCoordinator(
     /** Caller must hold [stateLock]. True when a preset-compatible staged replay is ready. */
     fun hasEligibleStagedReplayLocked(): Boolean {
         if (destroyed.get() || explicitlyStopped) return false
-        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) return false
         val slot = stagedReplayNext ?: return false
         val curPreset = activePresetId.trim()
         return curPreset.isEmpty() || slot.presetId.isEmpty() || curPreset == slot.presetId
@@ -265,6 +258,7 @@ internal class DualSlotPlaybackCoordinator(
     @Volatile var rollingSessionId: String = ""
     @Volatile var rollingAccumulatedMs: Long = 0L
     @Volatile var rollingSegmentIndex: Int = 0
+    var pendingRollingFromDurationMs: Long = 0L
     @Volatile var transitionInProgress: Boolean = false
     @Volatile var lastHandoffCompletedAtMs: Long = 0L
     var explicitlyStopped: Boolean = false
@@ -275,17 +269,24 @@ internal class DualSlotPlaybackCoordinator(
         rollingSessionId = ""
         rollingAccumulatedMs = 0L
         rollingSegmentIndex = 0
+        pendingRollingFromDurationMs = 0L
     }
 
-    /** Caller must hold [stateLock]. Clears rolling state unless a same-session prebuffer is still active. */
-    fun resetRollingIfNoPendingContinuationLocked() {
+    /** Caller must hold [stateLock]. Clears rolling state unless a same-session continuation is still active. */
+    fun resetRollingIfNoPendingContinuationLocked(
+        activeBackgroundRollingSessionId: String = "",
+    ) {
         val sid = rollingSessionId.trim()
         val hasSameSessionPending = sid.isNotEmpty() && (
             bufferedNext?.rollingSessionId?.trim() == sid ||
-                activePrebufferHandle?.segment?.rollingSessionId?.trim() == sid
+                activePrebufferHandle?.segment?.rollingSessionId?.trim() == sid ||
+                stagedReplayNext?.segment?.rollingSessionId?.trim() == sid ||
+                activeBackgroundRollingSessionId.trim() == sid
             )
         if (!hasSameSessionPending) {
             resetRollingStateLocked()
+        } else if (pendingRollingFromDurationMs <= 0L) {
+            pendingRollingFromDurationMs = durationMs.takeIf { it > 0L } ?: positionMs
         }
     }
 
@@ -326,6 +327,7 @@ internal class DualSlotPlaybackCoordinator(
             rollingSessionId = sid
             rollingAccumulatedMs = 0L
             rollingSegmentIndex = 1
+            pendingRollingFromDurationMs = 0L
         } else {
             resetRollingStateLocked()
         }
@@ -354,6 +356,7 @@ internal class DualSlotPlaybackCoordinator(
             val effectiveMs = (fromDurationMs.coerceAtLeast(0L) - overlapMs.coerceAtLeast(0L)).coerceAtLeast(0L)
             rollingAccumulatedMs += effectiveMs
             rollingSegmentIndex = if (rollingSegmentIndex <= 0) 2 else rollingSegmentIndex + 1
+            pendingRollingFromDurationMs = 0L
         } else if (toSid.isNotEmpty()) {
             beginRollingOrResetLocked(toSid)
         } else {
@@ -792,6 +795,10 @@ internal class DualSlotPlaybackCoordinator(
         ) {
             return CrossfadePlan.Rejected("PAUSED")
         }
+        // Hard invariant: AUTOMATIC handoffs NEVER retire or interrupt an active foreground loop.
+        if (automatic && activePlayLoop && !playLoopExiting) {
+            return CrossfadePlan.Rejected("ALREADY_PLAYING")
+        }
         val hasBuffered = bufferedNext != null
         val hasStreamingReady = isPrebufferReadyForStreamingHandoffLocked()
         val hasStagedReplay = !hasBuffered && !hasStreamingReady && hasEligibleStagedReplayLocked()
@@ -835,7 +842,22 @@ internal class DualSlotPlaybackCoordinator(
             if (loopAbsent) {
                 val seg = popStagedReplayForEofGapFillLocked()
                     ?: return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
-                resetRollingStateLocked()
+                val curSid = rollingSessionId.trim()
+                if (curSid.isNotEmpty() && seg.rollingSessionId.trim() == curSid) {
+                    advanceRollingHandoffLocked(
+                        fromRollingSessionId = curSid,
+                        toRollingSessionId = seg.rollingSessionId,
+                        toHasRollingReference = seg.hasRollingReference,
+                        fromDurationMs = pendingRollingFromDurationMs.takeIf { it > 0L }
+                            ?: durationMs.takeIf { it > 0L }
+                            ?: positionMs,
+                        overlapMs = 0L,
+                    )
+                } else if (seg.rollingSessionId.isNotBlank()) {
+                    beginRollingOrResetLocked(seg.rollingSessionId)
+                } else {
+                    resetRollingStateLocked()
+                }
                 activeSegmentId = seg.segmentId
                 activePresetId = seg.presetId
                 activeSeed = seg.seed
@@ -977,8 +999,11 @@ internal class DualSlotPlaybackCoordinator(
         val isLatePrebufferPause = shouldEnterBufferingPaused(
             state = state,
             prebufferInFlight = prebufferInFlight,
-            hasBufferedNext = bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked(),
+            hasBufferedNext = bufferedNext != null ||
+                isPrebufferReadyForStreamingHandoffLocked() ||
+                hasEligibleStagedReplayLocked(),
             awaitingForegroundStart = awaitingFgStart,
+            backgroundJobActive = backgroundJobActive(),
         )
         if (isLatePrebufferPause) {
             // R3 P1-3 / P1-2: bufferingPaused is true during idle late-prebuffer wait
@@ -1014,12 +1039,15 @@ internal class DualSlotPlaybackCoordinator(
         when (
             resolveMusicResumeAction(
                 bufferingPaused = bufferingPaused,
-                hasBufferedNext = bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked(),
+                hasBufferedNext = bufferedNext != null ||
+                    isPrebufferReadyForStreamingHandoffLocked() ||
+                    hasEligibleStagedReplayLocked(),
                 prebufferInFlight = prebufferInFlight,
                 state = state,
                 launchingBufferedNext = launchingBufferedNext,
                 pauseSignalPaused = pauseSignal.paused,
                 awaitingForegroundStart = isAwaitingForegroundStartLocked(),
+                backgroundJobActive = backgroundJobActive(),
             )
         ) {
             MusicResumeAction.LAUNCH_BUFFERED -> {
@@ -1030,7 +1058,7 @@ internal class DualSlotPlaybackCoordinator(
                     onPlayExistingTrack = onPlayTrack,
                 )
                 return if (plan is CrossfadePlan.Rejected) {
-                    if (!destroyed.get() && prebufferInFlight) {
+                    if (!destroyed.get() && (prebufferInFlight || backgroundJobActive())) {
                         pauseSignal.resume()
                         ResumeResolution(remoteHandled = true, changedToWait = true)
                     } else {
@@ -1211,10 +1239,12 @@ internal class DualSlotPlaybackCoordinator(
     fun buildStateSnapshotLocked(): MutableMap<String, Any?> {
         val next = bufferedNext
         val prebufReady = isPrebufferReadyForStreamingHandoffLocked()
-        val effectiveBufferedNext = (next != null) || prebufReady
+        val hasStaged = hasEligibleStagedReplayLocked()
+        val effectiveBufferedNext = (next != null) || prebufReady || hasStaged
         val effectiveBufferedMs = when {
             next != null -> next.durationMs
             prebufReady -> activePrebufferHandle?.segment?.appendedDurationMs ?: 0L
+            hasStaged -> stagedReplayNext?.segment?.durationMs ?: 0L
             else -> 0L
         }
         val isBufferingPaused = resolveEffectiveBufferingPaused(
@@ -1223,6 +1253,7 @@ internal class DualSlotPlaybackCoordinator(
             prebufferInFlight = prebufferInFlight,
             hasBufferedNext = effectiveBufferedNext,
             awaitingForegroundStart = isAwaitingForegroundStartLocked(),
+            backgroundJobActive = backgroundJobActive(),
         )
         val effectiveState = when {
             isBufferingPaused -> "paused"
@@ -1293,12 +1324,15 @@ internal class DualSlotPlaybackCoordinator(
         title = activePresetId,
         playerState = state,
         prebufferInFlight = prebufferInFlight,
-        hasBufferedNext = bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked(),
+        hasBufferedNext = bufferedNext != null ||
+            isPrebufferReadyForStreamingHandoffLocked() ||
+            hasEligibleStagedReplayLocked(),
         positionMs = positionMs,
         durationMs = durationMs,
         bufferingPaused = bufferingPaused,
         launchingBufferedNext = launchingBufferedNext,
         awaitingForegroundStart = isAwaitingForegroundStartLocked(),
+        continuousRadioBgActive = backgroundJobActive() && activeContinuousRadio && !explicitlyStopped,
     )
 }
 

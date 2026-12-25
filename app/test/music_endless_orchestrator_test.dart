@@ -1,7 +1,6 @@
 import 'package:bellbird/features/infinity_fm/library/music_favorites_state.dart';
 import 'package:bellbird/features/infinity_fm/player/endless_radio_scheduler.dart';
 import 'package:bellbird/features/infinity_fm/player/music_endless_orchestrator.dart';
-import 'package:bellbird/features/infinity_fm/player/music_prebuffer_state.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_playback_snapshot.dart';
 import 'package:bellbird/features/infinity_fm/player/music_session_history_state.dart';
@@ -32,7 +31,6 @@ void main() {
     late FakeVoicePlatformBridge bridge;
     late RadioPlaybackTracker tracker;
     late ReplaySlotState replay;
-    late MusicPrebufferState prebuffer;
     late MusicRadioPlaybackSnapshot snap;
     late MusicFavoritesState favoritesState;
     late MusicSessionHistoryState history;
@@ -53,9 +51,6 @@ void main() {
       bridge = FakeVoicePlatformBridge();
       tracker = RadioPlaybackTracker();
       replay = ReplaySlotState();
-      prebuffer = MusicPrebufferState(
-        latePrebufferTimeout: const Duration(seconds: 60),
-      );
       snap = MusicRadioPlaybackSnapshot();
       favoritesState = MusicFavoritesState(
         savedBannerDuration: const Duration(seconds: 3),
@@ -81,7 +76,6 @@ void main() {
         scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
         tracker: tracker,
         replay: replay,
-        prebuffer: prebuffer,
         snap: snap,
         favoritesState: favoritesState,
         history: history,
@@ -92,13 +86,17 @@ void main() {
         currentOpGen: () => opGen,
         bumpOpGen: () => ++opGen,
         isDisposed: () => disposed,
-        onTriggerPrebuffer: prebufferTriggers.add,
-        onEnterLateWait: () => lateWaitCalls++,
+        onEnsureProducing: prebufferTriggers.add,
+        onEnterThermalWait: () => lateWaitCalls++,
         onNotify: () => notifyCalls++,
         onStartNewSegment: (gen, {continueRolling = false}) async {
           freshStarts.add(gen);
         },
-        onPlayLocalTrack: (track, {required resumeRadioAfter}) async {
+        onPlayLocalTrack: (
+          track, {
+          required resumeRadioAfter,
+          preserveBackgroundQueue = false,
+        }) async {
           localAttempts.add(track.id);
           return onLocalPlay(track, resumeRadioAfter);
         },
@@ -106,7 +104,6 @@ void main() {
     });
 
     tearDown(() {
-      prebuffer.dispose();
       studio.dispose();
     });
 

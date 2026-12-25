@@ -121,6 +121,8 @@ class MusicPromptCompiler {
   static const int defaultWindowFrames = 256;
   static const int defaultWindowStrideFrames = 240;
   static const double defaultInstrumentalDurationSecs = 28.16;
+  /// Full multi-window instrumental phrase length (6 windows on `cap=3072` models).
+  static const double defaultFullInstrumentalDurationSecs = 58.24;
   static const double defaultMinVocalWindowSecs = 29.44;
   static const double defaultMaxVocalDurationSecs = 106.24;
   static const int defaultPromptMaxTokens = 256;
@@ -441,11 +443,11 @@ class MusicPromptCompiler {
     final a = _analyzeLyrics(_normalizeLyrics(rawLyrics));
     double target = minSecs;
     if (a.hasVocalText) {
-      final rate = 3.0 / (96.0 / bpm.clamp(60, 160)).clamp(0.78, 1.32);
+      final rate = 2.1 / (96.0 / bpm.clamp(60, 160)).clamp(0.78, 1.32);
       final breath = math.max(0, a.lines - 1) * 0.55 +
           math.max(0, a.vocalSections - 1) * 1.4 +
           a.instrumentalBreaks * 4.0;
-      target = (6.0 + (a.syllables / rate) + breath).clamp(minSecs, maxSecs);
+      target = (8.0 + (a.syllables / rate) + breath).clamp(minSecs, maxSecs);
     }
     return _roundHundredths(_snapToWindowSecs(target, winF, strF, maxSecs));
   }
@@ -491,17 +493,41 @@ class MusicPromptCompiler {
     final analysis = _analyzeLyrics(normLyrics);
     final isVocal = analysis.hasVocalText;
     final compiledLyrics = isVocal ? normLyrics : '';
+    final maxAllowedSecs =
+        (capabilities != null && capabilities.maxDurationMs > 0)
+        ? (capabilities.maxDurationMs / 1000.0).clamp(2.0, 120.0)
+        : 120.0;
     final durationSecs = (durationSecsOverride != null && durationSecsOverride.isFinite)
-        ? durationSecsOverride.clamp(2.0, 120.0)
+        ? durationSecsOverride.clamp(2.0, maxAllowedSecs)
         : isVocal
         ? estimateVocalDurationSecs(
             rawLyrics: compiledLyrics,
             bpm: safeBpm,
             capabilities: capabilities,
           )
+        : (capabilities != null &&
+              capabilities.maxDurationMs >=
+                  defaultFullInstrumentalDurationSecs * 1000)
+        ? _roundHundredths(
+            _snapToWindowSecs(
+              defaultFullInstrumentalDurationSecs,
+              capabilities.windowFrames > 0
+                  ? capabilities.windowFrames
+                  : defaultWindowFrames,
+              capabilities.windowStrideFrames > 0
+                  ? capabilities.windowStrideFrames
+                  : defaultWindowStrideFrames,
+              maxAllowedSecs,
+            ),
+          )
         : (capabilities != null && capabilities.recommendedSegmentMs > 0)
-        ? _roundHundredths((capabilities.recommendedSegmentMs / 1000.0).clamp(2.0, 120.0))
-        : defaultInstrumentalDurationSecs;
+        ? _roundHundredths(
+            (capabilities.recommendedSegmentMs / 1000.0).clamp(
+              2.0,
+              maxAllowedSecs,
+            ),
+          )
+        : math.min(defaultInstrumentalDurationSecs, maxAllowedSecs);
     final compiledCaption = compileCaption(
       baseCaption: baseCaption,
       isVocal: isVocal,

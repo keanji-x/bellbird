@@ -48,7 +48,7 @@ internal fun StereoMusicPlayer.emitPrebufferCancelledOnce(
     }
 }
 
-private fun stageName(code: Long): String = when (code.toInt()) {
+internal fun stageName(code: Long): String = when (code.toInt()) {
     0 -> "encoding_text"
     1 -> "composing_lm"
     2 -> "rendering_flow"

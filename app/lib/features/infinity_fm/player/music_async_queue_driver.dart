@@ -1,0 +1,425 @@
+import 'dart:async';
+
+import '../../../core/platform/tts_platform_channel.dart';
+import '../studio/lyrics_notebook.dart';
+import 'endless_radio_scheduler.dart';
+import 'music_continuation_state.dart';
+import 'music_radio_models.dart';
+import 'music_radio_playback_snapshot.dart';
+import 'music_radio_policy.dart';
+import 'music_rolling_state.dart';
+
+/// Pure decoupled async disk-queue producer for Infinity FM.
+///
+/// Hard invariants:
+/// 1. At most one active background `musicRenderToCache` job at a time.
+/// 2. Background NPU ONLY renders 100% complete tracks into `MusicSessionCache`.
+/// 3. A completed background job NEVER cuts or interrupts a playing/paused
+///    foreground track; it stages the track for zero-gap EOF if the replay slot
+///    is empty, then immediately chains the next background job when runway allows.
+class MusicAsyncQueueDriver {
+  MusicAsyncQueueDriver({
+    required this.bridge,
+    required this.continuation,
+    required this.rolling,
+    required this.replay,
+    required this.snap,
+    required this._isDisposed,
+    required this._isActive,
+    required this._isLocked,
+    required this._isBenchmarkActive,
+    required this._currentTune,
+    required this._currentSessionEpoch,
+    required this._bumpSessionEpoch,
+    required this._buildMeta,
+    required this._compileNextPlan,
+    required this._shouldSleepNpu,
+    required this._onLoadSessionHistory,
+    required this._onStageTrackIfIdle,
+    required this._onPlayCachedIfWaiting,
+    required this._onCommitPendingFavorites,
+    required this._onFailPendingFavorites,
+    required this._onStartForegroundFallback,
+    required this._onReadinessChanged,
+    required this._onNotify,
+    this._isRevokedLyricId,
+    this._onObserveSessionEpoch,
+    this._onJobStarted,
+    this._onJobCompleted,
+  });
+
+  static const int maxErrorRetries = 1;
+
+  final VoicePlatformBridge bridge;
+  final MusicContinuationState continuation;
+  final MusicRollingState rolling;
+  final ReplaySlotState replay;
+  final MusicRadioPlaybackSnapshot snap;
+
+  final bool Function() _isDisposed;
+  final bool Function() _isActive;
+  final bool Function() _isLocked;
+  final bool Function() _isBenchmarkActive;
+  final MusicTuneConfig Function() _currentTune;
+  final int Function() _currentSessionEpoch;
+  final int Function() _bumpSessionEpoch;
+  final SegmentMetaSnapshot Function({
+    required String segmentId,
+    required String? rollingSessionId,
+  })
+  _buildMeta;
+  final MusicTrackPlan Function({
+    required String segmentId,
+    required int seed,
+    required String? rollingSessionId,
+    required bool continueRolling,
+  })
+  _compileNextPlan;
+  final bool Function({required bool npuCurrentlySleeping}) _shouldSleepNpu;
+  final Future<void> Function(int expectedSessionEpoch) _onLoadSessionHistory;
+  final void Function(String segmentId, String presetId) _onStageTrackIfIdle;
+  final void Function(String segmentId) _onPlayCachedIfWaiting;
+  final void Function(String segmentId) _onCommitPendingFavorites;
+  final void Function(String segmentId) _onFailPendingFavorites;
+  final void Function() _onStartForegroundFallback;
+  final void Function() _onReadinessChanged;
+  final void Function() _onNotify;
+  final bool Function(String? lyricId)? _isRevokedLyricId;
+  final void Function(int epoch)? _onObserveSessionEpoch;
+  final void Function(String segmentId, int plannedDurationMs)? _onJobStarted;
+  final void Function(String segmentId, int actualProducedMs)? _onJobCompleted;
+
+  String? _activeJobId;
+  String? _activeSegmentId;
+  String? _activePresetId;
+  String? _committingSegmentId;
+  String? _pausedReadySegmentId;
+  int _activeJobEpoch = 0;
+  int _nextStartSeq = 0;
+  bool _waitingThermalRecovery = false;
+  bool _npuSleeping = false;
+  int _errorRetries = 0;
+  SegmentMetaSnapshot? _activeJobMeta;
+  MusicGenStage _stage = MusicGenStage.none;
+  int _stageCurrent = 0;
+  int _stageTotal = 0;
+
+  bool get isProducing => _activeJobId != null || _committingSegmentId != null;
+  String? get pausedReadySegmentId => _pausedReadySegmentId;
+
+  String? consumePausedReadySegmentId() {
+    final id = _pausedReadySegmentId;
+    _pausedReadySegmentId = null;
+    return id;
+  }
+
+  void clearPausedReadySegmentId([String? segmentId]) {
+    if (segmentId == null || _pausedReadySegmentId == segmentId) {
+      _pausedReadySegmentId = null;
+    }
+  }
+  String? get activeJobId => _activeJobId;
+  String? get activeSegmentId => _activeSegmentId;
+  String? get activePresetId => _activePresetId;
+  bool get waitingThermalRecovery => _waitingThermalRecovery;
+  bool get npuSleeping => _npuSleeping;
+  SegmentMetaSnapshot? get activeJobMeta => _activeJobMeta;
+  MusicGenStage get stage => _stage;
+  int get stageCurrent => _stageCurrent;
+  int get stageTotal => _stageTotal;
+  bool get allowAutoPrebuffer =>
+      allowsAutoPrebufferForThermal(snap.thermalLevel);
+
+  bool get _canProduceMode =>
+      !_isDisposed() &&
+      _isActive() &&
+      !_isLocked() &&
+      !_isBenchmarkActive() &&
+      snap.playingFavoriteId == null &&
+      continuation.continuousRadioActive &&
+      !continuation.explicitlyStopped &&
+      !continuation.bufferingPaused;
+
+  bool get _isForegroundNpuBusy {
+    if (_snapIsLocal) return false;
+    return (snap.isGenerating || snap.isPlaying || snap.isPaused) &&
+        !continuation.npuReleased;
+  }
+
+  bool get _snapIsLocal =>
+      snap.playingCachedId != null ||
+      replay.activeTrackSource == 'cached' ||
+      replay.activeTrackSource == 'favorite';
+
+  bool matchesEvent(MusicPlaybackEvent event) {
+    if (!event.productionJobEvent) return false;
+    final jobId = _activeJobId;
+    if (jobId == null || jobId.isEmpty) return false;
+    return event.productionJobId == jobId &&
+        event.productionSessionEpoch >= _activeJobEpoch;
+  }
+
+  /// Starts a background `musicRenderToCache` job if radio mode is active,
+  /// NPU is free, thermal permits, no job is in flight, and runway needs work.
+  void ensureProducing({bool force = false}) {
+    if (!_canProduceMode) return;
+    if (!allowAutoPrebuffer) {
+      if (snap.isIdle) {
+        _waitingThermalRecovery = true;
+        _onNotify();
+      }
+      return;
+    }
+    _waitingThermalRecovery = false;
+    if (isProducing || _isForegroundNpuBusy) return;
+    if (!force && _errorRetries > maxErrorRetries) return;
+    if (!force && _shouldSleepNpu(npuCurrentlySleeping: _npuSleeping)) {
+      _npuSleeping = true;
+      return;
+    }
+    _npuSleeping = false;
+    _launchBackgroundJob();
+  }
+
+  void _launchBackgroundJob() {
+    final tune = _currentTune();
+    final epoch = _currentSessionEpoch();
+    final seq = ++_nextStartSeq;
+    final seed = rolling.allocateSeed();
+    final segId = generateSecureStudioId('seg_');
+    final jobId = generateSecureStudioId('job_');
+    if (tune.rollingContinuation && rolling.sessionId == null) {
+      rolling.resetSession(enabled: true);
+    }
+    final activeSid = tune.rollingContinuation ? rolling.sessionId : null;
+    final plan = _compileNextPlan(
+      segmentId: segId,
+      seed: seed,
+      rollingSessionId: activeSid,
+      continueRolling: activeSid != null,
+    );
+    final reqRollingSid = plan.allowRolling ? activeSid : null;
+    final rawMeta = _buildMeta(segmentId: segId, rollingSessionId: reqRollingSid);
+    final meta = SegmentMetaSnapshot(
+      segmentId: segId,
+      presetId: plan.stationId,
+      stationName: rawMeta.stationName,
+      caption: rawMeta.caption,
+      bpm: plan.bpm,
+      lyricId: plan.lyricId,
+      rollingSessionId: reqRollingSid,
+    );
+
+    _activeJobId = jobId;
+    _activeSegmentId = segId;
+    _activePresetId = plan.stationId;
+    _activeJobEpoch = epoch;
+    _activeJobMeta = meta;
+    _stage = MusicGenStage.encodingText;
+    _stageCurrent = 0;
+    _stageTotal = 0;
+    _onJobStarted?.call(segId, (plan.durationSecs * 1000).round());
+    _onReadinessChanged();
+    _onNotify();
+
+    unawaited(
+      bridge
+          .musicRenderToCache(
+            requestJson: plan.toRequestJson(
+              rollingSessionId: reqRollingSid,
+              continueRolling: plan.allowRolling && reqRollingSid != null,
+            ),
+            segmentId: segId,
+            presetId: plan.stationId,
+            seed: seed,
+            lyricId: meta.lyricId,
+            lyricRevision: plan.lyricRevision,
+            jobId: jobId,
+            sessionEpoch: epoch,
+          )
+          .then((res) {
+            if (res.sessionEpoch > _currentSessionEpoch()) {
+              _onObserveSessionEpoch?.call(res.sessionEpoch);
+            }
+            if (_isDisposed() ||
+                seq != _nextStartSeq ||
+                _activeJobId != jobId ||
+                res.ok) {
+              return;
+            }
+            if (res.code == 'STALE_EPOCH') {
+              _bumpSessionEpoch();
+            }
+            _handleJobFailure(segId);
+          })
+          .catchError((Object _) {
+            if (_isDisposed() || seq != _nextStartSeq || _activeJobId != jobId) {
+              return;
+            }
+            _handleJobFailure(segId);
+          }),
+    );
+  }
+
+  void handleProductionJobEvent(MusicPlaybackEvent event) {
+    if (event.productionSessionEpoch > _currentSessionEpoch()) {
+      _onObserveSessionEpoch?.call(event.productionSessionEpoch);
+    }
+    if (!matchesEvent(event)) return;
+    final segId = event.segmentId.isNotEmpty
+        ? event.segmentId
+        : (_activeSegmentId ?? '');
+    final presetId = event.presetId.isNotEmpty
+        ? event.presetId
+        : (_activePresetId ?? _currentTune().presetId);
+    final meta = _activeJobMeta;
+
+    switch (event.productionJobState) {
+      case 'warming':
+        _stage = MusicGenStage.encodingText;
+        _onNotify();
+      case 'generating':
+        if (event.stage != MusicGenStage.none &&
+            event.stage != MusicGenStage.done) {
+          _stage = event.stage;
+          _stageCurrent = event.stageCurrent;
+          _stageTotal = event.stageTotal;
+        }
+        _onNotify();
+      case 'cached':
+        if (!event.productionCacheCommitted) {
+          _handleJobFailure(segId);
+          return;
+        }
+        final epoch = _currentSessionEpoch();
+        _onJobCompleted?.call(segId, event.productionProducedMs);
+        _committingSegmentId = segId;
+        _clearActiveJob();
+        _errorRetries = 0;
+        _onReadinessChanged();
+        _onNotify();
+        unawaited(() async {
+          try {
+            await _onLoadSessionHistory(epoch);
+            if (_isDisposed() || epoch != _currentSessionEpoch()) return;
+            if (!_isActive() ||
+                _isLocked() ||
+                _isBenchmarkActive() ||
+                snap.playingFavoriteId != null ||
+                presetId != _currentTune().presetId) {
+              return;
+            }
+            if (_committingSegmentId == segId) _committingSegmentId = null;
+            // Re-verify lyric eligibility AFTER await so revocations/deletions
+            // occurring during history reload never stage or play stale audio.
+            final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
+            if (!revoked) {
+              _onCommitPendingFavorites(segId);
+            }
+            // Hard invariant: NEVER interrupt a playing or paused foreground track.
+            if (snap.isPlaying || snap.isPaused) {
+              if (!revoked) {
+                if (snap.isPaused && continuation.bufferingPaused) {
+                  _pausedReadySegmentId = segId;
+                }
+                _onStageTrackIfIdle(segId, presetId);
+              }
+              ensureProducing();
+            } else if (snap.isIdle && _canProduceMode) {
+              if (!revoked) {
+                _onPlayCachedIfWaiting(segId);
+              } else {
+                ensureProducing();
+              }
+            }
+            _onReadinessChanged();
+            _onNotify();
+          } finally {
+            if (_committingSegmentId == segId) _committingSegmentId = null;
+          }
+        }());
+      case 'failed' || 'error':
+        _handleJobFailure(segId);
+      case 'cancelled' || 'canceled':
+        _clearActiveJob();
+        _onReadinessChanged();
+        _onNotify();
+    }
+  }
+
+  void _handleJobFailure(String segId) {
+    _clearActiveJob();
+    _errorRetries++;
+    if (segId.isNotEmpty) _onFailPendingFavorites(segId);
+    _onReadinessChanged();
+    if (snap.isIdle && _canProduceMode) {
+      if (!allowAutoPrebuffer) {
+        _waitingThermalRecovery = true;
+      } else if (_errorRetries <= maxErrorRetries) {
+        _onStartForegroundFallback();
+      }
+    }
+    _onNotify();
+  }
+
+  void onThermalLevelChanged(String prevThermal, String nextThermal) {
+    final prevAllowed = allowsAutoPrebufferForThermal(prevThermal);
+    final nextAllowed = allowsAutoPrebufferForThermal(nextThermal);
+    if (prevAllowed && !nextAllowed) {
+      if (isProducing) {
+        unawaited(cancel(reason: 'thermal_critical'));
+      }
+      if (snap.isIdle && _canProduceMode) {
+        _waitingThermalRecovery = true;
+        _onNotify();
+      }
+      return;
+    }
+    if (!prevAllowed && nextAllowed) {
+      _waitingThermalRecovery = false;
+      _errorRetries = 0;
+      ensureProducing();
+      _onNotify();
+    }
+  }
+
+  void resetForForegroundStart() {
+    _errorRetries = 0;
+    _npuSleeping = false;
+    _waitingThermalRecovery = false;
+    _pausedReadySegmentId = null;
+  }
+
+  void clearLocalStateOnly() {
+    _nextStartSeq++;
+    _committingSegmentId = null;
+    _pausedReadySegmentId = null;
+    _clearActiveJob();
+    _waitingThermalRecovery = false;
+    _npuSleeping = false;
+    _errorRetries = 0;
+  }
+
+  Future<void> cancel({String reason = 'cancelled'}) async {
+    final epoch = _bumpSessionEpoch();
+    final jobId = _activeJobId;
+    clearLocalStateOnly();
+    _onReadinessChanged();
+    _onNotify();
+    await bridge.musicCancelBackgroundJob(
+      jobId: jobId,
+      minSessionEpoch: epoch,
+    );
+  }
+
+  void _clearActiveJob() {
+    _activeJobId = null;
+    _activeSegmentId = null;
+    _activePresetId = null;
+    _activeJobEpoch = 0;
+    _activeJobMeta = null;
+    _stage = MusicGenStage.none;
+    _stageCurrent = 0;
+    _stageTotal = 0;
+  }
+}

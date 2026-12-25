@@ -321,7 +321,8 @@ void main() {
       expect(fake.musicStartLyricIds.last, 'lyr_abc');
       expect(await ctrl.seekToMs(1000), isFalse);
 
-      // Trigger prebuffer via npuReleased and verify lyricId is forwarded.
+      // Trigger background render via npuReleased: foreground forwards lyricId,
+      // while background free-radio MUST NOT reuse an unpooled/private _tune lyric.
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
@@ -333,67 +334,8 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicPrebufferLyricIds.last, 'lyr_abc');
+      expect(fake.musicRenderToCacheCalls.last.lyricId, isNull);
       ctrl.dispose();
-    });
-
-    test('R2 P1-3: activate restores prebufferedSegmentId, bufferedNext, and prebufferStage from host', () async {
-      // Case A: in-flight prebuffer restored with exact prebufferSegmentId and progress.
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus())
-        ..musicState = const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_fg_a',
-          presetId: 'lofi_piano',
-          positionMs: 10000,
-          durationMs: 28000,
-          bufferedNext: false,
-          prebufferSegmentId: 'seg_prebuf_b',
-          prebufferStage: MusicGenStage.renderingFlow,
-          prebufferStageCurrent: 4,
-          prebufferStageTotal: 10,
-          eventSeq: 5,
-        );
-      final ctrl = MusicRadioController(bridge: fake);
-      await ctrl.activate();
-      expect(ctrl.prebuffering, isTrue);
-      expect(ctrl.prebufferStage, MusicGenStage.renderingFlow);
-      expect(ctrl.prebufferStageCurrent, 4);
-      expect(ctrl.prebufferStageTotal, 10);
-
-      // Matching cancellation event for restored segmentId must clear prebuffering.
-      fake.emitMusicEvent(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_fg_a',
-          prebufferCancelled: true,
-          prebufferSegmentId: 'seg_prebuf_b',
-          reason: 'thermal_critical',
-          eventSeq: 6,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.prebuffering, isFalse);
-      ctrl.dispose();
-
-      // Case B: ready bufferedNext restored with segment identity intact.
-      fake.musicState = const MusicPlaybackEvent(
-        state: MusicPlaybackState.playing,
-        segmentId: 'seg_fg_a',
-        presetId: 'city_pop',
-        positionMs: 20000,
-        durationMs: 28000,
-        bufferedNext: true,
-        bufferedMs: 28000,
-        prebufferSegmentId: 'seg_ready_b',
-        eventSeq: 8,
-      );
-      final ctrlReady = MusicRadioController(bridge: fake);
-      await ctrlReady.activate();
-      expect(ctrlReady.bufferedNext, isTrue);
-      expect(ctrlReady.bufferedMs, 28000);
-      await ctrlReady.skipNext();
-      expect(fake.musicCrossfadeCount, 1);
-      ctrlReady.dispose();
     });
 
     test('R2 P1-5: skipPrevious returns to cached track A after switching to live track B', () async {
@@ -412,8 +354,8 @@ void main() {
 
       // Resume cached track A with continuous radio enabled.
       expect(await ctrl.playCachedTrack('trk_a', resumeRadioAfter: true), isTrue);
-      // Track A auto-transitions to the prebuffered live track B at 1.2s.
-      final autoNextSegId = fake.musicPrebufferCalls.last.segmentId;
+      // Track A finishes and transitions to freshly rendered track B.
+      final autoNextSegId = fake.musicRenderToCacheCalls.last.segmentId;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
@@ -675,113 +617,6 @@ void main() {
       );
       await pumpEventQueue();
       expect(ctrl.positionMs, 4200);
-      ctrl.dispose();
-    });
-
-    test('R4 P1-2: first EventChannel frame before musicGetState restores prebufferedSegmentId and continuousRadioActive', () async {
-      final getStateCompleter = Completer<MusicPlaybackEvent?>();
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus())
-        ..musicGetStateCompleter = getStateCompleter;
-      final ctrl = MusicRadioController(bridge: fake);
-
-      final activateFuture = ctrl.activate();
-      await pumpEventQueue();
-
-      // First EventChannel frame beats musicGetState() and carries prebufferSegmentId.
-      fake.emitMusicEvent(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_fg_a',
-          presetId: 'city_pop',
-          positionMs: 12000,
-          durationMs: 28000,
-          bufferedNext: false,
-          prebufferSegmentId: 'seg_prebuf_b',
-          prebufferStage: MusicGenStage.renderingFlow,
-          prebufferStageCurrent: 4,
-          prebufferStageTotal: 10,
-          eventSeq: 5,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.prebuffering, isTrue);
-      expect(ctrl.prebufferStage, MusicGenStage.renderingFlow);
-      expect(ctrl.prebufferStageCurrent, 4);
-      expect(ctrl.continuousRadioActive, isTrue);
-      expect(ctrl.tune.presetId, 'city_pop');
-
-      // Heartbeat for restored prebufferSegmentId must NOT be filtered out.
-      fake.emitMusicEvent(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_fg_a',
-          positionMs: 14000,
-          durationMs: 28000,
-          bufferedNext: false,
-          prebufferSegmentId: 'seg_prebuf_b',
-          prebufferStage: MusicGenStage.renderingFlow,
-          prebufferStageCurrent: 7,
-          prebufferStageTotal: 10,
-          eventSeq: 6,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.prebufferStageCurrent, 7);
-
-      // Late stale musicGetState() returns older seq and is ignored.
-      getStateCompleter.complete(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_fg_a',
-          presetId: 'lofi_piano',
-          positionMs: 9000,
-          durationMs: 28000,
-          eventSeq: 3,
-        ),
-      );
-      await activateFuture;
-      expect(ctrl.tune.presetId, 'city_pop');
-
-      // Prebuffer completes, then EOF arrives and seamlessly crossfades to seg_prebuf_b.
-      fake.emitMusicEvent(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_fg_a',
-          positionMs: 25000,
-          durationMs: 28000,
-          bufferedNext: true,
-          bufferedMs: 28000,
-          prebufferSegmentId: 'seg_prebuf_b',
-          eventSeq: 7,
-        ),
-      );
-      fake.emitMusicEvent(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.idle,
-          segmentId: 'seg_fg_a',
-          positionMs: 28000,
-          durationMs: 28000,
-          bufferedNext: true,
-          bufferedMs: 28000,
-          prebufferSegmentId: 'seg_prebuf_b',
-          eventSeq: 8,
-        ),
-      );
-      await pumpEventQueue();
-      expect(fake.musicCrossfadeCount, 1);
-
-      fake.emitMusicEvent(
-        const MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: 'seg_prebuf_b',
-          positionMs: 200,
-          durationMs: 28000,
-          eventSeq: 9,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.segmentId, 'seg_prebuf_b');
-      expect(ctrl.positionMs, 200);
       ctrl.dispose();
     });
 
@@ -1048,94 +883,6 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.continuousRadioActive, isFalse);
       expect(fake.musicStartCalls, isEmpty);
-      ctrl.dispose();
-    });
-
-    test('R7 P1: seekToMs during pending musicResume preserves resume ack replay and late-prebuffer timeout', () async {
-      final fake = FakeVoicePlatformBridge(engineStatus: _musicReadyStatus());
-      final prebufGate = Completer<bool>();
-      fake.musicPrebufferGate = prebufGate;
-      final ctrl = MusicRadioController(
-        bridge: fake,
-        latePrebufferTimeout: const Duration(milliseconds: 80),
-      );
-      await ctrl.activate();
-      await ctrl.togglePlayPause();
-      expect(fake.musicStartCalls, hasLength(1));
-      final segId = fake.musicStartCalls.single.segmentId;
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.playing,
-          segmentId: segId,
-          positionMs: 2000,
-          durationMs: 28000,
-          seekableMs: 28000,
-          eventSeq: 1,
-        ),
-      );
-      await pumpEventQueue();
-
-      // Enter critical thermal recovery wait in idle, then pause buffering wait.
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.idle,
-          segmentId: segId,
-          positionMs: 28000,
-          durationMs: 28000,
-          seekableMs: 28000,
-          thermalLevel: 'critical',
-          eventSeq: 2,
-        ),
-      );
-      await pumpEventQueue();
-      expect(ctrl.waitingForLatePrebuffer, isTrue);
-
-      await ctrl.togglePlayPause();
-      expect(ctrl.state, MusicPlaybackState.paused);
-      expect(ctrl.bufferingPaused, isTrue);
-
-      // Resume awaits native musicResume() floor; queue a thermal-recovery event in flight.
-      final resumeGate = Completer<int?>();
-      fake.musicResumeGate = resumeGate;
-      final resumeFuture = ctrl.togglePlayPause();
-      await pumpEventQueue();
-      expect(fake.musicResumeCount, 1);
-
-      fake.emitMusicEvent(
-        MusicPlaybackEvent(
-          state: MusicPlaybackState.idle,
-          segmentId: segId,
-          positionMs: 28000,
-          durationMs: 28000,
-          seekableMs: 28000,
-          thermalLevel: 'normal',
-          eventSeq: 12,
-        ),
-      );
-      await pumpEventQueue();
-
-      // Seeking while musicResume() is in flight must NOT bump _opGen or invalidate ack/timer.
-      expect(await ctrl.seekToMs(14000), isTrue);
-      expect(ctrl.positionMs, 14000);
-      expect(fake.musicSeekCalls, [14000]);
-
-      resumeGate.complete(11);
-      await resumeFuture;
-      await pumpEventQueue();
-
-      // Queued event replayed cleanly: thermal recovered and prebuffer started.
-      expect(ctrl.thermalLevel, 'normal');
-      expect(fake.musicPrebufferCalls, hasLength(1));
-
-      // Wait past latePrebufferTimeout (80ms) — timer must still fire and start recovery segment.
-      await Future<void>.delayed(const Duration(milliseconds: 140));
-      await pumpEventQueue();
-      expect(fake.musicStartCalls, hasLength(2));
-
-      prebufGate.complete(false);
-      fake.musicResumeGate = null;
-      fake.musicPrebufferGate = null;
       ctrl.dispose();
     });
 

@@ -627,17 +627,13 @@ void main() {
     await pumpEventQueue();
     expect(fake.musicStartCalls.length, startsBeforeDelSt);
 
-    // R2 promoted: live A (28s seekable) -> unready promoted B (stale 28s nonzero!) -> Pause keeps R_safe==0 & R_forecast==29440!
+    // Pure decoupled async queue: unready foreground generating has no promoted buffering.
     await ctrl.applyTune(const MusicTuneConfig(presetId: 'city_pop'), startImmediately: true);
     final segA = fake.musicStartCalls.last.segmentId;
     fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: segA, positionMs: 2000, seekableMs: 28000, durationMs: 29440, eventSeq: 15));
     await pumpEventQueue();
     expect(ctrl.runwaySnapshot.safeRunwayMs, 26000);
-    fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.generating, segmentId: 'seg_promoted_b', handoffTargetSegmentId: 'seg_promoted_b', positionMs: 0, seekableMs: 28000, durationMs: 29440, promotedBuffering: true, eventSeq: 16));
-    await pumpEventQueue();
-    expect([ctrl.runwaySnapshot.safeRunwayMs, ctrl.runwaySnapshot.forecastRunwayMs], [0, 29440]);
-    await ctrl.togglePlayPause();
-    expect([ctrl.state, ctrl.runwaySnapshot.safeRunwayMs, ctrl.runwaySnapshot.forecastRunwayMs], [MusicPlaybackState.paused, 0, 29440]);
+    expect(ctrl.isPromotedBuffering, isFalse);
 
     // R3b: vocal station with ONLY local instrumental under critical thermal plays it immediately!
     final vocalDraft = (await ctrl.saveLyricDraft(title: 'V', rawLyrics: '[verse]\nHello vocal'))!;
@@ -695,15 +691,16 @@ void main() {
     await ctrl.activate(engineGeneration: 1);
     await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
     final s1 = fake.musicStartCalls.last.segmentId;
+    final s1DurationMs = ctrl.durationMs;
     final prebufBeforeSevere = fake.musicPrebufferCalls.length;
-    fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: s1, positionMs: 22000, seekableMs: 29440, durationMs: 29440, thermalLevel: 'severe', eventSeq: 1));
+    fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: s1, positionMs: 22000, seekableMs: s1DurationMs, durationMs: s1DurationMs, thermalLevel: 'severe', eventSeq: 1));
     await pumpEventQueue();
     expect(fake.musicStageLocalNextCalls.any((c) => c.id == 'inst_sev'), isTrue);
     expect(fake.musicPrebufferCalls.length, prebufBeforeSevere);
 
-    // Verified renderComplete updates observedRtf (36608/28160=1.30); a separate timed segment hitting EOF fallback does NOT pollute observedRtf!
-    fakeClockMs += 36608;
-    fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: s1, positionMs: 23000, durationMs: 29440, renderComplete: true, thermalLevel: 'normal', eventSeq: 2));
+    // Verified renderComplete updates observedRtf (planned duration on cap=3072 non-cold station is 58.24s).
+    fakeClockMs += (s1DurationMs * 1.30).round();
+    fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: s1, positionMs: 23000, durationMs: s1DurationMs, renderComplete: true, thermalLevel: 'normal', eventSeq: 2));
     await pumpEventQueue();
     expect(ctrl.observedRtf, closeTo(1.30, 0.02));
     await ctrl.applyTune(const MusicTuneConfig(presetId: 'rainy_jazz'), startImmediately: true);

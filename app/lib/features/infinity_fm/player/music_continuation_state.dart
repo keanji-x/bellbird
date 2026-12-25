@@ -109,8 +109,14 @@ class MusicContinuationState {
         waitingThermalRecovery &&
         !prebuffering &&
         !bufferedNext;
+    final isExpectedQueuedIdle =
+        state == MusicPlaybackState.idle &&
+        error == null &&
+        (prebuffering || bufferedNext);
     if (state == MusicPlaybackState.error ||
-        (state == MusicPlaybackState.idle && !isExpectedThermalIdle)) {
+        (state == MusicPlaybackState.idle &&
+            !isExpectedThermalIdle &&
+            !isExpectedQueuedIdle)) {
       _bufferingPaused = false;
       return false;
     }

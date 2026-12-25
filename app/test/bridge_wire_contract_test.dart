@@ -123,8 +123,8 @@ void main() {
         (MusicPlaybackState.playing, MusicGenStage.renderingFlow, 2, 4500, 29440, true, 12000, MusicGenStage.decodingAudio, 0.65, 'moderate', true, true, 18000, 'roll_01', 30000, 2, 'cached', 9, true, 'failed', 'seg_003', 'seg_003', true, 'timeout'));
     expect(st.waveformPeaks, [0.1, 0.45, 0.8]);
     final job = MusicPlaybackEvent.fromMap(wire('music_background_job_event'));
-    expect((job.productionJobEvent, job.productionJobId, job.productionJobState, job.productionSessionEpoch, job.productionCacheCommitted, job.productionProducedMs, job.reason, job.error),
-        (true, 'job_01', 'failed', 5, true, 6000, 'thermal', 'oom'));
+    expect((job.productionJobEvent, job.productionJobId, job.productionJobState, job.productionSessionEpoch, job.productionCacheCommitted, job.productionProducedMs, job.reason, job.error, job.stage, job.stageCurrent, job.stageTotal),
+        (true, 'job_01', 'failed', 5, true, 6000, 'thermal', 'oom', MusicGenStage.renderingFlow, 7, 18));
     final h = await bridge.musicGetSessionHistory();
     expect((h.lastTrackId, h.lastPositionMs, h.tracks.single.bpm, h.tracks.single.canonicalId, h.tracks.single.lyricRevision, h.tracks.single.stats.earlySkipCount), ('seg_001', 12000, 88, 'cid_0123456789abcdef', 2, 3));
     final fav = (await bridge.musicListFavorites()).single;

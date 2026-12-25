@@ -5,7 +5,6 @@ import '../library/music_favorites_state.dart';
 import '../studio/music_benchmark_tracker.dart';
 import '../studio/music_studio_controller.dart';
 import 'endless_radio_scheduler.dart';
-import 'music_prebuffer_state.dart';
 import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
 import 'music_radio_policy.dart';
@@ -19,7 +18,6 @@ class MusicEndlessOrchestrator {
     required this.scheduler,
     required this.tracker,
     required this.replay,
-    required this.prebuffer,
     required this.snap,
     required this.favoritesState,
     required this.history,
@@ -30,8 +28,8 @@ class MusicEndlessOrchestrator {
     required this._currentOpGen,
     required this._bumpOpGen,
     required this._isDisposed,
-    required this._onTriggerPrebuffer,
-    required this._onEnterLateWait,
+    required this._onEnsureProducing,
+    required this._onEnterThermalWait,
     required this._onNotify,
     required this._onStartNewSegment,
     required this._onPlayLocalTrack,
@@ -44,7 +42,6 @@ class MusicEndlessOrchestrator {
   final EndlessRadioScheduler scheduler;
   final RadioPlaybackTracker tracker;
   final ReplaySlotState replay;
-  final MusicPrebufferState prebuffer;
   final MusicRadioPlaybackSnapshot snap;
   final MusicFavoritesState favoritesState;
   final MusicSessionHistoryState history;
@@ -56,14 +53,15 @@ class MusicEndlessOrchestrator {
   final int Function() _currentOpGen;
   final int Function() _bumpOpGen;
   final bool Function() _isDisposed;
-  final void Function(String forSegmentId) _onTriggerPrebuffer;
-  final void Function() _onEnterLateWait;
+  final void Function(String forSegmentId) _onEnsureProducing;
+  final void Function() _onEnterThermalWait;
   final void Function() _onNotify;
   final Future<void> Function(int gen, {bool continueRolling})
   _onStartNewSegment;
   final Future<bool> Function(
     RadioCatalogTrack track, {
     required bool resumeRadioAfter,
+    bool preserveBackgroundQueue,
   })
   _onPlayLocalTrack;
   final bool Function()? _isLockedOneShot;
@@ -72,10 +70,8 @@ class MusicEndlessOrchestrator {
 
   bool get _locked => _isLockedOneShot?.call() ?? false;
   bool get _unconfirmedBuffering => _isBufferingUnconfirmed?.call() ?? false;
-  Set<String> _effectivePoolLyricIds(bool wantVocal) =>
-      (!_locked && !wantVocal)
-      ? (_allowedPoolLyricIds?.call() ?? const <String>{})
-      : const <String>{};
+  Set<String> _effectivePoolLyricIds() =>
+      !_locked ? (_allowedPoolLyricIds?.call() ?? const <String>{}) : const <String>{};
 
   String? lastLocalStartErrorCode;
   bool _npuSleeping = false;
@@ -135,7 +131,8 @@ class MusicEndlessOrchestrator {
       targetBpm: tune.effectiveBpm,
       rollingContinuation: tune.rollingContinuation,
       forceFreshIntent: forceFreshIntent,
-      allowedPoolLyricIds: _effectivePoolLyricIds(wantVocal),
+      allowedPoolLyricIds: _effectivePoolLyricIds(),
+      enforcePoolForVocals: !_locked,
       nowMs: _nowMs(),
     );
   }
@@ -205,7 +202,7 @@ class MusicEndlessOrchestrator {
       remainingCurrentMs: remainingMs,
       queuedLocalDurationMs: readyQueuedMs,
       inFlightBufferedAudioMs: forecastExtraMs,
-      hasPendingTransition: replay.ready || prebuffer.bufferedNext,
+      hasPendingTransition: replay.ready,
       voiceSwitch: tune.effectiveLyrics.trim().isNotEmpty,
       effectiveRtf: effectiveRtf ?? _observedRtf,
       thermalLevel: snap.thermalLevel,
@@ -228,20 +225,29 @@ class MusicEndlessOrchestrator {
       recentCanonicalIds: tracker.recentCanonicalIds,
       thermalLevel: snap.thermalLevel,
       excludedTrackIds: replay.failedStageTrackIds,
-      allowedPoolLyricIds: _effectivePoolLyricIds(wantVocal),
+      allowedPoolLyricIds: _effectivePoolLyricIds(),
+      enforcePoolForVocals: !_locked,
     );
   }
 
-  bool scheduleNextForCurrentTurn(
-    String forSegmentId, {
-    String eventPrebufferSegmentId = '',
-  }) {
+  bool shouldSleepNpuForRunway({required bool npuCurrentlySleeping}) {
+    final decision = scheduler.evaluateRunway(
+      ctx: schedulerContext(),
+      catalog: buildUnifiedCatalog(),
+      runway: computeRunwaySnapshot(),
+      npuCurrentlySleeping: npuCurrentlySleeping,
+      excludedTrackIds: replay.failedStageTrackIds,
+    );
+    _npuSleeping = decision.shouldSleepNpu;
+    _lastBuildInterludeSuggested = decision.shouldBuildInterlude;
+    return decision.shouldSleepNpu;
+  }
+
+  bool scheduleNextForCurrentTurn(String forSegmentId) {
     if (_locked || !tracker.tryClaimScheduleTurn()) return false;
     final ctx = schedulerContext();
     final catalog = buildUnifiedCatalog();
-    final runway = computeRunwaySnapshot(
-      inFlightBufferedAudioMs: prebuffer.bufferedMs,
-    );
+    final runway = computeRunwaySnapshot();
     final decision = scheduler.evaluateRunway(
       ctx: ctx,
       catalog: catalog,
@@ -264,29 +270,14 @@ class MusicEndlessOrchestrator {
       if (!replay.canSkipStaging(slot.track!)) {
         unawaited(stageSlot(slot));
       }
-      // Honor decision.shouldSleepNpu identically to the simulation: when a
-      // local interlude is scheduled with shouldSleepNpu == false (vocal runway
-      // overlap), overlap background NPU production during the interlude!
-      if (!decision.shouldSleepNpu &&
-          _allowAutoPrebuffer &&
-          EndlessRadioScheduler.canStartFreshPrebuffer(
-            bufferedNext: prebuffer.bufferedNext,
-            prebuffering: prebuffer.prebuffering,
-            eventPrebufferSegmentId: eventPrebufferSegmentId,
-          )) {
-        _onTriggerPrebuffer(forSegmentId);
+      if (!decision.shouldSleepNpu && _allowAutoPrebuffer) {
+        _onEnsureProducing(forSegmentId);
       }
       return true;
     }
     unawaited(stageBestReplayIfEligible());
-    if (!decision.shouldSleepNpu &&
-        _allowAutoPrebuffer &&
-        EndlessRadioScheduler.canStartFreshPrebuffer(
-          bufferedNext: prebuffer.bufferedNext,
-          prebuffering: prebuffer.prebuffering,
-          eventPrebufferSegmentId: eventPrebufferSegmentId,
-        )) {
-      _onTriggerPrebuffer(forSegmentId);
+    if (!decision.shouldSleepNpu && _allowAutoPrebuffer) {
+      _onEnsureProducing(forSegmentId);
     }
     return true;
   }
@@ -311,6 +302,7 @@ class MusicEndlessOrchestrator {
     RadioCatalogTrack track, {
     required bool resumeRadioAfter,
     int? expectedGen,
+    bool preserveBackgroundQueue = false,
   }) async {
     if (_isDisposed() || (expectedGen != null && expectedGen != _currentOpGen())) {
       return false;
@@ -319,6 +311,7 @@ class MusicEndlessOrchestrator {
     final ok = await _onPlayLocalTrack(
       track,
       resumeRadioAfter: resumeRadioAfter,
+      preserveBackgroundQueue: preserveBackgroundQueue,
     );
     if (_isDisposed() || _currentOpGen() != callGen) return false;
     if (ok ||
@@ -335,7 +328,8 @@ class MusicEndlessOrchestrator {
       presetId: tune.presetId,
       wantVocal: wantVocal,
       excludeId: track.id,
-      allowedPoolLyricIds: _effectivePoolLyricIds(wantVocal),
+      allowedPoolLyricIds: _effectivePoolLyricIds(),
+      enforcePoolForVocals: !_locked,
     );
     for (final alt in remaining) {
       if (_isDisposed() || _currentOpGen() != callGen) return false;
@@ -343,6 +337,7 @@ class MusicEndlessOrchestrator {
       final altOk = await _onPlayLocalTrack(
         alt,
         resumeRadioAfter: resumeRadioAfter,
+        preserveBackgroundQueue: preserveBackgroundQueue,
       );
       if (_isDisposed() || _currentOpGen() != callGen) return false;
       if (altOk ||
@@ -355,7 +350,7 @@ class MusicEndlessOrchestrator {
     if (_isDisposed() || _currentOpGen() != callGen) return false;
     if (!_allowAutoPrebuffer) {
       snap.state = MusicPlaybackState.idle;
-      _onEnterLateWait();
+      _onEnterThermalWait();
       _onNotify();
       return false;
     }

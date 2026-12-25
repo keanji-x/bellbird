@@ -515,6 +515,22 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicStartCalls = [];
   final List<String?> musicStartLyricIds = [];
+  final List<
+    ({
+      String requestJson,
+      String segmentId,
+      String presetId,
+      int seed,
+      String? lyricId,
+      int? lyricRevision,
+      String jobId,
+      int sessionEpoch,
+    })
+  >
+  musicRenderToCacheCalls = [];
+  final List<({String? jobId, int minSessionEpoch})>
+  musicCancelBackgroundJobCalls = [];
+  bool musicRenderToCacheResult = true;
   final List<({String requestJson, String segmentId, String presetId, int seed})>
   musicPrebufferCalls = [];
   final List<String?> musicPrebufferLyricIds = [];
@@ -639,19 +655,38 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
-  }) async => (
-    ok: true,
-    code: 'OK',
-    jobId: jobId ?? 'fake_job_1',
-    segmentId: segmentId,
-    sessionEpoch: sessionEpoch,
-  );
+  }) async {
+    final resolvedJobId = jobId ?? 'fake_job_${musicRenderToCacheCalls.length + 1}';
+    musicRenderToCacheCalls.add((
+      requestJson: requestJson,
+      segmentId: segmentId,
+      presetId: presetId,
+      seed: seed,
+      lyricId: lyricId,
+      lyricRevision: lyricRevision,
+      jobId: resolvedJobId,
+      sessionEpoch: sessionEpoch,
+    ));
+    return (
+      ok: musicRenderToCacheResult,
+      code: musicRenderToCacheResult ? 'OK' : 'BUSY',
+      jobId: musicRenderToCacheResult ? resolvedJobId : '',
+      segmentId: musicRenderToCacheResult ? segmentId : '',
+      sessionEpoch: sessionEpoch,
+    );
+  }
 
   @override
   Future<({bool ok, String code, bool cancelled})> musicCancelBackgroundJob({
     String? jobId,
     int minSessionEpoch = 0,
-  }) async => (ok: true, code: 'OK', cancelled: false);
+  }) async {
+    musicCancelBackgroundJobCalls.add((
+      jobId: jobId,
+      minSessionEpoch: minSessionEpoch,
+    ));
+    return (ok: true, code: 'OK', cancelled: false);
+  }
 
   @override
   Future<({bool ok, String code})> musicCrossfadeToNext({
@@ -724,6 +759,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
 
   List<int> musicSeekCalls = [];
   MusicSessionHistory musicSessionHistory = const MusicSessionHistory();
+  Future<MusicSessionHistory> Function()? musicGetSessionHistoryOverride;
   List<({String id, int startPositionMs})> musicPlayedCachedTracks = [];
   List<String> musicPromotedCachedIds = [];
   Completer<({bool ok, String code})>? musicPlayCachedCompleter;
@@ -735,8 +771,11 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<MusicSessionHistory> musicGetSessionHistory() async =>
-      musicSessionHistory;
+  Future<MusicSessionHistory> musicGetSessionHistory() async {
+    final override = musicGetSessionHistoryOverride;
+    if (override != null) return override();
+    return musicSessionHistory;
+  }
 
   @override
   Future<({bool ok, String code})> musicPlayCachedTrack(

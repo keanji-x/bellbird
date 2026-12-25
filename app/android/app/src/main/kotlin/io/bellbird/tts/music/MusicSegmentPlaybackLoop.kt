@@ -967,7 +967,7 @@ internal fun runStreamingSegmentLoop(
             isCurrent = isCurrent,
             awaitIfPaused = awaitIfPaused,
             isSeekInterrupted = hasPendingSeek,
-            isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+            isSkipInterrupted = { readTrigger() == CrossfadeTrigger.MANUAL },
             writeRawChunk = writeChunk,
             writeTransitionChunk = txWriter,
             onRawRollingChunk = onRawRollingChunk,
@@ -1061,7 +1061,7 @@ internal fun runStreamingSegmentLoop(
             isCurrent = isCurrent,
             awaitIfPaused = awaitIfPaused,
             isSeekInterrupted = hasPendingSeek,
-            isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+            isSkipInterrupted = { readTrigger() == CrossfadeTrigger.MANUAL },
             writeRawChunk = writeChunk,
             writeTransitionChunk = txWriter,
             onRawRollingChunk = onRawRollingChunk,
@@ -1113,23 +1113,24 @@ internal fun runStreamingSegmentLoop(
         }
 
         val trigger = readTrigger()
-        if (trigger != CrossfadeTrigger.NONE) {
-            val isManual = trigger == CrossfadeTrigger.MANUAL
+        // Hard invariant: AUTOMATIC triggers NEVER cut a playing song mid-song.
+        // Only explicit manual user skips may interrupt before EOF.
+        if (trigger == CrossfadeTrigger.MANUAL) {
             val candidate = takeBufferedNext()
             if (candidate != null) {
-                val out = performTransition(candidate, isManual)
+                val out = performTransition(candidate, manualSkip = true)
                 if (out != null) return out
                 continue
             }
             val promoted = takeStreamingHandoff()
             if (promoted != null) {
-                val out = performStreamingTransition(promoted, isManual)
+                val out = performStreamingTransition(promoted, manualSkip = true)
                 if (out != null) return out
                 continue
             }
             val staged = takeStagedReplay()
             if (staged != null) {
-                val out = performTransition(staged, isManual)
+                val out = performTransition(staged, manualSkip = true)
                 if (out != null) return out
                 continue
             }
@@ -1329,7 +1330,8 @@ internal fun runBufferedSegmentLoop(
 
         val trigger = readTrigger()
         val atTailLookahead = pcm.size - offset <= fadeBytes && hasBufferedNext()
-        if (trigger != CrossfadeTrigger.NONE || atTailLookahead) {
+        // Hard invariant: AUTOMATIC triggers NEVER cut a playing song before EOF/tail lookahead.
+        if (trigger == CrossfadeTrigger.MANUAL || atTailLookahead) {
             val isManual = trigger == CrossfadeTrigger.MANUAL
             val (candidate, pendingHandoff) = takeCrossfadeCandidate()
             if (candidate != null) {
@@ -1364,7 +1366,7 @@ internal fun runBufferedSegmentLoop(
                     isCurrent = isCurrent,
                     awaitIfPaused = awaitIfPaused,
                     isSeekInterrupted = hasPendingSeek,
-                    isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+                    isSkipInterrupted = { readTrigger() == CrossfadeTrigger.MANUAL },
                     writeRawChunk = writeChunk,
                     writeTransitionChunk = txWriter,
                     onRawRollingChunk = onRawRollingChunk,
@@ -1457,7 +1459,7 @@ internal fun runBufferedSegmentLoop(
                     isCurrent = isCurrent,
                     awaitIfPaused = awaitIfPaused,
                     isSeekInterrupted = hasPendingSeek,
-                    isSkipInterrupted = { readTrigger() != CrossfadeTrigger.NONE },
+                    isSkipInterrupted = { readTrigger() == CrossfadeTrigger.MANUAL },
                     writeRawChunk = writeChunk,
                     writeTransitionChunk = txWriter,
                     onRawRollingChunk = onRawRollingChunk,

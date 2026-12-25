@@ -16,6 +16,7 @@ internal data class BackgroundJobEvent(
     val jobId: String, val segmentId: String, val presetId: String, val seed: Long,
     val state: String, val sessionEpoch: Long, val cacheCommitted: Boolean = false,
     val producedMs: Long = 0L, val reason: String? = null, val error: String? = null,
+    val stage: String = "done", val stageCurrent: Long = 0L, val stageTotal: Long = 0L,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "productionJobEvent" to true, "productionJobId" to jobId,
@@ -23,19 +24,25 @@ internal data class BackgroundJobEvent(
         "productionJobState" to state, "productionSessionEpoch" to sessionEpoch,
         "productionCacheCommitted" to cacheCommitted, "productionProducedMs" to producedMs,
         "reason" to reason, "error" to error,
+        "stage" to stage, "stageCurrent" to stageCurrent, "stageTotal" to stageTotal,
     )
 }
 
 internal class BackgroundJobSlot(
     val token: Long, val jobId: String, val segmentId: String, val presetId: String,
     val seed: Long, val sessionEpoch: Long,
+    val rollingSessionId: String = "",
     val cancelled: AtomicBoolean = AtomicBoolean(false),
     val terminalEmitted: AtomicBoolean = AtomicBoolean(false),
 ) {
     fun event(
         state: String, cacheCommitted: Boolean = false, producedMs: Long = 0L,
         reason: String? = null, error: String? = null,
-    ) = BackgroundJobEvent(jobId, segmentId, presetId, seed, state, sessionEpoch, cacheCommitted, producedMs, reason, error)
+        stage: String = "done", stageCurrent: Long = 0L, stageTotal: Long = 0L,
+    ) = BackgroundJobEvent(
+        jobId, segmentId, presetId, seed, state, sessionEpoch,
+        cacheCommitted, producedMs, reason, error, stage, stageCurrent, stageTotal,
+    )
 }
 
 /**
@@ -53,19 +60,34 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     private var currentEpoch = 0L
     private var nextToken = 0L
     private var activeJob: BackgroundJobSlot? = null
+    private var lastCommittedRollingSessionId: String = ""
 
     fun currentEpoch(): Long = synchronized(lock) { currentEpoch }
     fun isActive(): Boolean = synchronized(lock) { activeJob != null }
     fun activeSegmentId(): String? = synchronized(lock) { activeJob?.segmentId }
+    fun activeOrCommittedRollingSessionId(): String = synchronized(lock) {
+        activeJob?.rollingSessionId?.takeIf { it.isNotEmpty() } ?: lastCommittedRollingSessionId
+    }
+    fun clearLastCommittedRollingSession() = synchronized(lock) {
+        lastCommittedRollingSessionId = ""
+    }
     fun isCurrentToken(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
         cur != null && cur.token == token && !cur.cancelled.get()
     }
 
-    fun tryStart(jobId: String, segmentId: String, presetId: String, seed: Long, sessionEpoch: Long): Pair<StartResult, BackgroundJobSlot?> = synchronized(lock) {
+    fun tryStart(
+        jobId: String,
+        segmentId: String,
+        presetId: String,
+        seed: Long,
+        sessionEpoch: Long,
+        rollingSessionId: String = "",
+    ): Pair<StartResult, BackgroundJobSlot?> = synchronized(lock) {
         if (sessionEpoch < 0L || (currentEpoch > 0L && (sessionEpoch == 0L || sessionEpoch < currentEpoch))) {
             val code = if (sessionEpoch < 0L) "INVALID_REQUEST" else "STALE_EPOCH"
-            emit(BackgroundJobEvent(jobId, segmentId, presetId, seed, "cancelled", sessionEpoch, reason = "stale_epoch"))
+            val emittedEpoch = if (code == "STALE_EPOCH") currentEpoch else sessionEpoch
+            emit(BackgroundJobEvent(jobId, segmentId, presetId, seed, "cancelled", emittedEpoch, reason = "stale_epoch"))
             return@synchronized StartResult.Rejected(code) to null
         }
         if (sessionEpoch > currentEpoch) currentEpoch = sessionEpoch
@@ -74,7 +96,10 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
             prev.cancelled.set(true)
             if (prev.terminalEmitted.compareAndSet(false, true)) emit(prev.event("cancelled", reason = "superseded"))
         }
-        val job = BackgroundJobSlot(++nextToken, jobId, segmentId, presetId, seed, sessionEpoch)
+        val job = BackgroundJobSlot(++nextToken, jobId, segmentId, presetId, seed, sessionEpoch, rollingSessionId.trim())
+        if (lastCommittedRollingSessionId != job.rollingSessionId) {
+            lastCommittedRollingSessionId = ""
+        }
         activeJob = job
         emit(job.event("warming"))
         StartResult.Accepted(job) to prev
@@ -83,14 +108,24 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun markGenerating(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
         if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
-        else { emit(cur.event("generating")); true }
+        else { emit(cur.event("generating", stage = "encoding_text")); true }
+    }
+
+    fun updateProgress(token: Long, stage: String, current: Long, total: Long): Boolean = synchronized(lock) {
+        val cur = activeJob
+        if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
+        else { emit(cur.event("generating", stage = stage, stageCurrent = current, stageTotal = total)); true }
     }
 
     /** Atomically claims final commit right before rename (<1us, no disk I/O under lock). */
     fun tryClaimFinalCommit(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
         if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
-        else { activeJob = null; true }
+        else {
+            if (cur.rollingSessionId.isNotEmpty()) lastCommittedRollingSessionId = cur.rollingSessionId
+            activeJob = null
+            true
+        }
     }
 
     fun emitFinalAfterCommit(
@@ -102,7 +137,10 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun finishWriteResult(job: BackgroundJobSlot, finalClaimed: Boolean, producedMs: Long?): Boolean = synchronized(lock) {
         when {
             finalClaimed && producedMs != null -> emitFinalLocked(job, "cached", cacheCommitted = true, producedMs = producedMs)
-            finalClaimed -> emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
+            finalClaimed -> {
+                if (lastCommittedRollingSessionId == job.rollingSessionId) lastCommittedRollingSessionId = ""
+                emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
+            }
             activeJob === job && !job.cancelled.get() -> {
                 activeJob = null
                 emitFinalLocked(job, "failed", reason = "cache_write_failed", error = "CACHE_COMMIT_FAILED")
@@ -120,6 +158,9 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
 
     fun cancel(jobId: String? = null, minSessionEpoch: Long = 0L, reason: String = "cancelled"): CancelResult = synchronized(lock) {
         if (minSessionEpoch > currentEpoch) currentEpoch = minSessionEpoch
+        if (jobId.isNullOrBlank()) {
+            lastCommittedRollingSessionId = ""
+        }
         val cur = activeJob ?: return@synchronized CancelResult(false)
         val filterId = jobId?.trim()?.takeIf { it.isNotEmpty() }
         if (filterId != null && cur.jobId != filterId && !(minSessionEpoch > 0L && cur.sessionEpoch < currentEpoch)) {
@@ -172,6 +213,8 @@ internal class BackgroundCacheProducer(
 
     fun isActive(): Boolean = jobState.isActive()
     fun activeSegmentId(): String? = jobState.activeSegmentId()
+    fun activeRollingSessionId(): String = jobState.activeOrCommittedRollingSessionId()
+    fun clearLastCommittedRollingSession() = jobState.clearLastCommittedRollingSession()
 
     fun start(
         requestJson: String, segmentId: String, presetId: String, seed: Long,
@@ -179,16 +222,17 @@ internal class BackgroundCacheProducer(
         lyricRevision: Int? = null,
     ): BackgroundStartOutcome {
         val cleanId = segmentId.trim()
-        if (requestJson.isBlank() || !MusicSessionCache.isSafeId(cleanId) ||
-            parseContinueRolling(requestJson) || parseRollingSessionId(requestJson).isNotBlank()
-        ) return BackgroundStartOutcome(false, "INVALID_REQUEST")
+        if (requestJson.isBlank() || !MusicSessionCache.isSafeId(cleanId)) {
+            return BackgroundStartOutcome(false, "INVALID_REQUEST")
+        }
         val resolvedJobId = jobId?.trim()?.takeIf { it.isNotEmpty() } ?: "job_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}"
         val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
+        val rollingSid = parseRollingSessionId(requestJson).trim()
         // Single stateLock -> jobState.lock section: admission, activeJob publish, and drain enter are atomic.
         val (result, prevJob) = synchronized(stateLock) {
             if (destroyed.get()) return BackgroundStartOutcome(false, "DESTROYED")
             admitLocked()?.let { return BackgroundStartOutcome(false, it) }
-            jobState.tryStart(resolvedJobId, cleanId, presetId, seed, sessionEpoch).also { (res, _) ->
+            jobState.tryStart(resolvedJobId, cleanId, presetId, seed, sessionEpoch, rollingSid).also { (res, _) ->
                 if (res is BackgroundCacheJobState.StartResult.Accepted) streamDrainTracker.enter()
             }
         }
@@ -276,6 +320,10 @@ internal class BackgroundCacheProducer(
                     if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@withReleasablePermit "MUSIC_OPEN_FAILED:${statusOut[0]}"
                     streamSlot.publish(streamPtr)
                     if (!jobState.markGenerating(job.token)) return@withReleasablePermit null
+                    var lastProgStage = ""
+                    var lastProgCur = -1L
+                    var lastProgTot = -1L
+                    var lastProgEmitMs = 0L
                     val res = runMusicStreamLoop(
                         NpuReleaseSignal(EngineBridge.MUSIC_FLAG_NPU_RELEASED), readProg,
                         EngineBridge.STATUS_OK, EngineBridge.STATUS_ERR_CANCELLED, isStale,
@@ -284,13 +332,32 @@ internal class BackgroundCacheProducer(
                             val st = EngineBridge.nativeMusicReadPcmInto(streamPtr, directBuf, metaOut)
                             MusicReadResult(st, metaOut[0], metaOut[1] != 0, t0, SystemClock.elapsedRealtime())
                         },
-                        pollProgress = { EngineBridge.nativeMusicGetProgress(streamPtr, it) },
+                        pollProgress = { prog ->
+                            val st = EngineBridge.nativeMusicGetProgress(streamPtr, prog)
+                            if (st == EngineBridge.STATUS_OK && prog.size >= 3) {
+                                val sName = stageName(prog[0])
+                                val cur = prog[1]
+                                val tot = prog[2]
+                                val now = SystemClock.elapsedRealtime()
+                                val stageChanged = sName != lastProgStage
+                                val countsChanged = cur != lastProgCur || tot != lastProgTot
+                                if (stageChanged || (countsChanged && now - lastProgEmitMs >= 200L)) {
+                                    lastProgStage = sName
+                                    lastProgCur = cur
+                                    lastProgTot = tot
+                                    lastProgEmitMs = now
+                                    jobState.updateProgress(job.token, sName, cur, tot)
+                                }
+                            }
+                            st
+                        },
                         onNpuReleased = { releaseEarly(); hold.releaseIfAcquired() },
                         onChunk = { n, _, _, _ ->
                             if (pcmOut.size() + n > maxPcmBytes) { overflowed = true; job.cancelled.set(true); tokenSlot.cancel() }
                             else { directBuf.position(0); directBuf.get(tmp, 0, n); pcmOut.write(tmp, 0, n) }
                         },
                         onEof = { _, _ -> }, onError = {},
+                        onDecoderChunkMode = {},
                     )
                     (res as? MusicStreamLoopResult.Failed)?.errorCode
                 } finally {

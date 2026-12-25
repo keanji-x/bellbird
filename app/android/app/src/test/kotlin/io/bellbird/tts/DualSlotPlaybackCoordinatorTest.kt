@@ -34,6 +34,7 @@ class DualSlotPlaybackCoordinatorTest {
         val thermalGate = MusicPrebufferThermalGate()
         val destroyed = AtomicBoolean(false)
         var clockMs = 1_000L
+        var bgJobActive = false
         val coord = DualSlotPlaybackCoordinator(
             stateLock = lock,
             genGuard = genGuard,
@@ -43,6 +44,7 @@ class DualSlotPlaybackCoordinatorTest {
             thermalGate = thermalGate,
             destroyed = destroyed,
             nowMs = { clockMs },
+            backgroundJobActive = { bgJobActive },
         )
 
         fun makeBuffered(id: String = "seg_buf", ms: Int = 100): BufferedMusicSegment {
@@ -464,6 +466,319 @@ class DualSlotPlaybackCoordinatorTest {
             assertEquals("paused", snap["state"])
             assertEquals(true, snap["bufferingPaused"])
             assertEquals("seg_snap", snap["segmentId"])
+        }
+    }
+
+    @Test
+    fun automaticCrossfadeRejectedWithoutRetiringActiveForeground() {
+        val h = Harness()
+        val (fg, _) = h.makeBgHandle("seg_fg")
+        val initialProdGen = h.producerGen.get()
+        synchronized(h.lock) {
+            h.coord.activeForegroundHandle = fg
+            h.coord.state = "playing"
+            h.coord.playLoopExiting = false
+            h.coord.bufferedNext = h.makeBuffered("seg_next")
+            val plan = h.coord.prepareCrossfadeOrPromotionLocked(
+                automatic = true,
+                activePlayLoop = true,
+            )
+            assertEquals(CrossfadePlan.Rejected("ALREADY_PLAYING"), plan)
+            assertSame(fg, h.coord.activeForegroundHandle)
+            assertEquals(initialProdGen, h.producerGen.get())
+            assertFalse(fg.segment.isCancelled())
+            assertNotNull(h.coord.bufferedNext)
+        }
+    }
+
+    @Test
+    fun pauseAndResumeRespectActiveBackgroundDiskJob() {
+        val h = Harness()
+        h.bgJobActive = true
+        synchronized(h.lock) {
+            h.coord.state = "idle"
+            val pauseRes = h.coord.resolvePauseLocked()
+            assertTrue(pauseRes.isLatePrebufferPause)
+            assertTrue(h.coord.bufferingPaused)
+            val snap = h.coord.buildStateSnapshotLocked()
+            assertEquals("paused", snap["state"])
+            assertEquals(true, snap["bufferingPaused"])
+
+            val resumeRes = h.coord.resolveResumeLocked(
+                remoteAction = "play",
+                activePlayLoop = false,
+            )
+            assertTrue(resumeRes.remoteHandled)
+            assertTrue(resumeRes.changedToWait)
+            assertFalse(h.coord.bufferingPaused)
+        }
+    }
+
+    @Test
+    fun r3_p1_1_rollingContinuationPreservedAcrossStagedReplayHandoffABC() {
+        val h = Harness()
+        synchronized(h.lock) {
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.state = "playing"
+            h.coord.durationMs = 29_440L
+            h.coord.beginRollingOrResetLocked("roll_abc")
+            assertEquals("roll_abc", h.coord.rollingSessionId)
+            assertEquals(1, h.coord.rollingSegmentIndex)
+
+            // Stage B with same rollingSessionId and hasRollingReference = true.
+            val rB = h.coord.beginStageLocalNextLocked("lofi_piano")!!
+            val segB = BufferedMusicSegment(
+                segmentId = "seg_b",
+                presetId = "lofi_piano",
+                seed = 2L,
+                pcm = ByteArray(100 * (StereoCrossfadeMixer.SAMPLE_RATE / 1000) * StereoCrossfadeMixer.FRAME_BYTES),
+                rollingSessionId = "roll_abc",
+                hasRollingReference = true,
+                sourceKind = "cached",
+            )
+            assertTrue(
+                h.coord.commitStagedReplayLocked(
+                    reservation = rB,
+                    segment = segB,
+                    source = "cached",
+                    transitionStyle = io.bellbird.tts.music.TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                ),
+            )
+
+            // Restoring popped rolling replay B while rolling session is active is allowed.
+            val poppedB = h.coord.popStagedReplayForEofGapFillLocked()!!
+            assertTrue(h.coord.restoreStagedReplayLocked(poppedB))
+
+            // Hand off A -> B with loopAbsent=true preserves rollingSessionId and advances index/timecode.
+            h.coord.state = "idle"
+            val planB = h.coord.prepareCrossfadeOrPromotionLocked(automatic = false, activePlayLoop = false)
+            assertTrue(planB is CrossfadePlan.LaunchBuffered)
+            assertEquals("roll_abc", h.coord.rollingSessionId)
+            assertEquals(2, h.coord.rollingSegmentIndex)
+            assertEquals(29_440L, h.coord.rollingAccumulatedMs)
+
+            // Stage & hand off B -> C continues the exact same rolling session.
+            val rC = h.coord.beginStageLocalNextLocked("lofi_piano")!!
+            val segC = segB.copy(segmentId = "seg_c", seed = 3L)
+            assertTrue(
+                h.coord.commitStagedReplayLocked(
+                    reservation = rC,
+                    segment = segC,
+                    source = "cached",
+                    transitionStyle = io.bellbird.tts.music.TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                ),
+            )
+            h.coord.launchingBufferedNext = false
+            h.coord.state = "idle"
+            h.coord.durationMs = 29_440L
+            val planC = h.coord.prepareCrossfadeOrPromotionLocked(automatic = false, activePlayLoop = false)
+            assertTrue(planC is CrossfadePlan.LaunchBuffered)
+            assertEquals("roll_abc", h.coord.rollingSessionId)
+            assertEquals(3, h.coord.rollingSegmentIndex)
+            assertEquals(58_880L, h.coord.rollingAccumulatedMs)
+        }
+    }
+
+    @Test
+    fun r3_p1_2_stagedReplayKeepsBufferingPausedAfterBgJobCompletesAndLaunchesOnResume() {
+        val h = Harness()
+        h.bgJobActive = true
+        synchronized(h.lock) {
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.state = "idle"
+            val pauseRes = h.coord.resolvePauseLocked()
+            assertTrue(pauseRes.isLatePrebufferPause)
+            assertTrue(h.coord.bufferingPaused)
+
+            // Background job finishes and stages B while still paused.
+            val res = h.coord.beginStageLocalNextLocked("lofi_piano")!!
+            val segB = BufferedMusicSegment(
+                segmentId = "seg_b",
+                presetId = "lofi_piano",
+                seed = 9L,
+                pcm = ByteArray(100 * (StereoCrossfadeMixer.SAMPLE_RATE / 1000) * StereoCrossfadeMixer.FRAME_BYTES),
+                sourceKind = "cached",
+            )
+            assertTrue(
+                h.coord.commitStagedReplayLocked(
+                    reservation = res,
+                    segment = segB,
+                    source = "cached",
+                    transitionStyle = io.bellbird.tts.music.TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                ),
+            )
+            h.bgJobActive = false
+
+            val snap = h.coord.buildStateSnapshotLocked()
+            assertEquals("paused", snap["state"])
+            assertEquals(true, snap["bufferingPaused"])
+            assertEquals(true, snap["bufferedNext"])
+
+            val resumeRes = h.coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(resumeRes.remoteHandled)
+            assertTrue(resumeRes.launchPlan is CrossfadePlan.LaunchBuffered)
+            assertEquals("seg_b", (resumeRes.launchPlan as CrossfadePlan.LaunchBuffered).segment.segmentId)
+        }
+    }
+
+    @Test
+    fun r4_p1_4_serviceSnapshotStaysActiveOnlyForContinuousRadioBgJob() {
+        val h = Harness()
+        h.bgJobActive = true
+        synchronized(h.lock) {
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.state = "idle"
+            // Standalone non-radio cold intro MUST NOT start the foreground MediaSession service.
+            h.coord.activeContinuousRadio = false
+            val coldSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("idle", coldSnap.state)
+            assertFalse(coldSnap.isActive)
+
+            // Continuous-radio EOF wait keeps the service alive in buffering ("generating") state.
+            h.coord.activeContinuousRadio = true
+            val radioSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("generating", radioSnap.state)
+            assertTrue(radioSnap.isActive)
+
+            // When paused during continuous-radio EOF wait, service stays alive in "paused" state.
+            h.coord.bufferingPaused = true
+            val pausedSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("paused", pausedSnap.state)
+            assertTrue(pausedSnap.isActive)
+
+            // Explicit stop always reports inactive so service stops cleanly.
+            h.coord.explicitlyStopped = true
+            val stoppedSnap = h.coord.buildServiceSnapshotLocked()
+            assertEquals("idle", stoppedSnap.state)
+            assertFalse(stoppedSnap.isActive)
+        }
+    }
+
+    @Test
+    fun r4_p1_1_eofPreservesRollingForSameSessionBgDiskJobAndCommitsOnce() {
+        val h = Harness()
+        val playGen = h.genGuard.nextPlayback()
+        synchronized(h.lock) {
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.activeSegmentId = "seg_a"
+            h.coord.durationMs = 29_440L
+            h.coord.positionMs = 29_440L
+            h.coord.beginRollingOrResetLocked("roll_async_1")
+            assertEquals("roll_async_1", h.coord.rollingSessionId)
+            assertEquals(1, h.coord.rollingSegmentIndex)
+            assertEquals(0L, h.coord.rollingAccumulatedMs)
+
+            // Both legacy dual-slot holders are empty, only BackgroundCacheProducer holds roll_async_1.
+            assertEquals(null, h.coord.bufferedNext)
+            assertEquals(null, h.coord.activePrebufferHandle)
+            assertEquals(null, h.coord.stagedReplayNext)
+
+            // Natural EOF preserves rolling session and records A's duration once.
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_async_1")
+            assertEquals("roll_async_1", h.coord.rollingSessionId)
+            assertEquals(29_440L, h.coord.pendingRollingFromDurationMs)
+
+            // Direct cached B playback consumes pendingRollingFromDurationMs and advances A -> B once.
+            val fromMs = h.coord.pendingRollingFromDurationMs
+            h.coord.pendingRollingFromDurationMs = 0L
+            assertTrue(
+                h.coord.commitRollingHandoffIfCurrentLocked(
+                    expectedPlayGen = playGen,
+                    fromRollingSessionId = "roll_async_1",
+                    toRollingSessionId = "roll_async_1",
+                    toHasRollingReference = true,
+                    fromDurationMs = fromMs,
+                    overlapMs = 0L,
+                ),
+            )
+            assertEquals("roll_async_1", h.coord.rollingSessionId)
+            assertEquals(2, h.coord.rollingSegmentIndex)
+            assertEquals(29_440L, h.coord.rollingAccumulatedMs)
+
+            // Natural EOF with no matching background rolling job clears rolling cleanly.
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_other")
+            assertEquals("", h.coord.rollingSessionId)
+            assertEquals(0, h.coord.rollingSegmentIndex)
+            assertEquals(0L, h.coord.rollingAccumulatedMs)
+        }
+    }
+
+    @Test
+    fun r5_p1_1_pauseRemoteResumeStagedB_clearsPendingAndAccumulatesBForLateC() {
+        val h = Harness()
+        val playGen = h.genGuard.nextPlayback()
+        synchronized(h.lock) {
+            // A (29440ms) reaches EOF while B is rendering in BackgroundCacheProducer.
+            h.coord.activePresetId = "lofi_piano"
+            h.coord.activeSegmentId = "seg_a"
+            h.coord.activeContinuousRadio = true
+            h.coord.durationMs = 29_440L
+            h.coord.positionMs = 29_440L
+            h.coord.beginRollingOrResetLocked("roll_abc")
+            h.bgJobActive = true
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_abc")
+            h.coord.state = "idle"
+            assertEquals(29_440L, h.coord.pendingRollingFromDurationMs)
+
+            // User pauses during EOF wait, then B (1200ms) finishes and stages natively.
+            val pauseRes = h.coord.resolvePauseLocked()
+            assertTrue(pauseRes.isLatePrebufferPause)
+            val res = h.coord.beginStageLocalNextLocked("lofi_piano")!!
+            val segB = BufferedMusicSegment(
+                segmentId = "seg_b",
+                presetId = "lofi_piano",
+                seed = 2L,
+                pcm = ByteArray(1_200 * (StereoCrossfadeMixer.SAMPLE_RATE / 1000) * StereoCrossfadeMixer.FRAME_BYTES),
+                rollingSessionId = "roll_abc",
+                hasRollingReference = true,
+                sourceKind = "cached",
+                continuousRadio = true,
+            )
+            assertTrue(
+                h.coord.commitStagedReplayLocked(
+                    reservation = res,
+                    segment = segB,
+                    source = "cached",
+                    transitionStyle = io.bellbird.tts.music.TrackTransitionStyle.ALBUM_BREATHING_GAP,
+                ),
+            )
+            h.bgJobActive = false
+
+            // Remote lock-screen Play resumes into staged B -> accumulates A (29440ms) AND clears pending!
+            val resumeRes = h.coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(resumeRes.launchPlan is CrossfadePlan.LaunchBuffered)
+            assertEquals(2, h.coord.rollingSegmentIndex)
+            assertEquals(29_440L, h.coord.rollingAccumulatedMs)
+            assertEquals(0L, h.coord.pendingRollingFromDurationMs)
+            assertEquals(1_200L, h.coord.durationMs)
+
+            // B (1200ms) reaches EOF while C is rendering in BackgroundCacheProducer -> records B (1200ms), NOT A!
+            h.coord.positionMs = 1_200L
+            h.coord.resetRollingIfNoPendingContinuationLocked("roll_abc")
+            assertEquals(1_200L, h.coord.pendingRollingFromDurationMs)
+
+            // Late C commits via direct handoff -> total accumulated = 29440 + 1200 = 30640ms, index = 3.
+            val fromB = h.coord.pendingRollingFromDurationMs
+            assertTrue(
+                h.coord.commitRollingHandoffIfCurrentLocked(
+                    expectedPlayGen = h.genGuard.currentPlayback(),
+                    fromRollingSessionId = "roll_abc",
+                    toRollingSessionId = "roll_abc",
+                    toHasRollingReference = true,
+                    fromDurationMs = fromB,
+                    overlapMs = 0L,
+                ),
+            )
+            assertEquals(3, h.coord.rollingSegmentIndex)
+            assertEquals(30_640L, h.coord.rollingAccumulatedMs)
+            assertEquals(0L, h.coord.pendingRollingFromDurationMs)
+
+            // Starting a fresh non-empty rolling session clears any leftover pending duration.
+            h.coord.pendingRollingFromDurationMs = 12_345L
+            h.coord.beginRollingOrResetLocked("roll_new")
+            assertEquals(0L, h.coord.pendingRollingFromDurationMs)
+            assertEquals(1, h.coord.rollingSegmentIndex)
+            assertEquals(0L, h.coord.rollingAccumulatedMs)
         }
     }
 }
