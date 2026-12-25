@@ -13,12 +13,15 @@ import 'package:bellbird/core/platform/models/reading_setup.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
+import 'package:bellbird/features/voice_studio/role_api.dart';
+import 'package:bellbird/features/voice_studio/role_trim.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/shell/reading_settings_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'fake_roles.dart';
 import 'fake_voice_platform_bridge.dart';
 
 double _contrastRatio(Color a, Color b) {
@@ -1208,8 +1211,10 @@ void main() {
       MorandiPalette.celadonPorcelain,
     ]) {
       testWidgets(
-        'light shell real widgets meet WCAG AA >= 4.5:1 on ${pal.key}',
+        'light shell real widgets meet composited WCAG AA >= 4.5:1 on ${pal.key}',
         (tester) async {
+          double renderedContrast(Color fg, Color bg) =>
+              _contrastRatio(_compositeOver(fg, bg), bg);
           Widget wrapZh(Widget home) => AppLanguageScope(
             controller: AppLanguageController(AppLanguage.zh),
             child: MaterialApp(
@@ -1247,9 +1252,10 @@ void main() {
               .widget<Text>(find.byKey(const Key('music_thermal_hint')))
               .style!
               .color!;
+          expect(thermalColor, pal.warning);
           for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
             expect(
-              _contrastRatio(thermalColor, stop),
+              renderedContrast(thermalColor, stop),
               greaterThanOrEqualTo(4.5),
               reason: '${pal.key} thermal over $stop',
             );
@@ -1275,15 +1281,16 @@ void main() {
               .widget<Text>(find.byKey(const Key('music_status_text')))
               .style!
               .color!;
+          expect(errorColor, pal.danger);
           for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
             expect(
-              _contrastRatio(errorColor, stop),
+              renderedContrast(errorColor, stop),
               greaterThanOrEqualTo(4.5),
               reason: '${pal.key} error over $stop',
             );
           }
 
-          // 3) Resume hints (both lines opaque >= 4.5:1)
+          // 3) Resume hints (both lines opaque and composited >= 4.5:1)
           await tester.pumpWidget(
             wrapZh(
               InfinityFmCanvas(
@@ -1320,17 +1327,52 @@ void main() {
               )
               .toList();
           expect(resumeTexts, hasLength(2));
+          expect(resumeTexts[0].style?.color, pal.ink);
+          expect(resumeTexts[1].style?.color, pal.inkSecondary);
           for (final stop in [pal.surfaceTop, pal.surfaceBottom]) {
             for (final t in resumeTexts) {
               expect(
-                _contrastRatio(t.style!.color!, stop),
+                renderedContrast(t.style!.color!, stop),
                 greaterThanOrEqualTo(4.5),
                 reason: '${pal.key} resume "${t.data}" over $stop',
               );
             }
           }
 
-          // 4) ReadingSettingsSheet version footer
+          // 4) Up-next staged replay source badge (opaque pal.accent)
+          await tester.pumpWidget(
+            wrapZh(
+              InfinityFmCanvas(
+                palette: pal,
+                viewState: InfinityFmViewState(
+                  station: station,
+                  tune: tune,
+                  state: MusicPlaybackState.playing,
+                  prebuffering: true,
+                  stagedReplayReady: true,
+                  upNextSource: 'favorite',
+                  durationMs: 28000,
+                  positionMs: 5000,
+                ),
+                onOpenTune: () {},
+                onFavorite: () {},
+              ),
+            ),
+          );
+          await tester.pump();
+          final badgeColor = tester
+              .widget<Text>(find.byKey(const Key('music_up_next_source_badge')))
+              .style!
+              .color!;
+          expect(badgeColor, pal.accent);
+          expect(badgeColor.a, 1.0);
+          expect(
+            renderedContrast(badgeColor, pal.surfaceMid),
+            greaterThanOrEqualTo(4.5),
+            reason: '${pal.key} up-next source badge over surfaceMid',
+          );
+
+          // 5) ReadingSettingsSheet version footer
           await tester.pumpWidget(
             wrapZh(
               Builder(
@@ -1354,12 +1396,50 @@ void main() {
               .widget<Text>(find.text('Bellbird $kBellbirdDisplayVersion'))
               .style!
               .color!;
+          expect(versionColor, pal.iconMuted);
           expect(versionColor.a, 1.0);
           expect(
-            _contrastRatio(versionColor, pal.sheetBackground),
+            renderedContrast(versionColor, pal.sheetBackground),
             greaterThanOrEqualTo(4.5),
             reason: '${pal.key} version footer over sheetBackground',
           );
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+
+          // 6) RoleTrim title, subheading & voice consent text over editorGradient
+          final roleApi = FakeRoles();
+          final clip = ReferenceClip(
+            1,
+            'sample.wav',
+            12000,
+            const [0.2, 0.6, 0.8, 0.4, 0.7, 0.3],
+          );
+          await tester.pumpWidget(
+            wrapZh(
+              RoleTrim(
+                clip: clip,
+                palette: pal,
+                api: roleApi,
+                name: '测试角色',
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          final s = AppStrings.forLocale(const Locale('zh', 'CN'));
+          final trimTitleColor =
+              tester.widget<Text>(find.text(s.trimVoiceTitle)).style!.color!;
+          final subheadingColor =
+              tester.widget<Text>(find.text(s.trimSubheading)).style!.color!;
+          final consentColor =
+              tester.widget<Text>(find.text(s.voiceConsentLabel)).style!.color!;
+          expect(trimTitleColor, pal.ink);
+          expect(subheadingColor, pal.inkSecondary);
+          expect(consentColor, pal.inkSecondary);
+          for (final stop in pal.editorGradient.colors) {
+            expect(renderedContrast(trimTitleColor, stop), greaterThanOrEqualTo(4.5));
+            expect(renderedContrast(subheadingColor, stop), greaterThanOrEqualTo(4.5));
+            expect(renderedContrast(consentColor, stop), greaterThanOrEqualTo(4.5));
+          }
         },
       );
     }
