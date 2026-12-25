@@ -66,6 +66,8 @@ class MusicEventApplier {
     this._onReadinessStateChanged,
     this._onActiveSegmentChanged,
     this._onRevokedSegmentStarted,
+    this._onClearPreviousStation,
+    this._onLockedTrackCompleted,
   });
 
   final VoicePlatformBridge bridge;
@@ -119,6 +121,8 @@ class MusicEventApplier {
   final void Function()? _onActiveSegmentChanged;
   final bool Function(String segmentId, String thermalLevel)?
   _onRevokedSegmentStarted;
+  final void Function()? _onClearPreviousStation;
+  final void Function(String segmentId)? _onLockedTrackCompleted;
   bool get _locked => _isLockedOneShot?.call() ?? false;
 
   String? _awaitingInitialInstanceSegmentId;
@@ -402,6 +406,7 @@ class MusicEventApplier {
     if (remote == 'stop') {
       _bumpOpGen();
       continuation.onStop();
+      _onClearPreviousStation?.call();
       _onResetToIdleSnapshot(clearError: false);
       _onNotify();
       return true;
@@ -713,6 +718,16 @@ class MusicEventApplier {
                 prevState != MusicPlaybackState.idle &&
                 prevState != MusicPlaybackState.error))) {
       _onRenderComplete?.call(prevSegId);
+    }
+    if (!continuation.explicitlyStopped &&
+        _locked &&
+        !segmentChanged &&
+        prevSegId.isNotEmpty &&
+        event.state == MusicPlaybackState.idle &&
+        prevState == MusicPlaybackState.playing &&
+        event.error == null &&
+        !benchmark.isActiveFor(prevSegId)) {
+      _onLockedTrackCompleted?.call(prevSegId);
     }
     final recordedProbe = benchmark.handleRenderStage(
       eventSegmentId: event.segmentId,

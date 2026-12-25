@@ -1,6 +1,7 @@
 /// Synchronous O(1) station readiness snapshot and epoch-fenced cold-intro tracker.
 library;
 
+import 'endless_radio_scheduler.dart';
 import 'music_radio_models.dart';
 
 enum StationReadiness { ready, loading, cold }
@@ -77,18 +78,26 @@ class MusicStationReadinessIndex {
     required Iterable<MusicCachedTrack> recentTracks,
     String? activeGeneratingStationId,
     String? activeColdIntroStationId,
+    String thermalLevel = 'normal',
+    List<String> recentCanonicalIds = const [],
+    Set<String> Function(FmStation station)? allowedPoolLyricIdsFor,
   }) {
-    final readyIds = <String>{
-      for (final f in favorites)
-        if (f.presetId.isNotEmpty) f.presetId,
-      for (final t in recentTracks)
-        if (t.presetId.isNotEmpty) t.presetId,
-    };
+    final catalog = EndlessRadioScheduler.buildUnifiedCatalog(
+      favorites: favorites.map((f) => f.toCatalogTrack(fallbackIsVocal: false)),
+      history: recentTracks.map((t) => t.toCatalogTrack()),
+    );
     final loadingIntroId = activeColdIntroStationId ??
         (hasActiveColdIntro ? _coldIntroStationId : null);
     _snapshot = Map<String, StationReadiness>.unmodifiable({
       for (final st in stations)
-        st.id: readyIds.contains(st.id)
+        st.id: EndlessRadioScheduler.hasEligibleLocalForThermal(
+              catalog: catalog,
+              presetId: st.id,
+              wantVocal: false,
+              recentCanonicalIds: recentCanonicalIds,
+              thermalLevel: thermalLevel,
+              allowedPoolLyricIds: allowedPoolLyricIdsFor?.call(st) ?? const {},
+            )
             ? StationReadiness.ready
             : (st.id == activeGeneratingStationId || st.id == loadingIntroId)
             ? StationReadiness.loading

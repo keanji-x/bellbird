@@ -24,13 +24,17 @@ class MusicTakeRecord {
     required this.durationMs,
     required this.canonicalId,
     this.favoriteId,
+    this.cachedTrackId,
     required this.createdAtMs,
   });
 
   final String takeId, segmentId, stationId, lyricsSnapshot, title, caption, canonicalId;
-  final String? lyricId, favoriteId;
+  final String? lyricId, favoriteId, cachedTrackId;
   final int takeIndex, stationRevision, seed, bpm, durationMs, createdAtMs;
   final int? lyricRevision;
+
+  bool get isPlayable =>
+      (cachedTrackId?.isNotEmpty ?? false) || (favoriteId?.isNotEmpty ?? false);
 
   MusicTakeRecord copyWith({
     String? segmentId,
@@ -38,6 +42,8 @@ class MusicTakeRecord {
     int? durationMs,
     String? favoriteId,
     bool clearFavoriteId = false,
+    String? cachedTrackId,
+    bool clearCachedTrackId = false,
   }) => MusicTakeRecord(
     takeId: takeId, segmentId: segmentId ?? this.segmentId, takeIndex: takeIndex,
     stationId: stationId, stationRevision: stationRevision, seed: seed,
@@ -45,6 +51,7 @@ class MusicTakeRecord {
     title: title ?? this.title, bpm: bpm, caption: caption,
     durationMs: durationMs ?? this.durationMs, canonicalId: canonicalId,
     favoriteId: clearFavoriteId ? null : (favoriteId ?? this.favoriteId),
+    cachedTrackId: clearCachedTrackId ? null : (cachedTrackId ?? this.cachedTrackId),
     createdAtMs: createdAtMs,
   );
 }
@@ -108,6 +115,7 @@ class MusicTakeRegistry {
     required int durationMs,
     String? canonicalId,
     String? favoriteId,
+    String? cachedTrackId,
     required int createdAtMs,
   }) {
     final existing = _takes[takeId];
@@ -116,6 +124,7 @@ class MusicTakeRegistry {
         title: title.isNotEmpty ? title : existing.title,
         durationMs: durationMs > 0 ? durationMs : existing.durationMs,
         favoriteId: favoriteId ?? existing.favoriteId,
+        cachedTrackId: cachedTrackId ?? existing.cachedTrackId,
       );
     }
     final cleanLyricId = (lyricId?.trim().isNotEmpty == true) ? lyricId!.trim() : null;
@@ -144,6 +153,7 @@ class MusicTakeRegistry {
           ? canonicalId
           : computeCanonicalTrackId(presetId: stationId, seed: seed, lyricId: cleanLyricId),
       favoriteId: (favoriteId != null && favoriteId.isNotEmpty) ? favoriteId : null,
+      cachedTrackId: (cachedTrackId != null && cachedTrackId.isNotEmpty) ? cachedTrackId : null,
       createdAtMs: createdAtMs,
     );
     _takes[takeId] = record;
@@ -163,8 +173,12 @@ class MusicTakeRegistry {
     final cur = _takes[currentTakeId];
     if (cur == null || cur.lyricId == null) return null;
     final group = takesForLyric(cur.lyricId!, revision: cur.lyricRevision);
-    final target = group.indexWhere((t) => t.takeId == currentTakeId) + delta;
-    return (target >= 0 && target < group.length) ? group[target] : null;
+    final idx = group.indexWhere((t) => t.takeId == currentTakeId);
+    if (idx < 0) return null;
+    for (var i = idx + delta; i >= 0 && i < group.length; i += delta) {
+      if (group[i].isPlayable) return group[i];
+    }
+    return null;
   }
 
   MusicTakeRecord? previousTake(String currentTakeId) => _neighborTake(currentTakeId, -1);
@@ -214,6 +228,13 @@ class MusicTakeRegistry {
   }
 
   void hydrateFromCatalog(List<MusicFavorite> favorites, List<MusicCachedTrack> recentTracks) {
+    final cachedIds = <String>{for (final t in recentTracks) if (t.id.isNotEmpty) t.id};
+    for (final entry in _takes.entries.toList()) {
+      final cid = entry.value.cachedTrackId;
+      if (cid != null && !cachedIds.contains(cid)) {
+        _takes[entry.key] = entry.value.copyWith(clearCachedTrackId: true);
+      }
+    }
     for (final fav in favorites) {
       final match = _takes[fav.id] ??
           takeByFavoriteId(fav.id) ??
@@ -244,6 +265,7 @@ class MusicTakeRegistry {
           segmentId: t.id.isNotEmpty ? t.id : match.segmentId,
           title: t.title.isNotEmpty ? t.title : match.title,
           durationMs: t.durationMs > 0 ? t.durationMs : match.durationMs,
+          cachedTrackId: t.id.isNotEmpty ? t.id : match.cachedTrackId,
         );
         continue;
       }
@@ -251,7 +273,7 @@ class MusicTakeRegistry {
         takeId: t.id, segmentId: t.id, stationId: t.presetId, stationRevision: 1,
         seed: t.seed, lyricId: t.lyricId, lyricRevision: t.lyricRevision ?? (t.lyricId != null ? 1 : null),
         title: t.title, bpm: t.bpm ?? 90, caption: t.caption, durationMs: t.durationMs,
-        canonicalId: t.canonicalId, createdAtMs: t.createdAtMs,
+        canonicalId: t.canonicalId, cachedTrackId: t.id, createdAtMs: t.createdAtMs,
       );
     }
   }

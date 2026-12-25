@@ -70,8 +70,8 @@ void main() {
     reg.markFavoriteDeleted('fav_x');
     expect(reg.favoriteStatusFor('s4'), TakeFavoriteStatus.notFavorited);
     final reg2 = MusicTakeRegistry(maxTakes: 4);
-    final a = reg2.recordTake(takeId: 'a1', stationId: 'lofi_piano', stationRevision: 1, seed: 1, lyricId: 'lyr_a', lyricRevision: 2, title: 'A', bpm: 84, caption: 'c', durationMs: 1000, createdAtMs: 1);
-    final b = reg2.recordTake(takeId: 'a2', stationId: 'lofi_piano', stationRevision: 1, seed: 2, lyricId: 'lyr_a', lyricRevision: 2, title: 'A', bpm: 84, caption: 'c', durationMs: 1000, createdAtMs: 2);
+    final a = reg2.recordTake(takeId: 'a1', stationId: 'lofi_piano', stationRevision: 1, seed: 1, lyricId: 'lyr_a', lyricRevision: 2, title: 'A', bpm: 84, caption: 'c', durationMs: 1000, cachedTrackId: 'a1', createdAtMs: 1);
+    final b = reg2.recordTake(takeId: 'a2', stationId: 'lofi_piano', stationRevision: 1, seed: 2, lyricId: 'lyr_a', lyricRevision: 2, title: 'A', bpm: 84, caption: 'c', durationMs: 1000, cachedTrackId: 'a2', createdAtMs: 2);
     expect(reg2.previousTake(b.takeId)?.takeId, a.takeId);
     expect(reg2.nextTake(a.takeId)?.takeId, b.takeId);
   });
@@ -133,9 +133,10 @@ void main() {
     expect(ctrl.activeTake?.takeId, seg1);
     expect(ctrl.activeTake?.takeIndex, 1);
 
-    // P1-4: Non-favorited cached take skips stale recentTracks gate; fails fast when native lacks it.
+    // F08: Unplayable take (no favoriteId / cachedTrackId) fails fast without invoking native play.
+    final playedBefore = fake.musicPlayedCachedTracks.length;
     expect(await ctrl.selectTake(seg2), isFalse);
-    expect(fake.musicPlayedCachedTracks.last.id, seg2);
+    expect(fake.musicPlayedCachedTracks.length, playedBefore);
 
     // Station switch preserves pin; P1-2: deleting pinned lyric wipes customLyrics & resets mode.
     await ctrl.selectStation('city_pop');

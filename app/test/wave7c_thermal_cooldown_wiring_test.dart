@@ -448,8 +448,8 @@ void main() {
         await ctrl.selectStation('rainy_jazz', startImmediately: false);
         await ctrl.selectStation('lofi_piano', startImmediately: false);
         expect(ctrl.previousStationId, 'rainy_jazz');
-        expect(ctrl.stationReadiness('rainy_jazz'), StationReadiness.ready);
-        expect(ctrl.stationReadiness('morning_folk'), StationReadiness.ready);
+        expect(ctrl.stationReadiness('rainy_jazz'), StationReadiness.cold);
+        expect(ctrl.stationReadiness('morning_folk'), StationReadiness.cold);
 
         await tester.pumpWidget(_wrapWorkspace(ctrl));
         bridge.emitMusicEvent(

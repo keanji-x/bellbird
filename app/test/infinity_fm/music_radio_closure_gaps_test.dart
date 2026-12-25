@@ -347,6 +347,12 @@ void main() {
       final take2 = fake.startCalls.last.segmentId;
       await ctrl.skipNext();
       final take3 = fake.startCalls.last.segmentId;
+      fake.musicSessionHistory = MusicSessionHistory(tracks: [
+        _cachedTrack(id: take1, seed: 1, isVocal: true, lyricId: draft.id),
+        _cachedTrack(id: take2, seed: 2, isVocal: true, lyricId: draft.id),
+        _cachedTrack(id: take3, seed: 3, isVocal: true, lyricId: draft.id),
+      ]);
+      await ctrl.loadSessionHistory();
 
       fake.failingCachedIds.add(take2);
       await ctrl.selectTake(take1);
