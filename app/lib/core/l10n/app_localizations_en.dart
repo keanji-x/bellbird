@@ -1246,6 +1246,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioStatusPlayingFavorite => 'Playing saved WAV clip';
 
   @override
+  String get radioStatusLockedPlaying => 'Playing pinned song';
+
+  @override
+  String get radioStatusLockedCompleted => 'This take finished';
+
+  @override
   String get radioStatusSavedClip => 'Saved to local WAV';
 
   @override

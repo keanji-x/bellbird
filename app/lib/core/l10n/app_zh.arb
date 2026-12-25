@@ -378,6 +378,8 @@
   "radioStatusPaused": "已暂停 · 点击继续",
   "radioStatusPlayingPreparing": "∞ 无极续写中 · 正在准备下一段…",
   "radioStatusPlayingFavorite": "正在播放本地收藏片段",
+  "radioStatusLockedPlaying": "单曲演唱中",
+  "radioStatusLockedCompleted": "这一版已完成",
   "radioStatusSavedClip": "已收藏至本地 WAV",
   "radioStatusSaveFailed": "暂无可收藏的音频缓冲",
   "radioStatusError": "生成异常 · 点击播放重试",

@@ -378,6 +378,8 @@
   "radioStatusPaused": "หยุดชั่วคราว · แตะเพื่อเล่นต่อ",
   "radioStatusPlayingPreparing": "∞ โหมดต่อเนื่อง · กำลังเตรียมช่วงถัดไป…",
   "radioStatusPlayingFavorite": "กำลังเล่นคลิป WAV ที่บันทึกไว้",
+  "radioStatusLockedPlaying": "กำลังเล่นเพลงที่ปักหมุด",
+  "radioStatusLockedCompleted": "เวอร์ชันนี้เสร็จสิ้นแล้ว",
   "radioStatusSavedClip": "บันทึกเป็นไฟล์ WAV ในเครื่องแล้ว",
   "radioStatusSaveFailed": "ยังไม่มีเสียงในบัฟเฟอร์ให้บันทึก",
   "radioStatusError": "หยุดการสร้างชั่วคราว · แตะเล่นเพื่อลองใหม่",

@@ -309,13 +309,11 @@ void main() {
         );
 
         final startsBefore = bridge.musicStartCalls.length;
-        final stopsBefore = bridge.musicStopCount;
         await tester.tap(
           find.byKey(const Key('music_thermal_switch_cached_btn')),
         );
         await tester.pumpAndSettle();
 
-        expect(bridge.musicStopCount, greaterThan(stopsBefore));
         expect(bridge.musicStartCalls.length, startsBefore);
         expect(ctrl.playbackMode, MusicPlaybackMode.radio);
         expect(ctrl.pinnedLyricId, isNull);
@@ -325,9 +323,9 @@ void main() {
     );
 
     testWidgets(
-      '4. continuousRadioActive + broken favorite invokes stop, attempts broken favorite, falls back to next healthy cached station (or stays waiting) with 0 musicStart calls',
+      '4. single-shot Fail-Fast on broken favorite: attempts first candidate only, 0 musicStart calls, never auto-retries second station',
       (tester) async {
-        // Part A: single broken cached station -> stop called, fav_broken attempted, stays waiting, 0 NPU.
+        // Part A: single broken cached station -> fav_broken attempted, 0 NPU, Fail-Fast error state.
         final brokenBridge = _DelayedStopAndPerIdFavBridge(
           engineStatus: musicReadyStatus,
         )
@@ -343,7 +341,6 @@ void main() {
         await ctrlA.togglePlayPause();
         expect(ctrlA.continuousRadioActive, isTrue);
         final startsBeforeA = brokenBridge.musicStartCalls.length;
-        final stopsBeforeA = brokenBridge.musicStopCount;
         brokenBridge.emitMusicEvent(
           MusicPlaybackEvent(
             state: MusicPlaybackState.idle,
@@ -366,15 +363,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(brokenBridge.musicStopCount, greaterThan(stopsBeforeA));
-        expect(brokenBridge.musicPlayedFavoriteIds, contains('fav_broken'));
+        expect(brokenBridge.musicPlayedFavoriteIds, ['fav_broken']);
         expect(ctrlA.station.id, 'rainy_jazz');
-        expect(ctrlA.state, MusicPlaybackState.idle);
-        expect(ctrlA.waitingForLatePrebuffer, isTrue);
-        expect(ctrlA.waitingThermalRecovery, isTrue);
+        expect(ctrlA.state, MusicPlaybackState.error);
+        expect(ctrlA.errorMessage, 'FILE_MISSING');
         expect(brokenBridge.musicStartCalls.length, startsBeforeA);
 
-        // Part B: first cached station broken, second healthy -> falls through automatically with 0 NPU!
+        // Part B: first cached station broken, second healthy -> PR #305 is single-shot Fail-Fast (no multi-station loop).
         final fallbackBridge = _DelayedStopAndPerIdFavBridge(
           engineStatus: musicReadyStatus,
         )
@@ -403,10 +398,14 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(fallbackBridge.musicPlayedFavoriteIds, contains('fav_broken_1'));
-        expect(fallbackBridge.musicPlayedFavoriteIds, contains('fav_healthy_2'));
-        expect(ctrlB.station.id, 'morning_folk');
-        expect(ctrlB.isPlaying, isTrue);
+        expect(fallbackBridge.musicPlayedFavoriteIds, ['fav_broken_1']);
+        expect(
+          fallbackBridge.musicPlayedFavoriteIds,
+          isNot(contains('fav_healthy_2')),
+        );
+        expect(ctrlB.station.id, 'rainy_jazz');
+        expect(ctrlB.state, MusicPlaybackState.error);
+        expect(ctrlB.errorMessage, 'FILE_MISSING');
         expect(fallbackBridge.musicStartCalls.length, startsBeforeB);
       },
     );
@@ -520,13 +519,14 @@ void main() {
     );
 
     testWidgets(
-      '6. concurrent playFavorite taking over while delayed musicStop awaits aborts stale cooldown switch with strictly 0 musicStart calls',
+      '6. concurrent playFavorite taking over while cooldown playFavorite awaits aborts stale failure without overwriting new playback (0 musicStart)',
       (tester) async {
-        final stopGate = Completer<void>();
+        final playFavGate = Completer<({bool ok, String code})>();
         final bridge = _DelayedStopAndPerIdFavBridge(
           engineStatus: musicReadyStatus,
         )
-          ..stopGate = stopGate
+          ..gatedFavoriteId = 'fav_target_jazz'
+          ..playFavoriteGate = playFavGate
           ..musicFavorites = [
             _favoriteTrack(id: 'fav_target_jazz', presetId: 'rainy_jazz'),
             _favoriteTrack(
@@ -562,34 +562,29 @@ void main() {
         );
 
         final startsBefore = bridge.musicStartCalls.length;
-        final stopsBefore = bridge.musicStopCount;
 
-        // Tap switch CTA -> enters await controller.stop(), blocked on stopGate.
+        // Tap switch CTA -> suspends inside musicPlayFavorite('fav_target_jazz').
         await tester.tap(
           find.byKey(const Key('music_thermal_switch_cached_btn')),
         );
         await tester.pump();
-        expect(bridge.musicStopCount, stopsBefore + 1);
-        expect(stopGate.isCompleted, isFalse);
+        expect(bridge.musicPlayedFavoriteIds, ['fav_target_jazz']);
+        expect(playFavGate.isCompleted, isFalse);
 
-        // While stopGate is pending, a concurrent playFavorite takes over and begins playing!
+        // Concurrent playFavorite takes over and bumps opGen while cooldown play is in flight.
         final played = await ctrl.playFavorite('fav_concurrent_takeover');
         expect(played, isTrue);
         expect(ctrl.isPlaying, isTrue);
         expect(ctrl.playingFavoriteId, 'fav_concurrent_takeover');
 
-        // Now complete delayed musicStop -> stale cooldown callback MUST abort cleanly:
-        // zero selectStation hijack, zero musicStart calls, concurrent favorite keeps playing!
-        stopGate.complete();
+        // Release stale first playFavorite with FILE_MISSING -> must NOT overwrite new track/state.
+        playFavGate.complete((ok: false, code: 'FILE_MISSING'));
         await tester.pumpAndSettle();
-
         expect(bridge.musicStartCalls.length, startsBefore);
         expect(ctrl.isPlaying, isTrue);
+        expect(ctrl.state, MusicPlaybackState.playing);
+        expect(ctrl.errorMessage, isNull);
         expect(ctrl.playingFavoriteId, 'fav_concurrent_takeover');
-        expect(
-          bridge.musicPlayedFavoriteIds,
-          isNot(contains('fav_target_jazz')),
-        );
       },
     );
 

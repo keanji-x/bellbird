@@ -6,7 +6,6 @@ import '../../../core/capabilities/model_capabilities.dart';
 import '../../../core/capabilities/terminal_workspace.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
-import 'endless_radio_scheduler.dart';
 import 'infinity_fm_canvas.dart';
 import 'music_radio_controller.dart';
 import 'music_radio_models.dart';
@@ -31,10 +30,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     this.onSwitchToCachedStation,
     this.controlsEnabled = true,
   }) : viewState = InfinityFmViewState.fromController(controller);
-
-  static final Expando<int> _cooldownSwitchEpoch = Expando<int>(
-    'infinity_fm_cooldown_switch_epoch',
-  );
 
   final MusicRadioController controller;
   final InfinityFmViewState viewState;
@@ -114,16 +109,11 @@ class InfinityFmWorkspace extends TerminalWorkspace {
               ));
     final resolvedThermalBlocked =
         thermalCooldownBlocked ?? viewState.pausedWaitingCooldown;
-    final cachedTargetIds =
-        resolvedThermalBlocked && onSwitchToCachedStation == null
-        ? _resolveEligibleCachedStationIds(controller)
-        : const <String>[];
     final resolvedOnSwitchToCached =
         onSwitchToCachedStation ??
-        (cachedTargetIds.isNotEmpty
-            ? () => unawaited(
-                _switchToCachedStationForCooldown(controller, cachedTargetIds),
-              )
+        (resolvedThermalBlocked &&
+                controller.thermalCooldownFallbackStationIds.isNotEmpty
+            ? () => unawaited(controller.switchToCachedStationForCooldown())
             : null);
     return InfinityFmCanvas(
       palette: palette,
@@ -151,118 +141,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
           ? resolvedOnSwitchToCached
           : null,
     );
-  }
-
-  static List<String> _resolveEligibleCachedStationIds(
-    MusicRadioController controller,
-  ) {
-    final currentId = controller.station.id;
-    final stationsById = <String, FmStation>{
-      for (final st in controller.stations) st.id: st,
-    };
-    final catalog = EndlessRadioScheduler.buildUnifiedCatalog(
-      favorites: controller.favorites.map(
-        (f) => f.toCatalogTrack(
-          fallbackIsVocal:
-              stationsById[f.presetId]?.defaultLyrics.trim().isNotEmpty ??
-              false,
-        ),
-      ),
-      history: controller.recentTracks.map((c) => c.toCatalogTrack()),
-    );
-    if (catalog.isEmpty) return const <String>[];
-
-    bool isStationEligible(FmStation st) {
-      if (st.id == currentId) return false;
-      return EndlessRadioScheduler.hasEligibleLocalForThermal(
-        catalog: catalog,
-        presetId: st.id,
-        wantVocal: st.defaultLyrics.trim().isNotEmpty,
-        recentCanonicalIds: const <String>[],
-        thermalLevel: controller.thermalLevel,
-      );
-    }
-
-    final result = <String>[];
-    final prevId = controller.previousStationId?.trim() ?? '';
-    final prevStation = prevId.isEmpty ? null : stationsById[prevId];
-    if (prevStation != null && isStationEligible(prevStation)) {
-      result.add(prevStation.id);
-    }
-    for (final st in controller.stations) {
-      if (st.id != prevId && isStationEligible(st)) {
-        result.add(st.id);
-      }
-    }
-    return result;
-  }
-
-  static bool _isCooldownSwitchStillIdle(
-    MusicRadioController controller,
-    int epoch,
-  ) {
-    return controller.active &&
-        _cooldownSwitchEpoch[controller] == epoch &&
-        controller.state == MusicPlaybackState.idle &&
-        !controller.continuousRadioActive &&
-        !controller.waitingForLatePrebuffer;
-  }
-
-  static Future<void> _switchToCachedStationForCooldown(
-    MusicRadioController controller,
-    List<String> candidateStationIds,
-  ) async {
-    if (!controller.active || candidateStationIds.isEmpty) return;
-    final epoch = (_cooldownSwitchEpoch[controller] ?? 0) + 1;
-    _cooldownSwitchEpoch[controller] = epoch;
-
-    if (controller.isGenerating ||
-        controller.state == MusicPlaybackState.error ||
-        controller.continuousRadioActive ||
-        controller.waitingForLatePrebuffer) {
-      await controller.stop();
-    }
-    if (!_isCooldownSwitchStillIdle(controller, epoch)) return;
-
-    if (controller.playbackMode == MusicPlaybackMode.lockedOneShot) {
-      await controller.unlockLyricToRadio(startImmediately: false);
-      if (!_isCooldownSwitchStillIdle(controller, epoch)) return;
-    }
-
-    for (var i = 0; i < candidateStationIds.length; i++) {
-      final targetStationId = candidateStationIds[i];
-      if (!_isCooldownSwitchStillIdle(controller, epoch) ||
-          controller.playbackMode != MusicPlaybackMode.radio) {
-        return;
-      }
-      await controller.selectStation(targetStationId, startImmediately: false);
-      if (!_isCooldownSwitchStillIdle(controller, epoch) ||
-          controller.playbackMode != MusicPlaybackMode.radio ||
-          controller.station.id != targetStationId) {
-        return;
-      }
-      await controller.togglePlayPause();
-      if (!controller.active || _cooldownSwitchEpoch[controller] != epoch) {
-        return;
-      }
-      if (controller.isPlaying ||
-          controller.isPaused ||
-          controller.isGenerating) {
-        return;
-      }
-      final didFailOrParkForCooldown =
-          controller.station.id == targetStationId &&
-          (controller.state == MusicPlaybackState.error ||
-              controller.waitingForLatePrebuffer ||
-              controller.waitingThermalRecovery ||
-              controller.pendingStartAfterCooldown);
-      if (!didFailOrParkForCooldown) {
-        return;
-      }
-      if (i + 1 < candidateStationIds.length) {
-        await controller.stop();
-      }
-    }
   }
 
   static double? _resolveStationFrequency(

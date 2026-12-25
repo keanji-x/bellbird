@@ -669,7 +669,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         !_vs.saveFailedBanner &&
         !_showPrebufferStepper &&
         _vs.state == MusicPlaybackState.idle &&
-        hasResume) {
+        hasResume &&
+        !(_vs.isLockedOneShot && _vs.lockedTrackCompleted)) {
       return Column(
         key: const Key('music_resume_hint'),
         mainAxisSize: MainAxisSize.min,
@@ -778,6 +779,18 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             liveRegion: true,
           );
         }
+        if (_vs.isLockedOneShot) {
+          return _SignalTriadSpec(
+            states: const [
+              TriadLedState.done,
+              TriadLedState.done,
+              TriadLedState.done,
+            ],
+            label: s.radioStatusLockedPlaying,
+            labelKey: const Key('music_status_text'),
+            liveRegion: true,
+          );
+        }
         final isRadioPlaying =
             _vs.playingFavoriteId == null && _vs.playingCachedId == null;
         if (isRadioPlaying &&
@@ -869,6 +882,20 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         );
       case MusicPlaybackState.error:
       case MusicPlaybackState.idle:
+        if (_vs.state == MusicPlaybackState.idle &&
+            _vs.isLockedOneShot &&
+            _vs.lockedTrackCompleted) {
+          return _SignalTriadSpec(
+            states: const [
+              TriadLedState.done,
+              TriadLedState.done,
+              TriadLedState.done,
+            ],
+            label: s.radioStatusLockedCompleted,
+            labelKey: const Key('music_status_text'),
+            liveRegion: true,
+          );
+        }
         return _SignalTriadSpec(
           states: const [
             TriadLedState.idle,

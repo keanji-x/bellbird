@@ -525,6 +525,8 @@
   "radioStatusPaused": "Paused · tap to resume",
   "radioStatusPlayingPreparing": "∞ Endless mode · Preparing next…",
   "radioStatusPlayingFavorite": "Playing saved WAV clip",
+  "radioStatusLockedPlaying": "Playing pinned song",
+  "radioStatusLockedCompleted": "This take finished",
   "radioStatusSavedClip": "Saved to local WAV",
   "radioStatusSaveFailed": "No audio buffered to save yet",
   "radioStatusError": "Generation paused · tap play to retry",
