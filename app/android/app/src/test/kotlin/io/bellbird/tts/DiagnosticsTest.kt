@@ -1,5 +1,9 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.channels.DiagnosticsChannelHandler
+import io.bellbird.tts.channels.ExportKind
+import io.bellbird.tts.channels.PendingExport
+import io.bellbird.tts.channels.encodeExportReportUtf8
 import io.bellbird.tts.diagnostics.Backend
 import io.bellbird.tts.diagnostics.Breadcrumb
 import io.bellbird.tts.diagnostics.CrashKind
@@ -675,5 +679,35 @@ class DiagnosticsTest {
         assertFalse(EngineBridge.supportsBatch4Safe())
         assertNull(EngineBridge.observationSafe(0L))
         assertEquals("[]", EngineBridge.listBuiltinStylePresetsJson())
+    }
+
+    @Test fun exportReportValidationEnforcesTypeNonEmptyAndUtf8Limit() {
+        val max = DiagnosticsChannelHandler.MAX_EXPORT_REPORT_BYTES
+        assertNull(encodeExportReportUtf8(null))
+        assertNull(encodeExportReportUtf8(42))
+        assertNull(encodeExportReportUtf8(""))
+        assertNull(encodeExportReportUtf8("a".repeat(max + 1)))
+        assertNull(encodeExportReportUtf8("中".repeat(max / 3 + 1)))
+        assertArrayEquals("ok\n报告".toByteArray(Charsets.UTF_8), encodeExportReportUtf8("ok\n报告"))
+        assertEquals(max, encodeExportReportUtf8("a".repeat(max))!!.size)
+        assertEquals(max / 3 * 3, encodeExportReportUtf8("中".repeat(max / 3))!!.size)
+    }
+
+    @Test fun pendingExportSeparatesRequestCodeAndKindWithoutBlockingGate() {
+        assertEquals(4104, DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT)
+        assertNotEquals(DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK, DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT)
+        val noOp = object : io.flutter.plugin.common.MethodChannel.Result {
+            override fun success(result: Any?) = Unit
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) = Unit
+            override fun notImplemented() = Unit
+        }
+        val ref = java.util.concurrent.atomic.AtomicReference<PendingExport?>(null)
+        val txt = PendingExport(PendingReply(noOp, null), DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT, ExportKind.DIAGNOSTICS_REPORT, byteArrayOf(1, 2))
+        val wav = PendingExport(PendingReply(noOp, null), DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK, ExportKind.SELF_CHECK_WAV)
+        assertTrue(ref.compareAndSet(null, txt))
+        assertFalse(ref.compareAndSet(null, wav))
+        assertSame(txt, ref.get())
+        assertEquals(ExportKind.DIAGNOSTICS_REPORT, ref.get()!!.kind)
+        assertArrayEquals(byteArrayOf(1, 2), ref.get()!!.reportBytes)
     }
 }

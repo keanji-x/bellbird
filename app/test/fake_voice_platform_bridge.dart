@@ -193,6 +193,9 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   Future<bool?> exportSelfCheck(String runId) async => true;
 
   @override
+  Future<bool?> exportDiagnosticsReport(String report) async => true;
+
+  @override
   Future<void> discardSelfCheck(String runId) async {}
 
   @override

@@ -650,6 +650,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get selfCheckSaveFailed => '无法保存自检 WAV';
 
   @override
+  String get exportReport => '导出报告 .txt';
+
+  @override
+  String get reportSaved => '已保存诊断报告';
+
+  @override
+  String get reportSaveFailed => '无法保存诊断报告';
+
+  @override
   String get copyReport => '复制报告';
 
   @override

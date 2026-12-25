@@ -679,6 +679,15 @@ class AppLocalizationsTh extends AppLocalizations {
   String get selfCheckSaveFailed => 'ไม่สามารถบันทึกไฟล์ WAV ทดสอบได้';
 
   @override
+  String get exportReport => 'บันทึกรายงาน .txt';
+
+  @override
+  String get reportSaved => 'บันทึกรายงานแล้ว';
+
+  @override
+  String get reportSaveFailed => 'ไม่สามารถบันทึกรายงานได้';
+
+  @override
   String get copyReport => 'คัดลอกรายงาน';
 
   @override

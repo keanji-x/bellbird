@@ -198,6 +198,22 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
     _notify(saved ? s.selfCheckSaved : s.selfCheckSaveFailed);
   }
 
+  Future<void> _saveReport(String report) async {
+    if (_running || _saving) return;
+    setState(() => _saving = true);
+    bool? saved;
+    try {
+      saved = await widget.bridge.exportDiagnosticsReport(report);
+    } on Exception {
+      saved = false;
+    }
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (saved == null) return;
+    final s = AppStrings.of(context);
+    _notify(saved ? s.reportSaved : s.reportSaveFailed);
+  }
+
   Future<void> _copy(String report) async {
     try {
       await Clipboard.setData(ClipboardData(text: report));
@@ -344,6 +360,19 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
                                 showChevron: true,
                                 onTap: _saving ? null : _save,
                               ),
+                            BraunEtchedRow(
+                              palette: pal,
+                              leading: Icon(
+                                Icons.description_outlined,
+                                size: 17,
+                                color: pal.iconMuted,
+                              ),
+                              title: s.exportReport,
+                              showChevron: true,
+                              onTap: (_running || _saving)
+                                  ? null
+                                  : () => _saveReport(report),
+                            ),
                             const SizedBox(height: 12),
                             Text(
                               s.diagnosticsPrivacy,

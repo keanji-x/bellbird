@@ -102,6 +102,27 @@ internal fun safeGetEngineStatus(context: Context): Map<String, Any?> = try {
     )
 }
 
+internal enum class ExportKind {
+    SELF_CHECK_WAV,
+    DIAGNOSTICS_REPORT,
+}
+
+internal class PendingExport(
+    val pending: PendingReply,
+    val requestCode: Int,
+    val kind: ExportKind,
+    val reportBytes: ByteArray? = null,
+)
+
+internal fun encodeExportReportUtf8(
+    raw: Any?,
+    maxBytes: Int = DiagnosticsChannelHandler.MAX_EXPORT_REPORT_BYTES,
+): ByteArray? {
+    if (raw !is String || raw.isEmpty() || raw.length > maxBytes) return null
+    val bytes = raw.toByteArray(Charsets.UTF_8)
+    return if (bytes.size <= maxBytes) bytes else null
+}
+
 internal class DiagnosticsChannelHandler(
     private val activity: Activity,
     private val appContext: Context,
@@ -110,11 +131,13 @@ internal class DiagnosticsChannelHandler(
 ) : TtsMethodHandler {
     companion object {
         internal const val REQ_SAVE_SELF_CHECK = 4103
+        internal const val REQ_SAVE_DIAGNOSTICS_REPORT = 4104
+        internal const val MAX_EXPORT_REPORT_BYTES = 128 * 1024
         private val selfCheckGate = SelfCheckGate()
     }
 
     private val pendingReplies = ConcurrentHashMap.newKeySet<PendingReply>()
-    private val pendingExportRef = AtomicReference<PendingReply?>(null)
+    private val pendingExportRef = AtomicReference<PendingExport?>(null)
     private var selfCheckId = 0L
     private var selfCheckClip: PublicSelfCheck? = null
 
@@ -158,6 +181,7 @@ internal class DiagnosticsChannelHandler(
                 }
             }
             "exportSelfCheck" -> exportSelfCheck(call.arguments, result)
+            "exportDiagnosticsReport" -> exportDiagnosticsReport(call.arguments, result)
             "discardSelfCheck" -> {
                 if (call.arguments == selfCheckId.toString()) selfCheckClip = null
                 result.success(null)
@@ -251,33 +275,39 @@ internal class DiagnosticsChannelHandler(
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode != REQ_SAVE_SELF_CHECK) return false
-        val pending = pendingExportRef.getAndSet(null) ?: return true
+        if (requestCode != REQ_SAVE_SELF_CHECK && requestCode != REQ_SAVE_DIAGNOSTICS_REPORT) return false
+        val export = pendingExportRef.get() ?: return true
+        if (export.requestCode != requestCode || !pendingExportRef.compareAndSet(export, null)) return true
+        val isWav = export.kind == ExportKind.SELF_CHECK_WAV
         val uri = data?.data
-        val clip = selfCheckClip
-        if (resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content" || clip == null) {
-            selfCheckGate.endExport()
-            completeReply(pending, if (resultCode == Activity.RESULT_CANCELED) null else false, synchronous = true)
+        val clip = if (isWav) selfCheckClip else null
+        val reportBytes = if (isWav) null else export.reportBytes
+        val payloadReady = if (isWav) clip != null else reportBytes != null
+        if (resultCode != Activity.RESULT_OK || uri == null || uri.scheme != "content" || !payloadReady) {
+            if (isWav) selfCheckGate.endExport()
+            completeReply(export.pending, if (resultCode == Activity.RESULT_CANCELED) null else false, synchronous = true)
             return true
         }
         executor.submitOrCancel(
             isDestroyed = activityDestroyed::get,
             onRejected = {
-                selfCheckGate.endExport()
-                completeReply(pending, false, synchronous = true)
+                if (isWav) selfCheckGate.endExport()
+                completeReply(export.pending, false, synchronous = true)
             },
         ) {
             var saved = false
             try {
                 saved = runCatching {
-                    checkNotNull(activity.contentResolver.openOutputStream(uri, "wt")).use(clip::writeTo)
+                    checkNotNull(activity.contentResolver.openOutputStream(uri, "wt")).use { out ->
+                        if (isWav) clip!!.writeTo(out) else out.write(reportBytes!!)
+                    }
                 }.isSuccess
             } finally {
                 val finalSaved = saved
                 activity.runOnUiThread {
-                    selfCheckGate.endExport()
+                    if (isWav) selfCheckGate.endExport()
                     completeReply(
-                        pending,
+                        export.pending,
                         if (activityDestroyed.get()) null else finalSaved,
                         synchronous = true,
                     )
@@ -289,9 +319,9 @@ internal class DiagnosticsChannelHandler(
 
     override fun onDestroy() {
         selfCheckClip = null
-        pendingExportRef.getAndSet(null)?.let { pending ->
-            selfCheckGate.endExport()
-            completeReply(pending, null, synchronous = true)
+        pendingExportRef.getAndSet(null)?.let { export ->
+            if (export.kind == ExportKind.SELF_CHECK_WAV) selfCheckGate.endExport()
+            completeReply(export.pending, null, synchronous = true)
         }
         for (pending in pendingReplies.toList()) {
             completeReply(pending, pending.cancelPayload, synchronous = true)
@@ -476,14 +506,15 @@ internal class DiagnosticsChannelHandler(
         }
     }
 
-    private fun exportSelfCheck(id: Any?, result: MethodChannel.Result) {
-        if (id != selfCheckId.toString() || selfCheckClip == null || !selfCheckGate.beginExport(selfCheckId)) {
-            return result.success(false)
-        }
-        val pending = registerReply(result, cancelPayload = null)
-        if (!pendingExportRef.compareAndSet(null, pending)) {
-            selfCheckGate.endExport()
-            completeReply(pending, false, synchronous = true)
+    private fun launchCreateDocument(
+        export: PendingExport,
+        mimeType: String,
+        title: String,
+        onAbort: () -> Unit,
+    ) {
+        if (!pendingExportRef.compareAndSet(null, export)) {
+            onAbort()
+            completeReply(export.pending, false, synchronous = true)
             return
         }
         try {
@@ -491,17 +522,36 @@ internal class DiagnosticsChannelHandler(
             activity.startActivityForResult(
                 Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
-                    type = "audio/wav"
-                    putExtra(Intent.EXTRA_TITLE, "Bellbird-Self-Check.wav")
+                    type = mimeType
+                    putExtra(Intent.EXTRA_TITLE, title)
                 },
-                REQ_SAVE_SELF_CHECK,
+                export.requestCode,
             )
         } catch (_: Exception) {
-            if (pendingExportRef.compareAndSet(pending, null)) {
-                selfCheckGate.endExport()
-                completeReply(pending, false, synchronous = true)
+            if (pendingExportRef.compareAndSet(export, null)) {
+                onAbort()
+                completeReply(export.pending, false, synchronous = true)
             }
         }
+    }
+
+    private fun exportSelfCheck(id: Any?, result: MethodChannel.Result) {
+        if (id != selfCheckId.toString() || selfCheckClip == null || !selfCheckGate.beginExport(selfCheckId)) {
+            return result.success(false)
+        }
+        val export = PendingExport(registerReply(result, null), REQ_SAVE_SELF_CHECK, ExportKind.SELF_CHECK_WAV)
+        launchCreateDocument(export, "audio/wav", "Bellbird-Self-Check.wav", selfCheckGate::endExport)
+    }
+
+    private fun exportDiagnosticsReport(raw: Any?, result: MethodChannel.Result) {
+        val bytes = encodeExportReportUtf8(raw) ?: return result.success(false)
+        val export = PendingExport(
+            registerReply(result, null),
+            REQ_SAVE_DIAGNOSTICS_REPORT,
+            ExportKind.DIAGNOSTICS_REPORT,
+            bytes,
+        )
+        launchCreateDocument(export, "text/plain", "Bellbird-Diagnostics.txt") {}
     }
 
     private fun canOpen(intent: Intent): Boolean {

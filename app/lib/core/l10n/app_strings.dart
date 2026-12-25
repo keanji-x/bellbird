@@ -511,6 +511,9 @@ class AppStrings {
   String get exportSelfCheck => _l10n.exportSelfCheck;
   String get selfCheckSaved => _l10n.selfCheckSaved;
   String get selfCheckSaveFailed => _l10n.selfCheckSaveFailed;
+  String get exportReport => _l10n.exportReport;
+  String get reportSaved => _l10n.reportSaved;
+  String get reportSaveFailed => _l10n.reportSaveFailed;
   String get copyReport => _l10n.copyReport;
   String get openIssue => _l10n.openIssue;
   String get reportCopied => _l10n.reportCopied;

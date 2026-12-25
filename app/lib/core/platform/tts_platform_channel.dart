@@ -380,6 +380,9 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
   Future<bool?> exportSelfCheck(String runId) =>
       _diagnostics.exportSelfCheck(runId);
   @override
+  Future<bool?> exportDiagnosticsReport(String report) =>
+      _diagnostics.exportDiagnosticsReport(report);
+  @override
   Future<void> discardSelfCheck(String runId) =>
       _diagnostics.discardSelfCheck(runId);
   @override

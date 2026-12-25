@@ -680,6 +680,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get selfCheckSaveFailed => 'Could not save test WAV';
 
   @override
+  String get exportReport => 'Save report .txt';
+
+  @override
+  String get reportSaved => 'Report saved';
+
+  @override
+  String get reportSaveFailed => 'Could not save report';
+
+  @override
   String get copyReport => 'Copy report';
 
   @override
