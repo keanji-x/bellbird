@@ -168,7 +168,8 @@ impl VoxCpm15Pipeline {
                 };
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
-                let level = || ThermalLevel::from(status.load(Ordering::Acquire));
+                let level = || thermal::effective_thermal_level(&status);
+                let mut governor = thermal::ThermalGovernor::new();
 
                 let ar_threads =
                     thermal::select_ar_threads_for_batch(&profile, level(), 4);
@@ -186,14 +187,13 @@ impl VoxCpm15Pipeline {
                 let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
 
                 let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
-                let headroom_hot =
-                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+                let lock_decision = governor.sample(&status);
                 let lock_perf_hint = select_stream_perf_hint(
                     true,
                     htp_perf_hint,
                     speech_rate,
-                    level(),
-                    headroom_hot,
+                    lock_decision.level,
+                    lock_decision.hot_eco,
                     rate_adapt,
                 );
                 let mut active_prompt_snap = initial_prompt;
@@ -291,14 +291,13 @@ impl VoxCpm15Pipeline {
                     None => None,
                 };
 
-                let cur_hot =
-                    voice_hal::adpf::query_thermal_headroom(10).is_some_and(|h| h.is_hot());
+                let decision = governor.sample(&status);
                 let perf_hint = select_stream_perf_hint(
                     true,
                     htp_perf_hint,
                     speech_rate,
-                    level(),
-                    cur_hot,
+                    decision.level,
+                    decision.hot_eco,
                     rate_adapt,
                 );
                 let cfg = VoxCpmGenerateConfig {

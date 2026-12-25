@@ -1,6 +1,6 @@
 //! Scoped AudioVAE vocoder and post-processing consumer worker for streaming VoxCPM synthesis.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
@@ -47,6 +47,7 @@ pub(super) struct VocoderWorkerCtx<'a, 'b> {
     pub(super) anchor_key: &'a str,
     pub(super) emitted_any_pcm: Arc<AtomicBool>,
     pub(super) total_pcm_samples: Arc<AtomicUsize>,
+    pub(super) native_pcm_samples: Arc<AtomicU64>,
 }
 
 const DEAD_SILENCE_PEAK_THRESHOLD: f32 = 1e-6;
@@ -254,7 +255,7 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
     let mut emitted_first = false;
     let mut batch_buf: Vec<f32> = Vec::new();
     let mut silence_watchdog = SilenceWatchdog::default();
-    let level = || ThermalLevel::from(ctx.status.load(Ordering::Acquire));
+    let level = || thermal::effective_thermal_level(ctx.status);
 
     while let Ok(msg) = ctx.patch_rx.recv() {
         if ctx.cancel.is_cancelled() || ctx.failed.load(Ordering::Acquire) {
@@ -317,6 +318,8 @@ pub(super) fn run_vocoder_worker(ctx: VocoderWorkerCtx<'_, '_>) -> Result<(), Vo
                     &pcm_native,
                     ctx.htp_offloaded,
                 )?;
+                ctx.native_pcm_samples
+                    .fetch_add(pcm_native.len() as u64, Ordering::AcqRel);
                 boundary.push_native(
                     &pcm_native,
                     0.0,

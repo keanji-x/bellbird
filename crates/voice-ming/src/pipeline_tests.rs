@@ -1133,3 +1133,30 @@ fn ming_activate_npu_rechecks_bundle_capabilities() {
     assert!(check_ming_bundle_caps(&dir, &sm8550).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ming_thermal_governor_hysteresis_and_native_rtf() {
+    use std::time::{Duration, Instant};
+    use voice_hal::adpf::ThermalHeadroom;
+    use voice_runtime::thermal::{compute_rtf, native_audio_ms, thermal_max_threads, ThermalGovernor};
+
+    let t0 = Instant::now();
+    let mut gov = ThermalGovernor::new();
+    // 0.80 early warning shifts Ming to Eco without cutting thread cap via hot_eco.
+    let warn = gov.update(ThermalLevel::Light, Some(ThermalHeadroom { value: 0.80 }), t0);
+    assert!(warn.prefer_eco && !warn.hot_eco);
+    assert_eq!(thermal_max_threads(warn.level, warn.hot_eco), 8);
+
+    // Moderate latches hot_eco -> caps Ming to 2 threads through 10s cooldown.
+    let hot = gov.update(ThermalLevel::Moderate, None, t0 + Duration::from_secs(1));
+    assert!(hot.hot_eco && hot.prefer_eco);
+    assert_eq!(thermal_max_threads(hot.level, hot.hot_eco), 2);
+    let hold = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(10));
+    assert!(hold.hot_eco && hold.prefer_eco);
+    assert_eq!(thermal_max_threads(hold.level, hold.hot_eco), 2);
+    let done = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(11));
+    assert!(!done.hot_eco && !done.prefer_eco);
+
+    assert_eq!(native_audio_ms(88_200, 44_100), 2000.0);
+    assert_eq!(compute_rtf(500.0, native_audio_ms(88_200, 44_100)), 0.25);
+}

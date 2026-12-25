@@ -1534,6 +1534,56 @@ fn select_stream_and_prefill_perf_hints_honor_rate_thermal_and_toggles() {
 }
 
 #[test]
+fn thermal_governor_hysteresis_gates_vox_rate_adapt_and_native_rtf() {
+    use std::time::{Duration, Instant};
+    use super::stream_driver::{select_prefill_perf_hint, select_stream_perf_hint};
+    use voice_contract::ThermalLevel;
+    use voice_runtime::accel::PerfHint;
+    use voice_runtime::thermal::{compute_rtf, native_audio_ms, ThermalGovernor};
+
+    let t0 = Instant::now();
+    let mut gov = ThermalGovernor::new();
+    let cold = gov.update(ThermalLevel::None, None, t0);
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, cold.level, cold.hot_eco, true),
+        PerfHint::Sustained
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, cold.level, cold.hot_eco, true),
+        Some(PerfHint::Sustained)
+    );
+
+    let hot = gov.update(ThermalLevel::Moderate, None, t0 + Duration::from_secs(1));
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, hot.level, hot.hot_eco, true),
+        PerfHint::Eco
+    );
+    // Still latched during 10s cooldown even when OS reports None.
+    let cooling = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(6));
+    assert!(cooling.hot_eco);
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, cooling.level, cooling.hot_eco, true),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        select_prefill_perf_hint(true, PerfHint::Balanced, cooling.level, cooling.hot_eco, true),
+        None
+    );
+
+    let recovered = gov.update(ThermalLevel::None, None, t0 + Duration::from_secs(11));
+    assert!(!recovered.hot_eco);
+    assert_eq!(
+        select_stream_perf_hint(true, PerfHint::Balanced, 1.5, recovered.level, recovered.hot_eco, true),
+        PerfHint::Sustained
+    );
+
+    // Native-rate duration matches Ming's convention independent of playback speed scaling.
+    let native_ms = native_audio_ms(44_100, 44_100);
+    assert_eq!(native_ms, 1000.0);
+    assert_eq!(compute_rtf(400.0, native_ms), 0.4);
+}
+
+#[test]
 fn pcm_health_and_silence_watchdog_catch_nan_and_dead_htp_silence() {
     use super::vocoder_worker::{check_pcm_chunk_health, SilenceWatchdog};
 

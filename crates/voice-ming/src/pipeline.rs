@@ -19,11 +19,11 @@ use std::{
     time::Instant,
 };
 use voice_contract::{SynthesisRequest, ThermalLevel, VoiceInfo};
-use voice_hal::{adpf::query_thermal_headroom, ClusterRole, ClusterThreadPool, DeviceProfile};
+use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_nn::{PoolCpuBackend, SplitMix64};
 use voice_runtime::{
     stream::{StreamItem, StreamSender, WorkerPermit, STREAM_CHANNEL_CAPACITY},
-    thermal::thermal_max_threads,
+    thermal::{compute_rtf, native_audio_ms, thermal_max_threads, ThermalGovernor},
     *,
 };
 
@@ -598,6 +598,7 @@ impl VoicePipeline for MingPipeline {
                     let lm = weights.borrow_dependent();
                     let mut state_lease = ScratchLease::acquire(&resident);
                     let mut rng = SplitMix64::new(lm.default_seed());
+                    let mut governor = ThermalGovernor::new();
                     for (piece_idx, piece) in
                         split_with_ranges_budget(req.text.trim(), READING_BUDGET)
                             .into_iter()
@@ -615,17 +616,15 @@ impl VoicePipeline for MingPipeline {
                             pool.update_affinity_mask(&live_mask);
                         }
                         let _ = pool.pin_caller_slot();
-                        let live_thermal =
-                            ThermalLevel::from(thermal_state.load(Ordering::Acquire));
-                        let effective_thermal = if piece_idx == 0 {
-                            thermal.max(live_thermal)
+                        let min_floor = if piece_idx == 0 {
+                            thermal
                         } else {
-                            live_thermal
+                            ThermalLevel::None
                         };
-                        let headroom = query_thermal_headroom(10);
-                        let hot = headroom.is_some_and(|h| h.is_hot());
-                        let eco = effective_thermal >= ThermalLevel::Moderate
-                            || headroom.is_some_and(|h| h.should_prefer_eco());
+                        let decision = governor.sample_with_floor(&thermal_state, min_floor);
+                        let effective_thermal = decision.level;
+                        let hot = decision.hot_eco;
+                        let eco = decision.prefer_eco;
                         pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
                         let thread_cap = thermal_max_threads(effective_thermal, hot)
                             .min(MING_LM_MAX_THREADS)
@@ -726,12 +725,8 @@ impl VoicePipeline for MingPipeline {
                 };
                 let result = run();
                 let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-                let audio_ms = (total_stats.sample_count as f64) * 1000.0 / 44_100.0;
-                let rtf = if audio_ms > 0.0 {
-                    wall_ms / audio_ms
-                } else {
-                    0.0
-                };
+                let audio_ms = native_audio_ms(total_stats.sample_count, 44_100);
+                let rtf = compute_rtf(wall_ms, audio_ms);
                 let ttfa_ms = trace_worker.update(|s| {
                     s.total = Some(wall_ms);
                     s.prefill = total_stats.prefill_ms;
