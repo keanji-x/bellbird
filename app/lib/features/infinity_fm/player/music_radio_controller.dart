@@ -1042,7 +1042,8 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (_playbackMode == MusicPlaybackMode.lockedOneShot) {
-      if (!await _refreshTakeCacheIfNeeded()) return;
+      final gen = _opGen;
+      if (!await _refreshTakeCacheIfNeeded() || _disposed || !_active || _opGen != gen) return;
       final prev = _takeRegistry.previousTake(activeTake?.takeId ?? _snap.segmentId);
       if (prev != null) {
         await selectTake(prev.takeId);
@@ -1233,11 +1234,12 @@ class MusicRadioController extends ChangeNotifier {
     final nextStation = _studioController.stationById(stationId);
     final isLocked = _playbackMode == MusicPlaybackMode.lockedOneShot;
     final pinned = isLocked ? pinnedLyric : null;
+    final keepInst = !isLocked && _explicitInstrumentalMode && nextStation.id == _tune.presetId;
     await applyTune(
       MusicTuneConfig(
         presetId: nextStation.id,
         stationSnapshot: nextStation,
-        customLyrics: pinned?.rawLyrics,
+        customLyrics: pinned?.rawLyrics ?? (keepInst ? '' : null),
         activeLyricId: pinned?.id,
         durationSecs: _tune.durationSecs,
         rollingContinuation: isLocked ? false : _tune.rollingContinuation,
@@ -1435,12 +1437,13 @@ class MusicRadioController extends ChangeNotifier {
     }
     final gen = _opGen;
     await loadSessionHistory(expectedGen: gen);
-    return !_disposed && gen == _opGen && _playbackMode == MusicPlaybackMode.lockedOneShot;
+    return !_disposed && _active && gen == _opGen && _playbackMode == MusicPlaybackMode.lockedOneShot;
   }
 
   Future<void> _advanceOrRerollLockedTake() async {
     if (_disposed || !_active || _playbackMode != MusicPlaybackMode.lockedOneShot) return;
-    if (!await _refreshTakeCacheIfNeeded()) return;
+    final gen = _opGen;
+    if (!await _refreshTakeCacheIfNeeded() || _disposed || !_active || _opGen != gen) return;
     var cursor = activeTake?.takeId ?? _snap.segmentId;
     while (true) {
       final next = _takeRegistry.nextTake(cursor);
@@ -2368,6 +2371,9 @@ class MusicRadioController extends ChangeNotifier {
           _snap.state == MusicPlaybackState.error) {
         _resetToIdleSnapshot(clearError: true);
         unawaited(bridge.musicStop());
+      } else {
+        _activeTakeId = null;
+        _snap.resetIdleTuneMetrics();
       }
       _setPendingStartAfterCooldown(gen, seedOverride: seedOverride);
       _recomputeReadiness();

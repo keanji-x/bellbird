@@ -270,4 +270,47 @@ void main() {
     await retFut;
     expect(c2.previousStationId, 'rainy_jazz');
   });
+
+  test('R3 regressions: stop during cache refresh, critical deferral clears idle lyrics, same-station keeps instrumental', () async {
+    final gate = Completer<MusicSessionHistory>();
+    final b = _HistGateBridge();
+    final c = MusicRadioController(bridge: b);
+    addTearDown(c.dispose);
+    await c.activate();
+    final a = (await c.saveLyricDraft(title: 'A', rawLyrics: '[verse]\nSong A'))!;
+    final d = (await c.saveLyricDraft(title: 'B', rawLyrics: '[verse]\nSong B'))!;
+    await c.lockLyric(a.id);
+    final startsBefore = b.musicStartCalls.length;
+    b.historyGate = gate;
+    final skipFut = c.skipNext();
+    await c.stop();
+    gate.complete(const MusicSessionHistory(tracks: []));
+    await skipFut;
+    expect(b.musicStartCalls.length, startsBefore);
+
+    await c.lockLyric(a.id);
+    final segA = b.musicStartCalls.last.segmentId;
+    b.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: segA, durationMs: 20000, eventSeq: 2));
+    await pumpEventQueue();
+    b.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.idle, segmentId: segA, thermalLevel: 'critical', eventSeq: 3));
+    await pumpEventQueue();
+    await c.singLyricImmediately(d.id, tune: c.tune.copyWith(bpm: 112));
+    expect([c.activeTake, c.activeTrackLyrics], [isNull, isNull]);
+
+    final st = (await c.saveCustomStation(frequencyMhz: 99.1, name: 'Def', caption: 'folk', bpm: 90, paletteIndex: 0, defaultLyrics: '[verse]\nDefault hum', select: true))!;
+    await c.switchToInstrumentalRadio(startImmediately: false);
+    await c.selectStation(st.id, startImmediately: false);
+    expect([c.explicitInstrumentalMode, c.tune.effectiveLyrics], [true, '']);
+  });
+}
+
+class _HistGateBridge extends FakeVoicePlatformBridge {
+  _HistGateBridge() : super(voices: const []);
+  Completer<MusicSessionHistory>? historyGate;
+  @override
+  Future<MusicSessionHistory> musicGetSessionHistory() {
+    final g = historyGate;
+    historyGate = null;
+    return g?.future ?? super.musicGetSessionHistory();
+  }
 }
