@@ -945,6 +945,7 @@ mod tests {
 
     #[test]
     fn compiled_subgraph_run_guarded_checks_nan_sentinel_error_poison_and_cancel() {
+        let _capture_lock = crate::diagnostics::test_capture_lock();
         let target = AccelTarget::from_tag("qnn:v79").unwrap();
         let params = AccelRunParams::new(1, PerfHint::Balanced.to_abi());
         let cancel = CancelToken::new();

@@ -282,9 +282,12 @@ fn is_valid_target(raw: &str) -> bool {
         && !rhs.is_empty()
         && raw.len() < MAX_VAL_BYTES
         && !is_hex_mac_like(raw)
+        && !rhs.starts_with('.')
+        && !rhs.ends_with('.')
         && !rhs.contains("..")
+        && !has_blocked_file_ext(rhs)
         && lhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
-        && rhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'))
+        && rhs.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-'))
 }
 
 #[inline]
@@ -732,10 +735,15 @@ mod tests {
         assert!(lines[4].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[5].ends_with("model=ming reason=non_finite kind=non_finite fault=5"));
         assert!(lines[6].ends_with("model=ming reason=unknown kind=non_finite fault=5"));
+        assert!(validate_kv_line("ev=accel_err target=litert:npu.v2"));
         for bad in [
             "ev=accel_err sg=aabb.ccdd.eeff",
             "ev=accel_err sg=clip.wav.bak",
             "ev=accel_err target=qnn:aa-bb-cc-dd-ee-ff",
+            "ev=accel_err target=litert:npu.so",
+            "ev=accel_err target=litert:.v2",
+            "ev=accel_err target=litert:v2.",
+            "ev=accel_err target=litert:a..b",
             "ev=pcm_anomaly reason=x-aa-bb-cc-dd-ee-ff",
         ] {
             assert!(!validate_kv_line(bad), "expected reject for {bad:?}");

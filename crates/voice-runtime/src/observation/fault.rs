@@ -133,22 +133,43 @@ impl Fault {
         }
     }
 
-    /// Classify an `open_with_perf` error after stripping the untrusted `subgraph_id`
-    /// from the `voice_accel_open_v3(<id>)` prefix so it cannot spoof kind, `rc`, or `vendor`.
+    /// Classify an `open_with_perf` error strictly from its trusted framing so echoed
+    /// `subgraph_id` text, paths, or pre-plugin HAL validation failures cannot spoof fields.
     pub fn from_open_error_message(subgraph_id: &str, msg: &str) -> Self {
-        let stripped;
-        let text = if !subgraph_id.is_empty() {
-            let prefix = format!("voice_accel_open_v3({subgraph_id})");
-            if let Some(rest) = msg.strip_prefix(&prefix) {
-                stripped = format!("voice_accel_open_v3(){rest}");
-                stripped.as_str()
+        let failed_prefix = format!("voice_accel_open_v3({subgraph_id}) failed (rc=");
+        if let Some(after_rc) = msg.strip_prefix(&failed_prefix) {
+            let (rc_str, raw_detail) = after_rc.split_once("): ").unwrap_or((after_rc, ""));
+            let rc_abs = rc_str
+                .strip_prefix('-')
+                .and_then(|s| parse_bounded_digits(s, 3, 999))
+                .unwrap_or(0) as u16;
+            let scrubbed = if subgraph_id.is_empty() {
+                raw_detail.to_string()
             } else {
-                msg
-            }
-        } else {
-            msg
-        };
-        Self::from_error_message(None, text)
+                raw_detail.replace(subgraph_id, "")
+            };
+            let detail = scrubbed
+                .split_whitespace()
+                .filter(|t| !t.contains('/') && !t.contains('\\'))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let vendor_code = parse_vendor_error_code(&detail);
+            let kind = if detail.contains("SSR detected")
+                || detail.contains("NPU crashed")
+                || vendor_code == 1007
+            {
+                FaultKind::NpuSsr
+            } else if detail.contains("non-finite") || detail.contains("Non-finite") {
+                FaultKind::NonFinite
+            } else {
+                FaultKind::OpenFailed
+            };
+            return Self { kind, op: None, rc_abs, vendor_code };
+        }
+        if msg == format!("voice_accel_open_v3({subgraph_id}) returned OK with NULL handle") {
+            return Self { kind: FaultKind::OpenFailed, op: None, rc_abs: 0, vendor_code: 0 };
+        }
+        Self { kind: FaultKind::PluginInvalid, op: None, rc_abs: 0, vendor_code: 0 }
     }
 
     pub fn from_tts_error(op: Option<Op>, err: &voice_contract::TtsError) -> Self {
