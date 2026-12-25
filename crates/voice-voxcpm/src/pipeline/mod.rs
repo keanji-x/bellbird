@@ -31,7 +31,9 @@ use anchor::{
     canonical_anchor_text, synthesize_and_normalize_cold_anchor, ColdAnchorEnv, ColdAnchorOutput,
     ColdAnchorPolicy, ColdAnchorRequest, CANONICAL_BUILTIN_ANCHOR_SEED,
 };
-use custom_voices::{compile_anchor_wav_to_v2_patches, AnchorEncodeCtx};
+use custom_voices::{
+    compile_anchor_wav_to_v2_patches, should_denoise_anchor_origin, AnchorEncodeCtx,
+};
 #[cfg(test)]
 pub(crate) use pause_policy::effective_pause_scale_rate;
 #[cfg(test)]
@@ -475,6 +477,7 @@ impl VoxCpm15Pipeline {
                             &anchor.content_digest(),
                             eng.dims.patch_size,
                             eng.dims.feat_dim,
+                            should_denoise_anchor_origin(anchor.meta.origin),
                             &winning_prompt.prompt_patches,
                         );
                         persisted = true;

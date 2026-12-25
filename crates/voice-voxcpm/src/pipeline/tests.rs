@@ -984,7 +984,15 @@ fn load_builtin_anchors_populates_shared_cache_without_polluting_custom_voices()
         pcm_i16: pcm_48k.clone(),
     };
     save_builtin_anchor_wav_atomic(&dir, &builtin_anchor).expect("persist built-in WAV");
-    save_vcache(&cache_dir, &model_fp, &builtin_anchor.content_digest(), 4, 64, &patches);
+    save_vcache(
+        &cache_dir,
+        &model_fp,
+        &builtin_anchor.content_digest(),
+        4,
+        64,
+        super::custom_voices::should_denoise_anchor_origin(builtin_anchor.meta.origin),
+        &patches,
+    );
 
     let custom_id = "custom_test_voice_01";
     let custom_anchor = VoiceAnchor {
