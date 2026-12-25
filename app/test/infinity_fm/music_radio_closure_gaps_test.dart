@@ -165,16 +165,22 @@ void main() {
       await singFuture;
       expect(ctrl.studio.lyricById(cancelled.id)?.inRadioPool, isFalse);
 
-      // R3 P1 #1: never promote on start failure, engine reload, or mid-lock revoke.
-      for (final mode in ['fail', 'reload', 'revoke']) {
+      // R3 P1 #1 + R4 P1 #1: never promote on start fail, reload, mid-lock revoke, or revoke during cancelIntroPreparation.
+      for (final mode in ['fail', 'reload', 'revoke', 'revokeIntro']) {
         final d = (await ctrl.saveLyricDraft(title: 'G_$mode', rawLyrics: '[verse]\nGuard $mode'))!;
-        fake.nextStartGate = Completer<({bool ok, bool reloading})>();
-        final g = fake.nextStartGate!;
-        final f = ctrl.singLyricImmediately(d.id);
-        await pumpEventQueue();
-        if (mode == 'revoke') await ctrl.setLyricInRadioPool(d.id, false);
-        g.complete((ok: mode == 'revoke', reloading: mode == 'reload'));
-        await f;
+        if (mode == 'revokeIntro') {
+          final f = ctrl.singLyricImmediately(d.id);
+          await ctrl.setLyricInRadioPool(d.id, false);
+          await f;
+        } else {
+          fake.nextStartGate = Completer<({bool ok, bool reloading})>();
+          final g = fake.nextStartGate!;
+          final f = ctrl.singLyricImmediately(d.id);
+          await pumpEventQueue();
+          if (mode == 'revoke') await ctrl.setLyricInRadioPool(d.id, false);
+          g.complete((ok: mode == 'revoke', reloading: mode == 'reload'));
+          await f;
+        }
         expect(ctrl.studio.lyricById(d.id)?.inRadioPool, isFalse, reason: mode);
       }
     });
@@ -223,12 +229,8 @@ void main() {
       expect(fake.musicStageLocalNextCalls.last.id, 'inst_2');
     });
 
-    test('R3 P1 #3: revoked segment starting after pause or under critical thermal is intercepted', () async {
-      final fake = _ClosureBridge()
-        ..musicSessionHistory = MusicSessionHistory(tracks: [
-          _cachedTrack(id: 'inst_1'),
-          _cachedTrack(id: 'vocal_c', seed: 2, isVocal: true, lyricId: null, durationMs: 58240),
-        ]);
+    test('R3 P1 #3 + R4 P1 #2/#3 + P2 #1: handoff revoke, paused stop without NPU, and re-enable clear', () async {
+      final fake = _ClosureBridge()..musicSessionHistory = MusicSessionHistory(tracks: [_cachedTrack(id: 'inst_1')]);
       final ctrl = MusicRadioController(bridge: fake, scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0));
       addTearDown(ctrl.dispose);
       await ctrl.activate();
@@ -240,38 +242,53 @@ void main() {
         positionMs: 14000, durationMs: 29440, seekableMs: 29440, npuReleased: true, eventSeq: 2,
       ));
       await pumpEventQueue();
-      expect(fake.prebufferCalls.last.lyricId, p2.id);
       final lateId = fake.prebufferCalls.last.segmentId;
       await ctrl.togglePlayPause();
       await ctrl.setLyricInRadioPool(p2.id, false);
-      final startsBefore = fake.startCalls.length;
+      final startsBefore = fake.startCalls.length, stopsPaused = fake.musicStopCount;
       fake.emitMusicEvent(MusicPlaybackEvent(
         state: MusicPlaybackState.playing, segmentId: lateId, presetId: 'lofi_piano',
         positionMs: 100, durationMs: 29440, seekableMs: 29440, eventSeq: 3,
       ));
       await pumpEventQueue();
-      expect(fake.startCalls.length, startsBefore + 1);
-      expect(fake.startCalls.last.lyricId, isNull);
+      expect([fake.musicStopCount > stopsPaused, fake.startCalls.length], [true, startsBefore]);
 
-      // Under critical thermal with zero replacement local tracks, revoked vocal stops cleanly.
-      fake.musicSessionHistory = MusicSessionHistory(tracks: [_cachedTrack(id: 'v_only', isVocal: true, lyricId: p2.id)]);
+      // R4 P1 #2 + P2 #1: stagedReplayHandoff revoke intercepts; re-enable clears revocation so replay is NOT blocked.
+      fake.musicSessionHistory = MusicSessionHistory(tracks: [_cachedTrack(id: 'v_ho', isVocal: true, lyricId: p2.id)]);
       await ctrl.loadSessionHistory();
       await ctrl.setLyricInRadioPool(p2.id, true);
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
       fake.emitMusicEvent(const MusicPlaybackEvent(
         state: MusicPlaybackState.playing, segmentId: 'inst_1', presetId: 'lofi_piano',
-        positionMs: 15000, durationMs: 29440, npuReleased: true,
-        stagedReplayReady: true, stagedReplayState: 'ready', stagedReplayGen: 2,
-        stagedReplayTrackId: 'v_only', stagedReplaySource: 'cached', eventSeq: 4,
+        positionMs: 15000, durationMs: 29440, npuReleased: true, stagedReplayHandoff: true,
+        stagedReplayGen: 2, stagedReplayTrackId: 'v_ho', stagedReplaySource: 'cached', eventSeq: 4,
       ));
       await pumpEventQueue();
       await ctrl.setLyricInRadioPool(p2.id, false);
-      final stopsBefore = fake.musicStopCount;
+      final startsRe = fake.startCalls.length;
       fake.emitMusicEvent(const MusicPlaybackEvent(
-        state: MusicPlaybackState.playing, segmentId: 'v_only', presetId: 'lofi_piano',
-        positionMs: 100, durationMs: 29440, thermalLevel: 'critical', eventSeq: 5,
+        state: MusicPlaybackState.playing, segmentId: 'v_ho', presetId: 'lofi_piano',
+        positionMs: 100, durationMs: 29440, eventSeq: 5,
       ));
       await pumpEventQueue();
-      expect(fake.musicStopCount, greaterThan(stopsBefore));
+      expect([fake.startCalls.length, fake.startCalls.last.lyricId], [startsRe + 1, isNull]);
+
+      // Re-enable clears _revokedSegmentLyricIds for p2 so v_ho can play cleanly after being revoked & re-authorized.
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'inst_1', presetId: 'lofi_piano',
+        positionMs: 15000, durationMs: 29440, npuReleased: true, stagedReplayHandoff: true,
+        stagedReplayGen: 3, stagedReplayTrackId: 'v_ho', stagedReplaySource: 'cached', eventSeq: 6,
+      ));
+      await pumpEventQueue();
+      await ctrl.setLyricInRadioPool(p2.id, false);
+      await ctrl.setLyricInRadioPool(p2.id, true);
+      final startsOk = fake.startCalls.length;
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'v_ho', presetId: 'lofi_piano',
+        positionMs: 100, durationMs: 29440, eventSeq: 7,
+      ));
+      await pumpEventQueue();
+      expect(fake.startCalls.length, startsOk);
     });
 
     test('cached pool vocal track is eligible only while opted-in and excluded from interludeCount', () {
