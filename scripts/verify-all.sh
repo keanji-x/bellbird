@@ -100,9 +100,8 @@ cargo check -p voice-service --no-default-features --features ace
 cargo check --manifest-path tools/detect-app/native/Cargo.toml
 
 echo ""
-echo "=== [7/9] Rust workspace & voice-probe tests ==="
+echo "=== [7/9] Rust workspace tests ==="
 cargo test --workspace
-cargo test -p voice-probe
 cargo test -p voice-service --no-default-features --features kleidiai-backend
 
 echo ""
