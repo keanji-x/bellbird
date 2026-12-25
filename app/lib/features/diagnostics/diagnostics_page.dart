@@ -193,6 +193,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
     }
     if (!mounted) return;
     setState(() => _saving = false);
+    _scheduleFallbackIfNeeded();
     if (saved == null) return;
     final s = AppStrings.of(context);
     _notify(saved ? s.selfCheckSaved : s.selfCheckSaveFailed);
@@ -209,6 +210,7 @@ class _DiagnosticsPageState extends State<DiagnosticsPage>
     }
     if (!mounted) return;
     setState(() => _saving = false);
+    _scheduleFallbackIfNeeded();
     if (saved == null) return;
     final s = AppStrings.of(context);
     _notify(saved ? s.reportSaved : s.reportSaveFailed);

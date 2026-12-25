@@ -1,9 +1,11 @@
 package io.bellbird.tts
 
 import io.bellbird.tts.channels.DiagnosticsChannelHandler
-import io.bellbird.tts.channels.ExportKind
+import io.bellbird.tts.channels.ExportCoordinator
+import io.bellbird.tts.channels.ExportPhase
 import io.bellbird.tts.channels.PendingExport
 import io.bellbird.tts.channels.encodeExportReportUtf8
+import io.bellbird.tts.diagnostics.SelfCheckGate
 import io.bellbird.tts.diagnostics.Backend
 import io.bellbird.tts.diagnostics.Breadcrumb
 import io.bellbird.tts.diagnostics.CrashKind
@@ -693,21 +695,60 @@ class DiagnosticsTest {
         assertEquals(max / 3 * 3, encodeExportReportUtf8("中".repeat(max / 3))!!.size)
     }
 
-    @Test fun pendingExportSeparatesRequestCodeAndKindWithoutBlockingGate() {
+    @Test fun exportCoordinatorEnforcesMutexAndSingleReleaseAcrossPickerWriteAndDestroy() {
         assertEquals(4104, DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT)
         assertNotEquals(DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK, DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT)
-        val noOp = object : io.flutter.plugin.common.MethodChannel.Result {
-            override fun success(result: Any?) = Unit
+        val wavReq = DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK
+        val txtReq = DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT
+        val replies = mutableListOf<Any?>()
+        val result = object : io.flutter.plugin.common.MethodChannel.Result {
+            override fun success(r: Any?) { replies.add(r) }
             override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) = Unit
             override fun notImplemented() = Unit
         }
-        val ref = java.util.concurrent.atomic.AtomicReference<PendingExport?>(null)
-        val txt = PendingExport(PendingReply(noOp, null), DiagnosticsChannelHandler.REQ_SAVE_DIAGNOSTICS_REPORT, ExportKind.DIAGNOSTICS_REPORT, byteArrayOf(1, 2))
-        val wav = PendingExport(PendingReply(noOp, null), DiagnosticsChannelHandler.REQ_SAVE_SELF_CHECK, ExportKind.SELF_CHECK_WAV)
-        assertTrue(ref.compareAndSet(null, txt))
-        assertFalse(ref.compareAndSet(null, wav))
-        assertSame(txt, ref.get())
-        assertEquals(ExportKind.DIAGNOSTICS_REPORT, ref.get()!!.kind)
-        assertArrayEquals(byteArrayOf(1, 2), ref.get()!!.reportBytes)
+        val coord = ExportCoordinator<PendingExport>()
+        val gate = SelfCheckGate()
+
+        // 1. WAV writing blocks TXT; duplicate/late callbacks are ignored; finishing reopens.
+        val id1 = gate.begin()!!
+        gate.complete(true)
+        assertTrue(gate.beginExport(id1))
+        val wavPending = PendingExport(PendingReply(result, null))
+        assertNotNull(coord.tryBegin(wavReq, true, wavPending))
+        assertNull(coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(1))))
+        val wavWriting = coord.transitionToWriting(wavReq)!!
+        assertEquals(ExportPhase.WRITING, wavWriting.phase)
+        assertNull(coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(2))))
+        assertNull(coord.releaseAwaitingPicker(wavReq))
+        assertNull(coord.transitionToWriting(wavReq))
+        // onDestroy during WRITING must not release slot or gate early.
+        assertNull(coord.clearIfAwaitingPicker())
+        assertTrue(wavWriting.payload.pending.complete(null))
+        assertNull(gate.begin()) // gate still held by worker
+        assertTrue(coord.finishWriting(wavWriting))
+        assertFalse(coord.finishWriting(wavWriting))
+        gate.endExport()
+        assertFalse(wavWriting.payload.pending.complete(true)) // reply delivered once (null)
+        assertEquals(listOf<Any?>(null), replies)
+
+        // 2. TXT writing blocks both WAV and TXT until finished.
+        val txtWriting = coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(3, 4)))
+            ?.let { coord.transitionToWriting(txtReq) }!!
+        assertNull(coord.tryBegin(wavReq, true, PendingExport(PendingReply(result, null))))
+        assertNull(coord.tryBegin(txtReq, false, PendingExport(PendingReply(result, null), byteArrayOf(5))))
+        assertNull(coord.clearIfAwaitingPicker())
+        assertArrayEquals(byteArrayOf(3, 4), txtWriting.payload.reportBytes)
+        assertTrue(coord.finishWriting(txtWriting))
+        assertNull(coord.current())
+
+        // 3. onDestroy during AWAITING_PICKER clears slot and releases SelfCheckGate exactly once.
+        assertTrue(gate.beginExport(id1))
+        val awaiting = coord.tryBegin(wavReq, true, PendingExport(PendingReply(result, null)))!!
+        val cleared = coord.clearIfAwaitingPicker()
+        assertSame(awaiting, cleared)
+        assertTrue(cleared!!.isSelfCheckWav)
+        gate.endExport()
+        assertNull(coord.releaseAwaitingPicker(wavReq))
+        assertNotNull(gate.begin()) // gate is now free
     }
 }
