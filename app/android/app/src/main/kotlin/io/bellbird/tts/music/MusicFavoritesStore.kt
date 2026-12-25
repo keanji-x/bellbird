@@ -227,13 +227,13 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         }.sortedByDescending { it.createdAtMs }
     }
 
-    fun deleteFavorite(id: String): Boolean {
-        if (!isSafeId(id)) return false
+    fun deleteFavorite(id: String): Boolean = synchronized(storeLock) {
+        if (!isSafeId(id)) return@synchronized false
         val wav = safeChild(id, "wav")
         val json = safeChild(id, "json")
         val deletedWav = if (wav.exists()) wav.delete() else false
         val deletedJson = if (json.exists()) json.delete() else false
-        return deletedWav || deletedJson
+        deletedWav || deletedJson
     }
 
     fun favoriteFile(id: String): File? {
@@ -259,18 +259,18 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         id: String,
         event: String,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean {
+    ): Boolean = synchronized(storeLock) {
         if (!isSafeId(id) || !rootDir.exists() || !rootDir.isDirectory || isSymlink(rootDir)) {
-            return false
+            return@synchronized false
         }
-        val meta = listFavorites().firstOrNull { it.id == id } ?: return false
+        val meta = listFavorites().firstOrNull { it.id == id } ?: return@synchronized false
         val nextStats = meta.stats.applyEvent(event, nowMs)
-        if (nextStats == meta.stats) return false
+        if (nextStats == meta.stats) return@synchronized false
         val updated = meta.copy(stats = nextStats)
         val jsonFile = safeChild(id, "json")
         val jsonTmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
-        if (isSymlink(jsonTmp)) return false
-        return runCatching {
+        if (isSymlink(jsonTmp)) return@synchronized false
+        runCatching {
             jsonTmp.writeText(updated.toJson(), Charsets.UTF_8)
             check(jsonTmp.renameTo(jsonFile)) { "failed to commit favorite feedback" }
             true

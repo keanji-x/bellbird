@@ -458,43 +458,71 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
 
-      // P1 #2 + R2 P1 #2: sync thermalBlocked removes ghost take, restores queued lyric, defers cleanly, and retries with seedOverride.
-      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 2));
+      // P1 #2 + R2 P1 #2 + R3 P2 #2: fresh normal-thermal controller truly hits native thermalBlocked: true.
+      final f2 = _ClosureBridge(), c2 = MusicRadioController(bridge: f2);
+      addTearDown(c2.dispose);
+      await c2.activate();
+      final queued = (await c2.saveLyricDraft(title: 'Queued', rawLyrics: '[verse]\nKeep me queued'))!;
+      c2.enqueueLyricNext(queued.id);
+      f2.musicStartResult = (ok: false, reloading: false, thermalBlocked: true);
+      await c2.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true, seedOverride: 4242);
       await pumpEventQueue();
-      final queued = (await ctrl.saveLyricDraft(title: 'Queued', rawLyrics: '[verse]\nKeep me queued'))!;
-      ctrl.enqueueLyricNext(queued.id);
-      await ctrl.unlockLyricToRadio(startImmediately: false);
-      fake.musicStartResult = (ok: false, reloading: false, thermalBlocked: true);
-      await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true, seedOverride: 7777);
-      await pumpEventQueue();
-      final callsBeforeRecovery = fake.startCalls.length;
-      expect(ctrl.state, MusicPlaybackState.idle);
-      expect(ctrl.errorMessage, isNull);
-      expect(ctrl.pendingStartAfterCooldown, isTrue);
-      expect(ctrl.allowAutoPrebuffer, isFalse);
-      expect(ctrl.queuedNextLyricId, queued.id);
-      expect(ctrl.takesForLyric(queued.id), isEmpty);
+      expect(f2.startCalls.length, 1);
+      expect([c2.state, c2.errorMessage, c2.pendingStartAfterCooldown, c2.allowAutoPrebuffer, c2.queuedNextLyricId],
+          [MusicPlaybackState.idle, isNull, isTrue, isFalse, queued.id]);
+      expect(c2.takesForLyric(queued.id), isEmpty);
 
-      // P2 #2 + R2 P2 #2: cooldown recovery must actually fire a NEW startSegment call with seedOverride 7777.
-      fake.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
-      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 3));
+      // Cooldown recovery must fire a SECOND startSegment call preserving seedOverride 4242.
+      f2.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
+      f2.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 1));
       await pumpEventQueue();
-      expect(fake.startCalls.length, callsBeforeRecovery + 1);
-      expect(fake.startCalls.last.seed, 7777);
+      expect(f2.startCalls.length, 2);
+      expect(f2.startCalls.last.seed, 4242);
+
+      // R3 P1 #1: error + stop() while auto-promotion is awaiting still rolls back inRadioPool to false.
+      final stopRace = (await c2.saveLyricDraft(title: 'StopRace', rawLyrics: '[verse]\nRollback after stop'))!;
+      final gStop = Completer<bool>();
+      f2.saveStudioGates.add(gStop);
+      final stopSingFut = c2.singLyricImmediately(stopRace.id);
+      await pumpEventQueue();
+      expect(f2.saveStudioGates, isEmpty); // proves auto-promotion persistence actually entered await
+      final stopSeg = f2.startCalls.last.segmentId;
+      f2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: stopSeg, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 2));
+      await pumpEventQueue();
+      await c2.stop();
+      gStop.complete(true);
+      await stopSingFut;
+      await pumpEventQueue();
+      expect(c2.studio.lyricById(stopRace.id)?.inRadioPool, isFalse);
+
+      // R3 P1 #2: stop() during await musicStartSegment returning thermalBlocked still removes unplayed Take.
+      final f3 = _ClosureBridge(), c3 = MusicRadioController(bridge: f3);
+      addTearDown(c3.dispose);
+      await c3.activate();
+      final lateDraft = (await c3.saveLyricDraft(title: 'LateTB', rawLyrics: '[verse]\nClean take'))!;
+      final gLate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
+      f3.nextStartGate = gLate;
+      final lateFut = c3.lockLyric(lateDraft.id, startImmediately: true);
+      await pumpEventQueue();
+      await c3.stop();
+      gLate.complete((ok: false, reloading: false, thermalBlocked: true));
+      await lateFut;
+      expect(c3.takesForLyric(lateDraft.id), isEmpty);
 
       // R2 P1 #1: explicit user enable while auto-promotion is awaiting prevents async rollback.
-      final raceDraft = (await ctrl.saveLyricDraft(title: 'Race', rawLyrics: '[verse]\nUser keeps me'))!;
+      final raceDraft = (await c3.saveLyricDraft(title: 'Race', rawLyrics: '[verse]\nUser keeps me'))!;
       final gAuto = Completer<bool>();
-      fake.saveStudioGates.add(gAuto);
-      final singFut = ctrl.singLyricImmediately(raceDraft.id);
+      f3.saveStudioGates.add(gAuto);
+      final singFut = c3.singLyricImmediately(raceDraft.id);
       await pumpEventQueue();
-      final userEnableFut = ctrl.setLyricInRadioPool(raceDraft.id, true);
-      final raceSeg = fake.startCalls.last.segmentId;
+      expect(f3.saveStudioGates, isEmpty); // proves auto-promotion entered await
+      final userEnableFut = c3.setLyricInRadioPool(raceDraft.id, true);
+      final raceSeg = f3.startCalls.last.segmentId;
       gAuto.complete(true);
       await Future.wait([singFut, userEnableFut]);
-      fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: raceSeg, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 4));
+      f3.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: raceSeg, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 1));
       await pumpEventQueue();
-      expect(ctrl.studio.lyricById(raceDraft.id)?.inRadioPool, isTrue);
+      expect(c3.studio.lyricById(raceDraft.id)?.inRadioPool, isTrue);
     });
   });
 }

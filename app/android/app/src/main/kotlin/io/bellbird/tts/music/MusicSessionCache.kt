@@ -237,19 +237,14 @@ internal class MusicSessionCache(
         const val SESSION_BACKUP_FILE_NAME = "$SESSION_FILE_NAME.bak"
         private const val MAX_SESSION_JSON_BYTES = 128 * 1024
         private val SAFE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
-        private val STRICT_POS_INT_REGEX = Regex("^[1-9][0-9]{0,9}$")
 
         fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
 
-        internal fun parseDiskLyricRevision(raw: Any?): Int? {
-            val v = when (raw) {
-                is Int -> raw.toLong()
-                is Long -> raw
-                is String -> raw.takeIf { STRICT_POS_INT_REGEX.matches(it) }?.toLongOrNull() ?: return null
-                else -> return null
-            }
-            return v.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
-        }
+        internal fun parseDiskLyricRevision(raw: Any?): Int? = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> null
+        }?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
 
         fun isProbeSegmentId(id: String): Boolean = id.trim().startsWith("probe_")
 

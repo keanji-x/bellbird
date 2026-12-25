@@ -318,8 +318,7 @@ class MusicRadioController extends ChangeNotifier {
   String? _renderCompletedSegmentId;
   int? _pendingStartAfterCooldownOpGen;
   int? _pendingStartAfterCooldownSeedOverride;
-  final Map<String, ({String lyricId, int seqAfterPromote})>
-      _autoPromotedLyricBySegmentId = {};
+  final Map<String, _AutoPromo> _autoPromotedLyricBySegmentId = {};
   final Map<String, ({int startedAtMs, int plannedDurationMs})>
       _renderTimingBySeg = {};
   static const int _maxRevokedSegmentIds = 32;
@@ -1440,18 +1439,14 @@ class MusicRadioController extends ChangeNotifier {
         latest != null &&
         !latest.isBuiltIn &&
         !latest.inRadioPool) {
-      final expectedAutoSeq = (_poolMutationSeq[lyricId] ?? 0) + 1;
+      final entry = _AutoPromo(lyricId, (_poolMutationSeq[lyricId] ?? 0) + 1);
+      if (segId.isNotEmpty) _autoPromotedLyricBySegmentId[segId] = entry;
       final promoted = await setLyricInRadioPool(lyricId, true);
-      if (promoted && segId.isNotEmpty && !_disposed && _snap.segmentId == segId) {
-        if ((_poolMutationSeq[lyricId] ?? 0) != expectedAutoSeq) return;
-        if (_snap.state == MusicPlaybackState.error) {
-          unawaited(setLyricInRadioPool(lyricId, false));
-        } else if (!_snap.isPlaying && _snap.state != MusicPlaybackState.idle) {
-          _autoPromotedLyricBySegmentId[segId] = (
-            lyricId: lyricId,
-            seqAfterPromote: expectedAutoSeq,
-          );
-        }
+      entry.persisting = false;
+      final owns = !_disposed && (_poolMutationSeq[lyricId] ?? 0) == entry.seq;
+      if (!promoted || !owns || entry.failed || (_snap.isPlaying && _snap.segmentId == segId)) {
+        if (_autoPromotedLyricBySegmentId[segId] == entry) _autoPromotedLyricBySegmentId.remove(segId);
+        if (promoted && owns && entry.failed) unawaited(setLyricInRadioPool(lyricId, false));
       }
     }
   }
@@ -1594,9 +1589,11 @@ class MusicRadioController extends ChangeNotifier {
 
   void _onSegmentPlaybackFailed(String segmentId) {
     _failPendingForSegment(segmentId);
-    final entry = _autoPromotedLyricBySegmentId.remove(segmentId);
-    if (entry != null &&
-        (_poolMutationSeq[entry.lyricId] ?? 0) == entry.seqAfterPromote) {
+    final entry = _autoPromotedLyricBySegmentId[segmentId];
+    if (entry == null) return;
+    if (entry.persisting) { entry.failed = true; return; }
+    _autoPromotedLyricBySegmentId.remove(segmentId);
+    if ((_poolMutationSeq[entry.lyricId] ?? 0) == entry.seq) {
       unawaited(setLyricInRadioPool(entry.lyricId, false));
     }
   }
@@ -2275,6 +2272,10 @@ class MusicRadioController extends ChangeNotifier {
       lyricId: meta.lyricId,
       lyricRevision: plan.lyricRevision,
     );
+    if (!_disposed && res.thermalBlocked) {
+      _takeRegistry.removeUnplayedTake(segId);
+      _renderTimingBySeg.remove(segId);
+    }
     if (_disposed || gen != _opGen) return;
     if (res.ok) {
       if (!isProbe) {
@@ -2297,8 +2298,6 @@ class MusicRadioController extends ChangeNotifier {
     }
     if (res.thermalBlocked && _snap.segmentId == segId) {
       _earlySkip.clearPendingEarlySkip();
-      _takeRegistry.removeUnplayedTake(segId);
-      _renderTimingBySeg.remove(segId);
       if (consumedQueued != null && _queuedNextLyricId == null) {
         _queuedNextLyricId = consumedQueued;
       }
@@ -2370,3 +2369,5 @@ class MusicRadioController extends ChangeNotifier {
     super.dispose();
   }
 }
+
+class _AutoPromo { _AutoPromo(this.lyricId, this.seq); final String lyricId; final int seq; bool persisting = true, failed = false; }

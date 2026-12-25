@@ -170,7 +170,7 @@ class MusicStudioAndFavoritesTest {
             File(dir, "fav_flt.json").writeText("""{"id":"fav_flt","title":"F","presetId":"p","seed":1,"caption":"c","durationMs":1000,"sizeBytes":1,"createdAtMs":1,"lyricId":"l","lyricRevision":2.7}""", Charsets.UTF_8)
             assertNull(store.listFavorites().first { it.id == "fav_flt" }.lyricRevision)
             assertNull(MusicSessionCache.parseDiskLyricRevision("2.7"))
-            assertEquals(3, MusicSessionCache.parseDiskLyricRevision("3"))
+            assertNull(MusicSessionCache.parseDiskLyricRevision("3"))
         } finally {
             pool.shutdownNow()
             dir.deleteRecursively()
