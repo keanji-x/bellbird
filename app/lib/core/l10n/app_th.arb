@@ -545,7 +545,6 @@
   "radioOnboardingPickTitle": "เลือกคลื่นก่อน",
   "radioOnboardingSelectedTag": "เลือกแล้ว",
   "radioOnboardingLoadStation": "โหลดคลื่น",
-  "radioTuningWriteSongAction": "ลองแต่งเพลง",
   "radioThermalCooldownBlocked": "เครื่องร้อน · รอให้เย็นลง",
   "radioThermalSwitchCached": "สลับไปคลื่นที่มีเพลงในเครื่อง",
   "radioLyricEstimateDuration": "~{duration}",

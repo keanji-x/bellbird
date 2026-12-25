@@ -19,7 +19,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     required this.onOpenBandDirectory,
     required this.onSaveFavorite,
     this.onSharePoster,
-    this.onWriteSong,
     this.previousFrequencyMhz,
     this.pinnedLyricTitle,
     this.pinnedTakeIndex,
@@ -36,7 +35,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final VoidCallback onOpenBandDirectory;
   final VoidCallback onSaveFavorite;
   final VoidCallback? onSharePoster;
-  final VoidCallback? onWriteSong;
   final double? previousFrequencyMhz;
   final String? pinnedLyricTitle;
   final int? pinnedTakeIndex;
@@ -119,7 +117,6 @@ class InfinityFmWorkspace extends TerminalWorkspace {
           ? () => unawaited(controller.handoffPrebufferedNext())
           : null,
       previousFrequencyMhz: resolvedPrevFreq,
-      onWriteSong: controlsEnabled ? onWriteSong : null,
       pinnedLyricTitle: resolvedPinnedTitle,
       pinnedTakeIndex: resolvedPinnedTakeIndex,
       onUnpinLyric: controlsEnabled ? resolvedOnUnpin : null,

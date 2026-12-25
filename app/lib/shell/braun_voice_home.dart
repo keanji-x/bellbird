@@ -524,7 +524,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         onOpenBandDirectory: _musicCoordinator.openBandDirectory,
         onSaveFavorite: () => unawaited(_musicCoordinator.saveCurrentClip()),
         onSharePoster: () => unawaited(_musicCoordinator.shareCurrentPoster()),
-        onWriteSong: () => unawaited(_musicCoordinator.openWriteSongSheet()),
         controlsEnabled: _musicActivationLoaded,
       );
     }

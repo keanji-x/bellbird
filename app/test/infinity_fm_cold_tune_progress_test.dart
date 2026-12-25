@@ -495,7 +495,6 @@ void main() {
                 previousFrequencyMhz: 91.8,
                 onOpenTune: () {},
                 onFavorite: () {},
-                onWriteSong: () {},
               ),
             ),
           ),
@@ -503,7 +502,7 @@ void main() {
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
         expect(
           find.byKey(const Key('radio_tuning_write_song_btn')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(
           find.byKey(const Key('radio_tuning_progress_bar')),
@@ -599,13 +598,16 @@ void main() {
                       ),
                       onOpenTune: () {},
                       onFavorite: () {},
-                      onWriteSong: () {},
                     ),
                   ),
                 ),
               );
               await tester.pump();
               expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
+              expect(
+                find.byKey(const Key('radio_tuning_write_song_btn')),
+                findsNothing,
+              );
               expect(
                 find.byKey(const Key('radio_tuning_progress_bar')),
                 findsOneWidget,
@@ -685,7 +687,6 @@ void main() {
               sessionKey: sessionKey,
               active: active,
               generationProgress: progress,
-              onWriteSong: () {},
             ),
           ),
         );

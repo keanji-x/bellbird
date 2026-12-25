@@ -3373,12 +3373,6 @@ abstract class AppLocalizations {
   /// **'Load station'**
   String get radioOnboardingLoadStation;
 
-  /// No description provided for @radioTuningWriteSongAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Try writing a song'**
-  String get radioTuningWriteSongAction;
-
   /// No description provided for @radioThermalCooldownBlocked.
   ///
   /// In en, this message translates to:

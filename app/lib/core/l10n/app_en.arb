@@ -784,7 +784,6 @@
   "radioOnboardingPickTitle": "Pick a station first",
   "radioOnboardingSelectedTag": "Selected",
   "radioOnboardingLoadStation": "Load station",
-  "radioTuningWriteSongAction": "Try writing a song",
   "radioThermalCooldownBlocked": "Device warm · Cooling down",
   "radioThermalSwitchCached": "Switch to cached station",
   "radioLyricEstimateDuration": "~{duration}",

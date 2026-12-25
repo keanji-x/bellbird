@@ -196,7 +196,7 @@ void main() {
         );
         expect(
           find.byKey(const Key('radio_tuning_write_song_btn')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
 

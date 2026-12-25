@@ -1796,9 +1796,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioOnboardingLoadStation => 'โหลดคลื่น';
 
   @override
-  String get radioTuningWriteSongAction => 'ลองแต่งเพลง';
-
-  @override
   String get radioThermalCooldownBlocked => 'เครื่องร้อน · รอให้เย็นลง';
 
   @override

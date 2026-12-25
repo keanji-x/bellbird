@@ -675,18 +675,15 @@ void main() {
     testWidgets(
       'enforces strict 70ms throttle on every tick, stays pinned at full matrix past 12s, stops on active=false, and respects disableAnimations',
       (tester) async {
-        var writeTapped = 0;
-
         await tester.pumpWidget(
           _app(
             disableAnimations: false,
-            home: Scaffold(
+            home: const Scaffold(
               body: BraunRadioTuneChoreography(
                 palette: MorandiPalette.slateMist,
                 fromFrequencyMhz: 88.4,
                 targetFrequencyMhz: 91.8,
                 active: true,
-                onWriteSong: () => writeTapped++,
               ),
             ),
           ),
@@ -702,7 +699,7 @@ void main() {
         );
         expect(
           find.byKey(const Key('radio_tuning_write_song_btn')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
 
@@ -728,20 +725,16 @@ void main() {
         final phase2 = state.currentBreathePhase;
         expect(phase2, isNot(equals(phase1)));
 
-        await tester.tap(find.byKey(const Key('radio_tuning_write_song_btn')));
-        expect(writeTapped, 1);
-
         // Flip active -> false (playback starts): ticker MUST stop immediately (0 fps).
         await tester.pumpWidget(
           _app(
             disableAnimations: false,
-            home: Scaffold(
+            home: const Scaffold(
               body: BraunRadioTuneChoreography(
                 palette: MorandiPalette.slateMist,
                 fromFrequencyMhz: 88.4,
                 targetFrequencyMhz: 91.8,
                 active: false,
-                onWriteSong: () {},
               ),
             ),
           ),
@@ -797,16 +790,15 @@ void main() {
                 previousFrequencyMhz: 88.4,
                 onOpenTune: () {},
                 onFavorite: () {},
-                onWriteSong: () {},
               ),
             ),
           ),
         );
-        // Wave 8D: cold-tuning hides crystal progress bar & skip button, shows slim monotonic strip.
+        // Wave 8D: cold-tuning hides crystal progress bar, skip & write-song CTAs, shows slim monotonic strip.
         expect(find.byType(BraunRadioTuneChoreography), findsOneWidget);
         expect(
           find.byKey(const Key('radio_tuning_write_song_btn')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
         expect(

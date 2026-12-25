@@ -1,10 +1,8 @@
 import 'dart:math' as math;
 
 import 'package:flutter/scheduler.dart' show Ticker;
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../../../core/design/braun_primitives.dart';
 import '../../../core/design/braun_signal_triad.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
@@ -63,7 +61,6 @@ class BraunRadioTuneChoreography extends StatefulWidget {
     this.active = true,
     this.startInBreathing = false,
     this.height = 156,
-    this.onWriteSong,
     this.generationProgress,
     this.statusLabel,
     this.triadStates,
@@ -100,7 +97,6 @@ class BraunRadioTuneChoreography extends StatefulWidget {
   final bool startInBreathing;
 
   final double height;
-  final VoidCallback? onWriteSong;
 
   /// Optional monotonic generation progress in `[0.0, 1.0]` rendered purely in
   /// the static hairline progress strip below the canvas (decoupled from the
@@ -400,7 +396,6 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final showProgress = widget.generationProgress != null;
-    final showWriteSong = widget.onWriteSong != null;
     final fontFamily = DefaultTextStyle.of(context).style.fontFamily;
 
     return Column(
@@ -432,18 +427,6 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
         if (showProgress) ...[
           const SizedBox(height: 12),
           _buildProgressStrip(context, pal, s),
-        ],
-        if (showWriteSong) ...[
-          SizedBox(height: showProgress ? 16 : 18),
-          BraunPrimaryButton(
-            palette: pal,
-            buttonKey: const Key('radio_tuning_write_song_btn'),
-            label: s.radioTuningWriteSongAction,
-            onPressed: () {
-              HapticFeedback.selectionClick();
-              widget.onWriteSong!();
-            },
-          ),
         ],
       ],
     );
