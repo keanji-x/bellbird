@@ -24,7 +24,7 @@ class _RecordingBridge extends FakeVoicePlatformBridge {
   @override
   Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})> musicRenderToCache({
     required String requestJson, required String segmentId, required String presetId,
-    required int seed, String? lyricId, String? jobId, int sessionEpoch = 0,
+    required int seed, String? lyricId, int? lyricRevision, String? jobId, int sessionEpoch = 0,
   }) async {
     final resolvedJobId = jobId ?? 'job_1';
     renderToCacheCalls.add((jobId: resolvedJobId, segmentId: segmentId, presetId: presetId, sessionEpoch: sessionEpoch, requestJson: requestJson));
@@ -42,7 +42,7 @@ class _RecordingBridge extends FakeVoicePlatformBridge {
   @override
   Future<({bool ok, String code, MusicFavorite? favorite})> musicSaveFavoriteWav({
     required String title, required String presetId, required int seed, int? bpm,
-    required String caption, int seconds = 30, String? lyricId, bool fullSegment = false, String? expectedSegmentId,
+    required String caption, int seconds = 30, String? lyricId, int? lyricRevision, bool fullSegment = false, String? expectedSegmentId,
   }) async {
     saveTargets.add((expectedSegmentId: expectedSegmentId, fullSegment: fullSegment));
     if (musicSaveFavoriteGate != null) { final g = musicSaveFavoriteGate!; musicSaveFavoriteGate = null; await g.future; }

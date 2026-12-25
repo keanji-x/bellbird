@@ -1508,6 +1508,7 @@ class MusicRadioController extends ChangeNotifier {
       bpm: take.bpm,
       caption: take.caption,
       lyricId: take.lyricId,
+      lyricRevision: take.lyricRevision,
       fullSegment: true,
       expectedSegmentId: take.segmentId,
     );
@@ -2133,6 +2134,24 @@ class MusicRadioController extends ChangeNotifier {
     int? seedOverride,
   }) async {
     if (_disposed || gen != _opGen) return;
+    if (!isProbe && !allowAutoPrebuffer) {
+      _warmup.cancel();
+      _clearBufferState();
+      _earlySkip.clearPendingSkip();
+      _earlySkip.clearPendingEarlySkip();
+      _continuation.clearExplicitlyStopped();
+      if (_snap.isPlaying ||
+          _snap.isPaused ||
+          _snap.isGenerating ||
+          _snap.state == MusicPlaybackState.error) {
+        _resetToIdleSnapshot(clearError: true);
+        unawaited(bridge.musicStop());
+      }
+      _pendingStartAfterCooldownOpGen = gen;
+      _recomputeReadiness();
+      _notify();
+      return;
+    }
     final prevSegId = _snap.segmentId;
     final seed = _rolling.allocateSeed(preferredSeed: seedOverride);
     final segId = generateSecureStudioId(isProbe ? 'probe_' : 'seg_');
@@ -2211,6 +2230,7 @@ class MusicRadioController extends ChangeNotifier {
       presetId: plan.stationId,
       seed: seed,
       lyricId: meta.lyricId,
+      lyricRevision: plan.lyricRevision,
     );
     if (_disposed || gen != _opGen) return;
     if (res.ok) {

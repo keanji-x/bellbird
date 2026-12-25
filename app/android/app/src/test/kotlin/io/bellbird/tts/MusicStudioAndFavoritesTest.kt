@@ -1,7 +1,11 @@
 package io.bellbird.tts
 
 import io.bellbird.tts.music.MusicFavoritesStore
+import io.bellbird.tts.music.MusicSessionCache
 import io.bellbird.tts.music.MusicStudioStore
+import io.bellbird.tts.music.StartSegmentOutcome
+import io.bellbird.tts.music.evaluateStartSegmentAdmission
+import io.bellbird.tts.music.parseMetaFromRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -74,6 +78,107 @@ class MusicStudioAndFavoritesTest {
             assertEquals("lyric_builtin_last_train", listed.first { it.id == "fav_linked" }.toMap()["lyricId"])
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `startSegment admission blocks critical non-probe while allowing probe`() {
+        assertEquals(
+            StartSegmentOutcome.THERMAL_BLOCKED,
+            evaluateStartSegmentAdmission(destroyed = false, reloading = false, isProbe = false, thermalAllowed = false),
+        )
+        assertEquals(
+            StartSegmentOutcome.STARTED,
+            evaluateStartSegmentAdmission(destroyed = false, reloading = false, isProbe = true, thermalAllowed = false),
+        )
+        assertEquals(
+            StartSegmentOutcome.RELOADING,
+            evaluateStartSegmentAdmission(destroyed = false, reloading = true, isProbe = false, thermalAllowed = false),
+        )
+        assertEquals(
+            StartSegmentOutcome.FAILED,
+            evaluateStartSegmentAdmission(destroyed = true, reloading = false, isProbe = true, thermalAllowed = true),
+        )
+        assertEquals(
+            StartSegmentOutcome.STARTED,
+            evaluateStartSegmentAdmission(destroyed = false, reloading = false, isProbe = false, thermalAllowed = true),
+        )
+    }
+
+    @Test
+    fun `favorites store deduplicates identical canonicalId without creating extra files`() {
+        val dir = Files.createTempDirectory("fav-dedupe-test").toFile()
+        try {
+            val store = MusicFavoritesStore(dir)
+            val pcm = ByteArray(48000 * 4)
+            val first = store.saveFavorite(
+                pcm = pcm, title = "First", presetId = "lofi_piano", seed = 77L,
+                bpm = 84, caption = "lofi", id = "fav_first", createdAtMs = 1000L,
+                lyricId = "lyr_1", lyricRevision = 2,
+            )
+            val duplicate = store.saveFavorite(
+                pcm = pcm, title = "Duplicate", presetId = "lofi_piano", seed = 77L,
+                bpm = 84, caption = "lofi", id = "fav_second", createdAtMs = 2000L,
+                lyricId = "lyr_1", lyricRevision = 2,
+            )
+            assertEquals(first.id, duplicate.id)
+            assertEquals(first.canonicalId, duplicate.canonicalId)
+            assertEquals(1, store.listFavorites().size)
+            assertFalse(File(dir, "fav_second.wav").exists())
+            assertFalse(File(dir, "fav_second.json").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `session cache and favorites round-trip lyricRevision and default legacy JSON to null`() {
+        val cacheDir = Files.createTempDirectory("cache-rev-test").toFile()
+        val favDir = Files.createTempDirectory("fav-rev-test").toFile()
+        try {
+            val cache = MusicSessionCache(cacheDir, minDurationMs = 0L)
+            val favs = MusicFavoritesStore(favDir)
+            val pcm = ByteArray(48000 * 4)
+            val meta = parseMetaFromRequest(
+                """{"caption":"jazz","lyrics":"line","bpm":92}""", "rainy_jazz", 42L,
+                lyricId = "lyr_rev", lyricRevision = 3,
+            )
+            assertEquals(3, meta.lyricRevision)
+            assertNull(
+                parseMetaFromRequest("""{"caption":"jazz"}""", "rainy_jazz", 42L, lyricId = null, lyricRevision = 3)
+                    .lyricRevision,
+            )
+            val saved = cache.recordTrack(
+                pcm = pcm, title = "Rev Track", presetId = "rainy_jazz", seed = 42L,
+                bpm = 92, caption = "jazz", id = "seg_rev", lyricId = "lyr_rev", lyricRevision = 3,
+            )!!
+            assertEquals(3, saved.lyricRevision)
+            assertEquals(3, cache.loadHistory().tracks.first().lyricRevision)
+            assertEquals(3, cache.loadHistory().tracks.first().toMap()["lyricRevision"])
+
+            val promoted = cache.promoteToFavorite("seg_rev", favs)!!
+            assertEquals(3, promoted.lyricRevision)
+            assertEquals(3, favs.listFavorites().first().lyricRevision)
+            assertEquals(3, favs.listFavorites().first().toMap()["lyricRevision"])
+
+            // Legacy JSON without lyricRevision deserializes cleanly as null.
+            val legacyJson = File(favDir, "fav_legacy.json")
+            File(favDir, "fav_legacy.wav").writeBytes(ByteArray(44 + pcm.size))
+            legacyJson.writeText(
+                """{"id":"fav_legacy","title":"Old","presetId":"lofi_piano","seed":9,"bpm":80,"caption":"c","durationMs":1000,"sizeBytes":100,"createdAtMs":1,"lyricId":"lyr_old"}""",
+                Charsets.UTF_8,
+            )
+            assertNull(favs.listFavorites().first { it.id == "fav_legacy" }.lyricRevision)
+            val sessionJson = File(cacheDir, MusicSessionCache.SESSION_FILE_NAME)
+            File(cacheDir, "seg_legacy.wav").writeBytes(ByteArray(44 + pcm.size))
+            sessionJson.writeText(
+                """{"lastTrackId":"seg_legacy","lastPositionMs":0,"tracks":[{"id":"seg_legacy","title":"Old","presetId":"lofi_piano","seed":9,"bpm":80,"caption":"c","durationMs":1000,"sizeBytes":100,"createdAtMs":1,"lastAccessedAtMs":1,"lyricId":"lyr_old","isVocal":true}]}""",
+                Charsets.UTF_8,
+            )
+            assertNull(cache.loadHistory().tracks.first { it.id == "seg_legacy" }.lyricRevision)
+        } finally {
+            cacheDir.deleteRecursively()
+            favDir.deleteRecursively()
         }
     }
 }

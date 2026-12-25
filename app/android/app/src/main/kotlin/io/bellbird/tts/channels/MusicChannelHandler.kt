@@ -25,6 +25,9 @@ internal class MusicChannelHandler(
     private val studioStore: MusicStudioStore =
         MusicStudioStore(File(activity.applicationContext.filesDir, "music_studio.json")),
 ) : TtsMethodHandler {
+    private fun parseLyricRevision(call: MethodCall): Int? =
+        call.argument<Number>("lyricRevision")?.toInt()?.takeIf { it >= 1 }
+
     override fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
             "musicWarmup" -> {
@@ -46,9 +49,10 @@ internal class MusicChannelHandler(
                 if (requestJson.isBlank()) {
                     result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
                 } else {
-                    when (musicPlayer.startSegment(requestJson, segmentId, presetId, seed, lyricId = lyricId)) {
+                    when (musicPlayer.startSegment(requestJson, segmentId, presetId, seed, lyricId = lyricId, lyricRevision = parseLyricRevision(call))) {
                         StartSegmentOutcome.STARTED -> result.success(mapOf("ok" to true, "code" to "OK"))
                         StartSegmentOutcome.RELOADING -> result.success(mapOf("ok" to false, "code" to "ENGINE_RELOADING"))
+                        StartSegmentOutcome.THERMAL_BLOCKED -> result.success(mapOf("ok" to false, "code" to "THERMAL_CRITICAL"))
                         StartSegmentOutcome.FAILED -> result.success(mapOf("ok" to false, "code" to "START_FAILED"))
                     }
                 }
@@ -62,7 +66,7 @@ internal class MusicChannelHandler(
                 if (requestJson.isBlank()) {
                     result.success(mapOf("ok" to false, "code" to "INVALID_REQUEST"))
                 } else {
-                    musicPlayer.prebufferNext(requestJson, segmentId, presetId, seed, lyricId = lyricId)
+                    musicPlayer.prebufferNext(requestJson, segmentId, presetId, seed, lyricId = lyricId, lyricRevision = parseLyricRevision(call))
                     result.success(mapOf("ok" to true, "code" to "OK"))
                 }
             }
@@ -72,6 +76,7 @@ internal class MusicChannelHandler(
                     call.argument<String>("presetId").orEmpty(), call.argument<Number>("seed")?.toLong() ?: 0L,
                     call.argument<String>("lyricId"), call.argument<String>("jobId"),
                     call.argument<Number>("sessionEpoch")?.toLong() ?: 0L,
+                    parseLyricRevision(call),
                 )
                 result.success(mapOf("ok" to out.ok, "code" to out.code, "jobId" to out.jobId, "segmentId" to out.segmentId, "sessionEpoch" to out.sessionEpoch))
             }
@@ -202,12 +207,13 @@ internal class MusicChannelHandler(
                 val lyricId = call.argument<String>("lyricId")
                 val fullSegment = call.argument<Boolean>("fullSegment") ?: false
                 val expectedSegmentId = call.argument<String>("expectedSegmentId")
+                val lyricRevision = parseLyricRevision(call)
                 executor.submitOrCancel(
                     isDestroyed = activityDestroyed::get,
                     onRejected = { result.success(mapOf("ok" to false, "code" to "CANCELLED")) },
                 ) {
                     val res = musicPlayer.saveFavoriteWav(
-                        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment, expectedSegmentId,
+                        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment, expectedSegmentId, lyricRevision,
                     )
                     val payload = buildMap<String, Any?> {
                         put("ok", res.favorite != null)

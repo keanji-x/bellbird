@@ -52,6 +52,7 @@ class _RecordingMusicBridge extends FakeVoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) {
@@ -68,6 +69,7 @@ class _RecordingMusicBridge extends FakeVoicePlatformBridge {
       caption: caption,
       seconds: seconds,
       lyricId: lyricId,
+      lyricRevision: lyricRevision,
       fullSegment: fullSegment,
       expectedSegmentId: expectedSegmentId,
     );

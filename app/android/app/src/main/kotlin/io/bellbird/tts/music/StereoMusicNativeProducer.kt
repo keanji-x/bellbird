@@ -215,9 +215,11 @@ internal fun StereoMusicPlayer.runStartSegment(
     presetId: String,
     seed: Long,
     lyricId: String? = null,
+    lyricRevision: Int? = null,
 ): StartSegmentOutcome {
     val myPlayGen: Long
     val myProducerGen: Long
+    val isProbe = MusicSessionCache.isProbeSegmentId(segmentId)
     val initialEstimatedMs = resolveAlignedRequestDuration(
         requestJson = requestJson,
         resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
@@ -225,7 +227,9 @@ internal fun StereoMusicPlayer.runStartSegment(
     val hasRollingRef = parseContinueRolling(requestJson)
     val rollingSessionId = parseRollingSessionId(requestJson)
     val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
-    val meta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
+    val meta = parseMetaFromRequest(
+        requestJson, presetId, seed, lyricId = safeLyricId, lyricRevision = lyricRevision,
+    )
     val streamingSeg = StreamingMusicSegment(
         segmentId = segmentId,
         presetId = presetId,
@@ -236,8 +240,13 @@ internal fun StereoMusicPlayer.runStartSegment(
     )
     val fgHandle: StreamProducerHandle
     synchronized(stateLock) {
-        if (destroyed.get()) return StartSegmentOutcome.FAILED
-        if (reloadDrainGate.isDraining()) return StartSegmentOutcome.RELOADING
+        val admission = evaluateStartSegmentAdmission(
+            destroyed = destroyed.get(),
+            reloading = reloadDrainGate.isDraining(),
+            isProbe = isProbe,
+            thermalAllowed = thermalGate.canStartPrebuffer(),
+        )
+        if (admission != StartSegmentOutcome.STARTED) return admission
         val (pg, prg) = withLivenessTransition(livenessTransitionSeq) {
             val nextPlayGen = genGuard.nextPlayback()
             val nextProdGen = producerGen.incrementAndGet()
@@ -343,6 +352,17 @@ internal fun StereoMusicPlayer.runStartSegment(
                 return@TrackedStreamRunnable
             }
         }
+        if (!isProbe && !thermalGate.canStartPrebuffer()) {
+            streamingSeg.markError("THERMAL_CRITICAL")
+            abortPlaybackFailure(
+                myPlayGen = myPlayGen,
+                errorCode = "THERMAL_CRITICAL",
+                streaming = streamingSeg,
+                expectedProducerGen = myProducerGen,
+                requireStreamingMatch = true,
+            )
+            return@TrackedStreamRunnable
+        }
         runForegroundProducer(
             seg = streamingSeg,
             isCurrent = isProducerCurrent,
@@ -423,6 +443,7 @@ internal fun StereoMusicPlayer.runPrebufferNext(
     presetId: String,
     seed: Long,
     lyricId: String? = null,
+    lyricRevision: Int? = null,
 ) {
     var rejectedImmediately: PrebufferTaskState? = null
     var rejectedReason = "error"
@@ -433,7 +454,9 @@ internal fun StereoMusicPlayer.runPrebufferNext(
     val hasRollingRef = parseContinueRolling(requestJson)
     val rollingSessionId = parseRollingSessionId(requestJson)
     val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
-    val prebufMeta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
+    val prebufMeta = parseMetaFromRequest(
+        requestJson, presetId, seed, lyricId = safeLyricId, lyricRevision = lyricRevision,
+    )
     val quad = synchronized(stateLock) {
         putSegmentMetaLocked(segmentId, prebufMeta)
         fun rejectLocked(reason: String): Array<Any>? {
@@ -1126,7 +1149,7 @@ private fun StereoMusicPlayer.runNativeMusicStream(
         try {
             tokenSlot.publish(cancelPtr)
             if (isStale()) return@withReleasablePermit NativeStreamOutcome.Aborted
-            if (isBackgroundPrebuffer && preOpenThermalReject != null) {
+            if (preOpenThermalReject != null) {
                 val rejectReason = preOpenThermalReject()
                 if (rejectReason != null) {
                     onError(rejectReason)
@@ -1383,6 +1406,9 @@ private fun StereoMusicPlayer.streamIntoSegment(
         expectedPlaybackGen = expectedPlaybackGen,
         expectedProducerGen = expectedProducerGen,
         requireGeneratingForProgress = true,
+        preOpenThermalReject = if (!MusicSessionCache.isProbeSegmentId(seg.segmentId)) {
+            { if (!thermalGate.canStartPrebuffer()) "THERMAL_CRITICAL" else null }
+        } else null,
         isStale = isStale,
         onNpuActive = startGateCoord::onNpuActive,
         onDecoderChunkMode = startGateCoord::onDecoderChunkMode,

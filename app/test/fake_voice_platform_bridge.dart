@@ -592,6 +592,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) async {
     musicStartCalls.add((
       requestJson: requestJson,
@@ -612,6 +613,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) async {
     musicPrebufferCalls.add((
       requestJson: requestJson,
@@ -633,6 +635,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
   }) async => (
@@ -785,6 +788,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) async {
@@ -806,6 +810,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       sizeBytes: seconds * 48000 * 4 + 44,
       createdAtMs: 1700000000000 + musicSaveFavoriteCount,
       lyricId: lyricId,
+      lyricRevision: lyricId != null ? lyricRevision : null,
     );
     musicFavorites = [fav, ...musicFavorites];
     return (ok: true, code: 'OK', favorite: fav);

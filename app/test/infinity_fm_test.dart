@@ -5976,7 +5976,21 @@ void main() {
       expect(ctrlErr.state, MusicPlaybackState.error);
       expect(ctrlErr.errorMessage, 'MUSIC_READ_FAILED:-3');
 
+      // Under critical thermal, F12 blocks foreground startSegment until cooled down.
       await ctrlErr.togglePlayPause();
+      expect(fakeErr.musicStartCalls.length, 1);
+      expect(ctrlErr.state, MusicPlaybackState.idle);
+      expect(ctrlErr.pendingStartAfterCooldown, isTrue);
+
+      fakeErr.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: e1,
+          thermalLevel: 'normal',
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
       expect(fakeErr.musicStartCalls.length, 2);
       expect(ctrlErr.state, MusicPlaybackState.generating);
       ctrlErr.dispose();

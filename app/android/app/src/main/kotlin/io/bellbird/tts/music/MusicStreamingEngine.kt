@@ -40,6 +40,18 @@ internal fun evaluatePrebufferAdmission(
     else -> PrebufferAdmissionResult.ACCEPT
 }
 
+internal fun evaluateStartSegmentAdmission(
+    destroyed: Boolean,
+    reloading: Boolean,
+    isProbe: Boolean,
+    thermalAllowed: Boolean,
+): StartSegmentOutcome = when {
+    destroyed -> StartSegmentOutcome.FAILED
+    reloading -> StartSegmentOutcome.RELOADING
+    !isProbe && !thermalAllowed -> StartSegmentOutcome.THERMAL_BLOCKED
+    else -> StartSegmentOutcome.STARTED
+}
+
 /** R3 P2-2: Re-check generation, destroy, optional generating/prebuffer state, and state-only eventSeq on main-thread dispatch. */
 internal fun shouldDispatchSnapshot(
     capturedPlaybackGen: Long,

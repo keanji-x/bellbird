@@ -77,6 +77,7 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) async {
@@ -92,6 +93,7 @@ class _ControllableStudioBridge extends FakeVoicePlatformBridge {
       caption: caption,
       seconds: seconds,
       lyricId: lyricId,
+      lyricRevision: lyricRevision,
       fullSegment: fullSegment,
       expectedSegmentId: expectedSegmentId,
     );

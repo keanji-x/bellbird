@@ -11,6 +11,7 @@ internal data class TrackMetaSnapshot(
     val lyricId: String?,
     val isVocal: Boolean = false,
     val keyscale: String = "",
+    val lyricRevision: Int? = null,
 )
 
 internal fun parseMetaFromRequest(
@@ -19,6 +20,7 @@ internal fun parseMetaFromRequest(
     seed: Long,
     title: String? = null,
     lyricId: String? = null,
+    lyricRevision: Int? = null,
 ): TrackMetaSnapshot {
     val obj = runCatching { io.bellbird.tts.speech.VoicePreferences.parseJsonObject(requestJson) }.getOrNull()
     val caption = (obj?.get("caption") as? String).orEmpty().take(512)
@@ -39,6 +41,7 @@ internal fun parseMetaFromRequest(
         lyricId = lyricId,
         isVocal = lyrics.isNotEmpty(),
         keyscale = keyscale,
+        lyricRevision = if (lyricId != null) lyricRevision?.takeIf { it >= 1 } else null,
     )
 }
 
@@ -75,6 +78,7 @@ internal fun StereoMusicPlayer.recordActiveTrackToCacheAsync(
                     positionMs = positionMs,
                     playedMs = playedMs,
                     updateCursor = updateCursor,
+                    lyricRevision = meta.lyricRevision,
                 )
             }
         }
@@ -288,6 +292,7 @@ internal fun StereoMusicPlayer.runSaveFavoriteWav(
     lyricId: String? = null,
     fullSegment: Boolean = false,
     expectedSegmentId: String? = null,
+    lyricRevision: Int? = null,
 ): SaveFavoriteOutcome {
     val cleanTarget = if (expectedSegmentId != null) {
         expectedSegmentId.trim().takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
@@ -371,8 +376,13 @@ internal fun StereoMusicPlayer.runSaveFavoriteWav(
             else SaveFavoriteOutcome(null, if (cleanTarget != null) "WRITE_FAILED" else "NOT_FOUND")
         }
         is SaveFavoriteSource.SavePcm -> {
+            val resolvedRev = lyricRevision?.takeIf { it >= 1 }
+                ?: cleanTarget?.let { synchronized(stateLock) { segmentMetaById[it]?.lyricRevision } }
             val saved = runCatching {
-                favorites.saveFavorite(source.pcm, title, presetId, seed, bpm, caption, lyricId = lyricId)
+                favorites.saveFavorite(
+                    source.pcm, title, presetId, seed, bpm, caption,
+                    lyricId = lyricId, lyricRevision = resolvedRev,
+                )
             }.getOrNull()
             if (saved != null) SaveFavoriteOutcome(saved, "OK") else SaveFavoriteOutcome(null, "WRITE_FAILED")
         }

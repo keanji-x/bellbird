@@ -21,6 +21,7 @@ internal data class MusicFavoriteMeta(
     val keyscale: String = "",
     val canonicalId: String = canonicalTrackId(presetId, seed, lyricId),
     val stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
+    val lyricRevision: Int? = null,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -33,6 +34,7 @@ internal data class MusicFavoriteMeta(
         "sizeBytes" to sizeBytes,
         "createdAtMs" to createdAtMs,
         "lyricId" to lyricId,
+        "lyricRevision" to lyricRevision,
         "isVocal" to isVocal,
         "keyscale" to keyscale,
         "canonicalId" to canonicalId,
@@ -52,6 +54,7 @@ internal data class MusicFavoriteMeta(
         append(",\"createdAtMs\":").append(createdAtMs)
         append(",\"lyricId\":")
         if (lyricId != null) VoicePreferences.appendJsonString(this, lyricId) else append("null")
+        append(",\"lyricRevision\":").append(lyricRevision?.toString() ?: "null")
         append(",\"isVocal\":").append(isVocal?.toString() ?: "null")
         append(",\"keyscale\":"); VoicePreferences.appendJsonString(this, keyscale)
         append(",\"canonicalId\":"); VoicePreferences.appendJsonString(this, canonicalId)
@@ -99,14 +102,17 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         keyscale: String = "",
         canonicalId: String? = null,
         stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
+        lyricRevision: Int? = null,
     ): MusicFavoriteMeta {
         require(pcm.isNotEmpty() && pcm.size % StereoCrossfadeMixer.FRAME_BYTES == 0) {
             "PCM payload must be non-empty and 4-byte aligned"
         }
         val cleanPreset = presetId.trim().take(64)
         val cleanLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
+        val cleanLyricRevision = if (cleanLyricId != null) lyricRevision?.takeIf { it >= 1 } else null
         val cleanCanonicalId = canonicalId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
             ?: canonicalTrackId(cleanPreset, seed, cleanLyricId)
+        listFavorites().firstOrNull { it.canonicalId == cleanCanonicalId }?.let { return it }
         val wavFile = safeChild(id, "wav")
         val jsonFile = safeChild(id, "json")
         val wavTmp = File(wavFile.parentFile, "${wavFile.name}.tmp")
@@ -131,6 +137,7 @@ internal class MusicFavoritesStore(private val rootDir: File) {
                 keyscale = keyscale.trim().take(32),
                 canonicalId = cleanCanonicalId,
                 stats = stats,
+                lyricRevision = cleanLyricRevision,
             )
             jsonTmp.writeText(meta.toJson(), Charsets.UTF_8)
             check(wavTmp.renameTo(wavFile)) { "failed to commit favorite WAV" }
@@ -193,6 +200,9 @@ internal class MusicFavoritesStore(private val rootDir: File) {
                     keyscale = (obj["keyscale"] as? String).orEmpty().trim().take(32),
                     canonicalId = canonicalId,
                     stats = TrackPlaybackStats.extractFromJsonObject(rawText),
+                    lyricRevision = if (lyricId != null) {
+                        parseLong(obj["lyricRevision"])?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
+                    } else null,
                 )
             }.getOrNull()
         }.sortedByDescending { it.createdAtMs }
