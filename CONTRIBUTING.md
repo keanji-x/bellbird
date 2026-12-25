@@ -63,3 +63,18 @@ If you modify `tools/detect-app/` or `crates/voice-probe/`, also run `./tools/de
 3. Wait for the required `CI` check (`Registry, Rust, Python & Plugin ABI v3`) to pass and address review comments.
 4. For security vulnerabilities, **do not open a public Issue or PR** — follow [SECURITY.md](SECURITY.md).
 5. All community interactions are governed by our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+---
+
+## 5. Licensing & Contribution Terms / 许可边界与贡献授权
+
+Bellbird uses a two-tier directory license within this repository:
+
+- **Core engine, plugins, tools, and scripts** (`crates/`, `plugins/`, `tools/`, `scripts/`, `docs/`): licensed under the **[Apache License 2.0](LICENSE)**. Contributions to these directories are submitted under Apache License 2.0 (Section 5).
+- **Client application (`app/`)**: publicly available under the **[PolyForm Noncommercial License 1.0.0](app/LICENSE)** (see also [app/NOTICE](app/NOTICE) and [TRADEMARKS.md](TRADEMARKS.md)). Personal study and building APK/IPA binaries for your own noncommercial use are welcome; commercial use or republishing `app/` on commercial app stores without permission is not permitted.
+
+**Contributions to `app/` (Inbound License Grant) / 向 `app/` 提交代码的授权说明：**
+
+You retain copyright in your contributions. Because `app/` is distributed publicly under a noncommercial license while official Bellbird releases may also be distributed commercially (including via the Apple App Store, Google Play, or other official channels), by submitting a pull request or patch to `app/` you represent that you have the right to submit it and grant the Bellbird project maintainers a **perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable, sublicensable** copyright and patent license to use, modify, reproduce, publicly display, and distribute your contribution (including in official commercial releases and app store builds), while public repository distribution remains under `app/LICENSE` (or a more permissive open-source license if the maintainers later relicense `app/`).
+
+提交向 `app/` 的 Pull Request 时，你保留对自己代码的著作权；同时无需另行签署线下 CLA，提交即视为你授予 Bellbird 项目维护者永久、全球范围、非排他、免版税、不可撤销、可再许可的著作权与专利许可，允许维护者将你的贡献包含在官方发布版本（含 Apple App Store、Google Play 等官方商用分发渠道）中，而仓库公开源码继续按 `app/LICENSE`（或未来更宽松的开源协议）对外发布。

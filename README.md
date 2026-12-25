@@ -60,4 +60,6 @@ The Android service connects readers to the Rust speech engine, and optional ABI
 
 [Build from source](docs/BUILD_APK.md) · [Engine architecture](docs/HETEROGENEOUS_ARCHITECTURE.md) · [Add a chipset](docs/CONTRIBUTING_NPU.md)
 
-Thanks to [OpenBMB VoxCPM2](https://github.com/OpenBMB/VoxCPM) and [Arm KleidiAI](https://gitlab.arm.com/kleidi/kleidiai). Bellbird code is available under the [Apache License 2.0](LICENSE).
+Thanks to [OpenBMB VoxCPM2](https://github.com/OpenBMB/VoxCPM) and [Arm KleidiAI](https://gitlab.arm.com/kleidi/kleidiai).
+
+**Licensing:** The core Rust engine, ABI v3 NPU plugins, tooling, and scripts (`crates/`, `plugins/`, `tools/`, `scripts/`) are licensed under the [Apache License 2.0](LICENSE). The Bellbird client application (`app/`, including Flutter UI, Android shell, and future iOS shell) is source-available under the [PolyForm Noncommercial License 1.0.0](app/LICENSE) ([app/NOTICE](app/NOTICE)): personal study and building APK/IPA binaries for your own noncommercial use are permitted, while commercial use or publishing builds to app stores requires separate permission. Brand names and icons are governed by [TRADEMARKS.md](TRADEMARKS.md). (Historical commits prior to adding `app/LICENSE` remain under their original license.)

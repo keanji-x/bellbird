@@ -1,0 +1,14 @@
+Required Notice: Copyright Bellbird Maintainers (https://github.com/keanji-x/bellbird)
+
+The Bellbird client application under `app/` (including Flutter UI, Android shell,
+and future iOS shell) is licensed under the PolyForm Noncommercial License 1.0.0
+(see `app/LICENSE`).
+
+Personal study, modification, and building APK/IPA binaries for your own personal,
+noncommercial use are permitted. Commercial use or publishing builds of `app/` to
+commercial app stores (such as the Apple App Store or Google Play) without separate
+written permission is not permitted.
+
+The core engine, plugins, and tooling outside `app/` (`crates/`, `plugins/`, `tools/`,
+`scripts/`) remain licensed under the Apache License 2.0 (see root `LICENSE`).
+Brand names and icons are governed by `TRADEMARKS.md`.

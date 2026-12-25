@@ -27,3 +27,4 @@
 - [ ] **Only Verified `soc_ids`:** Any numeric `soc_ids` in `soc_registry.toml` come from real-device `Bellbird-Detect` output or Linux `qcom,ids.h` (otherwise left as `[]`).
 - [ ] **Rust Gates:** `cargo clippy --workspace --all-targets -- -D warnings` & `cargo test -p voice-probe` pass.
 - [ ] **Plugin Compliance (if Level 2):** `libvoice_engine.so` stays free of vendor NPU SDKs; `voice-cli verify-plugin <plugin.so>` passes (16 KB aligned, ABI v3 `*_v3` symbols).
+- [ ] **Contribution Terms:** I confirm my contribution complies with [`CONTRIBUTING.md`](CONTRIBUTING.md#5-licensing--contribution-terms--许可边界与贡献授权) (Apache-2.0 for core/plugins/tools; inbound license grant for `app/`).
