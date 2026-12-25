@@ -137,37 +137,19 @@ fn fault_kind_as_str_and_qnn_error_handle_parsing() {
         Fault::from_error_message(None, "QNN error handle: 1007X").vendor_code,
         0
     );
-    let forged_rc = "rc=-1 error_code=1007";
-    assert_eq!(
-        Fault::from_open_error_message(
-            forged_rc,
-            &format!("voice_accel_open_v3({forged_rc}) failed (rc=-2): voice_accel_open_v3({forged_rc}): missing"),
-        ),
-        Fault { kind: FaultKind::OpenFailed, op: None, rc_abs: 2, vendor_code: 0 }
-    );
-    assert_eq!(
-        Fault::from_open_error_message(
-            "poisoned",
-            "voice_accel_open_v3(poisoned) failed (rc=-2): voice_accel_open_v3(poisoned): subgraph not bundled in this manifest",
-        ),
-        Fault { kind: FaultKind::OpenFailed, op: None, rc_abs: 2, vendor_code: 0 }
-    );
-    assert_eq!(
-        Fault::from_open_error_message("error_code=1007", "subgraph_id contains interior NUL: error_code=1007"),
-        Fault { kind: FaultKind::PluginInvalid, op: None, rc_abs: 0, vendor_code: 0 }
-    );
-    assert_eq!(
-        Fault::from_open_error_message("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): Error code: 3110"),
-        Fault { kind: FaultKind::OpenFailed, op: None, rc_abs: 4, vendor_code: 3110 }
-    );
-    assert_eq!(
-        Fault::from_open_error_message("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): Error code: 1007"),
-        Fault { kind: FaultKind::NpuSsr, op: None, rc_abs: 4, vendor_code: 1007 }
-    );
-    assert_eq!(
-        Fault::from_open_error_message("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): QNN error handle: 8003"),
-        Fault { kind: FaultKind::OpenFailed, op: None, rc_abs: 4, vendor_code: 8003 }
-    );
+    for (sg, msg, kind, rc_abs, vendor_code) in [
+        ("rc=-1 error_code=1007", "voice_accel_open_v3(rc=-1 error_code=1007) failed (rc=-2): voice_accel_open_v3(rc=-1 error_code=1007): missing", FaultKind::OpenFailed, 2, 0),
+        ("poisoned", "voice_accel_open_v3(poisoned) failed (rc=-2): voice_accel_open_v3(poisoned): subgraph not bundled in this manifest", FaultKind::OpenFailed, 2, 0),
+        ("error_code=1007", "subgraph_id contains interior NUL: error_code=1007", FaultKind::PluginInvalid, 0, 0),
+        ("0", "voice_accel_open_v3(0) failed (rc=-4): voice_accel_open_v3(0): Error code: 1007", FaultKind::NpuSsr, 4, 1007),
+        ("code", "voice_accel_open_v3(code) failed (rc=-4): Error code: 3110", FaultKind::OpenFailed, 4, 3110),
+        ("8", "voice_accel_open_v3(8) failed (rc=-4): QNN error handle: 8003", FaultKind::OpenFailed, 4, 8003),
+        ("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-3): voice_accel_open_v3(sg.a): missing precompiled context /data/models error_code=1007 pack/sg.a.ctx.onnx", FaultKind::OpenFailed, 3, 0),
+        ("sg.a", "voice_accel_open_v3(sg.a) failed (rc=-4): voice_accel_open_v3(sg.a): missing precompiled context /data/models error_code=1007 pack/sg.a.ctx.onnx", FaultKind::OpenFailed, 4, 0),
+        ("sg.a", "voice_accel_open_v3(sg.a) returned OK with NULL handle", FaultKind::OpenFailed, 0, 0),
+    ] {
+        assert_eq!(Fault::from_open_error_message(sg, msg), Fault { kind, op: None, rc_abs, vendor_code }, "sg={sg} msg={msg}");
+    }
 }
 
 #[test]

@@ -143,17 +143,20 @@ impl Fault {
                 .strip_prefix('-')
                 .and_then(|s| parse_bounded_digits(s, 3, 999))
                 .unwrap_or(0) as u16;
-            let scrubbed = if subgraph_id.is_empty() {
-                raw_detail.to_string()
-            } else {
-                raw_detail.replace(subgraph_id, "")
-            };
-            let detail = scrubbed
-                .split_whitespace()
-                .filter(|t| !t.contains('/') && !t.contains('\\'))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let vendor_code = parse_vendor_error_code(&detail);
+            if rc_abs != 4 {
+                return Self { kind: FaultKind::OpenFailed, op: None, rc_abs, vendor_code: 0 };
+            }
+            let inner = format!("voice_accel_open_v3({subgraph_id})");
+            let detail = raw_detail
+                .strip_prefix(&inner)
+                .and_then(|s| s.strip_prefix(": ").or_else(|| s.strip_prefix(' ')))
+                .unwrap_or(raw_detail);
+            if detail.starts_with("missing precompiled context ")
+                || detail.starts_with("failed to hash source ONNX graph:")
+            {
+                return Self { kind: FaultKind::OpenFailed, op: None, rc_abs, vendor_code: 0 };
+            }
+            let vendor_code = parse_vendor_error_code(detail);
             let kind = if detail.contains("SSR detected")
                 || detail.contains("NPU crashed")
                 || vendor_code == 1007
