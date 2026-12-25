@@ -1036,10 +1036,27 @@ class ReplaySlotState {
   int playbackInstanceId = 0;
   int lastStagedGen = 0;
   int lastHandledFailedStageGen = 0;
+  String? cancelledTrackId;
+  int cancelledStagedGenFloor = 0;
   bool? authoritativeContinuousRadio;
   final Set<String> failedStageTrackIds = <String>{};
 
   void clearFailedStages() => failedStageTrackIds.clear();
+
+  void cancelPendingStageForLock() {
+    if (trackId != null && trackId!.isNotEmpty) {
+      cancelledTrackId = trackId;
+    }
+    if (lastStagedGen > cancelledStagedGenFloor) {
+      cancelledStagedGenFloor = lastStagedGen;
+    }
+    clearAll();
+  }
+
+  void clearCancelledStageGuard() {
+    cancelledTrackId = null;
+    cancelledStagedGenFloor = 0;
+  }
 
   String? upNextSource({required bool bufferedNext}) => bufferedNext
       ? 'fresh'
@@ -1073,6 +1090,7 @@ class ReplaySlotState {
   }
 
   void beginLoading(RadioCatalogTrack track) {
+    cancelledTrackId = null;
     ready = false;
     loading = true;
     trackId = track.id;
@@ -1104,6 +1122,7 @@ class ReplaySlotState {
     activeTrackSource = eventActiveTrackSource.isNotEmpty
         ? eventActiveTrackSource
         : (handoffSource ?? source ?? 'cached');
+    cancelledTrackId = null;
     failedStageTrackIds.clear();
     clearAll();
   }
@@ -1112,6 +1131,7 @@ class ReplaySlotState {
     activeTrackSource = 'fresh';
     handoffSegmentId = null;
     handoffSource = null;
+    cancelledTrackId = null;
     failedStageTrackIds.clear();
   }
 
@@ -1130,12 +1150,51 @@ class ReplaySlotState {
     required String handoffTargetSource,
     required int incomingInstanceId,
     required bool? incomingContinuousRadio,
+    bool ignoreStagedHandoff = false,
   }) {
     if (incomingInstanceId > 0) {
       playbackInstanceId = incomingInstanceId;
     }
     if (incomingContinuousRadio != null) {
       authoritativeContinuousRadio = incomingContinuousRadio;
+    }
+    if (ignoreStagedHandoff &&
+        (stagedReplayReady ||
+            stagedReplayHandoff ||
+            stagedReplayState == 'ready' ||
+            stagedReplayState == 'loading' ||
+            handoffTargetSegmentId.isNotEmpty)) {
+      if (stagedReplayGen > lastStagedGen) {
+        lastStagedGen = stagedReplayGen;
+      }
+      if (stagedReplayGen > cancelledStagedGenFloor) {
+        cancelledStagedGenFloor = stagedReplayGen;
+      }
+      if (stagedReplayTrackId.isNotEmpty) {
+        cancelledTrackId = stagedReplayTrackId;
+      }
+      clearAll();
+      return false;
+    }
+    final isStaleCancelledGen =
+        stagedReplayGen > 0 && stagedReplayGen <= cancelledStagedGenFloor;
+    final matchesCancelledTrack =
+        cancelledTrackId != null &&
+        cancelledTrackId!.isNotEmpty &&
+        stagedReplayTrackId == cancelledTrackId;
+    if ((stagedReplayReady ||
+            stagedReplayHandoff ||
+            stagedReplayState == 'ready' ||
+            stagedReplayState == 'loading' ||
+            handoffTargetSegmentId.isNotEmpty) &&
+        (isStaleCancelledGen || matchesCancelledTrack)) {
+      if (stagedReplayGen > lastStagedGen) {
+        lastStagedGen = stagedReplayGen;
+      }
+      if (stagedReplayGen > cancelledStagedGenFloor) {
+        cancelledStagedGenFloor = stagedReplayGen;
+      }
+      return false;
     }
     if (handoffTargetSegmentId.isNotEmpty) {
       handoffSegmentId = handoffTargetSegmentId;

@@ -29,6 +29,8 @@ enum PlayerSymbol {
   share,
   importPoster,
   pin,
+  lock,
+  lockOpen,
 }
 
 /// Secondary controls use a shared 24-unit grid and round stroke ends.
@@ -97,6 +99,8 @@ class _SymbolPainter extends CustomPainter {
       case PlayerSymbol.share:
       case PlayerSymbol.importPoster:
       case PlayerSymbol.pin:
+      case PlayerSymbol.lock:
+      case PlayerSymbol.lockOpen:
         _paintPosterShare(canvas, stroke);
     }
     canvas.restore();
@@ -549,9 +553,50 @@ class _SymbolPainter extends CustomPainter {
         // Pin needle tip
         _line(canvas, stroke, 0.0, 0.9, 0.0, 8.6);
         canvas.restore();
+      case PlayerSymbol.lock:
+        stroke.strokeWidth = 1.5;
+        // Closed geometric padlock shackle seated into body
+        _line(canvas, stroke, 8.2, 10.6, 8.2, 7.8);
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(12.0, 7.8), radius: 3.8),
+          math.pi,
+          math.pi,
+          false,
+          stroke,
+        );
+        _line(canvas, stroke, 15.8, 7.8, 15.8, 10.6);
+        _paintLockBody(canvas, stroke);
+      case PlayerSymbol.lockOpen:
+        stroke.strokeWidth = 1.5;
+        // Lifted open shackle anchored on left with a wide clear mouth on right
+        _line(canvas, stroke, 8.2, 10.6, 8.2, 6.2);
+        canvas.drawArc(
+          Rect.fromCircle(center: const Offset(12.0, 6.2), radius: 3.8),
+          math.pi,
+          math.pi * 0.85,
+          false,
+          stroke,
+        );
+        _paintLockBody(canvas, stroke);
       default:
         break;
     }
+  }
+
+  void _paintLockBody(Canvas canvas, Paint stroke) {
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        const Rect.fromLTWH(5.2, 10.6, 13.6, 9.8),
+        const Radius.circular(2.6),
+      ),
+      stroke,
+    );
+    canvas.drawCircle(
+      const Offset(12.0, 14.8),
+      1.15,
+      Paint()..color = color,
+    );
+    _line(canvas, stroke, 12.0, 15.8, 12.0, 17.5);
   }
 
   @override

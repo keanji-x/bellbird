@@ -557,6 +557,8 @@
   "radioCombinedTextBudgetWarning": "Descripción y letra superan el límite; podría recortarse",
   "radioLyricLiveAudioPlayingHint": "{station} sonando · sigue escribiendo",
   "radioPinLyricResingTooltip": "Fijar letra para volver a cantar",
+  "radioLockLyricTooltip": "Fijar esta canción",
+  "radioUnlockLyricTooltip": "Desbloquear a radio",
   "radioLyricDraftTag": "Borrador",
   "radioLyricCloseDialogTitle": "¿Guardar borrador?",
   "radioLyricCloseDialogHint": "Los borradores son privados y no sonarán al azar en la radio",

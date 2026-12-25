@@ -6,6 +6,7 @@ import '../../../core/capabilities/model_capabilities.dart';
 import '../../../core/capabilities/terminal_workspace.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
+import '../studio/lyrics_notebook.dart';
 import 'infinity_fm_canvas.dart';
 import 'music_radio_controller.dart';
 import 'music_radio_models.dart';
@@ -23,6 +24,8 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     this.pinnedLyricTitle,
     this.pinnedTakeIndex,
     this.onUnpinLyric,
+    this.isLyricLocked,
+    this.onToggleLyricLock,
     this.thermalCooldownBlocked,
     this.onSwitchToCachedStation,
     this.controlsEnabled = true,
@@ -39,6 +42,8 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final String? pinnedLyricTitle;
   final int? pinnedTakeIndex;
   final VoidCallback? onUnpinLyric;
+  final bool? isLyricLocked;
+  final ValueChanged<bool>? onToggleLyricLock;
   final bool? thermalCooldownBlocked;
   final VoidCallback? onSwitchToCachedStation;
   final bool controlsEnabled;
@@ -79,21 +84,41 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     final resolvedPrevFreq =
         previousFrequencyMhz ??
         _resolveStationFrequency(controller, controller.previousStationId);
-    final resolvedPinnedTitle =
-        pinnedLyricTitle ?? _resolvePinnedLyricTitle(controller);
+    final activeDraft = controller.activeTrackLyricDraft;
+    final hasResume =
+        viewState.state == MusicPlaybackState.idle &&
+        viewState.resumeCandidate != null &&
+        !viewState.waitingForLatePrebuffer;
+    final fallbackRawLyrics = viewState.activeTrackLyrics != null
+        ? viewState.activeTrackLyrics!.trim()
+        : (hasResume
+              ? viewState.resumeLyrics.trim()
+              : viewState.tune.effectiveLyrics);
+    final hasVocalLyrics = stripLyricStructureTags(fallbackRawLyrics).isNotEmpty;
+    final resolvedTitle =
+        pinnedLyricTitle != null
+            ? stripOuterGuillemets(pinnedLyricTitle!)
+            : _resolveActiveLyricTitle(controller, fallbackRawLyrics);
     final overrideTakeIndex = pinnedTakeIndex;
-    final resolvedPinnedTakeIndex = resolvedPinnedTitle == null
+    final resolvedTakeIndex = resolvedTitle == null
         ? null
         : ((overrideTakeIndex != null && overrideTakeIndex > 0)
               ? overrideTakeIndex
-              : _resolvePinnedTakeIndex(controller));
-    final resolvedOnUnpin =
-        onUnpinLyric ??
-        (resolvedPinnedTitle != null
-            ? () => unawaited(
-                controller.unlockLyricToRadio(startImmediately: false),
-              )
-            : null);
+              : _resolveActiveTakeIndex(controller));
+    final resolvedIsLocked =
+        isLyricLocked ??
+        (controller.playbackMode == MusicPlaybackMode.lockedOneShot);
+    final ValueChanged<bool>? resolvedOnToggleLock =
+        onToggleLyricLock ??
+        (onUnpinLyric != null
+            ? (nextLocked) {
+                if (!nextLocked) onUnpinLyric!();
+              }
+            : (activeDraft != null && hasVocalLyrics
+                  ? (nextLocked) => unawaited(
+                      controller.setCurrentLyricLockInPlace(nextLocked),
+                    )
+                  : null));
     final resolvedThermalBlocked =
         thermalCooldownBlocked ?? viewState.pausedWaitingCooldown;
     final resolvedOnSwitchToCached =
@@ -117,9 +142,10 @@ class InfinityFmWorkspace extends TerminalWorkspace {
           ? () => unawaited(controller.handoffPrebufferedNext())
           : null,
       previousFrequencyMhz: resolvedPrevFreq,
-      pinnedLyricTitle: resolvedPinnedTitle,
-      pinnedTakeIndex: resolvedPinnedTakeIndex,
-      onUnpinLyric: controlsEnabled ? resolvedOnUnpin : null,
+      pinnedLyricTitle: resolvedTitle,
+      pinnedTakeIndex: resolvedTakeIndex,
+      isLyricLocked: resolvedIsLocked,
+      onToggleLyricLock: controlsEnabled ? resolvedOnToggleLock : null,
       thermalCooldownBlocked: resolvedThermalBlocked,
       onSwitchToCachedStation: controlsEnabled
           ? resolvedOnSwitchToCached
@@ -139,35 +165,46 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     return null;
   }
 
-  static String? _resolvePinnedLyricTitle(MusicRadioController controller) {
-    if (controller.playbackMode != MusicPlaybackMode.lockedOneShot) {
-      return null;
-    }
-    final pinned = controller.pinnedLyric;
-    if (pinned == null) return null;
-    final trimmedTitle = pinned.title.trim();
-    if (trimmedTitle.isNotEmpty) return trimmedTitle;
-    for (final line in pinned.rawLyrics.split('\n')) {
+  static String? _firstVocalLine(String raw) {
+    for (final line in raw.split('\n')) {
       final clean = line.trim();
       if (clean.isNotEmpty && !clean.startsWith('[')) return clean;
     }
     return null;
   }
 
-  static int? _resolvePinnedTakeIndex(MusicRadioController controller) {
-    if (controller.playbackMode != MusicPlaybackMode.lockedOneShot) {
-      return null;
+  static String? _resolveActiveLyricTitle(
+    MusicRadioController controller,
+    String fallbackRawLyrics,
+  ) {
+    final frozen = controller.activeTrackFrozenTitle;
+    if (frozen != null && frozen.trim().isNotEmpty) {
+      final clean = stripOuterGuillemets(frozen);
+      if (clean.isNotEmpty) return clean;
     }
-    final pinned = controller.pinnedLyric;
+    final draft = controller.activeTrackLyricDraft;
+    if (draft != null) {
+      final clean = stripOuterGuillemets(draft.title);
+      if (clean.isNotEmpty) return clean;
+      return _firstVocalLine(draft.rawLyrics);
+    }
+    if (fallbackRawLyrics.isNotEmpty) {
+      return _firstVocalLine(fallbackRawLyrics);
+    }
+    return null;
+  }
+
+  static int? _resolveActiveTakeIndex(MusicRadioController controller) {
+    final draft = controller.activeTrackLyricDraft;
     final activeTake = controller.activeTake;
-    if (pinned == null || activeTake == null) return null;
-    if (activeTake.lyricId != pinned.id ||
-        activeTake.lyricRevision != pinned.revision) {
+    if (draft == null || activeTake == null) return null;
+    if (activeTake.lyricId != draft.id ||
+        activeTake.lyricRevision != draft.revision) {
       return null;
     }
     final takes = controller.takesForLyric(
-      pinned.id,
-      revision: pinned.revision,
+      draft.id,
+      revision: draft.revision,
     );
     if (takes.length <= 1) return null;
     return activeTake.takeIndex;

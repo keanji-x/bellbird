@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -16,6 +17,15 @@ import 'music_radio_models.dart';
 export 'infinity_fm_controls.dart';
 export 'infinity_fm_view_state.dart';
 export 'multi_window_generation_progress_tracker.dart';
+
+/// Strips matching outer Chinese guillemets (`《...》`) for clean title display.
+String stripOuterGuillemets(String raw) {
+  var value = raw.trim();
+  while (value.length >= 2 && value.startsWith('《') && value.endsWith('》')) {
+    value = value.substring(1, value.length - 1).trim();
+  }
+  return value;
+}
 
 /// Main Infinity FM stage (Rev 5 / Wave 6B / Wave 8D):
 /// - Adaptive single focal hero:
@@ -38,6 +48,8 @@ class InfinityFmCanvas extends StatefulWidget {
     this.pinnedLyricTitle,
     this.pinnedTakeIndex,
     this.onUnpinLyric,
+    this.isLyricLocked,
+    this.onToggleLyricLock,
     this.thermalCooldownBlocked = false,
     this.onSwitchToCachedStation,
   });
@@ -53,14 +65,20 @@ class InfinityFmCanvas extends StatefulWidget {
   /// Optional starting frequency for Act I of [BraunRadioTuneChoreography].
   final double? previousFrequencyMhz;
 
-  /// Optional pinned lyric title shown above [BraunScriptStage] as a single Pin chip-free row.
+  /// Optional clean vocal song title shown above [BraunScriptStage] (no `《》`).
   final String? pinnedLyricTitle;
 
-  /// Optional subtle inline `#N` take index shown when multiple takes exist.
+  /// Optional subtle inline `#N` take index shown beside the title when multiple takes exist.
   final int? pinnedTakeIndex;
 
-  /// Invoked when tapping the pinned lyric row to unpin it.
+  /// Legacy callback invoked when unlocking from the header lock button if [onToggleLyricLock] is null.
   final VoidCallback? onUnpinLyric;
+
+  /// Whether the active vocal lyric is locked in `lockedOneShot` mode.
+  final bool? isLyricLocked;
+
+  /// Invoked with the desired next lock state when tapping the top-right `22px` lock toggle icon.
+  final ValueChanged<bool>? onToggleLyricLock;
 
   /// When `true`, shows quiet muted grille + warning triad + switch-to-cached link.
   final bool thermalCooldownBlocked;
@@ -72,8 +90,27 @@ class InfinityFmCanvas extends StatefulWidget {
   State<InfinityFmCanvas> createState() => _InfinityFmCanvasState();
 }
 
+class _LyricDisplayLine {
+  const _LyricDisplayLine({
+    required this.text,
+    required this.stanzaIndex,
+    required this.weight,
+  });
+
+  final String text;
+  final int stanzaIndex;
+  final double weight;
+}
+
 class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
+  static const Duration _manualScrollHoldDuration = Duration(seconds: 5);
+
   int? _scrubPreviewMs;
+  final ScrollController _lyricsScrollController = ScrollController();
+  final GlobalKey _activeLyricLineKey = GlobalKey();
+  int _lastAutoScrolledLineIndex = -1;
+  bool _userDraggingLyrics = false;
+  DateTime? _lyricsAutoScrollResumeAt;
 
   InfinityFmViewState get _vs => widget.viewState;
 
@@ -88,81 +125,124 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
   String get _currentTrackKey => _trackKeyFor(_vs);
 
   @override
+  void dispose() {
+    _lyricsScrollController.dispose();
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(InfinityFmCanvas oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (_trackKeyFor(oldWidget.viewState) != _currentTrackKey) {
       _scrubPreviewMs = null;
+      _lastAutoScrolledLineIndex = -1;
+      _userDraggingLyrics = false;
+      _lyricsAutoScrollResumeAt = null;
+      if (_lyricsScrollController.hasClients) {
+        _lyricsScrollController.jumpTo(0.0);
+      }
     }
   }
 
-  ({
-    String? prevLine,
-    List<String> heroLines,
-    List<String> nextLines,
-    String sectionLabel,
-  })
-  _extractFocalLyrics(String raw, AppStrings s) {
-    final blocks = parseLyricsToBlocks(raw);
-    final vocalBlocks = [
-      for (final b in blocks)
-        if (b.kind.isVocal && b.text.trim().isNotEmpty) b,
-    ];
-    if (vocalBlocks.isEmpty) {
-      return (
-        prevLine: null,
-        heroLines: const [],
-        nextLines: const [],
-        sectionLabel: '',
-      );
+  bool _onLyricsScrollNotification(UserScrollNotification notification) {
+    if (notification.direction == ScrollDirection.forward ||
+        notification.direction == ScrollDirection.reverse) {
+      _userDraggingLyrics = true;
+      _lyricsAutoScrollResumeAt =
+          DateTime.now().add(_manualScrollHoldDuration);
+    } else if (notification.direction == ScrollDirection.idle) {
+      _userDraggingLyrics = false;
+      if (_lyricsAutoScrollResumeAt != null) {
+        _lyricsAutoScrollResumeAt =
+            DateTime.now().add(_manualScrollHoldDuration);
+      }
     }
-    final chorusIdx = vocalBlocks.indexWhere(
-      (b) => b.kind == LyricSectionKind.chorus,
-    );
-    final focalIdx = chorusIdx >= 0 ? chorusIdx : 0;
-    final focalBlock = vocalBlocks[focalIdx];
-    final focalLines = focalBlock.text
-        .split('\n')
-        .map((l) => l.trim())
-        .where((l) => l.isNotEmpty)
-        .toList();
+    return false;
+  }
 
-    String? prevLine;
-    if (focalIdx > 0) {
-      final prevLines = vocalBlocks[focalIdx - 1].text
+  void _maybeAutoScrollLyrics(int activeLineIndex, {required bool isPlaying}) {
+    if (!isPlaying || activeLineIndex == _lastAutoScrolledLineIndex) return;
+    final resumeAt = _lyricsAutoScrollResumeAt;
+    if (_userDraggingLyrics ||
+        (resumeAt != null && DateTime.now().isBefore(resumeAt))) {
+      return;
+    }
+    if (activeLineIndex <= 0) {
+      if (_lyricsScrollController.hasClients &&
+          _lyricsScrollController.offset > 0) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_lyricsScrollController.hasClients) return;
+          final resumeAtPost = _lyricsAutoScrollResumeAt;
+          if (_userDraggingLyrics ||
+              (resumeAtPost != null && DateTime.now().isBefore(resumeAtPost))) {
+            return;
+          }
+          _lyricsScrollController.jumpTo(0.0);
+          _lastAutoScrolledLineIndex = 0;
+        });
+      } else {
+        _lastAutoScrolledLineIndex = 0;
+      }
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_lyricsScrollController.hasClients) return;
+      final resumeAtPost = _lyricsAutoScrollResumeAt;
+      if (_userDraggingLyrics ||
+          (resumeAtPost != null && DateTime.now().isBefore(resumeAtPost))) {
+        return;
+      }
+      final ctx = _activeLyricLineKey.currentContext;
+      if (ctx == null || !ctx.mounted) return;
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.28,
+        duration: Duration.zero,
+      );
+      _lastAutoScrolledLineIndex = activeLineIndex;
+    });
+  }
+
+  List<_LyricDisplayLine> _parseAllVocalLines(String raw) {
+    final blocks = parseLyricsToBlocks(raw);
+    final lines = <_LyricDisplayLine>[];
+    var stanza = 0;
+    for (final block in blocks) {
+      if (!block.kind.isVocal) continue;
+      final blockLines = block.text
           .split('\n')
           .map((l) => l.trim())
           .where((l) => l.isNotEmpty)
           .toList();
-      if (prevLines.isNotEmpty) prevLine = prevLines.last;
+      if (blockLines.isEmpty) continue;
+      for (final text in blockLines) {
+        final weight =
+            text.runes.length < 4 ? 4.0 : text.runes.length.toDouble();
+        lines.add(_LyricDisplayLine(
+          text: text,
+          stanzaIndex: stanza,
+          weight: weight,
+        ));
+      }
+      stanza++;
     }
+    return lines;
+  }
 
-    final heroLines = focalLines.take(2).toList();
-    final nextLines = <String>[
-      ...focalLines.skip(2),
-      if (focalIdx + 1 < vocalBlocks.length)
-        ...vocalBlocks[focalIdx + 1].text
-            .split('\n')
-            .map((l) => l.trim())
-            .where((l) => l.isNotEmpty)
-            .take(2),
-    ];
-
-    final sectionLabel = switch (focalBlock.kind) {
-      LyricSectionKind.intro => s.radioSectionIntro,
-      LyricSectionKind.verse => s.radioSectionVerse,
-      LyricSectionKind.preChorus => s.radioSectionPreChorus,
-      LyricSectionKind.chorus => s.radioSectionChorus,
-      LyricSectionKind.bridge => s.radioSectionBridge,
-      LyricSectionKind.outro => s.radioSectionOutro,
-      LyricSectionKind.instrumental => '',
-    };
-
-    return (
-      prevLine: prevLine,
-      heroLines: heroLines,
-      nextLines: nextLines,
-      sectionLabel: sectionLabel,
-    );
+  int _activeLyricLineIndex(List<_LyricDisplayLine> lines, double progress) {
+    if (lines.length <= 1) return 0;
+    final clamped = progress.clamp(0.0, 1.0);
+    if (clamped <= 0.0) return 0;
+    if (clamped >= 1.0) return lines.length - 1;
+    final totalWeight = lines.fold<double>(0.0, (sum, l) => sum + l.weight);
+    if (totalWeight <= 0.0) return 0;
+    final target = clamped * totalWeight;
+    var acc = 0.0;
+    for (var i = 0; i < lines.length; i++) {
+      acc += lines[i].weight;
+      if (target < acc) return i;
+    }
+    return lines.length - 1;
   }
 
   @override
@@ -229,12 +309,15 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     final effectiveLyrics = _vs.activeTrackLyrics != null
         ? _vs.activeTrackLyrics!.trim()
         : (hasResume ? _vs.resumeLyrics.trim() : _vs.tune.effectiveLyrics);
-    final showLyrics =
-        !widget.thermalCooldownBlocked &&
-        !showFullTuneChoreography &&
-        !showBreathingChoreography &&
-        effectiveLyrics.isNotEmpty;
-    final cleanPinnedTitle = widget.pinnedLyricTitle?.trim() ?? '';
+    final allLines =
+        (!widget.thermalCooldownBlocked &&
+                !showFullTuneChoreography &&
+                !showBreathingChoreography &&
+                effectiveLyrics.isNotEmpty)
+            ? _parseAllVocalLines(effectiveLyrics)
+            : const <_LyricDisplayLine>[];
+    final showLyrics = allLines.isNotEmpty;
+    final cleanPinnedTitle = stripOuterGuillemets(widget.pinnedLyricTitle ?? '');
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -283,91 +366,209 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             height: waveHeight,
           );
         } else if (showLyrics) {
-          final focal = _extractFocalLyrics(effectiveLyrics, s);
-          final stationShort = _vs.station.shortDisplayName(s);
-          final metaLabel = focal.sectionLabel.isNotEmpty
-              ? '$stationShort · ${focal.sectionLabel}'
-              : stationShort;
+          final lyricProgress = hasRealDuration || _vs.durationMs > 0
+              ? progress
+              : 0.0;
+          final activeIdx = _activeLyricLineIndex(allLines, lyricProgress);
+          _maybeAutoScrollLyrics(
+            activeIdx,
+            isPlaying: _vs.state == MusicPlaybackState.playing,
+          );
+
+          final prevLines = <String>[];
+          final prevStanzaBreaks = <int>{};
+          for (var i = 0; i < activeIdx && i < allLines.length; i++) {
+            if (i > 0 &&
+                allLines[i].stanzaIndex != allLines[i - 1].stanzaIndex) {
+              prevStanzaBreaks.add(i);
+            }
+            prevLines.add(allLines[i].text);
+          }
+
+          final heroLines = <String>[allLines[activeIdx].text];
+
+          final nextLines = <String>[];
+          final nextStanzaBreaks = <int>{};
+          for (var i = activeIdx + 1; i < allLines.length; i++) {
+            final nextPos = i - (activeIdx + 1);
+            if (nextPos > 0 &&
+                allLines[i].stanzaIndex != allLines[i - 1].stanzaIndex) {
+              nextStanzaBreaks.add(nextPos);
+            }
+            nextLines.add(allLines[i].text);
+          }
+
+          final prevToHeroGap =
+              (activeIdx > 0 &&
+                      activeIdx < allLines.length &&
+                      allLines[activeIdx].stanzaIndex !=
+                          allLines[activeIdx - 1].stanzaIndex)
+                  ? 18.0
+                  : 10.0;
+          final heroToNextGap =
+              (activeIdx + 1 < allLines.length &&
+                      allLines[activeIdx + 1].stanzaIndex !=
+                          allLines[activeIdx].stanzaIndex)
+                  ? 18.0
+                  : 10.0;
+
+          final isLocked = widget.isLyricLocked ?? _vs.isLockedOneShot;
+          final effectiveOnToggleLock =
+              widget.onToggleLyricLock ??
+              (widget.onUnpinLyric != null
+                  ? (nextLocked) {
+                      if (!nextLocked) widget.onUnpinLyric!();
+                    }
+                  : null);
+          final displayTakeIndex =
+              (widget.pinnedTakeIndex != null && widget.pinnedTakeIndex! > 0)
+                  ? widget.pinnedTakeIndex
+                  : null;
+          final showHeader =
+              cleanPinnedTitle.isNotEmpty || effectiveOnToggleLock != null;
+
           hero = Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (cleanPinnedTitle.isNotEmpty)
-                Center(
-                  child: Semantics(
-                    button: widget.onUnpinLyric != null,
-                    label: widget.pinnedTakeIndex != null
-                        ? '$cleanPinnedTitle #${widget.pinnedTakeIndex}'
-                        : cleanPinnedTitle,
-                    child: InkWell(
-                      key: const Key('music_pinned_lyric_btn'),
-                      borderRadius: BorderRadius.circular(8),
-                      onTap: widget.onUnpinLyric == null
-                          ? null
-                          : () {
-                              HapticFeedback.selectionClick();
-                              widget.onUnpinLyric!();
-                            },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            PlayerIcon(
-                              PlayerSymbol.pin,
-                              size: 14,
-                              color: pal.accent,
-                            ),
-                            const SizedBox(width: 6),
-                            Flexible(
-                              child: ExcludeSemantics(
-                                child: Text(
-                                  widget.pinnedTakeIndex != null
-                                      ? '《$cleanPinnedTitle》 · #${widget.pinnedTakeIndex}'
-                                      : '《$cleanPinnedTitle》',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: pal.inkSecondary,
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
-                                    fontFeatures: widget.pinnedTakeIndex != null
-                                        ? const [FontFeature.tabularFigures()]
-                                        : null,
+              if (showHeader) ...[
+                Padding(
+                  padding: const EdgeInsetsDirectional.only(
+                    start: 18,
+                    end: 6,
+                  ),
+                  child: Row(
+                    key: const Key('music_lyric_header'),
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Expanded(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            widget.onOpenTune();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.baseline,
+                              textBaseline: TextBaseline.alphabetic,
+                              children: [
+                                if (cleanPinnedTitle.isNotEmpty)
+                                  Flexible(
+                                    child: Text(
+                                      cleanPinnedTitle,
+                                      key: const Key('music_lyric_title_text'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: pal.ink,
+                                        fontSize: 17,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -0.2,
+                                      ),
+                                    ),
                                   ),
+                                if (displayTakeIndex != null) ...[
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '#$displayTakeIndex',
+                                    key: const Key(
+                                      'music_lyric_take_index_text',
+                                    ),
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      color: pal.iconMuted,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w500,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (effectiveOnToggleLock != null) ...[
+                        const SizedBox(width: 4),
+                        Semantics(
+                          button: true,
+                          toggled: isLocked,
+                          label: isLocked
+                              ? s.radioUnlockLyricTooltip
+                              : s.radioLockLyricTooltip,
+                          child: GestureDetector(
+                            key: const Key('music_lyric_lock_btn'),
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              effectiveOnToggleLock(!isLocked);
+                            },
+                            child: SizedBox(
+                              width: 48,
+                              height: 44,
+                              child: Center(
+                                child: PlayerIcon(
+                                  isLocked
+                                      ? PlayerSymbol.lock
+                                      : PlayerSymbol.lockOpen,
+                                  size: 22,
+                                  color: isLocked ? pal.ink : pal.iconMuted,
                                 ),
                               ),
                             ),
-                          ],
+                          ),
                         ),
-                      ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              Padding(
+                padding: const EdgeInsetsDirectional.only(
+                  start: 18,
+                  end: 22,
+                ),
+                child: ConstrainedBox(
+                  key: const Key('music_lyrics_preview'),
+                  constraints: BoxConstraints(
+                    minHeight: compact ? 84.0 : 120.0,
+                    maxHeight: (constraints.maxHeight * 0.56).clamp(
+                      120.0,
+                      340.0,
                     ),
                   ),
-                ),
-              ConstrainedBox(
-                key: const Key('music_lyrics_preview'),
-                constraints: BoxConstraints(
-                  minHeight: compact ? 84.0 : 120.0,
-                  maxHeight: (constraints.maxHeight * 0.56).clamp(120.0, 320.0),
-                ),
-                child: BraunScriptStage(
-                  palette: pal,
-                  metaLabel: metaLabel,
-                  metaAtTop: true,
-                  prevLine: focal.prevLine,
-                  heroLines: focal.heroLines,
-                  nextLines: focal.nextLines,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 8,
+                  child: NotificationListener<UserScrollNotification>(
+                    onNotification: _onLyricsScrollNotification,
+                    child: BraunScriptStage(
+                      palette: pal,
+                      metaLabel: null,
+                      prevLines: prevLines,
+                      prevStanzaBreaks: prevStanzaBreaks,
+                      prevLineAlpha: 0.72,
+                      prevToHeroGap: prevToHeroGap,
+                      heroLines: heroLines,
+                      heroToNextGap: heroToNextGap,
+                      nextLines: nextLines,
+                      nextStanzaBreaks: nextStanzaBreaks,
+                      nextLineAlpha: 0.72,
+                      activeHeroKey: _activeLyricLineKey,
+                      scrollController: _lyricsScrollController,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 0,
+                        vertical: 6,
+                      ),
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        widget.onOpenTune();
+                      },
+                    ),
                   ),
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    widget.onOpenTune();
-                  },
                 ),
               ),
             ],
@@ -393,9 +594,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
           );
         }
 
-        return Padding(
+        return SizedBox(
           key: const Key('music_canvas_slot'),
-          padding: const EdgeInsets.symmetric(horizontal: 22),
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.symmetric(vertical: 8),
@@ -403,52 +603,64 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  hero,
+                  if (showLyrics)
+                    hero
+                  else
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 22),
+                      child: hero,
+                    ),
                   if (!showFullTuneChoreography) ...[
                     SizedBox(height: compact ? 16 : 26),
-                    BraunCrystalProgressBar(
-                      key: const Key('music_crystal_progress_bar'),
-                      palette: pal,
-                      progress: progress,
-                      currentLabel: currentLabel,
-                      endLabel: endLabel,
-                      currentLabelKey: const Key('music_timecode_text'),
-                      seekSessionKey: _currentTrackKey,
-                      onSeekChanged: canSeek
-                          ? (p) {
-                              final ms = (p * waveTotalMs)
-                                  .round()
-                                  .clamp(0, _vs.seekableMs);
-                              if (mounted && _scrubPreviewMs != ms) {
-                                setState(() => _scrubPreviewMs = ms);
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 22),
+                      child: BraunCrystalProgressBar(
+                        key: const Key('music_crystal_progress_bar'),
+                        palette: pal,
+                        progress: progress,
+                        currentLabel: currentLabel,
+                        endLabel: endLabel,
+                        currentLabelKey: const Key('music_timecode_text'),
+                        seekSessionKey: _currentTrackKey,
+                        onSeekChanged: canSeek
+                            ? (p) {
+                                final ms = (p * waveTotalMs)
+                                    .round()
+                                    .clamp(0, _vs.seekableMs);
+                                if (mounted && _scrubPreviewMs != ms) {
+                                  setState(() => _scrubPreviewMs = ms);
+                                }
                               }
-                            }
-                          : null,
-                      onSeekEnd: canSeek
-                          ? (p) {
-                              if (mounted && _scrubPreviewMs != null) {
-                                setState(() => _scrubPreviewMs = null);
+                            : null,
+                        onSeekEnd: canSeek
+                            ? (p) {
+                                if (mounted && _scrubPreviewMs != null) {
+                                  setState(() => _scrubPreviewMs = null);
+                                }
+                                final ms = (p * waveTotalMs)
+                                    .round()
+                                    .clamp(0, _vs.seekableMs);
+                                widget.onSeekMs?.call(ms);
                               }
-                              final ms = (p * waveTotalMs)
-                                  .round()
-                                  .clamp(0, _vs.seekableMs);
-                              widget.onSeekMs?.call(ms);
-                            }
-                          : null,
-                      onSeekCancel: canSeek
-                          ? () {
-                              if (mounted && _scrubPreviewMs != null) {
-                                setState(() => _scrubPreviewMs = null);
+                            : null,
+                        onSeekCancel: canSeek
+                            ? () {
+                                if (mounted && _scrubPreviewMs != null) {
+                                  setState(() => _scrubPreviewMs = null);
+                                }
                               }
-                            }
-                          : null,
+                            : null,
+                      ),
                     ),
                     SizedBox(height: compact ? 10 : 16),
-                    Center(
-                      child: _buildStatusBand(
-                        s,
-                        pal,
-                        hasResume: hasResume,
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 22),
+                      child: Center(
+                        child: _buildStatusBand(
+                          s,
+                          pal,
+                          hasResume: hasResume,
+                        ),
                       ),
                     ),
                   ],

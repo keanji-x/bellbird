@@ -824,6 +824,8 @@
     }
   },
   "radioPinLyricResingTooltip": "Pin lyric to re-sing",
+  "radioLockLyricTooltip": "Lock this song",
+  "radioUnlockLyricTooltip": "Unlock to radio",
   "radioLyricDraftTag": "Draft",
   "radioLyricCloseDialogTitle": "Save as draft?",
   "radioLyricCloseDialogHint": "Drafts stay private in your notebook and won't play on radio",

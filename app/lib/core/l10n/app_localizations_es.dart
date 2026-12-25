@@ -1859,6 +1859,12 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioPinLyricResingTooltip => 'Fijar letra para volver a cantar';
 
   @override
+  String get radioLockLyricTooltip => 'Fijar esta canción';
+
+  @override
+  String get radioUnlockLyricTooltip => 'Desbloquear a radio';
+
+  @override
   String get radioLyricDraftTag => 'Borrador';
 
   @override

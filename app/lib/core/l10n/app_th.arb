@@ -557,6 +557,8 @@
   "radioCombinedTextBudgetWarning": "คำอธิบายและเนื้อเพลงรวมกันยาวเกินไป อาจถูกตัดทอน",
   "radioLyricLiveAudioPlayingHint": "{station} กำลังเล่น · เขียนต่อได้เลย",
   "radioPinLyricResingTooltip": "ปักหมุดเนื้อเพลงเพื่อร้องใหม่",
+  "radioLockLyricTooltip": "ล็อกเพลงนี้",
+  "radioUnlockLyricTooltip": "ปลดล็อกกลับเป็นวิทยุอิสระ",
   "radioLyricDraftTag": "ฉบับร่าง",
   "radioLyricCloseDialogTitle": "บันทึกเป็นฉบับร่างไหม?",
   "radioLyricCloseDialogHint": "ฉบับร่างจะเก็บไว้ส่วนตัวและจะไม่ถูกสุ่มเล่นในวิทยุ",

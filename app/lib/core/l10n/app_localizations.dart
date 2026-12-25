@@ -3445,6 +3445,18 @@ abstract class AppLocalizations {
   /// **'Pin lyric to re-sing'**
   String get radioPinLyricResingTooltip;
 
+  /// No description provided for @radioLockLyricTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Lock this song'**
+  String get radioLockLyricTooltip;
+
+  /// No description provided for @radioUnlockLyricTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Unlock to radio'**
+  String get radioUnlockLyricTooltip;
+
   /// No description provided for @radioLyricDraftTag.
   ///
   /// In en, this message translates to:

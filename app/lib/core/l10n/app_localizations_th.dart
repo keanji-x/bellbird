@@ -1842,6 +1842,12 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioPinLyricResingTooltip => 'ปักหมุดเนื้อเพลงเพื่อร้องใหม่';
 
   @override
+  String get radioLockLyricTooltip => 'ล็อกเพลงนี้';
+
+  @override
+  String get radioUnlockLyricTooltip => 'ปลดล็อกกลับเป็นวิทยุอิสระ';
+
+  @override
   String get radioLyricDraftTag => 'ฉบับร่าง';
 
   @override

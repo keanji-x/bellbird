@@ -46,6 +46,7 @@ class MusicAsyncQueueDriver {
     this._onObserveSessionEpoch,
     this._onJobStarted,
     this._onJobCompleted,
+    this._ignoreFavoriteOverride,
   });
 
   static const int maxErrorRetries = 1;
@@ -86,6 +87,7 @@ class MusicAsyncQueueDriver {
   final void Function(int epoch)? _onObserveSessionEpoch;
   final void Function(String segmentId, int plannedDurationMs)? _onJobStarted;
   final void Function(String segmentId, int actualProducedMs)? _onJobCompleted;
+  final bool Function()? _ignoreFavoriteOverride;
 
   final Set<String> _unplayedFreshIds = <String>{};
   final MultiWindowGenerationProgressTracker _progressTracker =
@@ -157,7 +159,8 @@ class MusicAsyncQueueDriver {
       _isActive() &&
       !_isLocked() &&
       !_isBenchmarkActive() &&
-      snap.playingFavoriteId == null &&
+      (snap.playingFavoriteId == null ||
+          (_ignoreFavoriteOverride?.call() ?? false)) &&
       continuation.continuousRadioActive &&
       !continuation.explicitlyStopped &&
       !continuation.bufferingPaused;
@@ -341,7 +344,8 @@ class MusicAsyncQueueDriver {
             if (!_isActive() ||
                 _isLocked() ||
                 _isBenchmarkActive() ||
-                snap.playingFavoriteId != null ||
+                (snap.playingFavoriteId != null &&
+                    !(_ignoreFavoriteOverride?.call() ?? false)) ||
                 presetId != _currentTune().presetId) {
               return;
             }

@@ -1845,6 +1845,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioPinLyricResingTooltip => 'Pin lyric to re-sing';
 
   @override
+  String get radioLockLyricTooltip => 'Lock this song';
+
+  @override
+  String get radioUnlockLyricTooltip => 'Unlock to radio';
+
+  @override
   String get radioLyricDraftTag => 'Draft';
 
   @override

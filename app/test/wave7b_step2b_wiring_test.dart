@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:bellbird/core/design/player_symbol.dart';
 import 'package:bellbird/core/l10n/app_strings.dart';
 import 'package:bellbird/core/platform/voice_models.dart';
 import 'package:bellbird/features/infinity_fm/player/braun_radio_tune_choreography.dart';
@@ -544,18 +545,35 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const Key('music_pinned_lyric_btn')), findsOneWidget);
-        expect(find.text('《晚风》'), findsOneWidget);
+        expect(find.byKey(const Key('music_lyric_lock_btn')), findsOneWidget);
+        expect(find.text('晚风'), findsOneWidget);
+        expect(find.textContaining('《'), findsNothing);
         expect(find.textContaining('Take'), findsNothing);
+        expect(
+          find.byWidgetPredicate(
+            (w) => w is PlayerIcon && w.symbol == PlayerSymbol.lock,
+          ),
+          findsOneWidget,
+        );
 
-        // Tapping Pin unpins back to radio mode.
-        await tester.tap(find.byKey(const Key('music_pinned_lyric_btn')));
+        // Tapping Lock unlocks in-place back to radio mode WITHOUT stopping or hiding lyrics.
+        final startsBeforeUnlock = bridge.musicStartCalls.length;
+        final stopsBeforeUnlock = bridge.musicStopCount;
+        await tester.tap(find.byKey(const Key('music_lyric_lock_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 200));
 
         expect(ctrl.playbackMode, MusicPlaybackMode.radio);
         expect(ctrl.pinnedLyricId, isNull);
-        expect(find.byKey(const Key('music_pinned_lyric_btn')), findsNothing);
+        expect(bridge.musicStartCalls.length, startsBeforeUnlock);
+        expect(bridge.musicStopCount, stopsBeforeUnlock);
+        expect(find.byKey(const Key('music_lyric_lock_btn')), findsOneWidget);
+        expect(
+          find.byWidgetPredicate(
+            (w) => w is PlayerIcon && w.symbol == PlayerSymbol.lockOpen,
+          ),
+          findsOneWidget,
+        );
       },
     );
 
