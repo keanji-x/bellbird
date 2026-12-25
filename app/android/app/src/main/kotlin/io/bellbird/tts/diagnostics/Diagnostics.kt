@@ -310,6 +310,11 @@ internal data class DiagnosticSnapshot(
 private fun formatHex64(value: Long?): String =
     if (value == null) "unknown" else String.format(Locale.ROOT, "0x%x", value)
 
+internal fun selfCheckProtocol(modelFamily: ModelFamily): Int = when (modelFamily) {
+    ModelFamily.MUSIC -> 2
+    else -> 1
+}
+
 internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
@@ -413,8 +418,9 @@ internal fun diagnosticSnapshot(
         for ((i, stream) in (listOfNotNull(check) + streams).withIndex()) {
             appendLine()
             if (stream.route == Route.SELF_CHECK) {
+                val checkFamily = if (stream.modelFamily != ModelFamily.UNKNOWN) stream.modelFamily else env.modelFamily
                 appendLine("[SELF_CHECK]")
-                appendLine("protocol=1 outcome=${stream.outcome} verdict=$result")
+                appendLine("protocol=${selfCheckProtocol(checkFamily)} outcome=${stream.outcome} verdict=$result")
             } else {
                 appendLine("[${if (check == null) i + 1 else i}] ${stream.route} ${stream.outcome}")
             }

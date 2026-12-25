@@ -39,6 +39,9 @@ import io.bellbird.tts.diagnostics.StreamFacts
 import io.bellbird.tts.diagnostics.Target
 import io.bellbird.tts.diagnostics.Verdict
 import io.bellbird.tts.diagnostics.appendObservation
+import io.bellbird.tts.diagnostics.classifyMusicOpenOutcome
+import io.bellbird.tts.diagnostics.classifyMusicReadOutcome
+import io.bellbird.tts.diagnostics.selfCheckProtocol
 import io.bellbird.tts.diagnostics.classifyCrashKind
 import io.bellbird.tts.diagnostics.classifyCrashSite
 import io.bellbird.tts.diagnostics.classifyCrashThread
@@ -854,9 +857,18 @@ class DiagnosticsTest {
         assertEquals(Verdict.PCM_ANOMALY, verdict(base.copy(health = healthy.copy(peakAbs = 0)), ModelFamily.MUSIC))
         assertEquals(Verdict.PCM_ANOMALY, verdict(base.copy(health = healthy.copy(hardJumpCount = 1)), ModelFamily.MUSIC))
         assertEquals(Verdict.INCOMPLETE, verdict(base.copy(health = null), ModelFamily.MUSIC))
-        assertEquals(Verdict.ENGINE_NOT_READY, verdict(base.copy(outcome = Outcome.OPEN_FAILED), ModelFamily.MUSIC))
-        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = Outcome.READ_FAILED), ModelFamily.MUSIC))
+        assertEquals(Verdict.ENGINE_NOT_READY, verdict(base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_NOT_INIT)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_CANCELLED)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_INTERNAL)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicReadOutcome(EngineBridge.STATUS_ERR_CANCELLED)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicReadOutcome(EngineBridge.STATUS_ERR_INTERNAL)), ModelFamily.MUSIC))
         val rendered = buildString { appendObservation(base) }
         assertTrue(rendered.contains("total_ms=4000.00 audio_ms=10000.00 rtf=0.400"))
+
+        val musicSnap = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = base)
+        assertEquals(Verdict.HEALTHY, musicSnap.verdict)
+        assertTrue(musicSnap.report.contains("protocol=2 outcome=DONE verdict=HEALTHY"))
+        assertEquals(1, selfCheckProtocol(ModelFamily.VOXCPM2))
+        assertEquals(2, selfCheckProtocol(ModelFamily.MUSIC))
     }
 }

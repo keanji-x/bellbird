@@ -1,8 +1,11 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.diagnostics.Outcome
 import io.bellbird.tts.diagnostics.PublicSelfCheck
 import io.bellbird.tts.diagnostics.SelfCheckGate
 import io.bellbird.tts.diagnostics.SelfCheckModality
+import io.bellbird.tts.diagnostics.classifyMusicOpenOutcome
+import io.bellbird.tts.diagnostics.classifyMusicReadOutcome
 import io.bellbird.tts.engine.PlaybackAdmission
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
@@ -37,6 +40,14 @@ class PublicSelfCheckTest {
         assertEquals(SelfCheckModality.MUSIC, SelfCheckModality.fromCode(EngineBridge.MODALITY_MUSIC))
         assertNull(SelfCheckModality.fromCode(EngineBridge.MODALITY_UNKNOWN))
         assertNull(SelfCheckModality.fromCode(99))
+    }
+
+    @Test fun musicOpenAndReadStatusesMapToOutcomes() {
+        assertEquals(Outcome.OPEN_FAILED, classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_NOT_INIT))
+        assertEquals(Outcome.CANCELLED, classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_CANCELLED))
+        assertEquals(Outcome.REJECTED, classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_INTERNAL))
+        assertEquals(Outcome.CANCELLED, classifyMusicReadOutcome(EngineBridge.STATUS_ERR_CANCELLED))
+        assertEquals(Outcome.READ_FAILED, classifyMusicReadOutcome(EngineBridge.STATUS_ERR_INTERNAL))
     }
 
     @Test fun stereoWavHeaderValidatesAlignmentAndBounds() {

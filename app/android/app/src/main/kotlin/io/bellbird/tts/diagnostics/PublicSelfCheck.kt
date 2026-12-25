@@ -43,6 +43,17 @@ internal class SelfCheckGate {
     }
 }
 
+internal fun classifyMusicOpenOutcome(status: Int): Outcome = when (status) {
+    EngineBridge.STATUS_ERR_NOT_INIT -> Outcome.OPEN_FAILED
+    EngineBridge.STATUS_ERR_CANCELLED -> Outcome.CANCELLED
+    else -> Outcome.REJECTED
+}
+
+internal fun classifyMusicReadOutcome(status: Int): Outcome = when (status) {
+    EngineBridge.STATUS_ERR_CANCELLED -> Outcome.CANCELLED
+    else -> Outcome.READ_FAILED
+}
+
 /** Result of the fixed 10 s stereo instrumental music self-check benchmark. */
 internal data class MusicSelfCheckResult(
     val totalBytes: Long,
@@ -194,6 +205,7 @@ internal class PublicSelfCheck private constructor(
                 val statusOut = IntArray(1)
                 var cancelPtr = 0L
                 var handle = 0L
+                var cancelled = false
                 try {
                     measurement.outcome = Outcome.REJECTED
                     cancelPtr = EngineBridge.nativeCancelTokenNew()
@@ -204,14 +216,24 @@ internal class PublicSelfCheck private constructor(
                         outStatus = statusOut,
                         expectedGeneration = snapshot.generation,
                     )
-                    if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@executeWithAdmission null
+                    if (handle == 0L || statusOut[0] != EngineBridge.STATUS_OK) {
+                        val openOutcome = classifyMusicOpenOutcome(statusOut[0])
+                        measurement.outcome = openOutcome
+                        cancelled = openOutcome == Outcome.CANCELLED
+                        return@executeWithAdmission null
+                    }
                     measurement.outcome = Outcome.READ_FAILED
                     var totalBytes = 0L
                     var firstPcmMs: Long? = null
                     var size = 0
                     while (true) {
                         val status = EngineBridge.nativeMusicReadPcmInto(handle, buffer, meta)
-                        if (status != EngineBridge.STATUS_OK) return@executeWithAdmission null
+                        if (status != EngineBridge.STATUS_OK) {
+                            val readOutcome = classifyMusicReadOutcome(status)
+                            measurement.outcome = readOutcome
+                            cancelled = readOutcome == Outcome.CANCELLED
+                            return@executeWithAdmission null
+                        }
                         val count = meta[0]
                         val isFinal = meta[1] != 0
                         if (count < 0 || count > chunkBytes || count % EngineBridge.MUSIC_FRAME_BYTES != 0) {
@@ -263,7 +285,7 @@ internal class PublicSelfCheck private constructor(
                             if (cancelPtr != 0L) EngineBridge.nativeCancelTokenFree(cancelPtr)
                         }
                     } finally {
-                        Diagnostics.selfCheck = measurement.finish(false)
+                        Diagnostics.selfCheck = measurement.finish(cancelled)
                     }
                 }
             }
