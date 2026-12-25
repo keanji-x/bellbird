@@ -1,6 +1,14 @@
 {
   "downloads": "stable",
-  "preview": {},
+  "preview": {
+    "core_qcom": {
+      "tag": "v0.4.2-rc.1",
+      "file": "bellbird-v0.4.2-rc.1-qcom-arm64.apk",
+      "version_code": 40201,
+      "bytes": 61981981,
+      "sha256": "04f3f2eb0d7f5be87c61ca22f73260a2e75bed329371fc716ad846d995be2d8b"
+    }
+  },
   "devices": [
     {
       "soc": "sm8750",
@@ -45,7 +53,8 @@
   ],
   "notes": {
     "detect-v0.2.0": "查看手机芯片和 NPU 信息，无需安装主程序。检测结果不能证明语音合成已启用 NPU。\n\nCheck your chipset and NPU capabilities without installing Core. Detection alone does not verify NPU playback.",
-    "v0.4.1": "Bellbird 高通多架构主程序（v0.4.1），支持应用内选源直下 .bbpack 模型。\n\nBellbird Qualcomm multi-arch Core (v0.4.1) with in-app .bbpack downloads."
+    "v0.4.1": "Bellbird 高通多架构主程序（v0.4.1），支持应用内选源直下 .bbpack 模型。\n\nBellbird Qualcomm multi-arch Core (v0.4.1) with in-app .bbpack downloads.",
+    "v0.4.2-rc.1": "Bellbird 高通多架构主程序测试版（v0.4.2-rc.1），支持应用内选源直下 .bbpack 模型。\n\nBellbird Qualcomm multi-arch Core preview (v0.4.2-rc.1) with in-app .bbpack downloads."
   },
   "preview_warning": "v79 编译时出现架构参数警告，需实机确认 NPU 加载。 / The v79 compiler flagged the architecture parameter. NPU loading is unverified.",
   "scope": {
