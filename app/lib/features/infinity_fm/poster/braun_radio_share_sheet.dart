@@ -44,7 +44,6 @@ PunchPayload buildPunchPayloadForStation(
   String? captionOverride,
   int? bpmOverride,
   String? lyricsOverride,
-  bool isRolling = false,
   bool isTrack = false,
   bool usesBuiltinCaption = false,
 }) {
@@ -67,7 +66,6 @@ PunchPayload buildPunchPayloadForStation(
       effectiveCaption == FmStation.defaultStations[validBuiltinIdx].caption;
   return PunchPayload(
     isTrack: isTrack,
-    isRolling: isRolling,
     usesBuiltinCaption: useBuiltinFlag,
     paletteIndex: MorandiPalette.byIndex(station.paletteIndex).paletteIndex,
     frequencyMhz: station.frequencyMhz,
@@ -126,7 +124,6 @@ PunchPayload buildPunchPayloadForFavorite(
       : fallbackStation.caption;
   return PunchPayload(
     isTrack: true,
-    isRolling: false,
     usesBuiltinCaption:
         validBuiltinIdx != BraunPunchCodec.customStationIdx &&
         caption == FmStation.defaultStations[validBuiltinIdx].caption,
@@ -159,7 +156,6 @@ PunchPayload buildPunchPayloadForCachedTrack(
   if (cached == null) {
     return PunchPayload(
       isTrack: true,
-      isRolling: false,
       usesBuiltinCaption: false,
       paletteIndex:
           MorandiPalette.byIndex(defaultStation.paletteIndex).paletteIndex,
@@ -190,7 +186,6 @@ PunchPayload buildPunchPayloadForCachedTrack(
       : (station?.caption ?? '');
   return PunchPayload(
     isTrack: true,
-    isRolling: false,
     usesBuiltinCaption:
         validBuiltinIdx != BraunPunchCodec.customStationIdx &&
         caption == FmStation.defaultStations[validBuiltinIdx].caption,

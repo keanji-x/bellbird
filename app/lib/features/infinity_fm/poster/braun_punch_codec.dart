@@ -81,7 +81,6 @@ class PunchTier {
 class PunchPayload {
   const PunchPayload({
     required this.isTrack,
-    required this.isRolling,
     required this.usesBuiltinCaption,
     required this.paletteIndex,
     required this.frequencyMhz,
@@ -98,7 +97,6 @@ class PunchPayload {
   /// `seed == 0`). False for a pure station recipe where callers should allocate
   /// the next rolling seed (`seedOverride == null`).
   final bool isTrack;
-  final bool isRolling;
   final bool usesBuiltinCaption;
   final int paletteIndex; // 0..7
   final double frequencyMhz; // 88.0..108.0
@@ -112,7 +110,6 @@ class PunchPayload {
 
   PunchPayload withoutLyrics() => PunchPayload(
     isTrack: false,
-    isRolling: isRolling,
     usesBuiltinCaption: usesBuiltinCaption,
     paletteIndex: paletteIndex,
     frequencyMhz: frequencyMhz,
@@ -127,7 +124,9 @@ class PunchPayload {
 
   Map<String, Object?> toMap() => <String, Object?>{
     'isTrack': isTrack,
-    'isRolling': isRolling,
+    // Fixed false for wire compatibility with legacy Kotlin BraunPunchCodec
+    // and historical Punch Matrix v1 decoders.
+    'isRolling': false,
     'usesBuiltinCaption': usesBuiltinCaption,
     'paletteIndex': paletteIndex,
     'frequencyMhz': frequencyMhz,
@@ -145,7 +144,6 @@ class PunchPayload {
       identical(this, other) ||
       other is PunchPayload &&
           other.isTrack == isTrack &&
-          other.isRolling == isRolling &&
           other.usesBuiltinCaption == usesBuiltinCaption &&
           other.paletteIndex == paletteIndex &&
           (other.frequencyMhz - frequencyMhz).abs() < 0.05 &&
@@ -160,7 +158,6 @@ class PunchPayload {
   @override
   int get hashCode => Object.hash(
     isTrack,
-    isRolling,
     usesBuiltinCaption,
     paletteIndex,
     (frequencyMhz * 10).round(),

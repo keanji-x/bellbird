@@ -1188,7 +1188,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioStatusPaused => '已暂停 · 点击继续';
 
   @override
-  String get radioStatusPlayingPreparing => '∞ 无极续写中 · 正在准备下一段…';
+  String get radioStatusPlayingPreparing => '电台播放中';
 
   @override
   String get radioStatusPlayingFavorite => '正在播放本地收藏片段';
@@ -1284,9 +1284,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioQualityIII => 'III 录音室';
 
   @override
-  String get radioProbeAction => '试测';
-
-  @override
   String get radioWriteLyricsEntry => '写一段歌词';
 
   @override
@@ -1375,9 +1372,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioSectionInterlude => '间奏';
-
-  @override
-  String get radioAddInterlude => '间奏';
 
   @override
   String get radioRemoveBlock => '移除此段';
@@ -1548,14 +1542,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioPromoteFavoriteTooltip => '补点收藏';
 
   @override
-  String get radioRollingActiveHint => '同曲乐思延展中 · 正在续写下一段';
-
-  @override
-  String radioRollingExtendedCount(int count) {
-    return '已无缝延展 $count 段';
-  }
-
-  @override
   String radioUpNextPreparingPct(int pct) {
     return '正在编曲下一首 · $pct%';
   }
@@ -1567,11 +1553,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioUpNextReadyTap => '下一首已就绪 · 轻触切入 ›';
-
-  @override
-  String radioRollingUpNextReadyTap(int bufferedSecs) {
-    return '下一段已就绪 +${bufferedSecs}s · 轻触切入 ›';
-  }
 
   @override
   String get radioSharePosterTooltip => '分享收音机海报';
@@ -1695,9 +1676,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
-
-  @override
-  String get radioPosterRollingBadge => '∞ ROLLING';
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';

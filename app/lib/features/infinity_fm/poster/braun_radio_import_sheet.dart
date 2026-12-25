@@ -39,7 +39,6 @@ PunchPayload? parseDecodedPunchPayload(Map<String, Object?>? map) {
   final seed = parseInt(map['seed'], 0) & 0xFFFFFFFF;
   return PunchPayload(
     isTrack: map['isTrack'] == true,
-    isRolling: map['isRolling'] == true,
     usesBuiltinCaption: usesBuiltinCaption,
     paletteIndex: paletteIdx,
     frequencyMhz: double.parse(freq.toStringAsFixed(1)),
@@ -120,8 +119,7 @@ class _BraunRadioImportSheetContent extends StatelessWidget {
         : (builtin?.caption ?? '');
     final metaLine = payload.isTrack
         ? '${payload.bpm} BPM · SEED #${payload.seed}'
-            '${payload.isRolling ? ' · ∞ ROLLING' : ''}'
-        : '${payload.bpm} BPM${payload.isRolling ? ' · ∞ ROLLING' : ''}';
+        : '${payload.bpm} BPM';
 
     return BraunSheetScaffold(
       key: const Key('braun_radio_import_sheet'),

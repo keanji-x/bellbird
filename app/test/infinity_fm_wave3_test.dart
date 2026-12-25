@@ -1310,8 +1310,6 @@ void main() {
           expect(tester.takeException(), isNull, reason: 'locale=$locale width=$width');
           final strings = AppStrings.of(tester.element(find.byType(InfinityFmCanvas)));
           expect(strings.radioPrevTooltip, isNotEmpty);
-          // P2-6: No premature Wave 4 "00:00" promise in Wave 3 rolling hint.
-          expect(strings.radioRollingActiveHint, isNot(contains('00:00')));
         }
       }
     });

@@ -1239,8 +1239,7 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioStatusPaused => 'หยุดชั่วคราว · แตะเพื่อเล่นต่อ';
 
   @override
-  String get radioStatusPlayingPreparing =>
-      '∞ โหมดต่อเนื่อง · กำลังเตรียมช่วงถัดไป…';
+  String get radioStatusPlayingPreparing => 'กำลังเล่นวิทยุ';
 
   @override
   String get radioStatusPlayingFavorite => 'กำลังเล่นคลิป WAV ที่บันทึกไว้';
@@ -1336,9 +1335,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioQualityIII => 'III สตูดิโอ';
 
   @override
-  String get radioProbeAction => 'ทดสอบ';
-
-  @override
   String get radioWriteLyricsEntry => 'เขียนเนื้อเพลง';
 
   @override
@@ -1430,9 +1426,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioSectionInterlude => 'อินเทอร์ลูด';
-
-  @override
-  String get radioAddInterlude => 'อินเทอร์ลูด';
 
   @override
   String get radioRemoveBlock => 'ลบท่อนนี้';
@@ -1608,14 +1601,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioPromoteFavoriteTooltip => 'บันทึกเป็นรายการโปรด';
 
   @override
-  String get radioRollingActiveHint => 'ทำนองต่อเนื่อง · กำลังต่อช่วงถัดไป';
-
-  @override
-  String radioRollingExtendedCount(int count) {
-    return 'ต่อทำนองไร้รอยต่อ $count ช่วง';
-  }
-
-  @override
   String radioUpNextPreparingPct(int pct) {
     return 'กำลังเรียบเรียงเพลงถัดไป · $pct%';
   }
@@ -1627,11 +1612,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioUpNextReadyTap => 'เพลงถัดไปพร้อมแล้ว · แตะเพื่อเล่น ›';
-
-  @override
-  String radioRollingUpNextReadyTap(int bufferedSecs) {
-    return 'ช่วงถัดไปพร้อม +$bufferedSecs วิ · แตะ ›';
-  }
 
   @override
   String get radioSharePosterTooltip => 'แชร์โปสเตอร์วิทยุ';
@@ -1763,9 +1743,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
-
-  @override
-  String get radioPosterRollingBadge => '∞ ROLLING';
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';

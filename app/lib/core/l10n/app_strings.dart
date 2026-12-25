@@ -713,7 +713,6 @@ class AppStrings {
   String get radioQualityI => _l10n.radioQualityI;
   String get radioQualityII => _l10n.radioQualityII;
   String get radioQualityIII => _l10n.radioQualityIII;
-  String get radioProbeAction => _l10n.radioProbeAction;
   String get radioWriteLyricsEntry => _l10n.radioWriteLyricsEntry;
   String get radioStationCreateTitle => _l10n.radioStationCreateTitle;
   String get radioStationEditTitle => _l10n.radioStationEditTitle;
@@ -779,7 +778,6 @@ class AppStrings {
   String get radioSectionBridge => _l10n.radioSectionBridge;
   String get radioSectionOutro => _l10n.radioSectionOutro;
   String get radioSectionInterlude => _l10n.radioSectionInterlude;
-  String get radioAddInterlude => _l10n.radioAddInterlude;
   String get radioRemoveBlock => _l10n.radioRemoveBlock;
   String get radioLibraryArchiveTitle => _l10n.radioLibraryArchiveTitle;
   String get radioTabSongs => _l10n.radioTabSongs;
@@ -813,12 +811,9 @@ class AppStrings {
   String radioResumeCacheSubhint(int count) => _l10n.radioResumeCacheSubhint(count);
   String radioRecentCacheEntry(int count) => _l10n.radioRecentCacheEntry(count);
   String get radioPromoteFavoriteTooltip => _l10n.radioPromoteFavoriteTooltip;
-  String get radioRollingActiveHint => _l10n.radioRollingActiveHint;
-  String radioRollingExtendedCount(int count) => _l10n.radioRollingExtendedCount(count);
   String radioUpNextPreparingPct(int pct) => _l10n.radioUpNextPreparingPct(pct);
   String radioUpNextPreparingStage(String stage) => _l10n.radioUpNextPreparingStage(stage);
   String get radioUpNextReadyTap => _l10n.radioUpNextReadyTap;
-  String radioRollingUpNextReadyTap(int bufferedSecs) => _l10n.radioRollingUpNextReadyTap(bufferedSecs);
   String get radioSharePosterTooltip => _l10n.radioSharePosterTooltip;
   String get radioImportPosterTooltip => _l10n.radioImportPosterTooltip;
   String get radioShareTrackTitle => _l10n.radioShareTrackTitle;
@@ -863,7 +858,6 @@ class AppStrings {
       _l10n.radioImportTierBadge(tier, cols, rows);
   String get radioPosterScanCaption => _l10n.radioPosterScanCaption;
   String get radioPosterScanStationCaption => _l10n.radioPosterScanStationCaption;
-  String get radioPosterRollingBadge => _l10n.radioPosterRollingBadge;
   String get radioPosterOnAirBadge => _l10n.radioPosterOnAirBadge;
   String get readingLanguageSheetTitle => _l10n.readingLanguageSheetTitle;
   String get readingLanguageTooltip => _l10n.readingLanguageTooltip;

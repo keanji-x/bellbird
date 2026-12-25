@@ -313,7 +313,6 @@ class InfinityFmFlowCoordinator {
         nextTune.customCaption.trim().isEmpty &&
         nextTune.bpm == null &&
         nextTune.keyscale == null &&
-        nextTune.rollingContinuation == beforeTune.rollingContinuation &&
         nextTune.renderMode == beforeTune.renderMode &&
         nextTune.activeLyricId == beforeTune.activeLyricId &&
         (nextTune.customLyrics ?? '') == (beforeTune.customLyrics ?? '') &&
@@ -336,7 +335,6 @@ class InfinityFmFlowCoordinator {
           nextTune.customCaption.trim() == beforeTune.customCaption.trim() &&
           nextTune.bpm == beforeTune.bpm &&
           nextTune.keyscale == beforeTune.keyscale &&
-          nextTune.rollingContinuation == beforeTune.rollingContinuation &&
           nextTune.renderMode == beforeTune.renderMode;
       if (onlyLyricCleared) {
         await controller.unlockLyricToRadio(startImmediately: true);
@@ -380,7 +378,6 @@ class InfinityFmFlowCoordinator {
           nextTune.customCaption.trim() == beforeTune.customCaption.trim() &&
           nextTune.bpm == beforeTune.bpm &&
           nextTune.keyscale == beforeTune.keyscale &&
-          nextTune.rollingContinuation == beforeTune.rollingContinuation &&
           nextTune.renderMode == beforeTune.renderMode;
       if (onlyLyricChanged) {
         await controller.singLyricImmediately(targetLyricId);
@@ -592,7 +589,6 @@ class InfinityFmFlowCoordinator {
       captionOverride: tune.effectiveCaption,
       bpmOverride: tune.effectiveBpm,
       lyricsOverride: tune.effectiveLyrics,
-      isRolling: tune.rollingContinuation,
       // Preserve valid seed == 0 whenever an active track segment exists.
       isTrack: controller.segmentId.isNotEmpty || controller.currentSeed > 0,
       usesBuiltinCaption: !tune.hasCustomCaption,
@@ -797,7 +793,6 @@ class InfinityFmFlowCoordinator {
       customLyrics: payload.lyrics,
       activeLyricId: savedLyricId,
       bpm: payload.bpm,
-      rollingContinuation: payload.isRolling,
       renderMode: controller.tune.renderMode,
     );
     if (awaitActivationReady != null) {

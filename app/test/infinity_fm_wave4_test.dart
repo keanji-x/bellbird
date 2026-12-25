@@ -166,15 +166,12 @@ void main() {
       ctrl.dispose();
     });
 
-    testWidgets('renders continuous MM:SS ∞ timecode (02:14 ∞) and extended count when > 1', (tester) async {
+    testWidgets('renders standard MM:SS timecode without ∞ rolling UI and preserves replay source badge', (tester) async {
       final viewState = InfinityFmViewState(
         station: FmStation.defaultStations.first,
-        tune: const MusicTuneConfig(rollingContinuation: true),
+        tune: const MusicTuneConfig(),
         state: MusicPlaybackState.playing,
-        rollingContinuation: true,
-        rollingAccumulatedMs: 120000, // 02:00
-        rollingSegmentCount: 5,
-        positionMs: 14000, // +00:14 => 02:14 ∞
+        positionMs: 14000,
         durationMs: 28160,
         seekableMs: 28160,
       );
@@ -189,9 +186,47 @@ void main() {
           ),
         ),
       );
-      expect(find.text('02:14 ∞'), findsOneWidget);
-      expect(find.byKey(const Key('music_rolling_extended_text')), findsOneWidget);
-      expect(find.text('已无缝延展 5 段'), findsOneWidget);
+      expect(find.text('00:14'), findsOneWidget);
+      expect(
+        tester.widget<Text>(find.byKey(const Key('music_timecode_text'))).data,
+        '00:14',
+      );
+      expect(find.byKey(const Key('music_rolling_extended_text')), findsNothing);
+      final playingStatus = tester
+          .widget<Text>(find.byKey(const Key('music_status_text')))
+          .data!;
+      expect(playingStatus, '电台播放中');
+      expect(playingStatus, isNot(contains('∞')));
+      expect(playingStatus, isNot(contains('续写')));
+
+      // Prebuffer fallback (no pct / no stage) also stays clean without ∞ or 续写.
+      await tester.pumpWidget(
+        _wrap(
+          locale: const Locale('zh'),
+          child: InfinityFmCanvas(
+            palette: MorandiPalette.slateMist,
+            viewState: InfinityFmViewState(
+              station: FmStation.defaultStations.first,
+              tune: const MusicTuneConfig(),
+              state: MusicPlaybackState.playing,
+              prebuffering: true,
+              bufferedNext: false,
+              prebufferStage: MusicGenStage.none,
+              positionMs: 14000,
+              durationMs: 28160,
+              seekableMs: 28160,
+            ),
+            onOpenTune: () {},
+            onFavorite: () {},
+          ),
+        ),
+      );
+      final fallbackStatus = tester
+          .widget<Text>(find.byKey(const Key('music_up_next_preparing_text')))
+          .data!;
+      expect(fallbackStatus, '电台播放中');
+      expect(fallbackStatus, isNot(contains('∞')));
+      expect(fallbackStatus, isNot(contains('续写')));
 
       // P2-3: Pure Replay ready (no bufferedNext / no prebuffering) shows ♥ / ↺ source badge.
       await tester.pumpWidget(
@@ -218,31 +253,6 @@ void main() {
       );
       expect(find.byKey(const Key('music_up_next_source_badge')), findsOneWidget);
       expect(find.text('↺'), findsOneWidget);
-
-      // Single rolling segment hides extended badge.
-      await tester.pumpWidget(
-        _wrap(
-          locale: const Locale('zh'),
-          child: InfinityFmCanvas(
-            palette: MorandiPalette.slateMist,
-            viewState: InfinityFmViewState(
-              station: FmStation.defaultStations.first,
-              tune: const MusicTuneConfig(rollingContinuation: true),
-              state: MusicPlaybackState.playing,
-              rollingContinuation: true,
-              rollingAccumulatedMs: 0,
-              rollingSegmentCount: 1,
-              positionMs: 8000,
-              durationMs: 28160,
-              seekableMs: 28160,
-            ),
-            onOpenTune: () {},
-            onFavorite: () {},
-          ),
-        ),
-      );
-      expect(find.text('00:08 ∞'), findsOneWidget);
-      expect(find.byKey(const Key('music_rolling_extended_text')), findsNothing);
     });
 
     testWidgets('Up Next shows preparing progress, ready >=48dp tappable chip calls onSkip, and respects banner precedence', (tester) async {
@@ -354,16 +364,13 @@ void main() {
       expect(find.byKey(const Key('music_up_next_ready_btn')), findsNothing);
     });
 
-    testWidgets('zero overflow at 320dp & 360dp across 4 locales at 1.35x in rolling+UpNext states and preserves bare 48px play with animation-free wave', (tester) async {
+    testWidgets('zero overflow at 320dp & 360dp across 4 locales at 1.35x in UpNext states and preserves bare 48px play with animation-free wave', (tester) async {
       addTearDown(tester.view.reset);
 
-      final rollingReady = InfinityFmViewState(
+      final radioReady = InfinityFmViewState(
         station: FmStation.defaultStations.first,
-        tune: const MusicTuneConfig(rollingContinuation: true),
+        tune: const MusicTuneConfig(),
         state: MusicPlaybackState.playing,
-        rollingContinuation: true,
-        rollingAccumulatedMs: 112000,
-        rollingSegmentCount: 4,
         bufferedNext: true,
         bufferedMs: 28000,
         positionMs: 22000,
@@ -383,7 +390,7 @@ void main() {
         seekableMs: 28160,
       );
 
-      for (final vs in [rollingReady, radioPreparing]) {
+      for (final vs in [radioReady, radioPreparing]) {
         for (final locale in const [Locale('en'), Locale('zh'), Locale('es'), Locale('th')]) {
           for (final width in const [320.0, 360.0]) {
             tester.view.physicalSize = Size(width, 720);
@@ -525,8 +532,7 @@ void main() {
       ctrl.dispose();
     });
 
-    testWidgets('R3 P2: rolling timecode stays steady at 00:56 ∞ during waitingForLatePrebuffer and isPromotedBuffering without flashing 00:00', (tester) async {
-      // 1. Late prebuffer wait (state == idle, waitingForLatePrebuffer == true, positionMs == 0).
+    testWidgets('late prebuffer wait hides resume hint and never shows ∞ rolling timecode', (tester) async {
       await tester.pumpWidget(
         _wrap(
           locale: const Locale('zh'),
@@ -534,60 +540,7 @@ void main() {
             palette: MorandiPalette.slateMist,
             viewState: InfinityFmViewState(
               station: FmStation.defaultStations.first,
-              tune: const MusicTuneConfig(rollingContinuation: true),
-              state: MusicPlaybackState.idle,
-              waitingForLatePrebuffer: true,
-              rollingContinuation: true,
-              rollingAccumulatedMs: 56000,
-              rollingSegmentCount: 3,
-              positionMs: 0,
-              durationMs: 28160,
-              seekableMs: 0,
-            ),
-            onOpenTune: () {},
-            onFavorite: () {},
-          ),
-        ),
-      );
-      expect(find.text('00:56 ∞'), findsOneWidget);
-      expect(find.text('00:00'), findsNothing);
-
-      // 2. Promoted buffering wait (state == generating, isPromotedBuffering == true, positionMs == 0).
-      await tester.pumpWidget(
-        _wrap(
-          locale: const Locale('zh'),
-          child: InfinityFmCanvas(
-            palette: MorandiPalette.slateMist,
-            viewState: InfinityFmViewState(
-              station: FmStation.defaultStations.first,
-              tune: const MusicTuneConfig(rollingContinuation: true),
-              state: MusicPlaybackState.generating,
-              isPromotedBuffering: true,
-              stage: MusicGenStage.decodingAudio,
-              rollingContinuation: true,
-              rollingAccumulatedMs: 56000,
-              rollingSegmentCount: 3,
-              positionMs: 0,
-              durationMs: 28160,
-              seekableMs: 0,
-            ),
-            onOpenTune: () {},
-            onFavorite: () {},
-          ),
-        ),
-      );
-      expect(find.text('00:56 ∞'), findsOneWidget);
-      expect(find.text('00:00'), findsNothing);
-
-      // 3. Resume candidate must NOT mask rolling late-prebuffer wait.
-      await tester.pumpWidget(
-        _wrap(
-          locale: const Locale('zh'),
-          child: InfinityFmCanvas(
-            palette: MorandiPalette.slateMist,
-            viewState: InfinityFmViewState(
-              station: FmStation.defaultStations.first,
-              tune: const MusicTuneConfig(rollingContinuation: true),
+              tune: const MusicTuneConfig(),
               state: MusicPlaybackState.idle,
               waitingForLatePrebuffer: true,
               resumeCandidate: const MusicCachedTrack(
@@ -600,9 +553,6 @@ void main() {
                 sizeBytes: 5406720,
                 createdAtMs: 1000,
               ),
-              rollingContinuation: true,
-              rollingAccumulatedMs: 56000,
-              rollingSegmentCount: 3,
               positionMs: 0,
               durationMs: 28160,
               seekableMs: 0,
@@ -612,7 +562,8 @@ void main() {
           ),
         ),
       );
-      expect(find.text('00:56 ∞'), findsOneWidget);
+      expect(find.text('00:00'), findsOneWidget);
+      expect(find.textContaining('∞'), findsNothing);
       expect(find.byKey(const Key('music_resume_hint')), findsNothing);
     });
 
