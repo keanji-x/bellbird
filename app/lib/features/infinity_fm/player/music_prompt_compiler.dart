@@ -34,15 +34,33 @@ class MusicTrackPlan {
     required this.estimatedLyricTokens,
     required this.lyricTokenLimit,
     required this.exceedsLyricCapacity,
+    this.estimatedPromptTokens = 0,
+    this.promptTokenLimit = MusicPromptCompiler.defaultPromptMaxTokens,
+    this.exceedsPromptCapacity = false,
+    this.combinedTextTokens = 0,
+    this.textBudgetLimit = MusicPromptCompiler.defaultTextBudgetTokens,
+    this.exceedsTextBudget = false,
   });
 
   final String planId, stationId, compiledCaption, compiledLyrics;
   final String keyscale, timesignature;
   final MusicPlaybackMode mode;
   final MusicRenderMode renderMode;
-  final int stationRevision, bpm, seed, estimatedLyricTokens, lyricTokenLimit;
+  final int stationRevision,
+      bpm,
+      seed,
+      estimatedLyricTokens,
+      lyricTokenLimit,
+      estimatedPromptTokens,
+      promptTokenLimit,
+      combinedTextTokens,
+      textBudgetLimit;
   final double durationSecs;
-  final bool allowRolling, isVocal, exceedsLyricCapacity;
+  final bool allowRolling,
+      isVocal,
+      exceedsLyricCapacity,
+      exceedsPromptCapacity,
+      exceedsTextBudget;
   final String? lyricId, lyricTitleSnapshot, lyricsSnapshot;
   final int? lyricRevision;
 
@@ -51,6 +69,8 @@ class MusicTrackPlan {
     durationSecs, bpm, keyscale, timesignature, seed, renderMode, allowRolling,
     lyricId, lyricRevision, lyricTitleSnapshot, lyricsSnapshot, isVocal,
     estimatedLyricTokens, lyricTokenLimit, exceedsLyricCapacity,
+    estimatedPromptTokens, promptTokenLimit, exceedsPromptCapacity,
+    combinedTextTokens, textBudgetLimit, exceedsTextBudget,
   ];
 
   /// Serializes this plan to Rust `MusicRequestParams` JSON (`language=auto`).
@@ -103,7 +123,15 @@ class MusicPromptCompiler {
   static const double defaultInstrumentalDurationSecs = 28.16;
   static const double defaultMinVocalWindowSecs = 29.44;
   static const double defaultMaxVocalDurationSecs = 106.24;
+  static const int defaultPromptMaxTokens = 256;
   static const int defaultLyricsMaxTokens = 384;
+  static const int defaultTextBudgetTokens = 510;
+  /// Conservative token footprint for Rust `prepare_song`'s instrumental
+  /// lyrics block (`# Languages\nunknown\n\n# Lyric\n[Instrumental]` + `eos\n`).
+  static const int defaultInstrumentalLyricTokens = 14;
+  static const int _promptTemplateEnvelopeTokens = 48;
+  /// Trailing suffix (`eos + "\n"`, 2 tokens) + at least 1 body token.
+  static const int _minSideTokens = 3;
 
   static final _multiSpaceRe = RegExp(r'\s+');
   static final _trailingClausePunctRe = RegExp(r'[,;\s]+$');
@@ -361,6 +389,20 @@ class MusicPromptCompiler {
     );
   }
 
+  /// Conservative token estimate aligned against native `prepare_song` prompt
+  /// template bounds so callers can warn before hitting `promptMaxTokens` or
+  /// `textBudgetTokens` without truncating text.
+  static int estimatePromptTokens(String compiledCaption) {
+    final trimmed = _normalizeLyrics(compiledCaption);
+    if (trimmed.isEmpty) return 0;
+    final a = _analyzeLyrics(trimmed);
+    return _promptTemplateEnvelopeTokens +
+        (a.tags * 3) +
+        a.bodyTokens +
+        (a.newlines / 2.0).ceil() +
+        (a.punctuation / 3.0).ceil();
+  }
+
   /// Conservative token estimate aligned against native tokenizer bounds so
   /// callers can warn before hitting `lyricsMaxTokens` without truncating text.
   static int estimateLyricTokens(String rawLyrics) {
@@ -460,6 +502,19 @@ class MusicPromptCompiler {
         : (capabilities != null && capabilities.recommendedSegmentMs > 0)
         ? _roundHundredths((capabilities.recommendedSegmentMs / 1000.0).clamp(2.0, 120.0))
         : defaultInstrumentalDurationSecs;
+    final compiledCaption = compileCaption(
+      baseCaption: baseCaption,
+      isVocal: isVocal,
+    );
+    final promptLimit =
+        (capabilities != null && capabilities.promptMaxTokens > 0)
+        ? capabilities.promptMaxTokens
+        : defaultPromptMaxTokens;
+    final textBudgetLimit =
+        (capabilities != null && capabilities.textBudgetTokens > 0)
+        ? capabilities.textBudgetTokens
+        : defaultTextBudgetTokens;
+    final estPromptTokens = estimatePromptTokens(compiledCaption);
     final tokenLimit = (capabilities != null && capabilities.lyricsMaxTokens > 0)
         ? capabilities.lyricsMaxTokens
         : defaultLyricsMaxTokens;
@@ -470,6 +525,16 @@ class MusicPromptCompiler {
               (analysis.newlines / 2.0).ceil() +
               (analysis.punctuation / 3.0).ceil()
         : 0;
+    final effectiveLyricBudgetTokens = isVocal
+        ? estTokens
+        : defaultInstrumentalLyricTokens;
+    final effectivePromptLimit = math.min(
+      promptLimit,
+      math.max(1, textBudgetLimit - _minSideTokens),
+    );
+    final cappedPrompt = math.min(estPromptTokens, promptLimit);
+    final cappedLyrics = math.min(effectiveLyricBudgetTokens, tokenLimit);
+    final combinedTextTokens = cappedPrompt + cappedLyrics;
     final cleanLyricId = (isVocal && lyricId != null && lyricId.trim().isNotEmpty)
         ? lyricId.trim()
         : null;
@@ -486,7 +551,7 @@ class MusicPromptCompiler {
       mode: mode,
       stationId: stationId,
       stationRevision: safeRev,
-      compiledCaption: compileCaption(baseCaption: baseCaption, isVocal: isVocal),
+      compiledCaption: compiledCaption,
       compiledLyrics: compiledLyrics,
       durationSecs: durationSecs,
       bpm: safeBpm,
@@ -503,6 +568,12 @@ class MusicPromptCompiler {
       estimatedLyricTokens: estTokens,
       lyricTokenLimit: tokenLimit,
       exceedsLyricCapacity: isVocal && estTokens > tokenLimit,
+      estimatedPromptTokens: estPromptTokens,
+      promptTokenLimit: promptLimit,
+      exceedsPromptCapacity: estPromptTokens > effectivePromptLimit,
+      combinedTextTokens: combinedTextTokens,
+      textBudgetLimit: textBudgetLimit,
+      exceedsTextBudget: combinedTextTokens > textBudgetLimit,
     );
   }
 }

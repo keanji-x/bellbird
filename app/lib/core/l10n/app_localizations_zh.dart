@@ -1736,6 +1736,17 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
+  String radioLyricEstimateOverCombinedBudget(String duration) {
+    return '约 $duration · 描述与词量偏长';
+  }
+
+  @override
+  String get radioPromptBudgetOverWarning => '声音描述偏长，生成时可能被截断';
+
+  @override
+  String get radioCombinedTextBudgetWarning => '描述与歌词合计偏长，生成时可能被截断';
+
+  @override
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station 已出声 · 继续写词不打断';
   }

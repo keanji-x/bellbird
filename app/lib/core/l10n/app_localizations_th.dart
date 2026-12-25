@@ -1804,6 +1804,19 @@ class AppLocalizationsTh extends AppLocalizations {
   }
 
   @override
+  String radioLyricEstimateOverCombinedBudget(String duration) {
+    return '~$duration · คำอธิบายและคำร้องยาว';
+  }
+
+  @override
+  String get radioPromptBudgetOverWarning =>
+      'คำอธิบายเสียงยาวเกินไป อาจถูกตัดทอน';
+
+  @override
+  String get radioCombinedTextBudgetWarning =>
+      'คำอธิบายและเนื้อเพลงรวมกันยาวเกินไป อาจถูกตัดทอน';
+
+  @override
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station กำลังเล่น · เขียนต่อได้เลย';
   }

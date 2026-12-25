@@ -18,6 +18,7 @@ export 'braun_tactile_controls.dart' show FmStationReadiness;
 /// Callback bundle connecting the Composer sheet to [MusicRadioController].
 class RadioComposerHooks {
   const RadioComposerHooks({
+    this.capabilities,
     this.stations = FmStation.defaultStations,
     this.stationReadiness,
     this.readinessListenable,
@@ -42,6 +43,7 @@ class RadioComposerHooks {
     this.onShareStation,
   });
 
+  final MusicCapabilities? capabilities;
   final List<FmStation> stations;
   final Map<String, FmStationReadiness>? stationReadiness;
   final Listenable? readinessListenable;
@@ -126,6 +128,8 @@ class _RadioComposerSheetContent extends StatefulWidget {
       _RadioComposerSheetContentState();
 }
 
+enum _PromptBudgetWarning { none, prompt, combined }
+
 class _RadioComposerSheetContentState
     extends State<_RadioComposerSheetContent> {
   late List<FmStation> _stations;
@@ -140,6 +144,8 @@ class _RadioComposerSheetContentState
   late MusicRenderMode _renderMode;
   String? _saveError;
   late final TextEditingController _captionCtrl;
+  _PromptBudgetWarning _lastPromptWarning = _PromptBudgetWarning.none;
+  bool _suppressCaptionListener = false;
 
   @override
   void initState() {
@@ -159,12 +165,57 @@ class _RadioComposerSheetContentState
     _rollingContinuation = widget.initialTune.rollingContinuation;
     _renderMode = widget.initialTune.renderMode;
     _captionCtrl = TextEditingController(text: widget.initialTune.customCaption);
+    _lastPromptWarning = _evaluatePromptBudgetWarning();
+    _captionCtrl.addListener(_handleCaptionChanged);
   }
 
   @override
   void dispose() {
+    _captionCtrl.removeListener(_handleCaptionChanged);
     _captionCtrl.dispose();
     super.dispose();
+  }
+
+  _PromptBudgetWarning _evaluatePromptBudgetWarning() {
+    final active = _activeStation;
+    final caption = _captionCtrl.text.trim();
+    final effectiveCaption = caption.isNotEmpty ? caption : active.caption;
+    final effectiveLyrics = (_customLyrics ?? active.defaultLyrics).trim();
+    final plan = MusicPromptCompiler.compile(
+      stationId: active.id,
+      stationRevision: active.stationRevision,
+      baseCaption: effectiveCaption,
+      bpm: (_bpm ?? active.bpm).clamp(60, 160),
+      keyscale: (_keyscale?.trim().isNotEmpty == true)
+          ? _keyscale!.trim()
+          : active.keyscale,
+      timesignature: active.timesignature,
+      seed: 0,
+      renderMode: _renderMode,
+      mode: MusicPlaybackMode.lockedOneShot,
+      lyrics: effectiveLyrics,
+      capabilities: widget.hooks.capabilities,
+    );
+    if (plan.exceedsPromptCapacity) return _PromptBudgetWarning.prompt;
+    if (plan.exceedsTextBudget) return _PromptBudgetWarning.combined;
+    return _PromptBudgetWarning.none;
+  }
+
+  void _handleCaptionChanged() {
+    if (_suppressCaptionListener) return;
+    final next = _evaluatePromptBudgetWarning();
+    if (next != _lastPromptWarning && mounted) {
+      setState(() => _lastPromptWarning = next);
+    }
+  }
+
+  void _clearCaptionSilently() {
+    _suppressCaptionListener = true;
+    try {
+      _captionCtrl.clear();
+    } finally {
+      _suppressCaptionListener = false;
+    }
   }
 
   FmStation get _activeStation =>
@@ -205,7 +256,7 @@ class _RadioComposerSheetContentState
       _stationChanged = true;
       _bpm = null;
       _keyscale = null;
-      _captionCtrl.clear();
+      _clearCaptionSilently();
       if (_activeLyricId == null) _customLyrics = null;
     });
   }
@@ -269,7 +320,7 @@ class _RadioComposerSheetContentState
           ..sort((a, b) => a.frequencyMhz.compareTo(b.frequencyMhz));
         _presetId = created.id;
         _stationChanged = true;
-        _captionCtrl.clear();
+        _clearCaptionSilently();
         _bpm = null;
       });
     } else if (existing != null && res is FmStationSaved) {
@@ -353,6 +404,10 @@ class _RadioComposerSheetContentState
   Future<void> _openStationery() async {
     final active = _activeStation;
     final activeBpm = (_bpm ?? active.bpm).clamp(60, 160);
+    final draftCaption = _captionCtrl.text.trim();
+    final effectiveStation = draftCaption.isNotEmpty
+        ? active.copyWith(caption: draftCaption)
+        : active;
     final existingDraft = _activeLyricId == null
         ? null
         : _lookupLyric(_activeLyricId!);
@@ -373,11 +428,18 @@ class _RadioComposerSheetContentState
       liveAudioHintBuilder: widget.hooks.liveAudioHintBuilder,
       estimateDurationLabel: widget.hooks.estimateDurationLabel == null
           ? null
-          : (raw) => widget.hooks.estimateDurationLabel!(raw, active, activeBpm),
+          : (raw) => widget.hooks.estimateDurationLabel!(
+              raw,
+              effectiveStation,
+              activeBpm,
+            ),
       isDurationOverCapacity: widget.hooks.isDurationOverCapacity == null
           ? null
-          : (raw) =>
-                widget.hooks.isDurationOverCapacity!(raw, active, activeBpm),
+          : (raw) => widget.hooks.isDurationOverCapacity!(
+              raw,
+              effectiveStation,
+              activeBpm,
+            ),
       languageController: widget.languageController,
       onSaveDraft: widget.hooks.onSaveLyricDraft == null
           ? null
@@ -457,6 +519,8 @@ class _RadioComposerSheetContentState
     final activeBpm = (_bpm ?? active.bpm).clamp(60, 160);
     final activeProbe = widget.hooks.probeRecords[_renderMode];
     final effectiveLyrics = (_customLyrics ?? active.defaultLyrics).trim();
+    final promptWarning = _evaluatePromptBudgetWarning();
+    _lastPromptWarning = promptWarning;
     final danger = pal.danger;
 
     final probeSecondaryLabel = activeProbe != null
@@ -523,6 +587,18 @@ class _RadioComposerSheetContentState
                 minLines: 1,
                 maxLines: 2,
               ),
+              if (promptWarning != _PromptBudgetWarning.none) ...[
+                const SizedBox(height: 4),
+                Text(
+                  promptWarning == _PromptBudgetWarning.prompt
+                      ? s.radioPromptBudgetOverWarning
+                      : s.radioCombinedTextBudgetWarning,
+                  key: const Key('radio_tune_prompt_budget_warning'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: pal.warning, fontSize: 12),
+                ),
+              ],
               const SizedBox(height: 8),
               BraunSectionLabel(
                 palette: pal,

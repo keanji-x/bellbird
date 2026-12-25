@@ -90,42 +90,82 @@ class InfinityFmFlowCoordinator {
   MusicTrackPlan _compileLyricEstimate(
     String rawLyrics,
     FmStation station,
-    int bpm,
-  ) => MusicPromptCompiler.compile(
-    stationId: station.id,
-    stationRevision: station.stationRevision,
-    baseCaption: station.caption,
-    bpm: bpm,
-    keyscale: station.keyscale,
-    timesignature: station.timesignature,
-    seed: 0,
-    renderMode: controller.tune.renderMode,
-    mode: MusicPlaybackMode.lockedOneShot,
-    lyrics: rawLyrics,
-    capabilities: controller.capabilities,
-  );
+    int bpm, {
+    String? captionOverride,
+  }) {
+    final String baseCaption;
+    if (captionOverride != null) {
+      final trimmedOverride = captionOverride.trim();
+      baseCaption = trimmedOverride.isNotEmpty
+          ? trimmedOverride
+          : station.caption;
+    } else {
+      final savedCustomCaption =
+          controller.tune.presetId == station.id &&
+              controller.tune.hasCustomCaption
+          ? controller.tune.customCaption.trim()
+          : '';
+      baseCaption = savedCustomCaption.isNotEmpty
+          ? savedCustomCaption
+          : station.caption;
+    }
+    return MusicPromptCompiler.compile(
+      stationId: station.id,
+      stationRevision: station.stationRevision,
+      baseCaption: baseCaption,
+      bpm: bpm,
+      keyscale: station.keyscale,
+      timesignature: station.timesignature,
+      seed: 0,
+      renderMode: controller.tune.renderMode,
+      mode: MusicPlaybackMode.lockedOneShot,
+      lyrics: rawLyrics,
+      capabilities: controller.capabilities,
+    );
+  }
 
   String? _formatDurationEstimate(
     BuildContext ctx,
     String rawLyrics,
     FmStation station,
-    int bpm,
-  ) {
-    final plan = _compileLyricEstimate(rawLyrics, station, bpm);
+    int bpm, {
+    String? captionOverride,
+  }) {
+    final plan = _compileLyricEstimate(
+      rawLyrics,
+      station,
+      bpm,
+      captionOverride: captionOverride,
+    );
     if (!plan.isVocal) return null;
     final totalSecs = plan.durationSecs.round().clamp(0, 3599);
     final mins = totalSecs ~/ 60;
     final secs = totalSecs % 60;
     final formatted = '$mins:${secs.toString().padLeft(2, '0')}';
     final s = AppStrings.of(ctx);
-    return plan.exceedsLyricCapacity
-        ? s.radioLyricEstimateOverCapacity(formatted)
-        : s.radioLyricEstimateDuration(formatted);
+    if (plan.exceedsLyricCapacity) {
+      return s.radioLyricEstimateOverCapacity(formatted);
+    }
+    if (plan.exceedsTextBudget) {
+      return s.radioLyricEstimateOverCombinedBudget(formatted);
+    }
+    return s.radioLyricEstimateDuration(formatted);
   }
 
-  bool _isOverLyricCapacity(String rawLyrics, FmStation station, int bpm) {
-    final plan = _compileLyricEstimate(rawLyrics, station, bpm);
-    return plan.isVocal && plan.exceedsLyricCapacity;
+  bool _isOverLyricCapacity(
+    String rawLyrics,
+    FmStation station,
+    int bpm, {
+    String? captionOverride,
+  }) {
+    final plan = _compileLyricEstimate(
+      rawLyrics,
+      station,
+      bpm,
+      captionOverride: captionOverride,
+    );
+    return plan.isVocal &&
+        (plan.exceedsLyricCapacity || plan.exceedsTextBudget);
   }
 
   String? _buildLiveAudioHint(BuildContext ctx) {
@@ -247,13 +287,24 @@ class InfinityFmFlowCoordinator {
       currentTune: beforeTune,
       languageController: getLanguageController(),
       hooks: RadioComposerHooks(
+        capabilities: controller.capabilities,
         stations: controller.stations,
         stationReadiness: _mapStationReadiness(),
         readinessListenable: controller,
         liveStationReadiness: _mapStationReadiness,
-        estimateDurationLabel: (raw, st, bpm) =>
-            _formatDurationEstimate(getContext(), raw, st, bpm),
-        isDurationOverCapacity: _isOverLyricCapacity,
+        estimateDurationLabel: (raw, st, bpm) => _formatDurationEstimate(
+          getContext(),
+          raw,
+          st,
+          bpm,
+          captionOverride: st.caption,
+        ),
+        isDurationOverCapacity: (raw, st, bpm) => _isOverLyricCapacity(
+          raw,
+          st,
+          bpm,
+          captionOverride: st.caption,
+        ),
         liveAudioListenable: controller,
         liveAudioHintBuilder: _buildLiveAudioHint,
         hasBuiltInOverride: controller.studio.hasBuiltInOverride,
