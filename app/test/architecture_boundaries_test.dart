@@ -783,6 +783,7 @@ class BadWidget {
         'wave7c_thermal_cooldown_wiring_test.dart',
         'wave7d_ux_polish_closure_test.dart',
         'wave7e_topdown_fixes_test.dart',
+        'wave7f_contract_wiring_test.dart',
       };
 
       bool isViolation(String relPath) {
