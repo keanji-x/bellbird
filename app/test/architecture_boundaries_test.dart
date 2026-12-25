@@ -733,4 +733,73 @@ class BadWidget {
       );
     },
   );
+
+  test(
+    'app/lib contains zero legacy SheetContainer or duplicate tactile symbols (including comments)',
+    () {
+      final forbidden = RegExp(
+        r'\b(SheetContainer|sheetBg|sheetCardBg|sheetInk|sheetMuted|'
+        r'BraunSectionRow|BraunPromptBox|BraunSegmentedDetent|'
+        r'braunHairline|kBraunSectionLabel|BraunDetentToggle)\b',
+      );
+      final violations = <String>[];
+      for (final file in _dartFilesUnder(libRoot)) {
+        final relFile = file.absolute.path
+            .substring(libRoot.length + 1)
+            .replaceAll(Platform.pathSeparator, '/');
+        final lines = file.readAsLinesSync();
+        for (var i = 0; i < lines.length; i++) {
+          if (forbidden.hasMatch(lines[i])) {
+            violations.add('$relFile:${i + 1}: ${lines[i].trim()}');
+          }
+        }
+      }
+      expect(
+        violations,
+        isEmpty,
+        reason: 'Legacy sheet/tactile symbols remain in app/lib:\n'
+            '${violations.join('\n')}',
+      );
+    },
+  );
+
+  test(
+    'app/test forbids adding new wave/ux_wave/ui_polish/pr-named patch test files',
+    () {
+      final testRoot = Directory(libRoot).parent.uri.resolve('test').toFilePath();
+      final testDir = Directory(testRoot);
+      expect(testDir.existsSync(), isTrue);
+
+      // Avoid false-matching domain files such as preview_phase_test.dart.
+      final legacyPatchName = RegExp(
+        r'^(?:wave\d*|ux_wave|ui_polish|pr(?:\d+|_))[a-z0-9_]*_test\.dart$',
+      );
+      // Grandfathered Wave 7 files pending cleanup; may only shrink, never grow.
+      const allowlist = <String>{
+        'wave7a_step2b_frontend_test.dart',
+        'wave7b_step2b_wiring_test.dart',
+        'wave7c_thermal_cooldown_wiring_test.dart',
+        'wave7d_ux_polish_closure_test.dart',
+        'wave7e_topdown_fixes_test.dart',
+      };
+
+      final unexpected = <String>[];
+      for (final file in _dartFilesUnder(testRoot)) {
+        final basename = file.uri.pathSegments.last;
+        if (legacyPatchName.hasMatch(basename) && !allowlist.contains(basename)) {
+          final relPath = file.absolute.path
+              .substring(testDir.absolute.path.length + 1)
+              .replaceAll(Platform.pathSeparator, '/');
+          unexpected.add(relPath);
+        }
+      }
+      expect(
+        unexpected,
+        isEmpty,
+        reason: 'Do not add PR/wave-named test files under app/test/. '
+            'Add regressions to the owning domain test file instead:\n'
+            '${unexpected.join('\n')}',
+      );
+    },
+  );
 }

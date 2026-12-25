@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:bellbird/core/design/braun_crystal_progress_bar.dart';
@@ -7,8 +8,14 @@ import 'package:bellbird/core/design/braun_script_stage.dart';
 import 'package:bellbird/core/design/braun_signal_triad.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/sheet_container.dart';
+import 'package:bellbird/core/l10n/app_strings.dart';
+import 'package:bellbird/core/platform/voice_models.dart';
+import 'package:bellbird/shell/braun_voice_home.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'fake_voice_platform_bridge.dart';
 
 double _contrastRatio(Color a, Color b) {
   final la = a.computeLuminance();
@@ -1030,5 +1037,166 @@ void main() {
         );
       }
     });
+  });
+
+  group('Disabled controls, system overlay & seed palette contrast', () {
+    testWidgets('BraunDetentBar(enabled: false) ignores taps and disables InkWell', (
+      tester,
+    ) async {
+      var changed = 0;
+      await tester.pumpWidget(
+        _wrap(
+          BraunDetentBar<String>(
+            palette: MorandiPalette.oatKhaki,
+            selected: 'a',
+            enabled: false,
+            options: const [
+              BraunDetentOption(value: 'a', label: 'A', key: Key('det_a')),
+              BraunDetentOption(value: 'b', label: 'B', key: Key('det_b')),
+            ],
+            onChanged: (_) => changed++,
+          ),
+        ),
+      );
+      await tester.tap(find.byKey(const Key('det_b')));
+      await tester.pump();
+      expect(changed, 0);
+      final ink = tester.widget<InkWell>(
+        find.descendant(
+          of: find.byKey(const Key('det_b')),
+          matching: find.byType(InkWell),
+        ),
+      );
+      expect(ink.onTap, isNull);
+    });
+
+    testWidgets('SystemUiOverlayStyle uses light icons on dark shell and dark icons on light shells', (
+      tester,
+    ) async {
+      Widget wrapLocalized(Widget home) => AppLanguageScope(
+        controller: AppLanguageController(AppLanguage.zh),
+        child: MaterialApp(
+          locale: const Locale('zh', 'CN'),
+          localizationsDelegates: AppStrings.localizationsDelegates,
+          supportedLocales: AppStrings.supportedLocales,
+          home: home,
+        ),
+      );
+
+      // 1) Dark shell (slateMist)
+      final darkBridge = FakeVoicePlatformBridge(
+        defaultVoiceId: 'natural',
+        voices: [
+          VoiceItem.fromJson({
+            'voice_id': 'natural',
+            'display_name': 'Natural',
+          }),
+        ],
+      );
+      await tester.pumpWidget(
+        wrapLocalized(BraunVoiceHome(key: const ValueKey('dark'), bridge: darkBridge)),
+      );
+      await tester.pumpAndSettle();
+      final darkRegion = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find.byType(AnnotatedRegion<SystemUiOverlayStyle>).first,
+      );
+      expect(darkRegion.value.statusBarIconBrightness, Brightness.light);
+      expect(darkRegion.value.systemNavigationBarIconBrightness, Brightness.light);
+      expect(darkRegion.value.statusBarBrightness, Brightness.dark);
+
+      // 2) Light aluminum (oatKhaki via fast_crisp)
+      final oatBridge = FakeVoicePlatformBridge(
+        defaultVoiceId: 'fast_crisp',
+        voices: [
+          VoiceItem.fromJson({
+            'voice_id': 'fast_crisp',
+            'display_name': 'Fast Crisp',
+          }),
+        ],
+      );
+      await tester.pumpWidget(
+        wrapLocalized(BraunVoiceHome(key: const ValueKey('oat'), bridge: oatBridge)),
+      );
+      await tester.pumpAndSettle();
+      final oatRegion = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find.byType(AnnotatedRegion<SystemUiOverlayStyle>).first,
+      );
+      expect(oatRegion.value.statusBarIconBrightness, Brightness.dark);
+      expect(oatRegion.value.systemNavigationBarIconBrightness, Brightness.dark);
+      expect(oatRegion.value.statusBarBrightness, Brightness.light);
+
+      // 3) Light ceramic (celadonPorcelain via cached cold-start appearance)
+      final coldGate = Completer<void>();
+      final celadonBridge = FakeVoicePlatformBridge(
+        initialization: coldGate.future,
+        cachedPaletteKey: MorandiPalette.celadonPorcelain.key,
+        cachedModality: 'music',
+        cachedTitle: '专注白噪',
+      );
+      await tester.pumpWidget(
+        wrapLocalized(
+          BraunVoiceHome(key: const ValueKey('celadon'), bridge: celadonBridge),
+        ),
+      );
+      await tester.pump();
+      final celadonRegion = tester.widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+        find.byType(AnnotatedRegion<SystemUiOverlayStyle>).first,
+      );
+      expect(celadonRegion.value.statusBarIconBrightness, Brightness.dark);
+      expect(
+        celadonRegion.value.systemNavigationBarIconBrightness,
+        Brightness.dark,
+      );
+      expect(celadonRegion.value.statusBarBrightness, Brightness.light);
+      coldGate.complete();
+      await tester.pumpAndSettle();
+    });
+
+    test(
+      'MorandiPalette.fromSeed semantic tokens pass WCAG AA across full hue wheel',
+      () {
+        for (final isLight in [false, true]) {
+          for (var hue = 0.0; hue < 360.0; hue += 30.0) {
+            final pal = MorandiPalette.fromSeed(
+              paletteIndex: 0,
+              key: 'seed_${hue.round()}',
+              name: 'seed',
+              seedHue: hue,
+              isLight: isLight,
+            );
+            for (final bg in [
+              pal.surfaceTop,
+              pal.surfaceMid,
+              pal.surfaceBottom,
+              pal.sheetBackground,
+            ]) {
+              expect(
+                _contrastRatio(pal.danger, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: 'danger isLight=$isLight hue=$hue bg=$bg',
+              );
+              expect(
+                _contrastRatio(pal.warning, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: 'warning isLight=$isLight hue=$hue bg=$bg',
+              );
+              expect(
+                _contrastRatio(pal.success, bg),
+                greaterThanOrEqualTo(4.5),
+                reason: 'success isLight=$isLight hue=$hue bg=$bg',
+              );
+            }
+          }
+        }
+        final mid = MorandiPalette.lerp(
+          MorandiPalette.slateMist,
+          MorandiPalette.dustyRose,
+          0.5,
+        );
+        expect(mid.danger, MorandiPalette.slateMist.danger);
+        expect(mid == MorandiPalette.slateMist, isFalse);
+        expect(mid.hashCode, isNot(MorandiPalette.slateMist.hashCode));
+      },
+    );
   });
 }

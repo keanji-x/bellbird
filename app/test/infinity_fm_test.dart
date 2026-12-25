@@ -14,8 +14,13 @@ import 'package:bellbird/features/diagnostics/benchmark_page.dart';
 import 'package:bellbird/shell/braun_voice_home.dart';
 import 'package:bellbird/core/platform/tts_platform_channel.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
+import 'package:bellbird/core/design/braun_crystal_progress_bar.dart';
 import 'package:bellbird/core/design/braun_play_button.dart';
+import 'package:bellbird/core/design/braun_script_stage.dart';
+import 'package:bellbird/core/design/braun_signal_triad.dart';
+import 'package:bellbird/features/infinity_fm/player/braun_dot_matrix_wave.dart';
 import 'package:bellbird/features/infinity_fm/player/infinity_fm_canvas.dart';
+import 'package:bellbird/features/infinity_fm/studio/lyrics_notebook.dart';
 import 'package:bellbird/features/tts_reading/player_controls.dart';
 import 'package:bellbird/features/tts_reading/reading_window.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -5995,5 +6000,510 @@ void main() {
       expect(ctrlErr.state, MusicPlaybackState.generating);
       ctrlErr.dispose();
     });
+  });
+
+  group('Crystal progress bar, seekSessionKey & lyrics continuity regressions', () {
+    Widget wrapCanvas(Widget child) => MaterialApp(
+      locale: const Locale('zh', 'CN'),
+      localizationsDelegates: AppStrings.localizationsDelegates,
+      supportedLocales: AppStrings.supportedLocales,
+      home: Scaffold(
+        backgroundColor: MorandiPalette.slateMist.surfaceBottom,
+        body: child,
+      ),
+    );
+
+    testWidgets(
+      'BraunCrystalProgressBar cancel clears scrub preview and resume candidate respects resumeLyrics',
+      (tester) async {
+        // 1. Cancel drag restores actual timecode instead of leaving stale scrub preview.
+        await tester.pumpWidget(
+          wrapCanvas(
+            InfinityFmCanvas(
+              palette: MorandiPalette.slateMist,
+              viewState: InfinityFmViewState(
+                station: FmStation.defaultStations.first,
+                tune: const MusicTuneConfig(customLyrics: ''),
+                state: MusicPlaybackState.playing,
+                segmentId: 'seg_cancel',
+                positionMs: 5000,
+                durationMs: 30000,
+                seekableMs: 30000,
+              ),
+              onOpenTune: () {},
+              onFavorite: () {},
+              onSeekMs: (_) {},
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text('00:05'), findsOneWidget);
+
+        final barRect = tester.getRect(find.byType(BraunCrystalProgressBar));
+        final drag = await tester.startGesture(
+          Offset(barRect.left + barRect.width * 0.2, barRect.bottom - 18),
+        );
+        await drag.moveBy(Offset(barRect.width * 0.5, 0));
+        await tester.pump();
+        expect(find.text('00:05'), findsNothing);
+
+        await drag.cancel();
+        await tester.pump();
+        expect(find.text('00:05'), findsOneWidget);
+
+        // 2. Resume candidate with lyrics renders BraunScriptStage (no dot-matrix wave).
+        await tester.pumpWidget(
+          wrapCanvas(
+            InfinityFmCanvas(
+              palette: MorandiPalette.slateMist,
+              viewState: InfinityFmViewState(
+                station: FmStation.defaultStations.first,
+                tune: const MusicTuneConfig(customLyrics: ''),
+                state: MusicPlaybackState.idle,
+                resumeCandidate: const MusicCachedTrack(
+                  id: 'cached_vocal',
+                  title: '末班车',
+                  presetId: 'lofi_piano',
+                  seed: 42,
+                  caption: 'vocal ballad',
+                  durationMs: 28000,
+                  sizeBytes: 1024,
+                  createdAtMs: 1000,
+                  lyricId: 'lyric_1',
+                  isVocal: true,
+                ),
+                resumeLyrics: '[chorus]\n晚风停在旧街角',
+                durationMs: 28000,
+                seekableMs: 28000,
+              ),
+              onOpenTune: () {},
+              onFavorite: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.byType(BraunScriptStage), findsOneWidget);
+        expect(find.byType(BraunDotMatrixWave), findsNothing);
+        expect(find.text('晚风停在旧街角'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'dragging track A across seamless transition A -> B never seeks track B',
+      (tester) async {
+        final seeked = <int>[];
+        await tester.pumpWidget(
+          wrapCanvas(
+            InfinityFmCanvas(
+              palette: MorandiPalette.slateMist,
+              viewState: InfinityFmViewState(
+                station: FmStation.defaultStations.first,
+                tune: const MusicTuneConfig(customLyrics: ''),
+                state: MusicPlaybackState.playing,
+                segmentId: 'seg_a',
+                positionMs: 4000,
+                durationMs: 30000,
+                seekableMs: 30000,
+              ),
+              onOpenTune: () {},
+              onFavorite: () {},
+              onSeekMs: seeked.add,
+            ),
+          ),
+        );
+        await tester.pump();
+
+        final barRect = tester.getRect(find.byType(BraunCrystalProgressBar));
+        final drag = await tester.startGesture(
+          Offset(barRect.left + barRect.width * 0.2, barRect.bottom - 18),
+        );
+        await drag.moveBy(Offset(barRect.width * 0.4, 0));
+        await tester.pump();
+
+        // Seamless handoff to track B while finger is still down.
+        await tester.pumpWidget(
+          wrapCanvas(
+            InfinityFmCanvas(
+              palette: MorandiPalette.slateMist,
+              viewState: InfinityFmViewState(
+                station: FmStation.defaultStations.first,
+                tune: const MusicTuneConfig(customLyrics: ''),
+                state: MusicPlaybackState.playing,
+                segmentId: 'seg_b',
+                positionMs: 1000,
+                durationMs: 30000,
+                seekableMs: 30000,
+              ),
+              onOpenTune: () {},
+              onFavorite: () {},
+              onSeekMs: seeked.add,
+            ),
+          ),
+        );
+        await tester.pump();
+        await drag.up();
+        await tester.pump();
+
+        expect(seeked, isEmpty);
+        expect(find.text('00:01'), findsOneWidget);
+
+        // Fresh gesture on track B immediately succeeds.
+        final freshDrag = await tester.startGesture(
+          Offset(barRect.left + barRect.width * 0.2, barRect.bottom - 18),
+        );
+        await freshDrag.moveBy(Offset(barRect.width * 0.5, 0));
+        await freshDrag.up();
+        await tester.pump();
+        expect(seeked, hasLength(1));
+        expect(seeked.single, greaterThan(15000));
+      },
+    );
+
+    testWidgets(
+      'seekSessionKey blocks tap, pre-threshold drag, and dot-matrix drag across A -> B',
+      (tester) async {
+        final seeked = <int>[];
+        Widget buildCanvas(String segId) => wrapCanvas(
+          InfinityFmCanvas(
+            palette: MorandiPalette.slateMist,
+            viewState: InfinityFmViewState(
+              station: FmStation.defaultStations.first,
+              tune: const MusicTuneConfig(customLyrics: ''),
+              state: MusicPlaybackState.playing,
+              segmentId: segId,
+              positionMs: 4000,
+              durationMs: 30000,
+              seekableMs: 30000,
+            ),
+            onOpenTune: () {},
+            onFavorite: () {},
+            onSeekMs: seeked.add,
+          ),
+        );
+
+        // 1. Tap down on A -> switch to B -> release (tapUp) sends 0 seeks.
+        await tester.pumpWidget(buildCanvas('tap_a'));
+        await tester.pump();
+        final barRect = tester.getRect(find.byType(BraunCrystalProgressBar));
+        final tapA = await tester.startGesture(
+          Offset(barRect.left + barRect.width * 0.4, barRect.bottom - 18),
+        );
+        await tester.pumpWidget(buildCanvas('tap_b'));
+        await tester.pump();
+        await tapA.up();
+        await tester.pump();
+        expect(seeked, isEmpty);
+
+        // 2. Press on A -> move below drag threshold -> switch to B -> cross threshold -> release sends 0 seeks.
+        final preDrag = await tester.startGesture(
+          Offset(barRect.left + barRect.width * 0.2, barRect.bottom - 18),
+        );
+        await preDrag.moveBy(const Offset(3, 0));
+        await tester.pumpWidget(buildCanvas('predrag_b'));
+        await tester.pump();
+        await preDrag.moveBy(Offset(barRect.width * 0.5, 0));
+        await preDrag.up();
+        await tester.pump();
+        expect(seeked, isEmpty);
+
+        // 3. Drag BraunDotMatrixWave on A -> switch to B -> release sends 0 seeks.
+        final waveRect = tester.getRect(find.byKey(const Key('music_dot_matrix_wave')));
+        final waveDrag = await tester.startGesture(
+          Offset(waveRect.left + waveRect.width * 0.2, waveRect.center.dy),
+        );
+        await waveDrag.moveBy(Offset(waveRect.width * 0.5, 0));
+        await tester.pump();
+        await tester.pumpWidget(buildCanvas('wave_b'));
+        await tester.pump();
+        await waveDrag.up();
+        await tester.pump();
+        expect(seeked, isEmpty);
+
+        // 4. Fresh dot-matrix drag on B works normally.
+        final freshWaveDrag = await tester.startGesture(
+          Offset(waveRect.left + waveRect.width * 0.2, waveRect.center.dy),
+        );
+        await freshWaveDrag.moveBy(Offset(waveRect.width * 0.4, 0));
+        await freshWaveDrag.up();
+        await tester.pump();
+        expect(seeked, hasLength(1));
+      },
+    );
+
+    test(
+      'continuous radio auto-takeover resolves favorite/cached lyrics and restores tune lyrics on fresh turn',
+      () async {
+        final tuneDraft = LyricDraft.builtInSamples[1];
+        final favDraft = LyricDraft.builtInSamples[0];
+        final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..musicFavorites = [
+            MusicFavorite(
+              id: 'fav_auto',
+              title: 'Fav Vocal',
+              presetId: 'lofi_piano',
+              seed: 55,
+              caption: 'vocal fav',
+              durationMs: 28000,
+              sizeBytes: 2048,
+              createdAtMs: 1000,
+              lyricId: favDraft.id,
+              isVocal: true,
+            ),
+          ]
+          ..musicSessionHistory = const MusicSessionHistory(
+            lastTrackId: '',
+            lastPositionMs: 0,
+            tracks: [
+              MusicCachedTrack(
+                id: 'cached_auto_inst',
+                title: 'Cached Inst',
+                presetId: 'lofi_piano',
+                seed: 77,
+                caption: 'instrumental',
+                durationMs: 28000,
+                sizeBytes: 2048,
+                createdAtMs: 1000,
+                lyricId: null,
+                isVocal: false,
+              ),
+            ],
+          );
+
+        final ctrl = MusicRadioController(bridge: fake);
+        await ctrl.activate();
+        await ctrl.applyTune(
+          ctrl.tune.copyWith(customLyrics: tuneDraft.rawLyrics),
+          startImmediately: true,
+        );
+
+        // Auto-takeover favorite replay (playingFavoriteId stays null!).
+        fake.emitMusicEvent(
+          const MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            segmentId: 'fav_auto',
+            activeTrackSource: 'favorite',
+            activeContinuousRadio: true,
+            positionMs: 100,
+            durationMs: 28000,
+            eventSeq: 1,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(ctrl.playingFavoriteId, isNull);
+        expect(ctrl.activeTrackSource, 'favorite');
+        expect(
+          InfinityFmViewState.fromController(ctrl).activeTrackLyrics,
+          favDraft.rawLyrics,
+        );
+
+        // Auto-takeover instrumental cached replay (playingCachedId stays null!).
+        fake.emitMusicEvent(
+          const MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            segmentId: 'cached_auto_inst',
+            handoffTargetSegmentId: 'cached_auto_inst',
+            activeTrackSource: 'cached',
+            activeContinuousRadio: true,
+            positionMs: 100,
+            durationMs: 28000,
+            eventSeq: 2,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(ctrl.playingCachedId, isNull);
+        expect(ctrl.activeTrackSource, 'cached');
+        expect(
+          InfinityFmViewState.fromController(ctrl).activeTrackLyrics,
+          isEmpty,
+        );
+
+        // Fresh generated segment restores tune.effectiveLyrics (activeTrackLyrics == null).
+        fake.emitMusicEvent(
+          const MusicPlaybackEvent(
+            state: MusicPlaybackState.playing,
+            segmentId: 'seg_fresh_next',
+            handoffTargetSegmentId: 'seg_fresh_next',
+            activeTrackSource: 'fresh',
+            activeContinuousRadio: true,
+            positionMs: 100,
+            durationMs: 28000,
+            eventSeq: 3,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(ctrl.activeTrackSource, 'fresh');
+        final freshVs = InfinityFmViewState.fromController(ctrl);
+        expect(freshVs.activeTrackLyrics, isNull);
+        expect(freshVs.tune.effectiveLyrics, tuneDraft.rawLyrics);
+        ctrl.dispose();
+      },
+    );
+
+    testWidgets(
+      'switching station with identical segmentId immediately resets monotonic latch',
+      (tester) async {
+        await tester.pumpWidget(
+          wrapCanvas(
+            InfinityFmCanvas(
+              palette: MorandiPalette.slateMist,
+              viewState: InfinityFmViewState(
+                station: FmStation.defaultStations[0],
+                tune: const MusicTuneConfig(customLyrics: ''),
+                state: MusicPlaybackState.generating,
+                isPromotedBuffering: true,
+                segmentId: 'seg_same',
+                stage: MusicGenStage.renderingFlow,
+                stageCurrent: 80,
+                stageTotal: 100,
+              ),
+              onOpenTune: () {},
+              onFavorite: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.widget<BraunSignalTriad>(find.byKey(const Key('music_stage_stepper'))).states,
+          const [TriadLedState.done, TriadLedState.active, TriadLedState.idle],
+        );
+
+        // Same segmentId on a DIFFERENT station must reset latch immediately.
+        await tester.pumpWidget(
+          wrapCanvas(
+            InfinityFmCanvas(
+              palette: MorandiPalette.lilacSmoke,
+              viewState: InfinityFmViewState(
+                station: FmStation.defaultStations[1],
+                tune: const MusicTuneConfig(customLyrics: ''),
+                state: MusicPlaybackState.generating,
+                isPromotedBuffering: true,
+                segmentId: 'seg_same',
+                stage: MusicGenStage.composingLm,
+                stageCurrent: 10,
+                stageTotal: 100,
+              ),
+              onOpenTune: () {},
+              onFavorite: () {},
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(
+          tester.widget<BraunSignalTriad>(find.byKey(const Key('music_stage_stepper'))).states,
+          const [TriadLedState.active, TriadLedState.idle, TriadLedState.idle],
+        );
+      },
+    );
+
+    test(
+      'fromController keeps default vocal & custom lyrics across resumeCandidate -> togglePlayPause',
+      () async {
+        final indieStation = FmStation.defaultStations.firstWhere(
+          (st) => st.id == 'indie_vocal',
+        );
+        // 1. Default vocal resume (isVocal: true, lyricId: null) stays empty on neutralized stations.
+        final fakeDefault = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..musicSessionHistory = const MusicSessionHistory(
+            lastTrackId: 'trk_indie',
+            lastPositionMs: 6000,
+            tracks: [
+              MusicCachedTrack(
+                id: 'trk_indie',
+                title: 'Twilight Hum',
+                presetId: 'indie_vocal',
+                seed: 101,
+                caption: 'vocal indie',
+                durationMs: 28000,
+                sizeBytes: 1024,
+                createdAtMs: 1000,
+                lyricId: null,
+                isVocal: true,
+              ),
+            ],
+          );
+        final ctrlDefault = MusicRadioController(bridge: fakeDefault);
+        await ctrlDefault.activate();
+        expect(ctrlDefault.resumeCandidate?.id, 'trk_indie');
+        final vsBefore = InfinityFmViewState.fromController(ctrlDefault);
+        expect(indieStation.defaultLyrics, isEmpty);
+        expect(vsBefore.activeTrackLyrics, isEmpty);
+
+        await ctrlDefault.togglePlayPause();
+        expect(ctrlDefault.resumeCandidate, isNull);
+        expect(ctrlDefault.playingCachedId, 'trk_indie');
+        final vsAfter = InfinityFmViewState.fromController(ctrlDefault);
+        expect(vsAfter.activeTrackLyrics, isEmpty);
+        ctrlDefault.dispose();
+
+        // 2. Custom lyric resume resolves from lyricsNotebook and survives togglePlayPause.
+        final builtInDraft = LyricDraft.builtInSamples.first;
+        final fakeCustom = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..musicSessionHistory = MusicSessionHistory(
+            lastTrackId: 'trk_custom',
+            lastPositionMs: 3000,
+            tracks: [
+              MusicCachedTrack(
+                id: 'trk_custom',
+                title: 'Custom Ballad',
+                presetId: 'lofi_piano',
+                seed: 202,
+                caption: 'ballad',
+                durationMs: 28000,
+                sizeBytes: 1024,
+                createdAtMs: 1000,
+                lyricId: builtInDraft.id,
+                isVocal: true,
+              ),
+            ],
+          );
+        final ctrlCustom = MusicRadioController(bridge: fakeCustom);
+        await ctrlCustom.activate();
+        expect(
+          InfinityFmViewState.fromController(ctrlCustom).activeTrackLyrics,
+          builtInDraft.rawLyrics,
+        );
+        await ctrlCustom.togglePlayPause();
+        expect(ctrlCustom.resumeCandidate, isNull);
+        expect(ctrlCustom.playingCachedId, 'trk_custom');
+        expect(
+          InfinityFmViewState.fromController(ctrlCustom).activeTrackLyrics,
+          builtInDraft.rawLyrics,
+        );
+        ctrlCustom.dispose();
+
+        // 3. Instrumental cached resume stays empty even if tune has unrelated lyrics.
+        final fakeInst = FakeVoicePlatformBridge(engineStatus: _musicStatus())
+          ..musicSessionHistory = const MusicSessionHistory(
+            lastTrackId: 'trk_inst',
+            lastPositionMs: 2000,
+            tracks: [
+              MusicCachedTrack(
+                id: 'trk_inst',
+                title: 'Rain Piano',
+                presetId: 'lofi_piano',
+                seed: 303,
+                caption: 'instrumental',
+                durationMs: 28000,
+                sizeBytes: 1024,
+                createdAtMs: 1000,
+                lyricId: null,
+                isVocal: false,
+              ),
+            ],
+          );
+        final ctrlInst = MusicRadioController(bridge: fakeInst);
+        await ctrlInst.activate();
+        expect(
+          InfinityFmViewState.fromController(ctrlInst).activeTrackLyrics,
+          isEmpty,
+        );
+        await ctrlInst.togglePlayPause();
+        expect(
+          InfinityFmViewState.fromController(ctrlInst).activeTrackLyrics,
+          isEmpty,
+        );
+        ctrlInst.dispose();
+      },
+    );
   });
 }

@@ -542,6 +542,20 @@ void main() {
           findsOneWidget,
         );
         expect(find.textContaining('does not support voice cloning'), findsNothing);
+
+        // Settings sheet models row must likewise hide private .qtts filename.
+        Navigator.of(tester.element(sheet)).pop();
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('system_settings_btn')));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('john_doe_private'), findsNothing);
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('settings_models_row')),
+            matching: find.text(AppStrings.en.modelInfoLocalModelFallback),
+          ),
+          findsOneWidget,
+        );
         expect(tester.takeException(), isNull);
       },
     );
