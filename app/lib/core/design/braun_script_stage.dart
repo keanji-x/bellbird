@@ -13,6 +13,12 @@ class BraunScriptStage extends StatelessWidget {
     super.key,
     required this.palette,
     this.metaLabel,
+    this.metaActionLabel,
+    this.onTapMetaAction,
+    this.metaActionKey,
+    this.metaActionSemanticLabel,
+    this.metaFootnote,
+    this.metaFootnoteKey,
     this.metaAtTop = false,
     this.prevLine,
     this.prevLines,
@@ -33,6 +39,12 @@ class BraunScriptStage extends StatelessWidget {
 
   final MorandiPalette palette;
   final String? metaLabel;
+  final String? metaActionLabel;
+  final VoidCallback? onTapMetaAction;
+  final Key? metaActionKey;
+  final String? metaActionSemanticLabel;
+  final String? metaFootnote;
+  final Key? metaFootnoteKey;
   final bool metaAtTop;
   final String? prevLine;
   final List<String>? prevLines;
@@ -51,33 +63,128 @@ class BraunScriptStage extends StatelessWidget {
   final EdgeInsetsGeometry padding;
 
   Widget _buildMeta() {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 5,
-          height: 5,
-          decoration: BoxDecoration(
-            color: palette.accent,
-            shape: BoxShape.circle,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Flexible(
-          child: Text(
-            metaLabel!,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: palette.iconMuted,
-              fontSize: 12,
-              fontWeight: FontWeight.w500,
-              letterSpacing: 0.3,
-              fontFeatures: const [FontFeature.tabularFigures()],
+    final hasAction = metaActionLabel != null && metaActionLabel!.isNotEmpty;
+    final hasLabel = metaLabel != null && metaLabel!.isNotEmpty;
+    final hasFootnote = metaFootnote != null && metaFootnote!.isNotEmpty;
+    final metaStyle = TextStyle(
+      color: palette.iconMuted,
+      fontSize: 12,
+      fontWeight: FontWeight.w500,
+      letterSpacing: 0.3,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final dot = Container(
+      width: 5,
+      height: 5,
+      decoration: BoxDecoration(
+        color: palette.accent,
+        shape: BoxShape.circle,
+      ),
+    );
+
+    if (!hasAction && !hasFootnote) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          dot,
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              metaLabel!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: metaStyle,
             ),
           ),
-        ),
-      ],
+        ],
+      );
+    }
+
+    return Padding(
+      padding: EdgeInsetsDirectional.only(
+        end: textDirection == TextDirection.rtl ? 0 : 24,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 2,
+            children: [
+              dot,
+              if (hasAction)
+                Semantics(
+                  button: onTapMetaAction != null,
+                  label: metaActionSemanticLabel ?? metaActionLabel,
+                  child: GestureDetector(
+                    key: metaActionKey,
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onTapMetaAction,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 44,
+                        minHeight: 44,
+                      ),
+                      child: Align(
+                        widthFactor: 1.0,
+                        alignment: AlignmentDirectional.centerStart,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            border: Border(
+                              bottom: BorderSide(
+                                color: palette.inkSecondary.withValues(alpha: 0.45),
+                                width: 0.9,
+                              ),
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 1.5),
+                            child: Text(
+                              metaActionLabel!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: palette.inkSecondary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 0.25,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (hasLabel)
+                Text(
+                  hasAction ? '·  $metaLabel' : metaLabel!,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: metaStyle,
+                ),
+            ],
+          ),
+          if (hasFootnote)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                metaFootnote!,
+                key: metaFootnoteKey,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: palette.iconMuted,
+                  fontSize: 11.5,
+                  height: 1.35,
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -92,7 +199,11 @@ class BraunScriptStage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final hasMeta = metaLabel != null && metaLabel!.isNotEmpty;
+    final hasAction = metaActionLabel != null && metaActionLabel!.isNotEmpty;
+    final hasMeta =
+        (metaLabel != null && metaLabel!.isNotEmpty) ||
+        hasAction ||
+        (metaFootnote != null && metaFootnote!.isNotEmpty);
     final effectivePrevLines = prevLines ??
         ((prevLine != null && prevLine!.isNotEmpty)
             ? [prevLine!]
@@ -164,7 +275,7 @@ class BraunScriptStage extends StatelessWidget {
         ),
       ],
       if (hasMeta && !metaAtTop) ...[
-        const SizedBox(height: 18),
+        SizedBox(height: hasAction ? 6 : 18),
         _buildMeta(),
       ],
     ];
