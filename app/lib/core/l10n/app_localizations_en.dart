@@ -1806,6 +1806,19 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String radioLyricEstimateOverCombinedBudget(String duration) {
+    return '~$duration · prompt + lyrics too long';
+  }
+
+  @override
+  String get radioPromptBudgetOverWarning =>
+      'Sound description is long and may be trimmed';
+
+  @override
+  String get radioCombinedTextBudgetWarning =>
+      'Description and lyrics exceed the combined limit and may be trimmed';
+
+  @override
   String radioLyricLiveAudioPlayingHint(String station) {
     return '$station playing · keep writing';
   }

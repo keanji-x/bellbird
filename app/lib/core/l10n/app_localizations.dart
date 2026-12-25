@@ -3367,6 +3367,24 @@ abstract class AppLocalizations {
   /// **'~{duration} · lyrics too long'**
   String radioLyricEstimateOverCapacity(String duration);
 
+  /// No description provided for @radioLyricEstimateOverCombinedBudget.
+  ///
+  /// In en, this message translates to:
+  /// **'~{duration} · prompt + lyrics too long'**
+  String radioLyricEstimateOverCombinedBudget(String duration);
+
+  /// No description provided for @radioPromptBudgetOverWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Sound description is long and may be trimmed'**
+  String get radioPromptBudgetOverWarning;
+
+  /// No description provided for @radioCombinedTextBudgetWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Description and lyrics exceed the combined limit and may be trimmed'**
+  String get radioCombinedTextBudgetWarning;
+
   /// No description provided for @radioLyricLiveAudioPlayingHint.
   ///
   /// In en, this message translates to:

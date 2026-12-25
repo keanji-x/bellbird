@@ -818,6 +818,16 @@
       }
     }
   },
+  "radioLyricEstimateOverCombinedBudget": "~{duration} · prompt + lyrics too long",
+  "@radioLyricEstimateOverCombinedBudget": {
+    "placeholders": {
+      "duration": {
+        "type": "String"
+      }
+    }
+  },
+  "radioPromptBudgetOverWarning": "Sound description is long and may be trimmed",
+  "radioCombinedTextBudgetWarning": "Description and lyrics exceed the combined limit and may be trimmed",
   "radioLyricLiveAudioPlayingHint": "{station} playing · keep writing",
   "@radioLyricLiveAudioPlayingHint": {
     "placeholders": {

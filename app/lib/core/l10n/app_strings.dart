@@ -746,6 +746,11 @@ class AppStrings {
       _l10n.radioLyricEstimateDuration(duration);
   String radioLyricEstimateOverCapacity(String duration) =>
       _l10n.radioLyricEstimateOverCapacity(duration);
+  String radioLyricEstimateOverCombinedBudget(String duration) =>
+      _l10n.radioLyricEstimateOverCombinedBudget(duration);
+  String get radioPromptBudgetOverWarning => _l10n.radioPromptBudgetOverWarning;
+  String get radioCombinedTextBudgetWarning =>
+      _l10n.radioCombinedTextBudgetWarning;
   String radioLyricLiveAudioPlayingHint(String station) =>
       _l10n.radioLyricLiveAudioPlayingHint(station);
   String get radioPinLyricResingTooltip => _l10n.radioPinLyricResingTooltip;
