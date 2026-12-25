@@ -27,3 +27,18 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Keep math/DSP kernels optimized during `cargo test` so synthetic audio/iSTFT
+# tests run in seconds instead of minutes without slowing incremental edits to
+# upper-layer model or service crates.
+[profile.test.package.voice-hal]
+opt-level = 2
+
+[profile.test.package.voice-dsp]
+opt-level = 2
+
+[profile.test.package.voice-nn]
+opt-level = 2
+
+[profile.test.package.rustfft]
+opt-level = 2

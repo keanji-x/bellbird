@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,10 +14,54 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changed CI Lanes
+    runs-on: ubuntu-latest
+    outputs:
+      full: ${{ steps.filter.outputs.full }}
+      rust_cpp: ${{ steps.filter.outputs.rust_cpp }}
+      python_heavy: ${{ steps.filter.outputs.python_heavy }}
+      flutter: ${{ steps.filter.outputs.flutter }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/ci_changes.py --base "${{ github.event.pull_request.base.sha }}" --head HEAD
+          else
+            python3 scripts/ci_changes.py --all
+          fi
+
   verify:
     name: Registry, Rust, Python & Plugin ABI v3
+    needs: changes
+    if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Require healthy CI lane detection
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Upstream lane-detection job failed (result=${{ needs.changes.result }}); refusing to skip required check."
+            exit 1
+          fi
+          for val in \
+            "${{ needs.changes.outputs.full }}" \
+            "${{ needs.changes.outputs.rust_cpp }}" \
+            "${{ needs.changes.outputs.python_heavy }}" \
+            "${{ needs.changes.outputs.flutter }}" \
+            "${{ needs.changes.outputs.android }}"; do
+            if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+              echo "::error::Invalid or missing lane output value: '${val}'"
+              exit 1
+            fi
+          done
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -69,6 +114,7 @@ jobs:
         run: |
           for s in \
             scripts/*.sh \
+            app/scripts/build_native.sh \
             tools/detect-app/build.sh \
             plugins/voice-plugin-template/build.sh \
             plugins/voice-plugin-qnn/build.sh \
@@ -91,11 +137,36 @@ jobs:
       - name: Check release catalog and support tables
         run: python3 scripts/release_catalog.py --check
 
-      - name: Run Python unit tests
+      - name: Cache lightweight pytest wheels
+        if: needs.changes.outputs.python_heavy != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-lite-py311-pytest8
+          restore-keys: pip-lite-py311-
+
+      - name: Run always-on bridge contract, CI router & docs link guards
+        if: needs.changes.outputs.python_heavy != 'true'
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python3 -m pip install "numpy>=1.26" "pytest>=8.0" cryptography onnx onnxruntime flatbuffers ai-edge-litert
+          python3 -m pip install -q "pytest>=8.0"
+          pytest -q \
+            scripts/tests/test_bridge_contract.py \
+            scripts/tests/test_ci_changes.py \
+            scripts/tests/test_docs_links.py
+
+      - name: Cache heavy Python ML/export wheels
+        if: needs.changes.outputs.python_heavy == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-heavy-py311-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: pip-heavy-py311-
+
+      - name: Run full Python unit tests
+        if: needs.changes.outputs.python_heavy == 'true'
+        run: |
+          python3 -m pip install -q --index-url https://download.pytorch.org/whl/cpu torch
+          python3 -m pip install -q "numpy>=1.26" "pytest>=8.0" cryptography onnx onnxruntime flatbuffers ai-edge-litert
           PYTHONPATH=tools/qtts-packer pytest -q \
             tools/qtts-packer/tests \
             tools/qnn-locdit-export/test_compile_htp_offline.py \
@@ -110,14 +181,19 @@ jobs:
             tools/bellbird-prof/bellbird_prof/tests
 
       - name: Install Rust stable toolchain
+        if: needs.changes.outputs.rust_cpp == 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
       - name: Cache Rust build artifacts
+        if: needs.changes.outputs.rust_cpp == 'true'
         uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v2-test-opt2"
 
       - name: Rust clippy (-D warnings)
+        if: needs.changes.outputs.rust_cpp == 'true'
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p voice-service --no-default-features --features kleidiai-backend --all-targets -- -D warnings
@@ -127,13 +203,17 @@ jobs:
           cargo check -p voice-service --no-default-features --features ace
           cargo check --manifest-path tools/detect-app/native/Cargo.toml
 
-      - name: Rust workspace & voice-probe tests
+      - name: Rust workspace tests (opt-level=2)
+        if: needs.changes.outputs.rust_cpp == 'true'
+        env:
+          CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+          CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
         run: |
-          cargo test --workspace -- --test-threads=2
-          cargo test -p voice-probe -- --test-threads=2
-          cargo test -p voice-service --no-default-features --features kleidiai-backend -- --test-threads=2
+          cargo test --workspace -- --test-threads=4
+          cargo test -p voice-service --no-default-features --features kleidiai-backend -- --test-threads=4
 
       - name: C++ QNN/LiteRT unit tests & ABI v3 template plugin verification
+        if: needs.changes.outputs.rust_cpp == 'true'
         run: |
           OUT_DIR="${RUNNER_TEMP:-/tmp}"
           g++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread \
@@ -159,6 +239,8 @@ jobs:
 
   flutter-tests:
     name: Flutter Analyze & Unit Tests
+    needs: changes
+    if: needs.changes.outputs.flutter == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -177,10 +259,12 @@ jobs:
 
       - name: Analyze and test Flutter app
         working-directory: app
-        run: flutter pub get && flutter analyze && flutter test
+        run: flutter pub get && flutter analyze --no-pub && flutter test --no-pub
 
   android-unit-tests:
     name: Android JVM Unit Tests
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
