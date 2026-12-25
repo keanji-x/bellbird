@@ -27,7 +27,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
 
       - name: Classify changed paths
         id: filter
@@ -41,12 +41,31 @@ jobs:
   verify:
     name: Registry, Rust, Python & Plugin ABI v3
     needs: changes
+    if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Require healthy CI lane detection
+        run: |
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Upstream lane-detection job failed (result=${{ needs.changes.result }}); refusing to skip required check."
+            exit 1
+          fi
+          for val in \
+            "${{ needs.changes.outputs.full }}" \
+            "${{ needs.changes.outputs.rust_cpp }}" \
+            "${{ needs.changes.outputs.python_heavy }}" \
+            "${{ needs.changes.outputs.flutter }}" \
+            "${{ needs.changes.outputs.android }}"; do
+            if [ "$val" != "true" ] && [ "$val" != "false" ]; then
+              echo "::error::Invalid or missing lane output value: '${val}'"
+              exit 1
+            fi
+          done
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0
 
       - name: Guard frozen C-ABI contract on PRs
         if: github.event_name == 'pull_request'
@@ -95,6 +114,7 @@ jobs:
         run: |
           for s in \
             scripts/*.sh \
+            app/scripts/build_native.sh \
             tools/detect-app/build.sh \
             plugins/voice-plugin-template/build.sh \
             plugins/voice-plugin-qnn/build.sh \
@@ -275,4 +295,4 @@ jobs:
           sdk.dir=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
           flutter.sdk=${FLUTTER_ROOT}
           EOF
-          cd app/android && gradle :app:testDebugUnitTest --no-daemon --build-cache
+          cd app/android && gradle :app:testDebugUnitTest --no-daemon

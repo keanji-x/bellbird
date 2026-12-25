@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from unittest import mock
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "ci_changes.py"
 _SPEC = importlib.util.spec_from_file_location("ci_changes", _SCRIPT)
@@ -12,12 +13,13 @@ ci_changes = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(ci_changes)
 
 
-def test_docs_and_metadata_skip_all_heavy_lanes() -> None:
+def test_docs_and_allowlisted_metadata_skip_all_heavy_lanes() -> None:
     lanes = ci_changes.classify_paths(
         [
             "README.md",
             "docs/BUILD_APK.md",
             "app/README.md",
+            "crates/README.md",
             "design/icons/bellbird_logo.svg",
             ".github/CODEOWNERS",
             ".github/workflows/deploy-pages.yml",
@@ -30,6 +32,10 @@ def test_docs_and_metadata_skip_all_heavy_lanes() -> None:
         "flutter": False,
         "android": False,
     }
+
+
+def test_empty_diff_fails_closed_to_full() -> None:
+    assert all(ci_changes.classify_paths([]).values())
 
 
 def test_flutter_only_pr_skips_rust_python_android() -> None:
@@ -62,6 +68,34 @@ def test_android_only_pr_skips_rust_python_flutter() -> None:
         "flutter": False,
         "android": True,
     }
+
+
+def test_cross_domain_test_fixtures_and_manifests_route_to_all_consumers() -> None:
+    # Diagnostics fixture markdown is read by Android DiagnosticsTest and Python bellbird-prof tests.
+    diag = ci_changes.classify_paths(
+        ["app/android/app/src/test/resources/diagnostics-v2.md"]
+    )
+    assert diag["android"] is True and diag["python_heavy"] is True
+
+    # AndroidManifest & locales_config are validated by Flutter localization_test.dart.
+    for path in (
+        "app/android/app/src/main/AndroidManifest.xml",
+        "app/android/app/src/main/res/xml/locales_config.xml",
+    ):
+        loc = ci_changes.classify_paths([path])
+        assert loc["android"] is True and loc["flutter"] is True
+
+    # Symbol archive & device guide sync Python tests inspect these build/source files.
+    for path in (
+        "app/scripts/build_native.sh",
+        "plugins/voice-plugin-qnn/build.sh",
+        "plugins/voice-plugin-litert/build.sh",
+        "app/android/.gitignore",
+        "app/android/app/src/main/kotlin/io/bellbird/tts/packaging/DeviceModelGuide.kt",
+        "app/lib/core/platform/models/model_guide_info.dart",
+    ):
+        lanes = ci_changes.classify_paths([path])
+        assert lanes["python_heavy"] is True, f"expected python_heavy for {path}"
 
 
 def test_shared_wire_contract_triggers_both_flutter_and_android() -> None:
@@ -110,12 +144,22 @@ def test_models_json_triggers_flutter_and_python_heavy() -> None:
         assert lanes["rust_cpp"] is False
 
 
-def test_ci_workflow_or_unknown_root_file_fails_closed_to_full() -> None:
+def test_ci_workflow_new_workflow_or_unknown_file_fails_closed_to_full() -> None:
     for path in (
         ".github/workflows/ci.yml",
+        ".github/workflows/new-unreviewed.yml",
         "scripts/ci_changes.py",
         "scripts/verify-all.sh",
         "unexpected_root_config.toml",
     ):
         lanes = ci_changes.classify_paths([path])
         assert all(lanes.values()), f"expected fail-closed full CI for {path}"
+
+
+def test_git_changed_paths_uses_no_renames_nul_delimited_output() -> None:
+    payload = b"crates/voice-hal/old.rs\0app/lib/new file.dart\0"
+    with mock.patch("subprocess.check_output", return_value=payload) as mocked:
+        got = ci_changes.git_changed_paths("abc123", "HEAD")
+    assert got == ["crates/voice-hal/old.rs", "app/lib/new file.dart"]
+    cmd = mocked.call_args.args[0]
+    assert "--no-renames" in cmd and "-z" in cmd

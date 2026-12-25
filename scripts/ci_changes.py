@@ -23,7 +23,16 @@ _DOC_META_EXACT = {
     ".github/CODEOWNERS",
     ".github/dependabot.yml",
     ".github/pull_request_template.md",
+    ".github/workflows/android-detect.yml",
+    ".github/workflows/deploy-pages.yml",
+    ".github/workflows/sync-release-catalog.yml",
+    "AGENTS.md",
+    "CODE_OF_CONDUCT.md",
+    "CONTRIBUTING.md",
     "LICENSE",
+    "README.md",
+    "README.zh-CN.md",
+    "SECURITY.md",
 }
 
 _DOC_META_PREFIXES = (
@@ -32,8 +41,6 @@ _DOC_META_PREFIXES = (
     ".github/ISSUE_TEMPLATE/",
 )
 
-_OTHER_WORKFLOW_PREFIX = ".github/workflows/"
-
 _SSOT_ALL_LANES = {
     "crates/voice-hal/soc_registry.toml",
     "crates/voice-models/language_registry.toml",
@@ -41,29 +48,63 @@ _SSOT_ALL_LANES = {
     "scripts/gen_language_registry.py",
 }
 
+_CROSS_PYTHON_HEAVY = {
+    "app/android/.gitignore",
+    "app/android/app/src/main/kotlin/io/bellbird/tts/packaging/DeviceModelGuide.kt",
+    "app/android/app/src/test/resources/diagnostics-v2.md",
+    "app/lib/core/platform/models/model_guide_info.dart",
+    "app/scripts/build_native.sh",
+    "plugins/voice-plugin-litert/build.sh",
+    "plugins/voice-plugin-qnn/build.sh",
+}
+
+_CROSS_FLUTTER_FROM_ANDROID = {
+    "app/android/app/src/main/AndroidManifest.xml",
+    "app/android/app/src/main/res/xml/locales_config.xml",
+}
+
 
 def _all_true() -> dict[str, bool]:
     return {k: True for k in LANES}
 
 
+def _is_top_or_section_readme(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    if name not in ("README.md", "README.zh-CN.md"):
+        return False
+    return "/test/" not in f"/{path}" and "/tests/" not in f"/{path}"
+
+
 def classify_paths(paths: list[str]) -> dict[str, bool]:
-    """Return CI lane flags for a list of repo-relative POSIX paths."""
+    """Return CI lane flags for repo-relative POSIX paths (fail-closed on empty/unknown)."""
+    non_empty = [p for p in paths if p]
+    if not non_empty:
+        return _all_true()
+
     result = {k: False for k in LANES}
-    for raw in paths:
-        p = raw.strip().replace("\\", "/")
-        if not p:
-            continue
+    for p in non_empty:
         if p in _FULL_EXACT:
             return _all_true()
-        if p.endswith(".md") or p in _DOC_META_EXACT or p.startswith(_DOC_META_PREFIXES):
-            continue
-        if p.startswith(_OTHER_WORKFLOW_PREFIX):
+        if (
+            p in _DOC_META_EXACT
+            or p.startswith(_DOC_META_PREFIXES)
+            or _is_top_or_section_readme(p)
+        ):
             continue
 
         matched = False
         if p in _SSOT_ALL_LANES:
             for lane in ("rust_cpp", "python_heavy", "flutter", "android"):
                 result[lane] = True
+            matched = True
+
+        if p in _CROSS_PYTHON_HEAVY:
+            result["python_heavy"] = True
+            matched = True
+
+        if p in _CROSS_FLUTTER_FROM_ANDROID:
+            result["flutter"] = True
+            result["android"] = True
             matched = True
 
         if p in ("site/models.json", "app/assets/models.json"):
@@ -99,7 +140,9 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
             result["rust_cpp"] = True
             result["android"] = True
             matched = True
-        elif p in ("app/pubspec.yaml", "app/pubspec.lock") or p.startswith("app/test_contracts/"):
+        elif p in ("app/pubspec.yaml", "app/pubspec.lock") or p.startswith(
+            "app/test_contracts/"
+        ):
             result["flutter"] = True
             result["android"] = True
             matched = True
@@ -126,18 +169,21 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
 
 
 def git_changed_paths(base: str, head: str) -> list[str]:
-    out = subprocess.check_output(
-        ["git", "diff", "--name-only", f"{base}...{head}"],
-        text=True,
+    raw = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}", "--"]
     )
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return [chunk.decode("utf-8", errors="surrogateescape") for chunk in raw.split(b"\0") if chunk]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Compute CI lane flags from git diff.")
-    parser.add_argument("--all", action="store_true", help="Enable all CI lanes unconditionally.")
+    parser.add_argument(
+        "--all", action="store_true", help="Enable all CI lanes unconditionally."
+    )
     parser.add_argument("--base", help="Base commit SHA or ref for PR diff.")
-    parser.add_argument("--head", default="HEAD", help="Head commit SHA or ref (default: HEAD).")
+    parser.add_argument(
+        "--head", default="HEAD", help="Head commit SHA or ref (default: HEAD)."
+    )
     args = parser.parse_args(argv)
 
     if args.all or not args.base:
