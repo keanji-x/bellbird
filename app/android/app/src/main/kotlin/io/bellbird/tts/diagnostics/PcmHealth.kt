@@ -20,8 +20,9 @@ internal data class PcmHealth(
  * include that fraction in Q4, so even the last sample is audited. Window
  * counts make the sub-ms slop explicit. Never retain per-sample magnitudes.
  */
-internal class PcmMeter(sampleRate: Int) {
+internal class PcmMeter(sampleRate: Int, private val channels: Int = 1) {
     private val binSamples = (sampleRate / 1000).also { require(it > 0) }
+    private val frameBytes = (channels * 2).also { require(channels in 1..2) }
     private companion object {
         const val BINS = 1001
     }
@@ -33,6 +34,7 @@ internal class PcmMeter(sampleRate: Int) {
     private var total = 0L
     private var power = 0L
     private var previous = 0
+    private var previousRight = 0
     private var peak = 0
     private var clips = 0L
     private var jumps = 0L
@@ -40,14 +42,15 @@ internal class PcmMeter(sampleRate: Int) {
     fun add(bytes: ByteArray, length: Int) {
         var offset = 0
         val limit = minOf(bytes.size, length)
-        while (offset + 1 < limit) {
+        while (offset + frameBytes - 1 < limit) {
             val index = (total / binSamples % BINS).toInt()
             val used = (total % binSamples).toInt()
-            val n = minOf(binSamples - used, (limit - offset) / 2)
+            val n = minOf(binSamples - used, (limit - offset) / frameBytes)
             var e = 0L
             var d = 0L
             var hits = 0
             var prev = previous
+            var prevR = previousRight
             if (used == 0) {
                 energy[index] = 0
                 differences[index] = 0
@@ -55,18 +58,31 @@ internal class PcmMeter(sampleRate: Int) {
             }
             repeat(n) { i ->
                 val x = (bytes[offset].toInt() and 255) or (bytes[offset + 1].toInt() shl 8)
-                offset += 2
+                val first = total == 0L && i == 0
                 peak = maxOf(peak, abs(x))
                 if (x == -32768 || x == 32767) clips++
-                val delta = if (total == 0L && i == 0) 0 else x - prev
+                val delta = if (first) 0 else x - prev
                 if (abs(delta) >= 16384) hits++
-                val square = delta.toLong() * delta
+                var square = delta.toLong() * delta
+                var frameEnergy = x.toLong() * x
+                if (channels == 2) {
+                    val r = (bytes[offset + 2].toInt() and 255) or (bytes[offset + 3].toInt() shl 8)
+                    peak = maxOf(peak, abs(r))
+                    if (r == -32768 || r == 32767) clips++
+                    val deltaR = if (first) 0 else r - prevR
+                    if (abs(deltaR) >= 16384) hits++
+                    square += deltaR.toLong() * deltaR
+                    frameEnergy += r.toLong() * r
+                    prevR = r
+                }
+                offset += frameBytes
                 if (used + i == 0) leading[index] = square
                 d += square
-                e += x.toLong() * x
+                e += frameEnergy
                 prev = x
             }
             previous = prev
+            previousRight = prevR
             energy[index] += e
             differences[index] += d
             steps[index] += hits
@@ -91,11 +107,12 @@ internal class PcmMeter(sampleRate: Int) {
             hits += steps[i]
             pos += binSamples
         }
-        return Quarter(count.toInt(), db(e, count), if (e == 0L || count < 2) null else d / (4.0 * e), hits)
+        return Quarter(count.toInt(), db(e, count * channels), if (e == 0L || count < 2) null else d / (4.0 * e), hits)
     }
 
     fun finish(): PcmHealth? {
         previous = 0
+        previousRight = 0
         if (total == 0L) return null
         // Keep the v1 110–120 ms tail comparable across upgrades.
         val start = maxOf(0L, ((total - 1) / (binSamples * 10) - 11) * binSamples * 10)
@@ -112,7 +129,7 @@ internal class PcmMeter(sampleRate: Int) {
             window(begin, if (i == 3) total else begin + 250 * binSamples)
         }
         return PcmHealth(
-            peak, clips, jumps, if (start == 0L) null else db(body, start),
+            peak, clips, jumps, if (start == 0L) null else db(body, start * channels),
             tail.db, tail.hf, quarters,
         )
     }

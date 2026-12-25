@@ -194,8 +194,12 @@ internal class RecentStreams {
     private val entries = ArrayDeque<StreamFacts>()
     private val first = AtomicBoolean(true)
 
-    fun begin(route: Route, sampleRate: Int, modelFamily: ModelFamily = ModelFamily.UNKNOWN) =
-        StreamMeasurement(route, first.getAndSet(false), this, sampleRate, modelFamily)
+    fun begin(
+        route: Route,
+        sampleRate: Int,
+        modelFamily: ModelFamily = ModelFamily.UNKNOWN,
+        channels: Int = 1,
+    ) = StreamMeasurement(route, first.getAndSet(false), this, sampleRate, modelFamily, channels)
 
     @Synchronized fun record(entry: StreamFacts) {
         if (entries.size == 3) entries.removeFirst()
@@ -211,8 +215,10 @@ internal class StreamMeasurement(
     private val history: RecentStreams,
     private val sampleRate: Int,
     private val modelFamily: ModelFamily = ModelFamily.UNKNOWN,
+    channels: Int = 1,
 ) {
-    private val meter = PcmMeter(sampleRate)
+    private val frameBytes = channels * 2
+    private val meter = PcmMeter(sampleRate, channels)
     private val start = System.nanoTime()
     private var latency: Long? = null
     private var observation: Observation? = null
@@ -225,7 +231,7 @@ internal class StreamMeasurement(
 
     fun add(bytes: ByteArray, length: Int) {
         if (latency == null) latency = (System.nanoTime() - start) / 1_000_000
-        samples += length.coerceIn(0, bytes.size) / 2
+        samples += length.coerceIn(0, bytes.size) / frameBytes
         meter.add(bytes, length)
     }
 
@@ -304,16 +310,18 @@ internal data class DiagnosticSnapshot(
 private fun formatHex64(value: Long?): String =
     if (value == null) "unknown" else String.format(Locale.ROOT, "0x%x", value)
 
+internal fun selfCheckProtocol(modelFamily: ModelFamily): Int = when (modelFamily) {
+    ModelFamily.MUSIC -> 2
+    else -> 1
+}
+
 internal fun diagnosticSnapshot(
     env: EnvironmentFacts, engine: EngineFacts, streams: List<StreamFacts>,
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
     perfTrace: String? = null,
 ): DiagnosticSnapshot {
-    // Use the self-check's own recorded modelFamily (falling back to current env only if UNKNOWN).
-    val result = check?.let {
-        val checkFamily = if (it.modelFamily != ModelFamily.UNKNOWN) it.modelFamily else env.modelFamily
-        verdict(it, checkFamily)
-    }
+    // Strictly use the self-check's own recorded modelFamily so switching models never alters verdict/protocol.
+    val result = check?.let { verdict(it, it.modelFamily) }
     val socLabel = if (env.socIndex in SOC_REGISTRY_SEEDS.indices) {
         SOC_REGISTRY_SEEDS[env.socIndex].canonicalCode
     } else {
@@ -408,7 +416,7 @@ internal fun diagnosticSnapshot(
             appendLine()
             if (stream.route == Route.SELF_CHECK) {
                 appendLine("[SELF_CHECK]")
-                appendLine("protocol=1 outcome=${stream.outcome} verdict=$result")
+                appendLine("protocol=${selfCheckProtocol(stream.modelFamily)} outcome=${stream.outcome} verdict=$result")
             } else {
                 appendLine("[${if (check == null) i + 1 else i}] ${stream.route} ${stream.outcome}")
             }

@@ -1,7 +1,11 @@
 package io.bellbird.tts
 
+import io.bellbird.tts.diagnostics.Outcome
 import io.bellbird.tts.diagnostics.PublicSelfCheck
 import io.bellbird.tts.diagnostics.SelfCheckGate
+import io.bellbird.tts.diagnostics.SelfCheckModality
+import io.bellbird.tts.diagnostics.classifyMusicOpenOutcome
+import io.bellbird.tts.diagnostics.classifyMusicReadOutcome
 import io.bellbird.tts.engine.PlaybackAdmission
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
@@ -21,9 +25,51 @@ class PublicSelfCheckTest {
         val factories = PublicSelfCheck.Companion::class.java.declaredMethods.filter {
             Modifier.isPublic(it.modifiers) && !it.isSynthetic && it.returnType == clip
         }
-        val factory = factories.single()
-        assertEquals("run", factory.name)
-        assertEquals(listOf("android.content.Context"), factory.parameterTypes.map { it.name })
+        assertTrue(factories.isNotEmpty())
+        for (factory in factories) {
+            assertTrue(
+                "Unexpected public factory: ${factory.name}",
+                factory.name == "run" || factory.name.startsWith("runForActiveModality\$"),
+            )
+            assertEquals(listOf("android.content.Context"), factory.parameterTypes.map { it.name })
+        }
+    }
+
+    @Test fun selfCheckModalityMapsKnownCodesAndRejectsUnknown() {
+        assertEquals(SelfCheckModality.TTS, SelfCheckModality.fromCode(EngineBridge.MODALITY_TTS))
+        assertEquals(SelfCheckModality.MUSIC, SelfCheckModality.fromCode(EngineBridge.MODALITY_MUSIC))
+        assertNull(SelfCheckModality.fromCode(EngineBridge.MODALITY_UNKNOWN))
+        assertNull(SelfCheckModality.fromCode(99))
+    }
+
+    @Test fun musicOpenAndReadStatusesMapToOutcomes() {
+        assertEquals(Outcome.OPEN_FAILED, classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_NOT_INIT))
+        assertEquals(Outcome.CANCELLED, classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_CANCELLED))
+        assertEquals(Outcome.REJECTED, classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_INTERNAL))
+        assertEquals(Outcome.CANCELLED, classifyMusicReadOutcome(EngineBridge.STATUS_ERR_CANCELLED))
+        assertEquals(Outcome.READ_FAILED, classifyMusicReadOutcome(EngineBridge.STATUS_ERR_INTERNAL))
+    }
+
+    @Test fun stereoWavHeaderValidatesAlignmentAndBounds() {
+        val rate = 48_000
+        val maxBytes = rate * 2 * 2 * 5
+        for (size in listOf(-4, 0, 2, 6, maxBytes + 4)) {
+            assertTrue(runCatching { PublicSelfCheck.wavHeader(size, rate, channels = 2) }.isFailure)
+        }
+        for (ch in listOf(0, 3)) {
+            assertTrue(runCatching { PublicSelfCheck.wavHeader(4, rate, channels = ch) }.isFailure)
+        }
+        for (size in listOf(4, maxBytes)) {
+            val h = ByteBuffer.wrap(PublicSelfCheck.wavHeader(size, rate, channels = 2)).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(44, h.capacity())
+            assertEquals(36 + size, h.getInt(4))
+            assertEquals(2, h.getShort(22).toInt())
+            assertEquals(rate, h.getInt(24))
+            assertEquals(rate * 4, h.getInt(28))
+            assertEquals(4, h.getShort(32).toInt())
+            assertEquals(16, h.getShort(34).toInt())
+            assertEquals(size, h.getInt(40))
+        }
     }
 
     @Test fun exportRequiresLatestSuccessfulRunAndIsExclusive() {

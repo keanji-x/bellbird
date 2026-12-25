@@ -17,6 +17,7 @@ import io.bellbird.tts.diagnostics.EnvironmentFacts
 import io.bellbird.tts.diagnostics.Exit
 import io.bellbird.tts.diagnostics.ExitHint
 import io.bellbird.tts.diagnostics.ExitHistoryEntry
+import io.bellbird.tts.diagnostics.ModelFamily
 import io.bellbird.tts.diagnostics.InitState
 import io.bellbird.tts.diagnostics.InitStep
 import io.bellbird.tts.diagnostics.JvmCrashBreadcrumb
@@ -38,6 +39,9 @@ import io.bellbird.tts.diagnostics.StreamFacts
 import io.bellbird.tts.diagnostics.Target
 import io.bellbird.tts.diagnostics.Verdict
 import io.bellbird.tts.diagnostics.appendObservation
+import io.bellbird.tts.diagnostics.classifyMusicOpenOutcome
+import io.bellbird.tts.diagnostics.classifyMusicReadOutcome
+import io.bellbird.tts.diagnostics.selfCheckProtocol
 import io.bellbird.tts.diagnostics.classifyCrashKind
 import io.bellbird.tts.diagnostics.classifyCrashSite
 import io.bellbird.tts.diagnostics.classifyCrashThread
@@ -812,5 +816,77 @@ class DiagnosticsTest {
         val writing2 = coord.transitionToWriting(coord.awaitingFor(owner, req2)!!)!!
         assertTrue(coord.finishWriting(writing2))
         assertNull(coord.current())
+    }
+
+    @Test fun stereoMeterIgnoresInterChannelOffsetAndComputesFrameDuration() {
+        val frames = 48_000
+        val buf = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(frames) {
+            buf.putShort(20_000)
+            buf.putShort(-20_000)
+        }
+        val stereo = buf.array()
+        val history = RecentStreams()
+        val m = history.begin(Route.SELF_CHECK, 48_000, ModelFamily.MUSIC, channels = 2)
+        m.outcome = Outcome.DONE
+        m.add(stereo, stereo.size)
+        val facts = m.finish(false)
+        assertEquals(1000.0, facts.audioMs, 1e-6)
+        assertEquals(20_000, facts.health!!.peakAbs)
+        assertEquals(0L, facts.health.hardJumpCount)
+        assertEquals(0L, facts.health.clipCount)
+
+        // Single-channel jump on Left (20000 -> -20000) is detected; Right stays steady.
+        val jump = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(20_000).putShort(-20_000)
+            .putShort(-20_000).putShort(-20_000).array()
+        val jumpMeter = PcmMeter(48_000, channels = 2)
+        jumpMeter.add(jump, jump.size)
+        assertEquals(1L, jumpMeter.finish()!!.hardJumpCount)
+    }
+
+    @Test fun musicVerdictCoversHealthRtfAndFailures() {
+        val healthy = PcmHealth(20_000, 0, 0, -10.0, -12.0, 0.1)
+        val base = StreamFacts(
+            Route.SELF_CHECK, true, Outcome.DONE, 250, null, healthy,
+            observation = null, audioMs = 10_000.0, elapsedMs = 4_000.0, modelFamily = ModelFamily.MUSIC,
+        )
+        assertEquals(Verdict.HEALTHY, verdict(base, ModelFamily.MUSIC))
+        assertEquals(Verdict.HEALTHY, verdict(base.copy(health = healthy.copy(clipCount = 1)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SLOW_OR_FALLBACK, verdict(base.copy(elapsedMs = 10_500.0), ModelFamily.MUSIC))
+        assertEquals(Verdict.PCM_ANOMALY, verdict(base.copy(health = healthy.copy(peakAbs = 0)), ModelFamily.MUSIC))
+        assertEquals(Verdict.PCM_ANOMALY, verdict(base.copy(health = healthy.copy(hardJumpCount = 1)), ModelFamily.MUSIC))
+        assertEquals(Verdict.INCOMPLETE, verdict(base.copy(health = null), ModelFamily.MUSIC))
+        assertEquals(Verdict.ENGINE_NOT_READY, verdict(base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_NOT_INIT)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_CANCELLED)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_INTERNAL)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicReadOutcome(EngineBridge.STATUS_ERR_CANCELLED)), ModelFamily.MUSIC))
+        assertEquals(Verdict.SYNTHESIS_FAILED, verdict(base.copy(outcome = classifyMusicReadOutcome(EngineBridge.STATUS_ERR_INTERNAL)), ModelFamily.MUSIC))
+        val rendered = buildString { appendObservation(base) }
+        assertTrue(rendered.contains("total_ms=4000.00 audio_ms=10000.00 rtf=0.400"))
+
+        val musicSnap = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = base)
+        assertEquals(Verdict.HEALTHY, musicSnap.verdict)
+        assertTrue(musicSnap.report.contains("protocol=2 outcome=DONE verdict=HEALTHY"))
+        assertEquals(1, selfCheckProtocol(ModelFamily.VOXCPM2))
+        assertEquals(2, selfCheckProtocol(ModelFamily.MUSIC))
+
+        // Generation mismatch during music open stays MUSIC + protocol=2 + ENGINE_NOT_READY after switch.
+        val mismatch = base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_NOT_INIT))
+        val mismatchSnap = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = mismatch)
+        assertEquals(Verdict.ENGINE_NOT_READY, mismatchSnap.verdict)
+        assertTrue(mismatchSnap.report.contains("protocol=2 outcome=OPEN_FAILED verdict=ENGINE_NOT_READY"))
+
+        // UNKNOWN self-check never inherits env.modelFamily on re-render.
+        for (check in listOf(
+            base.copy(outcome = Outcome.OPEN_FAILED, modelFamily = ModelFamily.UNKNOWN),
+            base.copy(outcome = Outcome.DONE, observation = null, modelFamily = ModelFamily.UNKNOWN),
+        )) {
+            val underMusic = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.MUSIC), EngineFacts(), emptyList(), check = check)
+            val underVox = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = check)
+            assertEquals(underMusic.verdict, underVox.verdict)
+            assertTrue(underMusic.report.contains("protocol=1 outcome=${check.outcome} verdict=${underMusic.verdict}"))
+            assertTrue(underVox.report.contains("protocol=1 outcome=${check.outcome} verdict=${underVox.verdict}"))
+        }
     }
 }

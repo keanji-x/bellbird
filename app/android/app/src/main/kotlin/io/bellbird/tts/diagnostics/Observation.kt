@@ -97,6 +97,14 @@ internal fun verdict(s: StreamFacts, modelFamily: ModelFamily = ModelFamily.UNKN
     val o = s.observation ?: return when {
         s.outcome == Outcome.OPEN_FAILED -> Verdict.ENGINE_NOT_READY
         s.outcome == Outcome.DONE && modelFamily == ModelFamily.MING -> Verdict.INCOMPLETE
+        s.outcome == Outcome.DONE && modelFamily == ModelFamily.MUSIC -> {
+            val pcm = s.health ?: return Verdict.INCOMPLETE
+            when {
+                pcm.peakAbs == 0 || pcm.hardJumpCount > 0 -> Verdict.PCM_ANOMALY
+                s.elapsedMs != null && s.audioMs > 0.0 && s.elapsedMs > s.audioMs -> Verdict.SLOW_OR_FALLBACK
+                else -> Verdict.HEALTHY
+            }
+        }
         else -> Verdict.SYNTHESIS_FAILED
     }
     if (o.ops.any { it.backend == Backend.FAILED || it.bad > 0 } || o.latentBad > 0)
@@ -135,8 +143,9 @@ internal fun StringBuilder.appendObservation(s: StreamFacts) {
     val o = s.observation
     val n = o?.patches?.takeIf { it > 0 }
     fun perPatch(ms: Double?) = (if (ms != null && n != null) ms / n else null).decimal(3)
-    val rtf = if (s.audioMs > 0) o?.totalMs?.div(s.audioMs) else null
-    appendLine("total_ms=${o?.totalMs.decimal(2)} audio_ms=${s.audioMs.decimal(2)} rtf=${rtf.decimal(3)}")
+    val totalMs = o?.totalMs ?: if (s.modelFamily == ModelFamily.MUSIC) benchmarkDurationMs(s) else null
+    val rtf = if (s.audioMs > 0) totalMs?.div(s.audioMs) else null
+    appendLine("total_ms=${totalMs.decimal(2)} audio_ms=${s.audioMs.decimal(2)} rtf=${rtf.decimal(3)}")
     appendLine("setup_ms=${o?.setupMs.decimal(2)} first_patch_ms=${o?.firstPatchMs.decimal(2)} first_emit_ms=${o?.firstEmitMs.decimal(2)}")
     appendLine("anchor_ms=${o?.anchorMs.decimal(2)} prefill_ms=${o?.prefillMs.decimal(2)}")
     appendLine("lm_ms_p=${perPatch(o?.lmMs)} dit_ms_p=${perPatch(o?.ditMs)} vae_ms_p=${perPatch(o?.vaeMs)}")
