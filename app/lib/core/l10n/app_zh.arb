@@ -557,6 +557,8 @@
   "radioCombinedTextBudgetWarning": "描述与歌词合计偏长，生成时可能被截断",
   "radioLyricLiveAudioPlayingHint": "{station} 已出声 · 继续写词不打断",
   "radioPinLyricResingTooltip": "固定此词重唱",
+  "radioLockLyricTooltip": "锁定此曲",
+  "radioUnlockLyricTooltip": "解锁回自由电台",
   "radioLyricDraftTag": "草稿",
   "radioLyricCloseDialogTitle": "保存为草稿？",
   "radioLyricCloseDialogHint": "草稿仅保存在词本中，不会在电台里随机演唱",

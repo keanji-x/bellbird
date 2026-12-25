@@ -34,6 +34,12 @@ class BraunScriptStage extends StatelessWidget {
     this.onTapNext,
     this.activeHeroKey,
     this.scrollController,
+    this.prevStanzaBreaks,
+    this.nextStanzaBreaks,
+    this.prevToHeroGap,
+    this.heroToNextGap,
+    this.prevLineAlpha,
+    this.nextLineAlpha,
     this.padding = const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
   });
 
@@ -60,6 +66,12 @@ class BraunScriptStage extends StatelessWidget {
   final ValueChanged<int>? onTapNext;
   final GlobalKey? activeHeroKey;
   final ScrollController? scrollController;
+  final Set<int>? prevStanzaBreaks;
+  final Set<int>? nextStanzaBreaks;
+  final double? prevToHeroGap;
+  final double? heroToNextGap;
+  final double? prevLineAlpha;
+  final double? nextLineAlpha;
   final EdgeInsetsGeometry padding;
 
   Widget _buildMeta() {
@@ -220,13 +232,17 @@ class BraunScriptStage extends StatelessWidget {
         const SizedBox(height: 14),
       ],
       for (var i = 0; i < effectivePrevLines.length; i++) ...[
-        if (i > 0) const SizedBox(height: 8),
+        if (i > 0)
+          SizedBox(
+            height: (prevStanzaBreaks?.contains(i) ?? false) ? 16 : 8,
+          ),
         _maybeTappable(
           Text(
             effectivePrevLines[i],
             style: TextStyle(
               color: palette.ink.withValues(
-                alpha: i == effectivePrevLines.length - 1 ? 0.78 : 0.72,
+                alpha: prevLineAlpha ??
+                    (i == effectivePrevLines.length - 1 ? 0.78 : 0.72),
               ),
               fontSize: 14.5,
               fontWeight: FontWeight.w400,
@@ -239,7 +255,8 @@ class BraunScriptStage extends StatelessWidget {
               : (i == effectivePrevLines.length - 1 ? onTapPrev : null),
         ),
       ],
-      if (effectivePrevLines.isNotEmpty) const SizedBox(height: 12),
+      if (effectivePrevLines.isNotEmpty)
+        SizedBox(height: prevToHeroGap ?? 12),
       for (var i = 0; i < heroLines.length; i++) ...[
         if (i > 0) const SizedBox(height: 6),
         _maybeTappable(
@@ -257,14 +274,19 @@ class BraunScriptStage extends StatelessWidget {
           onTapHero == null ? null : () => onTapHero!(i),
         ),
       ],
-      if (nextLines.isNotEmpty) const SizedBox(height: 14),
+      if (nextLines.isNotEmpty) SizedBox(height: heroToNextGap ?? 14),
       for (var i = 0; i < nextLines.length; i++) ...[
-        if (i > 0) const SizedBox(height: 8),
+        if (i > 0)
+          SizedBox(
+            height: (nextStanzaBreaks?.contains(i) ?? false) ? 16 : 8,
+          ),
         _maybeTappable(
           Text(
             nextLines[i],
             style: TextStyle(
-              color: palette.ink.withValues(alpha: i == 0 ? 0.76 : 0.72),
+              color: palette.ink.withValues(
+                alpha: nextLineAlpha ?? (i == 0 ? 0.76 : 0.72),
+              ),
               fontSize: i == 0 ? 14.5 : 13.5,
               fontWeight: FontWeight.w400,
               height: contextHeight,

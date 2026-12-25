@@ -824,12 +824,13 @@ void main() {
         await tester.pumpWidget(_app(home: _liveWorkspaceHost(ctrl)));
         await tester.pumpAndSettle();
 
-        final pinFinder = find.byKey(const Key('music_pinned_lyric_btn'));
-        expect(pinFinder, findsOneWidget);
-        expect(find.text('《夜雨》'), findsOneWidget);
+        final lockFinder = find.byKey(const Key('music_lyric_lock_btn'));
+        expect(lockFinder, findsOneWidget);
+        expect(find.text('夜雨'), findsOneWidget);
+        expect(find.textContaining('《'), findsNothing);
         expect(find.textContaining('#1'), findsNothing);
         expect(find.textContaining('Take #'), findsNothing);
-        expect(tester.getSemantics(pinFinder).label, '夜雨');
+        expect(tester.getSemantics(lockFinder).label, '解锁回自由电台');
 
         // Reroll to create Take #2 for the same lyric revision.
         await ctrl.rerollLockedLyric();
@@ -862,9 +863,10 @@ void main() {
 
         final takes = ctrl.takesForLyric(draft.id, revision: draft.revision);
         expect(takes.length, 2);
-        expect(find.text('《夜雨》 · #2'), findsOneWidget);
+        expect(find.text('夜雨'), findsOneWidget);
+        expect(find.text('#2'), findsOneWidget);
         expect(find.textContaining('Take #'), findsNothing);
-        expect(tester.getSemantics(pinFinder).label, '夜雨 #2');
+        expect(tester.getSemantics(lockFinder).label, '解锁回自由电台');
 
         // Switch back to Take #1 via selectTake.
         final take1 = takes.firstWhere((t) => t.takeIndex == 1);
@@ -882,15 +884,17 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.text('《夜雨》 · #1'), findsOneWidget);
-        expect(tester.getSemantics(pinFinder).label, '夜雨 #1');
+        expect(find.text('夜雨'), findsOneWidget);
+        expect(find.text('#1'), findsOneWidget);
+        expect(tester.getSemantics(lockFinder).label, '解锁回自由电台');
 
         // Invalid explicit override (<= 0) is ignored and falls back to resolved take index.
         await tester.pumpWidget(
           _app(home: _liveWorkspaceHost(ctrl, pinnedTakeIndex: 0)),
         );
         await tester.pumpAndSettle();
-        expect(find.text('《夜雨》 · #1'), findsOneWidget);
+        expect(find.text('夜雨'), findsOneWidget);
+        expect(find.text('#1'), findsOneWidget);
 
         // Editing lyric text bumps revision to 2 -> activeTake (rev 1) mismatches -> hides #N!
         final edited = await ctrl.saveLyricDraft(
@@ -901,10 +905,10 @@ void main() {
         expect(edited?.revision, 2);
         await tester.pumpWidget(_app(home: _liveWorkspaceHost(ctrl)));
         await tester.pumpAndSettle();
-        expect(find.text('《夜雨》'), findsOneWidget);
+        expect(find.text('夜雨'), findsOneWidget);
         expect(find.textContaining('#1'), findsNothing);
         expect(find.textContaining('#2'), findsNothing);
-        expect(tester.getSemantics(pinFinder).label, '夜雨');
+        expect(tester.getSemantics(lockFinder).label, '解锁回自由电台');
         } finally {
           semanticsHandle.dispose();
         }

@@ -765,6 +765,8 @@ class AppStrings {
   String radioLyricLiveAudioPlayingHint(String station) =>
       _l10n.radioLyricLiveAudioPlayingHint(station);
   String get radioPinLyricResingTooltip => _l10n.radioPinLyricResingTooltip;
+  String get radioLockLyricTooltip => _l10n.radioLockLyricTooltip;
+  String get radioUnlockLyricTooltip => _l10n.radioUnlockLyricTooltip;
   String get radioLyricDraftTag => _l10n.radioLyricDraftTag;
   String get radioLyricCloseDialogTitle => _l10n.radioLyricCloseDialogTitle;
   String get radioLyricCloseDialogHint => _l10n.radioLyricCloseDialogHint;

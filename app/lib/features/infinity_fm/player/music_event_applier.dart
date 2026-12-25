@@ -68,6 +68,7 @@ class MusicEventApplier {
     this._onLockedTrackCompleted,
     this._onIdleEofHandoff,
     this._onResumePendingWait,
+    this._shouldContinueRadioAfterCurrent,
   });
 
   final VoicePlatformBridge bridge;
@@ -117,7 +118,10 @@ class MusicEventApplier {
   final void Function()? _onIdleEofHandoff;
   final Future<bool> Function(int gen, {required bool isRemotePlay})?
   _onResumePendingWait;
+  final bool Function()? _shouldContinueRadioAfterCurrent;
   bool get _locked => _isLockedOneShot?.call() ?? false;
+  bool get _forceRadioContinuation =>
+      !_locked && (_shouldContinueRadioAfterCurrent?.call() ?? false);
 
   String? _awaitingInitialInstanceSegmentId;
 
@@ -298,8 +302,10 @@ class MusicEventApplier {
 
     final isBench =
         _locked || benchmark.matchesEither(snap.segmentId, event.segmentId);
+    final hasFavoriteStopOverride =
+        snap.playingFavoriteId != null && !_forceRadioContinuation;
     if (!isBench &&
-        snap.playingFavoriteId == null &&
+        !hasFavoriteStopOverride &&
         continuation.continuousRadioActive &&
         !continuation.bufferingPaused) {
       if (snap.isIdle) {
@@ -366,16 +372,18 @@ class MusicEventApplier {
           asyncQueue.isCommitting ||
           endless.replay.loading ||
           endless.replay.ready;
+      final forceRadio = _forceRadioContinuation;
       continuation.onRemotePlay(
         bufferingPaused: event.bufferingPaused,
         state: event.state,
         isPlayingFavorite:
             locked ||
-            snap.playingFavoriteId != null ||
+            (!forceRadio && snap.playingFavoriteId != null) ||
             _isBenchmarkSegmentActive(),
-        authoritativeContinuousRadio:
-            event.activeContinuousRadio ??
-            endless.replay.authoritativeContinuousRadio,
+        authoritativeContinuousRadio: forceRadio
+            ? true
+            : (event.activeContinuousRadio ??
+                  endless.replay.authoritativeContinuousRadio),
       );
       if (locked || _isBenchmarkSegmentActive()) {
         continuation.disableContinuousRadio();
@@ -548,6 +556,7 @@ class MusicEventApplier {
       handoffTargetSource: event.handoffTargetSource,
       incomingInstanceId: event.playbackInstanceId,
       incomingContinuousRadio: event.activeContinuousRadio,
+      ignoreStagedHandoff: _locked,
     );
     if (shouldScheduleAfterReplayTakeover) {
       endless.scheduleNextForCurrentTurn(event.segmentId);
@@ -618,6 +627,10 @@ class MusicEventApplier {
   }
 
   void _resolvePendingSkipIfReady({required bool isFreshStageFailure}) {
+    if (_locked) {
+      earlySkip.clearPendingSkip();
+      return;
+    }
     final opGen = _currentOpGen();
     final playTurnId = endless.tracker.playTurnId;
     if (!earlySkip.hasPendingSkipFor(opGen: opGen, turnId: playTurnId)) return;
@@ -639,7 +652,7 @@ class MusicEventApplier {
       );
       unawaited(
         bridge.musicCrossfadeToNext(automatic: false).then((res) {
-          if (_isDisposed() || gen != _currentOpGen()) return;
+          if (_isDisposed() || gen != _currentOpGen() || _locked) return;
           if (res.ok) {
             earlySkip.confirmPendingEarlySkipHandoff(
               sourcePlayTurnId: pending.turnId,

@@ -1773,6 +1773,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioPinLyricResingTooltip => '固定此词重唱';
 
   @override
+  String get radioLockLyricTooltip => '锁定此曲';
+
+  @override
+  String get radioUnlockLyricTooltip => '解锁回自由电台';
+
+  @override
   String get radioLyricDraftTag => '草稿';
 
   @override

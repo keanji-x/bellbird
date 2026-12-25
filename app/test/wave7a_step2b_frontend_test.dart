@@ -844,7 +844,7 @@ void main() {
     );
 
     testWidgets(
-      'vocal stage shows single Pin icon row above BraunScriptStage with zero Take bar',
+      'vocal stage shows clean separated title header and bare 22px Lock toggle above BraunScriptStage with zero Take bar',
       (tester) async {
         var unpinned = 0;
         final station = FmStation.byId('indie_vocal');
@@ -863,6 +863,7 @@ void main() {
                   positionMs: 5000,
                   durationMs: 28000,
                   seekableMs: 18000,
+                  isLockedOneShot: true,
                 ),
                 pinnedLyricTitle: '末班车',
                 onUnpinLyric: () => unpinned++,
@@ -874,17 +875,24 @@ void main() {
         );
 
         expect(find.byType(BraunScriptStage), findsOneWidget);
-        expect(find.byKey(const Key('music_pinned_lyric_btn')), findsOneWidget);
-        expect(find.text('《末班车》'), findsOneWidget);
+        expect(find.byKey(const Key('music_lyric_lock_btn')), findsOneWidget);
+        expect(find.byKey(const Key('music_lyric_header_hairline')), findsNothing);
+        expect(find.text('末班车'), findsOneWidget);
+        expect(find.textContaining('《'), findsNothing);
+        expect(find.textContaining('主歌'), findsNothing);
         expect(
           find.byWidgetPredicate(
-            (w) => w is PlayerIcon && w.symbol == PlayerSymbol.pin,
+            (w) =>
+                w is PlayerIcon &&
+                w.symbol == PlayerSymbol.lock &&
+                w.size == 22 &&
+                w.color == station.palette.ink,
           ),
           findsOneWidget,
         );
         expect(find.textContaining('Take'), findsNothing);
 
-        await tester.tap(find.byKey(const Key('music_pinned_lyric_btn')));
+        await tester.tap(find.byKey(const Key('music_lyric_lock_btn')));
         expect(unpinned, 1);
         expect(tester.takeException(), isNull);
       },
