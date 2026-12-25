@@ -215,9 +215,11 @@ internal fun StereoMusicPlayer.runStartSegment(
     presetId: String,
     seed: Long,
     lyricId: String? = null,
+    lyricRevision: Int? = null,
 ): StartSegmentOutcome {
     val myPlayGen: Long
     val myProducerGen: Long
+    val isProbe = MusicSessionCache.isProbeSegmentId(segmentId)
     val initialEstimatedMs = resolveAlignedRequestDuration(
         requestJson = requestJson,
         resolvedDurationMs = EngineBridge.musicResolveDurationMs(requestJson),
@@ -225,7 +227,9 @@ internal fun StereoMusicPlayer.runStartSegment(
     val hasRollingRef = parseContinueRolling(requestJson)
     val rollingSessionId = parseRollingSessionId(requestJson)
     val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
-    val meta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
+    val meta = parseMetaFromRequest(
+        requestJson, presetId, seed, lyricId = safeLyricId, lyricRevision = lyricRevision,
+    )
     val streamingSeg = StreamingMusicSegment(
         segmentId = segmentId,
         presetId = presetId,
@@ -236,8 +240,13 @@ internal fun StereoMusicPlayer.runStartSegment(
     )
     val fgHandle: StreamProducerHandle
     synchronized(stateLock) {
-        if (destroyed.get()) return StartSegmentOutcome.FAILED
-        if (reloadDrainGate.isDraining()) return StartSegmentOutcome.RELOADING
+        val admission = evaluateStartSegmentAdmission(
+            destroyed = destroyed.get(),
+            reloading = reloadDrainGate.isDraining(),
+            isProbe = isProbe,
+            thermalAllowed = thermalGate.canStartPrebuffer(),
+        )
+        if (admission != StartSegmentOutcome.STARTED) return admission
         val (pg, prg) = withLivenessTransition(livenessTransitionSeq) {
             val nextPlayGen = genGuard.nextPlayback()
             val nextProdGen = producerGen.incrementAndGet()
@@ -343,6 +352,17 @@ internal fun StereoMusicPlayer.runStartSegment(
                 return@TrackedStreamRunnable
             }
         }
+        if (!isProbe && !thermalGate.canStartPrebuffer()) {
+            streamingSeg.markError("THERMAL_CRITICAL")
+            abortPlaybackFailure(
+                myPlayGen = myPlayGen,
+                errorCode = "THERMAL_CRITICAL",
+                streaming = streamingSeg,
+                expectedProducerGen = myProducerGen,
+                requireStreamingMatch = true,
+            )
+            return@TrackedStreamRunnable
+        }
         runForegroundProducer(
             seg = streamingSeg,
             isCurrent = isProducerCurrent,
@@ -423,6 +443,7 @@ internal fun StereoMusicPlayer.runPrebufferNext(
     presetId: String,
     seed: Long,
     lyricId: String? = null,
+    lyricRevision: Int? = null,
 ) {
     var rejectedImmediately: PrebufferTaskState? = null
     var rejectedReason = "error"
@@ -433,7 +454,9 @@ internal fun StereoMusicPlayer.runPrebufferNext(
     val hasRollingRef = parseContinueRolling(requestJson)
     val rollingSessionId = parseRollingSessionId(requestJson)
     val safeLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && MusicSessionCache.isSafeId(it) }
-    val prebufMeta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
+    val prebufMeta = parseMetaFromRequest(
+        requestJson, presetId, seed, lyricId = safeLyricId, lyricRevision = lyricRevision,
+    )
     val quad = synchronized(stateLock) {
         putSegmentMetaLocked(segmentId, prebufMeta)
         fun rejectLocked(reason: String): Array<Any>? {
@@ -722,22 +745,19 @@ internal fun StereoMusicPlayer.runPrebufferNext(
                             requireGeneratingForProgress = false,
                             isBackgroundPrebuffer = true,
                             preOpenThermalReject = {
-                                // R4 P2-2: Re-check thermal gate right after acquiring NPU permit, before openMusicStream.
+                                // R4 P2-2 + F12 P0: Re-check critical thermal unconditionally even if promoted to foreground.
                                 synchronized(stateLock) {
-                                    if (handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()) ||
-                                        handle.promotedToForeground
-                                    ) {
-                                        null
-                                    } else {
-                                        val advice = thermalGate.currentAdvice()
-                                        prebufferThermalRejectionReason(
-                                            allowPrebuffer = advice.allowPrebuffer,
-                                            levelName = advice.levelName,
-                                            playerState = slotCoord.state,
-                                            positionMs = slotCoord.positionMs,
-                                            durationMs = slotCoord.durationMs,
-                                        )?.also { postPermitThermalRejectReason = it }
-                                    }
+                                    val advice = thermalGate.currentAdvice()
+                                    val promoted = handle.promotedToForeground
+                                    evaluatePreOpenThermalReject(
+                                        isStale = handle.isStaleLocked(destroyed.get(), genGuard, producerGen.get()),
+                                        promotedToForeground = promoted,
+                                        allowPrebuffer = advice.allowPrebuffer,
+                                        levelName = advice.levelName,
+                                        playerState = slotCoord.state,
+                                        positionMs = slotCoord.positionMs,
+                                        durationMs = slotCoord.durationMs,
+                                    )?.also { if (!promoted) postPermitThermalRejectReason = it }
                                 }
                             },
                             prebufferHeartbeat = { hbStage, hbCur, hbTot ->
@@ -974,12 +994,13 @@ internal fun StereoMusicPlayer.runPrebufferNext(
                 }
             }
             is NativeStreamOutcome.Failed -> {
-                var promotedInfo: Triple<Long, Long, Boolean>? = null
+                var promotedInfo: Triple<Long, Long, String>? = null
                 var cancelReason: String? = null
                 synchronized(stateLock) {
                     if (handle.promotedToForeground) {
-                        handle.segment.markError(outcome.errorCode)
-                        promotedInfo = Triple(handle.activePlayGen, handle.activeProducerGen, true)
+                        val fgCode = if (outcome.errorCode == "thermal_critical") "THERMAL_CRITICAL" else outcome.errorCode
+                        handle.segment.markError(fgCode)
+                        promotedInfo = Triple(handle.activePlayGen, handle.activeProducerGen, fgCode)
                     } else {
                         cancelReason = slotCoord.handleUnpromotedPrebufferCancelLocked(
                             handle = handle,
@@ -993,7 +1014,7 @@ internal fun StereoMusicPlayer.runPrebufferNext(
                 if (info != null) {
                     abortPlaybackFailure(
                         myPlayGen = info.first,
-                        errorCode = outcome.errorCode,
+                        errorCode = info.third,
                         streaming = handle.segment,
                         expectedProducerGen = info.second,
                         requireStreamingMatch = true,
@@ -1126,7 +1147,7 @@ private fun StereoMusicPlayer.runNativeMusicStream(
         try {
             tokenSlot.publish(cancelPtr)
             if (isStale()) return@withReleasablePermit NativeStreamOutcome.Aborted
-            if (isBackgroundPrebuffer && preOpenThermalReject != null) {
+            if (preOpenThermalReject != null) {
                 val rejectReason = preOpenThermalReject()
                 if (rejectReason != null) {
                     onError(rejectReason)
@@ -1383,6 +1404,9 @@ private fun StereoMusicPlayer.streamIntoSegment(
         expectedPlaybackGen = expectedPlaybackGen,
         expectedProducerGen = expectedProducerGen,
         requireGeneratingForProgress = true,
+        preOpenThermalReject = if (!MusicSessionCache.isProbeSegmentId(seg.segmentId)) {
+            { if (!thermalGate.canStartPrebuffer()) "THERMAL_CRITICAL" else null }
+        } else null,
         isStale = isStale,
         onNpuActive = startGateCoord::onNpuActive,
         onDecoderChunkMode = startGateCoord::onDecoderChunkMode,

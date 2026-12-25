@@ -372,6 +372,7 @@ class MusicRadioPrebufferDriver {
             presetId: plan?.stationId ?? tune.presetId,
             seed: nextSeed,
             lyricId: meta.lyricId,
+            lyricRevision: plan?.lyricRevision,
           )
           .then((ok) {
             if (_isDisposed() ||

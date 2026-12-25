@@ -10,11 +10,11 @@ import 'package:flutter_test/flutter_test.dart';
 import '../fake_voice_platform_bridge.dart';
 
 class _ClosureBridge extends FakeVoicePlatformBridge {
-  final startCalls = <({String requestJson, String segmentId, String? lyricId})>[];
+  final startCalls = <({String requestJson, String segmentId, int seed, String? lyricId})>[];
   final prebufferCalls = <({String segmentId, String? lyricId})>[];
   final failingCachedIds = <String>{};
   final saveStudioGates = <Completer<bool>>[];
-  Completer<({bool ok, bool reloading})>? nextStartGate;
+  Completer<({bool ok, bool reloading, bool thermalBlocked})>? nextStartGate;
   Completer<({bool ok, String code})>? nextPlayCachedGate;
   bool stageLocalOk = true;
 
@@ -28,9 +28,9 @@ class _ClosureBridge extends FakeVoicePlatformBridge {
   }
 
   @override
-  Future<bool> musicPrebufferNext({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId}) async {
+  Future<bool> musicPrebufferNext({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId, int? lyricRevision}) async {
     prebufferCalls.add((segmentId: segmentId, lyricId: lyricId));
-    return super.musicPrebufferNext(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId);
+    return super.musicPrebufferNext(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId, lyricRevision: lyricRevision);
   }
 
   @override
@@ -47,10 +47,10 @@ class _ClosureBridge extends FakeVoicePlatformBridge {
   }
 
   @override
-  Future<({bool ok, bool reloading})> musicStartSegment({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId}) async {
-    startCalls.add((requestJson: requestJson, segmentId: segmentId, lyricId: lyricId));
+  Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId, int? lyricRevision}) async {
+    startCalls.add((requestJson: requestJson, segmentId: segmentId, seed: seed, lyricId: lyricId));
     if (nextStartGate != null) { final g = nextStartGate!; nextStartGate = null; return g.future; }
-    return super.musicStartSegment(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId);
+    return super.musicStartSegment(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId, lyricRevision: lyricRevision);
   }
 }
 
@@ -156,12 +156,12 @@ void main() {
       expect(ctrl.studio.lyricById(LyricDraft.builtInSamples.first.id)?.inRadioPool, isFalse);
 
       final cancelled = (await ctrl.saveLyricDraft(title: 'Cancelled', rawLyrics: '[verse]\nStop mid lock'))!;
-      fake.nextStartGate = Completer<({bool ok, bool reloading})>();
+      fake.nextStartGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
       final gate = fake.nextStartGate!;
       final singFuture = ctrl.singLyricImmediately(cancelled.id);
       await pumpEventQueue();
       await ctrl.stop();
-      gate.complete((ok: true, reloading: false));
+      gate.complete((ok: true, reloading: false, thermalBlocked: false));
       await singFuture;
       expect(ctrl.studio.lyricById(cancelled.id)?.inRadioPool, isFalse);
 
@@ -173,12 +173,12 @@ void main() {
           await ctrl.setLyricInRadioPool(d.id, false);
           await f;
         } else {
-          fake.nextStartGate = Completer<({bool ok, bool reloading})>();
+          fake.nextStartGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
           final g = fake.nextStartGate!;
           final f = ctrl.singLyricImmediately(d.id);
           await pumpEventQueue();
           if (mode == 'revoke') await ctrl.setLyricInRadioPool(d.id, false);
-          g.complete((ok: mode == 'revoke', reloading: mode == 'reload'));
+          g.complete((ok: mode == 'revoke', reloading: mode == 'reload', thermalBlocked: false));
           await f;
         }
         expect(ctrl.studio.lyricById(d.id)?.inRadioPool, isFalse, reason: mode);
@@ -376,6 +376,153 @@ void main() {
       await ctrl.deactivate();
       await ctrl.skipNext();
       expect(fake.startCalls.length, beforeInterrupt);
+    });
+  });
+
+  group('F12: critical thermal blocks foreground startSegment & F09: lyricRevision propagation', () {
+    test('blocks locked skipNext, reroll, applyTune, and singLyricImmediately under critical and auto-starts on recovery', () async {
+      final fake = _ClosureBridge();
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      final draft = (await ctrl.saveLyricDraft(title: 'Cool', rawLyrics: '[verse]\nWait for cool air'))!;
+      await ctrl.lockLyric(draft.id, startImmediately: false);
+      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'critical', eventSeq: 1));
+      await pumpEventQueue();
+      expect(ctrl.allowAutoPrebuffer, isFalse);
+
+      await ctrl.skipNext();
+      await ctrl.rerollLockedLyric();
+      await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
+      await ctrl.singLyricImmediately(draft.id);
+      await pumpEventQueue();
+      expect(fake.startCalls, isEmpty);
+      expect(ctrl.takesForLyric(draft.id), isEmpty);
+      expect(ctrl.pendingStartAfterCooldown, isTrue);
+      expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
+
+      // stop() clears cooldown start intent; recovery does not start.
+      await ctrl.stop();
+      expect(ctrl.pendingStartAfterCooldown, isFalse);
+      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 2));
+      await pumpEventQueue();
+      expect(fake.startCalls, isEmpty);
+
+      // Re-enter critical, trigger start, then selectStation cancels old intent; re-request and recover auto-starts.
+      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'critical', eventSeq: 3));
+      await pumpEventQueue();
+      await ctrl.singLyricImmediately(draft.id);
+      expect(ctrl.pendingStartAfterCooldown, isTrue);
+      await ctrl.selectStation('rainy_jazz');
+      expect(ctrl.pendingStartAfterCooldown, isFalse);
+      await ctrl.rerollLockedLyric();
+      expect(ctrl.pendingStartAfterCooldown, isTrue);
+      expect(fake.startCalls, isEmpty);
+
+      fake.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 4));
+      await pumpEventQueue();
+      expect(fake.startCalls.length, 1);
+      expect(ctrl.pendingStartAfterCooldown, isFalse);
+    });
+
+    test('MusicFavorite, MusicCachedTrack, and hydrateFromCatalog preserve lyricRevision', () {
+      final fav = MusicFavorite.fromMap({'id': 'fav_r3', 'title': 'T', 'presetId': 'lofi_piano', 'seed': 5, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 10, 'lyricId': 'lyr_x', 'lyricRevision': 3});
+      final cached = MusicCachedTrack.fromMap({'id': 'trk_r3', 'title': 'T2', 'presetId': 'lofi_piano', 'seed': 6, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 11, 'lyricId': 'lyr_x', 'lyricRevision': 3});
+      final badDouble = MusicFavorite.fromMap({'id': 'fav_d', 'title': 'D', 'presetId': 'lofi_piano', 'seed': 8, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_x', 'lyricRevision': 2.5});
+      final badStr = MusicFavorite.fromMap({'id': 'fav_s', 'title': 'S', 'presetId': 'lofi_piano', 'seed': 8, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_x', 'lyricRevision': '3'});
+      final badCached = MusicCachedTrack.fromMap({'id': 'trk_d', 'title': 'D2', 'presetId': 'lofi_piano', 'seed': 9, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 13, 'lyricId': 'lyr_x', 'lyricRevision': '3'});
+      final legacy = MusicFavorite.fromMap({'id': 'fav_old', 'title': 'Old', 'presetId': 'lofi_piano', 'seed': 7, 'bpm': 84, 'caption': 'c', 'durationMs': 1000, 'sizeBytes': 100, 'createdAtMs': 12, 'lyricId': 'lyr_old'});
+      expect([fav.lyricRevision, cached.lyricRevision, badDouble.lyricRevision, badStr.lyricRevision, badCached.lyricRevision, legacy.lyricRevision], [3, 3, isNull, isNull, isNull, isNull]);
+
+      final reg = MusicTakeRegistry();
+      reg.hydrateFromCatalog([fav, legacy], [cached]);
+      expect(reg.takeById('fav_r3')?.lyricRevision, 3);
+      expect(reg.takeById('trk_r3')?.lyricRevision, 3);
+      expect(reg.takeById('fav_old')?.lyricRevision, 1);
+    });
+
+    test('R2: async thermal failure rolls back auto-promotion, sync thermalBlocked defers cleanly, and seedOverride persists', () async {
+      final fake = _ClosureBridge();
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // P1 #1: delayed async THERMAL_CRITICAL error rolls back auto-promotion.
+      final draft = (await ctrl.saveLyricDraft(title: 'Draft', rawLyrics: '[verse]\nCool down'))!;
+      await ctrl.singLyricImmediately(draft.id);
+      await pumpEventQueue();
+      final s1 = fake.startCalls.last.segmentId;
+      expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isTrue);
+      fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: s1, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 1));
+      await pumpEventQueue();
+      expect(ctrl.studio.lyricById(draft.id)?.inRadioPool, isFalse);
+
+      // P1 #2 + R2 P1 #2 + R3 P2 #2: fresh normal-thermal controller truly hits native thermalBlocked: true.
+      final f2 = _ClosureBridge(), c2 = MusicRadioController(bridge: f2);
+      addTearDown(c2.dispose);
+      await c2.activate();
+      final queued = (await c2.saveLyricDraft(title: 'Queued', rawLyrics: '[verse]\nKeep me queued'))!;
+      c2.enqueueLyricNext(queued.id);
+      f2.musicStartResult = (ok: false, reloading: false, thermalBlocked: true);
+      await c2.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true, seedOverride: 4242);
+      await pumpEventQueue();
+      expect(f2.startCalls.length, 1);
+      expect([c2.state, c2.errorMessage, c2.pendingStartAfterCooldown, c2.allowAutoPrebuffer, c2.queuedNextLyricId],
+          [MusicPlaybackState.idle, isNull, isTrue, isFalse, queued.id]);
+      expect(c2.takesForLyric(queued.id), isEmpty);
+
+      // Cooldown recovery must fire a SECOND startSegment call preserving seedOverride 4242.
+      f2.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
+      f2.emitMusicEvent(const MusicPlaybackEvent(state: MusicPlaybackState.idle, thermalLevel: 'normal', eventSeq: 1));
+      await pumpEventQueue();
+      expect(f2.startCalls.length, 2);
+      expect(f2.startCalls.last.seed, 4242);
+
+      // R3 P1 #1: error + stop() while auto-promotion is awaiting still rolls back inRadioPool to false.
+      final stopRace = (await c2.saveLyricDraft(title: 'StopRace', rawLyrics: '[verse]\nRollback after stop'))!;
+      final gStop = Completer<bool>();
+      f2.saveStudioGates.add(gStop);
+      final stopSingFut = c2.singLyricImmediately(stopRace.id);
+      await pumpEventQueue();
+      expect(f2.saveStudioGates, isEmpty); // proves auto-promotion persistence actually entered await
+      final stopSeg = f2.startCalls.last.segmentId;
+      f2.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: stopSeg, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 2));
+      await pumpEventQueue();
+      await c2.stop();
+      gStop.complete(true);
+      await stopSingFut;
+      await pumpEventQueue();
+      expect(c2.studio.lyricById(stopRace.id)?.inRadioPool, isFalse);
+
+      // R3 P1 #2: stop() during await musicStartSegment returning thermalBlocked still removes unplayed Take.
+      final f3 = _ClosureBridge(), c3 = MusicRadioController(bridge: f3);
+      addTearDown(c3.dispose);
+      await c3.activate();
+      final lateDraft = (await c3.saveLyricDraft(title: 'LateTB', rawLyrics: '[verse]\nClean take'))!;
+      final gLate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
+      f3.nextStartGate = gLate;
+      final lateFut = c3.lockLyric(lateDraft.id, startImmediately: true);
+      await pumpEventQueue();
+      await c3.stop();
+      gLate.complete((ok: false, reloading: false, thermalBlocked: true));
+      await lateFut;
+      expect(c3.takesForLyric(lateDraft.id), isEmpty);
+
+      // R2 P1 #1: explicit user enable while auto-promotion is awaiting prevents async rollback.
+      final raceDraft = (await c3.saveLyricDraft(title: 'Race', rawLyrics: '[verse]\nUser keeps me'))!;
+      final gAuto = Completer<bool>();
+      f3.saveStudioGates.add(gAuto);
+      final singFut = c3.singLyricImmediately(raceDraft.id);
+      await pumpEventQueue();
+      expect(f3.saveStudioGates, isEmpty); // proves auto-promotion entered await
+      final userEnableFut = c3.setLyricInRadioPool(raceDraft.id, true);
+      final raceSeg = f3.startCalls.last.segmentId;
+      gAuto.complete(true);
+      await Future.wait([singFut, userEnableFut]);
+      f3.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.error, segmentId: raceSeg, error: 'THERMAL_CRITICAL', thermalLevel: 'critical', eventSeq: 1));
+      await pumpEventQueue();
+      expect(c3.studio.lyricById(raceDraft.id)?.inRadioPool, isTrue);
     });
   });
 }

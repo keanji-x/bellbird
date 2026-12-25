@@ -83,9 +83,9 @@ class BridgeWireContractTest {
         assertShape("music_state_snapshot", contract("music_state_snapshot"), coord.buildStateSnapshotLocked())
         assertShape("music_background_job_event", contract("music_background_job_event"), BackgroundJobEvent("job_01", "seg_001", "ambient_rain", 42L, "failed", 5L, true, 6000L, "thermal", "oom").toMap())
         val stats = TrackPlaybackStats(2, 1, 3, 1700000005000L)
-        val track = CachedTrackMeta("seg_001", "Rain Signal", "ambient_rain", 42L, 88, "warm tape rain", 29440L, 5652524L, 1700000000000L, 1700000005000L, "lyr_01", true, "C minor", "cid_0123456789abcdef", stats)
+        val track = CachedTrackMeta("seg_001", "Rain Signal", "ambient_rain", 42L, 88, "warm tape rain", 29440L, 5652524L, 1700000000000L, 1700000005000L, "lyr_01", true, "C minor", "cid_0123456789abcdef", stats, lyricRevision = 2)
         assertShape("music_session_history", contract("music_session_history"), MusicSessionHistory("seg_001", 12000L, listOf(track)).toMap())
-        assertShape("music_favorite", contract("music_favorite"), MusicFavoriteMeta("fav_001", "Midnight Tape", "lofi_dusk", 99L, 82, "soft Rhodes chords", 30000L, 5760044L, 1700000010000L, "lyr_02", true, "A minor", "cid_fedcba9876543210", stats).toMap())
+        assertShape("music_favorite", contract("music_favorite"), MusicFavoriteMeta("fav_001", "Midnight Tape", "lofi_dusk", 99L, 82, "soft Rhodes chords", 30000L, 5760044L, 1700000010000L, "lyr_02", true, "A minor", "cid_fedcba9876543210", stats, lyricRevision = 3).toMap())
     }
 
     @Test fun punchPosterStartupAndRoleCatalogContracts() {

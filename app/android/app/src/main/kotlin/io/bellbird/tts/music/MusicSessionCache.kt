@@ -151,6 +151,7 @@ internal data class CachedTrackMeta(
     val keyscale: String = "",
     val canonicalId: String = canonicalTrackId(presetId, seed, lyricId),
     val stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
+    val lyricRevision: Int? = null,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -164,6 +165,7 @@ internal data class CachedTrackMeta(
         "createdAtMs" to createdAtMs,
         "lastAccessedAtMs" to lastAccessedAtMs,
         "lyricId" to lyricId,
+        "lyricRevision" to lyricRevision,
         "isVocal" to isVocal,
         "keyscale" to keyscale,
         "canonicalId" to canonicalId,
@@ -184,6 +186,7 @@ internal data class CachedTrackMeta(
         append(",\"lastAccessedAtMs\":").append(lastAccessedAtMs)
         append(",\"lyricId\":")
         if (lyricId != null) VoicePreferences.appendJsonString(this, lyricId) else append("null")
+        append(",\"lyricRevision\":").append(lyricRevision?.toString() ?: "null")
         append(",\"isVocal\":").append(isVocal)
         append(",\"keyscale\":"); VoicePreferences.appendJsonString(this, keyscale)
         append(",\"canonicalId\":"); VoicePreferences.appendJsonString(this, canonicalId)
@@ -236,6 +239,12 @@ internal class MusicSessionCache(
         private val SAFE_ID_REGEX = Regex("^[A-Za-z0-9_-]{1,64}$")
 
         fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
+
+        internal fun parseDiskLyricRevision(raw: Any?): Int? = when (raw) {
+            is Int -> raw.toLong()
+            is Long -> raw
+            else -> null
+        }?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt()
 
         fun isProbeSegmentId(id: String): Boolean = id.trim().startsWith("probe_")
 
@@ -484,6 +493,7 @@ internal class MusicSessionCache(
             keyscale = (obj["keyscale"] as? String).orEmpty().trim().take(32),
             canonicalId = canonicalId,
             stats = stats,
+            lyricRevision = if (lyricId != null) parseDiskLyricRevision(obj["lyricRevision"]) else null,
         )
     }
 
@@ -644,10 +654,12 @@ internal class MusicSessionCache(
         createdAtMs: Long = System.currentTimeMillis(), lastAccessedAtMs: Long = createdAtMs,
         lyricId: String? = null, isVocal: Boolean = false, keyscale: String = "",
         pin: Boolean = true, shouldCommit: () -> Boolean = { true },
+        lyricRevision: Int? = null,
     ): CachedTrackMeta? = recordTrack(
         pcm, title, presetId, seed, bpm, caption, id, createdAtMs, lastAccessedAtMs,
         lyricId, isVocal, keyscale, positionMs = 0L, playedMs = -1L,
         updateCursor = false, enforceMinDuration = false, pinOnCommit = pin, shouldCommit = shouldCommit,
+        lyricRevision = lyricRevision,
     )
 
     fun recordTrack(
@@ -669,6 +681,7 @@ internal class MusicSessionCache(
         enforceMinDuration: Boolean = true,
         pinOnCommit: Boolean = false,
         shouldCommit: () -> Boolean = { true },
+        lyricRevision: Int? = null,
     ): CachedTrackMeta? = synchronized(lock) {
         if (pcm.size < StereoCrossfadeMixer.FRAME_BYTES) return null
         val safeId = sanitizeId(id) ?: return null
@@ -679,6 +692,7 @@ internal class MusicSessionCache(
         if (playedMs >= 0L && !meetsCacheListenGate(playedMs, durationMs, minDurationMs)) return null
         val alignedPcm = if (alignedLen == pcm.size) pcm else pcm.copyOf(alignedLen)
         val safeLyricId = sanitizeId(lyricId)
+        val cleanLyricRevision = if (safeLyricId != null) lyricRevision?.takeIf { it >= 1 } else null
         val cleanPreset = presetId.trim().take(64)
         runCatching {
             val wavFile = safeWavFile(safeId)
@@ -726,6 +740,7 @@ internal class MusicSessionCache(
                     keyscale = keyscale.trim().take(32),
                     canonicalId = canonicalTrackId(cleanPreset, seed, safeLyricId),
                     stats = existingStats,
+                    lyricRevision = cleanLyricRevision,
                 )
                 val merged = buildList {
                     add(meta)
@@ -947,6 +962,7 @@ internal class MusicSessionCache(
                 keyscale = meta.keyscale,
                 canonicalId = meta.canonicalId,
                 stats = meta.stats,
+                lyricRevision = meta.lyricRevision,
             )
         }.getOrNull() ?: return null
         // Atomically skip removal if a concurrent pinAsset pinned this cached copy.

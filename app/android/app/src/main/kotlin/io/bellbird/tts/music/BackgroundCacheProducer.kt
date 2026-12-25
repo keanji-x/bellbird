@@ -176,6 +176,7 @@ internal class BackgroundCacheProducer(
     fun start(
         requestJson: String, segmentId: String, presetId: String, seed: Long,
         lyricId: String? = null, jobId: String? = null, sessionEpoch: Long = 0L,
+        lyricRevision: Int? = null,
     ): BackgroundStartOutcome {
         val cleanId = segmentId.trim()
         if (requestJson.isBlank() || !MusicSessionCache.isSafeId(cleanId) ||
@@ -200,7 +201,9 @@ internal class BackgroundCacheProducer(
                 val tokenSlot = NativeCancelTokenSlot(EngineBridge::nativeCancel, EngineBridge::nativeCancelTokenFree)
                 val streamSlot = ActiveStreamSlot(EngineBridge::nativeMusicStreamFree)
                 synchronized(slotMapLock) { slotsByToken[job.token] = tokenSlot to streamSlot }
-                val meta = parseMetaFromRequest(requestJson, presetId, seed, lyricId = safeLyricId)
+                val meta = parseMetaFromRequest(
+                    requestJson, presetId, seed, lyricId = safeLyricId, lyricRevision = lyricRevision,
+                )
                 val task = TrackedStreamRunnable(onCleanup = { streamDrainTracker.leave() }) {
                     runWorker(job, requestJson, meta, tokenSlot, streamSlot)
                 }
@@ -324,6 +327,7 @@ internal class BackgroundCacheProducer(
                     if (destroyed.get()) false
                     else jobState.tryClaimFinalCommit(job.token).also { if (it) finalClaimed.set(true) }
                 },
+                lyricRevision = meta.lyricRevision,
             )
             jobState.finishWriteResult(job, finalClaimed.get(), saved?.durationMs)
         } catch (t: Throwable) {

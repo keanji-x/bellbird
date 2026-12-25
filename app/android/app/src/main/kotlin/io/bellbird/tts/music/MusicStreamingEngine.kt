@@ -40,6 +40,34 @@ internal fun evaluatePrebufferAdmission(
     else -> PrebufferAdmissionResult.ACCEPT
 }
 
+internal fun evaluateStartSegmentAdmission(
+    destroyed: Boolean,
+    reloading: Boolean,
+    isProbe: Boolean,
+    thermalAllowed: Boolean,
+): StartSegmentOutcome = when {
+    destroyed -> StartSegmentOutcome.FAILED
+    reloading -> StartSegmentOutcome.RELOADING
+    !isProbe && !thermalAllowed -> StartSegmentOutcome.THERMAL_BLOCKED
+    else -> StartSegmentOutcome.STARTED
+}
+
+/** Pre-open thermal check applied even when a prebuffer has been promoted to foreground. */
+internal fun evaluatePreOpenThermalReject(
+    isStale: Boolean,
+    promotedToForeground: Boolean,
+    allowPrebuffer: Boolean,
+    levelName: String,
+    playerState: String,
+    positionMs: Long,
+    durationMs: Long,
+): String? = when {
+    isStale -> null
+    !allowPrebuffer -> if (promotedToForeground) "THERMAL_CRITICAL" else "thermal_critical"
+    promotedToForeground -> null
+    else -> prebufferThermalRejectionReason(allowPrebuffer, levelName, playerState, positionMs, durationMs)
+}
+
 /** R3 P2-2: Re-check generation, destroy, optional generating/prebuffer state, and state-only eventSeq on main-thread dispatch. */
 internal fun shouldDispatchSnapshot(
     capturedPlaybackGen: Long,

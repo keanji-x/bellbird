@@ -21,6 +21,7 @@ internal data class MusicFavoriteMeta(
     val keyscale: String = "",
     val canonicalId: String = canonicalTrackId(presetId, seed, lyricId),
     val stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
+    val lyricRevision: Int? = null,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "id" to id,
@@ -33,6 +34,7 @@ internal data class MusicFavoriteMeta(
         "sizeBytes" to sizeBytes,
         "createdAtMs" to createdAtMs,
         "lyricId" to lyricId,
+        "lyricRevision" to lyricRevision,
         "isVocal" to isVocal,
         "keyscale" to keyscale,
         "canonicalId" to canonicalId,
@@ -52,6 +54,7 @@ internal data class MusicFavoriteMeta(
         append(",\"createdAtMs\":").append(createdAtMs)
         append(",\"lyricId\":")
         if (lyricId != null) VoicePreferences.appendJsonString(this, lyricId) else append("null")
+        append(",\"lyricRevision\":").append(lyricRevision?.toString() ?: "null")
         append(",\"isVocal\":").append(isVocal?.toString() ?: "null")
         append(",\"keyscale\":"); VoicePreferences.appendJsonString(this, keyscale)
         append(",\"canonicalId\":"); VoicePreferences.appendJsonString(this, canonicalId)
@@ -67,6 +70,8 @@ internal class MusicFavoritesStore(private val rootDir: File) {
 
         fun isSafeId(id: String): Boolean = SAFE_ID_REGEX.matches(id)
     }
+
+    private val storeLock = Any()
 
     private fun ensureDir(): File {
         if (!rootDir.exists()) rootDir.mkdirs()
@@ -99,44 +104,67 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         keyscale: String = "",
         canonicalId: String? = null,
         stats: TrackPlaybackStats = TrackPlaybackStats.EMPTY,
-    ): MusicFavoriteMeta {
+        lyricRevision: Int? = null,
+    ): MusicFavoriteMeta = synchronized(storeLock) {
         require(pcm.isNotEmpty() && pcm.size % StereoCrossfadeMixer.FRAME_BYTES == 0) {
             "PCM payload must be non-empty and 4-byte aligned"
         }
         val cleanPreset = presetId.trim().take(64)
         val cleanLyricId = lyricId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
+        val cleanLyricRevision = if (cleanLyricId != null) lyricRevision?.takeIf { it >= 1 } else null
         val cleanCanonicalId = canonicalId?.trim()?.takeIf { it.isNotEmpty() && isSafeId(it) }
             ?: canonicalTrackId(cleanPreset, seed, cleanLyricId)
-        val wavFile = safeChild(id, "wav")
-        val jsonFile = safeChild(id, "json")
+        val incomingDurationMs = pcm.size.toLong() * 1000L /
+            (StereoCrossfadeMixer.SAMPLE_RATE.toLong() * StereoCrossfadeMixer.FRAME_BYTES)
+        var targetId = id
+        var preservedStats = stats
+        var preservedRev = cleanLyricRevision
+        listFavorites().firstOrNull { it.canonicalId == cleanCanonicalId }?.let { existing ->
+            val existingWav = safeChild(existing.id, "wav")
+            if (MusicSessionCache.isValidWavFile(existingWav)) {
+                if (existing.durationMs >= incomingDurationMs) return@synchronized existing
+                targetId = existing.id
+                preservedRev = cleanLyricRevision ?: existing.lyricRevision
+                preservedStats = TrackPlaybackStats(
+                    maxOf(existing.stats.completeCount, stats.completeCount),
+                    maxOf(existing.stats.replayCount, stats.replayCount),
+                    maxOf(existing.stats.earlySkipCount, stats.earlySkipCount),
+                    maxOf(existing.stats.lastPlayedAtMs, stats.lastPlayedAtMs),
+                )
+            } else {
+                runCatching { existingWav.delete() }
+                runCatching { safeChild(existing.id, "json").delete() }
+            }
+        }
+        val wavFile = safeChild(targetId, "wav")
+        val jsonFile = safeChild(targetId, "json")
         val wavTmp = File(wavFile.parentFile, "${wavFile.name}.tmp")
         val jsonTmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
         var committedWav = false
         try {
             wavTmp.outputStream().use { StereoWavWriter.writeTo(it, pcm) }
-            val durationMs = pcm.size.toLong() * 1000L /
-                (StereoCrossfadeMixer.SAMPLE_RATE.toLong() * StereoCrossfadeMixer.FRAME_BYTES)
             val meta = MusicFavoriteMeta(
-                id = id,
+                id = targetId,
                 title = title.trim().ifEmpty { "Untitled" }.take(80),
                 presetId = cleanPreset,
                 seed = seed,
                 bpm = bpm,
                 caption = caption.trim().take(512),
-                durationMs = durationMs,
+                durationMs = incomingDurationMs,
                 sizeBytes = wavTmp.length(),
                 createdAtMs = createdAtMs,
                 lyricId = cleanLyricId,
                 isVocal = isVocal,
                 keyscale = keyscale.trim().take(32),
                 canonicalId = cleanCanonicalId,
-                stats = stats,
+                stats = preservedStats,
+                lyricRevision = preservedRev,
             )
             jsonTmp.writeText(meta.toJson(), Charsets.UTF_8)
             check(wavTmp.renameTo(wavFile)) { "failed to commit favorite WAV" }
             committedWav = true
             check(jsonTmp.renameTo(jsonFile)) { "failed to commit favorite metadata" }
-            return meta
+            meta
         } catch (t: Throwable) {
             wavTmp.delete()
             jsonTmp.delete()
@@ -193,18 +221,19 @@ internal class MusicFavoritesStore(private val rootDir: File) {
                     keyscale = (obj["keyscale"] as? String).orEmpty().trim().take(32),
                     canonicalId = canonicalId,
                     stats = TrackPlaybackStats.extractFromJsonObject(rawText),
+                    lyricRevision = if (lyricId != null) MusicSessionCache.parseDiskLyricRevision(obj["lyricRevision"]) else null,
                 )
             }.getOrNull()
         }.sortedByDescending { it.createdAtMs }
     }
 
-    fun deleteFavorite(id: String): Boolean {
-        if (!isSafeId(id)) return false
+    fun deleteFavorite(id: String): Boolean = synchronized(storeLock) {
+        if (!isSafeId(id)) return@synchronized false
         val wav = safeChild(id, "wav")
         val json = safeChild(id, "json")
         val deletedWav = if (wav.exists()) wav.delete() else false
         val deletedJson = if (json.exists()) json.delete() else false
-        return deletedWav || deletedJson
+        deletedWav || deletedJson
     }
 
     fun favoriteFile(id: String): File? {
@@ -230,18 +259,18 @@ internal class MusicFavoritesStore(private val rootDir: File) {
         id: String,
         event: String,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean {
+    ): Boolean = synchronized(storeLock) {
         if (!isSafeId(id) || !rootDir.exists() || !rootDir.isDirectory || isSymlink(rootDir)) {
-            return false
+            return@synchronized false
         }
-        val meta = listFavorites().firstOrNull { it.id == id } ?: return false
+        val meta = listFavorites().firstOrNull { it.id == id } ?: return@synchronized false
         val nextStats = meta.stats.applyEvent(event, nowMs)
-        if (nextStats == meta.stats) return false
+        if (nextStats == meta.stats) return@synchronized false
         val updated = meta.copy(stats = nextStats)
         val jsonFile = safeChild(id, "json")
         val jsonTmp = File(jsonFile.parentFile, "${jsonFile.name}.tmp")
-        if (isSymlink(jsonTmp)) return false
-        return runCatching {
+        if (isSymlink(jsonTmp)) return@synchronized false
+        runCatching {
             jsonTmp.writeText(updated.toJson(), Charsets.UTF_8)
             check(jsonTmp.renameTo(jsonFile)) { "failed to commit favorite feedback" }
             true

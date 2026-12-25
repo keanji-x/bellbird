@@ -12,12 +12,13 @@ abstract class MusicBridgeApi {
     required String requestJson,
     required String presetId,
   });
-  Future<({bool ok, bool reloading})> musicStartSegment({
+  Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   });
   Future<bool> musicPrebufferNext({
     required String requestJson,
@@ -25,6 +26,7 @@ abstract class MusicBridgeApi {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   });
   Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
   musicRenderToCache({
@@ -33,6 +35,7 @@ abstract class MusicBridgeApi {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
   });
@@ -77,6 +80,7 @@ abstract class MusicBridgeApi {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   });
@@ -152,12 +156,13 @@ class AndroidMusicBridge implements MusicBridgeApi {
   }
 
   @override
-  Future<({bool ok, bool reloading})> musicStartSegment({
+  Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -169,13 +174,19 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'seed': seed,
           if (lyricId != null && lyricId.trim().isNotEmpty)
             'lyricId': lyricId.trim(),
+          if (lyricRevision != null && lyricRevision >= 1)
+            'lyricRevision': lyricRevision,
         },
       );
       final ok = raw?['ok'] == true;
       final code = raw?['code']?.toString();
-      return (ok: ok, reloading: !ok && code == 'ENGINE_RELOADING');
+      return (
+        ok: ok,
+        reloading: !ok && code == 'ENGINE_RELOADING',
+        thermalBlocked: !ok && code == 'THERMAL_CRITICAL',
+      );
     } on Exception {
-      return (ok: false, reloading: false);
+      return (ok: false, reloading: false, thermalBlocked: false);
     }
   }
 
@@ -186,6 +197,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -197,6 +209,8 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'seed': seed,
           if (lyricId != null && lyricId.trim().isNotEmpty)
             'lyricId': lyricId.trim(),
+          if (lyricRevision != null && lyricRevision >= 1)
+            'lyricRevision': lyricRevision,
         },
       );
       return raw?['ok'] == true;
@@ -215,6 +229,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
   }) async {
@@ -231,6 +246,8 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'seed': seed,
           if (lyricId != null && lyricId.trim().isNotEmpty)
             'lyricId': lyricId.trim(),
+          if (lyricRevision != null && lyricRevision >= 1)
+            'lyricRevision': lyricRevision,
           if (jobId != null && jobId.trim().isNotEmpty) 'jobId': jobId.trim(),
           'sessionEpoch': sessionEpoch,
         },
@@ -488,6 +505,7 @@ class AndroidMusicBridge implements MusicBridgeApi {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) async {
@@ -503,6 +521,8 @@ class AndroidMusicBridge implements MusicBridgeApi {
           'seconds': seconds.clamp(1, 30),
           if (lyricId != null && lyricId.trim().isNotEmpty)
             'lyricId': lyricId.trim(),
+          if (lyricRevision != null && lyricRevision >= 1)
+            'lyricRevision': lyricRevision,
           'fullSegment': fullSegment,
           'expectedSegmentId': ?expectedSegmentId,
         },

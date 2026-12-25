@@ -20,6 +20,7 @@ internal fun parseNumericSegId(raw: String): Long? =
 internal enum class StartSegmentOutcome {
     STARTED,
     RELOADING,
+    THERMAL_BLOCKED,
     FAILED,
 }
 
@@ -384,8 +385,9 @@ internal class StereoMusicPlayer(
     fun renderToCache(
         requestJson: String, segmentId: String, presetId: String, seed: Long,
         lyricId: String? = null, jobId: String? = null, sessionEpoch: Long = 0L,
+        lyricRevision: Int? = null,
     ): BackgroundStartOutcome =
-        backgroundCacheProducer.start(requestJson, segmentId, presetId, seed, lyricId, jobId, sessionEpoch)
+        backgroundCacheProducer.start(requestJson, segmentId, presetId, seed, lyricId, jobId, sessionEpoch, lyricRevision)
 
     fun cancelBackgroundJob(jobId: String? = null, minSessionEpoch: Long = 0L): Boolean =
         backgroundCacheProducer.cancel(jobId = jobId, minSessionEpoch = minSessionEpoch, reason = "cancelled")
@@ -398,7 +400,8 @@ internal class StereoMusicPlayer(
         presetId: String,
         seed: Long,
         lyricId: String? = null,
-    ): StartSegmentOutcome = runStartSegment(requestJson, segmentId, presetId, seed, lyricId)
+        lyricRevision: Int? = null,
+    ): StartSegmentOutcome = runStartSegment(requestJson, segmentId, presetId, seed, lyricId, lyricRevision)
 
     fun prebufferNext(
         requestJson: String,
@@ -406,7 +409,8 @@ internal class StereoMusicPlayer(
         presetId: String,
         seed: Long,
         lyricId: String? = null,
-    ) = runPrebufferNext(requestJson, segmentId, presetId, seed, lyricId)
+        lyricRevision: Int? = null,
+    ) = runPrebufferNext(requestJson, segmentId, presetId, seed, lyricId, lyricRevision)
 
     fun crossfadeToNext(automatic: Boolean = false): Pair<Boolean, String> {
         val plan = synchronized(stateLock) {
@@ -592,8 +596,9 @@ internal class StereoMusicPlayer(
         lyricId: String? = null,
         fullSegment: Boolean = false,
         expectedSegmentId: String? = null,
+        lyricRevision: Int? = null,
     ): SaveFavoriteOutcome = runSaveFavoriteWav(
-        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment, expectedSegmentId,
+        title, presetId, seed, bpm, caption, seconds, lyricId, fullSegment, expectedSegmentId, lyricRevision,
     )
 
     fun listFavorites(): List<Map<String, Any?>> = favorites.listFavorites().map { it.toMap() }

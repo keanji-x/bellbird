@@ -52,6 +52,7 @@ class _RecordingMusicBridge extends FakeVoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) {
@@ -68,6 +69,7 @@ class _RecordingMusicBridge extends FakeVoicePlatformBridge {
       caption: caption,
       seconds: seconds,
       lyricId: lyricId,
+      lyricRevision: lyricRevision,
       fullSegment: fullSegment,
       expectedSegmentId: expectedSegmentId,
     );
@@ -901,12 +903,12 @@ void main() {
         await ctrl.activate();
 
         // Drive controller into MusicPlaybackState.error with continuousRadioActive == false.
-        bridge.musicStartResult = (ok: false, reloading: false);
+        bridge.musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
         await ctrl.togglePlayPause();
         expect(ctrl.state, MusicPlaybackState.error);
         expect(ctrl.continuousRadioActive, isFalse);
 
-        bridge.musicStartResult = (ok: true, reloading: false);
+        bridge.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
         final beforeStarts = bridge.musicStartCalls.length;
 
         final lang = AppLanguageController(AppLanguage.zh);

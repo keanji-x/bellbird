@@ -126,9 +126,9 @@ void main() {
     expect((job.productionJobEvent, job.productionJobId, job.productionJobState, job.productionSessionEpoch, job.productionCacheCommitted, job.productionProducedMs, job.reason, job.error),
         (true, 'job_01', 'failed', 5, true, 6000, 'thermal', 'oom'));
     final h = await bridge.musicGetSessionHistory();
-    expect((h.lastTrackId, h.lastPositionMs, h.tracks.single.bpm, h.tracks.single.canonicalId, h.tracks.single.stats.earlySkipCount), ('seg_001', 12000, 88, 'cid_0123456789abcdef', 3));
+    expect((h.lastTrackId, h.lastPositionMs, h.tracks.single.bpm, h.tracks.single.canonicalId, h.tracks.single.lyricRevision, h.tracks.single.stats.earlySkipCount), ('seg_001', 12000, 88, 'cid_0123456789abcdef', 2, 3));
     final fav = (await bridge.musicListFavorites()).single;
-    expect((fav.id, fav.keyscale, fav.canonicalId, fav.stats.completeCount, fav.stats.replayCount), ('fav_001', 'A minor', 'cid_fedcba9876543210', 3, 2));
+    expect((fav.id, fav.keyscale, fav.canonicalId, fav.lyricRevision, fav.stats.completeCount, fav.stats.replayCount), ('fav_001', 'A minor', 'cid_fedcba9876543210', 3, 3, 2));
     final enc = (await bridge.musicEncodePunchPoster({}))!;
     expect(enc.keys.toSet(), punch.keys.toSet());
     expect(enc['bits'], isA<Uint8List>());

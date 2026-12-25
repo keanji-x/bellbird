@@ -494,6 +494,7 @@ class MusicCachedTrack {
     required this.createdAtMs,
     this.lastAccessedAtMs = 0,
     this.lyricId,
+    this.lyricRevision,
     this.isVocal = false,
     this.keyscale = '',
     this.canonicalId = '',
@@ -511,6 +512,7 @@ class MusicCachedTrack {
   final int createdAtMs;
   final int lastAccessedAtMs;
   final String? lyricId;
+  final int? lyricRevision;
   final bool isVocal;
   final String keyscale;
   final String canonicalId;
@@ -522,6 +524,7 @@ class MusicCachedTrack {
     int? parseNullableInt(Object? raw) =>
         raw is num && raw.isFinite ? raw.toInt() : null;
     final rawLyricId = (map['lyricId'] as String?)?.trim();
+    final hasLyricId = rawLyricId != null && rawLyricId.isNotEmpty;
     final created = parseInt(map['createdAtMs']);
     final lastAccessed = parseInt(map['lastAccessedAtMs']);
     return MusicCachedTrack(
@@ -535,8 +538,9 @@ class MusicCachedTrack {
       sizeBytes: parseInt(map['sizeBytes']),
       createdAtMs: created,
       lastAccessedAtMs: lastAccessed > 0 ? lastAccessed : created,
-      lyricId:
-          (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+      lyricId: hasLyricId ? rawLyricId : null,
+      lyricRevision:
+          hasLyricId ? _parsePositiveInt(map['lyricRevision']) : null,
       isVocal: map['isVocal'] == true,
       keyscale: (map['keyscale'] as String?)?.trim() ?? '',
       canonicalId: (map['canonicalId'] as String?)?.trim() ?? '',
@@ -614,6 +618,7 @@ class MusicFavorite {
     required this.sizeBytes,
     required this.createdAtMs,
     this.lyricId,
+    this.lyricRevision,
     this.isVocal,
     this.keyscale = '',
     this.canonicalId = '',
@@ -632,6 +637,7 @@ class MusicFavorite {
 
   /// Optional originating [LyricDraft.id] linking `1 lyric → N songs`.
   final String? lyricId;
+  final int? lyricRevision;
 
   /// Optional metadata used by H-EARS scheduler; null defaults via station/lyric.
   final bool? isVocal;
@@ -654,10 +660,11 @@ class MusicFavorite {
     }
 
     final rawLyricId = _asNullableTrimmedString(map['lyricId']);
+    final hasLyricId = rawLyricId != null && rawLyricId.isNotEmpty;
     final rawIsVocal = map['isVocal'];
     final bool? isVocal = rawIsVocal is bool
         ? rawIsVocal
-        : (rawLyricId != null && rawLyricId.isNotEmpty ? true : null);
+        : (hasLyricId ? true : null);
     return MusicFavorite(
       id: _asTrimmedString(map['id']),
       title: _asTrimmedString(map['title']),
@@ -668,7 +675,9 @@ class MusicFavorite {
       durationMs: parseInt(map['durationMs']),
       sizeBytes: parseInt(map['sizeBytes']),
       createdAtMs: parseInt(map['createdAtMs']),
-      lyricId: (rawLyricId != null && rawLyricId.isNotEmpty) ? rawLyricId : null,
+      lyricId: hasLyricId ? rawLyricId : null,
+      lyricRevision:
+          hasLyricId ? _parsePositiveInt(map['lyricRevision']) : null,
       isVocal: isVocal,
       keyscale: _asTrimmedString(map['keyscale']),
       canonicalId: _asTrimmedString(map['canonicalId']),
@@ -676,6 +685,9 @@ class MusicFavorite {
     );
   }
 }
+
+int? _parsePositiveInt(Object? raw) =>
+    (raw is int && raw >= 1 && raw <= 0x7FFFFFFF) ? raw : null;
 
 String _asTrimmedString(Object? raw) => raw is String ? raw.trim() : '';
 

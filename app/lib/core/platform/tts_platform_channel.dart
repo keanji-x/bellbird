@@ -201,18 +201,20 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     presetId: presetId,
   );
   @override
-  Future<({bool ok, bool reloading})> musicStartSegment({
+  Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) => _music.musicStartSegment(
     requestJson: requestJson,
     segmentId: segmentId,
     presetId: presetId,
     seed: seed,
     lyricId: lyricId,
+    lyricRevision: lyricRevision,
   );
   @override
   Future<bool> musicPrebufferNext({
@@ -221,12 +223,14 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) => _music.musicPrebufferNext(
     requestJson: requestJson,
     segmentId: segmentId,
     presetId: presetId,
     seed: seed,
     lyricId: lyricId,
+    lyricRevision: lyricRevision,
   );
   @override
   Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
@@ -236,6 +240,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
   }) => _music.musicRenderToCache(
@@ -244,6 +249,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     presetId: presetId,
     seed: seed,
     lyricId: lyricId,
+    lyricRevision: lyricRevision,
     jobId: jobId,
     sessionEpoch: sessionEpoch,
   );
@@ -321,6 +327,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) => _music.musicSaveFavoriteWav(
@@ -331,6 +338,7 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     caption: caption,
     seconds: seconds,
     lyricId: lyricId,
+    lyricRevision: lyricRevision,
     fullSegment: fullSegment,
     expectedSegmentId: expectedSegmentId,
   );

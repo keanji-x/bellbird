@@ -1853,7 +1853,7 @@ void main() {
     });
 
     test('opGen guard blocks stale SUPERSEDED favorite and stale startSegment responses', () async {
-      final startGate = Completer<({bool ok, bool reloading})>();
+      final startGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
       fake.musicStartGate = startGate;
       final startFuture = ctrl.togglePlayPause();
 
@@ -1868,7 +1868,7 @@ void main() {
       expect(ctrl.playingFavoriteId, 'fav_new');
 
       // Stale startSegment fails and stale fav_old returns SUPERSEDED -> must not clobber fav_new.
-      startGate.complete((ok: false, reloading: false));
+      startGate.complete((ok: false, reloading: false, thermalBlocked: false));
       favGate.complete((ok: false, code: 'SUPERSEDED'));
       await Future.wait([startFuture, fav1Future]);
       expect(ctrl.playingFavoriteId, 'fav_new');
@@ -4681,7 +4681,7 @@ void main() {
 
       // Segment A plays, then ends naturally (idle with no prebuffer) -> controller
       // optimistically calls startSegment(B) while reload drain begins.
-      final startBGate = Completer<({bool ok, bool reloading})>();
+      final startBGate = Completer<({bool ok, bool reloading, bool thermalBlocked})>();
       fake.musicStartGate = startBGate;
       fake.emitMusicEvent(
         MusicPlaybackEvent(
@@ -4715,7 +4715,7 @@ void main() {
       // Native musicStartSegment(B) returns ENGINE_RELOADING ->
       // controller performs full explicit-stop cleanup: idle, empty segmentId,
       // segmentsPlayed unchanged, error null.
-      startBGate.complete((ok: false, reloading: true));
+      startBGate.complete((ok: false, reloading: true, thermalBlocked: false));
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.segmentId, isEmpty);
@@ -4736,7 +4736,7 @@ void main() {
 
     test('MF-2 P2: real startSegment failure preserves error state and START_FAILED', () async {
       final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus())
-        ..musicStartResult = (ok: false, reloading: false);
+        ..musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
       final ctrl = MusicRadioController(
         bridge: fake,
         latePrebufferTimeout: const Duration(seconds: 20),
@@ -4750,7 +4750,7 @@ void main() {
       expect(ctrl.continuousRadioActive, isFalse);
 
       // Retry succeeds cleanly.
-      fake.musicStartResult = (ok: true, reloading: false);
+      fake.musicStartResult = (ok: true, reloading: false, thermalBlocked: false);
       await ctrl.togglePlayPause();
       expect(ctrl.state, MusicPlaybackState.generating);
       expect(ctrl.errorMessage, isNull);
@@ -5976,7 +5976,21 @@ void main() {
       expect(ctrlErr.state, MusicPlaybackState.error);
       expect(ctrlErr.errorMessage, 'MUSIC_READ_FAILED:-3');
 
+      // Under critical thermal, F12 blocks foreground startSegment until cooled down.
       await ctrlErr.togglePlayPause();
+      expect(fakeErr.musicStartCalls.length, 1);
+      expect(ctrlErr.state, MusicPlaybackState.idle);
+      expect(ctrlErr.pendingStartAfterCooldown, isTrue);
+
+      fakeErr.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: e1,
+          thermalLevel: 'normal',
+          eventSeq: 3,
+        ),
+      );
+      await pumpEventQueue();
       expect(fakeErr.musicStartCalls.length, 2);
       expect(ctrlErr.state, MusicPlaybackState.generating);
       ctrlErr.dispose();

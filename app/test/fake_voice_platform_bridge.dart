@@ -536,7 +536,8 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int? musicResumeEventSeq;
   int musicStopCount = 0;
   int musicSaveFavoriteCount = 0;
-  ({bool ok, bool reloading}) musicStartResult = (ok: true, reloading: false);
+  ({bool ok, bool reloading, bool thermalBlocked}) musicStartResult =
+      (ok: true, reloading: false, thermalBlocked: false);
   bool musicPrebufferResult = true;
   ({bool ok, String code}) musicCrossfadeResult = (ok: true, code: 'OK');
   Completer<({bool ok, String code})>? musicCrossfadeGate;
@@ -544,7 +545,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   bool musicSaveFavoriteOk = true;
   String musicSaveFavoriteCode = 'OK';
   Completer<void>? musicSaveFavoriteGate;
-  Completer<({bool ok, bool reloading})>? musicStartGate;
+  Completer<({bool ok, bool reloading, bool thermalBlocked})>? musicStartGate;
   Completer<bool>? musicPrebufferGate;
   Completer<({bool ok, String code})>? musicPlayFavoriteGate;
   Completer<int?>? musicResumeGate;
@@ -586,12 +587,13 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   }
 
   @override
-  Future<({bool ok, bool reloading})> musicStartSegment({
+  Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({
     required String requestJson,
     required String segmentId,
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) async {
     musicStartCalls.add((
       requestJson: requestJson,
@@ -612,6 +614,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
   }) async {
     musicPrebufferCalls.add((
       requestJson: requestJson,
@@ -633,6 +636,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String presetId,
     required int seed,
     String? lyricId,
+    int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
   }) async => (
@@ -785,6 +789,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     required String caption,
     int seconds = 30,
     String? lyricId,
+    int? lyricRevision,
     bool fullSegment = false,
     String? expectedSegmentId,
   }) async {
@@ -806,6 +811,7 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
       sizeBytes: seconds * 48000 * 4 + 44,
       createdAtMs: 1700000000000 + musicSaveFavoriteCount,
       lyricId: lyricId,
+      lyricRevision: lyricId != null ? lyricRevision : null,
     );
     musicFavorites = [fav, ...musicFavorites];
     return (ok: true, code: 'OK', favorite: fav);

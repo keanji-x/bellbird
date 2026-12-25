@@ -61,6 +61,7 @@ class MusicEventApplier {
     this._onVerifiedRenderComplete,
     this._onThermalRecoveredFromCooldown,
     this._onPlaybackFailed,
+    this._onSegmentPlaying,
     this._isLockedOneShot,
     this._onReadinessStateChanged,
     this._onActiveSegmentChanged,
@@ -112,6 +113,7 @@ class MusicEventApplier {
   final void Function(String segmentId)? _onVerifiedRenderComplete;
   final void Function()? _onThermalRecoveredFromCooldown;
   final void Function(String segmentId)? _onPlaybackFailed;
+  final void Function(String segmentId)? _onSegmentPlaying;
   final bool Function()? _isLockedOneShot;
   final void Function()? _onReadinessStateChanged;
   final void Function()? _onActiveSegmentChanged;
@@ -690,6 +692,10 @@ class MusicEventApplier {
     if (event.state == MusicPlaybackState.playing ||
         event.state == MusicPlaybackState.generating) {
       history.clearResumeCandidate();
+    }
+    if (event.state == MusicPlaybackState.playing &&
+        event.segmentId.isNotEmpty) {
+      _onSegmentPlaying?.call(event.segmentId);
     }
     if (event.state == MusicPlaybackState.error) {
       _onClearResumeAck();
