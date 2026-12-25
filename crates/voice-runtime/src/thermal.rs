@@ -81,20 +81,12 @@ impl ThermalGovernor {
         headroom: Option<ThermalHeadroom>,
         now: Instant,
     ) -> PerfHint {
-        if self.update(level, headroom, now).hot_eco {
-            PerfHint::Eco
-        } else {
-            base
-        }
+        apply_perf_hint(base, self.update(level, headroom, now))
     }
 
     /// Sample host + native thermal status and ADPF headroom at `Instant::now()` for a [`PerfHint`].
     pub fn sample_perf_hint(&mut self, status: &AtomicU8, base: PerfHint) -> PerfHint {
-        if self.sample(status).hot_eco {
-            PerfHint::Eco
-        } else {
-            base
-        }
+        apply_perf_hint(base, self.sample(status))
     }
 
     /// Sample host + native thermal status and ADPF headroom at `Instant::now()`.
@@ -199,35 +191,56 @@ pub fn select_thermal_threads(profile: &DeviceProfile, thermal: ThermalLevel) ->
     (ar, voc_avail.clamp(1, voc_cap))
 }
 
+/// Apply hysteresis thermal protection to a base [`PerfHint`].
+#[inline]
+pub fn apply_perf_hint(base: PerfHint, decision: ThermalDecision) -> PerfHint {
+    if decision.hot_eco {
+        PerfHint::Eco
+    } else {
+        base
+    }
+}
+
+/// Sample host + native thermal status and ADPF headroom outside any governor mutex,
+/// then briefly lock `governor` (if provided) solely to run [`ThermalGovernor::update`].
+pub fn sample_shared_with_floor(
+    governor: Option<&Mutex<ThermalGovernor>>,
+    status: Option<&AtomicU8>,
+    min_level: ThermalLevel,
+) -> Option<ThermalDecision> {
+    let s = status?;
+    let level = effective_thermal_level(s).max(min_level);
+    let headroom = adpf::query_thermal_headroom(10);
+    let now = Instant::now();
+    let decision = match governor {
+        Some(g) => g
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update(level, headroom, now),
+        None => ThermalGovernor::new().update(level, headroom, now),
+    };
+    Some(decision)
+}
+
 /// Sample thermal policy for a per-frame [`PerfHint`], reusing a shared governor when provided.
 pub fn sample_perf_hint_shared(
     governor: Option<&Mutex<ThermalGovernor>>,
     status: Option<&AtomicU8>,
     base: PerfHint,
 ) -> PerfHint {
-    let Some(s) = status else {
-        return base;
-    };
-    match governor {
-        Some(g) => g
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sample_perf_hint(s, base),
-        None => ThermalGovernor::new().sample_perf_hint(s, base),
-    }
+    sample_shared_with_floor(governor, status, ThermalLevel::None)
+        .map_or(base, |d| apply_perf_hint(base, d))
 }
 
-/// A cooler pool can replace the frame computation without discarding the current KV cache.
-/// The original pool remains idle until the sentence/batch ends or pressure subsides.
-pub fn frame_pool<'p>(
+/// Select a cooler pool for an already-sampled thermal `level` without discarding KV state.
+pub fn frame_pool_for_level<'p>(
     original: &'p ClusterThreadPool,
     limited: &'p mut Option<ClusterThreadPool>,
-    status: Option<&AtomicU8>,
+    level: Option<ThermalLevel>,
 ) -> &'p ClusterThreadPool {
-    let Some(status) = status else {
+    let Some(level) = level else {
         return original;
     };
-    let level = effective_thermal_level(status);
     if level < ThermalLevel::Moderate {
         return original;
     }
@@ -248,6 +261,16 @@ pub fn frame_pool<'p>(
         *limited = Some(ClusterThreadPool::with_cores(original.role(), target_cores));
     }
     limited.as_ref().unwrap()
+}
+
+/// A cooler pool can replace the frame computation without discarding the current KV cache.
+/// The original pool remains idle until the sentence/batch ends or pressure subsides.
+pub fn frame_pool<'p>(
+    original: &'p ClusterThreadPool,
+    limited: &'p mut Option<ClusterThreadPool>,
+    status: Option<&AtomicU8>,
+) -> &'p ClusterThreadPool {
+    frame_pool_for_level(original, limited, status.map(effective_thermal_level))
 }
 
 /// Re-evaluate both role and budget for every chunk, including chunks after takeover.

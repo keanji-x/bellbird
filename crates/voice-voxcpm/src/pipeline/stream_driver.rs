@@ -431,24 +431,31 @@ impl StreamJob {
 
     #[inline]
     fn sample_thermal(&self) -> thermal::ThermalDecision {
-        self.thermal_governor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sample(&self.status)
+        thermal::sample_shared_with_floor(
+            Some(&self.thermal_governor),
+            Some(&self.status),
+            ThermalLevel::None,
+        )
+        .expect("stream status provided")
     }
 
     #[inline]
-    fn perf_hint_for(&self, htp_offloaded: bool) -> PerfHint {
-        let decision = self.sample_thermal();
+    fn base_perf_hint(&self, htp_offloaded: bool) -> PerfHint {
         let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
         select_stream_perf_hint(
             htp_offloaded,
             self.htp_perf_hint,
             self.speech_rate,
-            decision.level,
-            decision.hot_eco,
+            ThermalLevel::None,
+            false,
             rate_adapt,
         )
+    }
+
+    #[inline]
+    fn perf_hint_for(&self, htp_offloaded: bool) -> PerfHint {
+        let decision = self.sample_thermal();
+        thermal::apply_perf_hint(self.base_perf_hint(htp_offloaded), decision)
     }
 
     fn build_pools(&self, exec_profile: ExecutionProfile) -> (ClusterThreadPool, ClusterThreadPool) {
@@ -526,7 +533,6 @@ impl StreamJob {
                     self.voice_id.clone(),
                 )));
             };
-            let anchor_perf_hint = self.perf_hint_for(htp_offloaded);
             // The anchor has its own AR loop. Never attribute its EOS, tensors,
             // or patches to the caller, even if it fails before publication.
             let cold = observation::Observation::default();
@@ -537,7 +543,7 @@ impl StreamJob {
                     container,
                     eng,
                     ar_pool,
-                    anchor_perf_hint,
+                    htp_offloaded,
                 )
             } else {
                 VoxCpm15Pipeline::ensure_builtin_prompt_locked(
@@ -552,8 +558,9 @@ impl StreamJob {
                         voices_dir: &self.voices_dir,
                         builtin_anchor_lock: &self.builtin_anchor_lock,
                         encode_gate: &self.encode_gate,
-                        perf_hint: anchor_perf_hint,
+                        perf_hint: self.base_perf_hint(htp_offloaded),
                         thermal_status: Some(&self.status),
+                        thermal_governor: Some(&self.thermal_governor),
                     },
                     &self.cancel,
                 )
@@ -626,7 +633,7 @@ impl StreamJob {
         container: &QttsContainer,
         eng: &VoxCpm15Engine<'_>,
         ar_pool: &ClusterThreadPool,
-        anchor_perf_hint: PerfHint,
+        htp_offloaded: bool,
     ) -> Result<(u64, VoxCpmVoicePrompt), ColdAnchorError> {
         let _anchor_guard = self
             .builtin_anchor_lock
@@ -648,8 +655,9 @@ impl StreamJob {
                 eng,
                 ar_pool,
                 encode_gate: &self.encode_gate,
-                perf_hint: anchor_perf_hint,
+                perf_hint: self.base_perf_hint(htp_offloaded),
                 thermal_status: Some(&self.status),
+                thermal_governor: Some(&self.thermal_governor),
             },
             &self.cancel,
         )?;
@@ -698,14 +706,15 @@ impl StreamJob {
             if active_prompt.is_none() && !self.is_custom_voice {
                 active_prompt = self.shared.get_prompt_snapshot(&self.prompt_key);
             }
-            let perf_hint = select_stream_perf_hint(
+            let base_perf_hint = select_stream_perf_hint(
                 htp_offloaded,
                 self.htp_perf_hint,
                 self.speech_rate,
-                lvl,
-                decision.hot_eco,
+                ThermalLevel::None,
+                false,
                 rate_adapt,
             );
+            let perf_hint = thermal::apply_perf_hint(base_perf_hint, decision);
             let prefill_perf_hint = select_prefill_perf_hint(
                 htp_offloaded,
                 perf_hint,
@@ -749,7 +758,7 @@ impl StreamJob {
                 retry_badcase: false, // Streaming mode yields immediately
                 seed: 42u64.wrapping_add(s_idx as u64),
                 prompt: active_prompt.as_ref().map(|(_, p)| p.clone()),
-                perf_hint,
+                perf_hint: base_perf_hint,
                 prefill_perf_hint,
                 style_control: sent_control,
                 ..Default::default()

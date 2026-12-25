@@ -23,7 +23,10 @@ use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_nn::{PoolCpuBackend, SplitMix64};
 use voice_runtime::{
     stream::{StreamItem, StreamSender, WorkerPermit, STREAM_CHANNEL_CAPACITY},
-    thermal::{compute_rtf, native_audio_ms, thermal_max_threads, ThermalGovernor},
+    thermal::{
+        compute_rtf, native_audio_ms, sample_shared_with_floor, thermal_max_threads,
+        ThermalGovernor,
+    },
     *,
 };
 
@@ -623,10 +626,12 @@ impl VoicePipeline for MingPipeline {
                         } else {
                             ThermalLevel::None
                         };
-                        let decision = thermal_governor
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .sample_with_floor(&thermal_state, min_floor);
+                        let decision = sample_shared_with_floor(
+                            Some(&thermal_governor),
+                            Some(&thermal_state),
+                            min_floor,
+                        )
+                        .expect("thermal status provided");
                         let effective_thermal = decision.level;
                         let hot = decision.headroom_hot;
                         let eco = decision.prefer_eco;

@@ -1599,6 +1599,33 @@ fn thermal_governor_hysteresis_gates_vox_rate_adapt_and_native_rtf() {
         PerfHint::Sustained
     );
 
+    // Cold-anchor overheat carries into body (1s Eco) and recovers to base hint after 10s.
+    use voice_runtime::thermal::apply_perf_hint;
+    let base_hint = select_stream_perf_hint(true, PerfHint::Balanced, 1.5, ThermalLevel::None, false, true);
+    assert_eq!(base_hint, PerfHint::Sustained);
+    let mut g = ThermalGovernor::new();
+    let d_anchor = g.update(ThermalLevel::Moderate, None, t0);
+    assert_eq!(apply_perf_hint(base_hint, d_anchor), PerfHint::Eco);
+    let d_body_1s = g.update(ThermalLevel::Light, None, t0 + Duration::from_secs(1));
+    assert_eq!(apply_perf_hint(base_hint, d_body_1s), PerfHint::Eco);
+    let d_body_10s = g.update(ThermalLevel::Light, None, t0 + Duration::from_secs(10));
+    assert_eq!(apply_perf_hint(base_hint, d_body_10s), PerfHint::Sustained);
+
+    // B4 cross-wave: wave-0 last-frame overheat (Moderate or headroom>=0.95) gates wave-1 prefill to Eco,
+    // and starting hot during cooldown recovers both decode and later wave prefill after 10s.
+    for (hot_lvl, hot_hr) in [
+        (ThermalLevel::Moderate, None),
+        (ThermalLevel::Light, Some(voice_hal::adpf::ThermalHeadroom { value: 0.95 })),
+    ] {
+        let mut wg = ThermalGovernor::new();
+        let d_w0_end = wg.update(hot_lvl, hot_hr, t0);
+        assert_eq!(apply_perf_hint(base_hint, d_w0_end), PerfHint::Eco);
+        let d_w1_pre = wg.update(ThermalLevel::Light, None, t0 + Duration::from_secs(2));
+        assert_eq!(apply_perf_hint(base_hint, d_w1_pre), PerfHint::Eco);
+        let d_w1_rec = wg.update(ThermalLevel::Light, None, t0 + Duration::from_secs(10));
+        assert_eq!(apply_perf_hint(base_hint, d_w1_rec), PerfHint::Sustained);
+    }
+
     // Native-rate duration matches Ming's convention independent of playback speed scaling.
     let native_ms = native_audio_ms(44_100, 44_100);
     assert_eq!(native_ms, 1000.0);

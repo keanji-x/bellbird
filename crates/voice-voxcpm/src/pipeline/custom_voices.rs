@@ -1001,7 +1001,7 @@ impl VoxCpm15Pipeline {
                     ClusterRole::PerfSteady,
                     Some(ar_threads),
                 );
-                let perf_hint = if htp_offloaded && lvl < ThermalLevel::Moderate {
+                let perf_hint = if htp_offloaded {
                     self.htp_perf_hint
                 } else {
                     PerfHint::from_thermal(lvl)
@@ -1017,6 +1017,7 @@ impl VoxCpm15Pipeline {
                         encode_gate: &self.encode_gate,
                         perf_hint,
                         thermal_status: Some(&status),
+                        thermal_governor: Some(&self.thermal_governor),
                     },
                     cancel,
                 )

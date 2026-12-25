@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use voice_contract::{CancelToken, TtsError};
+use voice_contract::{CancelToken, ThermalLevel, TtsError};
 use voice_hal::{ClusterThreadPool, StaticArena};
 use voice_nn::KvCache;
 use voice_runtime::diagnostics;
@@ -174,6 +174,11 @@ impl<'a> VoxCpm15Engine<'a> {
             let mut active: Vec<usize> = Vec::with_capacity(w);
 
             // Stage 1: Per-sentence Prefill into independent (base_kv[b], res_kv[b])
+            let wave_prefill_hint = thermal::sample_perf_hint_shared(
+                thermal_governor,
+                thermal_status,
+                cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint),
+            );
             let t_pre = Instant::now();
             for b in 0..w {
                 let global_idx = wave_start + b;
@@ -188,6 +193,7 @@ impl<'a> VoxCpm15Engine<'a> {
                         enc_seq: &mut enc_seq_single,
                         fsq_latent: &mut fsq_single,
                         scratch: &mut scratch,
+                        prefill_hint: wave_prefill_hint,
                     },
                     sentence,
                     active_prompt,
@@ -269,13 +275,19 @@ impl<'a> VoxCpm15Engine<'a> {
                 if cancel.is_cancelled() {
                     return Err(TtsError::Cancelled);
                 }
-                let pool = thermal::frame_pool(ar_pool, &mut limited, thermal_status);
-                let cpu = self.cpu_backend(pool, &arena);
-                let active_perf_hint = thermal::sample_perf_hint_shared(
+                let frame_decision = thermal::sample_shared_with_floor(
                     thermal_governor,
                     thermal_status,
-                    cfg.perf_hint,
+                    ThermalLevel::None,
                 );
+                let pool = thermal::frame_pool_for_level(
+                    ar_pool,
+                    &mut limited,
+                    frame_decision.map(|d| d.level),
+                );
+                let cpu = self.cpu_backend(pool, &arena);
+                let active_perf_hint = frame_decision
+                    .map_or(cfg.perf_hint, |d| thermal::apply_perf_hint(cfg.perf_hint, d));
                 let n_act = active.len();
 
                 // 1. Batched mu_batch [n_act, mu_dim] via lm_to_dit_proj & res_to_dit_proj

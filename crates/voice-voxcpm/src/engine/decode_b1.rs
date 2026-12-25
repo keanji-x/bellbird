@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use voice_contract::{CancelToken, TtsError};
+use voice_contract::{CancelToken, ThermalLevel, TtsError};
 use voice_hal::{ClusterThreadPool, StaticArena};
 use voice_runtime::diagnostics;
 use voice_runtime::observation;
@@ -131,6 +131,11 @@ impl<'a> VoxCpm15Engine<'a> {
             .map(|lm| lm.acquire_session(cancel))
             .transpose()?;
 
+        let prefill_hint = thermal::sample_perf_hint_shared(
+            thermal_governor,
+            thermal_status,
+            cfg.prefill_perf_hint.unwrap_or(cfg.perf_hint),
+        );
         let pre = self.prefill_sentence(
             &mut PrefillCtx {
                 pool,
@@ -139,6 +144,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 enc_seq: &mut enc_seq,
                 fsq_latent: &mut fsq_latent,
                 scratch: &mut scratch,
+                prefill_hint,
             },
             &cfg.text,
             active_prompt,
@@ -192,7 +198,16 @@ impl<'a> VoxCpm15Engine<'a> {
 
         let mut limited = None;
         for step in 0..effective_max_len {
-            let pool = thermal::frame_pool(pool, &mut limited, thermal_status);
+            let frame_decision = thermal::sample_shared_with_floor(
+                thermal_governor,
+                thermal_status,
+                ThermalLevel::None,
+            );
+            let pool = thermal::frame_pool_for_level(
+                pool,
+                &mut limited,
+                frame_decision.map(|d| d.level),
+            );
             let cpu = self.cpu_backend(pool, &arena);
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
@@ -218,8 +233,8 @@ impl<'a> VoxCpm15Engine<'a> {
             for v in init_noise.iter_mut() {
                 *v = rng.next_normal() * cfg.temperature;
             }
-            let active_perf_hint =
-                thermal::sample_perf_hint_shared(thermal_governor, thermal_status, cfg.perf_hint);
+            let active_perf_hint = frame_decision
+                .map_or(cfg.perf_hint, |d| thermal::apply_perf_hint(cfg.perf_hint, d));
             let patch_steps = effective_patch_diffusion_steps(
                 step,
                 cfg.inference_timesteps,

@@ -312,6 +312,7 @@ impl VoxCpm15Pipeline {
             encode_gate,
             perf_hint,
             thermal_status,
+            thermal_governor,
         } = *ctx;
         let embed_ctx = EmbedCacheCtx {
             eng,
@@ -422,6 +423,7 @@ impl VoxCpm15Pipeline {
                 encode_gate,
                 perf_hint,
                 thermal_status,
+                thermal_governor,
             },
             cancel,
         )?;
@@ -531,6 +533,7 @@ pub(in crate::pipeline) struct BuiltinAnchorCtx<'a, 'b> {
     pub(in crate::pipeline) encode_gate: &'a BuiltinAnchorGate,
     pub(in crate::pipeline) perf_hint: PerfHint,
     pub(in crate::pipeline) thermal_status: Option<&'a AtomicU8>,
+    pub(in crate::pipeline) thermal_governor: Option<&'a std::sync::Mutex<voice_runtime::thermal::ThermalGovernor>>,
 }
 
 fn send_item_cancellable(tx: &StreamSender, item: StreamItem, cancel: &CancelToken) -> bool {

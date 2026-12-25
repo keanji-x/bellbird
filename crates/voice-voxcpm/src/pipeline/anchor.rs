@@ -1,6 +1,7 @@
 //! Cold-start voice anchor synthesis, waveform acoustic health gating, and encoder normalization.
 
 use std::sync::atomic::AtomicU8;
+use std::sync::Mutex;
 
 use voice_contract::{CancelToken, TtsError, VoiceInfo};
 use voice_hal::ClusterThreadPool;
@@ -16,6 +17,7 @@ use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::observation;
 use voice_runtime::package::QttsContainer;
+use voice_runtime::thermal::ThermalGovernor;
 use voice_models::ref_audio::preprocess_reference_pcm16;
 use voice_models::voice_store::AnchorOrigin;
 
@@ -251,6 +253,7 @@ pub(super) struct ColdAnchorEnv<'a, 'b> {
     pub(super) encode_gate: &'a BuiltinAnchorGate,
     pub(super) perf_hint: PerfHint,
     pub(super) thermal_status: Option<&'a AtomicU8>,
+    pub(super) thermal_governor: Option<&'a Mutex<ThermalGovernor>>,
 }
 
 /// Request parameters for [`synthesize_and_normalize_cold_anchor`].
@@ -602,7 +605,7 @@ pub(super) fn synthesize_and_normalize_cold_anchor(
                     &lock_cfg,
                     cancel,
                     env.thermal_status,
-                    None,
+                    env.thermal_governor,
                     |_idx, patch| {
                         if cancel.is_cancelled() {
                             return Err(TtsError::Cancelled);
