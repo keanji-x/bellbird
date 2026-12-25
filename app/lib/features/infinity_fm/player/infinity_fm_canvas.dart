@@ -702,7 +702,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
       );
     }
 
-    final spec = _resolveSignalTriadSpec(s);
+    final spec = _resolveSignalTriadSpec(s, pal);
     return _buildSignalTriadWidget(spec, pal);
   }
 
@@ -718,7 +718,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     _ => null,
   };
 
-  _SignalTriadSpec _resolveSignalTriadSpec(AppStrings s) {
+  _SignalTriadSpec _resolveSignalTriadSpec(AppStrings s, MorandiPalette pal) {
     if (_vs.savedBannerActive) {
       return _SignalTriadSpec(
         states: const [
@@ -735,12 +735,14 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     if (_vs.saveFailedBanner) {
       return _SignalTriadSpec(
         states: const [
-          TriadLedState.idle,
+          TriadLedState.active,
           TriadLedState.idle,
           TriadLedState.idle,
         ],
         label: s.radioStatusSaveFailed,
         labelKey: const Key('music_save_failed_banner'),
+        emphasizeLabel: true,
+        colorOverride: pal.danger,
         liveRegion: true,
       );
     }
@@ -918,6 +920,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
       label: spec.label,
       labelKey: spec.labelKey,
       emphasizeLabel: spec.emphasizeLabel,
+      colorOverride: spec.colorOverride,
     );
     final badge = spec.sourceBadge;
     final content = badge == null
@@ -985,6 +988,7 @@ class _SignalTriadSpec {
     this.triadKey,
     this.labelKey,
     this.emphasizeLabel = false,
+    this.colorOverride,
     this.sourceBadge,
     this.liveRegion = false,
     this.semanticsLabel,
@@ -996,6 +1000,7 @@ class _SignalTriadSpec {
   final Key? triadKey;
   final Key? labelKey;
   final bool emphasizeLabel;
+  final Color? colorOverride;
   final String? sourceBadge;
   final bool liveRegion;
   final String? semanticsLabel;

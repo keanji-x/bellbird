@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/design/morandi_palettes.dart';
+import '../../../core/l10n/app_strings.dart';
 import 'music_radio_models.dart';
 
 /// Static Braun SK 4 / T3 perforated speaker dot-matrix waveform (48 cols × 9 rows)
@@ -149,7 +150,7 @@ class BraunDotMatrixWaveState extends State<BraunDotMatrixWave> {
             312.0,
           );
           return Semantics(
-            label: 'Audio waveform',
+            label: AppStrings.of(context).radioWaveformSemantics,
             slider: _canScrub,
             value: '${(displayProgress * 100).round()}%',
             child: KeyedSubtree(

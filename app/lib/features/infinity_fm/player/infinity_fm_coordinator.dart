@@ -32,6 +32,7 @@ class InfinityFmFlowCoordinator {
     required this.getContext,
     required this.getLanguageController,
     required this.showSnack,
+    this.awaitActivationReady,
   }) {
     controller.addListener(_handlePendingFavoritesChanged);
   }
@@ -42,6 +43,7 @@ class InfinityFmFlowCoordinator {
   final BuildContext Function() getContext;
   final AppLanguageController Function() getLanguageController;
   final void Function(String message) showSnack;
+  final Future<bool> Function()? awaitActivationReady;
 
   final Set<String> _pendingFavoriteTakeIds = <String>{};
   bool _disposed = false;
@@ -135,9 +137,110 @@ class InfinityFmFlowCoordinator {
     );
   }
 
+  ({
+    bool active,
+    bool sessionActive,
+    MusicPlaybackState state,
+    String presetId,
+    MusicPlaybackMode mode,
+    String? pinnedLyricId,
+    String? activeTakeId,
+    String segmentId,
+    String? playingFavoriteId,
+  }) _capturePlaybackGuard() => (
+    active: controller.active,
+    sessionActive: _isControllerSessionActive,
+    state: controller.state,
+    presetId: controller.station.id,
+    mode: controller.playbackMode,
+    pinnedLyricId: controller.pinnedLyricId,
+    activeTakeId: controller.activeTake?.takeId,
+    segmentId: controller.segmentId,
+    playingFavoriteId: controller.playingFavoriteId,
+  );
+
+  bool _hasExternalPlaybackChange(
+    ({
+      bool active,
+      bool sessionActive,
+      MusicPlaybackState state,
+      String presetId,
+      MusicPlaybackMode mode,
+      String? pinnedLyricId,
+      String? activeTakeId,
+      String segmentId,
+      String? playingFavoriteId,
+    })
+    snap,
+  ) {
+    if (snap.active && !controller.active) return true;
+    if (controller.state != snap.state) {
+      // Allow natural generating -> playing progression only; any other state
+      // transition (including playing -> paused or active -> idle) aborts.
+      final isNaturalStart =
+          snap.state == MusicPlaybackState.generating &&
+          controller.state == MusicPlaybackState.playing;
+      if (!isNaturalStart) return true;
+    }
+    if (snap.sessionActive &&
+        !_isControllerSessionActive &&
+        controller.state == MusicPlaybackState.idle) {
+      return true;
+    }
+    if (!snap.sessionActive && _isControllerSessionActive) return true;
+    if (controller.station.id != snap.presetId) return true;
+    if (controller.playbackMode != snap.mode) return true;
+    if (controller.pinnedLyricId != snap.pinnedLyricId) return true;
+    if (controller.activeTake?.takeId != snap.activeTakeId) return true;
+    if (controller.segmentId != snap.segmentId) return true;
+    if (controller.playingFavoriteId != snap.playingFavoriteId) return true;
+    return false;
+  }
+
+  Future<({LyricDraft? draft, bool aborted})> _saveLyricDraftGuarded({
+    String? id,
+    required String title,
+    required String rawLyrics,
+    required bool trackExternalChange,
+  }) async {
+    if (!trackExternalChange) {
+      final saved = await controller.saveLyricDraft(
+        id: id,
+        title: title,
+        rawLyrics: rawLyrics,
+      );
+      return (draft: saved, aborted: false);
+    }
+    final snap = _capturePlaybackGuard();
+    var aborted = false;
+    void onNotify() {
+      if (_hasExternalPlaybackChange(snap)) {
+        aborted = true;
+      }
+    }
+
+    controller.addListener(onNotify);
+    LyricDraft? saved;
+    try {
+      saved = await controller.saveLyricDraft(
+        id: id,
+        title: title,
+        rawLyrics: rawLyrics,
+      );
+    } finally {
+      controller.removeListener(onNotify);
+    }
+    if (_hasExternalPlaybackChange(snap)) {
+      aborted = true;
+    }
+    return (draft: saved, aborted: aborted);
+  }
+
   Future<void> openTuneSheet() async {
     if (!_alive || ModalRoute.of(getContext())?.isCurrent != true) return;
+    final openedActive = controller.active;
     final beforeTune = controller.tune;
+    var abortedByExternalChange = false;
     final nextTune = await showRadioTuneSheet(
       context: getContext(),
       palette: controller.palette,
@@ -178,14 +281,18 @@ class InfinityFmFlowCoordinator {
         ),
         onRestoreBuiltInStation: controller.restoreBuiltInStation,
         onDeleteCustomStation: controller.deleteCustomStation,
-        onSaveLyricDraft: ({id, required title, required rawLyrics}) =>
-            controller.saveLyricDraft(
-              id: id,
-              title: title,
-              rawLyrics: rawLyrics,
-            ),
-        onPromoteLyricToRadioPool: (id) =>
-            controller.setLyricInRadioPool(id, true),
+        onSaveLyricDraft: ({id, required title, required rawLyrics}) async {
+          abortedByExternalChange = false;
+          final outcome = await _saveLyricDraftGuarded(
+            id: id,
+            title: title,
+            rawLyrics: rawLyrics,
+            trackExternalChange: true,
+          );
+          abortedByExternalChange = outcome.draft != null && outcome.aborted;
+          return outcome.draft;
+        },
+        onManualApply: () => abortedByExternalChange = false,
         onDeleteLyricDraft: controller.deleteLyricDraft,
         onProbeRenderMode: (mode, draftTune) =>
             controller.probeRenderMode(mode, baseTune: draftTune),
@@ -193,7 +300,24 @@ class InfinityFmFlowCoordinator {
         onShareStation: (st) => unawaited(_shareStationPoster(st)),
       ),
     );
-    if (!_alive || nextTune == null) return;
+    if (!_alive ||
+        (openedActive && !controller.active) ||
+        abortedByExternalChange ||
+        nextTune == null) {
+      return;
+    }
+    final targetLyricId = nextTune.activeLyricId;
+    final hasTargetLyrics =
+        targetLyricId != null &&
+        (nextTune.customLyrics ?? '').trim().isNotEmpty;
+    final targetLyric = targetLyricId == null
+        ? null
+        : controller.studio.lyricById(targetLyricId);
+    final isUnpromotedPrivateDraft =
+        hasTargetLyrics &&
+        targetLyric != null &&
+        !targetLyric.isBuiltIn &&
+        !targetLyric.inRadioPool;
     final isPureStationSwitch =
         nextTune.presetId != beforeTune.presetId &&
         nextTune.customCaption.trim().isEmpty &&
@@ -202,7 +326,8 @@ class InfinityFmFlowCoordinator {
         nextTune.rollingContinuation == beforeTune.rollingContinuation &&
         nextTune.renderMode == beforeTune.renderMode &&
         nextTune.activeLyricId == beforeTune.activeLyricId &&
-        (nextTune.customLyrics ?? '') == (beforeTune.customLyrics ?? '');
+        (nextTune.customLyrics ?? '') == (beforeTune.customLyrics ?? '') &&
+        !isUnpromotedPrivateDraft;
     if (isPureStationSwitch) {
       final isReady =
           controller.stationReadiness(nextTune.presetId) ==
@@ -226,41 +351,61 @@ class InfinityFmFlowCoordinator {
       if (onlyLyricCleared) {
         await controller.unlockLyricToRadio(startImmediately: true);
       } else {
-        if (_isControllerSessionActive) {
+        final stationBeforeStop = controller.station.id;
+        if (_isControllerSessionActive ||
+            controller.state == MusicPlaybackState.error) {
           await controller.stop();
-          if (!_alive) return;
+          if (!_alive ||
+              (openedActive && !controller.active) ||
+              controller.state != MusicPlaybackState.idle ||
+              controller.station.id != stationBeforeStop) {
+            return;
+          }
         }
         await controller.unlockLyricToRadio(startImmediately: false);
-        if (!_alive) return;
+        if (!_alive ||
+            (openedActive && !controller.active) ||
+            controller.state != MusicPlaybackState.idle ||
+            controller.station.id != stationBeforeStop) {
+          return;
+        }
         await controller.applyTune(nextTune, startImmediately: true);
       }
       return;
     }
-    if (nextTune.activeLyricId != null &&
-        (nextTune.customLyrics ?? '').trim().isNotEmpty &&
-        nextTune.activeLyricId != beforeTune.activeLyricId) {
+    final shouldSingLyricAtomically =
+        hasTargetLyrics &&
+        (targetLyricId != beforeTune.activeLyricId || isUnpromotedPrivateDraft);
+    if (shouldSingLyricAtomically) {
       final onlyLyricChanged =
           nextTune.presetId == beforeTune.presetId &&
           nextTune.customCaption.trim() == beforeTune.customCaption.trim() &&
           nextTune.bpm == beforeTune.bpm &&
           nextTune.keyscale == beforeTune.keyscale &&
+          nextTune.rollingContinuation == beforeTune.rollingContinuation &&
           nextTune.renderMode == beforeTune.renderMode;
       if (onlyLyricChanged) {
-        await controller.lockLyric(
-          nextTune.activeLyricId!,
-          startImmediately: true,
-        );
+        await controller.singLyricImmediately(targetLyricId);
       } else {
-        if (_isControllerSessionActive) {
+        final stationBeforeStop = controller.station.id;
+        if (_isControllerSessionActive ||
+            controller.state == MusicPlaybackState.error) {
           await controller.stop();
-          if (!_alive) return;
+          if (!_alive ||
+              (openedActive && !controller.active) ||
+              controller.state != MusicPlaybackState.idle ||
+              controller.station.id != stationBeforeStop) {
+            return;
+          }
         }
         await controller.applyTune(nextTune, startImmediately: false);
-        if (!_alive) return;
-        await controller.lockLyric(
-          nextTune.activeLyricId!,
-          startImmediately: true,
-        );
+        if (!_alive ||
+            (openedActive && !controller.active) ||
+            controller.state != MusicPlaybackState.idle ||
+            controller.station.id != nextTune.presetId) {
+          return;
+        }
+        await controller.singLyricImmediately(targetLyricId);
       }
       return;
     }
@@ -334,7 +479,20 @@ class InfinityFmFlowCoordinator {
 
   Future<void> _openLyricStationeryFlow({LyricDraft? existing}) async {
     if (!_alive) return;
+    final openedActive = controller.active;
     LyricDraft? persistedDraft = existing;
+    ({
+      bool active,
+      bool sessionActive,
+      MusicPlaybackState state,
+      String presetId,
+      MusicPlaybackMode mode,
+      String? pinnedLyricId,
+      String? activeTakeId,
+      String segmentId,
+      String? playingFavoriteId,
+    })? saveStartSnapshot;
+    var saveAbortedByExternalChange = false;
     final station = controller.station;
     final bpm = controller.tune.effectiveBpm;
     final res = await showLyricStationerySheet(
@@ -351,29 +509,41 @@ class InfinityFmFlowCoordinator {
       languageController: getLanguageController(),
       onSaveDraft: (draftResult) async {
         if (!_alive || draftResult.rawLyrics.isEmpty) return true;
-        final saved = await controller.saveLyricDraft(
+        saveAbortedByExternalChange = false;
+        saveStartSnapshot = draftResult.saveAndSing
+            ? _capturePlaybackGuard()
+            : null;
+        final outcome = await _saveLyricDraftGuarded(
           id: draftResult.existingDraftId,
           title: draftResult.title,
           rawLyrics: draftResult.rawLyrics,
+          trackExternalChange: draftResult.saveAndSing,
         );
-        if (saved == null) return false;
-        persistedDraft = saved;
+        if (outcome.draft == null) return false;
+        persistedDraft = outcome.draft;
+        saveAbortedByExternalChange = outcome.aborted;
         return true;
       },
       onDeleteDraft: (existing != null && !existing.isBuiltIn)
           ? controller.deleteLyricDraft
           : null,
     );
-    if (!_alive || res == null || res.rawLyrics.isEmpty) return;
+    if (!_alive ||
+        (openedActive && !controller.active) ||
+        res == null ||
+        res.rawLyrics.isEmpty) {
+      return;
+    }
     final draft = persistedDraft;
     if (draft == null) {
       showSnack(AppStrings.of(getContext()).radioStudioSaveFailed);
       return;
     }
     if (!res.saveAndSing) return;
-    if (!draft.isBuiltIn && !draft.inRadioPool) {
-      await controller.setLyricInRadioPool(draft.id, true);
-      if (!_alive) return;
+    final snap = saveStartSnapshot;
+    if (saveAbortedByExternalChange ||
+        (snap != null && _hasExternalPlaybackChange(snap))) {
+      return;
     }
     await controller.singLyricImmediately(draft.id);
   }
@@ -555,6 +725,10 @@ class InfinityFmFlowCoordinator {
       showSnack(s.radioImportFailedSnack);
       return;
     }
+    if (awaitActivationReady != null) {
+      final ready = await awaitActivationReady!();
+      if (!ready || !_alive) return;
+    }
     await controller.loadStudio();
     if (!_alive) return;
     final existingStations = controller.stations;
@@ -662,6 +836,10 @@ class InfinityFmFlowCoordinator {
       rollingContinuation: payload.isRolling,
       renderMode: controller.tune.renderMode,
     );
+    if (awaitActivationReady != null) {
+      final ready = await awaitActivationReady!();
+      if (!ready || !_alive) return;
+    }
     await controller.applyTune(
       nextTune,
       startImmediately: true,

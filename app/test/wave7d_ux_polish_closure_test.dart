@@ -673,12 +673,13 @@ void main() {
     );
 
     testWidgets(
-      '1c. RadioTuneSheet awaits promotion inside editor _saving freeze so slow promotion cannot race routes, and built-in save passes null id',
+      '1c. RadioTuneSheet keeps editor frozen while onSaveLyricDraft awaits, passes null id for built-in copy, and defers promotion to atomic singLyricImmediately',
       (tester) async {
         final builtIn = LyricDraft.builtInSamples.first;
         final recordedSaveIds = <String?>[];
-        final promoGate = Completer<bool>();
+        final saveGate = Completer<LyricDraft?>();
         final tuneResults = <MusicTuneConfig?>[];
+        var saveCallCount = 0;
 
         await tester.pumpWidget(
           _app(
@@ -705,18 +706,22 @@ void main() {
                                 String? id,
                                 required String title,
                                 required String rawLyrics,
-                              }) async {
+                              }) {
                                 recordedSaveIds.add(id);
-                                return LyricDraft(
-                                  id: id ?? 'copy_from_builtin',
-                                  title: title,
-                                  rawLyrics: rawLyrics,
-                                  updatedAtMs: 1700000009000,
-                                  inRadioPool: false,
+                                saveCallCount++;
+                                if (saveCallCount == 2) {
+                                  return saveGate.future;
+                                }
+                                return Future.value(
+                                  LyricDraft(
+                                    id: id ?? 'copy_from_builtin',
+                                    title: title,
+                                    rawLyrics: rawLyrics,
+                                    updatedAtMs: 1700000009000,
+                                    inRadioPool: false,
+                                  ),
                                 );
                               },
-                              onPromoteLyricToRadioPool: (_) =>
-                                  promoGate.future,
                             ),
                           ),
                         );
@@ -745,21 +750,29 @@ void main() {
         expect(recordedSaveIds, [null]);
         expect(find.byKey(const Key('radio_tune_sheet')), findsOneWidget);
 
-        // Second: open editor again and tap Start Singing with delayed Completer<bool> promotion.
+        // Second: open editor again and tap Start Singing with delayed save completion.
         await tester.ensureVisible(openStat);
         await tester.tap(openStat);
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('lyric_stationery_sing_btn')));
         await tester.pump();
 
-        // While promotion is pending, the editor MUST remain open & frozen (blocking Tune interaction).
+        // While save is pending, the editor MUST remain open & frozen (blocking Tune interaction).
         expect(find.byKey(const Key('lyric_stationery_sheet')), findsOneWidget);
         expect(tuneResults, isEmpty);
         expect(recordedSaveIds, [null, null]);
 
-        // Resolve promotion as false (best-effort policy) -> editor pops cleanly and Tune returns
-        // strictly ONE MusicTuneConfig with zero route-type race.
-        promoGate.complete(false);
+        // Resolve save with private draft (inRadioPool: false) -> editor pops cleanly and
+        // Tune returns strictly ONE MusicTuneConfig so coordinator can promote atomically.
+        saveGate.complete(
+          LyricDraft(
+            id: 'copy_from_builtin',
+            title: builtIn.title,
+            rawLyrics: builtIn.rawLyrics,
+            updatedAtMs: 1700000009001,
+            inRadioPool: false,
+          ),
+        );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('lyric_stationery_sheet')), findsNothing);
         expect(find.byKey(const Key('radio_tune_sheet')), findsNothing);

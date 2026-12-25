@@ -593,6 +593,7 @@ class AppStrings {
   String deleteRoleConfirmTitle(String title) => _l10n.deleteRoleConfirmTitle(title);
   String get deleteAction => _l10n.deleteAction;
   String get cancelAction => _l10n.cancelAction;
+  String get closeTooltip => _l10n.closeTooltip;
   String get backTooltip => _l10n.backTooltip;
   String get editRoleTitle => _l10n.editRoleTitle;
   String get newRoleTitle => _l10n.newRoleTitle;
@@ -708,11 +709,8 @@ class AppStrings {
   String get radioWriteLyricsEntry => _l10n.radioWriteLyricsEntry;
   String get radioCurrentInstrumental => _l10n.radioCurrentInstrumental;
   String radioCurrentLyricEntry(String title) => _l10n.radioCurrentLyricEntry(title);
-  String get radioBandDirectoryTitle => _l10n.radioBandDirectoryTitle;
   String get radioStationCreateTitle => _l10n.radioStationCreateTitle;
   String get radioStationEditTitle => _l10n.radioStationEditTitle;
-  String get radioStationEditAction => _l10n.radioStationEditAction;
-  String get radioStationActiveTag => _l10n.radioStationActiveTag;
   String get radioStationCommitAction => _l10n.radioStationCommitAction;
   String get radioStationSaveAction => _l10n.radioStationSaveAction;
   String get radioStationPickFreeFreq => _l10n.radioStationPickFreeFreq;
@@ -722,8 +720,6 @@ class AppStrings {
   String get radioStationDescAndBpmLabel => _l10n.radioStationDescAndBpmLabel;
   String get radioStationRestoreDefault => _l10n.radioStationRestoreDefault;
   String get radioStationDelete => _l10n.radioStationDelete;
-  String get radioStationBuiltinTag => _l10n.radioStationBuiltinTag;
-  String get radioStationCustomTag => _l10n.radioStationCustomTag;
   String get radioStationCreateFooterHint => _l10n.radioStationCreateFooterHint;
   String get radioPaletteDustyRose => _l10n.radioPaletteDustyRose;
   String get radioPaletteSlateMist => _l10n.radioPaletteSlateMist;
@@ -733,8 +729,6 @@ class AppStrings {
   String get radioPaletteTerracotta => _l10n.radioPaletteTerracotta;
   String get radioPaletteCeladonPorcelain => _l10n.radioPaletteCeladonPorcelain;
   String get radioPaletteIndigoInk => _l10n.radioPaletteIndigoInk;
-  String get radioStationerySaveAndSing => _l10n.radioStationerySaveAndSing;
-  String get radioStationerySaveOnly => _l10n.radioStationerySaveOnly;
   String get radioWriteSongTitle => _l10n.radioWriteSongTitle;
   String get radioStartSingingAction => _l10n.radioStartSingingAction;
   String get radioGuideVerseHint => _l10n.radioGuideVerseHint;
@@ -762,7 +756,6 @@ class AppStrings {
   String get radioLyricDiscardAction => _l10n.radioLyricDiscardAction;
   String get radioStationeryTitleHint => _l10n.radioStationeryTitleHint;
   String get radioStationeryPlaceholder => _l10n.radioStationeryPlaceholder;
-  String get radioStationeryHint => _l10n.radioStationeryHint;
   String get radioSectionVerse => _l10n.radioSectionVerse;
   String get radioSectionChorus => _l10n.radioSectionChorus;
   String get radioSectionBridge => _l10n.radioSectionBridge;
@@ -788,6 +781,8 @@ class AppStrings {
   String get radioThermalSevereHint => _l10n.radioThermalSevereHint;
   String get radioThermalCriticalHint => _l10n.radioThermalCriticalHint;
   String get radioDeleteFavoriteTooltip => _l10n.radioDeleteFavoriteTooltip;
+  String get radioDeleteLyricTooltip => _l10n.radioDeleteLyricTooltip;
+  String get radioWaveformSemantics => _l10n.radioWaveformSemantics;
   String get radioFavoritePlayFailed => _l10n.radioFavoritePlayFailed;
   String get benchmarkMusicIdleHeading => _l10n.benchmarkMusicIdleHeading;
   String get benchmarkMusicRtfDefinition => _l10n.benchmarkMusicRtfDefinition;

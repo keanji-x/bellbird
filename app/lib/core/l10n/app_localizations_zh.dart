@@ -1194,7 +1194,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioStatusPlayingFavorite => '正在播放本地收藏片段';
 
   @override
-  String get radioStatusSavedClip => '已收藏当下 30s 至本地 WAV';
+  String get radioStatusSavedClip => '已收藏至本地 WAV';
 
   @override
   String get radioStatusSaveFailed => '暂无可收藏的音频缓冲';
@@ -1274,19 +1274,10 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get radioBandDirectoryTitle => '频段表';
-
-  @override
   String get radioStationCreateTitle => '刻录新电台';
 
   @override
   String get radioStationEditTitle => '编辑电台';
-
-  @override
-  String get radioStationEditAction => '编辑';
-
-  @override
-  String get radioStationActiveTag => '当前';
 
   @override
   String get radioStationCommitAction => '刻录';
@@ -1316,12 +1307,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioStationDelete => '删除电台';
 
   @override
-  String get radioStationBuiltinTag => '官方';
-
-  @override
-  String get radioStationCustomTag => '自建';
-
-  @override
   String get radioStationCreateFooterHint => '刻录后将在 FM 刻度尺上以双环 ◉ 显示，长按可编辑或删除';
 
   @override
@@ -1349,19 +1334,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioPaletteIndigoInk => '黛青墨';
 
   @override
-  String get radioStationerySaveAndSing => '保存并唱';
-
-  @override
-  String get radioStationerySaveOnly => '仅存入词稿';
-
-  @override
   String get radioStationeryTitleHint => '给这首词起个标题';
 
   @override
   String get radioStationeryPlaceholder => '像写信一样自由空行 · 轻点左侧竖线可标结构';
-
-  @override
-  String get radioStationeryHint => '引擎将按自然乐句完整唱完';
 
   @override
   String get radioSectionVerse => '主歌';
@@ -1781,4 +1757,13 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioLyricDiscardAction => '删除';
+
+  @override
+  String get closeTooltip => '关闭';
+
+  @override
+  String get radioDeleteLyricTooltip => '删除词稿';
+
+  @override
+  String get radioWaveformSemantics => '音频波形';
 }

@@ -25,6 +25,7 @@ class InfinityFmControls extends StatelessWidget {
     required this.onSkip,
     required this.onPlayPause,
     required this.onLibrary,
+    this.enabled = true,
   });
 
   final MorandiPalette palette;
@@ -35,6 +36,7 @@ class InfinityFmControls extends StatelessWidget {
   final VoidCallback onSkip;
   final VoidCallback onPlayPause;
   final VoidCallback onLibrary;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
@@ -63,15 +65,7 @@ class InfinityFmControls extends StatelessWidget {
       _ => showPauseForLateWait ? s.radioPauseTooltip : s.radioPlayTooltip,
     };
 
-    return Padding(
-      key: const Key('music_controls_slot'),
-      padding: EdgeInsets.symmetric(
-        horizontal: 14,
-        vertical: compact ? 8 : 14,
-      ),
-      child: SizedBox(
-        height: 64,
-        child: Row(
+    final row = Row(
           children: [
             Expanded(
               child: _SecondaryKey(
@@ -79,10 +73,12 @@ class InfinityFmControls extends StatelessWidget {
                 label: s.radioTuneTooltip,
                 symbol: PlayerSymbol.sliders,
                 color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onTune();
-                },
+                onTap: enabled
+                    ? () {
+                        HapticFeedback.selectionClick();
+                        onTune();
+                      }
+                    : null,
               ),
             ),
             Expanded(
@@ -91,10 +87,12 @@ class InfinityFmControls extends StatelessWidget {
                 label: s.radioPrevTooltip,
                 symbol: PlayerSymbol.skipPrevious,
                 color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onPrev();
-                },
+                onTap: enabled
+                    ? () {
+                        HapticFeedback.selectionClick();
+                        onPrev();
+                      }
+                    : null,
               ),
             ),
             Expanded(
@@ -107,7 +105,7 @@ class InfinityFmControls extends StatelessWidget {
                   color: palette.ink,
                   primary: true,
                   busy: false,
-                  onTap: onPlayPause,
+                  onTap: enabled ? onPlayPause : () {},
                 ),
               ),
             ),
@@ -117,10 +115,12 @@ class InfinityFmControls extends StatelessWidget {
                 label: s.radioSkipTooltip,
                 symbol: PlayerSymbol.skipNext,
                 color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onSkip();
-                },
+                onTap: enabled
+                    ? () {
+                        HapticFeedback.selectionClick();
+                        onSkip();
+                      }
+                    : null,
               ),
             ),
             Expanded(
@@ -129,13 +129,37 @@ class InfinityFmControls extends StatelessWidget {
                 label: s.radioLibraryTooltip,
                 symbol: PlayerSymbol.musicList,
                 color: secondaryColor,
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  onLibrary();
-                },
+                onTap: enabled
+                    ? () {
+                        HapticFeedback.selectionClick();
+                        onLibrary();
+                      }
+                    : null,
               ),
             ),
           ],
+        );
+
+    return Padding(
+      key: const Key('music_controls_slot'),
+      padding: EdgeInsets.symmetric(
+        horizontal: 14,
+        vertical: compact ? 8 : 14,
+      ),
+      child: SizedBox(
+        height: 64,
+        child: ExcludeFocus(
+          excluding: !enabled,
+          child: enabled
+              ? row
+              : Semantics(
+                  container: true,
+                  enabled: false,
+                  child: Opacity(
+                    opacity: 0.42,
+                    child: IgnorePointer(child: row),
+                  ),
+                ),
         ),
       ),
     );

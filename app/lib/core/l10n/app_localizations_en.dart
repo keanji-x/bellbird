@@ -1246,7 +1246,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioStatusPlayingFavorite => 'Playing saved WAV clip';
 
   @override
-  String get radioStatusSavedClip => 'Saved latest 30s to local WAV';
+  String get radioStatusSavedClip => 'Saved to local WAV';
 
   @override
   String get radioStatusSaveFailed => 'No audio buffered to save yet';
@@ -1326,19 +1326,10 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get radioBandDirectoryTitle => 'FM Band';
-
-  @override
   String get radioStationCreateTitle => 'New Station';
 
   @override
   String get radioStationEditTitle => 'Edit Station';
-
-  @override
-  String get radioStationEditAction => 'Edit';
-
-  @override
-  String get radioStationActiveTag => 'Now';
 
   @override
   String get radioStationCommitAction => 'Save';
@@ -1369,12 +1360,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioStationDelete => 'Delete station';
 
   @override
-  String get radioStationBuiltinTag => 'Official';
-
-  @override
-  String get radioStationCustomTag => 'Custom';
-
-  @override
   String get radioStationCreateFooterHint =>
       'Custom stations appear as ◉ on the FM dial. Long-press to edit or delete.';
 
@@ -1403,20 +1388,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioPaletteIndigoInk => 'Indigo Ink';
 
   @override
-  String get radioStationerySaveAndSing => 'Save & Sing';
-
-  @override
-  String get radioStationerySaveOnly => 'Save draft';
-
-  @override
   String get radioStationeryTitleHint => 'Title this lyric';
 
   @override
   String get radioStationeryPlaceholder =>
       'Leave blank lines naturally · Tap margin line to tag structure';
-
-  @override
-  String get radioStationeryHint => 'Phrased naturally from start to finish';
 
   @override
   String get radioSectionVerse => 'Verse';
@@ -1852,4 +1828,13 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioLyricDiscardAction => 'Delete';
+
+  @override
+  String get closeTooltip => 'Close';
+
+  @override
+  String get radioDeleteLyricTooltip => 'Delete lyrics';
+
+  @override
+  String get radioWaveformSemantics => 'Audio waveform';
 }

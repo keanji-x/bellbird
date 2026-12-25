@@ -525,7 +525,7 @@
   "radioStatusPaused": "Paused · tap to resume",
   "radioStatusPlayingPreparing": "∞ Endless mode · Preparing next…",
   "radioStatusPlayingFavorite": "Playing saved WAV clip",
-  "radioStatusSavedClip": "Saved latest 30s to local WAV",
+  "radioStatusSavedClip": "Saved to local WAV",
   "radioStatusSaveFailed": "No audio buffered to save yet",
   "radioStatusError": "Generation paused · tap play to retry",
   "radioTuneTooltip": "Tune frequency",
@@ -558,11 +558,8 @@
       }
     }
   },
-  "radioBandDirectoryTitle": "FM Band",
   "radioStationCreateTitle": "New Station",
   "radioStationEditTitle": "Edit Station",
-  "radioStationEditAction": "Edit",
-  "radioStationActiveTag": "Now",
   "radioStationCommitAction": "Save",
   "radioStationSaveAction": "Save",
   "radioStationPickFreeFreq": "Open frequency",
@@ -572,8 +569,6 @@
   "radioStationDescAndBpmLabel": "Sound prompt & tempo",
   "radioStationRestoreDefault": "Restore default",
   "radioStationDelete": "Delete station",
-  "radioStationBuiltinTag": "Official",
-  "radioStationCustomTag": "Custom",
   "radioStationCreateFooterHint": "Custom stations appear as ◉ on the FM dial. Long-press to edit or delete.",
   "radioPaletteDustyRose": "Dusty Rose",
   "radioPaletteSlateMist": "Slate Mist",
@@ -583,11 +578,8 @@
   "radioPaletteTerracotta": "Terracotta",
   "radioPaletteCeladonPorcelain": "Celadon Porcelain",
   "radioPaletteIndigoInk": "Indigo Ink",
-  "radioStationerySaveAndSing": "Save & Sing",
-  "radioStationerySaveOnly": "Save draft",
   "radioStationeryTitleHint": "Title this lyric",
   "radioStationeryPlaceholder": "Leave blank lines naturally · Tap margin line to tag structure",
-  "radioStationeryHint": "Phrased naturally from start to finish",
   "radioSectionVerse": "Verse",
   "radioSectionChorus": "Chorus",
   "radioSectionBridge": "Bridge",
@@ -839,5 +831,8 @@
   "radioLyricCloseDialogTitle": "Save as draft?",
   "radioLyricCloseDialogHint": "Drafts stay private in your notebook and won't play on radio",
   "radioLyricSaveAsDraft": "Save as Draft",
-  "radioLyricDiscardAction": "Delete"
+  "radioLyricDiscardAction": "Delete",
+  "closeTooltip": "Close",
+  "radioDeleteLyricTooltip": "Delete lyrics",
+  "radioWaveformSemantics": "Audio waveform"
 }

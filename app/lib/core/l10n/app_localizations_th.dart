@@ -1246,8 +1246,7 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioStatusPlayingFavorite => 'กำลังเล่นคลิป WAV ที่บันทึกไว้';
 
   @override
-  String get radioStatusSavedClip =>
-      'บันทึก 30 วินาทีล่าสุดเป็น WAV ในเครื่องแล้ว';
+  String get radioStatusSavedClip => 'บันทึกเป็นไฟล์ WAV ในเครื่องแล้ว';
 
   @override
   String get radioStatusSaveFailed => 'ยังไม่มีเสียงในบัฟเฟอร์ให้บันทึก';
@@ -1327,19 +1326,10 @@ class AppLocalizationsTh extends AppLocalizations {
   }
 
   @override
-  String get radioBandDirectoryTitle => 'รายการคลื่น FM';
-
-  @override
   String get radioStationCreateTitle => 'สร้างสถานีใหม่';
 
   @override
   String get radioStationEditTitle => 'แก้ไขสถานี';
-
-  @override
-  String get radioStationEditAction => 'แก้ไข';
-
-  @override
-  String get radioStationActiveTag => 'ใช้อยู่';
 
   @override
   String get radioStationCommitAction => 'บันทึก';
@@ -1370,12 +1360,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioStationDelete => 'ลบสถานี';
 
   @override
-  String get radioStationBuiltinTag => 'ทางการ';
-
-  @override
-  String get radioStationCustomTag => 'กำหนดเอง';
-
-  @override
   String get radioStationCreateFooterHint =>
       'สถานีที่สร้างจะแสดงเป็น ◉ บนแถบ FM';
 
@@ -1404,20 +1388,11 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioPaletteIndigoInk => 'หมึกคราม';
 
   @override
-  String get radioStationerySaveAndSing => 'บันทึกและร้อง';
-
-  @override
-  String get radioStationerySaveOnly => 'บันทึกฉบับร่าง';
-
-  @override
   String get radioStationeryTitleHint => 'ตั้งชื่อเนื้อเพลง';
 
   @override
   String get radioStationeryPlaceholder =>
       'เว้นบรรทัดตามสบาย · แตะเส้นข้างเพื่อเลือกท่อน';
-
-  @override
-  String get radioStationeryHint => 'ร้องจบตามวลีเพลงอย่างเป็นธรรมชาติ';
 
   @override
   String get radioSectionVerse => 'เวิร์ส';
@@ -1851,4 +1826,13 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioLyricDiscardAction => 'ลบ';
+
+  @override
+  String get closeTooltip => 'ปิด';
+
+  @override
+  String get radioDeleteLyricTooltip => 'ลบเนื้อเพลง';
+
+  @override
+  String get radioWaveformSemantics => 'คลื่นเสียง';
 }

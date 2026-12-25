@@ -29,6 +29,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     this.onUnpinLyric,
     this.thermalCooldownBlocked,
     this.onSwitchToCachedStation,
+    this.controlsEnabled = true,
   }) : viewState = InfinityFmViewState.fromController(controller);
 
   static final Expando<int> _cooldownSwitchEpoch = Expando<int>(
@@ -51,6 +52,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
   final VoidCallback? onUnpinLyric;
   final bool? thermalCooldownBlocked;
   final VoidCallback? onSwitchToCachedStation;
+  final bool controlsEnabled;
 
   @override
   ModelModality get modality => ModelModality.music;
@@ -74,10 +76,10 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       isMusic: true,
       playing: controller.isPlaying,
       amplitude: viewState.amplitude,
-      onSelect: onOpenBandDirectory,
+      onSelect: controlsEnabled ? onOpenBandDirectory : null,
       onCreate: null,
-      onShare: onSharePoster,
-      onFavorite: onSaveFavorite,
+      onShare: controlsEnabled ? onSharePoster : null,
+      onFavorite: controlsEnabled ? onSaveFavorite : null,
       isFavorited: viewState.isFavorited,
       savingFavorite: viewState.savingFavorite,
     );
@@ -126,21 +128,28 @@ class InfinityFmWorkspace extends TerminalWorkspace {
     return InfinityFmCanvas(
       palette: palette,
       viewState: viewState,
-      onOpenTune: onOpenTune,
-      onFavorite: onSaveFavorite,
-      onSeekMs: (ms) => unawaited(controller.seekToMs(ms)),
-      onSelectStation: (station) =>
-          unawaited(controller.selectStation(station.id)),
-      onSkip: () => unawaited(controller.handoffPrebufferedNext()),
+      onOpenTune: controlsEnabled ? onOpenTune : () {},
+      onFavorite: controlsEnabled ? onSaveFavorite : () {},
+      onSeekMs: controlsEnabled
+          ? (ms) => unawaited(controller.seekToMs(ms))
+          : null,
+      onSelectStation: controlsEnabled
+          ? (station) => unawaited(controller.selectStation(station.id))
+          : null,
+      onSkip: controlsEnabled
+          ? () => unawaited(controller.handoffPrebufferedNext())
+          : null,
       previousFrequencyMhz: resolvedPrevFreq,
-      onWriteSong: onWriteSong,
+      onWriteSong: controlsEnabled ? onWriteSong : null,
       isFirstTimeTuning: isFirstTimeTuning,
-      onSkipTuningPrompt: resolvedOnSkipTuning,
+      onSkipTuningPrompt: controlsEnabled ? resolvedOnSkipTuning : null,
       pinnedLyricTitle: resolvedPinnedTitle,
       pinnedTakeIndex: resolvedPinnedTakeIndex,
-      onUnpinLyric: resolvedOnUnpin,
+      onUnpinLyric: controlsEnabled ? resolvedOnUnpin : null,
       thermalCooldownBlocked: resolvedThermalBlocked,
-      onSwitchToCachedStation: resolvedOnSwitchToCached,
+      onSwitchToCachedStation: controlsEnabled
+          ? resolvedOnSwitchToCached
+          : null,
     );
   }
 
@@ -324,6 +333,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
       palette: palette,
       compact: compact,
       viewState: viewState,
+      enabled: controlsEnabled,
       onTune: onOpenTune,
       onPrev: () => unawaited(controller.skipPrevious()),
       onSkip: () => unawaited(controller.skipNext()),
