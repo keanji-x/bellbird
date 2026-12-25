@@ -320,11 +320,8 @@ internal fun diagnosticSnapshot(
     previous: Breadcrumb? = null, inventory: Observation? = null, check: StreamFacts? = null,
     perfTrace: String? = null,
 ): DiagnosticSnapshot {
-    // Use the self-check's own recorded modelFamily (falling back to current env only if UNKNOWN).
-    val result = check?.let {
-        val checkFamily = if (it.modelFamily != ModelFamily.UNKNOWN) it.modelFamily else env.modelFamily
-        verdict(it, checkFamily)
-    }
+    // Strictly use the self-check's own recorded modelFamily so switching models never alters verdict/protocol.
+    val result = check?.let { verdict(it, it.modelFamily) }
     val socLabel = if (env.socIndex in SOC_REGISTRY_SEEDS.indices) {
         SOC_REGISTRY_SEEDS[env.socIndex].canonicalCode
     } else {
@@ -418,9 +415,8 @@ internal fun diagnosticSnapshot(
         for ((i, stream) in (listOfNotNull(check) + streams).withIndex()) {
             appendLine()
             if (stream.route == Route.SELF_CHECK) {
-                val checkFamily = if (stream.modelFamily != ModelFamily.UNKNOWN) stream.modelFamily else env.modelFamily
                 appendLine("[SELF_CHECK]")
-                appendLine("protocol=${selfCheckProtocol(checkFamily)} outcome=${stream.outcome} verdict=$result")
+                appendLine("protocol=${selfCheckProtocol(stream.modelFamily)} outcome=${stream.outcome} verdict=$result")
             } else {
                 appendLine("[${if (check == null) i + 1 else i}] ${stream.route} ${stream.outcome}")
             }

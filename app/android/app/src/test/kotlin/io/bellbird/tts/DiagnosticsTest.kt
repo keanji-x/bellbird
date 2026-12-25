@@ -870,5 +870,23 @@ class DiagnosticsTest {
         assertTrue(musicSnap.report.contains("protocol=2 outcome=DONE verdict=HEALTHY"))
         assertEquals(1, selfCheckProtocol(ModelFamily.VOXCPM2))
         assertEquals(2, selfCheckProtocol(ModelFamily.MUSIC))
+
+        // Generation mismatch during music open stays MUSIC + protocol=2 + ENGINE_NOT_READY after switch.
+        val mismatch = base.copy(outcome = classifyMusicOpenOutcome(EngineBridge.STATUS_ERR_NOT_INIT))
+        val mismatchSnap = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = mismatch)
+        assertEquals(Verdict.ENGINE_NOT_READY, mismatchSnap.verdict)
+        assertTrue(mismatchSnap.report.contains("protocol=2 outcome=OPEN_FAILED verdict=ENGINE_NOT_READY"))
+
+        // UNKNOWN self-check never inherits env.modelFamily on re-render.
+        for (check in listOf(
+            base.copy(outcome = Outcome.OPEN_FAILED, modelFamily = ModelFamily.UNKNOWN),
+            base.copy(outcome = Outcome.DONE, observation = null, modelFamily = ModelFamily.UNKNOWN),
+        )) {
+            val underMusic = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.MUSIC), EngineFacts(), emptyList(), check = check)
+            val underVox = diagnosticSnapshot(env.copy(modelFamily = ModelFamily.VOXCPM2), EngineFacts(), emptyList(), check = check)
+            assertEquals(underMusic.verdict, underVox.verdict)
+            assertTrue(underMusic.report.contains("protocol=1 outcome=${check.outcome} verdict=${underMusic.verdict}"))
+            assertTrue(underVox.report.contains("protocol=1 outcome=${check.outcome} verdict=${underVox.verdict}"))
+        }
     }
 }

@@ -194,7 +194,7 @@ internal class PublicSelfCheck private constructor(
                 val measurement = Diagnostics.streams.begin(
                     Route.SELF_CHECK,
                     EngineBridge.MUSIC_SAMPLE_RATE,
-                    modelFamily = readModelFamily(),
+                    modelFamily = ModelFamily.MUSIC,
                     channels = EngineBridge.MUSIC_CHANNELS,
                 )
                 val chunkBytes = EngineBridge.MUSIC_SAMPLE_RATE / 5 * EngineBridge.MUSIC_FRAME_BYTES
@@ -323,6 +323,7 @@ internal class PublicSelfCheck private constructor(
 
         private fun runTts(snapshot: EngineSnapshot): PublicSelfCheck? {
             if (snapshot.outputHz <= 0) return null
+            val modelFamily = readModelFamily().takeUnless { it == ModelFamily.MUSIC } ?: ModelFamily.UNKNOWN
             return executeWithAdmission(
                 admission = PlaybackAdmission.npu,
                 // Conservatively always acquire the NPU permit for TTS self-check even when
@@ -336,7 +337,7 @@ internal class PublicSelfCheck private constructor(
                 val measurement = Diagnostics.streams.begin(
                     Route.SELF_CHECK,
                     snapshot.outputHz,
-                    modelFamily = readModelFamily(),
+                    modelFamily = modelFamily,
                 )
                 var handle = 0L
                 try {
