@@ -2370,7 +2370,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioStatusSavedClip.
   ///
   /// In en, this message translates to:
-  /// **'Saved latest 30s to local WAV'**
+  /// **'Saved to local WAV'**
   String get radioStatusSavedClip;
 
   /// No description provided for @radioStatusSaveFailed.
@@ -2523,12 +2523,6 @@ abstract class AppLocalizations {
   /// **'Lyrics: “{title}”'**
   String radioCurrentLyricEntry(String title);
 
-  /// No description provided for @radioBandDirectoryTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'FM Band'**
-  String get radioBandDirectoryTitle;
-
   /// No description provided for @radioStationCreateTitle.
   ///
   /// In en, this message translates to:
@@ -2540,18 +2534,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Edit Station'**
   String get radioStationEditTitle;
-
-  /// No description provided for @radioStationEditAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Edit'**
-  String get radioStationEditAction;
-
-  /// No description provided for @radioStationActiveTag.
-  ///
-  /// In en, this message translates to:
-  /// **'Now'**
-  String get radioStationActiveTag;
 
   /// No description provided for @radioStationCommitAction.
   ///
@@ -2607,18 +2589,6 @@ abstract class AppLocalizations {
   /// **'Delete station'**
   String get radioStationDelete;
 
-  /// No description provided for @radioStationBuiltinTag.
-  ///
-  /// In en, this message translates to:
-  /// **'Official'**
-  String get radioStationBuiltinTag;
-
-  /// No description provided for @radioStationCustomTag.
-  ///
-  /// In en, this message translates to:
-  /// **'Custom'**
-  String get radioStationCustomTag;
-
   /// No description provided for @radioStationCreateFooterHint.
   ///
   /// In en, this message translates to:
@@ -2673,18 +2643,6 @@ abstract class AppLocalizations {
   /// **'Indigo Ink'**
   String get radioPaletteIndigoInk;
 
-  /// No description provided for @radioStationerySaveAndSing.
-  ///
-  /// In en, this message translates to:
-  /// **'Save & Sing'**
-  String get radioStationerySaveAndSing;
-
-  /// No description provided for @radioStationerySaveOnly.
-  ///
-  /// In en, this message translates to:
-  /// **'Save draft'**
-  String get radioStationerySaveOnly;
-
   /// No description provided for @radioStationeryTitleHint.
   ///
   /// In en, this message translates to:
@@ -2696,12 +2654,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Leave blank lines naturally · Tap margin line to tag structure'**
   String get radioStationeryPlaceholder;
-
-  /// No description provided for @radioStationeryHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Phrased naturally from start to finish'**
-  String get radioStationeryHint;
 
   /// No description provided for @radioSectionVerse.
   ///
@@ -3456,6 +3408,24 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Delete'**
   String get radioLyricDiscardAction;
+
+  /// No description provided for @closeTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Close'**
+  String get closeTooltip;
+
+  /// No description provided for @radioDeleteLyricTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Delete lyrics'**
+  String get radioDeleteLyricTooltip;
+
+  /// No description provided for @radioWaveformSemantics.
+  ///
+  /// In en, this message translates to:
+  /// **'Audio waveform'**
+  String get radioWaveformSemantics;
 }
 
 class _AppLocalizationsDelegate

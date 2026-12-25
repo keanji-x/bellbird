@@ -35,7 +35,7 @@ class RadioComposerHooks {
     this.onRestoreBuiltInStation,
     this.onDeleteCustomStation,
     this.onSaveLyricDraft,
-    this.onPromoteLyricToRadioPool,
+    this.onManualApply,
     this.onDeleteLyricDraft,
     this.onProbeRenderMode,
     this.onImportPoster,
@@ -73,7 +73,7 @@ class RadioComposerHooks {
     required String rawLyrics,
   })?
   onSaveLyricDraft;
-  final Future<bool> Function(String lyricId)? onPromoteLyricToRadioPool;
+  final VoidCallback? onManualApply;
   final Future<bool> Function(String lyricId)? onDeleteLyricDraft;
   final Future<void> Function(MusicRenderMode mode, MusicTuneConfig draftTune)?
   onProbeRenderMode;
@@ -192,7 +192,8 @@ class _RadioComposerSheetContentState
     renderMode: _renderMode,
   );
 
-  void _apply() {
+  void _apply({bool manual = true}) {
+    if (manual) widget.hooks.onManualApply?.call();
     HapticFeedback.lightImpact();
     Navigator.of(context).pop(_buildDraftTune());
   }
@@ -378,45 +379,22 @@ class _RadioComposerSheetContentState
           : (raw) =>
                 widget.hooks.isDurationOverCapacity!(raw, active, activeBpm),
       languageController: widget.languageController,
-      onSaveDraft:
-          (widget.hooks.onSaveLyricDraft == null &&
-              widget.hooks.onPromoteLyricToRadioPool == null)
+      onSaveDraft: widget.hooks.onSaveLyricDraft == null
           ? null
           : (draftResult) async {
               if (draftResult.rawLyrics.isEmpty) return true;
-              if (widget.hooks.onSaveLyricDraft != null) {
-                final saveAsNewCopy =
-                    existingDraft != null &&
-                    (existingDraft.isBuiltIn ||
-                        (!draftResult.saveAndSing &&
-                            existingDraft.inRadioPool));
-                final saved = await widget.hooks.onSaveLyricDraft!(
-                  id: saveAsNewCopy ? null : draftResult.existingDraftId,
-                  title: draftResult.title,
-                  rawLyrics: draftResult.rawLyrics,
-                );
-                if (saved == null) return false;
-                persistedDraft = saved;
-              }
-              if (draftResult.saveAndSing &&
-                  widget.hooks.onPromoteLyricToRadioPool != null) {
-                final targetId =
-                    persistedDraft?.id ?? draftResult.existingDraftId;
-                final targetDraft =
-                    persistedDraft ??
-                    (targetId == null ? null : _lookupLyric(targetId));
-                final shouldPromote =
-                    targetId != null &&
-                    (targetDraft == null ||
-                        (!targetDraft.isBuiltIn && !targetDraft.inRadioPool));
-                if (shouldPromote) {
-                  try {
-                    await widget.hooks.onPromoteLyricToRadioPool!(targetId);
-                  } catch (_) {
-                    // Best-effort promotion; never block singing.
-                  }
-                }
-              }
+              final saveAsNewCopy =
+                  existingDraft != null &&
+                  (existingDraft.isBuiltIn ||
+                      (!draftResult.saveAndSing &&
+                          existingDraft.inRadioPool));
+              final saved = await widget.hooks.onSaveLyricDraft!(
+                id: saveAsNewCopy ? null : draftResult.existingDraftId,
+                title: draftResult.title,
+                rawLyrics: draftResult.rawLyrics,
+              );
+              if (saved == null) return false;
+              persistedDraft = saved;
               return true;
             },
       onDeleteDraft: canDeleteExisting
@@ -459,7 +437,7 @@ class _RadioComposerSheetContentState
       _activeLyricId = savedId;
       _activeLyricTitle = res.title;
     });
-    _apply();
+    _apply(manual: false);
   }
 
   Future<void> _runProbe() async {

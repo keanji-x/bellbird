@@ -35,10 +35,10 @@ class BraunPrimaryButton extends StatelessWidget {
     final interactive = enabled && !busy && onPressed != null;
     final bg = interactive
         ? palette.ctaFill
-        : palette.ctaFill.withValues(alpha: 0.42);
+        : palette.ctaFill.withValues(alpha: 0.62);
     final fg = interactive
         ? palette.ctaInk
-        : palette.ctaInk.withValues(alpha: 0.72);
+        : palette.ctaInk.withValues(alpha: 0.92);
     final showSecondary =
         secondaryLinkLabel != null && secondaryLinkLabel!.isNotEmpty;
 

@@ -490,7 +490,7 @@ class _BraunRadioShareSheetContentState
                   color: pal.ink.withValues(alpha: 0.05),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: pal.accent.withValues(alpha: 0.55),
+                    color: pal.warning.withValues(alpha: 0.55),
                     width: 0.8,
                   ),
                 ),
@@ -535,7 +535,7 @@ class _BraunRadioShareSheetContentState
                   color: pal.ink.withValues(alpha: 0.05),
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: pal.accent.withValues(alpha: 0.55),
+                    color: pal.danger.withValues(alpha: 0.55),
                     width: 0.8,
                   ),
                 ),

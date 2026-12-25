@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import 'braun_primitives.dart';
 import 'morandi_palettes.dart';
 
@@ -110,7 +111,7 @@ class BraunSheetScaffold extends StatelessWidget {
                 ],
                 Semantics(
                   button: true,
-                  label: '关闭',
+                  label: AppStrings.of(context).closeTooltip,
                   child: SizedBox(
                     width: 44,
                     height: 44,

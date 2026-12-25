@@ -64,12 +64,7 @@ extension MusicCachedTrackFormatting on MusicCachedTrack {
 
 /// Display formatting and catalog mapping helpers for [MusicFavorite].
 extension MusicFavoriteFormatting on MusicFavorite {
-  String get formattedDuration {
-    final totalSecs = (durationMs / 1000).round().clamp(0, 35999);
-    final mins = totalSecs ~/ 60;
-    final secs = totalSecs % 60;
-    return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
-  }
+  String get formattedDuration => formatRadioTimecode(durationMs);
 
   String get formattedSize {
     if (sizeBytes < 1024) return '$sizeBytes B';

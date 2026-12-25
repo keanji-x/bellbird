@@ -1257,7 +1257,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioStatusPlayingFavorite => 'Reproduciendo clip WAV guardado';
 
   @override
-  String get radioStatusSavedClip => 'Últimos 30 s guardados en WAV local';
+  String get radioStatusSavedClip => 'Guardado en WAV local';
 
   @override
   String get radioStatusSaveFailed => 'Aún no hay audio para guardar';
@@ -1338,19 +1338,10 @@ class AppLocalizationsEs extends AppLocalizations {
   }
 
   @override
-  String get radioBandDirectoryTitle => 'Banda FM';
-
-  @override
   String get radioStationCreateTitle => 'Nueva emisora';
 
   @override
   String get radioStationEditTitle => 'Editar emisora';
-
-  @override
-  String get radioStationEditAction => 'Editar';
-
-  @override
-  String get radioStationActiveTag => 'Actual';
 
   @override
   String get radioStationCommitAction => 'Guardar';
@@ -1381,12 +1372,6 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioStationDelete => 'Eliminar emisora';
 
   @override
-  String get radioStationBuiltinTag => 'Oficial';
-
-  @override
-  String get radioStationCustomTag => 'Propia';
-
-  @override
   String get radioStationCreateFooterHint =>
       'Las emisoras propias aparecen como ◉ en el dial FM.';
 
@@ -1415,20 +1400,11 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioPaletteIndigoInk => 'Tinta índigo';
 
   @override
-  String get radioStationerySaveAndSing => 'Guardar y cantar';
-
-  @override
-  String get radioStationerySaveOnly => 'Solo guardar';
-
-  @override
   String get radioStationeryTitleHint => 'Título de la letra';
 
   @override
   String get radioStationeryPlaceholder =>
       'Escribe estrofas libres · Toca la línea lateral';
-
-  @override
-  String get radioStationeryHint => 'Se cantará por frases naturales';
 
   @override
   String get radioSectionVerse => 'Estrofa';
@@ -1867,4 +1843,13 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioLyricDiscardAction => 'Eliminar';
+
+  @override
+  String get closeTooltip => 'Cerrar';
+
+  @override
+  String get radioDeleteLyricTooltip => 'Eliminar letra';
+
+  @override
+  String get radioWaveformSemantics => 'Forma de onda de audio';
 }

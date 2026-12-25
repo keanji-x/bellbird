@@ -59,6 +59,8 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   bool _musicActivationLoaded = false;
   bool _musicOnboardingDismissed = false;
   bool _isFirstTimeTuningSession = false;
+  String? _firstTimeMusicSegmentId;
+  Completer<void>? _musicActivationCompleter;
 
   @override
   void initState() {
@@ -94,6 +96,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       getContext: () => context,
       getLanguageController: () => _effectiveLanguageController,
       showSnack: _showSnack,
+      awaitActivationReady: _awaitMusicActivationReady,
     );
     _ttsCoordinator = TtsReadingFlowCoordinator(
       controller: _ctrl,
@@ -149,18 +152,41 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       _musicCtrl.onEngineGenerationChanged(
         _ctrl.engineStatus.engineGeneration,
       );
-      if (_musicCtrl.favorites.isNotEmpty ||
+      final hasLibraryOrPlayback =
+          _musicCtrl.favorites.isNotEmpty ||
           _musicCtrl.recentTracks.isNotEmpty ||
           _musicCtrl.isPlaying ||
           _musicCtrl.isPaused ||
-          _musicCtrl.state == MusicPlaybackState.error) {
+          _musicCtrl.state == MusicPlaybackState.error;
+      if (hasLibraryOrPlayback) {
         _isFirstTimeTuningSession = false;
+        _firstTimeMusicSegmentId = null;
         _musicOnboardingDismissed = true;
+      } else if (_isFirstTimeTuningSession) {
+        final segId = _musicCtrl.segmentId;
+        if (_musicCtrl.isGenerating && segId.isNotEmpty) {
+          if (_firstTimeMusicSegmentId == null) {
+            _firstTimeMusicSegmentId = segId;
+          } else if (_firstTimeMusicSegmentId != segId) {
+            _isFirstTimeTuningSession = false;
+            _firstTimeMusicSegmentId = null;
+            _musicOnboardingDismissed = true;
+          }
+        } else if (_firstTimeMusicSegmentId != null &&
+            _musicCtrl.state == MusicPlaybackState.idle) {
+          _isFirstTimeTuningSession = false;
+          _firstTimeMusicSegmentId = null;
+          _musicOnboardingDismissed = true;
+        }
       }
     } else if (!isMusic && _musicCtrl.active) {
       _musicActivateSeq++;
       _musicActivationLoaded = false;
       _isFirstTimeTuningSession = false;
+      _firstTimeMusicSegmentId = null;
+      final pending = _musicActivationCompleter;
+      _musicActivationCompleter = null;
+      if (pending != null && !pending.isCompleted) pending.complete();
       unawaited(_musicCtrl.deactivate());
     }
     if (isMusic) {
@@ -169,23 +195,55 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     if (mounted) setState(() {});
   }
 
+  Future<bool> _awaitMusicActivationReady() async {
+    final startSeq = _musicActivateSeq;
+    final startGen = _ctrl.engineStatus.engineGeneration;
+    final startModelKey = _ctrl.engineStatus.modelSourceKey;
+    final startModelName = _ctrl.engineStatus.modelName;
+    while (!_musicActivationLoaded && mounted) {
+      final pending = _musicActivationCompleter;
+      if (pending == null || pending.isCompleted) break;
+      await pending.future;
+    }
+    return mounted &&
+        _musicActivationLoaded &&
+        _musicActivateSeq == startSeq &&
+        _ctrl.engineStatus.ready &&
+        _ctrl.engineStatus.engineGeneration == startGen &&
+        _ctrl.engineStatus.modelSourceKey == startModelKey &&
+        _ctrl.engineStatus.modelName == startModelName &&
+        _ctrl.capabilities.modality == ModelModality.music &&
+        _musicCtrl.active;
+  }
+
   Future<void> _activateMusicController(int engineGen) async {
     final seq = ++_musicActivateSeq;
     _musicActivationLoaded = false;
-    await _musicCtrl.activate(engineGeneration: engineGen);
-    if (!mounted || seq != _musicActivateSeq || !_musicCtrl.active) return;
-    _musicActivationLoaded = true;
-    if (_musicCtrl.favorites.isNotEmpty ||
-        _musicCtrl.recentTracks.isNotEmpty ||
-        _musicCtrl.state != MusicPlaybackState.idle ||
-        _musicCtrl.continuousRadioActive ||
-        _musicCtrl.coldIntroState != ColdIntroJobState.idle ||
-        _musicCtrl.stationReadinessMap.values.any(
-          (r) => r != StationReadiness.cold,
-        )) {
-      _musicOnboardingDismissed = true;
+    final prev = _musicActivationCompleter;
+    if (prev != null && !prev.isCompleted) prev.complete();
+    final completer = Completer<void>();
+    _musicActivationCompleter = completer;
+    try {
+      await _musicCtrl.activate(engineGeneration: engineGen);
+      if (!mounted || seq != _musicActivateSeq || !_musicCtrl.active) return;
+      _musicActivationLoaded = true;
+      if (_musicCtrl.favorites.isNotEmpty ||
+          _musicCtrl.recentTracks.isNotEmpty ||
+          _musicCtrl.state != MusicPlaybackState.idle ||
+          _musicCtrl.continuousRadioActive ||
+          _musicCtrl.coldIntroState != ColdIntroJobState.idle ||
+          _musicCtrl.stationReadinessMap.values.any(
+            (r) => r != StationReadiness.cold,
+          )) {
+        _musicOnboardingDismissed = true;
+      }
+      setState(() {});
+    } finally {
+      if (!completer.isCompleted) completer.complete();
+      if (identical(_musicActivationCompleter, completer)) {
+        _musicActivationCompleter = null;
+      }
     }
-    setState(() {});
   }
 
   bool get _shouldShowMusicOnboarding =>
@@ -490,6 +548,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         onSharePoster: () => unawaited(_musicCoordinator.shareCurrentPoster()),
         onWriteSong: () => unawaited(_musicCoordinator.openWriteSongSheet()),
         isFirstTimeTuning: _isFirstTimeTuningSession,
+        controlsEnabled: _musicActivationLoaded,
       );
     }
     return TtsReadingWorkspace(
@@ -521,6 +580,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           setState(() {
             _musicOnboardingDismissed = true;
             _isFirstTimeTuningSession = true;
+            _firstTimeMusicSegmentId = null;
           });
           unawaited(
             _musicCtrl.selectStation(station.id, startImmediately: true),
@@ -535,10 +595,16 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
     final showMissingModel = _ctrl.missingModel;
     final workspace = _resolveWorkspace(showMissingModel: showMissingModel);
+    final instantPaletteTransition =
+        MediaQuery.disableAnimationsOf(context) ||
+        (_ctrl.engineStatus.ready &&
+            _ctrl.capabilities.modality == ModelModality.music &&
+            _musicCtrl.isPlaying);
     final content = PaletteTransitionScope(
       fromPalette: workspace.fromPalette,
       targetPalette: workspace.targetPalette,
       epoch: workspace.paletteEpoch,
+      instant: instantPaletteTransition,
       builder: (context, pal) => _buildSurfaceScaffold(
         pal: pal,
         body: showMissingModel
@@ -841,12 +907,14 @@ class PaletteTransitionScope extends StatefulWidget {
     required this.fromPalette,
     required this.targetPalette,
     required this.epoch,
+    this.instant = false,
     required this.builder,
   });
 
   final MorandiPalette fromPalette;
   final MorandiPalette targetPalette;
   final String epoch;
+  final bool instant;
   final Widget Function(BuildContext context, MorandiPalette palette) builder;
 
   @override
@@ -875,7 +943,7 @@ class _PaletteTransitionScopeState extends State<PaletteTransitionScope>
       begin: widget.fromPalette,
       end: widget.targetPalette,
     );
-    if (widget.fromPalette != widget.targetPalette) {
+    if (!widget.instant && widget.fromPalette != widget.targetPalette) {
       _controller.forward(from: 0.0);
     } else {
       _controller.value = 1.0;
@@ -883,8 +951,19 @@ class _PaletteTransitionScopeState extends State<PaletteTransitionScope>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if ((widget.instant || MediaQuery.disableAnimationsOf(context)) &&
+        _controller.isAnimating) {
+      _controller.value = 1.0;
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant PaletteTransitionScope oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final skipAnimation =
+        widget.instant || MediaQuery.disableAnimationsOf(context);
     if (widget.epoch != oldWidget.epoch ||
         widget.fromPalette != oldWidget.fromPalette ||
         widget.targetPalette != oldWidget.targetPalette) {
@@ -892,11 +971,13 @@ class _PaletteTransitionScopeState extends State<PaletteTransitionScope>
         begin: widget.fromPalette,
         end: widget.targetPalette,
       );
-      if (widget.fromPalette != widget.targetPalette) {
+      if (!skipAnimation && widget.fromPalette != widget.targetPalette) {
         _controller.forward(from: 0.0);
       } else {
         _controller.value = 1.0;
       }
+    } else if (skipAnimation && _controller.isAnimating) {
+      _controller.value = 1.0;
     }
   }
 
@@ -909,10 +990,14 @@ class _PaletteTransitionScopeState extends State<PaletteTransitionScope>
 
   @override
   Widget build(BuildContext context) {
+    final skipAnimation =
+        widget.instant || MediaQuery.disableAnimationsOf(context);
     return AnimatedBuilder(
       animation: _animation,
-      builder: (context, _) =>
-          widget.builder(context, _tween.evaluate(_animation)),
+      builder: (context, _) => widget.builder(
+        context,
+        skipAnimation ? widget.targetPalette : _tween.evaluate(_animation),
+      ),
     );
   }
 }

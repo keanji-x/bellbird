@@ -441,24 +441,31 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     );
   }
 
-  static List<MusicCachedTrack> _uniqueRecentTracksForLyric(
-    String lyricId,
+  static ({Set<String> ids, Set<String> canonicalIds}) _favoriteIdentitySets(
     List<MusicFavorite> favorites,
-    List<MusicCachedTrack> recentTracks,
   ) {
+    final ids = <String>{};
+    final canonicalIds = <String>{};
+    for (final fav in favorites) {
+      if (fav.id.isNotEmpty) ids.add(fav.id);
+      canonicalIds.add(fav.toCatalogTrack(fallbackIsVocal: false).canonicalId);
+    }
+    return (ids: ids, canonicalIds: canonicalIds);
+  }
+
+  static List<MusicCachedTrack> _uniqueRecentTracks(
+    List<MusicFavorite> favorites,
+    List<MusicCachedTrack> recentTracks, {
+    String? lyricId,
+  }) {
     // Match EndlessRadioScheduler.buildUnifiedCatalog: favorite-first dedupe
     // by both storage ID and canonical ID (falling back to presetId+seed+lyricId).
-    final seenIds = <String>{};
-    final seenCanonical = <String>{};
-    for (final fav in favorites) {
-      if (fav.id.isNotEmpty) seenIds.add(fav.id);
-      seenCanonical.add(
-        fav.toCatalogTrack(fallbackIsVocal: false).canonicalId,
-      );
-    }
+    final favKeys = _favoriteIdentitySets(favorites);
+    final seenIds = <String>{...favKeys.ids};
+    final seenCanonical = <String>{...favKeys.canonicalIds};
     final unique = <MusicCachedTrack>[];
     for (final track in recentTracks) {
-      if (track.lyricId != lyricId) continue;
+      if (lyricId != null && track.lyricId != lyricId) continue;
       final canon = track.toCatalogTrack().canonicalId;
       if ((track.id.isNotEmpty && seenIds.contains(track.id)) ||
           seenCanonical.contains(canon)) {
@@ -470,6 +477,12 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     }
     return unique;
   }
+
+  static List<MusicCachedTrack> _uniqueRecentTracksForLyric(
+    String lyricId,
+    List<MusicFavorite> favorites,
+    List<MusicCachedTrack> recentTracks,
+  ) => _uniqueRecentTracks(favorites, recentTracks, lyricId: lyricId);
 
   Widget _buildSongs(
     AppStrings s,
@@ -494,6 +507,9 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             favorites,
             _effectiveRecentTracks,
           );
+    final defaultRecent = filter != null
+        ? const <MusicCachedTrack>[]
+        : _uniqueRecentTracks(favorites, _effectiveRecentTracks);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -576,14 +592,14 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           for (final cached in filteredRecent)
             _recentTrackRow(s, pal, cached, lyrics, stations),
         ],
-        if (filter == null && _effectiveRecentTracks.isNotEmpty) ...[
+        if (filter == null && defaultRecent.isNotEmpty) ...[
           const SizedBox(height: 12),
           KeyedSubtree(
             key: const Key('radio_recent_cache_toggle'),
             child: BraunEtchedRow(
               palette: pal,
               showTopBorder: true,
-              title: s.radioRecentCacheEntry(_effectiveRecentTracks.length),
+              title: s.radioRecentCacheEntry(defaultRecent.length),
               trailingText: _recentExpanded ? '−' : null,
               showChevron: !_recentExpanded,
               onTap: () {
@@ -593,7 +609,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             ),
           ),
           if (_recentExpanded)
-            for (final cached in _effectiveRecentTracks)
+            for (final cached in defaultRecent)
               _recentTrackRow(s, pal, cached, lyrics, stations),
         ],
       ],
@@ -670,6 +686,13 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               tooltip: s.radioPromoteFavoriteTooltip,
               padding: EdgeInsets.zero,
               onPressed: () async {
+                final liveFavKeys = _favoriteIdentitySets(_effectiveFavorites);
+                if ((track.id.isNotEmpty && liveFavKeys.ids.contains(track.id)) ||
+                    liveFavKeys.canonicalIds.contains(
+                      track.toCatalogTrack().canonicalId,
+                    )) {
+                  return;
+                }
                 HapticFeedback.heavyImpact();
                 final ok = await widget.onPromoteCachedToFavorite!(track.id);
                 if (!ok && mounted) {
@@ -958,7 +981,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           if (!draft.isBuiltIn && widget.onDeleteLyric != null)
             IconButton(
               key: Key('radio_lyric_delete_${draft.id}'),
-              tooltip: s.radioDeleteFavoriteTooltip,
+              tooltip: s.radioDeleteLyricTooltip,
               padding: EdgeInsets.zero,
               onPressed: () => _deleteLyric(draft.id),
               constraints: const BoxConstraints.tightFor(width: 40, height: 48),
