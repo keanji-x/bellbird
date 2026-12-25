@@ -60,4 +60,6 @@ Android 服务接入系统朗读，Rust 引擎负责语音合成，可选 ABI v3
 
 [从源码构建](https://github.com/keanji-x/bellbird/blob/main/docs/BUILD_APK.zh-CN.md)　·　[引擎架构](https://github.com/keanji-x/bellbird/blob/main/docs/HETEROGENEOUS_ARCHITECTURE.md)　·　[适配新芯片](https://github.com/keanji-x/bellbird/blob/main/docs/CONTRIBUTING_NPU.zh-CN.md)
 
-感谢 [OpenBMB VoxCPM2](https://github.com/OpenBMB/VoxCPM) 和 [Arm KleidiAI](https://gitlab.arm.com/kleidi/kleidiai)。Bellbird 代码采用 [Apache 2.0](https://github.com/keanji-x/bellbird/blob/main/LICENSE) 许可。
+感谢 [OpenBMB VoxCPM2](https://github.com/OpenBMB/VoxCPM) 和 [Arm KleidiAI](https://gitlab.arm.com/kleidi/kleidiai)。
+
+**许可说明：** 底层 Rust 推理引擎、ABI v3 NPU 插件、工具链与脚本（`crates/`、`plugins/`、`tools/`、`scripts/`）采用 [Apache 2.0](https://github.com/keanji-x/bellbird/blob/main/LICENSE) 开源许可；Bellbird 客户端应用（`app/`，含 Flutter 界面、Android 壳及后续 iOS 壳）采用 [PolyForm Noncommercial 1.0.0](https://github.com/keanji-x/bellbird/blob/main/app/LICENSE)（见 [app/NOTICE](https://github.com/keanji-x/bellbird/blob/main/app/NOTICE)）——欢迎个人学习、修改及自行编译 APK/IPA 在本人设备上使用，但未经许可不得用于商业用途或重新打包上架应用商店。品牌名称与图标版权见 [TRADEMARKS.md](https://github.com/keanji-x/bellbird/blob/main/TRADEMARKS.md)。（添加 `app/LICENSE` 之前的历史提交保持原有许可不变。）

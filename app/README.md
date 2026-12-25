@@ -60,3 +60,7 @@ flutter build apk --debug --target-platform android-arm64
 - 确认截取后，原生层先创建可试听的本地声音。编辑器关闭和启动时回收不再被引用的编辑器声音。复制角色共用同一声音。保存后只保留声音特征和风格，不复制完整源文件；要重新截取已保存角色，请重新选择素材。
 - [VoicePreferences](android/app/src/main/kotlin/io/bellbird/tts/speech/VoicePreferences.kt) 将当前角色及其声音一并保存。用户角色最多 24 个，不自动淘汰。命名上限 24 个 Unicode 码点、描述上限 64 个码点，模型仍有独立的分词预算。删除当前角色切回「标准自然」。
 - 运行 `flutter test` 可执行角色与导入回归测试；测试使用模拟平台事件与参考音轨，覆盖导入授权、失败重试、复制与删除、草稿回退、窄屏和长素材选段。实机需另验音轨解码、克隆质量、重启恢复、系统服务发声与不同模型兼容性。
+
+## 许可与分发边界
+
+本目录（`app/`）代码采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（详见 [NOTICE](NOTICE) 与根目录 [TRADEMARKS.md](../TRADEMARKS.md)）：允许个人学习、修改及自行编译 APK/IPA 用于本人非商业用途；未经维护者书面许可，不得用于商业用途或打包上架商业应用商店（如 Apple App Store、Google Play）。向本目录提交 Pull Request 的授权条款见根目录 [CONTRIBUTING.md](../CONTRIBUTING.md)。
