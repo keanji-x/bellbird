@@ -499,9 +499,9 @@ class EndlessRadioScheduler {
   /// - `critical` -> `0.0` (100% local loop, never silent)
   /// - `N == 0` or `N == 1` -> `1.0` (bootstrap #1 and #2 as distinct Fresh tracks)
   /// - `replayStreak >= 3` (non-severe/critical) -> `1.0` (anti-streak guard)
-  /// - `N == 2` -> `0.75` (capped by thermal)
-  /// - `N in 3..5` -> `0.60` (capped by thermal)
-  /// - `N >= 6` -> `normal 0.40 / moderate 0.25 / severe 0.10 / critical 0.00`
+  /// - `N == 2` -> `0.75` (capped by thermalBase under moderate/severe)
+  /// - `N in 3..5` -> `0.50` (capped by thermalBase under moderate/severe)
+  /// - `N >= 6` -> `normal 0.35 / moderate 0.20 / severe 0.00 / critical 0.00`
   static double computeFreshProbability({
     required int totalStationPoolCount,
     required String thermalLevel,
@@ -517,16 +517,17 @@ class EndlessRadioScheduler {
       return 1.0;
     }
     final thermalBase = switch (thermalLevel) {
-      'moderate' => 0.25,
-      'severe' => 0.10,
+      'moderate' => 0.20,
+      'severe' => 0.00,
       'critical' => 0.00,
-      _ => 0.40,
+      _ => 0.35,
     };
+    final isThrottled = thermalLevel == 'moderate' || thermalLevel == 'severe';
     if (totalStationPoolCount == 2) {
-      return thermalLevel == 'severe' ? min(0.75, thermalBase) : 0.75;
+      return isThrottled ? min(0.75, thermalBase) : 0.75;
     }
     if (totalStationPoolCount <= 5) {
-      return thermalLevel == 'severe' ? min(0.60, thermalBase) : 0.60;
+      return isThrottled ? min(0.50, thermalBase) : 0.50;
     }
     return thermalBase;
   }
@@ -664,9 +665,8 @@ class EndlessRadioScheduler {
   static const int defaultTransitionOverlapMs = 2000;
   static const int defaultVoiceSwitchPrefillMs = 1500;
   static const int lowRunwayWatermarkMs = 45000;
-  static const int expandInterludeRunwayMs = 120000;
-  static const int fullBankRunwayMs = 180000;
-  static const int wakeRunwayMs = 110000;
+  static const int fullBankRunwayMs = 95000;
+  static const int wakeRunwayMs = 60000;
   static const double highRtfThreshold = 1.32;
   static const double maxSafeRtf = 100.0;
   static const int estimatedInterludeWavBytes = 5800000;
@@ -785,7 +785,7 @@ class EndlessRadioScheduler {
 
   /// Safe-inventory runway scheduler decision balancing fresh creation, local
   /// interlude rotation, cache budget (`24` tracks / `140 MiB`), NPU sleep
-  /// hysteresis (`>= 180s` sleep, `< 110s` wake), and honest `pauseCooldown`
+  /// hysteresis (`>= 95s` sleep, `< 60s` wake), and honest `pauseCooldown`
   /// when `critical` thermal hits a station with zero local assets.
   RadioRunwayDecision evaluateRunway({
     required RadioSchedulerContext ctx,
@@ -844,10 +844,14 @@ class EndlessRadioScheduler {
         !isSevere && runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
 
     // 2. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
+    // Respect maxReplayStreak so long (~96-106s) tracks never starve fresh turns.
     final shouldSleep =
         runway.safeRunwayMs >= fullBankRunwayMs ||
         (npuCurrentlySleeping && runway.safeRunwayMs >= wakeRunwayMs);
-    if (shouldSleep && anyLocalCandidates.isNotEmpty && !ctx.forceFreshIntent) {
+    if (shouldSleep &&
+        ctx.consecutiveReplayCount < maxReplayStreak &&
+        anyLocalCandidates.isNotEmpty &&
+        !ctx.forceFreshIntent) {
       return RadioRunwayDecision(
         directive: RunwayThermalDirective.sleepCool,
         slot: _pickWeighted(anyLocalCandidates, ctx, isGapFill: false),
@@ -903,14 +907,9 @@ class EndlessRadioScheduler {
       );
     }
 
-    // 7. Steady-state: alternate fresh vocal with cached local interlude, and
-    // expand interlude pool only when safe runway & cache headroom are healthy.
-    final expandInterlude =
-        ctx.thermalLevel == 'normal' &&
-        runway.safeRunwayMs >= expandInterludeRunwayMs &&
-        runway.interludeCount < runway.recommendedInterludeTarget &&
-        runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
-
+    // 7. Steady-state: alternate fresh vocal with cached local interlude.
+    // Duty-cycle cooling prioritizes resting NPU once a station already has an
+    // interlude instead of spending extra background NPU runs expanding the pool.
     if (ctx.wantVocal) {
       if (!ctx.forceFreshIntent &&
           ctx.consecutiveFreshCount >= 1 &&
@@ -918,7 +917,7 @@ class EndlessRadioScheduler {
         return RadioRunwayDecision(
           directive: RunwayThermalDirective.normal,
           slot: _pickWeighted(interludeCandidates, ctx, isGapFill: false),
-          shouldBuildInterlude: expandInterlude,
+          shouldBuildInterlude: false,
           shouldSleepNpu: false,
           snapshot: runway,
         );
@@ -926,7 +925,7 @@ class EndlessRadioScheduler {
       return RadioRunwayDecision(
         directive: RunwayThermalDirective.normal,
         slot: const ScheduledRadioSlot.fresh(),
-        shouldBuildInterlude: expandInterlude,
+        shouldBuildInterlude: false,
         shouldSleepNpu: false,
         snapshot: runway,
       );
@@ -940,7 +939,7 @@ class EndlessRadioScheduler {
     return RadioRunwayDecision(
       directive: RunwayThermalDirective.normal,
       slot: slot,
-      shouldBuildInterlude: expandInterlude,
+      shouldBuildInterlude: false,
       // When instrumental H-EARS intentionally picks a local replay turn, rest NPU.
       shouldSleepNpu: slot.source != RadioSlotSource.fresh,
       snapshot: runway,

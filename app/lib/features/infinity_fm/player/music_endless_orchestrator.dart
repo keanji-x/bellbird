@@ -236,7 +236,7 @@ class MusicEndlessOrchestrator {
       npuCurrentlySleeping: npuCurrentlySleeping,
       excludedTrackIds: replay.failedStageTrackIds,
     );
-    _npuSleeping = decision.shouldSleepNpu;
+    _npuSleeping = decision.directive == RunwayThermalDirective.sleepCool;
     _lastBuildInterludeSuggested = decision.shouldBuildInterlude;
     return decision.shouldSleepNpu;
   }
@@ -253,7 +253,7 @@ class MusicEndlessOrchestrator {
       npuCurrentlySleeping: _npuSleeping,
       excludedTrackIds: replay.failedStageTrackIds,
     );
-    _npuSleeping = decision.shouldSleepNpu;
+    _npuSleeping = decision.directive == RunwayThermalDirective.sleepCool;
     _lastBuildInterludeSuggested = decision.shouldBuildInterlude;
 
     if (decision.directive == RunwayThermalDirective.pauseCooldown) {
@@ -354,15 +354,16 @@ class MusicEndlessOrchestrator {
     return false;
   }
 
-  Future<void> stageSlot(ScheduledRadioSlot slot) async {
+  Future<bool> stageSlot(ScheduledRadioSlot slot) async {
     final track = slot.track;
     if (_isDisposed() ||
         _locked ||
         snap.playingFavoriteId != null ||
         benchmark.hasActiveSegment) {
-      return;
+      return false;
     }
-    if (track == null || replay.canSkipStaging(track)) return;
+    if (track == null) return false;
+    if (replay.canSkipStaging(track)) return true;
     final gen = _currentOpGen();
     replay.beginLoading(track);
     final ok = await bridge.musicStageLocalNext(
@@ -371,18 +372,20 @@ class MusicEndlessOrchestrator {
       presetId: _currentTune().presetId,
       transitionStyle: slot.transitionStyle.wireName,
     );
-    if (_isDisposed() || gen != _currentOpGen()) return;
+    if (_isDisposed() || gen != _currentOpGen()) return false;
     if (!ok) replay.cancelLoadingIfMatch(track.id);
+    return ok;
   }
 
-  Future<void> stageBestReplayIfEligible() async {
-    if (_locked || replay.isBusy) return;
+  Future<bool> stageBestReplayIfEligible() async {
+    if (_locked) return false;
+    if (replay.isBusy) return true;
     final slot = scheduler.pickStageableReplay(
       ctx: schedulerContext(),
       catalog: buildUnifiedCatalog(),
       excludedTrackIds: replay.failedStageTrackIds,
     );
-    if (slot == null) return;
-    await stageSlot(slot);
+    if (slot == null) return false;
+    return stageSlot(slot);
   }
 }

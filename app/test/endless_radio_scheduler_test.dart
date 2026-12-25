@@ -98,7 +98,7 @@ void main() {
       expect(unified.firstWhere((t) => t.seed == 99).id, 'seg_99');
     });
 
-    test('cold-start ramp curve enforces N=0/1 fresh, N=2 0.75, N=3..5 0.60, N>=6 thermal table', () {
+    test('cold-start ramp curve enforces N=0/1 fresh, thermal-capped N=2..5, and N>=6 cooling table', () {
       expect(
         EndlessRadioScheduler.computeFreshProbability(
           totalStationPoolCount: 0,
@@ -125,11 +125,43 @@ void main() {
       );
       expect(
         EndlessRadioScheduler.computeFreshProbability(
+          totalStationPoolCount: 2,
+          thermalLevel: 'moderate',
+          consecutiveReplayCount: 0,
+        ),
+        closeTo(0.20, 1e-9),
+      );
+      expect(
+        EndlessRadioScheduler.computeFreshProbability(
+          totalStationPoolCount: 2,
+          thermalLevel: 'severe',
+          consecutiveReplayCount: 0,
+        ),
+        0.0,
+      );
+      expect(
+        EndlessRadioScheduler.computeFreshProbability(
           totalStationPoolCount: 4,
           thermalLevel: 'normal',
           consecutiveReplayCount: 0,
         ),
-        closeTo(0.60, 1e-9),
+        closeTo(0.50, 1e-9),
+      );
+      expect(
+        EndlessRadioScheduler.computeFreshProbability(
+          totalStationPoolCount: 4,
+          thermalLevel: 'moderate',
+          consecutiveReplayCount: 0,
+        ),
+        closeTo(0.20, 1e-9),
+      );
+      expect(
+        EndlessRadioScheduler.computeFreshProbability(
+          totalStationPoolCount: 4,
+          thermalLevel: 'severe',
+          consecutiveReplayCount: 0,
+        ),
+        0.0,
       );
       expect(
         EndlessRadioScheduler.computeFreshProbability(
@@ -137,7 +169,7 @@ void main() {
           thermalLevel: 'normal',
           consecutiveReplayCount: 0,
         ),
-        closeTo(0.40, 1e-9),
+        closeTo(0.35, 1e-9),
       );
       expect(
         EndlessRadioScheduler.computeFreshProbability(
@@ -145,7 +177,7 @@ void main() {
           thermalLevel: 'moderate',
           consecutiveReplayCount: 0,
         ),
-        closeTo(0.25, 1e-9),
+        closeTo(0.20, 1e-9),
       );
       expect(
         EndlessRadioScheduler.computeFreshProbability(
@@ -153,7 +185,7 @@ void main() {
           thermalLevel: 'severe',
           consecutiveReplayCount: 0,
         ),
-        closeTo(0.10, 1e-9),
+        0.0,
       );
       expect(
         EndlessRadioScheduler.computeFreshProbability(
@@ -189,7 +221,7 @@ void main() {
           thermalLevel: 'severe',
           consecutiveReplayCount: 5,
         ),
-        closeTo(0.10, 1e-9),
+        0.0,
       );
       expect(
         EndlessRadioScheduler.computeFreshProbability(
@@ -199,6 +231,51 @@ void main() {
         ),
         0.0,
       );
+    });
+
+    test('cooling keeps cold stations (N=0/1) playing while severe replays local 100%', () {
+      final scheduler = EndlessRadioScheduler(nextRandom01: () => 0.0);
+      for (final level in ['normal', 'moderate', 'severe']) {
+        expect(
+          EndlessRadioScheduler.computeFreshProbability(
+            totalStationPoolCount: 0,
+            thermalLevel: level,
+            consecutiveReplayCount: 0,
+          ),
+          1.0,
+        );
+        expect(
+          EndlessRadioScheduler.computeFreshProbability(
+            totalStationPoolCount: 1,
+            thermalLevel: level,
+            consecutiveReplayCount: 0,
+          ),
+          1.0,
+        );
+        final cold = scheduler.scheduleNext(
+          ctx: RadioSchedulerContext(
+            presetId: 'lofi_piano',
+            wantVocal: false,
+            thermalLevel: level,
+          ),
+          catalog: const [],
+        );
+        expect(cold.source, RadioSlotSource.fresh);
+      }
+
+      final t1 = _track(id: 'seg_1', seed: 1);
+      final t2 = _track(id: 'seg_2', seed: 2);
+      final severeLocal = scheduler.scheduleNext(
+        ctx: RadioSchedulerContext(
+          presetId: 'lofi_piano',
+          wantVocal: false,
+          thermalLevel: 'severe',
+          recentCanonicalIds: [t1.canonicalId],
+        ),
+        catalog: [t1, t2],
+      );
+      expect(severeLocal.source, RadioSlotSource.cached);
+      expect(severeLocal.track?.id, 'seg_2');
     });
 
     test('N=1 cooldown prevents repeating track #1 unless thermal critical', () {

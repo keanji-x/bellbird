@@ -94,7 +94,8 @@ class MusicRadioController extends ChangeNotifier {
       currentOpGen: () => _opGen,
       bumpOpGen: _bumpOpGen,
       isDisposed: () => _disposed,
-      onEnsureProducing: (_) => _asyncQueue.ensureProducing(),
+      onEnsureProducing: (_) =>
+          _asyncQueue.ensureProducing(skipSleepCheck: true),
       onEnterThermalWait: _notify,
       onNotify: _notify,
       onStartNewSegment: (gen) => _startNewSegment(gen),
@@ -1229,9 +1230,10 @@ class MusicRadioController extends ChangeNotifier {
       }
       if (cached != null && _tracker.playTurnId == turnAtStart) {
         _eventApplier.expectInitialInstanceFor(id);
+        final isFreshProduction = _asyncQueue.consumeUnplayedFresh(id);
         _tracker.beginTurn(
           canonicalId: cached.toCatalogTrack().canonicalId,
-          isReplay: true,
+          isReplay: !isFreshProduction,
         );
       }
       if (cached != null) {
@@ -1422,7 +1424,38 @@ class MusicRadioController extends ChangeNotifier {
           bridge.musicStageLocalNext(id: '', source: '', presetId: ''),
         );
         if (isActiveFreeRadio && _replay.handoffSegmentId == null) {
-          unawaited(_endless.stageBestReplayIfEligible());
+          final gen = _opGen;
+          final segId = _snap.segmentId;
+          unawaited(
+            _endless.stageBestReplayIfEligible().then((staged) {
+              if (staged || _disposed || gen != _opGen) return;
+              if (_playbackMode != MusicPlaybackMode.radio ||
+                  !_snap.isPlaying ||
+                  _snap.playingFavoriteId != null ||
+                  !_continuation.continuousRadioActive ||
+                  _continuation.explicitlyStopped ||
+                  _continuation.bufferingPaused ||
+                  _replay.isBusy ||
+                  _asyncQueue.isProducing ||
+                  !allowAutoPrebuffer) {
+                return;
+              }
+              _tracker.releaseScheduleTurn();
+              final isLocalActive =
+                  _snap.playingCachedId != null ||
+                  _replay.activeTrackSource == 'cached' ||
+                  _replay.activeTrackSource == 'favorite';
+              if ((isLocalActive || _continuation.npuReleased) &&
+                  segId.isNotEmpty) {
+                _endless.scheduleNextForCurrentTurn(segId);
+              }
+            }),
+          );
+        } else if (_playbackMode == MusicPlaybackMode.radio &&
+            _snap.isPaused &&
+            _snap.playingFavoriteId == null &&
+            _replay.handoffSegmentId == null) {
+          _tracker.releaseScheduleTurn();
         }
       }
     }

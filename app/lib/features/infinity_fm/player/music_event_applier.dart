@@ -310,15 +310,16 @@ class MusicEventApplier {
           unawaited(endless.stageBestReplayIfEligible());
         }
       } else if (snap.isPlaying || (event.npuReleased && snap.isGenerating)) {
-        if (event.npuReleased && event.segmentId.isNotEmpty) {
-          endless.scheduleNextForCurrentTurn(event.segmentId);
-        }
         final isLocalActive =
             snap.playingCachedId != null ||
             replay.activeTrackSource == 'cached' ||
             replay.activeTrackSource == 'favorite';
-        if (isLocalActive || event.npuReleased || continuation.npuReleased) {
-          asyncQueue.ensureProducing();
+        final segId = event.segmentId.isNotEmpty
+            ? event.segmentId
+            : snap.segmentId;
+        if ((isLocalActive || event.npuReleased || continuation.npuReleased) &&
+            segId.isNotEmpty) {
+          endless.scheduleNextForCurrentTurn(segId);
         }
       }
     }
@@ -485,9 +486,11 @@ class MusicEventApplier {
             .buildUnifiedCatalog()
             .where((t) => t.id == event.segmentId)
             .firstOrNull;
+        final isFreshProduction =
+            asyncQueue.consumeUnplayedFresh(event.segmentId);
         tracker.beginTurn(
           canonicalId: matched?.canonicalId ?? '',
-          isReplay: true,
+          isReplay: !isFreshProduction,
         );
         shouldScheduleAfterReplayTakeover =
             continuation.continuousRadioActive &&
@@ -555,6 +558,17 @@ class MusicEventApplier {
       currentPlayTurnId: tracker.playTurnId,
     );
     _resolvePendingSkipIfReady(isFreshStageFailure: isFreshStageFailure);
+    if (isFreshStageFailure &&
+        !_locked &&
+        !replay.isBusy &&
+        !asyncQueue.isProducing &&
+        (snap.isPlaying || snap.isPaused) &&
+        snap.playingFavoriteId == null &&
+        continuation.continuousRadioActive &&
+        !continuation.explicitlyStopped &&
+        !continuation.bufferingPaused) {
+      tracker.releaseScheduleTurn();
+    }
     if (event.state == MusicPlaybackState.playing ||
         event.state == MusicPlaybackState.generating) {
       history.clearResumeCandidate();

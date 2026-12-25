@@ -33,7 +33,7 @@ class MusicThermalAndSessionTest {
             -1 to MusicThermalPolicy.NORMAL,
             0 to MusicThermalPolicy.NORMAL,
             1 to MusicThermalPolicy.NORMAL,
-            2 to MusicThermalPolicy.NORMAL,
+            2 to MusicThermalPolicy.MODERATE,
             3 to MusicThermalPolicy.SEVERE,
             4 to MusicThermalPolicy.CRITICAL,
             5 to MusicThermalPolicy.CRITICAL,
@@ -51,8 +51,8 @@ class MusicThermalAndSessionTest {
         assertFalse(MusicThermalPolicy.NORMAL.perfDegraded)
 
         assertEquals("moderate", MusicThermalPolicy.MODERATE.levelName)
-        assertEquals(0.50, MusicThermalPolicy.MODERATE.prebufferTriggerRatio, 1e-9)
-        assertEquals(3_000L, MusicThermalPolicy.MODERATE.prebufferCooldownMs)
+        assertEquals(0.30, MusicThermalPolicy.MODERATE.prebufferTriggerRatio, 1e-9)
+        assertEquals(0L, MusicThermalPolicy.MODERATE.prebufferCooldownMs)
         assertTrue(MusicThermalPolicy.MODERATE.allowPrebuffer)
         assertFalse(MusicThermalPolicy.MODERATE.perfDegraded)
 
@@ -458,12 +458,14 @@ class MusicThermalAndSessionTest {
         val batteryCases = listOf(
             -1 to MusicThermalPolicy.STATUS_NONE,
             0 to MusicThermalPolicy.STATUS_NONE,
-            394 to MusicThermalPolicy.STATUS_NONE,
-            395 to MusicThermalPolicy.STATUS_LIGHT,
-            429 to MusicThermalPolicy.STATUS_LIGHT,
-            430 to MusicThermalPolicy.STATUS_MODERATE,
-            464 to MusicThermalPolicy.STATUS_MODERATE,
-            465 to MusicThermalPolicy.STATUS_CRITICAL,
+            354 to MusicThermalPolicy.STATUS_NONE,
+            355 to MusicThermalPolicy.STATUS_LIGHT,
+            379 to MusicThermalPolicy.STATUS_LIGHT,
+            380 to MusicThermalPolicy.STATUS_MODERATE,
+            409 to MusicThermalPolicy.STATUS_MODERATE,
+            410 to MusicThermalPolicy.STATUS_SEVERE,
+            439 to MusicThermalPolicy.STATUS_SEVERE,
+            440 to MusicThermalPolicy.STATUS_CRITICAL,
             500 to MusicThermalPolicy.STATUS_CRITICAL,
         )
         for ((tenthsC, expected) in batteryCases) {
@@ -471,32 +473,31 @@ class MusicThermalAndSessionTest {
         }
 
         // Combined native NPU level takes max(osStatus, batteryLevel).
-        assertEquals(0, MusicThermalPolicy.effectiveThermalLevel(0, 360))
-        assertEquals(1, MusicThermalPolicy.effectiveThermalLevel(0, 395))
-        assertEquals(2, MusicThermalPolicy.effectiveThermalLevel(0, 430))
-        assertEquals(4, MusicThermalPolicy.effectiveThermalLevel(0, 465))
-        assertEquals(3, MusicThermalPolicy.effectiveThermalLevel(3, 410))
-        assertEquals(4, MusicThermalPolicy.effectiveThermalLevel(2, 470))
+        assertEquals(0, MusicThermalPolicy.effectiveThermalLevel(0, 354))
+        assertEquals(1, MusicThermalPolicy.effectiveThermalLevel(0, 355))
+        assertEquals(2, MusicThermalPolicy.effectiveThermalLevel(0, 380))
+        assertEquals(3, MusicThermalPolicy.effectiveThermalLevel(0, 410))
+        assertEquals(4, MusicThermalPolicy.effectiveThermalLevel(0, 440))
+        assertEquals(3, MusicThermalPolicy.effectiveThermalLevel(3, 370))
+        assertEquals(4, MusicThermalPolicy.effectiveThermalLevel(2, 445))
 
-        // Critical invariant: battery-driven Light/Moderate (39.5..46.4 C) keeps prebuffer NORMAL
-        // so playback keeps flowing smoothly on npuReleased without artificial 50% / 3s stalls.
-        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 395))
-        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 430))
-        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(1, 464))
-        assertEquals(MusicThermalPolicy.CRITICAL, MusicThermalPolicy.fromPrebufferStatus(0, 465))
+        // fromPrebufferStatus faithfully propagates MODERATE / SEVERE / CRITICAL from
+        // max(osStatus, batteryLevel), while keeping MODERATE at 0 ms cooldown / 0.30 ratio
+        // so Dart shifts smoothly toward local tracks with no artificial stall.
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 354))
+        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 355))
+        assertEquals(MusicThermalPolicy.MODERATE, MusicThermalPolicy.fromPrebufferStatus(0, 380))
+        assertEquals(MusicThermalPolicy.MODERATE, MusicThermalPolicy.fromPrebufferStatus(1, 409))
+        assertEquals(MusicThermalPolicy.SEVERE, MusicThermalPolicy.fromPrebufferStatus(0, 410))
+        assertEquals(MusicThermalPolicy.CRITICAL, MusicThermalPolicy.fromPrebufferStatus(0, 440))
 
-        // OS MODERATE and battery MODERATE both keep prebuffer NORMAL (0 ms cooldown, 0.30 ratio,
-        // early npuReleased overlap active) while effectiveThermalLevel still reports MODERATE (2)
-        // for native NPU scaling (LM -> Balanced, DiT -> Eco).
-        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(2, 350))
+        assertEquals(MusicThermalPolicy.MODERATE, MusicThermalPolicy.fromPrebufferStatus(2, 350))
         assertEquals(MusicThermalPolicy.STATUS_MODERATE, MusicThermalPolicy.effectiveThermalLevel(2, 350))
-        assertEquals(MusicThermalPolicy.NORMAL, MusicThermalPolicy.fromPrebufferStatus(0, 430))
-        assertEquals(MusicThermalPolicy.STATUS_MODERATE, MusicThermalPolicy.effectiveThermalLevel(0, 430))
         assertEquals(MusicThermalPolicy.SEVERE, MusicThermalPolicy.fromPrebufferStatus(3, 350))
         assertEquals(MusicThermalPolicy.CRITICAL, MusicThermalPolicy.fromPrebufferStatus(4, 350))
 
-        // DualSlotPlaybackCoordinator keeps prebuffer alive at 43.5 C (OS 0) and OS MODERATE (2),
-        // and cancels at 46.5 C (OS 0).
+        // DualSlotPlaybackCoordinator surfaces real MODERATE (0 ms cooldown, 0.30 ratio)
+        // and SEVERE levels from battery temperature, and cancels at 44.0 C.
         val lock = Any()
         val guard = MusicGenerationGuard()
         val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_NONE)
@@ -513,15 +514,19 @@ class MusicThermalAndSessionTest {
         synchronized(lock) {
             val osModerate = coord.handleThermalStateChangedLocked(osStatus = 2, batteryTenthsC = 350)
             assertFalse(osModerate.isCritical)
-            assertEquals("normal", osModerate.levelName)
+            assertEquals("moderate", osModerate.levelName)
             assertEquals(0L, gate.currentAdvice().prebufferCooldownMs)
             assertEquals(0.30, gate.currentAdvice().prebufferTriggerRatio, 1e-9)
 
-            val softLanding = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 435)
-            assertFalse(softLanding.isCritical)
-            assertEquals("normal", softLanding.levelName)
+            val battModerate = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 385)
+            assertFalse(battModerate.isCritical)
+            assertEquals("moderate", battModerate.levelName)
 
-            val critical = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 465)
+            val battSevere = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 415)
+            assertFalse(battSevere.isCritical)
+            assertEquals("severe", battSevere.levelName)
+
+            val critical = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 440)
             assertTrue(critical.isCritical)
             assertEquals("critical", critical.levelName)
         }
@@ -577,7 +582,7 @@ class MusicThermalAndSessionTest {
             api28Out.add(level)
             true
         }
-        api28Pub.initialize(initialOsLevel = null, initialBatteryTenthsC = 435)
+        api28Pub.initialize(initialOsLevel = null, initialBatteryTenthsC = 395)
         api28Pub.updateBatteryTemperature(470)
         assertEquals(listOf(2, 4), api28Out)
 
@@ -593,9 +598,9 @@ class MusicThermalAndSessionTest {
                 true
             }
         }
-        retryPub.initialize(initialOsLevel = 0, initialBatteryTenthsC = 435)
-        retryPub.updateBatteryTemperature(435) // same level retries because prior call returned false
-        retryPub.updateBatteryTemperature(435) // deduped once delivered
+        retryPub.initialize(initialOsLevel = 0, initialBatteryTenthsC = 395)
+        retryPub.updateBatteryTemperature(395) // same level retries because prior call returned false
+        retryPub.updateBatteryTemperature(395) // deduped once delivered
         assertEquals(listOf(2, 2), attempts)
 
         // 5. Pre-init live updateOsLevel(4) must NOT be overwritten by stale initialize(0, 350)

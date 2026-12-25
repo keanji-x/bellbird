@@ -15,7 +15,7 @@ import 'music_radio_policy.dart';
 /// 2. Background NPU ONLY renders 100% complete tracks into `MusicSessionCache`.
 /// 3. A completed background job NEVER cuts or interrupts a playing/paused
 ///    foreground track; it stages the track for zero-gap EOF if the replay slot
-///    is empty, then immediately chains the next background job when runway allows.
+///    is empty, then puts NPU to sleep for the rest of the foreground turn.
 class MusicAsyncQueueDriver {
   MusicAsyncQueueDriver({
     required this.bridge,
@@ -48,6 +48,7 @@ class MusicAsyncQueueDriver {
   });
 
   static const int maxErrorRetries = 1;
+  static const int _maxUnplayedFreshIds = 32;
 
   final VoicePlatformBridge bridge;
   final MusicContinuationState continuation;
@@ -85,6 +86,7 @@ class MusicAsyncQueueDriver {
   final void Function(String segmentId, int plannedDurationMs)? _onJobStarted;
   final void Function(String segmentId, int actualProducedMs)? _onJobCompleted;
 
+  final Set<String> _unplayedFreshIds = <String>{};
   String? _activeJobId;
   String? _activeSegmentId;
   String? _activePresetId;
@@ -102,6 +104,20 @@ class MusicAsyncQueueDriver {
   int _stageTotal = 0;
 
   bool get isProducing => _activeJobId != null || _committingSegmentId != null;
+
+  void _markUnplayedFresh(String segId) {
+    if (segId.isEmpty) return;
+    _unplayedFreshIds.remove(segId);
+    _unplayedFreshIds.add(segId);
+    while (_unplayedFreshIds.length > _maxUnplayedFreshIds) {
+      _unplayedFreshIds.remove(_unplayedFreshIds.first);
+    }
+  }
+
+  /// Returns true once when [segId] was freshly produced in the background and
+  /// is now entering foreground playback for the very first time (not a replay).
+  bool consumeUnplayedFresh(String segId) =>
+      segId.isNotEmpty && _unplayedFreshIds.remove(segId);
   bool get isCommitting => _committingSegmentId != null;
   bool get isWaitingForResume => _waitingResumeForCommit;
   String? get pausedReadySegmentId => _pausedReadySegmentId;
@@ -162,7 +178,7 @@ class MusicAsyncQueueDriver {
 
   /// Starts a background `musicRenderToCache` job if radio mode is active,
   /// NPU is free, thermal permits, no job is in flight, and runway needs work.
-  void ensureProducing({bool force = false}) {
+  void ensureProducing({bool force = false, bool skipSleepCheck = false}) {
     if (!_canProduceMode) return;
     if (!allowAutoPrebuffer) {
       if (snap.isIdle) {
@@ -174,7 +190,9 @@ class MusicAsyncQueueDriver {
     _waitingThermalRecovery = false;
     if (isProducing || _isForegroundNpuBusy) return;
     if (!force && _errorRetries > maxErrorRetries) return;
-    if (!force && _shouldSleepNpu(npuCurrentlySleeping: _npuSleeping)) {
+    if (!force &&
+        !skipSleepCheck &&
+        _shouldSleepNpu(npuCurrentlySleeping: _npuSleeping)) {
       _npuSleeping = true;
       return;
     }
@@ -303,17 +321,21 @@ class MusicAsyncQueueDriver {
             // occurring during history reload never stage or play stale audio.
             final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
             if (!revoked) {
+              _markUnplayedFresh(segId);
               _onCommitPendingFavorites(segId);
             }
             // Hard invariant: NEVER interrupt a playing or paused foreground track.
+            // Produce at most one track per foreground turn, then let NPU sleep at 0 W.
             if (snap.isPlaying || snap.isPaused) {
               if (!revoked) {
                 if (snap.isPaused && continuation.bufferingPaused) {
                   _pausedReadySegmentId = segId;
                 }
                 _onStageTrackIfIdle(segId, presetId);
+                _npuSleeping = true;
+              } else {
+                ensureProducing();
               }
-              ensureProducing();
             } else if ((snap.isIdle ||
                     (snap.isGenerating && _waitingResumeForCommit)) &&
                 _canProduceMode) {
@@ -409,6 +431,7 @@ class MusicAsyncQueueDriver {
 
   void clearLocalStateOnly() {
     _nextStartSeq++;
+    _unplayedFreshIds.clear();
     _committingSegmentId = null;
     _pausedReadySegmentId = null;
     _waitingResumeForCommit = false;
