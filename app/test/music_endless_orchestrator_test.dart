@@ -89,7 +89,7 @@ void main() {
         onEnsureProducing: prebufferTriggers.add,
         onEnterThermalWait: () => lateWaitCalls++,
         onNotify: () => notifyCalls++,
-        onStartNewSegment: (gen, {continueRolling = false}) async {
+        onStartNewSegment: (gen) async {
           freshStarts.add(gen);
         },
         onPlayLocalTrack: (
@@ -105,21 +105,6 @@ void main() {
 
     tearDown(() {
       studio.dispose();
-    });
-
-    test('pickInstantLocalSlot suppresses local pick in rolling non-critical mode', () {
-      history.replaceHistory(
-        MusicSessionHistory(tracks: [_cachedTrack('c1')]),
-      );
-      tune = const MusicTuneConfig(
-        presetId: 'lofi_night',
-        rollingContinuation: true,
-      );
-      snap.thermalLevel = 'normal';
-      expect(orchestrator.pickInstantLocalSlot(), isNull);
-
-      snap.thermalLevel = 'critical';
-      expect(orchestrator.pickInstantLocalSlot()?.track?.id, 'c1');
     });
 
     test('scheduleNextForCurrentTurn claims turn once and triggers fresh prebuffer', () {

@@ -7,7 +7,6 @@ import 'music_continuation_state.dart';
 import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
 import 'music_radio_policy.dart';
-import 'music_rolling_state.dart';
 
 /// Pure decoupled async disk-queue producer for Infinity FM.
 ///
@@ -21,7 +20,7 @@ class MusicAsyncQueueDriver {
   MusicAsyncQueueDriver({
     required this.bridge,
     required this.continuation,
-    required this.rolling,
+    required this.seeds,
     required this.replay,
     required this.snap,
     required this._isDisposed,
@@ -52,7 +51,7 @@ class MusicAsyncQueueDriver {
 
   final VoicePlatformBridge bridge;
   final MusicContinuationState continuation;
-  final MusicRollingState rolling;
+  final MusicSeedAllocator seeds;
   final ReplaySlotState replay;
   final MusicRadioPlaybackSnapshot snap;
 
@@ -65,14 +64,11 @@ class MusicAsyncQueueDriver {
   final int Function() _bumpSessionEpoch;
   final SegmentMetaSnapshot Function({
     required String segmentId,
-    required String? rollingSessionId,
   })
   _buildMeta;
   final MusicTrackPlan Function({
     required String segmentId,
     required int seed,
-    required String? rollingSessionId,
-    required bool continueRolling,
   })
   _compileNextPlan;
   final bool Function({required bool npuCurrentlySleeping}) _shouldSleepNpu;
@@ -94,6 +90,7 @@ class MusicAsyncQueueDriver {
   String? _activePresetId;
   String? _committingSegmentId;
   String? _pausedReadySegmentId;
+  bool _waitingResumeForCommit = false;
   int _activeJobEpoch = 0;
   int _nextStartSeq = 0;
   bool _waitingThermalRecovery = false;
@@ -105,12 +102,16 @@ class MusicAsyncQueueDriver {
   int _stageTotal = 0;
 
   bool get isProducing => _activeJobId != null || _committingSegmentId != null;
+  bool get isCommitting => _committingSegmentId != null;
+  bool get isWaitingForResume => _waitingResumeForCommit;
   String? get pausedReadySegmentId => _pausedReadySegmentId;
 
-  String? consumePausedReadySegmentId() {
-    final id = _pausedReadySegmentId;
-    _pausedReadySegmentId = null;
-    return id;
+  void markWaitingResumeForCommit() {
+    _waitingResumeForCommit = true;
+  }
+
+  void clearWaitingResumeForCommit() {
+    _waitingResumeForCommit = false;
   }
 
   void clearPausedReadySegmentId([String? segmentId]) {
@@ -182,24 +183,16 @@ class MusicAsyncQueueDriver {
   }
 
   void _launchBackgroundJob() {
-    final tune = _currentTune();
     final epoch = _currentSessionEpoch();
     final seq = ++_nextStartSeq;
-    final seed = rolling.allocateSeed();
+    final seed = seeds.allocateSeed();
     final segId = generateSecureStudioId('seg_');
     final jobId = generateSecureStudioId('job_');
-    if (tune.rollingContinuation && rolling.sessionId == null) {
-      rolling.resetSession(enabled: true);
-    }
-    final activeSid = tune.rollingContinuation ? rolling.sessionId : null;
     final plan = _compileNextPlan(
       segmentId: segId,
       seed: seed,
-      rollingSessionId: activeSid,
-      continueRolling: activeSid != null,
     );
-    final reqRollingSid = plan.allowRolling ? activeSid : null;
-    final rawMeta = _buildMeta(segmentId: segId, rollingSessionId: reqRollingSid);
+    final rawMeta = _buildMeta(segmentId: segId);
     final meta = SegmentMetaSnapshot(
       segmentId: segId,
       presetId: plan.stationId,
@@ -207,7 +200,6 @@ class MusicAsyncQueueDriver {
       caption: rawMeta.caption,
       bpm: plan.bpm,
       lyricId: plan.lyricId,
-      rollingSessionId: reqRollingSid,
     );
 
     _activeJobId = jobId;
@@ -225,10 +217,7 @@ class MusicAsyncQueueDriver {
     unawaited(
       bridge
           .musicRenderToCache(
-            requestJson: plan.toRequestJson(
-              rollingSessionId: reqRollingSid,
-              continueRolling: plan.allowRolling && reqRollingSid != null,
-            ),
+            requestJson: plan.toRequestJson(),
             segmentId: segId,
             presetId: plan.stationId,
             seed: seed,
@@ -325,11 +314,19 @@ class MusicAsyncQueueDriver {
                 _onStageTrackIfIdle(segId, presetId);
               }
               ensureProducing();
-            } else if (snap.isIdle && _canProduceMode) {
+            } else if ((snap.isIdle ||
+                    (snap.isGenerating && _waitingResumeForCommit)) &&
+                _canProduceMode) {
+              final wasWaitingResume =
+                  snap.isGenerating && _waitingResumeForCommit;
+              _waitingResumeForCommit = false;
               if (!revoked) {
                 _onPlayCachedIfWaiting(segId);
               } else {
-                ensureProducing();
+                if (wasWaitingResume) {
+                  snap.state = MusicPlaybackState.idle;
+                }
+                ensureProducing(force: wasWaitingResume);
               }
             }
             _onReadinessChanged();
@@ -341,23 +338,39 @@ class MusicAsyncQueueDriver {
       case 'failed' || 'error':
         _handleJobFailure(segId);
       case 'cancelled' || 'canceled':
+        final wasWaitingResume = _waitingResumeForCommit && snap.isGenerating;
         _clearActiveJob();
+        if (wasWaitingResume && !isProducing) {
+          _waitingResumeForCommit = false;
+          if (!allowAutoPrebuffer) {
+            _waitingThermalRecovery = true;
+          }
+          snap.state = MusicPlaybackState.idle;
+        }
         _onReadinessChanged();
         _onNotify();
     }
   }
 
   void _handleJobFailure(String segId) {
+    final wasWaitingResume = _waitingResumeForCommit && snap.isGenerating;
     _clearActiveJob();
     _errorRetries++;
     if (segId.isNotEmpty) _onFailPendingFavorites(segId);
     _onReadinessChanged();
-    if (snap.isIdle && _canProduceMode) {
+    if ((snap.isIdle || wasWaitingResume) && _canProduceMode) {
+      if (wasWaitingResume) _waitingResumeForCommit = false;
       if (!allowAutoPrebuffer) {
         _waitingThermalRecovery = true;
+        if (wasWaitingResume) snap.state = MusicPlaybackState.idle;
       } else if (_errorRetries <= maxErrorRetries) {
         _onStartForegroundFallback();
+      } else if (wasWaitingResume) {
+        snap.state = MusicPlaybackState.idle;
       }
+    } else if (wasWaitingResume) {
+      _waitingResumeForCommit = false;
+      snap.state = MusicPlaybackState.idle;
     }
     _onNotify();
   }
@@ -367,6 +380,9 @@ class MusicAsyncQueueDriver {
     final nextAllowed = allowsAutoPrebufferForThermal(nextThermal);
     if (prevAllowed && !nextAllowed) {
       if (isProducing) {
+        if (_waitingResumeForCommit && snap.isGenerating) {
+          snap.state = MusicPlaybackState.idle;
+        }
         unawaited(cancel(reason: 'thermal_critical'));
       }
       if (snap.isIdle && _canProduceMode) {
@@ -388,12 +404,14 @@ class MusicAsyncQueueDriver {
     _npuSleeping = false;
     _waitingThermalRecovery = false;
     _pausedReadySegmentId = null;
+    _waitingResumeForCommit = false;
   }
 
   void clearLocalStateOnly() {
     _nextStartSeq++;
     _committingSegmentId = null;
     _pausedReadySegmentId = null;
+    _waitingResumeForCommit = false;
     _clearActiveJob();
     _waitingThermalRecovery = false;
     _npuSleeping = false;

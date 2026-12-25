@@ -4,29 +4,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('isMusicEventForCurrentSession', () {
-    test('accepts matching prebuffer cancellation even with empty incoming ID', () {
-      expect(
-        isMusicEventForCurrentSession(
-          incomingSegmentId: '',
-          isIdleState: false,
-          prebufferCancelled: true,
-          prebufferSegmentId: 'seg_2',
-          remoteAction: null,
-          currentSegmentId: 'seg_1',
-          prebufferedSegmentId: 'seg_2',
-          playingFavoriteId: null,
-        ),
-        isTrue,
-      );
-    });
-
     test('drops empty-ID idle snapshot when a segment or favorite is bound', () {
       expect(
         isMusicEventForCurrentSession(
           incomingSegmentId: '',
           isIdleState: true,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: null,
@@ -38,8 +20,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: '',
           isIdleState: true,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: '',
           prebufferedSegmentId: null,
@@ -49,27 +29,12 @@ void main() {
       );
     });
 
-    test('always accepts empty-ID remote actions and prebuffer cancellations', () {
+    test('always accepts empty-ID remote actions', () {
       expect(
         isMusicEventForCurrentSession(
           incomingSegmentId: '',
           isIdleState: true,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: 'pause',
-          currentSegmentId: 'seg_1',
-          prebufferedSegmentId: null,
-          playingFavoriteId: null,
-        ),
-        isTrue,
-      );
-      expect(
-        isMusicEventForCurrentSession(
-          incomingSegmentId: '',
-          isIdleState: true,
-          prebufferCancelled: true,
-          prebufferSegmentId: '',
-          remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: null,
           playingFavoriteId: null,
@@ -83,8 +48,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'fav_1',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -96,8 +59,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_1',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -112,8 +73,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_1',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -125,8 +84,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_2',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -138,8 +95,6 @@ void main() {
         isMusicEventForCurrentSession(
           incomingSegmentId: 'seg_old',
           isIdleState: false,
-          prebufferCancelled: false,
-          prebufferSegmentId: '',
           remoteAction: null,
           currentSegmentId: 'seg_1',
           prebufferedSegmentId: 'seg_2',
@@ -229,30 +184,21 @@ void main() {
     });
   });
 
-  group('MusicPlaybackEvent prebuffer progress compatibility', () {
-    test('defaults missing prebufferStage/eventSeq fields cleanly and parses new ones', () {
+  group('MusicPlaybackEvent eventSeq & npuReleased compatibility', () {
+    test('defaults missing eventSeq/npuReleased fields cleanly and parses new ones', () {
       final legacy = MusicPlaybackEvent.fromMap({
         'state': 'idle',
         'segmentId': 'seg_1',
       });
-      expect(legacy.prebufferStage, MusicGenStage.none);
-      expect(legacy.prebufferStageCurrent, 0);
-      expect(legacy.prebufferStageTotal, 0);
       expect(legacy.eventSeq, 0);
       expect(legacy.npuReleased, isFalse);
 
       final withHeartbeat = MusicPlaybackEvent.fromMap({
         'state': 'idle',
         'segmentId': 'seg_1',
-        'prebufferStage': 'composing_lm',
-        'prebufferStageCurrent': 360,
-        'prebufferStageTotal': 750,
         'eventSeq': 42,
         'npuReleased': true,
       });
-      expect(withHeartbeat.prebufferStage, MusicGenStage.composingLm);
-      expect(withHeartbeat.prebufferStageCurrent, 360);
-      expect(withHeartbeat.prebufferStageTotal, 750);
       expect(withHeartbeat.eventSeq, 42);
       expect(withHeartbeat.npuReleased, isTrue);
     });

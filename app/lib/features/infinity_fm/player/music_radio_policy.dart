@@ -13,26 +13,16 @@ import '../../../core/platform/models/music_playback_state.dart';
 bool isMusicEventForCurrentSession({
   required String incomingSegmentId,
   required bool isIdleState,
-  required bool prebufferCancelled,
-  required String prebufferSegmentId,
   required String? remoteAction,
   required String currentSegmentId,
   required String? prebufferedSegmentId,
   required String? playingFavoriteId,
-  String incomingRollingSessionId = '',
-  String currentRollingSessionId = '',
   String? stagedReplayTrackId,
   String? handoffReplaySegmentId,
   String? handoffTargetSegmentId,
-  bool isStrictlyNewerEventSeq = false,
 }) {
-  if (prebufferCancelled &&
-      prebufferSegmentId.isNotEmpty &&
-      prebufferSegmentId == prebufferedSegmentId) {
-    return true;
-  }
   if (incomingSegmentId.isEmpty) {
-    if (remoteAction != null || prebufferCancelled) {
+    if (remoteAction != null) {
       return true;
     }
     if (isIdleState &&
@@ -45,11 +35,6 @@ bool isMusicEventForCurrentSession({
     return incomingSegmentId == playingFavoriteId;
   }
   if (currentSegmentId.isEmpty && prebufferedSegmentId == null) {
-    return true;
-  }
-  if (isStrictlyNewerEventSeq &&
-      incomingRollingSessionId.isNotEmpty &&
-      incomingRollingSessionId == currentRollingSessionId) {
     return true;
   }
   return incomingSegmentId == currentSegmentId ||

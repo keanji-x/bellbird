@@ -5,7 +5,7 @@ import 'package:flutter/services.dart';
 import 'models/music_platform_models.dart';
 import 'bellbird_channels.dart';
 
-/// Infinity FM music playback, prebuffering, crossfade, and favorites bridge.
+/// Infinity FM music playback, async disk caching, crossfade, and favorites bridge.
 abstract class MusicBridgeApi {
   Stream<MusicPlaybackEvent> musicEvents();
   Future<void> musicWarmup({
@@ -13,14 +13,6 @@ abstract class MusicBridgeApi {
     required String presetId,
   });
   Future<({bool ok, bool reloading, bool thermalBlocked})> musicStartSegment({
-    required String requestJson,
-    required String segmentId,
-    required String presetId,
-    required int seed,
-    String? lyricId,
-    int? lyricRevision,
-  });
-  Future<bool> musicPrebufferNext({
     required String requestJson,
     required String segmentId,
     required String presetId,
@@ -187,35 +179,6 @@ class AndroidMusicBridge implements MusicBridgeApi {
       );
     } on Exception {
       return (ok: false, reloading: false, thermalBlocked: false);
-    }
-  }
-
-  @override
-  Future<bool> musicPrebufferNext({
-    required String requestJson,
-    required String segmentId,
-    required String presetId,
-    required int seed,
-    String? lyricId,
-    int? lyricRevision,
-  }) async {
-    try {
-      final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
-        'musicPrebufferNext',
-        {
-          'requestJson': requestJson,
-          'segmentId': segmentId,
-          'presetId': presetId,
-          'seed': seed,
-          if (lyricId != null && lyricId.trim().isNotEmpty)
-            'lyricId': lyricId.trim(),
-          if (lyricRevision != null && lyricRevision >= 1)
-            'lyricRevision': lyricRevision,
-        },
-      );
-      return raw?['ok'] == true;
-    } on Exception {
-      return false;
     }
   }
 

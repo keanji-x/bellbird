@@ -217,22 +217,6 @@ class AndroidVoicePlatformBridge implements VoicePlatformBridge {
     lyricRevision: lyricRevision,
   );
   @override
-  Future<bool> musicPrebufferNext({
-    required String requestJson,
-    required String segmentId,
-    required String presetId,
-    required int seed,
-    String? lyricId,
-    int? lyricRevision,
-  }) => _music.musicPrebufferNext(
-    requestJson: requestJson,
-    segmentId: segmentId,
-    presetId: presetId,
-    seed: seed,
-    lyricId: lyricId,
-    lyricRevision: lyricRevision,
-  );
-  @override
   Future<({bool ok, String code, String jobId, String segmentId, int sessionEpoch})>
   musicRenderToCache({
     required String requestJson,

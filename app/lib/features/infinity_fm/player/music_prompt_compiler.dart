@@ -74,13 +74,7 @@ class MusicTrackPlan {
   ];
 
   /// Serializes this plan to Rust `MusicRequestParams` JSON (`language=auto`).
-  String toRequestJson({
-    String? rollingSessionId,
-    bool? continueRolling,
-    bool warmupOnly = false,
-  }) {
-    final sid = rollingSessionId?.trim() ?? '';
-    final cont = allowRolling && (continueRolling ?? allowRolling) && sid.isNotEmpty;
+  String toRequestJson({bool warmupOnly = false}) {
     return jsonEncode(<String, Object?>{
       'caption': compiledCaption,
       'lyrics': compiledLyrics,
@@ -91,8 +85,7 @@ class MusicTrackPlan {
       'timesignature': timesignature,
       'language': 'auto',
       'seed': seed < 0 ? 0 : seed,
-      'continue_rolling': cont,
-      if (sid.isNotEmpty) 'rolling_session_id': sid,
+      'continue_rolling': false,
       if (warmupOnly) 'warmup_only': true,
     });
   }
@@ -585,7 +578,7 @@ class MusicPromptCompiler {
       timesignature: timesignature.trim().isNotEmpty ? timesignature.trim() : '4',
       seed: safeSeed,
       renderMode: renderMode,
-      allowRolling: mode == MusicPlaybackMode.radio && !isVocal && rollingRequested,
+      allowRolling: false,
       lyricId: cleanLyricId,
       lyricRevision: cleanLyricRev,
       lyricTitleSnapshot: cleanTitle,

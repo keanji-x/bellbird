@@ -74,8 +74,7 @@ internal fun StereoMusicPlayer.unregisterThermalMonitor() {
 
 private enum class ThermalUpdateSource { INIT, OS, BATTERY }
 
-// R3 P1-4: Serialize thermal status updates, active prebuffer invalidation,
-// and bufferedNext commits under the SAME stateLock.
+// Serialize thermal status updates and background cache cancellation under the SAME stateLock.
 private fun StereoMusicPlayer.handleOsThermalStatusChanged(osStatus: Int) {
     val batteryTenths = synchronized(stateLock) { lastBatteryTenthsC }
     handleThermalInputsChanged(osStatus, batteryTenths, source = ThermalUpdateSource.OS)
@@ -95,6 +94,7 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
     val effectiveNpuLevel: Int
     val resolvedBatteryTenths: Int
     val shouldLog: Boolean
+    var criticalBgJob: BackgroundJobSlot? = null
     val decision = synchronized(stateLock) {
         lastOsThermalStatus = osStatus
         if (batteryTenthsC > 0) {
@@ -107,6 +107,9 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
             batteryTenthsC = resolvedBatteryTenths,
             onPerfDegraded = { warmupCoord.cancelActive() },
         )
+        if (!d.ignored && d.isCritical) {
+            criticalBgJob = backgroundCacheProducer.invalidateLocked(reason = "thermal_critical")
+        }
         shouldLog = !d.ignored && (
             d.levelName != lastLoggedPrebufferLevel ||
                 effectiveNpuLevel != lastLoggedNpuThermalLevel
@@ -118,6 +121,7 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
         d
     }
     if (decision.ignored) return
+    criticalBgJob?.let { backgroundCacheProducer.cancelSlots(it) }
     when (source) {
         ThermalUpdateSource.OS -> EngineBridge.updateOsThermalStatus(osStatus)
         ThermalUpdateSource.BATTERY -> EngineBridge.updateBatteryTemperatureTenthsC(batteryTenthsC)
@@ -144,14 +148,8 @@ private fun StereoMusicPlayer.handleThermalInputsChanged(
             "ev=thermal t_ms=${BellbirdPerfLog.nowMs()} os=$osStatus$batPart$effPart"
         }
     }
-    if (decision.isCritical) {
-        backgroundCacheProducer.cancel(reason = "thermal_critical")
-    }
     if (!emitUpdate) return
-    val cancelledTask = decision.cancelledTask
-    if (cancelledTask != null) {
-        emitPrebufferCancelledOnce(cancelledTask, "thermal_critical")
-    } else if (shouldLog) {
+    if (shouldLog) {
         pushState(forceServiceSync = (decision.isCritical && decision.syncIdle))
     }
 }

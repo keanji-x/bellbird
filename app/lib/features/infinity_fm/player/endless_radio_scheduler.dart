@@ -570,16 +570,12 @@ class EndlessRadioScheduler {
   }
 
   /// Picks the best local replay track to pre-stage into native `stagedReplayNext`
-  /// (or instant-start on cold start / channel switch). Returns `null` when
-  /// Rolling mode should stay pure or no eligible local track exists.
+  /// (or instant-start on cold start / channel switch).
   ScheduledRadioSlot? pickStageableReplay({
     required RadioSchedulerContext ctx,
     required List<RadioCatalogTrack> catalog,
     Set<String> excludedTrackIds = const {},
   }) {
-    if (ctx.rollingContinuation && allowsAutoPrebufferForThermal(ctx.thermalLevel)) {
-      return null;
-    }
     final candidates = filterEligibleCandidates(
       catalog: catalog,
       presetId: ctx.presetId,
@@ -620,12 +616,7 @@ class EndlessRadioScheduler {
     bool inFlightFreshReady = false,
     Set<String> excludedTrackIds = const {},
   }) {
-    // 1. Rolling continuation bypasses replay mixing unless thermal is critical.
-    if (ctx.rollingContinuation && allowsAutoPrebufferForThermal(ctx.thermalLevel)) {
-      return const ScheduledRadioSlot.fresh();
-    }
-
-    // 2. Explicit user creative intent always generates Fresh (outside EOF gap-fill).
+    // 1. Explicit user creative intent always generates Fresh (outside EOF gap-fill).
     if (ctx.forceFreshIntent && !isEofGapFill) {
       return const ScheduledRadioSlot.fresh();
     }
@@ -673,16 +664,6 @@ class EndlessRadioScheduler {
     }
     return _pickWeighted(candidates, ctx, isGapFill: false);
   }
-
-  /// Helper matching [shouldTriggerEarlyPrebuffer] contract for tests/callers.
-  bool shouldStayFreshForState({
-    required MusicPlaybackState state,
-    required bool rollingContinuation,
-    required String thermalLevel,
-  }) =>
-      rollingContinuation &&
-      allowsAutoPrebufferForThermal(thermalLevel) &&
-      state != MusicPlaybackState.error;
 
   static const int defaultTransitionOverlapMs = 2000;
   static const int defaultVoiceSwitchPrefillMs = 1500;
@@ -862,22 +843,11 @@ class EndlessRadioScheduler {
       );
     }
 
-    // 2. Rolling continuation stays pure when thermal allows NPU.
-    if (ctx.rollingContinuation) {
-      return RadioRunwayDecision(
-        directive: RunwayThermalDirective.normal,
-        slot: const ScheduledRadioSlot.fresh(),
-        shouldBuildInterlude: false,
-        shouldSleepNpu: false,
-        snapshot: runway,
-      );
-    }
-
     final isSevere = ctx.thermalLevel == 'severe';
     final canBuildInterlude =
         !isSevere && runway.hasCacheHeadroomFor(estimatedInterludeWavBytes);
 
-    // 3. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
+    // 2. Full runway bank hysteresis: put NPU to sleep to save battery & heat.
     final shouldSleep =
         runway.safeRunwayMs >= fullBankRunwayMs ||
         (npuCurrentlySleeping && runway.safeRunwayMs >= wakeRunwayMs);
@@ -980,14 +950,6 @@ class EndlessRadioScheduler {
       snapshot: runway,
     );
   }
-
-  /// Pure policy guard: never allocate a new Fresh prebuffer when one is
-  /// already buffered or in flight (including from the current event snapshot).
-  static bool canStartFreshPrebuffer({
-    required bool bufferedNext,
-    required bool prebuffering,
-    required String eventPrebufferSegmentId,
-  }) => !bufferedNext && !prebuffering && eventPrebufferSegmentId.isEmpty;
 
   /// True when a native local-play failure code means the request was
   /// cancelled/superseded rather than a corrupt file on disk.
@@ -1163,7 +1125,6 @@ class ReplaySlotState {
   /// event was recorded on this snapshot.
   bool applySnapshot({
     required MusicPlaybackState state,
-    required bool bufferedNext,
     required bool stagedReplayReady,
     required String stagedReplayState,
     required int stagedReplayGen,
@@ -1186,14 +1147,6 @@ class ReplaySlotState {
       if (handoffTargetSource.isNotEmpty) {
         handoffSource = handoffTargetSource;
       }
-    }
-    if (bufferedNext) {
-      if (stagedReplayGen > lastStagedGen) {
-        lastStagedGen = stagedReplayGen;
-      }
-      // Preserve handoffSegmentId until confirmed playing/turn change arrives!
-      clearStagedOnly();
-      return false;
     }
     if (stagedReplayHandoff && stagedReplayTrackId.isNotEmpty) {
       if (stagedReplayGen > lastStagedGen) {

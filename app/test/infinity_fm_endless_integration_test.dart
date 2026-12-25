@@ -70,7 +70,6 @@ void main() {
       await controller.togglePlayPause();
       bridge.musicStartCalls.clear();
       bridge.musicRenderToCacheCalls.clear();
-      bridge.musicPrebufferCalls.clear();
       bridge.musicPlayedCachedTracks.clear();
       bridge.musicStageLocalNextCalls.clear();
 
@@ -88,7 +87,6 @@ void main() {
       expect(controller.continuousRadioActive, isTrue);
       // Also triggered background Fresh async cache job AND staged the other track!
       expect(bridge.musicRenderToCacheCalls.length, 1);
-      expect(bridge.musicPrebufferCalls, isEmpty);
       expect(bridge.musicStageLocalNextCalls.length, 1);
       expect(
         bridge.musicStageLocalNextCalls.single.id,
@@ -264,42 +262,6 @@ void main() {
       expect(controller.favorites.length, beforeFavCount + 1);
     });
 
-    test('Rolling continuation never stages replay tracks when not critical', () async {
-      final bridge = FakeVoicePlatformBridge();
-      bridge.musicSessionHistory = MusicSessionHistory(
-        tracks: [
-          MusicCachedTrack(
-            id: 'trk_1',
-            title: 'A',
-            presetId: 'lofi_piano',
-            seed: 1,
-            durationMs: 29440,
-            sizeBytes: 5652524,
-            caption: 'p',
-            createdAtMs: 1,
-            isVocal: false,
-          ),
-        ],
-      );
-      final controller = MusicRadioController(
-        bridge: bridge,
-        channelWarmupDebounce: Duration.zero,
-        scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0),
-      );
-      addTearDown(controller.dispose);
-
-      await controller.activate();
-      await controller.applyTune(
-        const MusicTuneConfig(
-          presetId: 'lofi_piano',
-          rollingContinuation: true,
-        ),
-        startImmediately: true,
-      );
-      expect(bridge.musicStartCalls.length, 1);
-      expect(bridge.musicStageLocalNextCalls, isEmpty);
-    });
-
     test('EOF staged replay event updates upNextSource without cancelling Fresh prebuffer state', () async {
       final bridge = FakeVoicePlatformBridge();
       final controller = MusicRadioController(
@@ -380,8 +342,6 @@ void main() {
           segmentId: segA,
           positionMs: 29200,
           durationMs: 29440,
-          bufferedNext: true,
-          bufferedMs: 29440,
           eventSeq: 11,
         ),
       );
@@ -614,8 +574,6 @@ void main() {
           durationMs: 29440,
           handoffTargetSegmentId: 'fav_same_frame',
           handoffTargetSource: 'favorite',
-          bufferedNext: true,
-          bufferedMs: 29440,
           eventSeq: 10,
         ),
       );
@@ -664,7 +622,6 @@ void main() {
       await controller.activate();
       await controller.togglePlayPause();
       bridge.musicRenderToCacheCalls.clear();
-      bridge.musicPrebufferCalls.clear();
       bridge.musicStartCalls.clear();
 
       for (var turn = 1; turn <= 3; turn++) {
@@ -687,7 +644,6 @@ void main() {
         expect(bridge.musicStageLocalNextCalls.length, 1);
       }
       expect(bridge.musicRenderToCacheCalls, isEmpty);
-      expect(bridge.musicPrebufferCalls, isEmpty);
       expect(bridge.musicStartCalls, isEmpty);
       expect(controller.continuousRadioActive, isTrue);
 
@@ -719,7 +675,7 @@ void main() {
       await c2.togglePlayPause();
       await Future<void>.delayed(Duration.zero);
       expect(bridge2.musicStageLocalNextCalls, isNotEmpty);
-      expect(bridge2.musicPrebufferCalls, isEmpty);
+      expect(bridge2.musicRenderToCacheCalls, isEmpty);
     });
 
     test('R3-3: early playing event before playCachedTrack receipt schedules exactly once', () async {
@@ -781,7 +737,6 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(bridge.musicRenderToCacheCalls.length, 1);
       expect(bridge.musicStageLocalNextCalls.length, 1);
-      expect(bridge.musicPrebufferCalls, isEmpty);
     });
 
     test('R3-4: reattaching to cached single-track playback does not become continuous radio', () async {
@@ -880,7 +835,7 @@ void main() {
 
       await controller.activate();
       await controller.togglePlayPause();
-      bridge.musicPrebufferCalls.clear();
+      bridge.musicRenderToCacheCalls.clear();
 
       // Native reports Replay takeover while Fresh B ('seg_b') is already in-flight.
       bridge.emitMusicEvent(
@@ -891,16 +846,11 @@ void main() {
           activeTrackSource: 'cached',
           activeContinuousRadio: true,
           playbackInstanceId: 2,
-          prebufferSegmentId: 'seg_b',
-          prebufferStage: MusicGenStage.renderingFlow,
-          prebufferStageCurrent: 2,
-          prebufferStageTotal: 8,
-          bufferedNext: false,
           eventSeq: 20,
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(bridge.musicPrebufferCalls, isEmpty);
+      expect(bridge.musicRenderToCacheCalls, isEmpty);
       expect(controller.prebuffering, isTrue);
     });
 
@@ -1300,7 +1250,6 @@ void main() {
           state: MusicPlaybackState.playing,
           segmentId: 'seg_a',
           presetId: 'lofi_piano',
-          bufferedNext: false,
           stagedReplayReady: true,
           stagedReplaySource: 'favorite',
           stagedReplayTrackId: 'fav_up',
@@ -1352,7 +1301,6 @@ void main() {
       // Method receipt completes BEFORE native emits first playing(instanceId=42).
       await controller.playCachedTrack('loc_r6_1', resumeRadioAfter: true);
       expect(bridge.musicRenderToCacheCalls.length, 1);
-      final firstPrebufId = bridge.musicRenderToCacheCalls.single.segmentId;
       bridge.musicStageLocalNextCalls.clear();
 
       // First native playing snapshot arrives with playbackInstanceId=42.
@@ -1364,7 +1312,6 @@ void main() {
           activeTrackSource: 'cached',
           activeContinuousRadio: true,
           playbackInstanceId: 42,
-          prebufferSegmentId: firstPrebufId,
           positionMs: 100,
           durationMs: 29440,
           eventSeq: 1,

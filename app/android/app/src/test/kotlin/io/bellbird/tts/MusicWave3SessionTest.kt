@@ -226,8 +226,8 @@ class MusicWave3SessionTest {
             isCurrent = { true },
             awaitIfPaused = {},
             consumeCrossfade = { false },
-            hasBufferedNext = { false },
-            takeCrossfadeCandidate = { null to null },
+            hasStagedNext = { false },
+            takeStagedReplay = { null },
             writeChunk = { _, _, len ->
                 if (didSeek.compareAndSet(false, true)) {
                     pendingSeek.set(pcm.size / 2)
@@ -267,7 +267,7 @@ class MusicWave3SessionTest {
             isCurrent = { true },
             awaitIfPaused = {},
             consumeCrossfade = { false },
-            takeBufferedNext = { null },
+            takeStagedReplay = { null },
             writeChunk = { _, _, len ->
                 writes.incrementAndGet()
                 if (soughtOnce.compareAndSet(false, true)) {
@@ -502,7 +502,7 @@ class MusicWave3SessionTest {
                 isCurrent = { isCurrent.get() },
                 awaitIfPaused = {},
                 consumeCrossfade = { false },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { _, _, len ->
                     val n = writeCount.incrementAndGet()
                     if (n == 1) {
@@ -542,29 +542,6 @@ class MusicWave3SessionTest {
             seg.cancel()
             worker.join(500L)
         }
-    }
-
-    @Test
-    fun p1_3_dualSlotCoordinator_snapshotPreservesReadyBufferedSegmentId() {
-        val lock = Any()
-        val coord = DualSlotPlaybackCoordinator(
-            stateLock = lock,
-            genGuard = MusicGenerationGuard(),
-            producerGen = AtomicLong(0L),
-            livenessTransitionSeq = AtomicLong(0L),
-            pauseSignal = PauseCrossfadeSignal(),
-            thermalGate = MusicPrebufferThermalGate(),
-            destroyed = AtomicBoolean(false),
-            nowMs = { 0L },
-        )
-        val snap = synchronized(lock) {
-            coord.activeSegmentId = "seg_live_a"
-            coord.activePrebufferSegmentId = ""
-            coord.bufferedNext = BufferedMusicSegment("seg_ready_b", "lofi_piano", 42L, makeStereoPcm(200))
-            coord.buildStateSnapshotLocked()
-        }
-        assertEquals(true, snap["bufferedNext"])
-        assertEquals("seg_ready_b", snap["prebufferSegmentId"])
     }
 
     @Test
@@ -711,7 +688,7 @@ class MusicWave3SessionTest {
                 isCurrent = { isCurrent.get() },
                 awaitIfPaused = {},
                 consumeCrossfade = { false },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { data, off, len ->
                     val totalNow: Int
                     synchronized(playedLock) {
@@ -786,7 +763,7 @@ class MusicWave3SessionTest {
                 isCurrent = { true },
                 awaitIfPaused = {},
                 consumeCrossfade = { false },
-                takeBufferedNext = { null },
+                takeStagedReplay = { null },
                 writeChunk = { data, off, len ->
                     val totalNow: Int
                     synchronized(playedLock) {

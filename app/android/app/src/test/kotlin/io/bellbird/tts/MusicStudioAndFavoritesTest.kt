@@ -5,7 +5,6 @@ import io.bellbird.tts.music.MusicFavoritesStore
 import io.bellbird.tts.music.MusicSessionCache
 import io.bellbird.tts.music.MusicStudioStore
 import io.bellbird.tts.music.StartSegmentOutcome
-import io.bellbird.tts.music.evaluatePreOpenThermalReject
 import io.bellbird.tts.music.evaluateStartSegmentAdmission
 import io.bellbird.tts.music.parseMetaFromRequest
 import java.util.concurrent.CountDownLatch
@@ -108,11 +107,6 @@ class MusicStudioAndFavoritesTest {
             StartSegmentOutcome.STARTED,
             evaluateStartSegmentAdmission(destroyed = false, reloading = false, isProbe = false, thermalAllowed = true),
         )
-        // P0: critical thermal blocks pre-open even when prebuffer was promoted to foreground.
-        assertEquals("THERMAL_CRITICAL", evaluatePreOpenThermalReject(false, true, false, "critical", "generating", 0, 0))
-        assertEquals("thermal_critical", evaluatePreOpenThermalReject(false, false, false, "critical", "playing", 0, 1000))
-        assertNull(evaluatePreOpenThermalReject(false, true, true, "severe", "generating", 0, 0))
-        assertNull(evaluatePreOpenThermalReject(true, true, false, "critical", "generating", 0, 0))
         // P2 #1: strict integer-only lyricRevision parsing.
         assertEquals(3, parseLyricRevisionValue(3))
         assertEquals(4, parseLyricRevisionValue(4L))

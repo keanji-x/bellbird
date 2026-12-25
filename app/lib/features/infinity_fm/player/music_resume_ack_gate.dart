@@ -3,8 +3,8 @@
 ///
 /// While an in-flight `musicResume()` call has not yet returned its native
 /// `eventSeq` floor, ordinary status events are queued (capped at
-/// [maxPendingEvents]) while bypass events (`remoteAction`,
-/// `prebufferCancelled`, `error`) are processed immediately.
+/// [maxPendingEvents]) while bypass events (`remoteAction`, `error`) are
+/// processed immediately.
 library;
 
 import 'music_radio_models.dart';
@@ -52,7 +52,6 @@ class MusicResumeAckGate {
   bool bufferIfInFlight(MusicPlaybackEvent event, {required bool fromReplay}) {
     final isBypassEvent =
         event.remoteAction != null ||
-        event.prebufferCancelled ||
         event.state == MusicPlaybackState.error;
     if (!fromReplay && _awaitingFuture && !isBypassEvent) {
       if (_pendingEvents.length >= maxPendingEvents) {

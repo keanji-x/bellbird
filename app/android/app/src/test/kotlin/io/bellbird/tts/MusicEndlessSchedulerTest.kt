@@ -10,7 +10,6 @@ import io.bellbird.tts.music.MusicSessionCache
 import io.bellbird.tts.music.MusicThermalPolicy
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.PauseCrossfadeSignal
-import io.bellbird.tts.music.PrebufferTaskState
 import io.bellbird.tts.music.StereoCrossfadeMixer
 import io.bellbird.tts.music.StereoWavWriter
 import io.bellbird.tts.music.StreamProducerHandle
@@ -24,7 +23,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -68,22 +66,6 @@ class MusicEndlessSchedulerTest {
                 pcm = ByteArray(bytes),
                 sourceKind = sourceKind,
                 preferredTransitionStyle = style,
-            )
-        }
-
-        fun makePrebufferHandle(segmentId: String = "fresh_next"): StreamProducerHandle {
-            val (pg, bg) = genGuard.nextPrebuffer()
-            val task = PrebufferTaskState(pg, bg, segmentId)
-            val seg = StreamingMusicSegment(segmentId, "lofi_piano", 99L, estimatedDurationMs = 29_440L)
-            return StreamProducerHandle(
-                segment = seg,
-                tokenSlot = NativeCancelTokenSlot({}, {}),
-                streamSlot = ActiveStreamSlot({}),
-                initialPlayGen = pg,
-                initialProducerGen = 0L,
-                initialPrebufferGen = bg,
-                prebufferTask = task,
-                isBackgroundInitial = true,
             )
         }
     }
@@ -184,7 +166,7 @@ class MusicEndlessSchedulerTest {
     }
 
     @Test
-    fun eofPrefersBufferedNextElsePopsStagedReplayWithoutCancellingInFlightFresh() {
+    fun eofPopsStagedReplayWhenReadyAndAllowsReplayUnderNormalAndCriticalThermal() {
         val h = Harness()
         val pg = synchronized(h.lock) { h.genGuard.nextPlayback() }
         val fgSeg = StreamingMusicSegment("fg_1", "lofi_piano", 1L, estimatedDurationMs = 29_440L)
@@ -194,15 +176,11 @@ class MusicEndlessSchedulerTest {
             streamSlot = ActiveStreamSlot({}),
             initialPlayGen = pg,
             initialProducerGen = h.producerGen.incrementAndGet(),
-            isBackgroundInitial = false,
         )
-        val inFlightFresh = h.makePrebufferHandle("fresh_2")
         val replaySeg = h.makeBuffered("replay_1", sourceKind = "favorite")
 
         synchronized(h.lock) {
             h.coord.activeForegroundHandle = fgHandle
-            h.coord.activePrebufferHandle = inFlightFresh
-            h.coord.prebufferInFlight = true
             h.coord.activePresetId = "lofi_piano"
             val r = h.coord.beginStageLocalNextLocked("lofi_piano")!!
             assertTrue(
@@ -215,7 +193,6 @@ class MusicEndlessSchedulerTest {
             )
         }
 
-        // Case 1: Fresh NOT ready -> EOF pops stagedReplayNext AND preserves activePrebufferHandle!
         val action1 = resolveStreamingLoopExit(
             lock = h.lock,
             destroyed = h.destroyed::get,
@@ -225,61 +202,15 @@ class MusicEndlessSchedulerTest {
             currentSeg = { h.coord.activeForegroundHandle?.segment },
             streamErrorCode = null,
             pauseSignal = h.pauseSignal,
-            takeBufferedNext = { h.coord.bufferedNext },
-            takeStreamingHandoff = { null },
             takeStagedReplay = { h.coord.popStagedReplayForEofGapFillLocked() },
-            tryEagerPromoteToBuffering = { h.coord.tryEagerPromoteToBufferingLocked() },
             onEmitIdle = {},
         )
         assertTrue(action1 is StreamingExitAction.HandOffToBuffered)
         assertEquals("replay_1", (action1 as StreamingExitAction.HandOffToBuffered).segment.segmentId)
         synchronized(h.lock) {
-            assertSame(inFlightFresh, h.coord.activePrebufferHandle)
-            assertFalse(inFlightFresh.isCancelled)
-            assertTrue(h.coord.prebufferInFlight)
             assertNull(h.coord.stagedReplayNext)
-        }
 
-        // Case 2: Fresh bufferedNext IS ready -> Fresh wins over staged replay and releases staged copy.
-        val freshBuf = h.makeBuffered("fresh_ready", sourceKind = "fresh")
-        synchronized(h.lock) {
-            val r = h.coord.beginStageLocalNextLocked("lofi_piano")!!
-            assertTrue(
-                h.coord.commitStagedReplayLocked(
-                    reservation = r,
-                    segment = h.makeBuffered("replay_unused"),
-                    source = "cached",
-                    transitionStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
-                ),
-            )
-            h.coord.bufferedNext = freshBuf
-            assertNull(h.coord.popStagedReplayForEofGapFillLocked())
-            assertNull(h.coord.stagedReplayNext)
-        }
-    }
-
-    @Test
-    fun rollingModeAllowsStagedReplayUnderNormalAndCriticalThermal() {
-        val h = Harness()
-        synchronized(h.lock) {
-            h.genGuard.nextPlayback()
-            h.coord.activePresetId = "lofi_piano"
-            h.coord.beginRollingOrResetLocked("roll_1")
-            // P1 #3: Decoupled async queue allows local WAV staging even in rolling mode.
-            val normalRes = h.coord.beginStageLocalNextLocked("lofi_piano")
-            assertNotNull(normalRes)
-            assertTrue(
-                h.coord.commitStagedReplayLocked(
-                    reservation = normalRes!!,
-                    segment = h.makeBuffered("normal_roll_stage"),
-                    source = "cached",
-                    transitionStyle = TrackTransitionStyle.ALBUM_BREATHING_GAP,
-                ),
-            )
-            assertTrue(h.coord.hasEligibleStagedReplayLocked())
-            assertEquals("normal_roll_stage", h.coord.popStagedReplayForEofGapFillLocked()?.segmentId)
-
-            // Critical thermal also continues to allow local replay rescue.
+            // Critical thermal continues to allow local replay rescue.
             h.coord.handleThermalStateChangedLocked(
                 osStatus = MusicThermalPolicy.STATUS_CRITICAL,
                 batteryTenthsC = 470,
@@ -382,14 +313,11 @@ class MusicEndlessSchedulerTest {
     }
 
     @Test
-    fun resolveTrackTransitionStyleHonorsHarmonicSoftBlendOnlyForNonManualNonRolling() {
+    fun resolveTrackTransitionStyleHonorsHarmonicSoftBlendOnlyForNonManual() {
         assertEquals(
             TrackTransitionStyle.HARMONIC_SOFT_BLEND,
             resolveTrackTransitionStyle(
                 manualSkip = false,
-                fromRollingSessionId = "",
-                toHasRollingReference = false,
-                toRollingSessionId = "",
                 preferredStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
             ),
         )
@@ -397,20 +325,14 @@ class MusicEndlessSchedulerTest {
             TrackTransitionStyle.MANUAL_SKIP_CROSSFADE,
             resolveTrackTransitionStyle(
                 manualSkip = true,
-                fromRollingSessionId = "",
-                toHasRollingReference = false,
-                toRollingSessionId = "",
                 preferredStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
             ),
         )
         assertEquals(
-            TrackTransitionStyle.ROLLING_SHORT_SPLICE,
+            TrackTransitionStyle.ALBUM_BREATHING_GAP,
             resolveTrackTransitionStyle(
                 manualSkip = false,
-                fromRollingSessionId = "roll_1",
-                toHasRollingReference = true,
-                toRollingSessionId = "roll_1",
-                preferredStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
+                preferredStyle = null,
             ),
         )
     }
@@ -439,7 +361,7 @@ class MusicEndlessSchedulerTest {
     }
 
     @Test
-    fun p1_4_seekInterruptRestoresLocalReplayOnlyToStagedSlotAndNeverPollutesBufferedNext() {
+    fun p1_4_seekInterruptRestoresLocalReplayOnlyToStagedSlot() {
         val h = Harness()
         synchronized(h.lock) {
             h.genGuard.nextPlayback()
@@ -459,29 +381,24 @@ class MusicEndlessSchedulerTest {
             assertNull(h.coord.stagedReplayNext)
             assertEquals("replay_r1", h.coord.pendingReplayHandoffSegmentId)
 
-            // No newer stage/stop occurred -> restores back to stagedReplayNext (NOT bufferedNext).
+            // No newer stage/stop occurred -> restores back to stagedReplayNext.
             assertTrue(h.coord.restoreStagedReplayLocked(popped))
-            assertNull(h.coord.bufferedNext)
             assertEquals("replay_r1", h.coord.stagedReplayNext?.segment?.segmentId)
 
             // If a newer stageGen invalidated popped segment -> safely discards!
             val popped2 = h.coord.popStagedReplayForEofGapFillLocked()!!
             h.coord.clearStagedReplayLocked()
             assertFalse(h.coord.restoreStagedReplayLocked(popped2))
-            assertNull(h.coord.bufferedNext)
             assertNull(h.coord.stagedReplayNext)
         }
     }
 
     @Test
-    fun p1_5_manualSkipUsesStagedReplayWithoutCancellingInFlightFreshPrebuffer() {
+    fun p1_5_manualSkipUsesStagedReplayAndSignalsActiveLoop() {
         val h = Harness()
-        val pg = synchronized(h.lock) { h.genGuard.nextPlayback() }
-        val inFlightFresh = h.makePrebufferHandle("fresh_inflight")
         synchronized(h.lock) {
+            h.genGuard.nextPlayback()
             h.coord.activePresetId = "lofi_piano"
-            h.coord.activePrebufferHandle = inFlightFresh
-            h.coord.prebufferInFlight = true
             h.coord.state = "playing"
             val r = h.coord.beginStageLocalNextLocked("lofi_piano")!!
             assertTrue(
@@ -498,8 +415,6 @@ class MusicEndlessSchedulerTest {
             )
             assertEquals(DualSlotPlaybackCoordinator.CrossfadePlan.SignaledLoop, plan)
             assertTrue(h.pauseSignal.isCrossfadeRequested)
-            assertSame(inFlightFresh, h.coord.activePrebufferHandle)
-            assertFalse(inFlightFresh.isCancelled)
         }
     }
 
@@ -560,72 +475,6 @@ class MusicEndlessSchedulerTest {
             "cid_45baefc279a2404c",
             canonicalTrackId(presetId = "lofi_piano", seed = 42L, lyricId = "晚风_01"),
         )
-    }
-
-    @Test
-    fun p2_2_readyStreamingPrebufferReleasesStagedReplayHeapCopy() {
-        val h = Harness()
-        val pg = synchronized(h.lock) { h.genGuard.nextPlayback() }
-        val bg = h.makePrebufferHandle("fresh_stream")
-        bg.npuReleased = true
-        bg.startGateOpened = true
-        bg.segment.append(ByteArray(4096))
-        synchronized(h.lock) {
-            h.coord.activePresetId = "lofi_piano"
-            h.coord.activePrebufferHandle = bg
-            val r = h.coord.beginStageLocalNextLocked("lofi_piano")!!
-            assertTrue(
-                h.coord.commitStagedReplayLocked(
-                    reservation = r,
-                    segment = h.makeBuffered("replay_drop"),
-                    source = "cached",
-                    transitionStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
-                ),
-            )
-            val decision = h.coord.evaluateGateEventLocked(
-                handle = bg,
-                openedNow = true,
-                onNpuReleasedNow = true,
-                eof = false,
-            )
-            assertEquals(DualSlotPlaybackCoordinator.GateDispatchKind.READY_IN_BG, decision.kind)
-            assertNull(h.coord.stagedReplayNext)
-            assertTrue(pg >= 0L)
-        }
-    }
-
-    @Test
-    fun r3_commitStagedReplayRejectedWhenStreamingPrebufferAlreadyReady() {
-        val h = Harness()
-        synchronized(h.lock) {
-            h.genGuard.nextPlayback()
-            h.coord.activePresetId = "lofi_piano"
-            val bg = h.makePrebufferHandle("fresh_ready")
-            bg.npuReleased = true
-            bg.startGateOpened = true
-            bg.segment.append(ByteArray(4096))
-            h.coord.activePrebufferHandle = bg
-            assertEquals(
-                DualSlotPlaybackCoordinator.GateDispatchKind.READY_IN_BG,
-                h.coord.evaluateGateEventLocked(
-                    handle = bg,
-                    openedNow = true,
-                    onNpuReleasedNow = true,
-                    eof = false,
-                ).kind,
-            )
-
-            val r = h.coord.beginStageLocalNextLocked("lofi_piano")!!
-            assertFalse(
-                h.coord.commitStagedReplayLocked(
-                    reservation = r,
-                    segment = h.makeBuffered("late_replay"),
-                    source = "cached",
-                    transitionStyle = TrackTransitionStyle.HARMONIC_SOFT_BLEND,
-                ),
-            )
-            assertNull(h.coord.stagedReplayNext)
-        }
     }
 
     @Test

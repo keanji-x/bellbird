@@ -3,7 +3,6 @@ package io.bellbird.tts
 import io.bellbird.tts.music.StartGateCoordinator
 import io.bellbird.tts.music.StreamingStartGate
 import io.bellbird.tts.music.isLmActiveProgress
-import io.bellbird.tts.music.parseContinueRolling
 import io.bellbird.tts.music.parseMusicCapabilitiesJson
 import io.bellbird.tts.music.resolveAlignedRequestDuration
 import io.bellbird.tts.music.shouldDispatchSnapshot
@@ -301,52 +300,6 @@ class StreamingStartGateTest {
         assertFalse(gate.onReadResult(10_650L, 16_400L, 11_840L, eof = false))
         assertFalse(gate.onReadResult(16_400L, 22_150L, 15_680L, eof = false))
         assertTrue(gate.onReadResult(22_150L, 27_900L, 19_520L, eof = false))
-    }
-
-    @Test
-    fun shouldDispatchSnapshotChecksPrebufferGenerationWhenProvided() {
-        assertTrue(
-            shouldDispatchSnapshot(
-                capturedPlaybackGen = 3L,
-                currentPlaybackGen = 3L,
-                destroyed = false,
-                onlyIfGenerating = false,
-                currentState = "idle",
-                capturedPrebufferGen = 7L,
-                currentPrebufferGen = 7L,
-            ),
-        )
-        assertFalse(
-            shouldDispatchSnapshot(
-                capturedPlaybackGen = 3L,
-                currentPlaybackGen = 3L,
-                destroyed = false,
-                onlyIfGenerating = false,
-                currentState = "idle",
-                capturedPrebufferGen = 7L,
-                currentPrebufferGen = 8L,
-            ),
-        )
-        assertTrue(
-            shouldDispatchSnapshot(
-                capturedPlaybackGen = 3L,
-                currentPlaybackGen = 3L,
-                destroyed = false,
-                onlyIfGenerating = false,
-                currentState = "playing",
-                capturedPrebufferGen = null,
-                currentPrebufferGen = 8L,
-            ),
-        )
-    }
-
-    @Test
-    fun parseContinueRollingParsesBooleanAndStringAndDefaultsFalse() {
-        assertTrue(parseContinueRolling("""{"duration_secs":30,"continue_rolling":true}"""))
-        assertTrue(parseContinueRolling("""{"duration_secs":30,"continue_rolling":"true"}"""))
-        assertFalse(parseContinueRolling("""{"duration_secs":30,"continue_rolling":false}"""))
-        assertFalse(parseContinueRolling("""{"duration_secs":30}"""))
-        assertFalse(parseContinueRolling("""invalid json"""))
     }
 
     @Test

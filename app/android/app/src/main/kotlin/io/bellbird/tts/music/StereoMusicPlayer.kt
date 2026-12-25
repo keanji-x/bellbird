@@ -24,7 +24,11 @@ internal enum class StartSegmentOutcome {
     FAILED,
 }
 
-/** 48 kHz Stereo `AudioTrack` player with serialized generation, prebuffering, 2 s equal-power crossfade, and 30 s ring buffer. */
+/**
+ * 48 kHz Stereo `AudioTrack` player with pure foreground streaming, independent
+ * `BackgroundCacheProducer` async disk queue, `stagedReplayNext` zero-gap EOF
+ * handoff, and 30 s ring buffer for clip favorites.
+ */
 internal class StereoMusicPlayer(
     internal val appContext: Context,
     private val emitEvent: (Map<String, Any?>) -> Unit,
@@ -42,14 +46,12 @@ internal class StereoMusicPlayer(
     internal val cacheExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicCache").apply { isDaemon = true } }
     internal val genExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicGen").apply { isDaemon = true } }
     internal val warmupExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicWarmup").apply { isDaemon = true } }
-    internal val prebufferExecutor = Executors.newFixedThreadPool(2) { Thread(it, "BellbirdMusicPrebuf").apply { isDaemon = true } }
     internal val playExecutor = Executors.newSingleThreadExecutor { Thread(it, "BellbirdMusicPlay").apply { isDaemon = true } }
     internal val pollExecutor = Executors.newSingleThreadScheduledExecutor { Thread(it, "BellbirdMusicPoll").apply { isDaemon = true } }
 
     internal val genGuard = MusicGenerationGuard()
     internal val producerGen = AtomicLong(0L)
     internal val livenessTransitionSeq = AtomicLong(0L)
-    internal val prebufferNpuHandoff = PrebufferNpuHandoff()
     internal val pauseSignal = PauseCrossfadeSignal()
     internal val thermalGate = MusicPrebufferThermalGate()
     internal val activePlayLoop = AtomicBoolean(false)
@@ -68,7 +70,7 @@ internal class StereoMusicPlayer(
         thermalGate = thermalGate,
         destroyed = destroyed,
         nowMs = SystemClock::elapsedRealtime,
-        backgroundJobActive = { backgroundCacheProducer.isActive() },
+        backgroundJobActive = { backgroundCacheProducer.isActiveOrCommitting() },
     )
     internal val warmupCoord = MusicWarmupCoordinator(stateLock)
     internal val inFlightHandles = HashSet<StreamProducerHandle>()
@@ -81,20 +83,18 @@ internal class StereoMusicPlayer(
         stateLock = stateLock,
         sessionCache = sessionCache,
         warmupCoord = warmupCoord,
-        prebufferNpuHandoff = prebufferNpuHandoff,
         streamDrainTracker = streamDrainTracker,
         admitLocked = {
             when {
                 destroyed.get() -> "DESTROYED"
                 reloadDrainGate.isDraining() -> "ENGINE_RELOADING"
                 !thermalGate.canStartPrebuffer() -> "THERMAL_CRITICAL"
-                slotCoord.transitionInProgress ||
-                    slotCoord.launchingBufferedNext ||
-                    slotCoord.pendingStreamingHandoff != null -> "ROLLING_ACTIVE"
+                slotCoord.transitionInProgress || slotCoord.launchingBufferedNext -> "TRANSITION_ACTIVE"
                 foregroundHoldsNpuLocked() -> "NPU_BUSY"
                 else -> null
             }
         },
+        thermalAllowed = { thermalGate.canStartPrebuffer() },
         onEvent = emitEvent,
     )
     internal var lastOsThermalStatus: Int = MusicThermalPolicy.STATUS_NONE
@@ -130,36 +130,20 @@ internal class StereoMusicPlayer(
         for (h in inFlightHandles) {
             h.cancel()
         }
+        backgroundCacheProducer.wakeNpuWaiters()
     }
-
-    internal fun consumeForegroundEofGapMs(): Long =
-        synchronized(stateLock) { slotCoord.consumeForegroundEofGapMsLocked() }
 
     internal fun pushState(
         remoteAction: String? = null,
         remoteHandled: Boolean = false,
-        prebufferCancelled: Boolean = false,
-        prebufferSegmentId: String = "",
-        prebufferCancelReason: String? = null,
         expectedPlaybackGen: Long? = null,
-        expectedPrebufferGen: Long? = null,
         forceServiceSync: Boolean = false,
         onlyIfGenerating: Boolean = false,
     ): Long? {
-        // R2 P1-1 / R3 P2-2 / R3 P1-2: Verify playback/prebuffer generations, build snapshots,
-        // allocate state-only monotonic eventSeq, and enqueue mainHandler.post strictly inside
-        // stateLock so state snapshots never overtake each other in the main Looper.
-        // One-shot commands (remoteAction, prebufferCancelled) carry no state eventSeq and are
-        // never dropped by late-arriving regular state snapshots.
-        val isOneShot = remoteAction != null || prebufferCancelled
+        val isOneShot = remoteAction != null
         return synchronized(stateLock) {
             if (destroyed.get()) return@synchronized null
             if (expectedPlaybackGen != null && !genGuard.isPlaybackCurrent(expectedPlaybackGen)) {
-                return@synchronized null
-            }
-            if (expectedPrebufferGen != null &&
-                (expectedPlaybackGen == null || !genGuard.isPrebufferCurrent(expectedPlaybackGen, expectedPrebufferGen))
-            ) {
                 return@synchronized null
             }
             if (onlyIfGenerating && slotCoord.state != "generating") {
@@ -176,13 +160,6 @@ internal class StereoMusicPlayer(
                 snapshot["remoteHandled"] = remoteHandled
                 snapshot["remoteActionSeq"] = remoteActionSeq.incrementAndGet()
             }
-            if (prebufferCancelled) {
-                snapshot["prebufferCancelled"] = true
-                snapshot["prebufferSegmentId"] = prebufferSegmentId
-                if (prebufferCancelReason != null) {
-                    snapshot["reason"] = prebufferCancelReason
-                }
-            }
             val mediaSnap = slotCoord.buildServiceSnapshotLocked()
             val now = System.currentTimeMillis()
             val shouldSyncService = !slotCoord.explicitlyStopped && (
@@ -197,7 +174,6 @@ internal class StereoMusicPlayer(
                 lastServiceSegment = slotCoord.activeSegmentId
                 postStateSnapshot(
                     capturedPlaybackGen = currentGen,
-                    capturedPrebufferGen = expectedPrebufferGen,
                     onlyIfGenerating = onlyIfGenerating,
                     stateSeq = stateSeq,
                     readLastDispatched = { lastServiceDispatchedStateSeq },
@@ -207,7 +183,6 @@ internal class StereoMusicPlayer(
             }
             postStateSnapshot(
                 capturedPlaybackGen = currentGen,
-                capturedPrebufferGen = expectedPrebufferGen,
                 onlyIfGenerating = onlyIfGenerating,
                 stateSeq = stateSeq,
                 readLastDispatched = { lastDispatchedStateSeq },
@@ -220,7 +195,6 @@ internal class StereoMusicPlayer(
 
     private fun postStateSnapshot(
         capturedPlaybackGen: Long,
-        capturedPrebufferGen: Long?,
         onlyIfGenerating: Boolean,
         stateSeq: Long?,
         readLastDispatched: () -> Long,
@@ -235,8 +209,6 @@ internal class StereoMusicPlayer(
                     destroyed = destroyed.get(),
                     onlyIfGenerating = onlyIfGenerating,
                     currentState = slotCoord.state,
-                    capturedPrebufferGen = capturedPrebufferGen,
-                    currentPrebufferGen = genGuard.currentPrebuffer(),
                     eventSeq = stateSeq,
                     lastDispatchedSeq = readLastDispatched(),
                 )
@@ -270,25 +242,8 @@ internal class StereoMusicPlayer(
                 true to "OK"
             }
         }
-        is DualSlotPlaybackCoordinator.CrossfadePlan.LaunchStreaming -> {
-            val item = ActivePlayItem.Streaming(plan.handle)
-            if (!submitSafe(playExecutor) { launchTrackLoop(item, plan.playGen) }) {
-                synchronized(stateLock) {
-                    slotCoord.launchingBufferedNext = false
-                    if (slotCoord.activeForegroundHandle === plan.handle) {
-                        slotCoord.activeForegroundHandle = null
-                    }
-                }
-                plan.handle.cancel()
-                false to "DESTROYED"
-            } else {
-                true to "OK"
-            }
-        }
     }
 
-    // R4 P1-1 / R2 P2-1: Single unified resume path selecting and reserving any LAUNCH_BUFFERED
-    // candidate atomically inside the same stateLock critical section.
     private fun resumeUnified(remoteAction: String?, emitEvent: Boolean): Long? {
         if (destroyed.get()) return null
         val resolution = synchronized(stateLock) {
@@ -306,7 +261,7 @@ internal class StereoMusicPlayer(
             val (ok, _) = executeCrossfadePlan(planToRun)
             if (!ok) {
                 synchronized(stateLock) {
-                    if (!destroyed.get() && (slotCoord.prebufferInFlight || backgroundCacheProducer.isActive())) {
+                    if (!destroyed.get() && backgroundCacheProducer.isActive()) {
                         changedToWait = true
                         remoteHandled = true
                     } else {
@@ -353,8 +308,6 @@ internal class StereoMusicPlayer(
 
     override fun onRemoteSkipNext() {
         if (destroyed.get()) return
-        // P1-7: Always delegate remote skip_next to Flutter so rolling_session_id rotation
-        // and stale prebuffer invalidation stay under a single authority.
         MusicServiceSnapshotPolicy.delegateRemoteSkipNext { action, handled, sync ->
             pushState(remoteAction = action, remoteHandled = handled, forceServiceSync = sync)
         }
@@ -372,11 +325,7 @@ internal class StereoMusicPlayer(
 
     internal fun foregroundHoldsNpuLocked(): Boolean {
         val fg = slotCoord.activeForegroundHandle
-        if (fg != null && !fg.npuReleased && !fg.segment.isEof() && !fg.segment.isError() && !fg.segment.isCancelled()) {
-            return true
-        }
-        val pb = slotCoord.activePrebufferHandle
-        return pb != null && !pb.npuReleased && !pb.segment.isEof() && !pb.segment.isError() && !pb.segment.isCancelled()
+        return fg != null && !fg.npuReleased && !fg.segment.isEof() && !fg.segment.isError() && !fg.segment.isCancelled()
     }
 
     fun renderToCache(
@@ -399,15 +348,6 @@ internal class StereoMusicPlayer(
         lyricId: String? = null,
         lyricRevision: Int? = null,
     ): StartSegmentOutcome = runStartSegment(requestJson, segmentId, presetId, seed, lyricId, lyricRevision)
-
-    fun prebufferNext(
-        requestJson: String,
-        segmentId: String,
-        presetId: String,
-        seed: Long,
-        lyricId: String? = null,
-        lyricRevision: Int? = null,
-    ) = runPrebufferNext(requestJson, segmentId, presetId, seed, lyricId, lyricRevision)
 
     fun crossfadeToNext(automatic: Boolean = false): Pair<Boolean, String> {
         val plan = synchronized(stateLock) {
@@ -441,29 +381,22 @@ internal class StereoMusicPlayer(
             slotCoord.explicitlyStopped = true
             pauseSignal.reset()
             thermalGate.wakeAll()
-            prebufferNpuHandoff.wakeAll()
             warmupCoord.cancelActive()
             cancelAllHandlesLocked()
-            slotCoord.clearPrebufferLocked()
             slotCoord.clearStagedReplayLocked()
             slotCoord.bufferingPaused = false
-            slotCoord.promotedBuffering = false
             slotCoord.launchingBufferedNext = false
             slotCoord.npuReleased = false
             slotCoord.renderComplete = false
             slotCoord.transitionInProgress = false
             slotCoord.lastHandoffCompletedAtMs = 0L
-            slotCoord.lastForegroundEofMs = 0L
             rolling.clear()
-            // Keep seek buffer cursor clean only when explicitly stopping foreground.
             pendingSeekOffset.set(-1)
-            // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }
             slotCoord.state = "idle"
             slotCoord.amplitude = 0.0
             slotCoord.positionMs = 0L
             slotCoord.durationMs = 0L
-            slotCoord.resetRollingStateLocked()
         }
         cursorPair?.let { persistCursorAsync(it.first, it.second) }
         backgroundCacheProducer.cancel(reason = "stopped")
@@ -534,7 +467,6 @@ internal class StereoMusicPlayer(
     fun promoteCachedToFavorite(id: String): MusicFavoriteMeta? =
         sessionCache.promoteToFavorite(id, favorites)
 
-
     fun stageLocalNext(
         id: String,
         source: String,
@@ -545,21 +477,17 @@ internal class StereoMusicPlayer(
     fun recordTrackFeedback(id: String, source: String, event: String): Boolean =
         runRecordTrackFeedback(id, source, event)
 
-    /** Acquires a ref-counted hot-reload drain/reload barrier (pair with [endReloadDrain] in `finally`). */
+    /** Acquires a ref-counted hot-reload drain barrier (pair with [endReloadDrain] in `finally`). */
     fun beginReloadDrain() {
         synchronized(stateLock) { reloadDrainGate.begin() }
     }
 
-    /** Releases a hot-reload drain/reload barrier acquired via [beginReloadDrain]. */
+    /** Releases a hot-reload drain barrier acquired via [beginReloadDrain]. */
     fun endReloadDrain() {
         synchronized(stateLock) { reloadDrainGate.end() }
     }
 
-    /**
-     * Stops playback and waits up to [timeoutMs] for all in-flight warmup tickets and
-     * foreground/prebuffer native streams to finish tearing down native handles before
-     * returning (never holds `stateLock` across waits; preserves interrupt flag).
-     */
+    /** Stops playback and waits up to [timeoutMs] for all active native streams to finish tearing down. */
     fun stopAndAwaitStreamsIdle(emitIdle: Boolean = true, timeoutMs: Long = 2_000L): Boolean {
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0L))
         synchronized(stateLock) {
@@ -569,8 +497,6 @@ internal class StereoMusicPlayer(
         try {
             stop(emitIdle = false)
             if (emitIdle) {
-                // Emit explicit remoteAction="stop" so Flutter sets _explicitlyStopped=true and
-                // _continuousRadioActive=false instead of treating plain "idle" as natural EOF.
                 pushState(remoteAction = "stop", remoteHandled = true, forceServiceSync = true)
             }
             val warmupWaitMs = TimeUnit.NANOSECONDS.toMillis((deadlineNs - System.nanoTime()).coerceAtLeast(0L))
@@ -603,7 +529,7 @@ internal class StereoMusicPlayer(
     fun deleteFavorite(id: String): Boolean = favorites.deleteFavorite(id)
 
     /** Reserve a fresh playback generation synchronously before reading a favorite/cached WAV off disk. */
-    fun reservePlaybackGeneration(preserveRolling: Boolean = false): Long = synchronized(stateLock) {
+    fun reservePlaybackGeneration(): Long = synchronized(stateLock) {
         if (destroyed.get() || reloadDrainGate.isDraining()) return@synchronized -1L
         val myPlayGen = withLivenessTransition(livenessTransitionSeq) {
             val g = genGuard.nextPlayback()
@@ -611,26 +537,16 @@ internal class StereoMusicPlayer(
             markAllHandlesCancelledLocked()
             g
         }
-        val keepRolling = preserveRolling && slotCoord.rollingSessionId.trim().isNotEmpty()
-        val prevRollingDurMs = if (keepRolling) {
-            slotCoord.pendingRollingFromDurationMs.takeIf { it > 0L }
-                ?: slotCoord.durationMs.takeIf { it > 0L }
-                ?: slotCoord.positionMs
-        } else 0L
         slotCoord.explicitlyStopped = false
         pauseSignal.reset()
-        prebufferNpuHandoff.wakeAll()
         warmupCoord.cancelActive()
         cancelAllHandlesLocked()
-        slotCoord.clearPrebufferLocked()
         slotCoord.clearStagedReplayLocked()
         slotCoord.bufferingPaused = false
-        slotCoord.promotedBuffering = false
         slotCoord.npuReleased = false
         slotCoord.renderComplete = false
         slotCoord.transitionInProgress = false
         slotCoord.lastHandoffCompletedAtMs = 0L
-        slotCoord.lastForegroundEofMs = 0L
         rolling.clear()
         pendingSeekOffset.set(-1)
         slotCoord.seekableMs = 0L
@@ -641,11 +557,6 @@ internal class StereoMusicPlayer(
         slotCoord.amplitude = 0.0
         slotCoord.positionMs = 0L
         slotCoord.durationMs = 0L
-        if (keepRolling) {
-            slotCoord.pendingRollingFromDurationMs = prevRollingDurMs
-        } else {
-            slotCoord.resetRollingStateLocked()
-        }
         myPlayGen
     }
 
@@ -680,32 +591,11 @@ internal class StereoMusicPlayer(
             if (destroyed.get() || !genGuard.isPlaybackCurrent(reservedGen)) {
                 false
             } else {
-                val activeSid = slotCoord.rollingSessionId.trim()
-                val curPreset = slotCoord.activePresetId.trim()
-                val samePreset = curPreset.isEmpty() || presetId.isBlank() || curPreset == presetId.trim()
-                val keepRolling = continuousRadio && activeSid.isNotEmpty() && samePreset
-                val fromMs = slotCoord.pendingRollingFromDurationMs
-                slotCoord.pendingRollingFromDurationMs = 0L
-                backgroundCacheProducer.clearLastCommittedRollingSession()
-                val pendingRolling = if (keepRolling) {
-                    RollingHandoffCommit(
-                        fromRollingSessionId = activeSid,
-                        toRollingSessionId = activeSid,
-                        toHasRollingReference = true,
-                        fromDurationMs = fromMs,
-                        overlapMs = 0L,
-                    )
-                } else {
-                    slotCoord.resetRollingStateLocked()
-                    null
-                }
                 val seg = BufferedMusicSegment(
                     segmentId = segmentId,
                     presetId = presetId,
                     seed = seed,
                     pcm = alignedPcm,
-                    rollingSessionId = if (keepRolling) activeSid else "",
-                    hasRollingReference = keepRolling,
                     sourceKind = sourceKind,
                     continuousRadio = continuousRadio,
                 )
@@ -720,7 +610,6 @@ internal class StereoMusicPlayer(
                             seg,
                             alignedOffset,
                             isPrebuffered = false,
-                            pendingRolling = pendingRolling,
                         ),
                         reservedGen,
                     )
@@ -761,40 +650,29 @@ internal class StereoMusicPlayer(
             slotCoord.explicitlyStopped = true
             pauseSignal.reset()
             thermalGate.wakeAll()
-            prebufferNpuHandoff.wakeAll()
             warmupCoord.cancelActive()
             warmupCoord.clearWarmed()
             cancelAllHandlesLocked()
-            slotCoord.clearPrebufferLocked()
             slotCoord.clearStagedReplayLocked()
             slotCoord.bufferingPaused = false
-            slotCoord.promotedBuffering = false
             rolling.clear()
-            // Never call track.release() concurrently; owning playLoop releases it in finally.
             runCatching { currentTrack?.pause() }
             slotCoord.npuReleased = false
             slotCoord.renderComplete = false
             slotCoord.transitionInProgress = false
             slotCoord.lastHandoffCompletedAtMs = 0L
-            slotCoord.lastForegroundEofMs = 0L
             slotCoord.state = "idle"
             slotCoord.amplitude = 0.0
             slotCoord.positionMs = 0L
             slotCoord.durationMs = 0L
-            slotCoord.resetRollingStateLocked()
             pollExecutor.shutdownNow()
             val drainedGen = genExecutor.shutdownNow()
             val drainedWarmup = warmupExecutor.shutdownNow()
-            val drainedPrebuffer = prebufferExecutor.shutdownNow()
             playExecutor.shutdownNow()
             cacheExecutor.shutdown()
             warmupCoord.finishDrainedRunnables(drainedWarmup)
-            warmupCoord.finishDrainedRunnables(drainedPrebuffer)
             cleanupDrainedStreamRunnables(drainedGen)
-            cleanupDrainedStreamRunnables(drainedPrebuffer)
         }
-        // Each producer handle owns and frees its own native stream & cancel token in finally
-        // once cancel() unwinds read_pcm_into (zero UAF / double-free).
         backgroundCacheProducer.destroy()
         MusicMediaHost.unregister(this)
         unregisterThermalMonitor()

@@ -174,25 +174,10 @@ void main() {
         presetId: 'lofi_piano',
         rollingContinuation: true,
       );
-      final seg1Json =
-          jsonDecode(
-                rollingTune.toRequestJson(
-                  seed: 1,
-                  rollingSessionId: 'roll_7',
-                  continueRolling: false,
-                ),
-              )
-              as Map<String, dynamic>;
-      expect(seg1Json['continue_rolling'], isFalse);
-      expect(seg1Json['rolling_session_id'], 'roll_7');
-
-      final seg2Json =
-          jsonDecode(
-                rollingTune.toRequestJson(seed: 2, rollingSessionId: 'roll_7'),
-              )
-              as Map<String, dynamic>;
-      expect(seg2Json['continue_rolling'], isTrue);
-      expect(seg2Json['rolling_session_id'], 'roll_7');
+      final reqJson =
+          jsonDecode(rollingTune.toRequestJson(seed: 1)) as Map<String, dynamic>;
+      expect(reqJson['continue_rolling'], isFalse);
+      expect(reqJson.containsKey('rolling_session_id'), isFalse);
     });
 
     test('MusicPlaybackEvent parses M2 snake_case stages and clamps invalid values', () {
@@ -220,7 +205,6 @@ void main() {
       expect(ev.stage.uiStepIndex, 1);
       expect(ev.positionMs, 0);
       expect(ev.durationMs, 30000);
-      expect(ev.bufferedNext, isTrue);
       expect(ev.amplitude, 1.0);
       expect(ev.segmentId, 'seg_7');
       expect(ev.seed, 777);
@@ -375,7 +359,7 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // Stopped session clears segmentId and ignores late same-segment generating/playing/npuReleased snapshots.
       await ctrl.stop();
@@ -400,7 +384,7 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
     });
@@ -435,7 +419,7 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // 2. Delete active favorite (goes through _stopInternal).
       await ctrl.togglePlayPause();
@@ -457,7 +441,7 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.state, MusicPlaybackState.idle);
       expect(ctrl.npuReleased, isFalse);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
     });
 
     test('R2 P2-4: clears npuReleased on favorite switch, error, stop, and applyTune', () async {
@@ -645,7 +629,7 @@ void main() {
       expect(ctrl.playingFavoriteId, 'fav_active');
       expect(ctrl.state, MusicPlaybackState.playing);
       expect(ctrl.positionMs, 0);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
       expect(fake.musicStartCalls.length, 1);
 
       // Switch to a brand new radio segment; stale events from fav_active/oldSeg are dropped.
@@ -662,7 +646,7 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.segmentId, newSeg);
       expect(ctrl.state, MusicPlaybackState.generating);
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
     });
 
     test('R3-B: preserves favorite identity across loading-time empty-ID and matching idle snapshots before resuming past 30%', () async {
@@ -702,7 +686,7 @@ void main() {
       );
       await pumpEventQueue();
       expect(ctrl.playingFavoriteId, 'fav_1');
-      expect(fake.musicPrebufferCalls, isEmpty);
+      expect(fake.musicRenderToCacheCalls, isEmpty);
 
       // Natural completion idle AFTER fav_1 has started playing clears identity.
       fake.emitMusicEvent(
@@ -847,8 +831,6 @@ void main() {
           positionMs: 12000,
           durationMs: 30000,
           segmentId: seg1,
-          bufferedNext: true,
-          bufferedMs: 30000,
         ),
       );
       await pumpEventQueue();
@@ -914,8 +896,6 @@ void main() {
       );
       await ctrl.togglePlayPause();
       final seg1 = fake.musicStartCalls.first.segmentId;
-      final req1 = jsonDecode(fake.musicStartCalls.first.requestJson) as Map<String, dynamic>;
-      final sid1 = req1['rolling_session_id'] as String?;
 
       // Buffered rolling segment is already present.
       fake.emitMusicEvent(
@@ -924,8 +904,6 @@ void main() {
           positionMs: 18000,
           durationMs: 30000,
           segmentId: seg1,
-          bufferedNext: true,
-          bufferedMs: 30000,
         ),
       );
       await pumpEventQueue();
@@ -941,12 +919,11 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      // Must NOT crossfade stale rolling buffer; must start a fresh segment with rotated session ID.
       expect(fake.musicCrossfadeCount, 0);
       expect(fake.musicStartCalls.length, 2);
       final req2 = jsonDecode(fake.musicStartCalls.last.requestJson) as Map<String, dynamic>;
-      expect(req2['rolling_session_id'], isNot(sid1));
       expect(req2['continue_rolling'], isFalse);
+      expect(req2.containsKey('rolling_session_id'), isFalse);
     });
 
     test('R3 P1-3: remote pause during active playing with background prebuffer keeps bufferingPaused false and resumes current track', () async {
@@ -1077,8 +1054,6 @@ void main() {
         MusicPlaybackEvent(
           state: MusicPlaybackState.paused,
           segmentId: seg1,
-          bufferedNext: true,
-          bufferedMs: 30000,
           bufferingPaused: true,
           eventSeq: 21,
         ),
@@ -1093,7 +1068,6 @@ void main() {
         MusicPlaybackEvent(
           state: MusicPlaybackState.generating,
           segmentId: seg1,
-          bufferedNext: false,
           bufferingPaused: false,
           eventSeq: 22,
         ),
@@ -1336,6 +1310,7 @@ void main() {
         expect(appliedReq.containsKey('loop_depth'), isFalse);
         expect(appliedReq.containsKey('dit_steps'), isFalse);
         expect(appliedReq.containsKey('dit_cache'), isFalse);
+        expect(appliedReq['continue_rolling'], isFalse);
         expect(appliedReq.containsKey('rolling_session_id'), isFalse);
 
         // Thermal backoff hint still renders gently in existing status band.

@@ -11,7 +11,6 @@ import '../fake_voice_platform_bridge.dart';
 
 class _ClosureBridge extends FakeVoicePlatformBridge {
   final startCalls = <({String requestJson, String segmentId, int seed, String? lyricId})>[];
-  final prebufferCalls = <({String segmentId, String? lyricId})>[];
   final failingCachedIds = <String>{};
   final saveStudioGates = <Completer<bool>>[];
   Completer<({bool ok, bool reloading, bool thermalBlocked})>? nextStartGate;
@@ -25,12 +24,6 @@ class _ClosureBridge extends FakeVoicePlatformBridge {
       if (!ok) return false;
     }
     return super.musicSaveStudioJson(json);
-  }
-
-  @override
-  Future<bool> musicPrebufferNext({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId, int? lyricRevision}) async {
-    prebufferCalls.add((segmentId: segmentId, lyricId: lyricId));
-    return super.musicPrebufferNext(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId, lyricRevision: lyricRevision);
   }
 
   @override

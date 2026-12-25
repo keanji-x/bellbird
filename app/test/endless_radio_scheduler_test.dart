@@ -354,17 +354,6 @@ void main() {
       );
       expect(forced.source, RadioSlotSource.fresh);
 
-      final rolling = scheduler.scheduleNext(
-        ctx: const RadioSchedulerContext(
-          presetId: 'lofi_piano',
-          wantVocal: false,
-          thermalLevel: 'normal',
-          rollingContinuation: true,
-        ),
-        catalog: tracks,
-      );
-      expect(rolling.source, RadioSlotSource.fresh);
-
       // Vocal tracks always use album breathing gap (no overlapping vocals).
       final vocalTrack = _track(id: 'v1', seed: 10, isVocal: true);
       expect(

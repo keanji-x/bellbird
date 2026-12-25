@@ -531,9 +531,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   final List<({String? jobId, int minSessionEpoch})>
   musicCancelBackgroundJobCalls = [];
   bool musicRenderToCacheResult = true;
-  final List<({String requestJson, String segmentId, String presetId, int seed})>
-  musicPrebufferCalls = [];
-  final List<String?> musicPrebufferLyricIds = [];
   final List<String> musicDeletedFavoriteIds = [];
   final List<String> musicPlayedFavoriteIds = [];
   final List<({String id, String? presetId, bool continuousRadio})>
@@ -554,7 +551,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   int musicSaveFavoriteCount = 0;
   ({bool ok, bool reloading, bool thermalBlocked}) musicStartResult =
       (ok: true, reloading: false, thermalBlocked: false);
-  bool musicPrebufferResult = true;
   ({bool ok, String code}) musicCrossfadeResult = (ok: true, code: 'OK');
   Completer<({bool ok, String code})>? musicCrossfadeGate;
   ({bool ok, String code}) musicPlayFavoriteResult = (ok: true, code: 'OK');
@@ -562,7 +558,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
   String musicSaveFavoriteCode = 'OK';
   Completer<void>? musicSaveFavoriteGate;
   Completer<({bool ok, bool reloading, bool thermalBlocked})>? musicStartGate;
-  Completer<bool>? musicPrebufferGate;
   Completer<({bool ok, String code})>? musicPlayFavoriteGate;
   Completer<int?>? musicResumeGate;
   MusicPlaybackEvent? musicState;
@@ -621,27 +616,6 @@ class FakeVoicePlatformBridge implements VoicePlatformBridge {
     final gate = musicStartGate;
     if (gate != null) return gate.future;
     return musicStartResult;
-  }
-
-  @override
-  Future<bool> musicPrebufferNext({
-    required String requestJson,
-    required String segmentId,
-    required String presetId,
-    required int seed,
-    String? lyricId,
-    int? lyricRevision,
-  }) async {
-    musicPrebufferCalls.add((
-      requestJson: requestJson,
-      segmentId: segmentId,
-      presetId: presetId,
-      seed: seed,
-    ));
-    musicPrebufferLyricIds.add(lyricId);
-    final gate = musicPrebufferGate;
-    if (gate != null) return gate.future;
-    return musicPrebufferResult;
   }
 
   @override

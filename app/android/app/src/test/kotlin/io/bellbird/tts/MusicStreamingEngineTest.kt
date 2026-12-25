@@ -1,25 +1,36 @@
 package io.bellbird.tts
 
 import io.bellbird.tts.engine.PlaybackAdmission
+import io.bellbird.tts.music.ActiveStreamSlot
+import io.bellbird.tts.music.BackgroundCacheJobState
+import io.bellbird.tts.music.BackgroundJobEvent
+import io.bellbird.tts.music.BackgroundNpuHandoff
+import io.bellbird.tts.music.BackgroundPreOpenDecision
 import io.bellbird.tts.music.BufferedMusicSegment
+import io.bellbird.tts.music.DualSlotPlaybackCoordinator
+import io.bellbird.tts.music.InFlightStreamTracker
 import io.bellbird.tts.music.MusicGenerationGuard
+import io.bellbird.tts.music.MusicPrebufferThermalGate
 import io.bellbird.tts.music.MusicReadResult
 import io.bellbird.tts.music.MusicResumeAction
 import io.bellbird.tts.music.MusicStreamLoopResult
 import io.bellbird.tts.music.NativeCancelTokenSlot
 import io.bellbird.tts.music.NpuReleaseSignal
 import io.bellbird.tts.music.PauseCrossfadeSignal
-import io.bellbird.tts.music.PrebufferNpuHandoff
+import io.bellbird.tts.music.ReloadDrainGate
 import io.bellbird.tts.music.StreamingExitAction
 import io.bellbird.tts.music.StreamingMusicSegment
+import io.bellbird.tts.music.TrackedStreamRunnable
 import io.bellbird.tts.music.beginInitialTrackLocked
 import io.bellbird.tts.music.canTransitionCrossfadeToPlaying
-import io.bellbird.tts.music.prebufferThermalRejectionReason
+import io.bellbird.tts.music.cleanupDrainedStreamRunnables
+import io.bellbird.tts.music.cleanupMusicStreamSlots
+import io.bellbird.tts.music.evaluateBackgroundPreOpen
 import io.bellbird.tts.music.resolveMusicResumeAction
 import io.bellbird.tts.music.resolveStreamingLoopExit
 import io.bellbird.tts.music.reuseTrackHandoffLocked
-import io.bellbird.tts.music.runAfterPrebufferHandoff
 import io.bellbird.tts.music.runMusicStreamLoop
+import io.bellbird.tts.music.runWithBackgroundNpuHandoff
 import io.bellbird.tts.music.shouldEnterBufferingPaused
 import io.bellbird.tts.music.startCrossfadeTrackIfAllowed
 import java.util.concurrent.CountDownLatch
@@ -30,6 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -271,219 +283,7 @@ class MusicStreamingEngineTest {
     }
 
     @Test
-    fun prebufferNpuHandoffWaitsForSlowCancelledPrebufferPastExternalTimeout() {
-        // External caller timeout stays 1500 ms (simulated with 150 ms here), while own
-        // cancelled prebuffer unwinding takes 350 ms (> external timeout) -> foreground MUST
-        // wait via PrebufferNpuHandoff and succeed without NPU_BUSY!
-        val gate = PlaybackAdmission(waitMs = 150)
-        val handoff = PrebufferNpuHandoff(maxWaitMs = 2_000)
-        val prebufAcquired = CountDownLatch(1)
-        val fgWaiting = CountDownLatch(1)
-        val fgSucceeded = AtomicBoolean(false)
-        val fgTimedOut = AtomicBoolean(false)
-        val prebufUnwound = AtomicBoolean(false)
-
-        val prebufThread = Thread({
-            gate.withReleasablePermit(enabled = true, cancelled = { false }) {
-                handoff.markAcquired()
-                try {
-                    prebufAcquired.countDown()
-                    assertTrue(fgWaiting.await(1, TimeUnit.SECONDS))
-                    // Simulate uninterruptible native open/init unwind longer than external timeout.
-                    Thread.sleep(350L)
-                    prebufUnwound.set(true)
-                } finally {
-                    // Release semaphore permit BEFORE marking handoff released.
-                }
-            }
-            handoff.markReleased()
-        }, "BellbirdMusicPrebuf")
-
-        val fgThread = Thread({
-            fgWaiting.countDown()
-            assertTrue("handoff must wait until prebuffer releases", handoff.awaitRelease { false })
-            val res = gate.withReleasablePermit(
-                enabled = true,
-                cancelled = { false },
-                onTimeout = { fgTimedOut.set(true) },
-            ) {
-                assertTrue(prebufUnwound.get())
-                "fg-started"
-            }
-            fgSucceeded.set(res == "fg-started")
-        }, "BellbirdMusicGen")
-
-        prebufThread.start()
-        assertTrue(prebufAcquired.await(1, TimeUnit.SECONDS))
-        fgThread.start()
-        prebufThread.join(2_000)
-        fgThread.join(2_000)
-
-        assertFalse(prebufThread.isAlive)
-        assertFalse(fgThread.isAlive)
-        assertFalse("must NOT trip NPU_BUSY when waiting for own cancelled prebuffer", fgTimedOut.get())
-        assertTrue(fgSucceeded.get())
-        assertFalse(handoff.isHolding)
-
-        // When no prebuffer holds the NPU, external caller timeout stays intact (fail-fast).
-        assertTrue(gate.enter { false })
-        try {
-            assertTrue(handoff.awaitRelease { false })
-            var externalTimedOut = false
-            gate.withReleasablePermit(
-                enabled = true,
-                cancelled = { false },
-                onTimeout = { externalTimedOut = true },
-            ) { "never" }
-            assertTrue(externalTimedOut)
-        } finally {
-            gate.leave()
-        }
-    }
-
-    @Test
-    fun prebufferNpuHandoffWakesImmediatelyOnReleaseAndRespectsStale() {
-        val handoff = PrebufferNpuHandoff(maxWaitMs = 5_000)
-        handoff.markAcquired()
-        val stale = AtomicBoolean(false)
-        val started = CountDownLatch(1)
-        val done = CountDownLatch(1)
-        var returned = true
-        val t0 = System.nanoTime()
-        Thread {
-            started.countDown()
-            returned = handoff.awaitRelease { stale.get() }
-            done.countDown()
-        }.start()
-        assertTrue(started.await(1, TimeUnit.SECONDS))
-        Thread.sleep(30L)
-        stale.set(true)
-        handoff.wakeAll()
-        assertTrue(done.await(1, TimeUnit.SECONDS))
-        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
-        assertFalse(returned)
-        assertTrue("stale wakeup should be prompt (took ${elapsedMs}ms)", elapsedMs < 500L)
-    }
-
-    @Test
-    fun runAfterPrebufferHandoffReturnsTimeoutErrorAndNeverFallsThroughToNpuBusy() {
-        val handoff = PrebufferNpuHandoff(maxWaitMs = 50L)
-        handoff.markAcquired()
-        var reportedError: String? = null
-        var enteredAcquire = false
-        var staleCalled = false
-
-        val outcome = runAfterPrebufferHandoff(
-            handoff = handoff,
-            isStale = { false },
-            onStale = {
-                staleCalled = true
-                "ABORTED"
-            },
-            onHandoffTimeout = { err ->
-                reportedError = err
-                err
-            },
-            block = {
-                enteredAcquire = true
-                "ACQUIRED"
-            },
-        )
-        assertEquals("PREBUFFER_HANDOFF_TIMEOUT", outcome)
-        assertEquals("PREBUFFER_HANDOFF_TIMEOUT", reportedError)
-        assertFalse("must NEVER fall through to NPU_BUSY after internal handoff timeout", enteredAcquire)
-        assertFalse(staleCalled)
-
-        // When prebuffer unwinds at 2,000 ms (> default 1,500 ms external timeout), handoff succeeds cleanly!
-        val gate = PlaybackAdmission(waitMs = 1_500L)
-        val realHandoff = PrebufferNpuHandoff()
-        val prebufHolding = CountDownLatch(1)
-        val fgStart = CountDownLatch(1)
-        val prebufDone = AtomicBoolean(false)
-        var fgError: String? = null
-        var fgOk = false
-
-        val prebuf = Thread({
-            gate.withReleasablePermit(enabled = true, cancelled = { false }) {
-                realHandoff.markAcquired()
-                prebufHolding.countDown()
-                assertTrue(fgStart.await(1, TimeUnit.SECONDS))
-                Thread.sleep(2_000L)
-                prebufDone.set(true)
-            }
-            realHandoff.markReleased()
-        }, "BellbirdMusicPrebuf")
-
-        val fg = Thread({
-            fgStart.countDown()
-            val res = runAfterPrebufferHandoff(
-                handoff = realHandoff,
-                isStale = { false },
-                onStale = { "ABORTED" },
-                onHandoffTimeout = { err ->
-                    fgError = err
-                    err
-                },
-                block = {
-                    gate.withReleasablePermit(
-                        enabled = true,
-                        cancelled = { false },
-                        onTimeout = { fgError = "NPU_BUSY" },
-                    ) {
-                        assertTrue(prebufDone.get())
-                        "OK"
-                    } ?: "FAIL"
-                },
-            )
-            fgOk = res == "OK"
-        }, "BellbirdMusicGen")
-
-        prebuf.start()
-        assertTrue(prebufHolding.await(1, TimeUnit.SECONDS))
-        fg.start()
-        prebuf.join(4_000L)
-        fg.join(4_000L)
-
-        assertFalse(prebuf.isAlive)
-        assertFalse(fg.isAlive)
-        assertTrue("foreground must succeed after 2s own-prebuffer unwind", fgOk)
-        assertEquals(null, fgError)
-    }
-
-    @Test
-    fun prebufferThermalRejectionReasonEnforcesPlayingThresholds() {
-        assertEquals(
-            "thermal_critical",
-            prebufferThermalRejectionReason(false, "critical", "playing", 29_000L, 30_000L),
-        )
-        assertEquals(
-            "thermal_moderate",
-            prebufferThermalRejectionReason(true, "moderate", "generating", 0L, 30_000L),
-        )
-        assertEquals(
-            "thermal_moderate",
-            prebufferThermalRejectionReason(true, "moderate", "playing", 14_999L, 30_000L),
-        )
-        assertEquals(
-            null,
-            prebufferThermalRejectionReason(true, "moderate", "playing", 15_000L, 30_000L),
-        )
-        assertEquals(
-            "thermal_severe",
-            prebufferThermalRejectionReason(true, "severe", "playing", 20_999L, 30_000L),
-        )
-        assertEquals(
-            null,
-            prebufferThermalRejectionReason(true, "severe", "playing", 21_000L, 30_000L),
-        )
-        assertEquals(
-            null,
-            prebufferThermalRejectionReason(true, "normal", "generating", 0L, 0L),
-        )
-    }
-
-    @Test
-    fun resolveStreamingLoopExitHandsOffToBufferedNextEvenOnRacingCancelOrError() {
+    fun resolveStreamingLoopExitHandsOffToStagedReplayEvenOnRacingCancelOrError() {
         val lock = Any()
         val guard = MusicGenerationGuard()
         val prodGen = AtomicLong(0L)
@@ -493,11 +293,11 @@ class MusicStreamingEngineTest {
         var currentSeg: StreamingMusicSegment? = segA
         activeToken.publish(77L)
         val segB = BufferedMusicSegment("seg_B", "lofi_piano", 2L, ByteArray(4800))
-        var bufferedNext: BufferedMusicSegment? = segB
+        var stagedReplay: BufferedMusicSegment? = segB
         val pauseSignal = PauseCrossfadeSignal()
         var emittedIdle = false
 
-        // Simulate manual crossfadeToNext(): retires A (clears activeStreamingSeg) and sets crossfadeRequested.
+        // Simulate manual crossfadeToNext(): retires A and sets crossfadeRequested.
         synchronized(lock) {
             if (guard.isPlaybackCurrent(playGen) && currentSeg === segA) {
                 prodGen.incrementAndGet()
@@ -507,7 +307,7 @@ class MusicStreamingEngineTest {
         }
         pauseSignal.requestCrossfadeAndWake()
 
-        // Racing MUSIC_CANCELLED / error arrives in playStreamingLoop -> MUST still hand off to B!
+        // Racing MUSIC_CANCELLED / error arrives in playStreamingLoop -> MUST still hand off to staged B!
         val actionOnErr = resolveStreamingLoopExit(
             lock = lock,
             destroyed = { false },
@@ -517,21 +317,21 @@ class MusicStreamingEngineTest {
             currentSeg = { currentSeg },
             streamErrorCode = "MUSIC_CANCELLED",
             pauseSignal = pauseSignal,
-            takeBufferedNext = {
-                val b = bufferedNext
-                bufferedNext = null
+            takeStagedReplay = {
+                val b = stagedReplay
+                stagedReplay = null
                 b
             },
             onEmitIdle = { emittedIdle = true },
         )
         assertTrue("expected HandOffToBuffered(B), got $actionOnErr", actionOnErr is StreamingExitAction.HandOffToBuffered)
         assertEquals(segB, (actionOnErr as StreamingExitAction.HandOffToBuffered).segment)
-        assertEquals(null, bufferedNext)
+        assertEquals(null, stagedReplay)
         assertFalse(pauseSignal.isCrossfadeRequested)
         assertFalse(emittedIdle)
 
         // Same guarantee when loop exits via Cancelled (streamErrorCode == null).
-        bufferedNext = segB
+        stagedReplay = segB
         pauseSignal.requestCrossfadeAndWake()
         val actionOnCancel = resolveStreamingLoopExit(
             lock = lock,
@@ -542,9 +342,9 @@ class MusicStreamingEngineTest {
             currentSeg = { currentSeg },
             streamErrorCode = null,
             pauseSignal = pauseSignal,
-            takeBufferedNext = {
-                val b = bufferedNext
-                bufferedNext = null
+            takeStagedReplay = {
+                val b = stagedReplay
+                stagedReplay = null
                 b
             },
             onEmitIdle = { emittedIdle = true },
@@ -562,7 +362,7 @@ class MusicStreamingEngineTest {
             currentSeg = { currentSeg },
             streamErrorCode = "MUSIC_READ_FAILED:99",
             pauseSignal = pauseSignal,
-            takeBufferedNext = { null },
+            takeStagedReplay = { null },
             onEmitIdle = { emittedIdle = true },
         )
         assertEquals(StreamingExitAction.ExitSilent, retiredErr)
@@ -578,7 +378,7 @@ class MusicStreamingEngineTest {
             currentSeg = { currentSeg },
             streamErrorCode = "MUSIC_READ_FAILED:99",
             pauseSignal = pauseSignal,
-            takeBufferedNext = { null },
+            takeStagedReplay = { null },
             onEmitIdle = { emittedIdle = true },
         )
         assertEquals(StreamingExitAction.AbortError("MUSIC_READ_FAILED:99"), liveErr)
@@ -596,15 +396,13 @@ class MusicStreamingEngineTest {
         var currentSeg: StreamingMusicSegment? = segA
         activeToken.publish(88L)
         val segB = BufferedMusicSegment("seg_B", "lofi_piano", 2L, ByteArray(4800))
-        var bufferedNext: BufferedMusicSegment? = segB
+        var stagedReplay: BufferedMusicSegment? = segB
         val pauseSignal = PauseCrossfadeSignal()
         var playLoopExiting = false
         var activePlayLoop = true
         val launchedSegments = mutableListOf<BufferedMusicSegment>()
         var emittedIdle = false
 
-        // 1. Play loop A hits streamErrorCode BEFORE crossfadeToNext() ran (crossfadeRequested == false).
-        //    resolveStreamingLoopExit returns AbortError AND sets playLoopExiting = true inside stateLock!
         val exitAction = resolveStreamingLoopExit(
             lock = lock,
             destroyed = { false },
@@ -614,9 +412,9 @@ class MusicStreamingEngineTest {
             currentSeg = { currentSeg },
             streamErrorCode = "MUSIC_READ_FAILED:99",
             pauseSignal = pauseSignal,
-            takeBufferedNext = {
-                val b = bufferedNext
-                bufferedNext = null
+            takeStagedReplay = {
+                val b = stagedReplay
+                stagedReplay = null
                 b
             },
             onMarkExiting = { playLoopExiting = true },
@@ -626,11 +424,9 @@ class MusicStreamingEngineTest {
         assertTrue("playLoopExiting MUST be true before releasing stateLock", playLoopExiting)
         assertFalse(emittedIdle)
 
-        // 2. Manual crossfadeToNext() arrives AFTER exit decision released lock, BEFORE abortPlaybackFailure!
-        //    Because playLoopExiting == true, it launches B directly with a fresh playGenB.
         var playGenB = 0L
         val crossfadeResult = synchronized(lock) {
-            val b = bufferedNext
+            val b = stagedReplay
             if (b == null) {
                 false to "NO_BUFFERED_SEGMENT"
             } else {
@@ -641,7 +437,7 @@ class MusicStreamingEngineTest {
                 }
                 pauseSignal.requestCrossfadeAndWake()
                 if (!activePlayLoop || playLoopExiting) {
-                    bufferedNext = null
+                    stagedReplay = null
                     playLoopExiting = false
                     playGenB = guard.nextPlayback()
                     launchedSegments.add(b)
@@ -651,11 +447,10 @@ class MusicStreamingEngineTest {
         }
         assertEquals(true to "OK", crossfadeResult)
         assertEquals(listOf(segB), launchedSegments)
-        assertEquals(null, bufferedNext)
+        assertEquals(null, stagedReplay)
         assertTrue(guard.isPlaybackCurrent(playGenB))
         assertFalse(guard.isPlaybackCurrent(playGenA))
 
-        // 3. Stale AbortError from A now tries to abort with playGenA -> ignored, B stays alive!
         val staleAbortApplied = synchronized(lock) {
             if (!guard.isPlaybackCurrent(playGenA)) {
                 false
@@ -668,7 +463,6 @@ class MusicStreamingEngineTest {
         assertTrue(activePlayLoop)
         assertEquals(1, launchedSegments.size)
 
-        // 4. Stale loop from playGenA must NEVER mark playLoopExiting on newer playGenB!
         var markedForB = false
         val staleExit = resolveStreamingLoopExit(
             lock = lock,
@@ -679,7 +473,7 @@ class MusicStreamingEngineTest {
             currentSeg = { currentSeg },
             streamErrorCode = "MUSIC_CANCELLED",
             pauseSignal = pauseSignal,
-            takeBufferedNext = { null },
+            takeStagedReplay = { null },
             onMarkExiting = { markedForB = true },
             onEmitIdle = {},
         )
@@ -688,15 +482,15 @@ class MusicStreamingEngineTest {
     }
 
     @Test
-    fun shouldEnterBufferingPausedMatchesLatePrebufferStatesOnly() {
-        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = true, hasBufferedNext = false))
-        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = false, hasBufferedNext = true))
-        assertTrue(shouldEnterBufferingPaused("idle", prebufferInFlight = true, hasBufferedNext = true))
-        assertFalse(shouldEnterBufferingPaused("idle", prebufferInFlight = false, hasBufferedNext = false))
-        assertFalse(shouldEnterBufferingPaused("playing", prebufferInFlight = true, hasBufferedNext = true))
-        assertFalse(shouldEnterBufferingPaused("paused", prebufferInFlight = true, hasBufferedNext = true))
-        assertFalse(shouldEnterBufferingPaused("generating", prebufferInFlight = true, hasBufferedNext = false))
-        assertFalse(shouldEnterBufferingPaused("error", prebufferInFlight = false, hasBufferedNext = true))
+    fun shouldEnterBufferingPausedMatchesBackgroundAndStagedStatesOnly() {
+        assertTrue(shouldEnterBufferingPaused("idle", hasStagedNext = false, backgroundJobActive = true))
+        assertTrue(shouldEnterBufferingPaused("idle", hasStagedNext = true, backgroundJobActive = false))
+        assertTrue(shouldEnterBufferingPaused("idle", hasStagedNext = true, backgroundJobActive = true))
+        assertFalse(shouldEnterBufferingPaused("idle", hasStagedNext = false, backgroundJobActive = false))
+        assertFalse(shouldEnterBufferingPaused("playing", hasStagedNext = true, backgroundJobActive = true))
+        assertFalse(shouldEnterBufferingPaused("paused", hasStagedNext = true, backgroundJobActive = true))
+        assertFalse(shouldEnterBufferingPaused("generating", hasStagedNext = false, backgroundJobActive = true))
+        assertFalse(shouldEnterBufferingPaused("error", hasStagedNext = true, backgroundJobActive = false))
     }
 
     @Test
@@ -807,55 +601,55 @@ class MusicStreamingEngineTest {
             MusicResumeAction.CLEAR_LAUNCHING_PAUSE,
             resolveMusicResumeAction(
                 bufferingPaused = false,
-                hasBufferedNext = false,
-                prebufferInFlight = false,
+                hasStagedNext = false,
                 state = "idle",
-                launchingBufferedNext = true,
+                launchingNext = true,
                 pauseSignalPaused = true,
+                backgroundJobActive = false,
             ),
         )
         assertEquals(
             MusicResumeAction.NONE,
             resolveMusicResumeAction(
                 bufferingPaused = false,
-                hasBufferedNext = false,
-                prebufferInFlight = false,
+                hasStagedNext = false,
                 state = "idle",
-                launchingBufferedNext = false,
+                launchingNext = false,
                 pauseSignalPaused = true,
+                backgroundJobActive = false,
             ),
         )
         assertEquals(
-            MusicResumeAction.LAUNCH_BUFFERED,
+            MusicResumeAction.LAUNCH_STAGED,
             resolveMusicResumeAction(
                 bufferingPaused = true,
-                hasBufferedNext = true,
-                prebufferInFlight = false,
+                hasStagedNext = true,
                 state = "idle",
-                launchingBufferedNext = false,
+                launchingNext = false,
                 pauseSignalPaused = false,
+                backgroundJobActive = false,
             ),
         )
         assertEquals(
-            MusicResumeAction.WAIT_FOR_PREBUFFER,
+            MusicResumeAction.WAIT_FOR_BACKGROUND,
             resolveMusicResumeAction(
                 bufferingPaused = true,
-                hasBufferedNext = false,
-                prebufferInFlight = true,
+                hasStagedNext = false,
                 state = "idle",
-                launchingBufferedNext = false,
+                launchingNext = false,
                 pauseSignalPaused = false,
+                backgroundJobActive = true,
             ),
         )
         assertEquals(
             MusicResumeAction.RESUME_TRACK,
             resolveMusicResumeAction(
                 bufferingPaused = false,
-                hasBufferedNext = false,
-                prebufferInFlight = false,
+                hasStagedNext = false,
                 state = "paused",
-                launchingBufferedNext = false,
+                launchingNext = false,
                 pauseSignalPaused = true,
+                backgroundJobActive = false,
             ),
         )
 
@@ -916,11 +710,11 @@ class MusicStreamingEngineTest {
             synchronized(lock) {
                 val action = resolveMusicResumeAction(
                     bufferingPaused = false,
-                    hasBufferedNext = false,
-                    prebufferInFlight = false,
+                    hasStagedNext = false,
                     state = state,
-                    launchingBufferedNext = launchingBufferedNext,
+                    launchingNext = launchingBufferedNext,
                     pauseSignalPaused = pauseSignal.paused,
+                    backgroundJobActive = false,
                 )
                 assertEquals(MusicResumeAction.CLEAR_LAUNCHING_PAUSE, action)
                 pauseSignal.resume()
@@ -1076,5 +870,349 @@ class MusicStreamingEngineTest {
         assertFalse(destroyed.isCurrent)
         assertEquals("paused", state)
         assertEquals(1, trackPauses)
+    }
+
+    @Test
+    fun p2_3_cleanupMusicStreamSlotsAlwaysFreesTokenEvenWhenStreamFreeThrows() {
+        val events = mutableListOf<String>()
+        val tokenSlot = NativeCancelTokenSlot(
+            cancelFn = { events.add("cancel:$it") },
+            freeFn = { events.add("freeToken:$it") },
+        )
+        val streamSlot = ActiveStreamSlot(
+            freeFn = { p ->
+                events.add("freeStream:$p")
+                throw IllegalStateException("stream free boom")
+            },
+        )
+        tokenSlot.publish(11L)
+        streamSlot.publish(22L)
+
+        val thrown = runCatching {
+            cleanupMusicStreamSlots(
+                cancelPoller = {
+                    events.add("cancelPoller")
+                    throw RuntimeException("poller cancel boom")
+                },
+                streamSlot = streamSlot,
+                tokenSlot = tokenSlot,
+                tokenLock = Any(),
+            )
+        }.exceptionOrNull()
+        assertNotNull(thrown)
+        assertEquals(listOf("cancelPoller", "freeStream:22", "freeToken:11"), events)
+
+        // Second cleanup is a no-op (exactly 1 stream free and 1 token free).
+        cleanupMusicStreamSlots(
+            cancelPoller = {},
+            streamSlot = streamSlot,
+            tokenSlot = tokenSlot,
+            tokenLock = Any(),
+        )
+        assertEquals(listOf("cancelPoller", "freeStream:22", "freeToken:11"), events)
+    }
+
+    @Test
+    fun reloadDrainGateAndTrackedStreamRunnableDrainQueuedTasksToZero() {
+        val gate = ReloadDrainGate()
+        assertFalse(gate.isDraining())
+        gate.begin()
+        gate.begin()
+        assertTrue(gate.isDraining())
+        gate.end()
+        assertTrue(
+            "drain gate must remain closed between stopAndAwaitStreamsIdle return and reloadModel completion",
+            gate.isDraining(),
+        )
+        gate.end()
+        assertFalse(gate.isDraining())
+        gate.end()
+        assertFalse(gate.isDraining())
+
+        val tracker = InFlightStreamTracker()
+        val executor = Executors.newSingleThreadExecutor()
+        val blockerEntered = CountDownLatch(1)
+        val releaseBlocker = CountDownLatch(1)
+        val queuedBodyRan = AtomicBoolean(false)
+        val runningCleanupCount = AtomicInteger(0)
+        val queuedCleanupCount = AtomicInteger(0)
+
+        try {
+            tracker.enter()
+            val runningTask = TrackedStreamRunnable(
+                onCleanup = {
+                    runningCleanupCount.incrementAndGet()
+                    tracker.leave()
+                },
+            ) {
+                blockerEntered.countDown()
+                try {
+                    releaseBlocker.await(5, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            executor.execute(runningTask)
+            assertTrue(blockerEntered.await(2, TimeUnit.SECONDS))
+
+            tracker.enter()
+            val queuedTask = TrackedStreamRunnable(
+                onCleanup = {
+                    queuedCleanupCount.incrementAndGet()
+                    tracker.leave()
+                },
+            ) {
+                queuedBodyRan.set(true)
+            }
+            executor.execute(queuedTask)
+            assertEquals(2, tracker.activeCount())
+
+            val drained = executor.shutdownNow()
+            cleanupDrainedStreamRunnables(drained)
+            cleanupDrainedStreamRunnables(drained)
+            assertEquals(1, queuedCleanupCount.get())
+            assertFalse(queuedBodyRan.get())
+
+            releaseBlocker.countDown()
+            assertTrue(tracker.awaitIdle(timeoutMs = 2_000L))
+            assertEquals(0, tracker.activeCount())
+            assertEquals(1, runningCleanupCount.get())
+            assertEquals(1, queuedCleanupCount.get())
+        } finally {
+            releaseBlocker.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun backgroundNpuHandoffWaitsPastExternalTimeoutForCancelledBackgroundRelease() {
+        val gate = PlaybackAdmission(waitMs = 1_500L)
+        val handoff = BackgroundNpuHandoff(maxWaitMs = 5_000L)
+        val bgHolding = CountDownLatch(1)
+        val fgStarted = CountDownLatch(1)
+        val bgUnwound = AtomicBoolean(false)
+        val fgTimedOut = AtomicBoolean(false)
+        val fgAcquired = AtomicBoolean(false)
+
+        val bgThread = Thread({
+            gate.withReleasablePermit(enabled = true, cancelled = { false }) { releaseEarly ->
+                handoff.markAcquired()
+                bgHolding.countDown()
+                try {
+                    assertTrue(fgStarted.await(1, TimeUnit.SECONDS))
+                    // Exceeds external 1,500 ms PlaybackAdmission timeout.
+                    Thread.sleep(1_600L)
+                    bgUnwound.set(true)
+                } finally {
+                    releaseEarly()
+                    handoff.markReleased()
+                }
+            }
+        }, "BellbirdMusicBgCache")
+
+        val fgThread = Thread({
+            fgStarted.countDown()
+            assertTrue(handoff.awaitRelease { false })
+            val res = gate.withReleasablePermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { fgTimedOut.set(true) },
+            ) {
+                assertTrue(bgUnwound.get())
+                "fg_ok"
+            }
+            fgAcquired.set(res == "fg_ok")
+        }, "BellbirdMusicGen")
+
+        bgThread.start()
+        assertTrue(bgHolding.await(1, TimeUnit.SECONDS))
+        fgThread.start()
+        bgThread.join(4_000L)
+        fgThread.join(4_000L)
+
+        assertFalse(bgThread.isAlive)
+        assertFalse(fgThread.isAlive)
+        assertFalse("must NOT report NPU_BUSY for own unwinding background job", fgTimedOut.get())
+        assertTrue(fgAcquired.get())
+        assertFalse(handoff.isHolding)
+
+        // External TTS contention keeps its fail-fast timeout.
+        val shortGate = PlaybackAdmission(waitMs = 150L)
+        assertTrue(shortGate.enter { false })
+        try {
+            assertTrue(handoff.awaitRelease { false })
+            var externalTimedOut = false
+            shortGate.withReleasablePermit(
+                enabled = true,
+                cancelled = { false },
+                onTimeout = { externalTimedOut = true },
+            ) { "never" }
+            assertTrue(externalTimedOut)
+        } finally {
+            shortGate.leave()
+        }
+    }
+
+    @Test
+    fun resumeDuringCommittingOrStagedLoadingWaitsWithoutDroppingNextTrack() {
+        val jobState = BackgroundCacheJobState()
+        val (startRes, _) = jobState.tryStart("job_1", "seg_b", "lofi_piano", 42L, 1L)
+        val job = (startRes as BackgroundCacheJobState.StartResult.Accepted).job
+        assertTrue(jobState.isActiveOrCommitting())
+        assertTrue(jobState.tryClaimFinalCommit(job.token))
+        assertFalse(jobState.isActive())
+        assertTrue("committing window must keep backgroundJobActive true", jobState.isActiveOrCommitting())
+
+        val lock = Any()
+        val coord = DualSlotPlaybackCoordinator(
+            stateLock = lock,
+            genGuard = MusicGenerationGuard(),
+            producerGen = AtomicLong(0L),
+            livenessTransitionSeq = AtomicLong(0L),
+            pauseSignal = PauseCrossfadeSignal(),
+            thermalGate = MusicPrebufferThermalGate(),
+            destroyed = AtomicBoolean(false),
+            nowMs = { 0L },
+            backgroundJobActive = { jobState.isActiveOrCommitting() },
+        )
+
+        synchronized(lock) {
+            coord.state = "idle"
+            coord.activePresetId = "lofi_piano"
+            assertTrue(coord.resolvePauseLocked().isLatePrebufferPause)
+            assertTrue(coord.bufferingPaused)
+
+            val commitResume = coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(commitResume.remoteHandled)
+            assertTrue(commitResume.changedToWait)
+            assertFalse(coord.bufferingPaused)
+        }
+
+        // Complete commit -> clear committing flag, then enter stagedReplayLoading window.
+        assertTrue(jobState.finishWriteResult(job, finalClaimed = true, producedMs = 29_440L))
+        assertFalse(jobState.isActiveOrCommitting())
+
+        synchronized(lock) {
+            val res = coord.beginStageLocalNextLocked("lofi_piano")
+            assertNotNull(res)
+            assertEquals("loading", coord.stagedReplayState)
+            assertTrue(coord.resolvePauseLocked().isLatePrebufferPause)
+            assertTrue(coord.bufferingPaused)
+
+            val stagingResume = coord.resolveResumeLocked(remoteAction = "play", activePlayLoop = false)
+            assertTrue(stagingResume.remoteHandled)
+            assertTrue(stagingResume.changedToWait)
+            assertFalse(coord.bufferingPaused)
+        }
+    }
+
+    @Test
+    fun criticalThermalInvalidatesJobBeforeOpenWithZeroNativeOpenAndSingleTerminalEvent() {
+        val stateLock = Any()
+        val events = java.util.Collections.synchronizedList(mutableListOf<BackgroundJobEvent>())
+        val jobState = BackgroundCacheJobState { events.add(it) }
+        val thermalGate = MusicPrebufferThermalGate()
+        val coord = DualSlotPlaybackCoordinator(
+            stateLock = stateLock,
+            genGuard = MusicGenerationGuard(),
+            producerGen = AtomicLong(0L),
+            livenessTransitionSeq = AtomicLong(0L),
+            pauseSignal = PauseCrossfadeSignal(),
+            thermalGate = thermalGate,
+            destroyed = AtomicBoolean(false),
+            nowMs = { 0L },
+        )
+        val (startRes, _) = jobState.tryStart("job_crit", "seg_c", "lofi_piano", 9L, 1L)
+        val job = (startRes as BackgroundCacheJobState.StartResult.Accepted).job
+        val nativeOpens = AtomicInteger(0)
+
+        // Worker paused at pre-open boundary while thermal callback escalates to critical under stateLock.
+        val decided = synchronized(stateLock) {
+            val d = coord.handleThermalStateChangedLocked(osStatus = 4, batteryTenthsC = 470)
+            if (d.isCritical) {
+                jobState.cancel(reason = "thermal_critical")
+            }
+            d
+        }
+        assertTrue(decided.isCritical)
+
+        val preOpen = evaluateBackgroundPreOpen(
+            isStale = !jobState.isCurrentToken(job.token),
+            thermalAllowed = thermalGate.canStartPrebuffer(),
+        )
+        if (preOpen == BackgroundPreOpenDecision.PROCEED) {
+            nativeOpens.incrementAndGet()
+        } else {
+            jobState.claimTerminal(job, "failed", error = "THERMAL_CRITICAL")
+        }
+
+        assertEquals(BackgroundPreOpenDecision.ABORT_STALE, preOpen)
+        assertEquals(0, nativeOpens.get())
+        val terminalEvents = events.filter {
+            it.state == "cancelled" || it.state == "failed" || it.state == "cached"
+        }
+        assertEquals(1, terminalEvents.size)
+        assertEquals("cancelled", terminalEvents.single().state)
+        assertEquals("thermal_critical", terminalEvents.single().reason)
+
+        // Even if token check hasn't flipped yet, !thermalAllowed blocks native open directly.
+        assertEquals(
+            BackgroundPreOpenDecision.ABORT_THERMAL,
+            evaluateBackgroundPreOpen(isStale = false, thermalAllowed = false),
+        )
+    }
+
+    @Test
+    fun runWithBackgroundNpuHandoffAlwaysReleasesHoldingWhenInitOrCleanupThrows() {
+        val handoff = BackgroundNpuHandoff(maxWaitMs = 2_000L)
+        val releasedInit = AtomicInteger(0)
+        val cleanedInit = AtomicInteger(0)
+
+        // 1. Exception during allocation/init (inside block) must run cleanup, releaseEarly, and markReleased.
+        val initErr = runCatching {
+            runWithBackgroundNpuHandoff(
+                handoff = handoff,
+                releaseEarly = { releasedInit.incrementAndGet() },
+                cleanup = { cleanedInit.incrementAndGet() },
+            ) {
+                throw OutOfMemoryError("synthetic alloc failure")
+            }
+        }.exceptionOrNull()
+        assertTrue(initErr is OutOfMemoryError)
+        assertEquals(1, cleanedInit.get())
+        assertEquals(1, releasedInit.get())
+        assertFalse("holding must be cleared after init throw", handoff.isHolding)
+        assertTrue("next foreground await must succeed immediately", handoff.awaitRelease { false })
+
+        // 2. Exception during cleanup/free must NOT skip releaseEarly or markReleased.
+        val releasedFree = AtomicInteger(0)
+        val freeErr = runCatching {
+            runWithBackgroundNpuHandoff(
+                handoff = handoff,
+                releaseEarly = { releasedFree.incrementAndGet() },
+                cleanup = { throw IllegalStateException("stream free exploded") },
+            ) {
+                "ok"
+            }
+        }.exceptionOrNull()
+        assertTrue(freeErr is IllegalStateException)
+        assertEquals(1, releasedFree.get())
+        assertFalse("holding must be cleared after free throw", handoff.isHolding)
+        assertTrue("next foreground await must succeed immediately", handoff.awaitRelease { false })
+
+        // 3. Even if BOTH cleanup and releaseEarly throw, holding is cleared and suppressed error preserved.
+        val bothErr = runCatching {
+            runWithBackgroundNpuHandoff(
+                handoff = handoff,
+                releaseEarly = { throw IllegalStateException("release exploded") },
+                cleanup = { throw IllegalStateException("free exploded") },
+            ) {
+                "ok"
+            }
+        }.exceptionOrNull()
+        assertNotNull(bothErr)
+        assertEquals(1, bothErr!!.suppressed.size)
+        assertFalse(handoff.isHolding)
+        assertTrue(handoff.awaitRelease { false })
     }
 }
