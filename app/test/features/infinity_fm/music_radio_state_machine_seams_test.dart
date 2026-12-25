@@ -25,7 +25,7 @@ void main() {
     final customTune = ctrl.tune.copyWith(presetId: 'city_pop', bpm: 124);
     await ctrl.singLyricImmediately(draft.id, tune: customTune);
     expect(ctrl.operationGeneration, greaterThan(beforeGen));
-    expect([ctrl.tune.presetId, ctrl.tune.effectiveBpm, ctrl.pinnedLyricId], ['city_pop', 124, draft.id]);
+    expect([ctrl.tune.presetId, ctrl.tune.effectiveBpm, ctrl.playbackMode, ctrl.pinnedLyricId, ctrl.activeTrackLyricDraft?.id], ['city_pop', 124, MusicPlaybackMode.radio, isNull, draft.id]);
     expect((jsonDecode(bridge.musicStartCalls.last.requestJson) as Map)['bpm'], 124);
 
     final firstSeg = bridge.musicStartCalls.last.segmentId;
@@ -33,7 +33,7 @@ void main() {
     bridge.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.idle, segmentId: firstSeg, thermalLevel: 'critical', eventSeq: 2));
     await pumpEventQueue();
     await ctrl.singLyricImmediately(draft.id, tune: ctrl.tune.copyWith(presetId: 'morning_folk', bpm: 108));
-    expect([ctrl.tune.presetId, ctrl.tune.effectiveBpm, ctrl.pendingStartAfterCooldown], ['morning_folk', 108, true]);
+    expect([ctrl.tune.presetId, ctrl.tune.effectiveBpm, ctrl.pendingStartAfterCooldown, ctrl.pinnedLyricId, ctrl.playbackMode], ['morning_folk', 108, false, isNull, MusicPlaybackMode.radio]);
     expect(bridge.musicStartCalls.length, starts);
   });
 

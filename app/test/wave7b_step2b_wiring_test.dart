@@ -521,15 +521,16 @@ void main() {
         );
         expect(editableLong.controller.text.length, 420);
 
-        // Tap 开始唱 -> saves draft, calls singLyricImmediately -> lockedOneShot + Pin row.
+        // Tap 开始唱 -> saves draft, calls singLyricImmediately -> starts unlocked in radio mode with lockOpen button.
         await tester.tap(find.byKey(const Key('lyric_stationery_sing_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
 
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyric?.title, '晚风');
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.title, '晚风');
 
-        // Emit playing so vocal stage replaces tuning choreography and renders Pin row.
+        // Emit playing so vocal stage replaces tuning choreography and renders lock button.
         final vocalSeg = bridge.musicStartCalls.last.segmentId;
         bridge.emitMusicEvent(
           MusicPlaybackEvent(
@@ -551,22 +552,34 @@ void main() {
         expect(find.textContaining('Take'), findsNothing);
         expect(
           find.byWidgetPredicate(
+            (w) => w is PlayerIcon && w.symbol == PlayerSymbol.lockOpen,
+          ),
+          findsOneWidget,
+        );
+
+        // Tapping Lock locks in-place without stopping; tapping again unlocks back to radio mode.
+        final startsBeforeLock = bridge.musicStartCalls.length;
+        final stopsBeforeLock = bridge.musicStopCount;
+        await tester.tap(find.byKey(const Key('music_lyric_lock_btn')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
+        expect(ctrl.pinnedLyric?.title, '晚风');
+        expect(
+          find.byWidgetPredicate(
             (w) => w is PlayerIcon && w.symbol == PlayerSymbol.lock,
           ),
           findsOneWidget,
         );
 
-        // Tapping Lock unlocks in-place back to radio mode WITHOUT stopping or hiding lyrics.
-        final startsBeforeUnlock = bridge.musicStartCalls.length;
-        final stopsBeforeUnlock = bridge.musicStopCount;
         await tester.tap(find.byKey(const Key('music_lyric_lock_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 200));
 
         expect(ctrl.playbackMode, MusicPlaybackMode.radio);
         expect(ctrl.pinnedLyricId, isNull);
-        expect(bridge.musicStartCalls.length, startsBeforeUnlock);
-        expect(bridge.musicStopCount, stopsBeforeUnlock);
+        expect(bridge.musicStartCalls.length, startsBeforeLock);
+        expect(bridge.musicStopCount, stopsBeforeLock);
         expect(find.byKey(const Key('music_lyric_lock_btn')), findsOneWidget);
         expect(
           find.byWidgetPredicate(
@@ -892,8 +905,9 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(bridge.musicStartCalls.length, before + 1);
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyric?.title, '加速星河');
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.title, '加速星河');
         final req = jsonDecode(bridge.musicStartCalls.last.requestJson) as Map;
         expect(req['bpm'], greaterThan(120));
         expect(req['lyrics'], contains('快门定格今夜星河'));

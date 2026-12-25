@@ -236,7 +236,9 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(b2.musicStartCalls.length, 1);
-        expect(c2.playbackMode, MusicPlaybackMode.lockedOneShot);
+        expect(c2.playbackMode, MusicPlaybackMode.radio);
+        expect(c2.pinnedLyricId, isNull);
+        expect(c2.activeTrackLyricDraft?.title, '历史并发');
         final saved2 = c2.lyricsNotebook
             .where((d) => d.title == '历史并发')
             .firstOrNull;
@@ -332,7 +334,9 @@ void main() {
         expect(bridge.musicStopCount, stopsBefore);
         expect(ctrl.station.id, 'city_pop');
         expect(ctrl.tune.customCaption, 'atomic neon synth');
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.title, '原子演唱');
         final lastReq =
             jsonDecode(bridge.musicStartCalls.last.requestJson)
                 as Map<String, dynamic>;

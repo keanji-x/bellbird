@@ -292,7 +292,7 @@ void main() {
         expect(ctrl.studio.lyricById(saved.id)?.inRadioPool, isFalse);
         expect(ctrl.playbackMode, MusicPlaybackMode.radio);
 
-        // 5) Re-open draft -> Start Singing promotes inRadioPool == true and enters lockedOneShot.
+        // 5) Re-open draft -> Start Singing promotes inRadioPool == true and starts unlocked in radio mode.
         await tester.tap(find.byKey(const Key('open_lib')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('radio_lyric_${saved.id}')));
@@ -300,8 +300,9 @@ void main() {
         await tester.tap(find.byKey(const Key('lyric_stationery_sing_btn')));
         await tester.pumpAndSettle();
         expect(ctrl.studio.lyricById(saved.id)?.inRadioPool, isTrue);
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyricId, saved.id);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.id, saved.id);
 
         // Confirmed lyric no longer shows 草稿 › in library.
         await tester.tap(find.byKey(const Key('open_lib')));
@@ -401,7 +402,9 @@ void main() {
         await tester.pumpAndSettle();
         final direct = ctrl.lyricsNotebook.firstWhere((d) => d.title == '直唱新词');
         expect(direct.inRadioPool, isTrue);
-        expect(ctrl.pinnedLyricId, direct.id);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.id, direct.id);
 
         // 3) RadioTuneSheet -> 写一首歌 -> Start Singing promotes inRadioPool == true.
         await ctrl.unlockLyricToRadio(startImmediately: false);
@@ -426,20 +429,22 @@ void main() {
           (d) => d.title == '调频台新词',
         );
         expect(fromTune.inRadioPool, isTrue);
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyricId, fromTune.id);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.id, fromTune.id);
 
-        // 4) Tapping confirmed lyric in library sings directly without opening editor.
+        // 4) Tapping confirmed lyric in library sings directly (unlocked) without opening editor.
         await ctrl.unlockLyricToRadio(startImmediately: false);
         await tester.tap(find.byKey(const Key('open_lib')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(Key('radio_lyric_${direct.id}')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('lyric_stationery_sheet')), findsNothing);
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyricId, direct.id);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.id, direct.id);
 
-        // 5) Tapping built-in lyric sample sings directly without opening editor.
+        // 5) Tapping built-in lyric sample sings directly (unlocked) without opening editor.
         final builtIn = LyricDraft.builtInSamples.first;
         await ctrl.unlockLyricToRadio(startImmediately: false);
         await tester.tap(find.byKey(const Key('open_lib')));
@@ -447,8 +452,9 @@ void main() {
         await tester.tap(find.byKey(Key('radio_lyric_${builtIn.id}')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('lyric_stationery_sheet')), findsNothing);
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyricId, builtIn.id);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.id, builtIn.id);
       },
     );
 
@@ -1085,8 +1091,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('radio_library_sheet')), findsNothing);
-        expect(ctrl.playbackMode, MusicPlaybackMode.lockedOneShot);
-        expect(ctrl.pinnedLyricId, draft.id);
+        expect(ctrl.playbackMode, MusicPlaybackMode.radio);
+        expect(ctrl.pinnedLyricId, isNull);
+        expect(ctrl.activeTrackLyricDraft?.id, draft.id);
       },
     );
 
