@@ -327,6 +327,7 @@ pub struct MingPipeline {
     profile: DeviceProfile,
     pool: Arc<ClusterThreadPool>,
     thermal: Arc<AtomicU8>,
+    thermal_governor: Arc<Mutex<ThermalGovernor>>,
     hint: PerfHint,
     resident: Mutex<Option<Arc<Resident>>>,
     residency_epoch: AtomicU64,
@@ -379,6 +380,7 @@ impl ModelFactory for MingFactory {
             profile: req.device.clone(),
             pool: Arc::new(pool),
             thermal: req.thermal.clone(),
+            thermal_governor: Arc::new(Mutex::new(ThermalGovernor::new())),
             hint: req.config.accel.initial_perf_hint,
             resident: Mutex::new(None),
             residency_epoch: AtomicU64::new(0),
@@ -555,6 +557,7 @@ impl VoicePipeline for MingPipeline {
         let profile = self.profile.clone();
         let pool = self.pool.clone();
         let thermal_state = self.thermal.clone();
+        let thermal_governor = self.thermal_governor.clone();
         let base_hint = self.hint;
         let rate = self.rate;
         let (tx, rx) = mpsc::sync_channel(STREAM_CHANNEL_CAPACITY);
@@ -598,7 +601,6 @@ impl VoicePipeline for MingPipeline {
                     let lm = weights.borrow_dependent();
                     let mut state_lease = ScratchLease::acquire(&resident);
                     let mut rng = SplitMix64::new(lm.default_seed());
-                    let mut governor = ThermalGovernor::new();
                     for (piece_idx, piece) in
                         split_with_ranges_budget(req.text.trim(), READING_BUDGET)
                             .into_iter()
@@ -621,9 +623,12 @@ impl VoicePipeline for MingPipeline {
                         } else {
                             ThermalLevel::None
                         };
-                        let decision = governor.sample_with_floor(&thermal_state, min_floor);
+                        let decision = thermal_governor
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sample_with_floor(&thermal_state, min_floor);
                         let effective_thermal = decision.level;
-                        let hot = decision.hot_eco;
+                        let hot = decision.headroom_hot;
                         let eco = decision.prefer_eco;
                         pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
                         let thread_cap = thermal_max_threads(effective_thermal, hot)

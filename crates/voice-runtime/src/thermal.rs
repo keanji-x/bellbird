@@ -1,6 +1,8 @@
 //! Shared thermal thread limits. The model owns its current per-request KV state.
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use crate::accel::PerfHint;
 use voice_contract::ThermalLevel;
 use voice_hal::adpf::{self, ThermalHeadroom};
 use voice_hal::{pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, DeviceProfile};
@@ -21,7 +23,9 @@ pub fn effective_thermal_level(status: &AtomicU8) -> ThermalLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThermalDecision {
     pub level: ThermalLevel,
-    /// Active thermal protection with 10 s cooling hysteresis.
+    /// Raw ADPF headroom severe flag (`headroom >= 0.95`, without hysteresis).
+    pub headroom_hot: bool,
+    /// Active thermal protection with 10 s cooling hysteresis (for `PerfHint::Eco`).
     pub hot_eco: bool,
     /// Proactive Eco hint (`hot_eco || headroom >= 0.80`).
     pub prefer_eco: bool,
@@ -46,7 +50,8 @@ impl ThermalGovernor {
         headroom: Option<ThermalHeadroom>,
         now: Instant,
     ) -> ThermalDecision {
-        let raw_hot = level >= ThermalLevel::Moderate || headroom.is_some_and(|h| h.is_hot());
+        let headroom_hot = headroom.is_some_and(|h| h.is_hot());
+        let raw_hot = level >= ThermalLevel::Moderate || headroom_hot;
         if raw_hot {
             self.hot_eco = true;
             self.last_hot = Some(now);
@@ -62,8 +67,33 @@ impl ThermalGovernor {
         let prefer_eco = self.hot_eco || headroom.is_some_and(|h| h.should_prefer_eco());
         ThermalDecision {
             level,
+            headroom_hot,
             hot_eco: self.hot_eco,
             prefer_eco,
+        }
+    }
+
+    /// Deterministically resolve a per-frame [`PerfHint`] using the hysteresis state machine.
+    pub fn resolve_perf_hint(
+        &mut self,
+        base: PerfHint,
+        level: ThermalLevel,
+        headroom: Option<ThermalHeadroom>,
+        now: Instant,
+    ) -> PerfHint {
+        if self.update(level, headroom, now).hot_eco {
+            PerfHint::Eco
+        } else {
+            base
+        }
+    }
+
+    /// Sample host + native thermal status and ADPF headroom at `Instant::now()` for a [`PerfHint`].
+    pub fn sample_perf_hint(&mut self, status: &AtomicU8, base: PerfHint) -> PerfHint {
+        if self.sample(status).hot_eco {
+            PerfHint::Eco
+        } else {
+            base
         }
     }
 
@@ -169,6 +199,24 @@ pub fn select_thermal_threads(profile: &DeviceProfile, thermal: ThermalLevel) ->
     (ar, voc_avail.clamp(1, voc_cap))
 }
 
+/// Sample thermal policy for a per-frame [`PerfHint`], reusing a shared governor when provided.
+pub fn sample_perf_hint_shared(
+    governor: Option<&Mutex<ThermalGovernor>>,
+    status: Option<&AtomicU8>,
+    base: PerfHint,
+) -> PerfHint {
+    let Some(s) = status else {
+        return base;
+    };
+    match governor {
+        Some(g) => g
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample_perf_hint(s, base),
+        None => ThermalGovernor::new().sample_perf_hint(s, base),
+    }
+}
+
 /// A cooler pool can replace the frame computation without discarding the current KV cache.
 /// The original pool remains idle until the sentence/batch ends or pressure subsides.
 pub fn frame_pool<'p>(
@@ -179,7 +227,7 @@ pub fn frame_pool<'p>(
     let Some(status) = status else {
         return original;
     };
-    let level = ThermalLevel::from(status.load(Ordering::Acquire));
+    let level = effective_thermal_level(status);
     if level < ThermalLevel::Moderate {
         return original;
     }
@@ -282,6 +330,7 @@ mod tests {
             gov.update(ThermalLevel::None, None, t0),
             ThermalDecision {
                 level: ThermalLevel::None,
+                headroom_hot: false,
                 hot_eco: false,
                 prefer_eco: false,
             }
@@ -293,17 +342,19 @@ mod tests {
             gov.update(ThermalLevel::Light, warn, t0 + Duration::from_secs(1)),
             ThermalDecision {
                 level: ThermalLevel::Light,
+                headroom_hot: false,
                 hot_eco: false,
                 prefer_eco: true,
             }
         );
 
-        // Moderate level immediately latches hot_eco.
+        // Moderate level immediately latches hot_eco without setting headroom_hot.
         let hot_at = t0 + Duration::from_secs(2);
         assert_eq!(
             gov.update(ThermalLevel::Moderate, None, hot_at),
             ThermalDecision {
                 level: ThermalLevel::Moderate,
+                headroom_hot: false,
                 hot_eco: true,
                 prefer_eco: true,
             }
@@ -325,9 +376,10 @@ mod tests {
         let cool = gov.update(ThermalLevel::None, None, at_10s + Duration::from_secs(1));
         assert!(!cool.hot_eco && !cool.prefer_eco);
 
-        // Re-entering hot via headroom >= 0.95 resets cooldown timer.
+        // Re-entering hot via headroom >= 0.95 sets headroom_hot and resets cooldown timer.
         let h_at = at_10s + Duration::from_secs(2);
-        assert!(gov.update(ThermalLevel::None, Some(ThermalHeadroom { value: 0.95 }), h_at).hot_eco);
+        let h_dec = gov.update(ThermalLevel::None, Some(ThermalHeadroom { value: 0.95 }), h_at);
+        assert!(h_dec.headroom_hot && h_dec.hot_eco && h_dec.prefer_eco);
         let rehit = h_at + Duration::from_secs(5);
         assert!(gov.update(ThermalLevel::None, Some(ThermalHeadroom { value: 0.96 }), rehit).hot_eco);
         assert!(gov.update(ThermalLevel::None, None, h_at + THERMAL_COOLDOWN).hot_eco);
@@ -354,5 +406,23 @@ mod tests {
         for (w, a) in [(500.0, 0.0), (f64::NAN, 100.0), (100.0, f64::INFINITY), (-1.0, 100.0)] {
             assert_eq!(compute_rtf(w, a), 0.0);
         }
+    }
+
+    #[test]
+    fn resolve_perf_hint_and_shared_governor_preserve_cooldown_across_calls() {
+        let t0 = Instant::now();
+        let mut gov = ThermalGovernor::new();
+        assert_eq!(gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::None, None, t0), PerfHint::Sustained);
+        assert_eq!(gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Moderate, None, t0 + Duration::from_secs(1)), PerfHint::Eco);
+        assert_eq!(gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(2)), PerfHint::Eco);
+        assert_eq!(gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(11)), PerfHint::Sustained);
+
+        let shared = Mutex::new(ThermalGovernor::new());
+        assert_eq!(sample_perf_hint_shared(Some(&shared), None, PerfHint::Sustained), PerfHint::Sustained);
+        let status = AtomicU8::new(ThermalLevel::Moderate as u8);
+        assert_eq!(sample_perf_hint_shared(Some(&shared), Some(&status), PerfHint::Sustained), PerfHint::Eco);
+        // Immediate second request on the same pipeline sees Light but stays Eco within 10s cooldown.
+        status.store(ThermalLevel::Light as u8, Ordering::Release);
+        assert_eq!(sample_perf_hint_shared(Some(&shared), Some(&status), PerfHint::Sustained), PerfHint::Eco);
     }
 }

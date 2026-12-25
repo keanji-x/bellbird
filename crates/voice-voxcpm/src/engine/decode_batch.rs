@@ -1,13 +1,13 @@
 //! Intra-paragraph batched (B=1..=4) autoregressive + LocDiT patch generation loop
 //! with active-lane compaction and ordered lane flushing.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
+use std::sync::Mutex;
 use std::time::Instant;
 
-use voice_contract::{CancelToken, ThermalLevel, TtsError};
+use voice_contract::{CancelToken, TtsError};
 use voice_hal::{ClusterThreadPool, StaticArena};
 use voice_nn::KvCache;
-use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::thermal;
 
@@ -25,6 +25,7 @@ use super::{
 /// Optional thermal/runway controls for batched latent generation.
 pub(crate) struct BatchThermalOpts<'a> {
     pub(crate) thermal_status: Option<&'a AtomicU8>,
+    pub(crate) thermal_governor: Option<&'a Mutex<thermal::ThermalGovernor>>,
     pub(crate) feedback: Option<&'a scheduler::PlaybackRunway>,
 }
 
@@ -63,6 +64,7 @@ impl<'a> VoxCpm15Engine<'a> {
                 cfg,
                 thermal: BatchThermalOpts {
                     thermal_status: None,
+                    thermal_governor: None,
                     feedback: None,
                 },
             },
@@ -84,6 +86,7 @@ impl<'a> VoxCpm15Engine<'a> {
     {
         let cfg = req.cfg;
         let thermal_status = req.thermal.thermal_status;
+        let thermal_governor = req.thermal.thermal_governor;
         let feedback = req.thermal.feedback;
         let batch_size = req.batch_size.clamp(1, 4);
         let h = self.dims.hidden_size;
@@ -268,12 +271,11 @@ impl<'a> VoxCpm15Engine<'a> {
                 }
                 let pool = thermal::frame_pool(ar_pool, &mut limited, thermal_status);
                 let cpu = self.cpu_backend(pool, &arena);
-                let active_perf_hint = match thermal_status
-                    .map(|s| ThermalLevel::from(s.load(Ordering::Acquire)))
-                {
-                    Some(t) if t >= ThermalLevel::Moderate => PerfHint::Eco,
-                    _ => cfg.perf_hint,
-                };
+                let active_perf_hint = thermal::sample_perf_hint_shared(
+                    thermal_governor,
+                    thermal_status,
+                    cfg.perf_hint,
+                );
                 let n_act = active.len();
 
                 // 1. Batched mu_batch [n_act, mu_dim] via lm_to_dit_proj & res_to_dit_proj

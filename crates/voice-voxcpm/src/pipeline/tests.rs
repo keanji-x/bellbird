@@ -1577,6 +1577,28 @@ fn thermal_governor_hysteresis_gates_vox_rate_adapt_and_native_rtf() {
         PerfHint::Sustained
     );
 
+    // Per-frame decode hysteresis holds Eco across 1s dip and restores Sustained after 10s.
+    let mut frame_gov = ThermalGovernor::new();
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::None, None, t0), PerfHint::Sustained);
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Moderate, None, t0 + Duration::from_secs(1)), PerfHint::Eco);
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(2)), PerfHint::Eco);
+    assert_eq!(frame_gov.resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(11)), PerfHint::Sustained);
+
+    // Shared pipeline governor keeps Eco across consecutive requests within cooldown.
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(ThermalGovernor::new()));
+    assert_eq!(
+        shared.lock().unwrap().resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Moderate, None, t0),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        shared.lock().unwrap().resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(2)),
+        PerfHint::Eco
+    );
+    assert_eq!(
+        shared.lock().unwrap().resolve_perf_hint(PerfHint::Sustained, ThermalLevel::Light, None, t0 + Duration::from_secs(10)),
+        PerfHint::Sustained
+    );
+
     // Native-rate duration matches Ming's convention independent of playback speed scaling.
     let native_ms = native_audio_ms(44_100, 44_100);
     assert_eq!(native_ms, 1000.0);

@@ -104,6 +104,7 @@ impl VoxCpm15Pipeline {
             .thermal_status
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicU8::new(thermal as u8)));
+        let thermal_governor = Arc::clone(&self.thermal_governor);
         let permit = WorkerPermit::acquire_with_cap(&status, 1)?;
         let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(16);
         let cancel_worker = cancel.clone();
@@ -169,7 +170,12 @@ impl VoxCpm15Pipeline {
                 let container = &resident.borrow_owner().0;
                 let eng = resident.borrow_dependent();
                 let level = || thermal::effective_thermal_level(&status);
-                let mut governor = thermal::ThermalGovernor::new();
+                let sample_thermal = || {
+                    thermal_governor
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sample(&status)
+                };
 
                 let ar_threads =
                     thermal::select_ar_threads_for_batch(&profile, level(), 4);
@@ -187,7 +193,7 @@ impl VoxCpm15Pipeline {
                 let voc_pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, voc_cores);
 
                 let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
-                let lock_decision = governor.sample(&status);
+                let lock_decision = sample_thermal();
                 let lock_perf_hint = select_stream_perf_hint(
                     true,
                     htp_perf_hint,
@@ -291,7 +297,7 @@ impl VoxCpm15Pipeline {
                     None => None,
                 };
 
-                let decision = governor.sample(&status);
+                let decision = sample_thermal();
                 let perf_hint = select_stream_perf_hint(
                     true,
                     htp_perf_hint,
@@ -525,6 +531,7 @@ impl VoxCpm15Pipeline {
                                 cfg: &cfg,
                                 thermal: BatchThermalOpts {
                                     thermal_status: Some(&status),
+                                    thermal_governor: Some(&thermal_governor),
                                     feedback: Some(&worker_runway),
                                 },
                             },

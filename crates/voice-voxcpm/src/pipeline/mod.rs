@@ -93,6 +93,7 @@ pub struct VoxCpm15Pipeline {
     htp_perf_hint: PerfHint,
     vocoder_precision: VocoderPrecision,
     thermal_status: Option<Arc<AtomicU8>>,
+    thermal_governor: Arc<std::sync::Mutex<voice_runtime::thermal::ThermalGovernor>>,
     shared: Arc<VoxCpmSharedCache>,
     profile: DeviceProfile,
     voices: Vec<VoiceInfo>,
@@ -266,6 +267,9 @@ impl VoxCpm15Pipeline {
             htp_perf_hint,
             vocoder_precision,
             thermal_status: None,
+            thermal_governor: Arc::new(std::sync::Mutex::new(
+                voice_runtime::thermal::ThermalGovernor::new(),
+            )),
             shared,
             profile,
             voices,
@@ -700,6 +704,7 @@ impl VoxCpm15Pipeline {
             has_audio_encoder: self.has_audio_encoder,
             profile: self.profile.clone(),
             status,
+            thermal_governor: Arc::clone(&self.thermal_governor),
             output_hz,
             trace: observation.clone(),
         };

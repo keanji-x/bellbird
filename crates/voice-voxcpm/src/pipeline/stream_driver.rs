@@ -65,6 +65,7 @@ pub(super) struct StreamJob {
     pub(super) has_audio_encoder: bool,
     pub(super) profile: DeviceProfile,
     pub(super) status: Arc<AtomicU8>,
+    pub(super) thermal_governor: Arc<std::sync::Mutex<thermal::ThermalGovernor>>,
     pub(super) output_hz: u32,
     pub(super) trace: observation::Observation,
 }
@@ -146,7 +147,6 @@ impl StreamJob {
         let mut last_perf_hint = self.htp_perf_hint;
         let mut last_prefill_pulse = false;
         let mut last_native_sr = 0u32;
-        let mut governor = thermal::ThermalGovernor::new();
         let total_pcm_samples = Arc::new(AtomicUsize::new(0));
         let native_pcm_samples = Arc::new(AtomicU64::new(0));
         let _check = self.checking.then(observation::public_check);
@@ -188,7 +188,7 @@ impl StreamJob {
                 last_profile_label = format!("{exec_profile:?}");
                 last_native_sr = eng.dims.sample_rate;
 
-                let (mut ar_pool, voc_pool) = self.build_pools(exec_profile, &mut governor);
+                let (mut ar_pool, voc_pool) = self.build_pools(exec_profile);
                 last_ar_threads = ar_pool.num_threads();
                 last_voc_threads = voc_pool.num_threads();
 
@@ -252,7 +252,6 @@ impl StreamJob {
                     eng,
                     &ar_pool,
                     htp_offloaded,
-                    &mut governor,
                     (anchor, anchor_start, setup_ms),
                 ) {
                     Ok(pair) => pair,
@@ -312,7 +311,6 @@ impl StreamJob {
                         active_prompt,
                         &mut ar_pool,
                         &patch_tx,
-                        &mut governor,
                         (htp_offloaded, lm_offloaded),
                         (&mut last_perf_hint, &mut last_prefill_pulse),
                     );
@@ -432,12 +430,16 @@ impl StreamJob {
     }
 
     #[inline]
-    fn perf_hint_for(
-        &self,
-        governor: &mut thermal::ThermalGovernor,
-        htp_offloaded: bool,
-    ) -> PerfHint {
-        let decision = governor.sample(&self.status);
+    fn sample_thermal(&self) -> thermal::ThermalDecision {
+        self.thermal_governor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sample(&self.status)
+    }
+
+    #[inline]
+    fn perf_hint_for(&self, htp_offloaded: bool) -> PerfHint {
+        let decision = self.sample_thermal();
         let rate_adapt = !parse_bool_env("VOICE_VOX_DISABLE_RATE_ADAPT");
         select_stream_perf_hint(
             htp_offloaded,
@@ -449,14 +451,10 @@ impl StreamJob {
         )
     }
 
-    fn build_pools(
-        &self,
-        exec_profile: ExecutionProfile,
-        governor: &mut thermal::ThermalGovernor,
-    ) -> (ClusterThreadPool, ClusterThreadPool) {
+    fn build_pools(&self, exec_profile: ExecutionProfile) -> (ClusterThreadPool, ClusterThreadPool) {
         let htp_offloaded = exec_profile.uses_accel();
         let lm_offloaded = exec_profile.offloads_lm();
-        let lvl = governor.sample(&self.status).level;
+        let lvl = self.sample_thermal().level;
         let ar_threads = self.select_ar_threads(htp_offloaded, lm_offloaded, lvl);
         let ar_pool =
             ClusterThreadPool::for_role(&self.profile, ClusterRole::PerfSteady, Some(ar_threads));
@@ -493,7 +491,6 @@ impl StreamJob {
         eng: &VoxCpm15Engine<'_>,
         ar_pool: &ClusterThreadPool,
         htp_offloaded: bool,
-        governor: &mut thermal::ThermalGovernor,
         anchor_timing: (observation::Guard, Instant, f64),
     ) -> Result<PromptAndAudit, ColdAnchorError> {
         let (anchor, anchor_start, setup_ms) = anchor_timing;
@@ -503,7 +500,7 @@ impl StreamJob {
         let mut active_prompt = self.initial_prompt.take();
 
         if active_prompt.is_none() && self.is_custom_voice {
-            let anchor_perf_hint = self.perf_hint_for(governor, htp_offloaded);
+            let anchor_perf_hint = self.perf_hint_for(htp_offloaded);
             active_prompt = Some(
                 resolve_custom_voice_prompt(
                     &self.voice_id,
@@ -529,7 +526,7 @@ impl StreamJob {
                     self.voice_id.clone(),
                 )));
             };
-            let anchor_perf_hint = self.perf_hint_for(governor, htp_offloaded);
+            let anchor_perf_hint = self.perf_hint_for(htp_offloaded);
             // The anchor has its own AR loop. Never attribute its EOS, tensors,
             // or patches to the caller, even if it fails before publication.
             let cold = observation::Observation::default();
@@ -670,7 +667,6 @@ impl StreamJob {
         mut active_prompt: Option<(u64, VoxCpmVoicePrompt)>,
         ar_pool: &mut ClusterThreadPool,
         patch_tx: &mpsc::SyncSender<VocMsg>,
-        governor: &mut thermal::ThermalGovernor,
         offload: (bool, bool),
         telemetry: (&mut PerfHint, &mut bool),
     ) -> Result<(), TtsError> {
@@ -696,7 +692,7 @@ impl StreamJob {
                 return Err(TtsError::Cancelled);
             }
             let sentence = &sentence_obj.spoken;
-            let decision = governor.sample(&self.status);
+            let decision = self.sample_thermal();
             let lvl = decision.level;
             self.refresh_ar_pool(ar_pool, htp_offloaded, lm_offloaded, lvl);
             if active_prompt.is_none() && !self.is_custom_voice {
@@ -764,6 +760,7 @@ impl StreamJob {
                 &cfg,
                 &self.cancel,
                 Some(&self.status),
+                Some(&self.thermal_governor),
                 |_idx, patch| {
                     if s_idx == 0 && emitted_patches == 0 {
                         self.trace.update(|s| {
