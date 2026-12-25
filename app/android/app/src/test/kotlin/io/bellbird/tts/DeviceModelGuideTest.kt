@@ -9,7 +9,10 @@ import io.bellbird.tts.packaging.SOC_GUIDE_SPECS
 import io.bellbird.tts.packaging.UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED
 import io.bellbird.tts.packaging.UNSUPPORTED_REASON_NON_QUALCOMM_NPU
 import io.bellbird.tts.packaging.UNSUPPORTED_REASON_V69_NO_W4A16
+import io.bellbird.tts.packaging.hasWordPrefixToken
 import io.bellbird.tts.packaging.isAllowedExternalUrl
+import io.bellbird.tts.packaging.matchesModelToken
+import io.bellbird.tts.packaging.parseAsciiPositiveSocId
 import io.bellbird.tts.packaging.resolveDeviceModelGuideInfo
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -729,5 +732,302 @@ class DeviceModelGuideTest {
         assertFalse(isAllowedExternalUrl("https://user@keanji-x.github.io/bellbird/download.html"))
         assertFalse(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/../other"))
         assertFalse(isAllowedExternalUrl("https://keanji-x.github.io/bellbird/download.html extra"))
+    }
+
+    @Test
+    fun strictTokenBoundaryRejectsLooseSuffixAndHardwareBoardModelScanning() {
+        assertTrue(matchesModelToken("SM8750", "SM8750"))
+        assertTrue(matchesModelToken("sm8750-ab", "SM8750"))
+        assertTrue(matchesModelToken("Qualcomm SM8650Q", "SM8650Q"))
+        assertFalse(matchesModelToken("SM8750X", "SM8750"))
+        assertFalse(matchesModelToken("SM8650QQ", "SM8650Q"))
+        assertFalse(matchesModelToken("XSM8750", "SM8750"))
+        assertFalse(matchesModelToken("SM87500", "SM8750"))
+
+        // Unregistered single-letter suffix (SM8750X) must NOT be guessed as SM8750.
+        val unknownSuffix = resolveDeviceModelGuideInfo(
+            socModel = "SM8750X",
+            hardware = "qcom",
+            board = "",
+        )
+        assertEquals("qualcomm", unknownSuffix.vendor)
+        assertEquals("unknown", unknownSuffix.targetTag)
+        assertEquals("unknown", unknownSuffix.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, unknownSuffix.chipSupportState)
+
+        // Unregistered suffix alone with numeric soc_id must NOT authorize SM8750.
+        val unknownSuffixWithSysfs = resolveDeviceModelGuideInfo(
+            socModel = "SM8750X",
+            hardware = "",
+            board = "",
+            sysfsSocId = 618,
+        )
+        assertEquals("", unknownSuffixWithSysfs.vendor)
+        assertEquals("unknown", unknownSuffixWithSysfs.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, unknownSuffixWithSysfs.chipSupportState)
+
+        // hardware/board carrying SM8750 must NOT match registered model token or authorize soc_id.
+        val hwOnly = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "SM8750",
+            board = "",
+        )
+        assertEquals("qualcomm", hwOnly.vendor)
+        assertEquals("unknown", hwOnly.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, hwOnly.chipSupportState)
+
+        val boardOnly = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "SM8750",
+            sysfsSocId = 618,
+        )
+        assertEquals("", boardOnly.vendor)
+        assertEquals("unknown", boardOnly.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, boardOnly.chipSupportState)
+
+        // socMachine IS scanned as a model field.
+        val machineMatch = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "qcom",
+            board = "",
+            socMachine = "SM8750-AB",
+        )
+        assertEquals("qualcomm", machineMatch.vendor)
+        assertEquals("SM8750", machineMatch.displaySocCode)
+        assertEquals("qnn:v79", machineMatch.targetTag)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, machineMatch.chipSupportState)
+    }
+
+    @Test
+    fun multipleDistinctModelsInSingleFieldOrAcrossModelAndMachineConflict() {
+        val multiInModel = resolveDeviceModelGuideInfo(
+            socModel = "SM8650 / SM8750",
+            hardware = "qcom",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("", multiInModel.vendor)
+        assertEquals("unknown", multiInModel.targetTag)
+        assertEquals("", multiInModel.hexagonArch)
+        assertEquals("unknown", multiInModel.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, multiInModel.chipSupportState)
+        assertEquals("", multiInModel.unsupportedReason)
+        assertEquals(MODEL_GUIDE_OTHER_URL, multiInModel.downloadUrl)
+
+        val multiInMachine = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "qcom",
+            board = "",
+            socMachine = "SM8650 SM8750",
+        )
+        assertEquals("", multiInMachine.vendor)
+        assertEquals("unknown", multiInMachine.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, multiInMachine.chipSupportState)
+
+        val modelVsMachine = resolveDeviceModelGuideInfo(
+            socModel = "SM8650",
+            hardware = "qcom",
+            board = "",
+            socMachine = "SM8750",
+            sysfsSocId = 557,
+        )
+        assertEquals("", modelVsMachine.vendor)
+        assertEquals("unknown", modelVsMachine.targetTag)
+        assertEquals("", modelVsMachine.hexagonArch)
+        assertEquals("unknown", modelVsMachine.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, modelVsMachine.chipSupportState)
+        assertEquals(MODEL_GUIDE_OTHER_URL, modelVsMachine.downloadUrl)
+    }
+
+    @Test
+    fun boardIsolationAndExtendedVendorSignalsAndAsciiSocIdParser() {
+        // ro.product.board=qcom must NOT count as positive Qualcomm vendor evidence.
+        val boardQcomOnly = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "qcom",
+            sysfsSocId = 618,
+        )
+        assertEquals("", boardQcomOnly.vendor)
+        assertEquals("unknown", boardQcomOnly.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, boardQcomOnly.chipSupportState)
+
+        // Arbitrary SM8750 in hardware MUST NOT authorize numeric sysfs soc_id=618.
+        val hwSm8750WithSysfs = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "SM8750",
+            board = "",
+            sysfsSocId = 618,
+        )
+        assertEquals("unknown", hwSm8750WithSysfs.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, hwSm8750WithSysfs.chipSupportState)
+
+        // New optional socManufacturer / socFamily / boardPlatform signals authorize numeric soc_id.
+        val fromManufacturer = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            sysfsSocId = 618,
+            socManufacturer = "QTI",
+        )
+        assertEquals("qualcomm", fromManufacturer.vendor)
+        assertEquals("qnn:v79", fromManufacturer.targetTag)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, fromManufacturer.chipSupportState)
+
+        val fromFamily = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            sysfsSocId = 696,
+            socFamily = "Snapdragon",
+        )
+        assertEquals("SM8650Q", fromFamily.displaySocCode)
+        assertEquals("qnn:v75", fromFamily.targetTag)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, fromFamily.chipSupportState)
+
+        // Contrasted with board="qcom" above, explicit boardPlatform="qcom" authorizes numeric soc_id.
+        val fromBoardPlatform = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            sysfsSocId = 618,
+            boardPlatform = "qcom",
+        )
+        assertEquals("qualcomm", fromBoardPlatform.vendor)
+        assertEquals("qnn:v79", fromBoardPlatform.targetTag)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, fromBoardPlatform.chipSupportState)
+
+        // Strict ASCII positive integer soc_id parser.
+        assertEquals(618, parseAsciiPositiveSocId("618"))
+        assertEquals(519, parseAsciiPositiveSocId("  +519\n"))
+        assertEquals(519, parseAsciiPositiveSocId("00519"))
+        assertEquals(Int.MAX_VALUE, parseAsciiPositiveSocId(Int.MAX_VALUE.toString()))
+        assertEquals(null, parseAsciiPositiveSocId(null))
+        assertEquals(null, parseAsciiPositiveSocId(""))
+        assertEquals(null, parseAsciiPositiveSocId("+"))
+        assertEquals(null, parseAsciiPositiveSocId("0"))
+        assertEquals(null, parseAsciiPositiveSocId("+0"))
+        assertEquals(null, parseAsciiPositiveSocId("-519"))
+        assertEquals(null, parseAsciiPositiveSocId("++519"))
+        assertEquals(null, parseAsciiPositiveSocId("６１８"))
+        assertEquals(null, parseAsciiPositiveSocId("519a"))
+        assertEquals(null, parseAsciiPositiveSocId("2147483648"))
+        assertEquals(null, parseAsciiPositiveSocId("999999999999999"))
+    }
+
+    @Test
+    fun multiNonQualcommVendorConflictAndRockchipClassification() {
+        // Multi-non-Qualcomm vendors in one field must fail-closed even with litertPluginBundled=true.
+        val multiOneField = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "",
+            litertPluginBundled = true,
+            socManufacturer = "MediaTek Samsung",
+        )
+        assertEquals("", multiOneField.vendor)
+        assertEquals("unknown", multiOneField.targetTag)
+        assertEquals("unknown", multiOneField.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, multiOneField.chipSupportState)
+        assertEquals("", multiOneField.unsupportedReason)
+        assertEquals(MODEL_GUIDE_OTHER_URL, multiOneField.downloadUrl)
+
+        // Registered non-Qualcomm token vs different non-Qualcomm vendor in hardware must conflict.
+        val mt6991VsExynos = resolveDeviceModelGuideInfo(
+            socModel = "MT6991",
+            hardware = "exynos",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("", mt6991VsExynos.vendor)
+        assertEquals("unknown", mt6991VsExynos.targetTag)
+        assertEquals("unknown", mt6991VsExynos.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, mt6991VsExynos.chipSupportState)
+        assertEquals("", mt6991VsExynos.unsupportedReason)
+
+        // Build.BOARD (ro.product.board) must be completely isolated from vendor identification,
+        // conflict detection, and LiteRT self_probe authorization.
+        val boardMtkOnly = resolveDeviceModelGuideInfo(
+            socModel = "",
+            hardware = "",
+            board = "mt6991",
+            litertPluginBundled = true,
+        )
+        assertEquals("", boardMtkOnly.vendor)
+        assertEquals("unknown", boardMtkOnly.targetTag)
+        assertEquals("unknown", boardMtkOnly.supportTier)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, boardMtkOnly.chipSupportState)
+
+        // Word-prefix alignment with Rust HAL (e.g. ums512 matches UMS<digit>).
+        assertTrue(hasWordPrefixToken("ums512", "UMS"))
+        assertTrue(hasWordPrefixToken("mt6991_evb", "MT6"))
+        assertTrue(hasWordPrefixToken("rk3588s", "RK35"))
+        assertFalse(hasWordPrefixToken("s5ex", "S5E"))
+        assertFalse(hasWordPrefixToken("myrk3588", "RK35"))
+
+        val mt6991VsUms512 = resolveDeviceModelGuideInfo(
+            socModel = "MT6991",
+            hardware = "ums512",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("", mt6991VsUms512.vendor)
+        assertEquals("unknown", mt6991VsUms512.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, mt6991VsUms512.chipSupportState)
+
+        val sm8750VsUms512 = resolveDeviceModelGuideInfo(
+            socModel = "SM8750",
+            hardware = "ums512",
+            board = "",
+        )
+        assertEquals("", sm8750VsUms512.vendor)
+        assertEquals("unknown", sm8750VsUms512.targetTag)
+        assertEquals(CHIP_SUPPORT_NEEDS_ADAPTATION, sm8750VsUms512.chipSupportState)
+
+        // Rockchip must classify as unsupported non_qualcomm_npu even with litertPluginBundled=true.
+        val rk3588 = resolveDeviceModelGuideInfo(
+            socModel = "RK3588S",
+            hardware = "rockchip",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("rockchip", rk3588.vendor)
+        assertEquals("unsupported", rk3588.supportTier)
+        assertEquals(CHIP_SUPPORT_UNSUPPORTED, rk3588.chipSupportState)
+        assertEquals(UNSUPPORTED_REASON_NON_QUALCOMM_NPU, rk3588.unsupportedReason)
+    }
+
+    @Test
+    fun displayOnlyNonQualcommAliasesNeverEnableLitertSelfProbe() {
+        val aliasOnlyCases = listOf(
+            Triple("GS401", "google", UNSUPPORTED_REASON_NON_QUALCOMM_NPU),
+            Triple("MT1234", "mediatek", UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED),
+            Triple("HELIO", "mediatek", UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED),
+            Triple("TENSORBOARD", "google", UNSUPPORTED_REASON_NON_QUALCOMM_NPU),
+        )
+        for ((token, expectedVendor, expectedReason) in aliasOnlyCases) {
+            val info = resolveDeviceModelGuideInfo(
+                socModel = token,
+                hardware = "",
+                board = "",
+                litertPluginBundled = true,
+            )
+            assertEquals("vendor for $token", expectedVendor, info.vendor)
+            assertEquals("supportTier for $token", "unsupported", info.supportTier)
+            assertEquals("state for $token", CHIP_SUPPORT_UNSUPPORTED, info.chipSupportState)
+            assertEquals("reason for $token", expectedReason, info.unsupportedReason)
+        }
+
+        // Upgrading display-only alias when another primary field carries HAL auth evidence.
+        val gs401WithGoogle = resolveDeviceModelGuideInfo(
+            socModel = "GS401",
+            hardware = "Google",
+            board = "",
+            litertPluginBundled = true,
+        )
+        assertEquals("google", gs401WithGoogle.vendor)
+        assertEquals("self_probe", gs401WithGoogle.supportTier)
+        assertEquals(CHIP_SUPPORT_SUPPORTED, gs401WithGoogle.chipSupportState)
     }
 }
