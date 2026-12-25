@@ -499,9 +499,9 @@ class EndlessRadioScheduler {
   /// - `critical` -> `0.0` (100% local loop, never silent)
   /// - `N == 0` or `N == 1` -> `1.0` (bootstrap #1 and #2 as distinct Fresh tracks)
   /// - `replayStreak >= 3` (non-severe/critical) -> `1.0` (anti-streak guard)
-  /// - `N == 2` -> `0.75` (capped by thermal)
-  /// - `N in 3..5` -> `0.60` (capped by thermal)
-  /// - `N >= 6` -> `normal 0.40 / moderate 0.25 / severe 0.10 / critical 0.00`
+  /// - `N == 2` -> `0.75` (capped by thermalBase under moderate/severe)
+  /// - `N in 3..5` -> `0.50` (capped by thermalBase under moderate/severe)
+  /// - `N >= 6` -> `normal 0.35 / moderate 0.20 / severe 0.00 / critical 0.00`
   static double computeFreshProbability({
     required int totalStationPoolCount,
     required String thermalLevel,
@@ -517,16 +517,17 @@ class EndlessRadioScheduler {
       return 1.0;
     }
     final thermalBase = switch (thermalLevel) {
-      'moderate' => 0.25,
-      'severe' => 0.10,
+      'moderate' => 0.20,
+      'severe' => 0.00,
       'critical' => 0.00,
-      _ => 0.40,
+      _ => 0.35,
     };
+    final isThrottled = thermalLevel == 'moderate' || thermalLevel == 'severe';
     if (totalStationPoolCount == 2) {
-      return thermalLevel == 'severe' ? min(0.75, thermalBase) : 0.75;
+      return isThrottled ? min(0.75, thermalBase) : 0.75;
     }
     if (totalStationPoolCount <= 5) {
-      return thermalLevel == 'severe' ? min(0.60, thermalBase) : 0.60;
+      return isThrottled ? min(0.50, thermalBase) : 0.50;
     }
     return thermalBase;
   }
@@ -665,8 +666,8 @@ class EndlessRadioScheduler {
   static const int defaultVoiceSwitchPrefillMs = 1500;
   static const int lowRunwayWatermarkMs = 45000;
   static const int expandInterludeRunwayMs = 120000;
-  static const int fullBankRunwayMs = 180000;
-  static const int wakeRunwayMs = 110000;
+  static const int fullBankRunwayMs = 95000;
+  static const int wakeRunwayMs = 55000;
   static const double highRtfThreshold = 1.32;
   static const double maxSafeRtf = 100.0;
   static const int estimatedInterludeWavBytes = 5800000;
@@ -785,7 +786,7 @@ class EndlessRadioScheduler {
 
   /// Safe-inventory runway scheduler decision balancing fresh creation, local
   /// interlude rotation, cache budget (`24` tracks / `140 MiB`), NPU sleep
-  /// hysteresis (`>= 180s` sleep, `< 110s` wake), and honest `pauseCooldown`
+  /// hysteresis (`>= 95s` sleep, `< 55s` wake), and honest `pauseCooldown`
   /// when `critical` thermal hits a station with zero local assets.
   RadioRunwayDecision evaluateRunway({
     required RadioSchedulerContext ctx,

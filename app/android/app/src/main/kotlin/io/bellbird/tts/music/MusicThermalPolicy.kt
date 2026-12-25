@@ -18,10 +18,12 @@ internal object MusicThermalPolicy {
     const val STATUS_SEVERE = 3
     const val STATUS_CRITICAL = 4
 
-    // Battery temperature thresholds in tenths of °C (BatteryManager.EXTRA_TEMPERATURE).
-    const val BATTERY_LIGHT_TENTHS_C = 395
-    const val BATTERY_MODERATE_TENTHS_C = 430
-    const val BATTERY_CRITICAL_TENTHS_C = 465
+    // Battery temperature thresholds in tenths of °C (BatteryManager.EXTRA_TEMPERATURE),
+    // calibrated for ~4.5-5.5 °C skin-over-battery delta on handheld hardware.
+    const val BATTERY_LIGHT_TENTHS_C = 355
+    const val BATTERY_MODERATE_TENTHS_C = 380
+    const val BATTERY_SEVERE_TENTHS_C = 410
+    const val BATTERY_CRITICAL_TENTHS_C = 440
 
     /**
      * Maps Android `BatteryManager.EXTRA_TEMPERATURE` (tenths of °C) to a normalized thermal
@@ -31,7 +33,8 @@ internal object MusicThermalPolicy {
     fun batteryTenthsCToThermalLevel(tenthsC: Int): Int = when {
         tenthsC < BATTERY_LIGHT_TENTHS_C -> STATUS_NONE
         tenthsC < BATTERY_MODERATE_TENTHS_C -> STATUS_LIGHT
-        tenthsC < BATTERY_CRITICAL_TENTHS_C -> STATUS_MODERATE
+        tenthsC < BATTERY_SEVERE_TENTHS_C -> STATUS_MODERATE
+        tenthsC < BATTERY_CRITICAL_TENTHS_C -> STATUS_SEVERE
         else -> STATUS_CRITICAL
     }
 
@@ -42,17 +45,13 @@ internal object MusicThermalPolicy {
     }
 
     /**
-     * Resolves prebuffer backoff advice separately from native NPU PerfHint scaling:
-     * OS and battery-driven thermal states up through `MODERATE` keep prebuffering flowing
-     * smoothly on `npuReleased` (`NORMAL`) without artificial 50% / 3 s stalls. Only true
-     * OS `SEVERE`/`CRITICAL` or battery `>= 46.5 °C` triggers prebuffer backoff/pause.
+     * Resolves prebuffer/scheduler thermal advice directly from `max(osStatus, batteryLevel)` so
+     * Dart sees real `MODERATE`/`SEVERE` levels before skin temperature exceeds 40 °C.
+     * `MODERATE` keeps `prebufferCooldownMs = 0L` so playback shifts toward local tracks smoothly
+     * without introducing artificial hard stalls.
      */
     fun fromPrebufferStatus(osStatus: Int, batteryTenthsC: Int): MusicThermalAdvice =
-        if (batteryTenthsCToThermalLevel(batteryTenthsC) >= STATUS_CRITICAL) {
-            CRITICAL
-        } else {
-            fromStatus(osStatus)
-        }
+        fromStatus(effectiveThermalLevel(osStatus, batteryTenthsC))
 
     val NORMAL = MusicThermalAdvice(
         levelName = "normal",
@@ -63,8 +62,8 @@ internal object MusicThermalPolicy {
     )
     val MODERATE = MusicThermalAdvice(
         levelName = "moderate",
-        prebufferTriggerRatio = 0.50,
-        prebufferCooldownMs = 3_000L,
+        prebufferTriggerRatio = 0.30,
+        prebufferCooldownMs = 0L,
         allowPrebuffer = true,
         perfDegraded = false,
     )
@@ -84,7 +83,8 @@ internal object MusicThermalPolicy {
     )
 
     fun fromStatus(status: Int): MusicThermalAdvice = when {
-        status <= STATUS_MODERATE -> NORMAL
+        status <= STATUS_LIGHT -> NORMAL
+        status == STATUS_MODERATE -> MODERATE
         status == STATUS_SEVERE -> SEVERE
         else -> CRITICAL
     }

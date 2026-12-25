@@ -15,7 +15,7 @@ import 'music_radio_policy.dart';
 /// 2. Background NPU ONLY renders 100% complete tracks into `MusicSessionCache`.
 /// 3. A completed background job NEVER cuts or interrupts a playing/paused
 ///    foreground track; it stages the track for zero-gap EOF if the replay slot
-///    is empty, then immediately chains the next background job when runway allows.
+///    is empty, then puts NPU to sleep for the rest of the foreground turn.
 class MusicAsyncQueueDriver {
   MusicAsyncQueueDriver({
     required this.bridge,
@@ -306,14 +306,17 @@ class MusicAsyncQueueDriver {
               _onCommitPendingFavorites(segId);
             }
             // Hard invariant: NEVER interrupt a playing or paused foreground track.
+            // Produce at most one track per foreground turn, then let NPU sleep at 0 W.
             if (snap.isPlaying || snap.isPaused) {
               if (!revoked) {
                 if (snap.isPaused && continuation.bufferingPaused) {
                   _pausedReadySegmentId = segId;
                 }
                 _onStageTrackIfIdle(segId, presetId);
+                _npuSleeping = true;
+              } else {
+                ensureProducing();
               }
-              ensureProducing();
             } else if ((snap.isIdle ||
                     (snap.isGenerating && _waitingResumeForCommit)) &&
                 _canProduceMode) {

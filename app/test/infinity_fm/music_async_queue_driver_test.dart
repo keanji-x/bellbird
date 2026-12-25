@@ -27,7 +27,7 @@ MusicCachedTrack _cachedTrack(
 
 void main() {
   group('MusicAsyncQueueDriver (pure decoupled async disk queue)', () {
-    test('cached job completing mid-song NEVER interrupts foreground, stages for EOF, and chains next job', () async {
+    test('cached job completing mid-song NEVER interrupts foreground, stages for EOF, sleeps NPU, and wakes next turn', () async {
       final fake = FakeVoicePlatformBridge()
         ..musicSessionHistory = MusicSessionHistory(
           tracks: [_cachedTrack('trk_1', seed: 101)],
@@ -84,7 +84,24 @@ void main() {
       expect(fake.musicStageLocalNextCalls, hasLength(1));
       expect(fake.musicStageLocalNextCalls.single.id, job1.segmentId);
 
-      // Immediately chains background job #2 since runway < 180s!
+      // Duty-cycle cooling: after staging job #1, NPU sleeps for the rest of this turn.
+      expect(ctrl.prebuffering, isFalse);
+      expect(fake.musicRenderToCacheCalls, hasLength(1));
+
+      // Entering the next turn wakes NPU on demand once runway drops below wakeRunwayMs.
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: job1.segmentId,
+          positionMs: 10000,
+          durationMs: 58240,
+          seekableMs: 58240,
+          activeTrackSource: 'cached',
+          playbackInstanceId: 2,
+          eventSeq: 1,
+        ),
+      );
+      await pumpEventQueue();
       expect(fake.musicRenderToCacheCalls, hasLength(2));
       expect(fake.musicRenderToCacheCalls.last.segmentId, isNot(job1.segmentId));
     });

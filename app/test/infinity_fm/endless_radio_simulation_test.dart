@@ -460,18 +460,18 @@ void main() {
     );
     expect(streakBroken.slot?.source, RadioSlotSource.fresh);
 
-    // Sleep/wake hysteresis: >=180s sleeps, stays sleeping at 130s, wakes at 95s.
-    final sleep180 = sched.evaluateRunway(
+    // Sleep/wake hysteresis: >=95s sleeps, stays sleeping at 70s, wakes at 50s.
+    final sleep95 = sched.evaluateRunway(
       ctx: const RadioSchedulerContext(presetId: 'lofi_piano', wantVocal: true, thermalLevel: 'normal'),
       catalog: [interlude],
       runway: EndlessRadioScheduler.computeRunway(
         catalog: [interlude],
         presetId: 'lofi_piano',
-        remainingCurrentMs: 185000,
+        remainingCurrentMs: 100000,
         queuedLocalDurationMs: 0,
       ),
     );
-    expect([sleep180.directive, sleep180.shouldSleepNpu], [RunwayThermalDirective.sleepCool, true]);
+    expect([sleep95.directive, sleep95.shouldSleepNpu], [RunwayThermalDirective.sleepCool, true]);
     expect(
       sched.evaluateRunway(
         ctx: const RadioSchedulerContext(presetId: 'lofi_piano', wantVocal: true, thermalLevel: 'normal'),
@@ -479,7 +479,7 @@ void main() {
         runway: EndlessRadioScheduler.computeRunway(
           catalog: [interlude],
           presetId: 'lofi_piano',
-          remainingCurrentMs: 130000,
+          remainingCurrentMs: 70000,
           queuedLocalDurationMs: 0,
         ),
         npuCurrentlySleeping: true,
@@ -493,7 +493,7 @@ void main() {
         runway: EndlessRadioScheduler.computeRunway(
           catalog: [interlude],
           presetId: 'lofi_piano',
-          remainingCurrentMs: 95000,
+          remainingCurrentMs: 50000,
           queuedLocalDurationMs: 0,
         ),
         npuCurrentlySleeping: true,
