@@ -1230,9 +1230,10 @@ class MusicRadioController extends ChangeNotifier {
       }
       if (cached != null && _tracker.playTurnId == turnAtStart) {
         _eventApplier.expectInitialInstanceFor(id);
+        final isFreshProduction = _asyncQueue.consumeUnplayedFresh(id);
         _tracker.beginTurn(
           canonicalId: cached.toCatalogTrack().canonicalId,
-          isReplay: true,
+          isReplay: !isFreshProduction,
         );
       }
       if (cached != null) {

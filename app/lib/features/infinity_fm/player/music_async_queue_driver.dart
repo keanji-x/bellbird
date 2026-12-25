@@ -48,6 +48,7 @@ class MusicAsyncQueueDriver {
   });
 
   static const int maxErrorRetries = 1;
+  static const int _maxUnplayedFreshIds = 32;
 
   final VoicePlatformBridge bridge;
   final MusicContinuationState continuation;
@@ -85,6 +86,7 @@ class MusicAsyncQueueDriver {
   final void Function(String segmentId, int plannedDurationMs)? _onJobStarted;
   final void Function(String segmentId, int actualProducedMs)? _onJobCompleted;
 
+  final Set<String> _unplayedFreshIds = <String>{};
   String? _activeJobId;
   String? _activeSegmentId;
   String? _activePresetId;
@@ -102,6 +104,20 @@ class MusicAsyncQueueDriver {
   int _stageTotal = 0;
 
   bool get isProducing => _activeJobId != null || _committingSegmentId != null;
+
+  void _markUnplayedFresh(String segId) {
+    if (segId.isEmpty) return;
+    _unplayedFreshIds.remove(segId);
+    _unplayedFreshIds.add(segId);
+    while (_unplayedFreshIds.length > _maxUnplayedFreshIds) {
+      _unplayedFreshIds.remove(_unplayedFreshIds.first);
+    }
+  }
+
+  /// Returns true once when [segId] was freshly produced in the background and
+  /// is now entering foreground playback for the very first time (not a replay).
+  bool consumeUnplayedFresh(String segId) =>
+      segId.isNotEmpty && _unplayedFreshIds.remove(segId);
   bool get isCommitting => _committingSegmentId != null;
   bool get isWaitingForResume => _waitingResumeForCommit;
   String? get pausedReadySegmentId => _pausedReadySegmentId;
@@ -305,6 +321,7 @@ class MusicAsyncQueueDriver {
             // occurring during history reload never stage or play stale audio.
             final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
             if (!revoked) {
+              _markUnplayedFresh(segId);
               _onCommitPendingFavorites(segId);
             }
             // Hard invariant: NEVER interrupt a playing or paused foreground track.
@@ -414,6 +431,7 @@ class MusicAsyncQueueDriver {
 
   void clearLocalStateOnly() {
     _nextStartSeq++;
+    _unplayedFreshIds.clear();
     _committingSegmentId = null;
     _pausedReadySegmentId = null;
     _waitingResumeForCommit = false;
