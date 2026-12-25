@@ -290,39 +290,13 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     final bufferedProgress = waveTotalMs > 0
         ? (_vs.seekableMs / waveTotalMs).clamp(0.0, 1.0)
         : 0.0;
-    final isRollingWaiting =
-        _vs.rollingContinuation &&
-        _vs.playingFavoriteId == null &&
-        _vs.playingCachedId == null &&
-        !hasResume &&
-        (_vs.waitingForLatePrebuffer || _vs.isPromotedBuffering);
-    final isRollingActive =
-        _vs.rollingContinuation &&
-        _vs.playingFavoriteId == null &&
-        _vs.playingCachedId == null &&
-        !hasResume &&
-        (_vs.state == MusicPlaybackState.playing ||
-            _vs.state == MusicPlaybackState.paused ||
-            isRollingWaiting);
-    final rollingTotalMs = (_vs.rollingAccumulatedMs + _vs.positionMs).clamp(
-      0,
-      35999000,
-    );
-    final showRollingExtended =
-        isRollingActive && _vs.rollingSegmentCount > 1 && !hasResume;
-    final currentLabel = _scrubPreviewMs != null
-        ? formatRadioTimecode(posMs)
-        : (isRollingActive
-              ? '${formatRadioTimecode(rollingTotalMs)} ∞'
-              : formatRadioTimecode(posMs));
+    final currentLabel = formatRadioTimecode(posMs);
     final hasKnownTotal =
         hasRealDuration ||
         _vs.state != MusicPlaybackState.idle ||
         _vs.durationMs > 0 ||
         _vs.seekableMs > 0;
-    final endLabel = showRollingExtended
-        ? s.radioRollingExtendedCount(_vs.rollingSegmentCount)
-        : hasKnownTotal
+    final endLabel = hasKnownTotal
         ? (hasRealDuration
               ? formatRadioTimecode(_vs.durationMs)
               : formatRadioTimecode(waveTotalMs))
@@ -531,9 +505,6 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                       currentLabel: currentLabel,
                       endLabel: endLabel,
                       currentLabelKey: const Key('music_timecode_text'),
-                      endLabelKey: showRollingExtended
-                          ? const Key('music_rolling_extended_text')
-                          : null,
                       seekSessionKey: _currentTrackKey,
                       onSeekChanged: canSeek
                           ? (p) {
@@ -822,14 +793,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                     _vs.stagedReplayReady &&
                     (_vs.upNextSource == 'favorite' ||
                         _vs.upNextSource == 'cached')))) {
-          final bufferedSecs =
-              (_vs.bufferedMs > 0
-                      ? _vs.bufferedMs / 1000
-                      : _vs.tune.effectiveDurationSecs)
-                  .round();
-          final readyLabel = _vs.rollingContinuation
-              ? s.radioRollingUpNextReadyTap(bufferedSecs)
-              : s.radioUpNextReadyTap;
+          final readyLabel = s.radioUpNextReadyTap;
           final sourceGlyph = switch (_vs.upNextSource) {
             'favorite' => '♥',
             'cached' => '↺',
@@ -863,9 +827,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
               ? s.radioUpNextPreparingPct(pct)
               : stageText != null
               ? s.radioUpNextPreparingStage(stageText)
-              : (_vs.rollingContinuation
-                    ? s.radioRollingActiveHint
-                    : s.radioStatusPlayingPreparing);
+              : s.radioStatusPlayingPreparing;
           final stagedGlyph = _vs.stagedReplayReady
               ? switch (_vs.upNextSource) {
                   'favorite' => '♥',
@@ -887,9 +849,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             TriadLedState.idle,
             TriadLedState.idle,
           ],
-          label: _vs.rollingContinuation
-              ? s.radioRollingActiveHint
-              : s.radioStatusPlayingPreparing,
+          label: s.radioStatusPlayingPreparing,
           labelKey: const Key('music_status_text'),
           liveRegion: true,
         );

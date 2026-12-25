@@ -361,10 +361,7 @@ class BraunRadioPoster extends StatelessWidget {
                             painter: _FmGlassWindowPainter(
                               theme: t,
                               frequencyMhz: payload.frequencyMhz,
-                              isRolling: payload.isRolling,
-                              statusText: payload.isRolling
-                                  ? s.radioPosterRollingBadge
-                                  : s.radioPosterOnAirBadge,
+                              statusText: s.radioPosterOnAirBadge,
                             ),
                           ),
                         ),
@@ -723,13 +720,11 @@ class _FmGlassWindowPainter extends CustomPainter {
   const _FmGlassWindowPainter({
     required this.theme,
     required this.frequencyMhz,
-    required this.isRolling,
     required this.statusText,
   });
 
   final BraunRadioChassisTheme theme;
   final double frequencyMhz;
-  final bool isRolling;
   final String statusText;
 
   @override
@@ -748,7 +743,7 @@ class _FmGlassWindowPainter extends CustomPainter {
         ..strokeWidth = 0.9 * s,
     );
 
-    // Top row: FM · MHz + ON AIR / ∞ ROLLING status dot.
+    // Top row: FM · MHz + ON AIR status dot.
     final tpStyle = TextStyle(
       color: const Color(0xFFE6EDF2).withValues(alpha: 0.55),
       fontSize: 6.5 * s,
@@ -757,8 +752,8 @@ class _FmGlassWindowPainter extends CustomPainter {
     );
     _drawText(canvas, 'FM  ·  MHz', Offset(11 * s, 8 * s), tpStyle);
 
-    final statusColor = isRolling ? theme.glassAccent : const Color(0xFFE2F1FA);
-    final dotCenter = Offset(size.width - (isRolling ? 62 : 50) * s, 12.2 * s);
+    const statusColor = Color(0xFFE2F1FA);
+    final dotCenter = Offset(size.width - 50 * s, 12.2 * s);
     canvas.drawCircle(dotCenter, 2.3 * s, Paint()..color = theme.glassAccent);
     _drawText(
       canvas,
@@ -857,7 +852,6 @@ class _FmGlassWindowPainter extends CustomPainter {
   bool shouldRepaint(_FmGlassWindowPainter old) =>
       old.theme != theme ||
       (old.frequencyMhz - frequencyMhz).abs() > 0.01 ||
-      old.isRolling != isRolling ||
       old.statusText != statusText;
 }
 

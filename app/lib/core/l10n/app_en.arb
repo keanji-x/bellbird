@@ -523,7 +523,7 @@
   "radioStageDecode": "Decode",
   "radioStatusIdle": "Tap play to start endless radio",
   "radioStatusPaused": "Paused · tap to resume",
-  "radioStatusPlayingPreparing": "∞ Endless mode · Preparing next…",
+  "radioStatusPlayingPreparing": "Radio playing",
   "radioStatusPlayingFavorite": "Playing saved WAV clip",
   "radioStatusLockedPlaying": "Playing pinned song",
   "radioStatusLockedCompleted": "This take finished",
@@ -555,7 +555,6 @@
   "radioQualityI": "I Fast",
   "radioQualityII": "II Balanced",
   "radioQualityIII": "III Studio",
-  "radioProbeAction": "Probe",
   "radioWriteLyricsEntry": "Write lyrics",
   "radioStationCreateTitle": "New Station",
   "radioStationEditTitle": "Edit Station",
@@ -586,7 +585,6 @@
   "radioSectionBridge": "Bridge",
   "radioSectionOutro": "Outro",
   "radioSectionInterlude": "Interlude",
-  "radioAddInterlude": "Interlude",
   "radioRemoveBlock": "Remove section",
   "radioLibraryArchiveTitle": "Archive",
   "radioTabSongs": "Songs",
@@ -687,15 +685,6 @@
     }
   },
   "radioPromoteFavoriteTooltip": "Save to favorites",
-  "radioRollingActiveHint": "Rolling motif · Extending session",
-  "radioRollingExtendedCount": "Extended {count} segments",
-  "@radioRollingExtendedCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "radioUpNextPreparingPct": "Arranging next · {pct}%",
   "@radioUpNextPreparingPct": {
     "placeholders": {
@@ -713,14 +702,6 @@
     }
   },
   "radioUpNextReadyTap": "Next track ready · Tap to play ›",
-  "radioRollingUpNextReadyTap": "Next segment ready +{bufferedSecs}s · Tap ›",
-  "@radioRollingUpNextReadyTap": {
-    "placeholders": {
-      "bufferedSecs": {
-        "type": "int"
-      }
-    }
-  },
   "radioSharePosterTooltip": "Share radio poster",
   "radioImportPosterTooltip": "Import radio poster",
   "radioShareTrackTitle": "Send a Portable Radio",
@@ -786,7 +767,6 @@
   },
   "radioPosterScanCaption": "OFFLINE NPU · SCAN TO REPLAY",
   "radioPosterScanStationCaption": "PUNCH MATRIX · RS-ECC",
-  "radioPosterRollingBadge": "∞ ROLLING",
   "radioPosterOnAirBadge": "ON AIR",
   "settingsImportPosterTitle": "Import Radio Poster",
   "settingsImportPosterSubtitle": "Decode recipe from photo library",

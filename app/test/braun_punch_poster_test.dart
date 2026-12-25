@@ -293,7 +293,6 @@ void main() {
       for (var pIdx = 0; pIdx < 8; pIdx++) {
         final payload = PunchPayload(
           isTrack: true,
-          isRolling: pIdx.isEven,
           usesBuiltinCaption: false,
           paletteIndex: pIdx,
           frequencyMhz: 93.6,
@@ -330,7 +329,6 @@ void main() {
       // Station poster bottom nameplate displays RS-ECC instead of RS 25%.
       const stationPayload = PunchPayload(
         isTrack: false,
-        isRolling: false,
         usesBuiltinCaption: true,
         paletteIndex: 1,
         frequencyMhz: 88.4,
@@ -372,7 +370,6 @@ void main() {
         final bridge = FakeVoicePlatformBridge();
         const trackPayload = PunchPayload(
           isTrack: true,
-          isRolling: false,
           usesBuiltinCaption: false,
           paletteIndex: 3,
           frequencyMhz: 93.6,
@@ -456,7 +453,6 @@ void main() {
         ).join('\n');
         final overPayload = PunchPayload(
           isTrack: true,
-          isRolling: false,
           usesBuiltinCaption: false,
           paletteIndex: 1,
           frequencyMhz: 95.2,
@@ -510,7 +506,6 @@ void main() {
         BraunPosterImportAction? chosen;
         const payload = PunchPayload(
           isTrack: true,
-          isRolling: true,
           usesBuiltinCaption: false,
           paletteIndex: 0,
           frequencyMhz: 88.4,
@@ -1116,7 +1111,6 @@ void main() {
 
         final tooLongTitle = PunchPayload(
           isTrack: true,
-          isRolling: false,
           usesBuiltinCaption: false,
           paletteIndex: 1,
           frequencyMhz: 93.6,
@@ -1182,7 +1176,6 @@ void main() {
 
         final payload = PunchPayload(
           isTrack: true,
-          isRolling: false,
           usesBuiltinCaption: false,
           paletteIndex: 1,
           frequencyMhz: 95.2,
@@ -1283,27 +1276,29 @@ void main() {
       '[P2] import sheet hides SEED for stations and shows full 32-bit seed for tracks',
       (tester) async {
         final zhLang = AppLanguageController(AppLanguage.zh);
-        const stationPayload = PunchPayload(
-          isTrack: false,
-          isRolling: true,
-          usesBuiltinCaption: false,
-          paletteIndex: 2,
-          frequencyMhz: 95.2,
-          bpm: 102,
-          builtinStationIdx: 255,
-          seed: 0,
-          title: '晨光木吉他',
-          stationName: '晨光木吉他',
-          caption: '指弹木吉他',
-          lyrics: '',
-        );
+        final legacyStationPayload = parseDecodedPunchPayload(const {
+          'isTrack': false,
+          'isRolling': true,
+          'usesBuiltinCaption': false,
+          'paletteIndex': 2,
+          'frequencyMhz': 95.2,
+          'bpm': 102,
+          'builtinStationIdx': 255,
+          'seed': 0,
+          'title': '晨光木吉他',
+          'stationName': '晨光木吉他',
+          'caption': '指弹木吉他',
+          'lyrics': '',
+        });
+        expect(legacyStationPayload, isNotNull);
+        expect(legacyStationPayload!.toMap()['isRolling'], isFalse);
         await tester.pumpWidget(
           _wrapApp(
             Builder(
               builder: (ctx) => ElevatedButton(
                 onPressed: () => showBraunRadioImportSheet(
                   context: ctx,
-                  payload: stationPayload,
+                  payload: legacyStationPayload,
                   tierId: 0,
                   resolvedFrequencyMhz: 95.2,
                   frequencyRelocated: false,
@@ -1322,7 +1317,8 @@ void main() {
         );
         expect(stationMeta.data, isNot(contains('SEED')));
         expect(stationMeta.data, contains('102 BPM'));
-        expect(stationMeta.data, contains('ROLLING'));
+        expect(stationMeta.data, isNot(contains('ROLLING')));
+        expect(stationMeta.data, isNot(contains('∞')));
 
         Navigator.of(
           tester.element(find.byKey(const Key('radio_import_meta_line'))),
@@ -1331,7 +1327,6 @@ void main() {
 
         const trackPayload = PunchPayload(
           isTrack: true,
-          isRolling: false,
           usesBuiltinCaption: false,
           paletteIndex: 0,
           frequencyMhz: 93.6,

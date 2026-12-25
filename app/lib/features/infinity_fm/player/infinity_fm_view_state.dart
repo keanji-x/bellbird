@@ -62,9 +62,6 @@ class InfinityFmViewState {
     this.errorMessage,
     this.thermalLevel = 'normal',
     this.pausedWaitingCooldown = false,
-    this.rollingContinuation = false,
-    this.rollingAccumulatedMs = 0,
-    this.rollingSegmentCount = 0,
     this.isFavorited = false,
     this.savingFavorite = false,
     this.segmentId = '',
@@ -202,11 +199,6 @@ class InfinityFmViewState {
       errorMessage: controller.errorMessage,
       thermalLevel: controller.thermalLevel,
       pausedWaitingCooldown: controller.pausedWaitingCooldown,
-      rollingContinuation:
-          controller.tune.rollingContinuation &&
-          controller.playbackMode != MusicPlaybackMode.lockedOneShot,
-      rollingAccumulatedMs: controller.rollingAccumulatedMs,
-      rollingSegmentCount: controller.rollingSegmentCount,
       isFavorited:
           controller.isCurrentSegmentFavorited ||
           takeFav == TakeFavoriteStatus.saved,
@@ -256,9 +248,6 @@ class InfinityFmViewState {
   final String? errorMessage;
   final String thermalLevel;
   final bool pausedWaitingCooldown;
-  final bool rollingContinuation;
-  final int rollingAccumulatedMs;
-  final int rollingSegmentCount;
   final bool isFavorited;
   final bool savingFavorite;
   final String segmentId;

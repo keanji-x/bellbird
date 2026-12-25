@@ -714,10 +714,6 @@ void main() {
           ),
         );
         await tester.pump();
-        expect(
-          InfinityFmViewState.fromController(ctrl).rollingContinuation,
-          isFalse,
-        );
         expect(find.textContaining('∞'), findsNothing);
 
         bridge.emitMusicEvent(
@@ -730,10 +726,6 @@ void main() {
           ),
         );
         await tester.pump();
-        expect(
-          InfinityFmViewState.fromController(ctrl).rollingContinuation,
-          isFalse,
-        );
         expect(find.textContaining('∞'), findsNothing);
 
         bridge.emitMusicEvent(

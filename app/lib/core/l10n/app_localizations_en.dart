@@ -1240,7 +1240,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioStatusPaused => 'Paused · tap to resume';
 
   @override
-  String get radioStatusPlayingPreparing => '∞ Endless mode · Preparing next…';
+  String get radioStatusPlayingPreparing => 'Radio playing';
 
   @override
   String get radioStatusPlayingFavorite => 'Playing saved WAV clip';
@@ -1336,9 +1336,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioQualityIII => 'III Studio';
 
   @override
-  String get radioProbeAction => 'Probe';
-
-  @override
   String get radioWriteLyricsEntry => 'Write lyrics';
 
   @override
@@ -1430,9 +1427,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioSectionInterlude => 'Interlude';
-
-  @override
-  String get radioAddInterlude => 'Interlude';
 
   @override
   String get radioRemoveBlock => 'Remove section';
@@ -1610,14 +1604,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioPromoteFavoriteTooltip => 'Save to favorites';
 
   @override
-  String get radioRollingActiveHint => 'Rolling motif · Extending session';
-
-  @override
-  String radioRollingExtendedCount(int count) {
-    return 'Extended $count segments';
-  }
-
-  @override
   String radioUpNextPreparingPct(int pct) {
     return 'Arranging next · $pct%';
   }
@@ -1629,11 +1615,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioUpNextReadyTap => 'Next track ready · Tap to play ›';
-
-  @override
-  String radioRollingUpNextReadyTap(int bufferedSecs) {
-    return 'Next segment ready +${bufferedSecs}s · Tap ›';
-  }
 
   @override
   String get radioSharePosterTooltip => 'Share radio poster';
@@ -1765,9 +1746,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
-
-  @override
-  String get radioPosterRollingBadge => '∞ ROLLING';
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';

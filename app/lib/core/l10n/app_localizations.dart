@@ -2358,7 +2358,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioStatusPlayingPreparing.
   ///
   /// In en, this message translates to:
-  /// **'∞ Endless mode · Preparing next…'**
+  /// **'Radio playing'**
   String get radioStatusPlayingPreparing;
 
   /// No description provided for @radioStatusPlayingFavorite.
@@ -2547,12 +2547,6 @@ abstract class AppLocalizations {
   /// **'III Studio'**
   String get radioQualityIII;
 
-  /// No description provided for @radioProbeAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Probe'**
-  String get radioProbeAction;
-
   /// No description provided for @radioWriteLyricsEntry.
   ///
   /// In en, this message translates to:
@@ -2732,12 +2726,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Interlude'**
   String get radioSectionInterlude;
-
-  /// No description provided for @radioAddInterlude.
-  ///
-  /// In en, this message translates to:
-  /// **'Interlude'**
-  String get radioAddInterlude;
 
   /// No description provided for @radioRemoveBlock.
   ///
@@ -3045,18 +3033,6 @@ abstract class AppLocalizations {
   /// **'Save to favorites'**
   String get radioPromoteFavoriteTooltip;
 
-  /// No description provided for @radioRollingActiveHint.
-  ///
-  /// In en, this message translates to:
-  /// **'Rolling motif · Extending session'**
-  String get radioRollingActiveHint;
-
-  /// No description provided for @radioRollingExtendedCount.
-  ///
-  /// In en, this message translates to:
-  /// **'Extended {count} segments'**
-  String radioRollingExtendedCount(int count);
-
   /// No description provided for @radioUpNextPreparingPct.
   ///
   /// In en, this message translates to:
@@ -3074,12 +3050,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Next track ready · Tap to play ›'**
   String get radioUpNextReadyTap;
-
-  /// No description provided for @radioRollingUpNextReadyTap.
-  ///
-  /// In en, this message translates to:
-  /// **'Next segment ready +{bufferedSecs}s · Tap ›'**
-  String radioRollingUpNextReadyTap(int bufferedSecs);
 
   /// No description provided for @radioSharePosterTooltip.
   ///
@@ -3300,12 +3270,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'PUNCH MATRIX · RS-ECC'**
   String get radioPosterScanStationCaption;
-
-  /// No description provided for @radioPosterRollingBadge.
-  ///
-  /// In en, this message translates to:
-  /// **'∞ ROLLING'**
-  String get radioPosterRollingBadge;
 
   /// No description provided for @radioPosterOnAirBadge.
   ///

@@ -1250,8 +1250,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioStatusPaused => 'En pausa · pulsa para continuar';
 
   @override
-  String get radioStatusPlayingPreparing =>
-      '∞ Modo infinito · Preparando siguiente…';
+  String get radioStatusPlayingPreparing => 'Radio en reproducción';
 
   @override
   String get radioStatusPlayingFavorite => 'Reproduciendo clip WAV guardado';
@@ -1348,9 +1347,6 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioQualityIII => 'III Estudio';
 
   @override
-  String get radioProbeAction => 'Probar';
-
-  @override
   String get radioWriteLyricsEntry => 'Escribir letra';
 
   @override
@@ -1442,9 +1438,6 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioSectionInterlude => 'Interludio';
-
-  @override
-  String get radioAddInterlude => 'Interludio';
 
   @override
   String get radioRemoveBlock => 'Quitar';
@@ -1624,14 +1617,6 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioPromoteFavoriteTooltip => 'Guardar en favoritos';
 
   @override
-  String get radioRollingActiveHint => 'Motivo continuo · Extendiendo sesión';
-
-  @override
-  String radioRollingExtendedCount(int count) {
-    return 'Extendida · $count segmentos';
-  }
-
-  @override
   String radioUpNextPreparingPct(int pct) {
     return 'Preparando siguiente · $pct%';
   }
@@ -1643,11 +1628,6 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioUpNextReadyTap => 'Siguiente lista · Toca para pasar ›';
-
-  @override
-  String radioRollingUpNextReadyTap(int bufferedSecs) {
-    return 'Siguiente parte +${bufferedSecs}s · Toca ›';
-  }
 
   @override
   String get radioSharePosterTooltip => 'Compartir póster de radio';
@@ -1780,9 +1760,6 @@ class AppLocalizationsEs extends AppLocalizations {
 
   @override
   String get radioPosterScanStationCaption => 'PUNCH MATRIX · RS-ECC';
-
-  @override
-  String get radioPosterRollingBadge => '∞ ROLLING';
 
   @override
   String get radioPosterOnAirBadge => 'ON AIR';
