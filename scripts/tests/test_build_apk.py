@@ -48,9 +48,57 @@ def _make_fake_qtts(path: Path, fp_hex: str, *, encoder_stripped: bool = False, 
 def test_list_profiles_includes_npu_buckets_and_shell():
     profs = MOD.list_profiles()
     ids = {p["id"] for p in profs}
-    assert {"voxcpm2-npu-v79", "voxcpm2-npu-v75", "voxcpm2-npu-v81", "voxcpm2-npu-v85", "voxcpm2-npu-v69", "shell"} <= ids
+    assert {
+        "voxcpm2-npu-v73",
+        "voxcpm2-npu-v75",
+        "voxcpm2-npu-v79",
+        "voxcpm2-npu-v81",
+        "voxcpm2-npu-v85",
+        "voxcpm2-npu-v69",
+        "ming-npu-v73",
+        "ming-npu-v75",
+        "ming-npu-v79",
+        "ming-npu-v81",
+        "ming-npu-v85",
+        "ming-litert-npu",
+        "shell",
+    } <= ids
     for p in profs:
         assert "error" not in p
+
+
+def test_published_models_catalog_has_aligned_build_profiles():
+    catalog = json.loads((REPO_ROOT / "site" / "models.json").read_text(encoding="utf-8"))
+    by_id = {p["id"]: p for p in MOD.list_profiles()}
+    raw_by_id = {
+        p["id"]: MOD._load_profile_with_extends(REPO_ROOT / p["path"], profiles_dir=REPO_ROOT / "build" / "profiles")
+        for p in by_id.values()
+    }
+    slugs = [str(d.get("profile", {}).get("release_chip_slug", "")).strip() for d in raw_by_id.values()]
+    stems = [str(d.get("profile", {}).get("artifact_stem", "")).strip() for d in raw_by_id.values()]
+    assert len([s for s in slugs if s]) == len(set(s for s in slugs if s))
+    assert len([s for s in stems if s]) == len(set(s for s in stems if s))
+
+    for model in catalog["models"]:
+        if model["status"] != "available":
+            continue
+        model_id = model["id"]
+        for target in model["targets"]:
+            if model_id == "voxcpm2" and re.fullmatch(r"v\d+", target):
+                prof_id, exp_tag, exp_graph = f"voxcpm2-npu-{target}", f"qnn:{target}", f"target/htp/{target}"
+            elif model_id == "ming_dense" and re.fullmatch(r"v\d+", target):
+                prof_id, exp_tag, exp_graph = f"ming-npu-{target}", f"qnn:{target}", f"target/ming-htp/{target}"
+            elif model_id == "ming_dense" and target == "litert_npu":
+                prof_id, exp_tag, exp_graph = "ming-litert-npu", "litert:npu", None
+            else:
+                raise AssertionError(f"Unmapped published target: {model_id}/{target}")
+            assert prof_id in by_id and "error" not in by_id[prof_id]
+            assert by_id[prof_id]["target_tag"] == exp_tag
+            if exp_graph is not None:
+                accel = raw_by_id[prof_id]["accel"]
+                assert accel["hexagon_arch"] == target
+                assert accel["graph_dirs"] == [exp_graph]
+                assert accel["runtime_libs_dir"] == f"target/qnn-runtime/{target}"
 
 
 def test_inspect_qtts_header_reads_fp_and_encoder_flag(tmp_path: Path):
@@ -1010,12 +1058,17 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert set(ids) == {
         "ace-npu-v79",
         "ming-litert-npu",
+        "ming-npu-v73",
+        "ming-npu-v75",
         "ming-npu-v79",
+        "ming-npu-v81",
+        "ming-npu-v85",
         "shell",
         "voxcpm2-core-litert",
         "voxcpm2-core-qcom",
         "voxcpm2-litert-hybrid",
         "voxcpm2-npu-v69",
+        "voxcpm2-npu-v73",
         "voxcpm2-npu-v75",
         "voxcpm2-npu-v79",
         "voxcpm2-npu-v81",
@@ -1029,10 +1082,16 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert by_id["voxcpm2-core-qcom"]["target_tag"] == "qnn:universal"
     assert by_id["voxcpm2-core-qcom"]["default_mode"] == "core"
     assert by_id["voxcpm2-npu-v69"]["target_tag"] == "qnn:v69"
+    assert by_id["voxcpm2-npu-v73"]["target_tag"] == "qnn:v73"
     assert by_id["voxcpm2-npu-v75"]["target_tag"] == "qnn:v75"
     assert by_id["voxcpm2-npu-v79"]["target_tag"] == "qnn:v79"
     assert by_id["voxcpm2-npu-v81"]["target_tag"] == "qnn:v81"
     assert by_id["voxcpm2-npu-v85"]["target_tag"] == "qnn:v85"
+    assert by_id["ming-npu-v73"]["target_tag"] == "qnn:v73"
+    assert by_id["ming-npu-v75"]["target_tag"] == "qnn:v75"
+    assert by_id["ming-npu-v79"]["target_tag"] == "qnn:v79"
+    assert by_id["ming-npu-v81"]["target_tag"] == "qnn:v81"
+    assert by_id["ming-npu-v85"]["target_tag"] == "qnn:v85"
     assert by_id["shell"]["target_tag"] == ""
 
     # Direct selection of internal `_` templates MUST be rejected.
