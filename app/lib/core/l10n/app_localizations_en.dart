@@ -1306,9 +1306,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioComposerGenerate => 'Apply & Play';
 
   @override
-  String get radioComposerCreativeSection => 'Creative';
-
-  @override
   String get radioComposerPlaybackSection => 'Quality';
 
   @override
@@ -1319,12 +1316,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get radioBpmResetShort => 'Reset';
-
-  @override
-  String get radioComposerLyricsLabel => 'Lyrics';
-
-  @override
-  String get radioLyricWriteOneShort => 'Write one';
 
   @override
   String get radioFmFrequencyLabel => 'Frequency';

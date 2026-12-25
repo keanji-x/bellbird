@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:bellbird/core/design/braun_primitives.dart';
 import 'package:bellbird/core/design/morandi_palettes.dart';
 import 'package:bellbird/core/design/sheet_container.dart';
@@ -10,6 +12,7 @@ import 'package:bellbird/features/infinity_fm/studio/fm_station_store.dart';
 import 'package:bellbird/features/infinity_fm/studio/lyric_stationery_sheet.dart';
 import 'package:bellbird/features/infinity_fm/studio/lyrics_notebook.dart';
 import 'package:bellbird/features/infinity_fm/studio/radio_tune_sheet.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1398,7 +1401,7 @@ void main() {
     );
 
     testWidgets(
-      'tapping active centered station row opens station editor and lyric row shows instrumental vs quoted title',
+      'tapping active centered station row opens station editor and dual footer keeps fixed write-song CTA with/without lyrics',
       (tester) async {
         tester.view.physicalSize = const Size(390 * 2, 844 * 2);
         tester.view.devicePixelRatio = 2.0;
@@ -1425,10 +1428,15 @@ void main() {
         await tester.tap(find.byKey(const Key('open_tune_edit')));
         await tester.pumpAndSettle();
 
-        expect(find.text('歌词'), findsOneWidget);
-        expect(find.text('去写一首'), findsOneWidget);
-        expect(find.text('纯器乐'), findsNothing);
+        expect(find.text('创作内容'), findsNothing);
+        expect(find.text('声音描述'), findsOneWidget);
+        expect(find.text('歌词'), findsNothing);
+        expect(find.text('去写一首'), findsNothing);
+        expect(find.text('写一首歌'), findsOneWidget);
+        expect(find.text('应用并播放'), findsOneWidget);
+        expect(find.byKey(const Key('radio_open_stationery_btn')), findsOneWidget);
         expect(find.byKey(const Key('radio_tune_write_lyric_btn')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tune_apply_btn')), findsOneWidget);
 
         // Tap active centered row to open station editor.
         await tester.tap(find.byKey(const Key('radio_band_directory_btn')));
@@ -1475,9 +1483,124 @@ void main() {
         );
         await tester.tap(find.byKey(const Key('open_tune_with_lyric')));
         await tester.pumpAndSettle();
-        expect(find.text('歌词'), findsOneWidget);
-        expect(find.text('《末班车》'), findsOneWidget);
+        expect(find.text('创作内容'), findsNothing);
+        expect(find.text('声音描述'), findsOneWidget);
+        expect(find.text('歌词'), findsNothing);
+        expect(find.text('《末班车》'), findsNothing);
+        expect(find.text('末班车'), findsNothing);
         expect(find.text('去写一首'), findsNothing);
+        expect(find.text('写一首歌'), findsOneWidget);
+        expect(find.text('应用并播放'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'Wave 8F: pinned dual footer layout, actions, single-header reset, and WCAG AA contrast across all 8 palettes',
+      (tester) async {
+        double srgbToLinear(double c) =>
+            c <= 0.03928 ? c / 12.92 : math.pow((c + 0.055) / 1.055, 2.4).toDouble();
+        double luminance(Color c) =>
+            0.2126 * srgbToLinear(c.r) +
+            0.7152 * srgbToLinear(c.g) +
+            0.0722 * srgbToLinear(c.b);
+        double contrastRatio(Color fg, Color bg) {
+          final l1 = luminance(fg);
+          final l2 = luminance(bg);
+          return (math.max(l1, l2) + 0.05) / (math.min(l1, l2) + 0.05);
+        }
+
+        for (final pal in MorandiPalette.allPalettes) {
+          final leftContrast = contrastRatio(pal.ctaInk, pal.ctaFill);
+          expect(
+            leftContrast,
+            greaterThanOrEqualTo(4.5),
+            reason: 'Left solid CTA contrast failed for ${pal.key}: $leftContrast',
+          );
+          final glassOverlay = pal.isLight
+              ? pal.ink.withValues(alpha: 0.08)
+              : Colors.white.withValues(alpha: 0.11);
+          final compositedGlass = Color.alphaBlend(glassOverlay, pal.sheetBackground);
+          final rightContrast = contrastRatio(pal.ink, compositedGlass);
+          expect(
+            rightContrast,
+            greaterThanOrEqualTo(4.5),
+            reason: 'Right glass CTA contrast failed for ${pal.key}: $rightContrast',
+          );
+        }
+
+        tester.view.physicalSize = const Size(390 * 2, 844 * 2);
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(tester.view.reset);
+
+        MusicTuneConfig? applied;
+        await tester.pumpWidget(
+          _app(
+            home: Builder(
+              builder: (ctx) => Scaffold(
+                body: TextButton(
+                  key: const Key('open_tune_8f'),
+                  onPressed: () async {
+                    applied = await showRadioTuneSheet(
+                      context: ctx,
+                      palette: MorandiPalette.slateMist,
+                      currentTune: const MusicTuneConfig(presetId: 'lofi_piano'),
+                    );
+                  },
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_tune_8f')));
+        await tester.pumpAndSettle();
+
+        // Single header directly above glass caption field.
+        final labelRect = tester.getRect(find.text('声音描述'));
+        final fieldRect = tester.getRect(find.byKey(const Key('radio_tune_caption_field')));
+        expect(find.text('创作内容'), findsNothing);
+        expect(fieldRect.top, greaterThan(labelRect.bottom));
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsNothing);
+
+        await tester.enterText(
+          find.byKey(const Key('radio_tune_caption_field')),
+          '自定义黑胶颗粒声',
+        );
+        await tester.pump();
+        expect(find.byKey(const Key('radio_caption_reset_btn')), findsOneWidget);
+        expect(find.text('恢复默认'), findsOneWidget);
+
+        // Equal-width 48dp pinned dual footer buttons separated by 10dp.
+        final writeRect = tester.getRect(find.byKey(const Key('radio_tune_write_lyric_btn')));
+        final applyRect = tester.getRect(find.byKey(const Key('radio_tune_apply_btn')));
+        expect(writeRect.height, equals(48.0));
+        expect(applyRect.height, equals(48.0));
+        expect(writeRect.width, closeTo(applyRect.width, 0.5));
+        expect(applyRect.left - writeRect.right, closeTo(10.0, 0.5));
+        expect(writeRect.top, closeTo(applyRect.top, 0.5));
+
+        final leftMat = tester.widget<Material>(find.byKey(const Key('radio_tune_write_lyric_btn')));
+        final rightMat = tester.widget<Material>(find.byKey(const Key('radio_tune_apply_btn')));
+        expect(leftMat.color, equals(MorandiPalette.slateMist.ctaFill));
+        expect(rightMat.color, equals(Colors.white.withValues(alpha: 0.11)));
+
+        // Tapping left button opens full-screen lyric editor.
+        await tester.tap(find.byKey(const Key('radio_tune_write_lyric_btn')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('lyric_stationery_sheet')), findsOneWidget);
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
+        await tester.pumpAndSettle();
+        if (find.byKey(const Key('lyric_close_discard_btn')).evaluate().isNotEmpty) {
+          await tester.tap(find.byKey(const Key('lyric_close_discard_btn')));
+          await tester.pumpAndSettle();
+        }
+
+        // Tapping right button applies and pops MusicTuneConfig.
+        await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
+        await tester.pumpAndSettle();
+        expect(applied?.presetId, equals('lofi_piano'));
+        expect(applied?.customCaption, equals('自定义黑胶颗粒声'));
       },
     );
 
@@ -1534,6 +1657,35 @@ void main() {
           );
           await tester.tap(find.byKey(Key('open_320_${locale.languageCode}')));
           await tester.pumpAndSettle();
+          final s = AppStrings.of(
+            tester.element(find.byKey(const Key('radio_tune_sheet'))),
+          );
+          final writeTextFinder = find.descendant(
+            of: find.byKey(const Key('radio_tune_write_lyric_btn')),
+            matching: find.text(s.radioWriteSongTitle),
+          );
+          final applyTextFinder = find.descendant(
+            of: find.byKey(const Key('radio_tune_apply_btn')),
+            matching: find.text(s.radioComposerGenerate),
+          );
+          expect(writeTextFinder, findsOneWidget);
+          expect(applyTextFinder, findsOneWidget);
+          final writePara = tester.renderObject<RenderParagraph>(
+            find.descendant(of: writeTextFinder, matching: find.byType(RichText)),
+          );
+          final applyPara = tester.renderObject<RenderParagraph>(
+            find.descendant(of: applyTextFinder, matching: find.byType(RichText)),
+          );
+          expect(
+            writePara.didExceedMaxLines,
+            isFalse,
+            reason: 'Left button text truncated in locale ${locale.languageCode}',
+          );
+          expect(
+            applyPara.didExceedMaxLines,
+            isFalse,
+            reason: 'Right button text truncated in locale ${locale.languageCode}',
+          );
           expect(
             tester.takeException(),
             isNull,

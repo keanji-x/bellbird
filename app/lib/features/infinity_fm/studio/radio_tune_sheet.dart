@@ -499,22 +499,12 @@ class _RadioComposerSheetContentState
     _apply(manual: false);
   }
 
-  String _formatLyricStatusTitle(BuildContext context, String rawTitle) {
-    final code = Localizations.localeOf(context).languageCode;
-    return switch (code) {
-      'zh' => '《$rawTitle》',
-      'es' => '«$rawTitle»',
-      _ => '“$rawTitle”',
-    };
-  }
-
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final active = _activeStation;
     final pal = _sheetPalette;
     final activeBpm = (_bpm ?? active.bpm).clamp(60, 160);
-    final effectiveLyrics = (_customLyrics ?? active.defaultLyrics).trim();
     final captionHint = active.caption.trim().isNotEmpty
         ? active.caption.trim()
         : s.radioTunePromptHint;
@@ -526,18 +516,9 @@ class _RadioComposerSheetContentState
     final glassSurface = pal.isLight
         ? Colors.white.withValues(alpha: 0.50)
         : Colors.white.withValues(alpha: 0.052);
-    final insetDivider = pal.isLight
-        ? pal.ink.withValues(alpha: 0.09)
-        : Colors.white.withValues(alpha: 0.07);
-    final fallbackLyricTitle = effectiveLyrics.isEmpty
-        ? ''
-        : stripLyricStructureTags(effectiveLyrics)
-              .replaceAll(RegExp(r'\s+'), ' ')
-              .trim();
-    final resolvedLyricTitle =
-        (_activeLyricTitle?.trim().isNotEmpty == true)
-            ? _activeLyricTitle!.trim()
-            : fallbackLyricTitle;
+    final glassButtonFill = pal.isLight
+        ? pal.ink.withValues(alpha: 0.08)
+        : Colors.white.withValues(alpha: 0.11);
 
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
@@ -569,9 +550,91 @@ class _RadioComposerSheetContentState
                 ),
               )
             : null,
-        primaryButtonLabel: s.radioComposerGenerate,
-        primaryButtonKey: const Key('radio_tune_apply_btn'),
-        onPrimaryPressed: _apply,
+        footer: Row(
+          children: [
+            Expanded(
+              child: KeyedSubtree(
+                key: const Key('radio_open_stationery_btn'),
+                child: Semantics(
+                  button: true,
+                  label: s.radioWriteSongTitle,
+                  child: SizedBox(
+                    height: 48,
+                    child: Material(
+                      key: const Key('radio_tune_write_lyric_btn'),
+                      color: pal.ctaFill,
+                      borderRadius: BorderRadius.circular(12),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          _openStationery();
+                        },
+                        splashColor: pal.ctaInk.withValues(alpha: 0.12),
+                        highlightColor: pal.ctaInk.withValues(alpha: 0.08),
+                        child: Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                s.radioWriteSongTitle,
+                                maxLines: 1,
+                                style: TextStyle(
+                                  color: pal.ctaInk,
+                                  fontSize: 15,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Semantics(
+                button: true,
+                label: s.radioComposerGenerate,
+                child: SizedBox(
+                  height: 48,
+                  child: Material(
+                    key: const Key('radio_tune_apply_btn'),
+                    color: glassButtonFill,
+                    borderRadius: BorderRadius.circular(12),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: _apply,
+                      splashColor: pal.ink.withValues(alpha: 0.10),
+                      highlightColor: pal.ink.withValues(alpha: 0.06),
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              s.radioComposerGenerate,
+                              maxLines: 1,
+                              style: TextStyle(
+                                color: pal.ink,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
         child: Material(
           type: MaterialType.transparency,
           child: Column(
@@ -752,217 +815,86 @@ class _RadioComposerSheetContentState
                   ),
                 ],
               ),
-              // Zone 2 · Unified borderless glass creative panel
-              BraunSectionLabel(
-                palette: pal,
-                label: s.radioComposerCreativeSection,
-                padding: const EdgeInsets.only(top: 14, bottom: 6),
-              ),
-              Container(
-                decoration: BoxDecoration(
-                  color: glassSurface,
-                  borderRadius: BorderRadius.circular(13),
-                ),
-                clipBehavior: Clip.antiAlias,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  s.radioTunePromptLabel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: pal.iconMuted,
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: 0.2,
-                                  ),
-                                ),
-                              ),
-                              if (hasCustomCaption) ...[
-                                const SizedBox(width: 10),
-                                Flexible(
-                                  child: InkWell(
-                                    key: const Key('radio_caption_reset_btn'),
-                                    onTap: () {
-                                      HapticFeedback.selectionClick();
-                                      _captionCtrl.clear();
-                                    },
-                                    borderRadius: BorderRadius.circular(6),
-                                    child: Padding(
-                                      padding: const EdgeInsets.fromLTRB(
-                                        6,
-                                        1,
-                                        0,
-                                        1,
-                                      ),
-                                      child: Text(
-                                        s.radioBpmResetDefault,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        textAlign: TextAlign.end,
-                                        style: TextStyle(
-                                          color: pal.accent,
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                          const SizedBox(height: 5),
-                          TextField(
-                            key: const Key('radio_tune_caption_field'),
-                            controller: _captionCtrl,
-                            minLines: 1,
-                            maxLines: 2,
-                            cursorColor: pal.accent,
-                            style: TextStyle(
-                              color: pal.ink,
-                              fontSize: 14,
-                              height: 1.42,
-                            ),
-                            decoration: InputDecoration(
-                              isDense: true,
-                              contentPadding: EdgeInsets.zero,
-                              border: InputBorder.none,
-                              enabledBorder: InputBorder.none,
-                              focusedBorder: InputBorder.none,
-                              disabledBorder: InputBorder.none,
-                              hintText: captionHint,
-                              hintMaxLines: 2,
-                              hintStyle: TextStyle(
-                                color: pal.iconMuted,
-                                fontSize: 13.5,
-                                height: 1.42,
-                              ),
-                            ),
-                          ),
-                        ],
+              // Zone 2 · Single-header borderless glass sound prompt
+              const SizedBox(height: 14),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Flexible(
+                    child: Text(
+                      s.radioTunePromptLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: pal.iconMuted,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.3,
                       ),
                     ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      child: Container(height: 0.6, color: insetDivider),
-                    ),
-                    KeyedSubtree(
-                      key: const Key('radio_open_stationery_btn'),
-                      child: Semantics(
-                        button: true,
-                        label: s.radioComposerLyricsLabel,
-                        child: InkWell(
-                          key: const Key('radio_tune_write_lyric_btn'),
-                          onTap: _openStationery,
-                          splashColor: pal.ink.withValues(alpha: 0.08),
-                          highlightColor: pal.ink.withValues(alpha: 0.05),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 50),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              child: LayoutBuilder(
-                                builder: (context, constraints) {
-                                  final maxRight = constraints.maxWidth.isFinite
-                                      ? constraints.maxWidth * 0.46
-                                      : double.infinity;
-                                  final hasLyrics = effectiveLyrics.isNotEmpty;
-                                  final statusLabel = hasLyrics
-                                      ? _formatLyricStatusTitle(
-                                          context,
-                                          resolvedLyricTitle,
-                                        )
-                                      : s.radioLyricWriteOneShort;
-                                  return Row(
-                                    children: [
-                                      Expanded(
-                                        child: Row(
-                                          children: [
-                                            PlayerIcon(
-                                              PlayerSymbol.music,
-                                              size: 15,
-                                              color: pal.iconMuted,
-                                            ),
-                                            const SizedBox(width: 9),
-                                            Expanded(
-                                              child: Text(
-                                                s.radioComposerLyricsLabel,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  color: pal.ink,
-                                                  fontSize: 14.5,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      const SizedBox(width: 12),
-                                      ConstrainedBox(
-                                        constraints: BoxConstraints(
-                                          maxWidth: maxRight,
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Flexible(
-                                              child: Text(
-                                                statusLabel,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                textAlign: TextAlign.end,
-                                                style: TextStyle(
-                                                  color: hasLyrics
-                                                      ? pal.accent
-                                                      : pal.iconMuted,
-                                                  fontSize: 13,
-                                                  fontWeight: hasLyrics
-                                                      ? FontWeight.w600
-                                                      : FontWeight.w400,
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 4),
-                                            Text(
-                                              '›',
-                                              style: TextStyle(
-                                                color: pal.iconMuted.withValues(
-                                                  alpha: 0.85,
-                                                ),
-                                                fontSize: 17,
-                                                height: 1.0,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ],
-                                  );
-                                },
-                              ),
+                  ),
+                  if (hasCustomCaption) ...[
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: InkWell(
+                        key: const Key('radio_caption_reset_btn'),
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          _captionCtrl.clear();
+                        },
+                        borderRadius: BorderRadius.circular(6),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(6, 1, 0, 1),
+                          child: Text(
+                            s.radioBpmResetDefault,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.end,
+                            style: TextStyle(
+                              color: pal.accent,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ),
                       ),
                     ),
                   ],
+                ],
+              ),
+              const SizedBox(height: 6),
+              Container(
+                decoration: BoxDecoration(
+                  color: glassSurface,
+                  borderRadius: BorderRadius.circular(13),
+                ),
+                padding: const EdgeInsets.fromLTRB(14, 11, 14, 11),
+                child: TextField(
+                  key: const Key('radio_tune_caption_field'),
+                  controller: _captionCtrl,
+                  minLines: 1,
+                  maxLines: 2,
+                  cursorColor: pal.accent,
+                  style: TextStyle(
+                    color: pal.ink,
+                    fontSize: 14,
+                    height: 1.42,
+                  ),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    contentPadding: EdgeInsets.zero,
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    disabledBorder: InputBorder.none,
+                    hintText: captionHint,
+                    hintMaxLines: 2,
+                    hintStyle: TextStyle(
+                      color: pal.iconMuted,
+                      fontSize: 13.5,
+                      height: 1.42,
+                    ),
+                  ),
                 ),
               ),
               if (promptWarning != _PromptBudgetWarning.none) ...[
