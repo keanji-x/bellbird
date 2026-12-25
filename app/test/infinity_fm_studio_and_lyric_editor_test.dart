@@ -315,7 +315,6 @@ void main() {
         final choreo = tester.widget<BraunRadioTuneChoreography>(choreoFinder);
         expect(choreo.startInBreathing, isTrue);
         expect(choreo.onWriteSong, isNull);
-        expect(choreo.onSkip, isNull);
         expect(find.byKey(const Key('music_crystal_progress_bar')), findsOneWidget);
         expect(find.byKey(const Key('music_stage_stepper')), findsOneWidget);
 
@@ -587,7 +586,6 @@ void main() {
                 onOpenTune: () {},
                 onFavorite: () {},
                 onWriteSong: () {},
-                onSkipTuningPrompt: () {},
               ),
             ),
           ),
@@ -599,7 +597,6 @@ void main() {
         );
         expect(choreo.startInBreathing, isTrue);
         expect(choreo.onWriteSong, isNull);
-        expect(choreo.onSkip, isNull);
         expect(find.byKey(const Key('radio_tuning_write_song_btn')), findsNothing);
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
         expect(find.byKey(const Key('music_crystal_progress_bar')), findsOneWidget);

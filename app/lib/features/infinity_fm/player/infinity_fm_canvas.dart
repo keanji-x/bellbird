@@ -15,13 +15,15 @@ import 'music_radio_models.dart';
 
 export 'infinity_fm_controls.dart';
 export 'infinity_fm_view_state.dart';
+export 'multi_window_generation_progress_tracker.dart';
 
-/// Main Infinity FM stage (Rev 5 / Wave 6B):
+/// Main Infinity FM stage (Rev 5 / Wave 6B / Wave 8D):
 /// - Adaptive single focal hero:
 ///   - Pure instrumental -> static 9-row [BraunDotMatrixWave] (0 animation, scrubbable)
 ///   - Vocal / lyrics -> unified Direction-B [BraunScriptStage] (no dot-matrix wave)
 /// - Unified recessed [BraunCrystalProgressBar] with 1-line tabular timecode above
-/// - Strictly monotonic [BraunSignalTriad] status indicator (`MonotonicProgressLatch`).
+/// - Strictly monotonic [BraunSignalTriad] status indicator fed directly from
+///   controller single-source-of-truth progress fields.
 class InfinityFmCanvas extends StatefulWidget {
   const InfinityFmCanvas({
     super.key,
@@ -34,8 +36,6 @@ class InfinityFmCanvas extends StatefulWidget {
     this.onSkip,
     this.previousFrequencyMhz,
     this.onWriteSong,
-    this.isFirstTimeTuning = false,
-    this.onSkipTuningPrompt,
     this.pinnedLyricTitle,
     this.pinnedTakeIndex,
     this.onUnpinLyric,
@@ -57,12 +57,6 @@ class InfinityFmCanvas extends StatefulWidget {
   /// Optional CTA inside tuning choreography opening the guided songwriting sheet.
   final VoidCallback? onWriteSong;
 
-  /// When `true`, hides the secondary `跳过 ›` link during first-time tuning.
-  final bool isFirstTimeTuning;
-
-  /// Optional skip link callback shown only when `!isFirstTimeTuning`.
-  final VoidCallback? onSkipTuningPrompt;
-
   /// Optional pinned lyric title shown above [BraunScriptStage] as a single Pin chip-free row.
   final String? pinnedLyricTitle;
 
@@ -83,14 +77,7 @@ class InfinityFmCanvas extends StatefulWidget {
 }
 
 class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
-  final MonotonicProgressLatch _genLatch = MonotonicProgressLatch();
-  final MonotonicProgressLatch _prebufferLatch = MonotonicProgressLatch();
   int? _scrubPreviewMs;
-  String? _lastStationId;
-  String? _lastGenerationKey;
-  String? _lastPrebufferKey;
-  bool _wasGenerating = false;
-  bool _wasPrebuffering = false;
 
   InfinityFmViewState get _vs => widget.viewState;
 
@@ -110,87 +97,6 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     if (_trackKeyFor(oldWidget.viewState) != _currentTrackKey) {
       _scrubPreviewMs = null;
     }
-  }
-
-  static double _stageNormalizedProgress(
-    MusicGenStage stage,
-    int current,
-    int total,
-  ) {
-    final frac = total > 0 ? (current / total).clamp(0.0, 1.0) : 0.0;
-    return switch (stage) {
-      MusicGenStage.none => 0.0,
-      MusicGenStage.encodingText ||
-      MusicGenStage.composingLm => 0.05 + 0.24 * frac,
-      MusicGenStage.renderingFlow => 0.32 + 0.42 * frac,
-      MusicGenStage.decodingAudio => 0.76 + 0.22 * frac,
-      MusicGenStage.done => 1.0,
-    };
-  }
-
-  void _syncLatches() {
-    if (_lastStationId != _vs.station.id) {
-      _lastStationId = _vs.station.id;
-      _genLatch.reset();
-      _prebufferLatch.reset();
-      _lastGenerationKey = null;
-      _lastPrebufferKey = null;
-    }
-
-    final isLatePrebuffer =
-        _vs.waitingForLatePrebuffer &&
-        (_vs.state == MusicPlaybackState.idle ||
-            _vs.state == MusicPlaybackState.generating) &&
-        _vs.prebufferStage != MusicGenStage.none;
-    final isGenerating =
-        _vs.state == MusicPlaybackState.generating || isLatePrebuffer;
-    if (isGenerating) {
-      final rawId = isLatePrebuffer
-          ? (_vs.prebufferedSegmentId?.isNotEmpty == true
-                ? _vs.prebufferedSegmentId!
-                : _vs.segmentId)
-          : _vs.segmentId;
-      final genKey =
-          '${_vs.station.id}:${isLatePrebuffer ? 'prebuf' : 'gen'}:$rawId';
-      if (!_wasGenerating || _lastGenerationKey != genKey) {
-        _genLatch.reset();
-        _lastGenerationKey = genKey;
-      }
-      final stage = isLatePrebuffer ? _vs.prebufferStage : _vs.stage;
-      final cur = isLatePrebuffer ? _vs.prebufferStageCurrent : _vs.stageCurrent;
-      final tot = isLatePrebuffer ? _vs.prebufferStageTotal : _vs.stageTotal;
-      _genLatch.update(_stageNormalizedProgress(stage, cur, tot));
-    } else if (_wasGenerating) {
-      _genLatch.reset();
-      _lastGenerationKey = null;
-    }
-    _wasGenerating = isGenerating;
-
-    final isPlayingPrebuffer =
-        _vs.state == MusicPlaybackState.playing &&
-        _vs.playingFavoriteId == null &&
-        _vs.playingCachedId == null &&
-        _vs.prebuffering &&
-        !_vs.bufferedNext;
-    if (isPlayingPrebuffer) {
-      final prebufKey =
-          '${_vs.station.id}:${_vs.prebufferedSegmentId?.isNotEmpty == true ? _vs.prebufferedSegmentId! : _vs.segmentId}';
-      if (!_wasPrebuffering || _lastPrebufferKey != prebufKey) {
-        _prebufferLatch.reset();
-        _lastPrebufferKey = prebufKey;
-      }
-      _prebufferLatch.update(
-        _stageNormalizedProgress(
-          _vs.prebufferStage,
-          _vs.prebufferStageCurrent,
-          _vs.prebufferStageTotal,
-        ),
-      );
-    } else if (_wasPrebuffering) {
-      _prebufferLatch.reset();
-      _lastPrebufferKey = null;
-    }
-    _wasPrebuffering = isPlayingPrebuffer;
   }
 
   ({
@@ -265,7 +171,6 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
 
   @override
   Widget build(BuildContext context) {
-    _syncLatches();
     final s = AppStrings.of(context);
     final pal = widget.palette;
     final hasResume =
@@ -308,18 +213,20 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         waveTotalMs > 0 &&
         _vs.state != MusicPlaybackState.generating;
 
+    final isWaitingPrebuffer =
+        _vs.waitingForLatePrebuffer || _vs.isWaitingBackgroundPrebuffer;
     final showFullTuneChoreography =
         !widget.thermalCooldownBlocked &&
         _vs.state == MusicPlaybackState.generating &&
         !_vs.isPromotedBuffering &&
-        !_vs.waitingForLatePrebuffer &&
+        !isWaitingPrebuffer &&
         _vs.positionMs == 0;
     final showBreathingChoreography =
         !widget.thermalCooldownBlocked &&
         !showFullTuneChoreography &&
         ((_vs.state == MusicPlaybackState.generating &&
                 _vs.isPromotedBuffering) ||
-            (_vs.waitingForLatePrebuffer &&
+            (isWaitingPrebuffer &&
                 (_vs.state == MusicPlaybackState.idle ||
                     _vs.state == MusicPlaybackState.generating)));
 
@@ -353,15 +260,23 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             seekSessionKey: _currentTrackKey,
           );
         } else if (showFullTuneChoreography) {
+          final genProgress = _vs.generationProgress;
+          final stageLabel = _stageStepName(s, _vs.stage);
+          final stageTriad = triadStatesForProgress(
+            genProgress,
+            allReady: _vs.stage == MusicGenStage.done,
+          );
           hero = BraunRadioTuneChoreography(
             palette: pal,
             targetFrequencyMhz: _vs.station.frequencyMhz,
             fromFrequencyMhz: widget.previousFrequencyMhz,
+            sessionKey: '${_vs.station.id}:${_vs.segmentId}',
             active: true,
             height: compact ? 128.0 : 156.0,
             onWriteSong: widget.onWriteSong,
-            isFirstTime: widget.isFirstTimeTuning,
-            onSkip: widget.onSkipTuningPrompt,
+            generationProgress: genProgress,
+            statusLabel: stageLabel,
+            triadStates: stageTriad,
           );
         } else if (showBreathingChoreography) {
           hero = BraunRadioTuneChoreography(
@@ -372,7 +287,6 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             startInBreathing: true,
             height: waveHeight,
             onWriteSong: null,
-            onSkip: null,
           );
         } else if (showLyrics) {
           final focal = _extractFocalLyrics(effectiveLyrics, s);
@@ -702,10 +616,10 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
   }
 
   bool get _showPrebufferStepper =>
-      _vs.waitingForLatePrebuffer &&
+      (_vs.waitingForLatePrebuffer || _vs.isWaitingBackgroundPrebuffer) &&
       (_vs.state == MusicPlaybackState.idle ||
           _vs.state == MusicPlaybackState.generating) &&
-      _vs.prebufferStage != MusicGenStage.none;
+      (_vs.prebufferStage != MusicGenStage.none || _vs.prebufferProgress > 0);
 
   String? _thermalHintText(AppStrings s) => switch (_vs.thermalLevel) {
     'critical' => s.radioThermalCriticalHint,
@@ -742,12 +656,15 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
       );
     }
     if (_showPrebufferStepper) {
+      final effectiveStage = _vs.prebufferStage != MusicGenStage.none
+          ? _vs.prebufferStage
+          : (_vs.prebufferProgress >= 1.0
+                ? MusicGenStage.done
+                : MusicGenStage.encodingText);
       return _resolveStepperTriadSpec(
         s,
-        stage: _vs.prebufferStage,
-        stageCurrent: _vs.prebufferStageCurrent,
-        stageTotal: _vs.prebufferStageTotal,
-        progress: _genLatch.value,
+        stage: effectiveStage,
+        progress: _vs.prebufferProgress,
       );
     }
 
@@ -756,9 +673,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         return _resolveStepperTriadSpec(
           s,
           stage: _vs.stage,
-          stageCurrent: _vs.stageCurrent,
-          stageTotal: _vs.stageTotal,
-          progress: _genLatch.value,
+          progress: _vs.generationProgress,
         );
       case MusicPlaybackState.playing:
         if (_vs.playingFavoriteId != null) {
@@ -812,9 +727,8 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
           );
         }
         if (isRadioPlaying && _vs.prebuffering) {
-          final pct = _vs.prebufferStageTotal > 0
-              ? ((_vs.prebufferStageCurrent * 100) ~/ _vs.prebufferStageTotal)
-                    .clamp(1, 99)
+          final pct = _vs.prebufferProgress > 0
+              ? (_vs.prebufferProgress * 100).round().clamp(1, 99)
               : null;
           final stageText = switch (_vs.prebufferStage) {
             MusicGenStage.encodingText ||
@@ -836,7 +750,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                 }
               : null;
           return _SignalTriadSpec(
-            states: triadStatesForProgress(_prebufferLatch.value),
+            states: triadStatesForProgress(_vs.prebufferProgress),
             label: label,
             labelKey: const Key('music_up_next_preparing_text'),
             sourceBadge: stagedGlyph,
@@ -891,30 +805,25 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     }
   }
 
+  static String _stageStepName(AppStrings s, MusicGenStage stage) =>
+      switch (stage.uiStepIndex.clamp(0, 2)) {
+        0 => s.radioStageArrange,
+        1 => s.radioStageRender,
+        _ => s.radioStageDecode,
+      };
+
   _SignalTriadSpec _resolveStepperTriadSpec(
     AppStrings s, {
     required MusicGenStage stage,
-    required int stageCurrent,
-    required int stageTotal,
     required double progress,
   }) {
-    final activeStep = stage.uiStepIndex.clamp(0, 2);
-    final stepName = switch (activeStep) {
-      0 => s.radioStageArrange,
-      1 => s.radioStageRender,
-      _ => s.radioStageDecode,
-    };
-    final int? activePct = stageTotal > 0
-        ? ((stageCurrent * 100) ~/ stageTotal).clamp(0, 100)
-        : null;
-    final showPct = activePct != null && activePct >= 1 && activePct <= 100;
-    final label = showPct ? '$stepName $activePct%' : stepName;
+    final stepName = _stageStepName(s, stage);
+    final allReady = stage == MusicGenStage.done;
+    final pct = allReady ? 100 : (progress * 100).round().clamp(0, 99);
+    final label = pct > 0 ? '$stepName $pct%' : stepName;
     return _SignalTriadSpec(
       triadKey: const Key('music_stage_stepper'),
-      states: triadStatesForProgress(
-        progress,
-        allReady: stage == MusicGenStage.done,
-      ),
+      states: triadStatesForProgress(progress, allReady: allReady),
       label: label,
       emphasizeLabel: true,
       liveRegion: true,

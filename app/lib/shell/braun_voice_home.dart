@@ -58,8 +58,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   int _musicActivateSeq = 0;
   bool _musicActivationLoaded = false;
   bool _musicOnboardingDismissed = false;
-  bool _isFirstTimeTuningSession = false;
-  String? _firstTimeMusicSegmentId;
   Completer<void>? _musicActivationCompleter;
 
   @override
@@ -159,31 +157,11 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
           _musicCtrl.isPaused ||
           _musicCtrl.state == MusicPlaybackState.error;
       if (hasLibraryOrPlayback) {
-        _isFirstTimeTuningSession = false;
-        _firstTimeMusicSegmentId = null;
         _musicOnboardingDismissed = true;
-      } else if (_isFirstTimeTuningSession) {
-        final segId = _musicCtrl.segmentId;
-        if (_musicCtrl.isGenerating && segId.isNotEmpty) {
-          if (_firstTimeMusicSegmentId == null) {
-            _firstTimeMusicSegmentId = segId;
-          } else if (_firstTimeMusicSegmentId != segId) {
-            _isFirstTimeTuningSession = false;
-            _firstTimeMusicSegmentId = null;
-            _musicOnboardingDismissed = true;
-          }
-        } else if (_firstTimeMusicSegmentId != null &&
-            _musicCtrl.state == MusicPlaybackState.idle) {
-          _isFirstTimeTuningSession = false;
-          _firstTimeMusicSegmentId = null;
-          _musicOnboardingDismissed = true;
-        }
       }
     } else if (!isMusic && _musicCtrl.active) {
       _musicActivateSeq++;
       _musicActivationLoaded = false;
-      _isFirstTimeTuningSession = false;
-      _firstTimeMusicSegmentId = null;
       final pending = _musicActivationCompleter;
       _musicActivationCompleter = null;
       if (pending != null && !pending.isCompleted) pending.complete();
@@ -547,7 +525,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         onSaveFavorite: () => unawaited(_musicCoordinator.saveCurrentClip()),
         onSharePoster: () => unawaited(_musicCoordinator.shareCurrentPoster()),
         onWriteSong: () => unawaited(_musicCoordinator.openWriteSongSheet()),
-        isFirstTimeTuning: _isFirstTimeTuningSession,
         controlsEnabled: _musicActivationLoaded,
       );
     }
@@ -580,8 +557,6 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         onLoadStation: (station) {
           setState(() {
             _musicOnboardingDismissed = true;
-            _isFirstTimeTuningSession = true;
-            _firstTimeMusicSegmentId = null;
           });
           unawaited(
             _musicCtrl.selectStation(station.id, startImmediately: true),
@@ -600,7 +575,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         MediaQuery.disableAnimationsOf(context) ||
         (_ctrl.engineStatus.ready &&
             _ctrl.capabilities.modality == ModelModality.music &&
-            _musicCtrl.isPlaying);
+            (_musicCtrl.isPlaying || _musicCtrl.isGenerating));
     final content = PaletteTransitionScope(
       fromPalette: workspace.fromPalette,
       targetPalette: workspace.targetPalette,

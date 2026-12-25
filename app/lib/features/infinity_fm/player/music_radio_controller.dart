@@ -18,6 +18,7 @@ import 'music_endless_orchestrator.dart';
 import 'music_event_applier.dart';
 import 'music_radio_models.dart';
 import 'music_radio_playback_snapshot.dart';
+import 'multi_window_generation_progress_tracker.dart';
 import 'music_radio_policy.dart';
 import 'music_resume_ack_gate.dart';
 import 'music_session_history_state.dart';
@@ -283,6 +284,8 @@ class MusicRadioController extends ChangeNotifier {
   final MusicSessionHistoryState _history = MusicSessionHistoryState();
   final MusicSessionReattachTracker _reattach = MusicSessionReattachTracker();
   final MusicRadioPlaybackSnapshot _snap = MusicRadioPlaybackSnapshot();
+  final MultiWindowGenerationProgressTracker _fgProgressTracker =
+      MultiWindowGenerationProgressTracker();
   final MusicSeedAllocator _seeds;
   final MusicBenchmarkTracker _benchmark;
   final MusicWarmupScheduler _warmup;
@@ -419,6 +422,19 @@ class MusicRadioController extends ChangeNotifier {
       _continuation.continuousRadioActive &&
       !_continuation.explicitlyStopped &&
       (_asyncQueue.isProducing || _asyncQueue.waitingThermalRecovery);
+  bool get isWaitingBackgroundPrebuffer {
+    final bgSegId = _asyncQueue.activeSegmentId ?? _asyncQueue.committingSegmentId;
+    return waitingForLatePrebuffer ||
+        (_snap.isGenerating &&
+            (_snap.stage == MusicGenStage.done ||
+                _asyncQueue.isWaitingForResume) &&
+            _asyncQueue.isProducing &&
+            bgSegId != null &&
+            bgSegId.isNotEmpty &&
+            bgSegId != _snap.segmentId);
+  }
+  double get generationProgress => _fgProgressTracker.value;
+  double get prebufferProgress => _asyncQueue.progress;
   bool get bufferingPaused => _continuation.bufferingPaused;
   bool get isPromotedBuffering => false;
   bool get npuReleased => _continuation.npuReleased;
@@ -517,7 +533,27 @@ class MusicRadioController extends ChangeNotifier {
       !waitingForLatePrebuffer &&
       !_replay.ready;
 
+  void _syncForegroundProgress() {
+    if (_snap.isGenerating && !isWaitingBackgroundPrebuffer) {
+      _fgProgressTracker.update(
+        taskKey: MultiWindowGenerationProgressTracker.buildTaskKey(
+          stationId: _tune.presetId,
+          isLatePrebuffer: false,
+          segmentId: _snap.segmentId,
+        ),
+        stage: _snap.stage,
+        current: _snap.stageCurrent,
+        total: _snap.stageTotal,
+        bufferedMs: _snap.seekableMs,
+        durationMs: _snap.durationMs,
+      );
+    } else if (!_snap.isGenerating) {
+      _fgProgressTracker.reset();
+    }
+  }
+
   void _notify() {
+    _syncForegroundProgress();
     if (!_disposed) notifyListeners();
   }
 
@@ -2390,6 +2426,7 @@ class MusicRadioController extends ChangeNotifier {
     _loadingCachedTrackOpGen = null;
     _seeds.clearMeta();
     _benchmark.clear();
+    _fgProgressTracker.reset();
     _snap.resetToIdle(clearError: clearError);
     _recomputeReadiness();
   }
@@ -2639,6 +2676,7 @@ class MusicRadioController extends ChangeNotifier {
     }
     _clearBufferState();
     _asyncQueue.resetForForegroundStart();
+    _fgProgressTracker.reset();
     _continuation.onStartNewSegment();
     if (isProbe || _playbackMode == MusicPlaybackMode.lockedOneShot) {
       _continuation.disableContinuousRadio();

@@ -132,6 +132,7 @@ void main() {
               prebufferStage: MusicGenStage.renderingFlow,
               prebufferStageCurrent: 68,
               prebufferStageTotal: 100,
+              prebufferProgress: 0.132,
               positionMs: 12000,
               durationMs: 28160,
               seekableMs: 28160,
@@ -142,7 +143,8 @@ void main() {
         ),
       );
       expect(find.byKey(const Key('music_up_next_preparing_text')), findsOneWidget);
-      expect(find.text('正在编曲下一首 · 68%'), findsOneWidget);
+      // MultiWindowGenerationProgressTracker weighted: 0.03 + 0.15 * 0.68 = 0.132 -> 13%.
+      expect(find.text('正在编曲下一首 · 13%'), findsOneWidget);
       expect(find.byKey(const Key('music_up_next_ready_btn')), findsNothing);
 
       // 2. Ready tappable chip is >=48dp tall and invokes onSkip.

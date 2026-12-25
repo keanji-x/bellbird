@@ -1228,11 +1228,13 @@ void main() {
           ),
           findsNothing,
         );
-        // Cold generating renders pure 4-act tuning choreography without crystal bar or engineering stage text.
+        // Cold generating renders balanced 3-act tuning choreography with slim progress bar and triad label (no crystal bar).
         expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tuning_progress_bar')), findsOneWidget);
+        expect(find.byKey(const Key('radio_tuning_progress_pct')), findsOneWidget);
         expect(find.byKey(const Key('music_crystal_progress_bar')), findsNothing);
         expect(find.byKey(const Key('music_stage_stepper')), findsNothing);
-        expect(find.text('编曲'), findsNothing);
+        expect(find.text('编曲'), findsOneWidget);
         expect(find.text('渲染'), findsNothing);
         expect(find.text('解码'), findsNothing);
 
@@ -1561,7 +1563,10 @@ void main() {
           await tester.pump();
           await tester.pump();
           expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+          expect(find.byKey(const Key('radio_tuning_progress_bar')), findsOneWidget);
           expect(find.byKey(const Key('music_crystal_progress_bar')), findsNothing);
+          // Weighted: 0.03 + 0.55 * (360/750) = 0.294 -> 29%.
+          expect(find.text('29%'), findsOneWidget);
           expect(find.textContaining('48%'), findsNothing);
           expect(tester.takeException(), isNull);
           fake.emitMusicEvent(
@@ -1578,6 +1583,8 @@ void main() {
           await tester.pump();
           await tester.pump();
           expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+          // Weighted: 0.03 + 0.55 * 0.48 + 0.15 * 0.5 = 0.369 -> 37%.
+          expect(find.text('37%'), findsOneWidget);
           expect(find.textContaining('50%'), findsNothing);
           expect(tester.takeException(), isNull);
           fake.emitMusicEvent(
@@ -1594,6 +1601,8 @@ void main() {
           await tester.pump();
           await tester.pump();
           expect(find.byKey(const Key('radio_tune_choreography_boundary')), findsOneWidget);
+          // Weighted: 0.03 + 0.55 * 0.48 + 0.15 * 0.5 + 0.27 * (7/8) = 0.60525 -> 61%.
+          expect(find.text('61%'), findsOneWidget);
           expect(find.textContaining('87%'), findsNothing);
           expect(tester.takeException(), isNull);
 
@@ -2476,6 +2485,7 @@ void main() {
           required String segmentId,
           required MusicGenStage stage,
           required int current,
+          required double generationProgress,
         }) => wrapCanvas(
           InfinityFmCanvas(
             palette: station.palette,
@@ -2488,18 +2498,21 @@ void main() {
               stage: stage,
               stageCurrent: current,
               stageTotal: 100,
+              generationProgress: generationProgress,
             ),
             onOpenTune: () {},
             onFavorite: () {},
           ),
         );
 
+        // Single-source-of-truth view state drives monotonic triad states.
         await tester.pumpWidget(
           buildGen(
             station: FmStation.defaultStations[0],
             segmentId: 'seg_same',
             stage: MusicGenStage.renderingFlow,
             current: 80,
+            generationProgress: 0.425,
           ),
         );
         await tester.pump();
@@ -2508,13 +2521,14 @@ void main() {
           const [TriadLedState.done, TriadLedState.active, TriadLedState.idle],
         );
 
-        // Out-of-order backward callback within SAME segmentId must NOT regress.
+        // Out-of-order backward stage still displays controller's high-water progress.
         await tester.pumpWidget(
           buildGen(
             station: FmStation.defaultStations[0],
             segmentId: 'seg_same',
             stage: MusicGenStage.composingLm,
             current: 10,
+            generationProgress: 0.425,
           ),
         );
         await tester.pump();
@@ -2523,13 +2537,14 @@ void main() {
           const [TriadLedState.done, TriadLedState.active, TriadLedState.idle],
         );
 
-        // New segmentId on SAME station immediately resets latch.
+        // New segmentId resets controller progress to low value.
         await tester.pumpWidget(
           buildGen(
             station: FmStation.defaultStations[0],
             segmentId: 'seg_next',
             stage: MusicGenStage.composingLm,
             current: 10,
+            generationProgress: 0.085,
           ),
         );
         await tester.pump();
@@ -2538,13 +2553,13 @@ void main() {
           const [TriadLedState.active, TriadLedState.idle, TriadLedState.idle],
         );
 
-        // Advance again, then switch station with IDENTICAL segmentId -> resets latch.
         await tester.pumpWidget(
           buildGen(
             station: FmStation.defaultStations[0],
             segmentId: 'seg_next',
             stage: MusicGenStage.renderingFlow,
             current: 80,
+            generationProgress: 0.425,
           ),
         );
         await tester.pump();
@@ -2559,6 +2574,7 @@ void main() {
             segmentId: 'seg_next',
             stage: MusicGenStage.composingLm,
             current: 10,
+            generationProgress: 0.085,
           ),
         );
         await tester.pump();

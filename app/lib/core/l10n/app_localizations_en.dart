@@ -1802,9 +1802,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioTuningWriteSongAction => 'Try writing a song';
 
   @override
-  String get radioTuningSkipAction => 'Skip';
-
-  @override
   String get radioThermalCooldownBlocked => 'Device warm · Cooling down';
 
   @override

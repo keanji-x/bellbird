@@ -124,8 +124,6 @@ Widget _app({
 
 Widget _liveWorkspaceHost(
   MusicRadioController ctrl, {
-  bool isFirstTimeTuning = false,
-  VoidCallback? onSkipTuningPrompt,
   String? pinnedLyricTitle,
   int? pinnedTakeIndex,
 }) {
@@ -135,8 +133,6 @@ Widget _liveWorkspaceHost(
       builder: (context, _) {
         final ws = InfinityFmWorkspace(
           controller: ctrl,
-          isFirstTimeTuning: isFirstTimeTuning,
-          onSkipTuningPrompt: onSkipTuningPrompt,
           pinnedLyricTitle: pinnedLyricTitle,
           pinnedTakeIndex: pinnedTakeIndex,
           onOpenTune: () {},
@@ -1091,7 +1087,7 @@ void main() {
     );
 
     testWidgets(
-      '4. Daily cold-tuning Skip link returns to previous cached station with 0 NPU musicStart, hidden when first-time (even with override), null previous, or deleted previous station',
+      '4. Cold tuning never renders Skip link; backend returnToPreviousStation() still returns to previous cached station with 0 NPU musicStart',
       (tester) async {
         final bridge = FakeVoicePlatformBridge(engineStatus: _musicReady());
         bridge.musicFavorites = [
@@ -1115,37 +1111,27 @@ void main() {
         expect(ctrl.state, MusicPlaybackState.generating);
         expect(ctrl.positionMs, 0);
 
-        // First-time tuning strictly suppresses Skip even if explicit override is passed.
         await tester.pumpWidget(
-          _app(
-            home: _liveWorkspaceHost(
-              ctrl,
-              isFirstTimeTuning: true,
-              onSkipTuningPrompt: () {},
-            ),
-          ),
+          _app(home: _liveWorkspaceHost(ctrl)),
         );
         await tester.pump();
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
-
-        // Daily cold tune with previous ready station -> Skip shown.
-        await tester.pumpWidget(
-          _app(home: _liveWorkspaceHost(ctrl, isFirstTimeTuning: false)),
+        expect(
+          find.byKey(const Key('radio_tuning_progress_bar')),
+          findsOneWidget,
         );
-        await tester.pump();
-        final skipBtn = find.byKey(const Key('radio_tuning_skip_btn'));
-        expect(skipBtn, findsOneWidget);
 
-        final startsBeforeSkip = bridge.musicStartCalls.length;
-        await tester.tap(skipBtn);
+        // Backend returnToPreviousStation() stays intact and zero-NPU.
+        final startsBeforeReturn = bridge.musicStartCalls.length;
+        await ctrl.returnToPreviousStation();
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
         expect(ctrl.station.id, 'lofi_piano');
-        expect(bridge.musicStartCalls.length, startsBeforeSkip);
+        expect(bridge.musicStartCalls.length, startsBeforeReturn);
         expect(bridge.musicPlayedFavoriteIds, contains('fav_prev_ready'));
 
-        // Deleted custom previousStationId hides Skip link.
+        // Deleted custom previousStationId still hides Skip link.
         final customBridge = FakeVoicePlatformBridge(
           engineStatus: _musicReady(),
         );
@@ -1171,12 +1157,12 @@ void main() {
           isFalse,
         );
         await tester.pumpWidget(
-          _app(home: _liveWorkspaceHost(customCtrl, isFirstTimeTuning: false)),
+          _app(home: _liveWorkspaceHost(customCtrl)),
         );
         await tester.pump();
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);
 
-        // Without previousStationId, Skip stays hidden even when !isFirstTimeTuning.
+        // Without previousStationId, Skip stays hidden.
         final freshBridge = FakeVoicePlatformBridge(
           engineStatus: _musicReady(),
         );
@@ -1191,7 +1177,7 @@ void main() {
         expect(freshCtrl.state, MusicPlaybackState.generating);
 
         await tester.pumpWidget(
-          _app(home: _liveWorkspaceHost(freshCtrl, isFirstTimeTuning: false)),
+          _app(home: _liveWorkspaceHost(freshCtrl)),
         );
         await tester.pump();
         expect(find.byKey(const Key('radio_tuning_skip_btn')), findsNothing);

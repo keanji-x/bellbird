@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/design/braun_primitives.dart';
+import '../../../core/design/braun_signal_triad.dart';
 import '../../../core/design/morandi_palettes.dart';
 import '../../../core/l10n/app_strings.dart';
 import '../studio/fm_station_store.dart';
@@ -17,11 +18,10 @@ class TuneChoreographyFrame {
     this.breathePhase = 0.0,
   });
 
-  /// One-shot intro timeline in `[0.0, 1.0]`:
-  /// - `0.00–0.30`: Act I Band Sweep
-  /// - `0.30–0.46`: Act II Damped Lock & Window Fold
-  /// - `0.44–0.62`: Act IIb 1.2px Carrier Hairline
-  /// - `0.55–1.00`: Act III Monochromatic Radial Bloom
+  /// One-shot balanced intro timeline in `[0.0, 1.0]`:
+  /// - `0.00–0.38`: Act I + II Band Sweep, Damped Lock & Window Fold
+  /// - `0.36–0.72`: Act IIb 1.2px Carrier Hairline (white noise -> calm sine)
+  /// - `0.66–1.00`: Act III Monochromatic Radial Bloom
   /// Once this reaches `1.0`, it stays pinned at `1.0` forever during playback hold.
   final double introProgress;
 
@@ -40,44 +40,58 @@ class TuneChoreographyFrame {
   int get hashCode => Object.hash(introProgress, breathePhase);
 }
 
-/// 4-act continuous analog radio tuning choreography (Wave 7A R1 / Step 2B).
+/// Balanced 3-act continuous analog radio tuning choreography (Wave 8D).
 ///
 /// Strictly lives outside `core/design/` and enforces aggressive power bounds:
 /// - Single localized [RepaintBoundary] backed by a strictly quantized `>= 70ms`
 ///   (`<= 14.3 fps`) `ValueNotifier<TuneChoreographyFrame>` with ZERO bypasses;
-/// - One-shot intro `0.0 → 1.0` (~4.8s) followed by continuous seamless radial
-///   standing-wave luminance breathing (`breathePhase` `0 → 2π`) so long NPU
-///   cold loads never shrink back or flash Act I/IIb again;
+/// - Pure balanced 18s timeline (`Act I/II` `0.00–0.38` → `Act IIb` `0.36–0.72`
+///   → `Act III` `0.66–1.00` → continuous `3.6s` breathing), fully decoupled from
+///   [generationProgress] so motion stays smooth regardless of backend cadence;
 /// - Immediately stops ticking (`0 fps`) the millisecond [active] becomes `false`,
-///   when `MediaQuery.disableAnimationsOf(context)` is `true`, or on dispose.
+///   when `MediaQuery.disableAnimationsOf(context)` is `true`, or on dispose;
+/// - Optional static hairline progress strip (`radio_tuning_progress_bar` +
+///   [BraunSignalTriad] + `radio_tuning_progress_pct`) faithfully reflecting the
+///   single-source-of-truth [generationProgress] with zero self-owned tickers.
 class BraunRadioTuneChoreography extends StatefulWidget {
   const BraunRadioTuneChoreography({
     super.key,
     required this.palette,
     required this.targetFrequencyMhz,
     this.fromFrequencyMhz,
+    this.sessionKey,
     this.active = true,
     this.startInBreathing = false,
     this.height = 156,
     this.onWriteSong,
-    this.isFirstTime = false,
-    this.onSkip,
+    this.generationProgress,
+    this.statusLabel,
+    this.triadStates,
     @visibleForTesting this.initialProgress,
     @visibleForTesting this.initialBreathePhase = 0.0,
   });
 
-  /// Duration of the one-shot Act I → Act III bloom intro.
-  static const Duration cycleDuration = Duration(milliseconds: 4800);
+  /// Duration of the balanced Act I → Act III intro timeline (`~6s` per act).
+  static const Duration cycleDuration = Duration(milliseconds: 18000);
 
-  /// Period of one seamless post-bloom radial luminance breath cycle (`0 → 2π`).
-  static const int breathePeriodMs = 3200;
+  /// Period of one seamless carrier/radial luminance cycle (`0 → 2π`).
+  static const int breathePeriodMs = 3600;
 
   /// Strict minimum interval between repaints on every tick in microseconds (`<= 14.3 fps`).
   static const int minFrameIntervalUs = 70000;
 
+  /// Progress bar track color ensuring `>= 3.0:1` fill-to-track contrast across
+  /// all 8 [MorandiPalette] presets × 3 surface stops (notably `celadonPorcelain`).
+  static Color progressTrackColorFor(MorandiPalette pal) =>
+      pal.isLight ? pal.ink.withValues(alpha: 0.08) : pal.hairline;
+
   final MorandiPalette palette;
   final double targetFrequencyMhz;
   final double? fromFrequencyMhz;
+
+  /// Optional task identity (`stationId:segmentId`). Changing this resets the
+  /// choreography from Act I even when tuning the same station/frequency.
+  final String? sessionKey;
   final bool active;
 
   /// When `true`, skips Acts I–IIb and starts directly in continuous calm
@@ -87,8 +101,17 @@ class BraunRadioTuneChoreography extends StatefulWidget {
 
   final double height;
   final VoidCallback? onWriteSong;
-  final bool isFirstTime;
-  final VoidCallback? onSkip;
+
+  /// Optional monotonic generation progress in `[0.0, 1.0]` rendered purely in
+  /// the static hairline progress strip below the canvas (decoupled from the
+  /// 18s visual timeline).
+  final double? generationProgress;
+
+  /// Optional localized current stage label shown beside the 3-LED triad.
+  final String? statusLabel;
+
+  /// Optional explicit 3-LED states matching [generationProgress].
+  final List<TriadLedState>? triadStates;
 
   /// Optional test hook allowing deterministic static painting at a fixed
   /// `introProgress` in `[0.0, 1.0]`.
@@ -108,7 +131,7 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
   late final ValueNotifier<TuneChoreographyFrame> _frameNotifier;
-  int _lastRepaintElapsedUs = -1;
+  int _lastRepaintElapsedUs = 0;
   bool _reduceMotion = false;
   int _repaintCount = 0;
 
@@ -153,11 +176,12 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
   @override
   void initState() {
     super.initState();
+    final initialIntro = widget.initialProgress != null
+        ? widget.initialProgress!.clamp(0.0, 1.0)
+        : (widget.startInBreathing ? 1.0 : 0.0);
     _frameNotifier = ValueNotifier<TuneChoreographyFrame>(
       TuneChoreographyFrame(
-        introProgress: widget.initialProgress != null
-            ? widget.initialProgress!.clamp(0.0, 1.0)
-            : (widget.startInBreathing ? 1.0 : 0.0),
+        introProgress: initialIntro,
         breathePhase: widget.initialBreathePhase,
       ),
     );
@@ -184,7 +208,7 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
     }
     if (widget.startInBreathing != oldWidget.startInBreathing) {
       _stopTicker();
-      _lastRepaintElapsedUs = -1;
+      _lastRepaintElapsedUs = 0;
       _repaintCount = 0;
       if (widget.initialProgress == null) {
         _frameNotifier.value = TuneChoreographyFrame(
@@ -195,16 +219,23 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
       _syncPlaybackState();
       return;
     }
-    if (widget.targetFrequencyMhz != oldWidget.targetFrequencyMhz ||
+    if (widget.sessionKey != oldWidget.sessionKey ||
+        widget.targetFrequencyMhz != oldWidget.targetFrequencyMhz ||
         widget.fromFrequencyMhz != oldWidget.fromFrequencyMhz) {
       _stopTicker();
-      _lastRepaintElapsedUs = -1;
+      _lastRepaintElapsedUs = 0;
       _repaintCount = 0;
-      if (widget.active && !_reduceMotion && widget.initialProgress == null) {
+      if (widget.initialProgress == null) {
+        final resetIntro =
+            (_reduceMotion && widget.active) || widget.startInBreathing
+            ? 1.0
+            : 0.0;
         _frameNotifier.value = TuneChoreographyFrame(
-          introProgress: widget.startInBreathing ? 1.0 : 0.0,
+          introProgress: resetIntro,
           breathePhase: widget.initialBreathePhase,
         );
+      }
+      if (widget.active && !_reduceMotion && widget.initialProgress == null) {
         _ticker.start();
       }
       return;
@@ -213,6 +244,8 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
         widget.initialProgress != oldWidget.initialProgress) {
       _syncPlaybackState();
     }
+    // Intentionally do NOT restart _ticker or reset timeline when only
+    // generationProgress / statusLabel / triadStates update.
   }
 
   void _stopTicker() {
@@ -235,7 +268,7 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
       return;
     }
     if (!_ticker.isActive) {
-      _lastRepaintElapsedUs = -1;
+      _lastRepaintElapsedUs = 0;
       _ticker.start();
     }
   }
@@ -250,36 +283,28 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
       return;
     }
     final elapsedUs = elapsed.inMicroseconds;
-    // Strict >= 70000us (<= 14.3 fps) quantization gate on EVERY frame — no ms rounding or bypasses.
-    if (_lastRepaintElapsedUs >= 0 &&
-        elapsedUs - _lastRepaintElapsedUs <
-            BraunRadioTuneChoreography.minFrameIntervalUs) {
+    // Strict >= 70000us (<= 14.3 fps) quantization gate anchored to the 0us
+    // initial/reset paint baseline — prevents premature 16/32/48/64ms repaints.
+    if (elapsedUs - _lastRepaintElapsedUs <
+        BraunRadioTuneChoreography.minFrameIntervalUs) {
       return;
     }
     _lastRepaintElapsedUs = elapsedUs;
     _repaintCount++;
 
-    final introUs = BraunRadioTuneChoreography.cycleDuration.inMicroseconds;
     final breathePeriodUs = BraunRadioTuneChoreography.breathePeriodMs * 1000;
+    final breathe =
+        ((elapsedUs / breathePeriodUs) * (math.pi * 2.0)) % (math.pi * 2.0);
     if (widget.startInBreathing) {
-      final breathe =
-          ((elapsedUs / breathePeriodUs) * (math.pi * 2.0)) % (math.pi * 2.0);
       _frameNotifier.value = TuneChoreographyFrame(
         introProgress: 1.0,
         breathePhase: breathe,
       );
       return;
     }
-    final intro = (elapsedUs / introUs).clamp(0.0, 1.0);
-    // Keep angular velocity smooth through t = 1.0 into continuous 0 -> 2π breathing.
-    final bloomStartUs = introUs * 0.55;
-    final double rawPhase = elapsedUs >= bloomStartUs
-        ? ((elapsedUs - introUs) / breathePeriodUs) * (math.pi * 2.0)
-        : 0.0;
-    final breathe = rawPhase >= 0.0
-        ? rawPhase % (math.pi * 2.0)
-        : ((rawPhase % (math.pi * 2.0)) + math.pi * 2.0) % (math.pi * 2.0);
 
+    final introUs = BraunRadioTuneChoreography.cycleDuration.inMicroseconds;
+    final intro = (elapsedUs / introUs).clamp(0.0, 1.0);
     _frameNotifier.value = TuneChoreographyFrame(
       introProgress: intro,
       breathePhase: breathe,
@@ -294,12 +319,88 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
     super.dispose();
   }
 
+  Widget _buildProgressStrip(
+    BuildContext context,
+    MorandiPalette pal,
+    AppStrings s,
+  ) {
+    final raw = widget.generationProgress ?? 0.0;
+    final clamped = raw.isFinite ? raw.clamp(0.0, 1.0) : 0.0;
+    final pct = (clamped * 100).round().clamp(0, 100);
+    final label =
+        (widget.statusLabel != null && widget.statusLabel!.trim().isNotEmpty)
+        ? widget.statusLabel!.trim()
+        : s.radioStageArrange;
+    final states =
+        (widget.triadStates != null && widget.triadStates!.length == 3)
+        ? widget.triadStates!
+        : triadStatesForProgress(clamped, allReady: clamped >= 1.0);
+
+    return Semantics(
+      label: '$label $pct%',
+      value: '$pct%',
+      liveRegion: true,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: SizedBox(
+              key: const Key('radio_tuning_progress_bar'),
+              height: 2.5,
+              width: double.infinity,
+              child: ColoredBox(
+                color: BraunRadioTuneChoreography.progressTrackColorFor(pal),
+                child: FractionallySizedBox(
+                  alignment: Alignment.centerLeft,
+                  widthFactor: clamped,
+                  child: ColoredBox(color: pal.accent),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          ExcludeSemantics(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Flexible(
+                  child: BraunSignalTriad(
+                    palette: pal,
+                    states: states,
+                    label: label,
+                    padding: EdgeInsets.zero,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  '$pct%',
+                  key: const Key('radio_tuning_progress_pct'),
+                  maxLines: 1,
+                  style: TextStyle(
+                    color: pal.inkSecondary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    decoration: TextDecoration.none,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
     final pal = widget.palette;
+    final showProgress = widget.generationProgress != null;
     final showWriteSong = widget.onWriteSong != null;
-    final showSkip = !widget.isFirstTime && widget.onSkip != null;
     final fontFamily = DefaultTextStyle.of(context).style.fontFamily;
 
     return Column(
@@ -328,8 +429,12 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
             ),
           ),
         ),
+        if (showProgress) ...[
+          const SizedBox(height: 12),
+          _buildProgressStrip(context, pal, s),
+        ],
         if (showWriteSong) ...[
-          const SizedBox(height: 18),
+          SizedBox(height: showProgress ? 16 : 18),
           BraunPrimaryButton(
             palette: pal,
             buttonKey: const Key('radio_tuning_write_song_btn'),
@@ -338,56 +443,6 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
               HapticFeedback.selectionClick();
               widget.onWriteSong!();
             },
-            secondaryLinkLabel: showSkip ? '${s.radioTuningSkipAction} ›' : null,
-            secondaryLinkKey: showSkip
-                ? const Key('radio_tuning_skip_btn')
-                : null,
-            onSecondaryLink: showSkip
-                ? () {
-                    HapticFeedback.selectionClick();
-                    widget.onSkip!();
-                  }
-                : null,
-          ),
-        ] else if (showSkip) ...[
-          const SizedBox(height: 10),
-          Center(
-            child: Semantics(
-              button: true,
-              label: s.radioTuningSkipAction,
-              child: InkWell(
-                key: const Key('radio_tuning_skip_btn'),
-                borderRadius: BorderRadius.circular(8),
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  widget.onSkip!();
-                },
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 44),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 8,
-                    ),
-                    child: Center(
-                      widthFactor: 1.0,
-                      heightFactor: 1.0,
-                      child: Text(
-                        '${s.radioTuningSkipAction} ›',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: pal.iconMuted,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          decoration: TextDecoration.none,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
           ),
         ],
       ],
@@ -395,11 +450,11 @@ class BraunRadioTuneChoreographyState extends State<BraunRadioTuneChoreography>
   }
 }
 
-/// CustomPainter implementing all 4 continuous physical acts of analog tuning:
-/// - Act I   (`0.00–0.30`): Band sweep across optical glass vernier window
-/// - Act II  (`0.30–0.46`): Damped lock + window fold into `1.2px` hairline
-/// - Act IIb (`0.44–0.62`): `1.2px` carrier static filtering into calm sine wave
-/// - Act III (`0.55–1.00`): Strictly monochromatic radial acoustic bloom across
+/// CustomPainter implementing all 3 balanced physical acts of analog tuning:
+/// - Act I + II (`0.00–0.38`): Band sweep across optical glass vernier window,
+///   damped lock (`0.00–0.28`), readout fade (`0.24–0.35`), window fold (`0.26–0.38`)
+/// - Act IIb (`0.36–0.72`): `1.2px` carrier static filtering into calm sine wave
+/// - Act III (`0.66–1.00`): Strictly monochromatic radial acoustic bloom across
 ///   uniform-diameter `9×25` perforated anodized-aluminum matrix, then pinned
 ///   at full matrix while [breathePhase] pulses smoothly `0 → 2π`.
 class BraunRadioTuneChoreographyPainter extends CustomPainter {
@@ -413,6 +468,11 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
     this.fontFamily,
   }) : _frameListenable = frameListenable,
        super(repaint: frameListenable);
+
+  /// Debug-only paint invocation counter for throttle regression tests.
+  /// Always compiled out (`0` overhead) in release builds via `assert`.
+  @visibleForTesting
+  static int debugPaintCount = 0;
 
   static const int grilleRows = 9;
   static const int grilleCols = 25;
@@ -458,14 +518,18 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    assert(() {
+      debugPaintCount++;
+      return true;
+    }());
     if (size.width <= 0 || size.height <= 0) return;
     final t = _t;
     final cx = size.width * 0.5;
     final cy = size.height * 0.56;
 
-    // Act I -> II frequency sweep & damped lock
-    final sweepU = (t / 0.34).clamp(0.0, 1.0);
-    final lockFactor = t <= 0.34 ? _dampedLock(sweepU) : 1.0;
+    // Act I -> II frequency sweep & damped lock (`0.00 -> 0.28`)
+    final sweepU = (t / 0.28).clamp(0.0, 1.0);
+    final lockFactor = t <= 0.28 ? _dampedLock(sweepU) : 1.0;
     final currentFreq =
         (fromFrequencyMhz + (targetFrequencyMhz - fromFrequencyMhz) * lockFactor)
             .clamp(
@@ -473,9 +537,9 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
               FmStationStore.maxFrequencyMhz + 0.6,
             );
 
-    // Window fold visibility (`1.0` open in Act I -> `0.0` hairline at t=0.46)
-    final foldU = _smoothstep(0.30, 0.46, t);
-    final windowAlpha = 1.0 - _smoothstep(0.42, 0.48, t);
+    // Window fold visibility (`1.0` open -> `0.0` hairline at `t=0.38`, fade `0.34 -> 0.40`)
+    final foldU = _smoothstep(0.26, 0.38, t);
+    final windowAlpha = 1.0 - _smoothstep(0.34, 0.40, t);
     if (windowAlpha > 0.01) {
       _paintVernierAct(
         canvas,
@@ -485,28 +549,29 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
         currentFreq: currentFreq,
         foldU: foldU,
         alpha: windowAlpha,
-        sweepGlow: 1.0 - _smoothstep(0.28, 0.40, t),
+        sweepGlow: 1.0 - _smoothstep(0.22, 0.32, t),
       );
     }
 
-    // Act IIb 1.2px carrier hairline (`0.41 -> 0.78`, never re-appears once t >= 0.80)
-    final carrierIn = _smoothstep(0.41, 0.47, t);
-    final carrierOut = 1.0 - _smoothstep(0.64, 0.80, t);
+    // Act IIb 1.2px carrier hairline (`0.35 -> 0.74`, noise filters `0.39 -> 0.62`)
+    final carrierIn = _smoothstep(0.35, 0.41, t);
+    final carrierOut = 1.0 - _smoothstep(0.64, 0.74, t);
     final carrierAlpha = carrierIn * carrierOut;
     if (carrierAlpha > 0.01) {
-      final staticNoiseAmount = 1.0 - _smoothstep(0.45, 0.58, t);
+      final staticNoiseAmount = 1.0 - _smoothstep(0.39, 0.62, t);
       _paintCarrierWave(
         canvas,
         size,
         cy: cy,
         t: t,
+        breathePhase: _breathePhase,
         staticAmount: staticNoiseAmount,
         alpha: carrierAlpha,
       );
     }
 
-    // Act III strictly monochromatic uniform-diameter 9×25 perforated dot matrix
-    final bloomIn = _smoothstep(0.55, 0.62, t);
+    // Act III strictly monochromatic uniform-diameter 9×25 perforated dot matrix (`0.66 -> 1.00`)
+    final bloomIn = _smoothstep(0.66, 0.72, t);
     if (bloomIn > 0.01) {
       _paintAcousticBloom(
         canvas,
@@ -514,6 +579,7 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
         cx: cx,
         cy: cy,
         t: t,
+        bloomIn: bloomIn,
         breathePhase: _breathePhase,
       );
     }
@@ -531,13 +597,13 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
   }) {
     final pal = palette;
 
-    // 1. Big sculptural tabular frequency readout rising & fading out on fold
-    final readoutAlpha = (alpha * (1.0 - _smoothstep(0.30, 0.42, _t))).clamp(
+    // 1. Big sculptural tabular frequency readout rising & fading out (`0.24 -> 0.35`)
+    final readoutAlpha = (alpha * (1.0 - _smoothstep(0.24, 0.35, _t))).clamp(
       0.0,
       1.0,
     );
     if (readoutAlpha > 0.01) {
-      final lift = _smoothstep(0.30, 0.43, _t) * 16.0;
+      final lift = _smoothstep(0.24, 0.36, _t) * 16.0;
       final label = '${currentFreq.toStringAsFixed(1)} MHz';
       final tp = TextPainter(
         text: TextSpan(
@@ -680,11 +746,55 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
     }
   }
 
+  static const int _carrierSamples = 96;
+
+  static double _carrierYAt({
+    required double u,
+    required double cy,
+    required double t,
+    required double breathePhase,
+    required double staticAmount,
+  }) {
+    // Use strict integer harmonic multipliers on `phase` so `breathePhase`
+    // wraps seamlessly from 0 to 2π with zero discontinuity.
+    final phase = t * 14.0 + breathePhase * 2.0;
+    final env = math.sin(u * math.pi);
+    final sine =
+        math.sin(u * math.pi * 6.0 - phase) *
+        8.5 *
+        (1.0 - staticAmount * 0.45);
+    final noise =
+        (math.sin(u * 83.0 + phase * 3.0) * 0.55 +
+            math.cos(u * 149.0 - phase * 5.0) * 0.45) *
+        10.0 *
+        staticAmount;
+    return cy + (sine + noise) * env;
+  }
+
+  /// Exposes sampled Act IIb carrier Y coordinates for 2π continuity tests.
+  @visibleForTesting
+  static List<double> sampleCarrierYForTest({
+    required double t,
+    required double breathePhase,
+    required double staticAmount,
+    double cy = 80.0,
+  }) => [
+    for (var i = 0; i <= _carrierSamples; i++)
+      _carrierYAt(
+        u: i / _carrierSamples,
+        cy: cy,
+        t: t,
+        breathePhase: breathePhase,
+        staticAmount: staticAmount,
+      ),
+  ];
+
   void _paintCarrierWave(
     Canvas canvas,
     Size size, {
     required double cy,
     required double t,
+    required double breathePhase,
     required double staticAmount,
     required double alpha,
   }) {
@@ -692,24 +802,18 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
     final halfW = math.min(size.width, 312.0) * 0.5;
     final left = size.width * 0.5 - halfW;
     final width = halfW * 2.0;
-    const samples = 96;
     final path = Path();
-    final phase = t * 18.0;
 
-    for (var i = 0; i <= samples; i++) {
-      final u = i / samples;
+    for (var i = 0; i <= _carrierSamples; i++) {
+      final u = i / _carrierSamples;
       final x = left + u * width;
-      final env = math.sin(u * math.pi);
-      final sine =
-          math.sin(u * math.pi * 6.0 - phase) *
-          8.5 *
-          (1.0 - staticAmount * 0.45);
-      final noise =
-          (math.sin(u * 83.0 + phase * 3.1) * 0.55 +
-              math.cos(u * 149.0 - phase * 4.7) * 0.45) *
-          10.0 *
-          staticAmount;
-      final y = cy + (sine + noise) * env;
+      final y = _carrierYAt(
+        u: u,
+        cy: cy,
+        t: t,
+        breathePhase: breathePhase,
+        staticAmount: staticAmount,
+      );
       if (i == 0) {
         path.moveTo(x, y);
       } else {
@@ -747,6 +851,7 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
     required double cx,
     required double cy,
     required double t,
+    required double bloomIn,
     required double breathePhase,
   }) {
     final pal = palette;
@@ -759,7 +864,7 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
     // Uniform perforation diameter matching anodized-aluminum Braun hardware
     final dotRadius = math.min(colStep * 0.27, rowStep * 0.27).clamp(1.7, 2.5);
 
-    final bloomU = ((t - 0.55) / 0.45).clamp(0.0, 1.0);
+    final bloomU = ((t - 0.66) / 0.34).clamp(0.0, 1.0);
     // Once intro completes (bloomU == 1.0), wavefront stays fully open forever.
     final frontRadius = bloomU >= 1.0 ? 2.0 : bloomU * 1.38;
     final minAlpha = pal.isLight ? 0.12 : 0.10;
@@ -782,7 +887,7 @@ class BraunRadioTuneChoreographyPainter extends CustomPainter {
         final ringWave = 0.5 + 0.5 * math.cos((dist * 6.4) - breathePhase);
         final falloff = (1.0 - dist * 0.26).clamp(0.32, 1.0);
         final crest = (0.28 + 0.72 * ringWave) * falloff;
-        final alpha = (minAlpha + peakDelta * crest) * wake;
+        final alpha = (minAlpha + peakDelta * crest) * wake * bloomIn;
         paint.color = pal.ink.withValues(alpha: alpha.clamp(0.0, 0.90));
         canvas.drawCircle(Offset(x, y), dotRadius, paint);
       }

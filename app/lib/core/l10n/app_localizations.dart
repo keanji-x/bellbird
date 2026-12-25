@@ -3379,12 +3379,6 @@ abstract class AppLocalizations {
   /// **'Try writing a song'**
   String get radioTuningWriteSongAction;
 
-  /// No description provided for @radioTuningSkipAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Skip'**
-  String get radioTuningSkipAction;
-
   /// No description provided for @radioThermalCooldownBlocked.
   ///
   /// In en, this message translates to:

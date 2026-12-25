@@ -61,6 +61,7 @@ class BraunSignalTriad extends StatelessWidget {
     this.onTap,
     this.emphasizeLabel = false,
     this.colorOverride,
+    this.padding = const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
   }) : assert(states.length == 3);
 
   final MorandiPalette palette;
@@ -70,6 +71,7 @@ class BraunSignalTriad extends StatelessWidget {
   final VoidCallback? onTap;
   final bool emphasizeLabel;
   final Color? colorOverride;
+  final EdgeInsetsGeometry padding;
 
   Widget _buildLed(TriadLedState state) {
     final activeColor = colorOverride ?? palette.accent;
@@ -119,7 +121,7 @@ class BraunSignalTriad extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final row = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      padding: padding,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
