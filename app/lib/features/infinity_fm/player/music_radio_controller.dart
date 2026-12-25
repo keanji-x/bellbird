@@ -151,6 +151,7 @@ class MusicRadioController extends ChangeNotifier {
             continueRolling: continueRolling,
             consumeQueuedLyric: true,
             allowInterludeBootstrap: true,
+            isBackground: true,
           ),
       shouldSleepNpu: ({required npuCurrentlySleeping}) =>
           _endless.shouldSleepNpuForRunway(
@@ -336,12 +337,15 @@ class MusicRadioController extends ChangeNotifier {
     );
   }
 
-  void _settleRenderTimingAndRtf(String segId) {
+  void _settleRenderTimingAndRtf(String segId, [int actualProducedMs = 0]) {
     final timing = _renderTimingBySeg.remove(segId);
-    if (timing != null && timing.plannedDurationMs > 0) {
+    final denomMs = actualProducedMs > 0
+        ? actualProducedMs
+        : (timing?.plannedDurationMs ?? 0);
+    if (timing != null && denomMs > 0) {
       final elapsedMs = _nowMs() - timing.startedAtMs;
       if (elapsedMs > 0) {
-        _endless.recordObservedRtf(elapsedMs / timing.plannedDurationMs);
+        _endless.recordObservedRtf(elapsedMs / denomMs);
       }
     }
   }
@@ -352,9 +356,6 @@ class MusicRadioController extends ChangeNotifier {
     if (_studioController.lyricById(lyricId) == null) return true;
     if (_pendingPoolDisableTokens[lyricId]?.isNotEmpty ?? false) return true;
     if (_pendingPoolEnableTokens[lyricId]?.isNotEmpty ?? false) return true;
-    if (_tune.activeLyricId == lyricId && _playbackMode == MusicPlaybackMode.radio) {
-      return false;
-    }
     return !_effectivePoolLyricIdsFor(
       _studioController.stationById(_tune.presetId),
     ).contains(lyricId);
@@ -986,6 +987,26 @@ class MusicRadioController extends ChangeNotifier {
       return;
     }
     if (_continuation.bufferingPaused) {
+      final readyPausedId = _asyncQueue.consumePausedReadySegmentId();
+      if (readyPausedId != null &&
+          !_isRevokedSegmentId(readyPausedId) &&
+          _snap.playingFavoriteId == null) {
+        final readyTrack = _endless
+            .buildUnifiedCatalog()
+            .where((t) => t.id == readyPausedId)
+            .firstOrNull;
+        if (readyTrack != null &&
+            !_isBackgroundLyricRevoked(readyTrack.lyricId)) {
+          _continuation.onBeginContinuousPlay();
+          await playCachedTrack(
+            readyPausedId,
+            startPositionMs: 0,
+            resumeRadioAfter: true,
+            preserveBackgroundQueue: true,
+          );
+          return;
+        }
+      }
       final isIdleThermalResume =
           _asyncQueue.waitingThermalRecovery &&
           !_replay.ready &&
@@ -1369,6 +1390,14 @@ class MusicRadioController extends ChangeNotifier {
         _snap.isPlaying &&
         _snap.playingFavoriteId == null;
     final catalog = _endless.buildUnifiedCatalog();
+    final pausedReadyId = _asyncQueue.pausedReadySegmentId;
+    if (pausedReadyId != null && pausedReadyId.isNotEmpty) {
+      final t = catalog.where((c) => c.id == pausedReadyId).firstOrNull;
+      if (t == null || t.lyricId == lyricId) {
+        _recordRevokedSegmentId(pausedReadyId, lyricId);
+        _asyncQueue.clearPausedReadySegmentId(pausedReadyId);
+      }
+    }
     final stagedId = _replay.trackId;
     if (stagedId != null &&
         stagedId.isNotEmpty &&
@@ -1377,6 +1406,9 @@ class MusicRadioController extends ChangeNotifier {
       if (t == null || t.lyricId == lyricId) {
         _recordRevokedSegmentId(stagedId, lyricId);
         _replay.clearStagedOnly();
+        unawaited(
+          bridge.musicStageLocalNext(id: '', source: '', presetId: ''),
+        );
         if (isActiveFreeRadio && _replay.handoffSegmentId == null) {
           unawaited(_endless.stageBestReplayIfEligible());
         }
@@ -2370,31 +2402,41 @@ class MusicRadioController extends ChangeNotifier {
     required bool continueRolling,
     bool consumeQueuedLyric = false,
     bool allowInterludeBootstrap = false,
+    bool isBackground = false,
     double? durationSecsOverride,
     bool isProbe = false,
   }) {
     final activeStation = _studioController.stationById(_tune.presetId);
     final isLocked = _playbackMode == MusicPlaybackMode.lockedOneShot && !isProbe;
+    final effectivePoolIds = isBackground
+        ? _effectivePoolLyricIdsFor(activeStation)
+        : const <String>{};
     LyricDraft? queuedDraft;
     if (consumeQueuedLyric && !isLocked && _queuedNextLyricId != null) {
-      queuedDraft = _studioController.lyricById(_queuedNextLyricId);
-      _queuedNextLyricId = null;
+      final candidateId = _queuedNextLyricId!;
+      if (!isBackground || effectivePoolIds.contains(candidateId)) {
+        queuedDraft = _studioController.lyricById(candidateId);
+        _queuedNextLyricId = null;
+      }
     }
+    final canUseTuneLyrics = !isBackground;
+    final tuneLyricsEmpty =
+        !canUseTuneLyrics ||
+        ((_tune.customLyrics ?? '').trim().isEmpty &&
+            _tune.activeLyricId == null);
     final buildInterlude =
         allowInterludeBootstrap &&
         !isProbe &&
         !isLocked &&
         queuedDraft == null &&
-        (_tune.customLyrics ?? '').trim().isEmpty &&
-        _tune.activeLyricId == null &&
+        tuneLyricsEmpty &&
         _endless.consumeBuildInterludeSuggestion();
     final canSamplePool =
         !isProbe &&
         !isLocked &&
         !buildInterlude &&
         queuedDraft == null &&
-        (_tune.customLyrics ?? '').trim().isEmpty &&
-        _tune.activeLyricId == null &&
+        tuneLyricsEmpty &&
         !_tune.rollingContinuation;
     final sampledPoolDraft =
         canSamplePool ? _pickPoolLyric(activeStation, seed) : null;
@@ -2402,10 +2444,13 @@ class MusicRadioController extends ChangeNotifier {
     final pinned = isLocked ? pinnedLyric : null;
     final chosenDraft =
         buildInterlude ? null : (queuedDraft ?? pinned ?? sampledPoolDraft);
-    final rawLyrics =
-        buildInterlude ? '' : (chosenDraft?.rawLyrics ?? _tune.effectiveLyrics);
-    final activeLyricId =
-        buildInterlude ? null : (chosenDraft?.id ?? _tune.activeLyricId);
+    final rawLyrics = buildInterlude
+        ? ''
+        : (chosenDraft?.rawLyrics ??
+              (canUseTuneLyrics ? _tune.effectiveLyrics : ''));
+    final activeLyricId = buildInterlude
+        ? null
+        : (chosenDraft?.id ?? (canUseTuneLyrics ? _tune.activeLyricId : null));
     final activeLyric = chosenDraft ??
         (activeLyricId != null ? _studioController.lyricById(activeLyricId) : null);
     final isColdStart =

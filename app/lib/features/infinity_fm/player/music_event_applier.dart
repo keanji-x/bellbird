@@ -282,7 +282,10 @@ class MusicEventApplier {
         eventNpuReleased: event.npuReleased,
         waitingThermalRecovery: asyncQueue.waitingThermalRecovery,
         prebuffering: asyncQueue.isProducing,
-        bufferedNext: replay.ready,
+        bufferedNext:
+            replay.ready ||
+            replay.loading ||
+            asyncQueue.pausedReadySegmentId != null,
       );
       if (absorbed) {
         snap.applyBufferingPausedProgress(event);
@@ -520,10 +523,16 @@ class MusicEventApplier {
       }
       rolling.promotePrebufferedMeta(event.segmentId);
       if (event.hasAuthoritativeRolling) {
+        final keepRollingAcrossCachedHandoff =
+            isReplayTakeover &&
+            snap.playingFavoriteId == null &&
+            !continuation.explicitlyStopped &&
+            continuation.continuousRadioActive &&
+            _isRollingRadioSession();
         _onSyncAuthoritativeRolling(
           event,
           requirePositiveProgressForEnable: true,
-          clearWhenEmpty: true,
+          clearWhenEmpty: !keepRollingAcrossCachedHandoff,
         );
       } else {
         rolling.reconcileLocalSegmentChange(

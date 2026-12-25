@@ -16,6 +16,7 @@ internal data class BackgroundJobEvent(
     val jobId: String, val segmentId: String, val presetId: String, val seed: Long,
     val state: String, val sessionEpoch: Long, val cacheCommitted: Boolean = false,
     val producedMs: Long = 0L, val reason: String? = null, val error: String? = null,
+    val stage: String = "done", val stageCurrent: Long = 0L, val stageTotal: Long = 0L,
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "productionJobEvent" to true, "productionJobId" to jobId,
@@ -23,6 +24,7 @@ internal data class BackgroundJobEvent(
         "productionJobState" to state, "productionSessionEpoch" to sessionEpoch,
         "productionCacheCommitted" to cacheCommitted, "productionProducedMs" to producedMs,
         "reason" to reason, "error" to error,
+        "stage" to stage, "stageCurrent" to stageCurrent, "stageTotal" to stageTotal,
     )
 }
 
@@ -35,7 +37,11 @@ internal class BackgroundJobSlot(
     fun event(
         state: String, cacheCommitted: Boolean = false, producedMs: Long = 0L,
         reason: String? = null, error: String? = null,
-    ) = BackgroundJobEvent(jobId, segmentId, presetId, seed, state, sessionEpoch, cacheCommitted, producedMs, reason, error)
+        stage: String = "done", stageCurrent: Long = 0L, stageTotal: Long = 0L,
+    ) = BackgroundJobEvent(
+        jobId, segmentId, presetId, seed, state, sessionEpoch,
+        cacheCommitted, producedMs, reason, error, stage, stageCurrent, stageTotal,
+    )
 }
 
 /**
@@ -84,7 +90,13 @@ internal class BackgroundCacheJobState(private val emit: (BackgroundJobEvent) ->
     fun markGenerating(token: Long): Boolean = synchronized(lock) {
         val cur = activeJob
         if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
-        else { emit(cur.event("generating")); true }
+        else { emit(cur.event("generating", stage = "encoding_text")); true }
+    }
+
+    fun updateProgress(token: Long, stage: String, current: Long, total: Long): Boolean = synchronized(lock) {
+        val cur = activeJob
+        if (cur == null || cur.token != token || cur.cancelled.get() || cur.terminalEmitted.get()) false
+        else { emit(cur.event("generating", stage = stage, stageCurrent = current, stageTotal = total)); true }
     }
 
     /** Atomically claims final commit right before rename (<1us, no disk I/O under lock). */
@@ -277,6 +289,10 @@ internal class BackgroundCacheProducer(
                     if (streamPtr == 0L || statusOut[0] != EngineBridge.STATUS_OK) return@withReleasablePermit "MUSIC_OPEN_FAILED:${statusOut[0]}"
                     streamSlot.publish(streamPtr)
                     if (!jobState.markGenerating(job.token)) return@withReleasablePermit null
+                    var lastProgStage = ""
+                    var lastProgCur = -1L
+                    var lastProgTot = -1L
+                    var lastProgEmitMs = 0L
                     val res = runMusicStreamLoop(
                         NpuReleaseSignal(EngineBridge.MUSIC_FLAG_NPU_RELEASED), readProg,
                         EngineBridge.STATUS_OK, EngineBridge.STATUS_ERR_CANCELLED, isStale,
@@ -285,13 +301,32 @@ internal class BackgroundCacheProducer(
                             val st = EngineBridge.nativeMusicReadPcmInto(streamPtr, directBuf, metaOut)
                             MusicReadResult(st, metaOut[0], metaOut[1] != 0, t0, SystemClock.elapsedRealtime())
                         },
-                        pollProgress = { EngineBridge.nativeMusicGetProgress(streamPtr, it) },
+                        pollProgress = { prog ->
+                            val st = EngineBridge.nativeMusicGetProgress(streamPtr, prog)
+                            if (st == EngineBridge.STATUS_OK && prog.size >= 3) {
+                                val sName = stageName(prog[0])
+                                val cur = prog[1]
+                                val tot = prog[2]
+                                val now = SystemClock.elapsedRealtime()
+                                val stageChanged = sName != lastProgStage
+                                val countsChanged = cur != lastProgCur || tot != lastProgTot
+                                if (stageChanged || (countsChanged && now - lastProgEmitMs >= 200L)) {
+                                    lastProgStage = sName
+                                    lastProgCur = cur
+                                    lastProgTot = tot
+                                    lastProgEmitMs = now
+                                    jobState.updateProgress(job.token, sName, cur, tot)
+                                }
+                            }
+                            st
+                        },
                         onNpuReleased = { releaseEarly(); hold.releaseIfAcquired() },
                         onChunk = { n, _, _, _ ->
                             if (pcmOut.size() + n > maxPcmBytes) { overflowed = true; job.cancelled.set(true); tokenSlot.cancel() }
                             else { directBuf.position(0); directBuf.get(tmp, 0, n); pcmOut.write(tmp, 0, n) }
                         },
                         onEof = { _, _ -> }, onError = {},
+                        onDecoderChunkMode = {},
                     )
                     (res as? MusicStreamLoopResult.Failed)?.errorCode
                 } finally {

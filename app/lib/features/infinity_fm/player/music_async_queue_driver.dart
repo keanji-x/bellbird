@@ -87,11 +87,13 @@ class MusicAsyncQueueDriver {
   final bool Function(String? lyricId)? _isRevokedLyricId;
   final void Function(int epoch)? _onObserveSessionEpoch;
   final void Function(String segmentId, int plannedDurationMs)? _onJobStarted;
-  final void Function(String segmentId)? _onJobCompleted;
+  final void Function(String segmentId, int actualProducedMs)? _onJobCompleted;
 
   String? _activeJobId;
   String? _activeSegmentId;
   String? _activePresetId;
+  String? _committingSegmentId;
+  String? _pausedReadySegmentId;
   int _activeJobEpoch = 0;
   int _nextStartSeq = 0;
   bool _waitingThermalRecovery = false;
@@ -102,7 +104,20 @@ class MusicAsyncQueueDriver {
   int _stageCurrent = 0;
   int _stageTotal = 0;
 
-  bool get isProducing => _activeJobId != null;
+  bool get isProducing => _activeJobId != null || _committingSegmentId != null;
+  String? get pausedReadySegmentId => _pausedReadySegmentId;
+
+  String? consumePausedReadySegmentId() {
+    final id = _pausedReadySegmentId;
+    _pausedReadySegmentId = null;
+    return id;
+  }
+
+  void clearPausedReadySegmentId([String? segmentId]) {
+    if (segmentId == null || _pausedReadySegmentId == segmentId) {
+      _pausedReadySegmentId = null;
+    }
+  }
   String? get activeJobId => _activeJobId;
   String? get activeSegmentId => _activeSegmentId;
   String? get activePresetId => _activePresetId;
@@ -264,7 +279,8 @@ class MusicAsyncQueueDriver {
         _stage = MusicGenStage.encodingText;
         _onNotify();
       case 'generating':
-        if (event.stage != MusicGenStage.none) {
+        if (event.stage != MusicGenStage.none &&
+            event.stage != MusicGenStage.done) {
           _stage = event.stage;
           _stageCurrent = event.stageCurrent;
           _stageTotal = event.stageTotal;
@@ -276,37 +292,51 @@ class MusicAsyncQueueDriver {
           return;
         }
         final epoch = _currentSessionEpoch();
-        _onJobCompleted?.call(segId);
+        _onJobCompleted?.call(segId, event.productionProducedMs);
+        _committingSegmentId = segId;
         _clearActiveJob();
         _errorRetries = 0;
         _onReadinessChanged();
         _onNotify();
         unawaited(() async {
-          await _onLoadSessionHistory();
-          if (_isDisposed() || epoch != _currentSessionEpoch()) return;
-          if (!_isActive() ||
-              _isLocked() ||
-              _isBenchmarkActive() ||
-              snap.playingFavoriteId != null ||
-              presetId != _currentTune().presetId) {
-            return;
-          }
-          // Re-verify lyric eligibility AFTER await so revocations/deletions
-          // occurring during history reload never stage or play stale audio.
-          final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
-          if (!revoked) {
-            _onCommitPendingFavorites(segId);
-          }
-          // Hard invariant: NEVER interrupt a playing or paused foreground track.
-          if (snap.isPlaying || snap.isPaused) {
-            if (!revoked) {
-              _onStageTrackIfIdle(segId, presetId);
+          try {
+            await _onLoadSessionHistory();
+            if (_isDisposed() || epoch != _currentSessionEpoch()) return;
+            if (!_isActive() ||
+                _isLocked() ||
+                _isBenchmarkActive() ||
+                snap.playingFavoriteId != null ||
+                presetId != _currentTune().presetId) {
+              return;
             }
-            ensureProducing();
-          } else if (snap.isIdle && _canProduceMode && !revoked) {
-            _onPlayCachedIfWaiting(segId);
+            if (_committingSegmentId == segId) _committingSegmentId = null;
+            // Re-verify lyric eligibility AFTER await so revocations/deletions
+            // occurring during history reload never stage or play stale audio.
+            final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
+            if (!revoked) {
+              _onCommitPendingFavorites(segId);
+            }
+            // Hard invariant: NEVER interrupt a playing or paused foreground track.
+            if (snap.isPlaying || snap.isPaused) {
+              if (!revoked) {
+                if (snap.isPaused && continuation.bufferingPaused) {
+                  _pausedReadySegmentId = segId;
+                }
+                _onStageTrackIfIdle(segId, presetId);
+              }
+              ensureProducing();
+            } else if (snap.isIdle && _canProduceMode) {
+              if (!revoked) {
+                _onPlayCachedIfWaiting(segId);
+              } else {
+                ensureProducing();
+              }
+            }
+            _onReadinessChanged();
+            _onNotify();
+          } finally {
+            if (_committingSegmentId == segId) _committingSegmentId = null;
           }
-          _onNotify();
         }());
       case 'failed' || 'error':
         _handleJobFailure(segId);
@@ -357,10 +387,13 @@ class MusicAsyncQueueDriver {
     _errorRetries = 0;
     _npuSleeping = false;
     _waitingThermalRecovery = false;
+    _pausedReadySegmentId = null;
   }
 
   void clearLocalStateOnly() {
     _nextStartSeq++;
+    _committingSegmentId = null;
+    _pausedReadySegmentId = null;
     _clearActiveJob();
     _waitingThermalRecovery = false;
     _npuSleeping = false;

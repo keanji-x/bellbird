@@ -172,4 +172,22 @@ class BackgroundCacheAndAssetsTest {
             listOf(dir, favDir, cap6Dir, tinyDir).forEach { it.deleteRecursively() }
         }
     }
+
+    @Test
+    fun jobState_emitsRealStageProgressFields() {
+        val events = ArrayList<BackgroundJobEvent>()
+        val state = BackgroundCacheJobState { synchronized(events) { events.add(it) } }
+        val (accepted, _) = state.tryStart("jp", "seg_p", "lofi", 1L, sessionEpoch = 1L)
+        val job = (accepted as BackgroundCacheJobState.StartResult.Accepted).job
+        assertTrue(state.markGenerating(job.token))
+        assertEquals("encoding_text", events.last().stage)
+        assertTrue(state.updateProgress(job.token, "rendering_flow", 7L, 18L))
+        val map = events.last().toMap()
+        assertEquals("generating", map["productionJobState"])
+        assertEquals("rendering_flow", map["stage"])
+        assertEquals(7L, map["stageCurrent"])
+        assertEquals(18L, map["stageTotal"])
+        assertTrue(state.cancel(reason = "done").cancelled)
+        assertFalse(state.updateProgress(job.token, "decoding_audio", 1L, 4L))
+    }
 }

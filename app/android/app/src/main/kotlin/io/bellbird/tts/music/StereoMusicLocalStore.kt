@@ -194,19 +194,27 @@ internal fun StereoMusicPlayer.runStageLocalNext(
     source: String,
     presetId: String,
     transitionStyleWire: String = "ALBUM_BREATHING_GAP",
-): Boolean {
+): Pair<Boolean, String> {
     val cleanId = id.trim()
+    if (cleanId.isEmpty()) {
+        val playGen = synchronized(stateLock) {
+            slotCoord.clearStagedReplayLocked()
+            genGuard.currentPlayback()
+        }
+        pushState(expectedPlaybackGen = playGen)
+        return true to "CLEARED"
+    }
     val cleanSource = source.trim().lowercase()
-    if (!MusicSessionCache.isSafeId(cleanId)) return false
-    if (cleanSource != "favorite" && cleanSource != "cached") return false
+    if (!MusicSessionCache.isSafeId(cleanId)) return false to "REJECTED"
+    if (cleanSource != "favorite" && cleanSource != "cached") return false to "REJECTED"
     val style = when (transitionStyleWire.trim().uppercase()) {
         "HARMONIC_SOFT_BLEND" -> TrackTransitionStyle.HARMONIC_SOFT_BLEND
         else -> TrackTransitionStyle.ALBUM_BREATHING_GAP
     }
     val reservation = synchronized(stateLock) {
         slotCoord.beginStageLocalNextLocked(expectedPresetId = presetId)
-    } ?: return false
-    return submitSafe(cacheExecutor) {
+    } ?: return false to "REJECTED"
+    val submitted = submitSafe(cacheExecutor) {
         val loaded: Pair<Long, ByteArray>? = if (cleanSource == "favorite") {
             val meta = favorites.listFavorites().firstOrNull { it.id == cleanId }
             val pcm = if (meta != null) {
@@ -229,15 +237,23 @@ internal fun StereoMusicPlayer.runStageLocalNext(
             return@submitSafe
         }
         val (seed, pcm) = loaded
-        val seg = BufferedMusicSegment(
-            segmentId = cleanId,
-            presetId = reservation.presetId,
-            seed = seed,
-            pcm = pcm,
-            sourceKind = cleanSource,
-            preferredTransitionStyle = style,
-        )
         val committed = synchronized(stateLock) {
+            val activeSid = slotCoord.rollingSessionId.trim()
+            val curPreset = slotCoord.activePresetId.trim()
+            val samePreset = curPreset.isEmpty() ||
+                reservation.presetId.isEmpty() ||
+                curPreset == reservation.presetId
+            val keepRolling = activeSid.isNotEmpty() && samePreset
+            val seg = BufferedMusicSegment(
+                segmentId = cleanId,
+                presetId = reservation.presetId,
+                seed = seed,
+                pcm = pcm,
+                rollingSessionId = if (keepRolling) activeSid else "",
+                hasRollingReference = keepRolling,
+                sourceKind = cleanSource,
+                preferredTransitionStyle = style,
+            )
             slotCoord.commitStagedReplayLocked(
                 reservation = reservation,
                 segment = seg,
@@ -249,6 +265,7 @@ internal fun StereoMusicPlayer.runStageLocalNext(
             pushState(expectedPlaybackGen = reservation.playGen)
         }
     }
+    return if (submitted) true to "OK" else false to "REJECTED"
 }
 
 /** Records discrete listening feedback (`complete`, `replay`, `early_skip`) asynchronously on `cacheExecutor`. */

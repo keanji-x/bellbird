@@ -321,7 +321,8 @@ void main() {
       expect(fake.musicStartLyricIds.last, 'lyr_abc');
       expect(await ctrl.seekToMs(1000), isFalse);
 
-      // Trigger prebuffer via npuReleased and verify lyricId is forwarded.
+      // Trigger background render via npuReleased: foreground forwards lyricId,
+      // while background free-radio MUST NOT reuse an unpooled/private _tune lyric.
       fake.emitMusicEvent(
         MusicPlaybackEvent(
           state: MusicPlaybackState.playing,
@@ -333,7 +334,7 @@ void main() {
         ),
       );
       await pumpEventQueue();
-      expect(fake.musicRenderToCacheCalls.last.lyricId, 'lyr_abc');
+      expect(fake.musicRenderToCacheCalls.last.lyricId, isNull);
       ctrl.dispose();
     });
 

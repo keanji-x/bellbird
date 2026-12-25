@@ -540,7 +540,7 @@ internal class StereoMusicPlayer(
         source: String,
         presetId: String,
         transitionStyleWire: String = "ALBUM_BREATHING_GAP",
-    ): Boolean = runStageLocalNext(id, source, presetId, transitionStyleWire)
+    ): Pair<Boolean, String> = runStageLocalNext(id, source, presetId, transitionStyleWire)
 
     fun recordTrackFeedback(id: String, source: String, event: String): Boolean =
         runRecordTrackFeedback(id, source, event)

@@ -103,13 +103,13 @@ internal class MusicChannelHandler(
                 val source = call.argument<String>("source").orEmpty()
                 val presetId = call.argument<String>("presetId").orEmpty()
                 val transitionStyle = call.argument<String>("transitionStyle") ?: "ALBUM_BREATHING_GAP"
-                val ok = musicPlayer.stageLocalNext(
+                val (ok, code) = musicPlayer.stageLocalNext(
                     id = id,
                     source = source,
                     presetId = presetId,
                     transitionStyleWire = transitionStyle,
                 )
-                result.success(mapOf("ok" to ok, "code" to if (ok) "OK" else "REJECTED"))
+                result.success(mapOf("ok" to ok, "code" to code))
             }
             "musicRecordTrackFeedback" -> {
                 val id = call.argument<String>("id").orEmpty()

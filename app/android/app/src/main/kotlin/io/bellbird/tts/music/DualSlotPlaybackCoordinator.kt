@@ -179,7 +179,9 @@ internal class DualSlotPlaybackCoordinator(
         if (destroyed.get() || explicitlyStopped || !segment.isLocalReplay) return false
         if (segment.originStageGen <= 0L || stageGen.get() != segment.originStageGen) return false
         if (bufferedNext != null || stagedReplayNext != null) return false
-        if (rollingSessionId.trim().isNotEmpty() && thermalGate.canStartPrebuffer()) return false
+        val sid = rollingSessionId.trim()
+        val sameRollingSession = sid.isNotEmpty() && segment.rollingSessionId.trim() == sid
+        if (sid.isNotEmpty() && !sameRollingSession && thermalGate.canStartPrebuffer()) return false
         val style = segment.preferredTransitionStyle ?: TrackTransitionStyle.ALBUM_BREATHING_GAP
         stagedReplayNext = StagedReplaySlot(
             segment = segment,
@@ -830,7 +832,20 @@ internal class DualSlotPlaybackCoordinator(
             if (loopAbsent) {
                 val seg = popStagedReplayForEofGapFillLocked()
                     ?: return CrossfadePlan.Rejected("NO_BUFFERED_SEGMENT")
-                resetRollingStateLocked()
+                val curSid = rollingSessionId.trim()
+                if (curSid.isNotEmpty() && seg.rollingSessionId.trim() == curSid) {
+                    advanceRollingHandoffLocked(
+                        fromRollingSessionId = curSid,
+                        toRollingSessionId = seg.rollingSessionId,
+                        toHasRollingReference = seg.hasRollingReference,
+                        fromDurationMs = durationMs.takeIf { it > 0L } ?: positionMs,
+                        overlapMs = 0L,
+                    )
+                } else if (seg.rollingSessionId.isNotBlank()) {
+                    beginRollingOrResetLocked(seg.rollingSessionId)
+                } else {
+                    resetRollingStateLocked()
+                }
                 activeSegmentId = seg.segmentId
                 activePresetId = seg.presetId
                 activeSeed = seg.seed
@@ -972,7 +987,9 @@ internal class DualSlotPlaybackCoordinator(
         val isLatePrebufferPause = shouldEnterBufferingPaused(
             state = state,
             prebufferInFlight = prebufferInFlight,
-            hasBufferedNext = bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked(),
+            hasBufferedNext = bufferedNext != null ||
+                isPrebufferReadyForStreamingHandoffLocked() ||
+                hasEligibleStagedReplayLocked(),
             awaitingForegroundStart = awaitingFgStart,
             backgroundJobActive = backgroundJobActive(),
         )
@@ -1010,7 +1027,9 @@ internal class DualSlotPlaybackCoordinator(
         when (
             resolveMusicResumeAction(
                 bufferingPaused = bufferingPaused,
-                hasBufferedNext = bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked(),
+                hasBufferedNext = bufferedNext != null ||
+                    isPrebufferReadyForStreamingHandoffLocked() ||
+                    hasEligibleStagedReplayLocked(),
                 prebufferInFlight = prebufferInFlight,
                 state = state,
                 launchingBufferedNext = launchingBufferedNext,
@@ -1208,10 +1227,12 @@ internal class DualSlotPlaybackCoordinator(
     fun buildStateSnapshotLocked(): MutableMap<String, Any?> {
         val next = bufferedNext
         val prebufReady = isPrebufferReadyForStreamingHandoffLocked()
-        val effectiveBufferedNext = (next != null) || prebufReady
+        val hasStaged = hasEligibleStagedReplayLocked()
+        val effectiveBufferedNext = (next != null) || prebufReady || hasStaged
         val effectiveBufferedMs = when {
             next != null -> next.durationMs
             prebufReady -> activePrebufferHandle?.segment?.appendedDurationMs ?: 0L
+            hasStaged -> stagedReplayNext?.segment?.durationMs ?: 0L
             else -> 0L
         }
         val isBufferingPaused = resolveEffectiveBufferingPaused(
@@ -1291,7 +1312,9 @@ internal class DualSlotPlaybackCoordinator(
         title = activePresetId,
         playerState = state,
         prebufferInFlight = prebufferInFlight,
-        hasBufferedNext = bufferedNext != null || isPrebufferReadyForStreamingHandoffLocked(),
+        hasBufferedNext = bufferedNext != null ||
+            isPrebufferReadyForStreamingHandoffLocked() ||
+            hasEligibleStagedReplayLocked(),
         positionMs = positionMs,
         durationMs = durationMs,
         bufferingPaused = bufferingPaused,
