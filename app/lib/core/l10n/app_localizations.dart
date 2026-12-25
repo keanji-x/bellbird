@@ -2487,12 +2487,6 @@ abstract class AppLocalizations {
   /// **'Apply & Play'**
   String get radioComposerGenerate;
 
-  /// No description provided for @radioComposerCreativeSection.
-  ///
-  /// In en, this message translates to:
-  /// **'Creative'**
-  String get radioComposerCreativeSection;
-
   /// No description provided for @radioComposerPlaybackSection.
   ///
   /// In en, this message translates to:
@@ -2516,18 +2510,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Reset'**
   String get radioBpmResetShort;
-
-  /// No description provided for @radioComposerLyricsLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Lyrics'**
-  String get radioComposerLyricsLabel;
-
-  /// No description provided for @radioLyricWriteOneShort.
-  ///
-  /// In en, this message translates to:
-  /// **'Write one'**
-  String get radioLyricWriteOneShort;
 
   /// No description provided for @radioFmFrequencyLabel.
   ///

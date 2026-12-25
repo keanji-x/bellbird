@@ -1254,9 +1254,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioComposerGenerate => '应用并播放';
 
   @override
-  String get radioComposerCreativeSection => '创作内容';
-
-  @override
   String get radioComposerPlaybackSection => '音质';
 
   @override
@@ -1267,12 +1264,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get radioBpmResetShort => '恢复';
-
-  @override
-  String get radioComposerLyricsLabel => '歌词';
-
-  @override
-  String get radioLyricWriteOneShort => '去写一首';
 
   @override
   String get radioFmFrequencyLabel => '电台频率';

@@ -703,13 +703,10 @@ class AppStrings {
   String get radioTuneBpmLabel => _l10n.radioTuneBpmLabel;
   String get radioComposerTitle => _l10n.radioComposerTitle;
   String get radioComposerGenerate => _l10n.radioComposerGenerate;
-  String get radioComposerCreativeSection => _l10n.radioComposerCreativeSection;
   String get radioComposerPlaybackSection => _l10n.radioComposerPlaybackSection;
   String get radioStationCreateShort => _l10n.radioStationCreateShort;
   String get radioBpmShortLabel => _l10n.radioBpmShortLabel;
   String get radioBpmResetShort => _l10n.radioBpmResetShort;
-  String get radioComposerLyricsLabel => _l10n.radioComposerLyricsLabel;
-  String get radioLyricWriteOneShort => _l10n.radioLyricWriteOneShort;
   String get radioFmFrequencyLabel => _l10n.radioFmFrequencyLabel;
   String get radioBpmAutoTag => _l10n.radioBpmAutoTag;
   String get radioBpmResetDefault => _l10n.radioBpmResetDefault;

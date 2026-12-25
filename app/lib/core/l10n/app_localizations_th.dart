@@ -1305,9 +1305,6 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioComposerGenerate => 'ใช้และเล่น';
 
   @override
-  String get radioComposerCreativeSection => 'เนื้อหา';
-
-  @override
   String get radioComposerPlaybackSection => 'คุณภาพ';
 
   @override
@@ -1318,12 +1315,6 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get radioBpmResetShort => 'รีเซ็ต';
-
-  @override
-  String get radioComposerLyricsLabel => 'เนื้อเพลง';
-
-  @override
-  String get radioLyricWriteOneShort => 'เขียนเพลง';
 
   @override
   String get radioFmFrequencyLabel => 'ความถี่ FM';

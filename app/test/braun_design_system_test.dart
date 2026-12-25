@@ -534,6 +534,59 @@ void main() {
       );
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('pins custom footer with bottom safe inset and top hairline when dividers enabled', (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: BraunSheetScaffold(
+              key: const Key('custom_footer_sheet'),
+              palette: MorandiPalette.slateMist,
+              title: '创作台',
+              showDividers: true,
+              footer: const SizedBox(
+                key: Key('custom_footer_widget'),
+                height: 48,
+                child: Row(
+                  children: [
+                    Expanded(child: Text('写一首歌')),
+                    Expanded(child: Text('应用并播放')),
+                  ],
+                ),
+              ),
+              child: Column(
+                children: [
+                  for (var i = 0; i < 30; i++)
+                    SizedBox(height: 32, child: Text('条目 $i')),
+                ],
+              ),
+            ),
+          ),
+          size: const Size(390, 500),
+          padding: const EdgeInsets.only(bottom: 24),
+        ),
+      );
+
+      final sheetRect = tester.getRect(find.byKey(const Key('custom_footer_sheet')));
+      final footerRect = tester.getRect(find.byKey(const Key('custom_footer_widget')));
+      expect(sheetRect.bottom - footerRect.bottom, closeTo(40.0, 0.5));
+      expect(footerRect.height, equals(48.0));
+
+      final footerContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.byKey(const Key('custom_footer_widget')),
+          matching: find.byType(Container),
+        ).first,
+      );
+      final deco = footerContainer.decoration as BoxDecoration?;
+      expect(deco?.border, isNotNull);
+
+      await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -300));
+      await tester.pump();
+      expect(tester.getRect(find.byKey(const Key('custom_footer_widget'))).bottom, equals(footerRect.bottom));
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('BraunLinearScale', () {

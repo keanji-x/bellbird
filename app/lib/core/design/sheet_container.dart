@@ -18,6 +18,7 @@ class BraunSheetScaffold extends StatelessWidget {
     this.headerExtra,
     this.onClose,
     this.closeButtonKey,
+    this.footer,
     this.primaryButtonLabel,
     this.onPrimaryPressed,
     this.primaryEnabled = true,
@@ -38,6 +39,7 @@ class BraunSheetScaffold extends StatelessWidget {
   final Widget? headerExtra;
   final VoidCallback? onClose;
   final Key? closeButtonKey;
+  final Widget? footer;
   final String? primaryButtonLabel;
   final VoidCallback? onPrimaryPressed;
   final bool primaryEnabled;
@@ -55,7 +57,8 @@ class BraunSheetScaffold extends StatelessWidget {
   Widget build(BuildContext context) {
     final bottomSafe = MediaQuery.paddingOf(context).bottom;
     final hasFooter =
-        primaryButtonLabel != null && primaryButtonLabel!.isNotEmpty;
+        footer != null ||
+        (primaryButtonLabel != null && primaryButtonLabel!.isNotEmpty);
 
     return Container(
       constraints: BoxConstraints(
@@ -156,17 +159,19 @@ class BraunSheetScaffold extends StatelessWidget {
                       ),
                     )
                   : null,
-              child: BraunPrimaryButton(
-                palette: palette,
-                label: primaryButtonLabel!,
-                onPressed: onPrimaryPressed,
-                enabled: primaryEnabled,
-                busy: primaryBusy,
-                buttonKey: primaryButtonKey,
-                secondaryLinkLabel: secondaryLinkLabel,
-                onSecondaryLink: onSecondaryLink,
-                secondaryLinkKey: secondaryLinkKey,
-              ),
+              child:
+                  footer ??
+                  BraunPrimaryButton(
+                    palette: palette,
+                    label: primaryButtonLabel!,
+                    onPressed: onPrimaryPressed,
+                    enabled: primaryEnabled,
+                    busy: primaryBusy,
+                    buttonKey: primaryButtonKey,
+                    secondaryLinkLabel: secondaryLinkLabel,
+                    onSecondaryLink: onSecondaryLink,
+                    secondaryLinkKey: secondaryLinkKey,
+                  ),
             )
           else
             SizedBox(height: bottomSafe + 16),
