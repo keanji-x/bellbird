@@ -1322,12 +1322,7 @@ void main() {
           '先存为草稿',
         );
         await tester.pumpAndSettle();
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const Key('lyric_stationery_sheet')),
-            matching: find.byIcon(Icons.close_rounded),
-          ),
-        );
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('lyric_close_save_draft_btn')));
         await tester.pump();

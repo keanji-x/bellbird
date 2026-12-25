@@ -151,11 +151,11 @@ class MusicPromptCompiler {
     caseSensitive: false,
   );
   static final _sectionTagLineRe = RegExp(
-    r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
+    r'^\s*\[(intro|verse|pre[-_]?chorus|chorus|bridge|outro|instrumental)\]\s*$',
     caseSensitive: false,
   );
   static final _inlineSectionTagRe = RegExp(
-    r'\[(verse|chorus|bridge|outro|instrumental)\]',
+    r'\[(intro|verse|pre[-_]?chorus|chorus|bridge|outro|instrumental)\]',
     caseSensitive: false,
   );
   static final _letterOrNumRe = RegExp(r'[\p{L}\p{N}]', unicode: true);

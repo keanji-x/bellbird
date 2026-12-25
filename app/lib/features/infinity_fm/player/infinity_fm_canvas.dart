@@ -246,7 +246,9 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     ];
 
     final sectionLabel = switch (focalBlock.kind) {
+      LyricSectionKind.intro => s.radioSectionIntro,
       LyricSectionKind.verse => s.radioSectionVerse,
+      LyricSectionKind.preChorus => s.radioSectionPreChorus,
       LyricSectionKind.chorus => s.radioSectionChorus,
       LyricSectionKind.bridge => s.radioSectionBridge,
       LyricSectionKind.outro => s.radioSectionOutro,
@@ -332,18 +334,28 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
         waveTotalMs > 0 &&
         _vs.state != MusicPlaybackState.generating;
 
-    final showTuneChoreography =
+    final showFullTuneChoreography =
         !widget.thermalCooldownBlocked &&
         _vs.state == MusicPlaybackState.generating &&
         !_vs.isPromotedBuffering &&
+        !_vs.waitingForLatePrebuffer &&
         _vs.positionMs == 0;
+    final showBreathingChoreography =
+        !widget.thermalCooldownBlocked &&
+        !showFullTuneChoreography &&
+        ((_vs.state == MusicPlaybackState.generating &&
+                _vs.isPromotedBuffering) ||
+            (_vs.waitingForLatePrebuffer &&
+                (_vs.state == MusicPlaybackState.idle ||
+                    _vs.state == MusicPlaybackState.generating)));
 
     final effectiveLyrics = _vs.activeTrackLyrics != null
         ? _vs.activeTrackLyrics!.trim()
         : (hasResume ? _vs.resumeLyrics.trim() : _vs.tune.effectiveLyrics);
     final showLyrics =
         !widget.thermalCooldownBlocked &&
-        !showTuneChoreography &&
+        !showFullTuneChoreography &&
+        !showBreathingChoreography &&
         effectiveLyrics.isNotEmpty;
     final cleanPinnedTitle = widget.pinnedLyricTitle?.trim() ?? '';
 
@@ -366,7 +378,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             height: waveHeight,
             seekSessionKey: _currentTrackKey,
           );
-        } else if (showTuneChoreography) {
+        } else if (showFullTuneChoreography) {
           hero = BraunRadioTuneChoreography(
             palette: pal,
             targetFrequencyMhz: _vs.station.frequencyMhz,
@@ -376,6 +388,17 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
             onWriteSong: widget.onWriteSong,
             isFirstTime: widget.isFirstTimeTuning,
             onSkip: widget.onSkipTuningPrompt,
+          );
+        } else if (showBreathingChoreography) {
+          hero = BraunRadioTuneChoreography(
+            palette: pal,
+            targetFrequencyMhz: _vs.station.frequencyMhz,
+            fromFrequencyMhz: widget.previousFrequencyMhz,
+            active: true,
+            startInBreathing: true,
+            height: waveHeight,
+            onWriteSong: null,
+            onSkip: null,
           );
         } else if (showLyrics) {
           final focal = _extractFocalLyrics(effectiveLyrics, s);
@@ -499,7 +522,7 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   hero,
-                  if (!showTuneChoreography) ...[
+                  if (!showFullTuneChoreography) ...[
                     SizedBox(height: compact ? 16 : 26),
                     BraunCrystalProgressBar(
                       key: const Key('music_crystal_progress_bar'),

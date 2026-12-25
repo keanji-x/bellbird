@@ -282,8 +282,8 @@ void main() {
         expect(find.text('03 · 主歌'), findsOneWidget);
         expect(find.text('04 · 副歌'), findsOneWidget);
 
-        // Closing empty sheet via X pops null.
-        await tester.tap(find.byIcon(Icons.close_rounded).first);
+        // Closing empty sheet via back button pops null.
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         expect(closeCount, 1);
         expect(lastResult, isNull);
@@ -313,7 +313,7 @@ void main() {
 
         // P1-2: X opens 2-option confirm sheet; choosing Save as Draft on failed save keeps sheet open, preserves typed text, and shows danger error + discard link.
         saveShouldSucceed = false;
-        await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('lyric_close_confirm_sheet')), findsOneWidget);
         await tester.tap(find.byKey(const Key('lyric_close_save_draft_btn')));
@@ -329,7 +329,7 @@ void main() {
 
         // Retry with succeeding save via X -> Save as Draft.
         saveShouldSucceed = true;
-        await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('lyric_close_confirm_sheet')), findsOneWidget);
         await tester.tap(find.byKey(const Key('lyric_close_save_draft_btn')));
@@ -391,7 +391,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(instrumentalClosed, isFalse);
         expect(instrumentalRes, isNull);
-        await tester.tap(find.byIcon(Icons.close_rounded).first);
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('lyric_close_confirm_sheet')), findsOneWidget);
         await tester.tap(find.byKey(const Key('lyric_close_discard_btn')));

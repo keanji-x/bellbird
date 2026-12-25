@@ -1306,13 +1306,19 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioComposerTitle => 'Estudio';
 
   @override
-  String get radioComposerGenerate => 'Generar';
+  String get radioComposerGenerate => 'Aplicar y reproducir';
 
   @override
   String get radioFmFrequencyLabel => 'Frecuencia';
 
   @override
   String get radioBpmAutoTag => 'Auto';
+
+  @override
+  String get radioBpmAutoChannel => 'Auto · Predeterminado';
+
+  @override
+  String get radioBpmResetDefault => 'Restablecer';
 
   @override
   String get radioPlayModeRadio => 'Radio continua';
@@ -1336,7 +1342,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioWriteLyricsEntry => 'Escribir letra';
 
   @override
-  String get radioCurrentInstrumental => 'Instrumental · Fraseo libre';
+  String get radioCurrentInstrumental => 'Instrumental · Toca para escribir a pantalla completa';
 
   @override
   String radioCurrentLyricEntry(String title) {
@@ -1413,7 +1419,13 @@ class AppLocalizationsEs extends AppLocalizations {
       'Escribe estrofas libres · Toca la línea lateral';
 
   @override
+  String get radioSectionIntro => 'Intro';
+
+  @override
   String get radioSectionVerse => 'Estrofa';
+
+  @override
+  String get radioSectionPreChorus => 'Pre-estribillo';
 
   @override
   String get radioSectionChorus => 'Estribillo';
@@ -1790,10 +1802,25 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioGuideChorusHint => 'El estribillo principal…';
 
   @override
-  String get radioAddVerseAction => '+ Añadir estrofa';
+  String get radioAddIntroAction => '+ Intro';
 
   @override
-  String get radioAddChorusAction => '+ Añadir estribillo';
+  String get radioAddVerseAction => '+ Estrofa';
+
+  @override
+  String get radioAddPreChorusAction => '+ Pre-estribillo';
+
+  @override
+  String get radioAddChorusAction => '+ Estribillo';
+
+  @override
+  String get radioAddBridgeAction => '+ Puente';
+
+  @override
+  String get radioAddInterludeAction => '+ Interludio';
+
+  @override
+  String get radioAddOutroAction => '+ Final';
 
   @override
   String get radioOnboardingPickTitle => 'Elige una emisora';

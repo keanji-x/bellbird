@@ -730,13 +730,8 @@ void main() {
           '',
         );
         await tester.pump();
-        // Close with ✕ -> explicit empty LyricStationeryResult clears lyric!
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const Key('lyric_stationery_sheet')),
-            matching: find.byIcon(Icons.close_rounded),
-          ),
-        );
+        // Close with ← -> explicit empty LyricStationeryResult clears lyric!
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
         await tester.pumpAndSettle();
@@ -782,12 +777,7 @@ void main() {
           '',
         );
         await tester.pump();
-        await tester.tap(
-          find.descendant(
-            of: find.byKey(const Key('lyric_stationery_sheet')),
-            matching: find.byIcon(Icons.close_rounded),
-          ),
-        );
+        await tester.tap(find.byKey(const Key('lyric_stationery_back_btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('radio_tune_apply_btn')));
         await tester.pumpAndSettle();
@@ -856,11 +846,10 @@ void main() {
         unawaited(coordinator.openTuneSheet());
         await tester.pumpAndSettle();
 
-        // Explicitly change BPM via dragging BraunBpmRuler to far right (160 BPM).
+        // Explicitly change BPM by dragging the horizontal BraunBpmRuler wheel left (+BPM).
         final bpmRuler = find.byKey(const Key('radio_bpm_ruler'));
         await tester.ensureVisible(bpmRuler);
-        final rulerBox = tester.getRect(bpmRuler);
-        await tester.tapAt(Offset(rulerBox.right - 10, rulerBox.center.dy));
+        await tester.drag(bpmRuler, const Offset(-460, 0));
         await tester.pump();
 
         // Open stationery, write new song, tap 开始唱 -> pops TuneSheet and commits.

@@ -17,9 +17,12 @@ String generateSecureStudioId(String prefix) {
 }
 
 /// Structural section kind represented visually as a left margin line
-/// (`verse`/`chorus`/`bridge`/`outro`) or dotted divider (`instrumental`).
+/// (`intro`/`verse`/`pre-chorus`/`chorus`/`bridge`/`outro`) or dotted divider
+/// (`instrumental`).
 enum LyricSectionKind {
+  intro('intro'),
   verse('verse'),
+  preChorus('pre-chorus'),
   chorus('chorus'),
   bridge('bridge'),
   outro('outro'),
@@ -33,6 +36,9 @@ enum LyricSectionKind {
 
   static LyricSectionKind? fromTag(String raw) {
     final normalized = raw.trim().toLowerCase();
+    if (normalized == 'prechorus' || normalized == 'pre_chorus') {
+      return LyricSectionKind.preChorus;
+    }
     for (final kind in LyricSectionKind.values) {
       if (kind.wireTag == normalized) return kind;
     }
@@ -62,22 +68,27 @@ class LyricBlock {
 }
 
 final RegExp _sectionTagLineRe = RegExp(
-  r'^\s*\[(verse|chorus|bridge|outro|instrumental)\]\s*$',
+  r'^\s*\[(intro|verse|pre[-_]?chorus|chorus|bridge|outro|instrumental)\]\s*$',
   caseSensitive: false,
 );
 final RegExp _inlineSectionTagRe = RegExp(
-  r'\[(verse|chorus|bridge|outro|instrumental)\]',
+  r'\[(intro|verse|pre[-_]?chorus|chorus|bridge|outro|instrumental)\]',
   caseSensitive: false,
 );
 
-/// Parses raw engine lyrics (with line-level or inline `[verse]`/`[chorus]`/
-/// `[bridge]`/`[outro]`/`[instrumental]` tags) into clean visual
-/// [LyricBlock]s with zero code brackets anywhere in block text.
+/// Parses raw engine lyrics (with line-level or inline `[intro]`/`[verse]`/
+/// `[pre-chorus]`/`[chorus]`/`[bridge]`/`[outro]`/`[instrumental]` tags) into
+/// clean visual [LyricBlock]s with zero code brackets anywhere in block text.
 List<LyricBlock> parseLyricsToBlocks(String raw) {
   final expanded = raw
       .replaceAll('\r\n', '\n')
       .replaceAll('\r', '\n')
-      .replaceAllMapped(_inlineSectionTagRe, (m) => '\n[${m.group(1)!.toLowerCase()}]\n')
+      .replaceAllMapped(_inlineSectionTagRe, (m) {
+        final canonical =
+            LyricSectionKind.fromTag(m.group(1)!)?.wireTag ??
+            m.group(1)!.toLowerCase();
+        return '\n[$canonical]\n';
+      })
       .trim();
   if (expanded.isEmpty) return const [];
 
@@ -92,6 +103,8 @@ List<LyricBlock> parseLyricsToBlocks(String raw) {
     buffer.clear();
     if (body.isNotEmpty) {
       blocks.add(LyricBlock(kind: currentKind, text: body));
+    } else if (explicitSectionOpen && currentKind == LyricSectionKind.intro) {
+      blocks.add(const LyricBlock(kind: LyricSectionKind.intro));
     }
     explicitSectionOpen = false;
   }
@@ -128,7 +141,8 @@ List<LyricBlock> parseLyricsToBlocks(String raw) {
 }
 
 /// Compiles visual [LyricBlock]s into clean model-ready tagged lyrics.
-/// Empty vocal blocks are omitted so the output never carries dangling tags.
+/// Explicit empty `[intro]` and `[instrumental]` tags are preserved; other
+/// empty vocal blocks are omitted so output never carries dangling tags.
 String compileBlocksToLyrics(List<LyricBlock> blocks) {
   final sections = <String>[];
   for (final block in blocks) {
@@ -140,7 +154,12 @@ String compileBlocksToLyrics(List<LyricBlock> blocks) {
         .replaceAll('\r\n', '\n')
         .replaceAll('\r', '\n')
         .trim();
-    if (body.isEmpty) continue;
+    if (body.isEmpty) {
+      if (block.kind == LyricSectionKind.intro) {
+        sections.add('[intro]');
+      }
+      continue;
+    }
     sections.add('[${block.kind.wireTag}]\n$body');
   }
   return sections.join('\n\n');

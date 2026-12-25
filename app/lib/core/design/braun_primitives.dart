@@ -157,8 +157,9 @@ class BraunSectionLabel extends StatelessWidget {
     return Padding(
       padding: padding,
       child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Expanded(
+          Flexible(
             child: Text(
               label,
               maxLines: 1,
@@ -172,7 +173,7 @@ class BraunSectionLabel extends StatelessWidget {
             ),
           ),
           if (hasTrailing) ...[
-            const SizedBox(width: 8),
+            const SizedBox(width: 12),
             Flexible(
               child: Semantics(
                 button: onTrailingAction != null,
@@ -185,10 +186,7 @@ class BraunSectionLabel extends StatelessWidget {
                   splashColor: palette.ink.withValues(alpha: 0.08),
                   highlightColor: palette.ink.withValues(alpha: 0.05),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 4,
-                    ),
+                    padding: const EdgeInsets.fromLTRB(6, 4, 0, 4),
                     child: Text(
                       trailingActionLabel!,
                       maxLines: 1,

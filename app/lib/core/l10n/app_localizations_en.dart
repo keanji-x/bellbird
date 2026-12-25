@@ -1294,13 +1294,19 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioComposerTitle => 'Composer';
 
   @override
-  String get radioComposerGenerate => 'Generate';
+  String get radioComposerGenerate => 'Apply & Play';
 
   @override
   String get radioFmFrequencyLabel => 'Frequency';
 
   @override
   String get radioBpmAutoTag => 'Auto';
+
+  @override
+  String get radioBpmAutoChannel => 'Auto · Channel default';
+
+  @override
+  String get radioBpmResetDefault => 'Reset default';
 
   @override
   String get radioPlayModeRadio => 'Radio flow';
@@ -1324,7 +1330,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioWriteLyricsEntry => 'Write lyrics';
 
   @override
-  String get radioCurrentInstrumental => 'Instrumental · Freeform phrasing';
+  String get radioCurrentInstrumental => 'Instrumental · Tap for fullscreen lyric page';
 
   @override
   String radioCurrentLyricEntry(String title) {
@@ -1401,7 +1407,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Leave blank lines naturally · Tap margin line to tag structure';
 
   @override
+  String get radioSectionIntro => 'Intro';
+
+  @override
   String get radioSectionVerse => 'Verse';
+
+  @override
+  String get radioSectionPreChorus => 'Pre-chorus';
 
   @override
   String get radioSectionChorus => 'Chorus';
@@ -1775,10 +1787,25 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioGuideChorusHint => 'The hook you want sung…';
 
   @override
-  String get radioAddVerseAction => '+ Add verse';
+  String get radioAddIntroAction => '+ Intro';
 
   @override
-  String get radioAddChorusAction => '+ Add chorus';
+  String get radioAddVerseAction => '+ Verse';
+
+  @override
+  String get radioAddPreChorusAction => '+ Pre-chorus';
+
+  @override
+  String get radioAddChorusAction => '+ Chorus';
+
+  @override
+  String get radioAddBridgeAction => '+ Bridge';
+
+  @override
+  String get radioAddInterludeAction => '+ Interlude';
+
+  @override
+  String get radioAddOutroAction => '+ Outro';
 
   @override
   String get radioOnboardingPickTitle => 'Pick a station first';

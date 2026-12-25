@@ -702,6 +702,8 @@ class AppStrings {
   String get radioComposerGenerate => _l10n.radioComposerGenerate;
   String get radioFmFrequencyLabel => _l10n.radioFmFrequencyLabel;
   String get radioBpmAutoTag => _l10n.radioBpmAutoTag;
+  String get radioBpmAutoChannel => _l10n.radioBpmAutoChannel;
+  String get radioBpmResetDefault => _l10n.radioBpmResetDefault;
   String get radioPlayModeRadio => _l10n.radioPlayModeRadio;
   String get radioPlayModeRolling => _l10n.radioPlayModeRolling;
   String get radioQualityI => _l10n.radioQualityI;
@@ -735,8 +737,13 @@ class AppStrings {
   String get radioStartSingingAction => _l10n.radioStartSingingAction;
   String get radioGuideVerseHint => _l10n.radioGuideVerseHint;
   String get radioGuideChorusHint => _l10n.radioGuideChorusHint;
+  String get radioAddIntroAction => _l10n.radioAddIntroAction;
   String get radioAddVerseAction => _l10n.radioAddVerseAction;
+  String get radioAddPreChorusAction => _l10n.radioAddPreChorusAction;
   String get radioAddChorusAction => _l10n.radioAddChorusAction;
+  String get radioAddBridgeAction => _l10n.radioAddBridgeAction;
+  String get radioAddInterludeAction => _l10n.radioAddInterludeAction;
+  String get radioAddOutroAction => _l10n.radioAddOutroAction;
   String get radioOnboardingPickTitle => _l10n.radioOnboardingPickTitle;
   String get radioOnboardingSelectedTag => _l10n.radioOnboardingSelectedTag;
   String get radioOnboardingLoadStation => _l10n.radioOnboardingLoadStation;
@@ -763,7 +770,9 @@ class AppStrings {
   String get radioLyricDiscardAction => _l10n.radioLyricDiscardAction;
   String get radioStationeryTitleHint => _l10n.radioStationeryTitleHint;
   String get radioStationeryPlaceholder => _l10n.radioStationeryPlaceholder;
+  String get radioSectionIntro => _l10n.radioSectionIntro;
   String get radioSectionVerse => _l10n.radioSectionVerse;
+  String get radioSectionPreChorus => _l10n.radioSectionPreChorus;
   String get radioSectionChorus => _l10n.radioSectionChorus;
   String get radioSectionBridge => _l10n.radioSectionBridge;
   String get radioSectionOutro => _l10n.radioSectionOutro;
