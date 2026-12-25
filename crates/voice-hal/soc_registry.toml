@@ -4,6 +4,10 @@
 #   - Rust HAL (`crates/voice-hal/build.rs` -> `OUT_DIR/soc_registry_gen.rs`)
 #   - C++ QNN plugin (`crates/voice-hal/include/voice_soc_arches.h`, synced via
 #     `python3 scripts/gen_soc_arches_header.py --check`)
+#   - Kotlin Android guide (`app/android/app/src/main/kotlin/io/bellbird/tts/packaging/SocGuideSpecsGen.kt`,
+#     synced via `python3 scripts/gen_soc_arches_header.py --check`)
+#   - Dart Flutter guide (`app/lib/core/platform/models/soc_arches_gen.dart`,
+#     synced via `python3 scripts/gen_soc_arches_header.py --check`)
 #   - Offline HTP compiler (`tools/qnn-locdit-export/compile_htp_offline.py`)
 #
 # Support status tiers:

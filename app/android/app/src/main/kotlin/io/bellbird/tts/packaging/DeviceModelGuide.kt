@@ -138,23 +138,49 @@ internal val SOC_GUIDE_SPECS: List<SocGuideSpec> = SOC_REGISTRY_SEEDS.map { seed
     )
 }
 
-private val QCOM_SM_TOKEN_REGEX = Regex("(?<![A-Z0-9])(SM\\d{4}[A-Z]?)(?![A-Z0-9])")
-private val REGISTERED_NON_SM_TOKENS: List<Pair<SocGuideSpec, String>> = SOC_GUIDE_SPECS
-    .flatMap { spec ->
-        spec.modelPrefixes
-            .filterNot { it.startsWith("SM") }
-            .map { prefix -> spec to prefix.uppercase(Locale.ROOT) }
-    }
-    .sortedByDescending { it.second.length }
-
 private data class NonQualcommVendorRule(
     val vendor: String,
     val unsupportedReason: String,
-    val pattern: Regex,
+    // Strict authorization-grade evidence aligned 1:1 with Rust `soc_registry.rs:272-310`.
+    // Only matches here may enable LiteRT `self_probe`.
+    val matchesAuth: (String) -> Boolean,
+    // Extended display-only aliases for unknown-chip `unsupported` labeling and conflict checks.
+    // MUST NEVER enable LiteRT `self_probe`.
+    val matchesDisplayAlias: (String) -> Boolean = { false },
 )
 
-private val QCOM_VENDOR_REGEX = Regex(
-    "(?<![A-Z0-9])(QCOM|QUALCOMM|QTI|SM\\d{4}[A-Z]?|QCS\\d{4}|QCM\\d{4}|SDM\\d{3}|APQ\\d{4}|MSM\\d{4})(?![A-Z0-9])",
+private data class NonQualcommVendorMatch(
+    val rule: NonQualcommVendorRule,
+    val hasAuthEvidence: Boolean,
+)
+
+// Display & cross-vendor conflict hints only — MUST NOT authorize numeric sysfs `soc_id`.
+// Positive authorization-grade Qualcomm vendor evidence is restricted strictly to
+// QCOM / QTI / QUALCOMM / SNAPDRAGON (matching Rust `soc_registry.rs`).
+private val QCOM_MODEL_HINT_REGEX = Regex(
+    "(?<![A-Za-z0-9])(SM\\d{4}|QCS\\d{4}|QCM\\d{4}|SDM\\d{3}|APQ\\d{4}|MSM\\d{4})(?![A-Za-z0-9])",
+    RegexOption.IGNORE_CASE,
+)
+
+private val MEDIATEK_ALIAS_REGEX = Regex(
+    "(?<![A-Za-z0-9])(MT\\d{4}[A-Za-z]?|DIMENSITY[A-Za-z0-9_]*|HELIO[A-Za-z0-9_]*)(?![A-Za-z0-9])",
+    RegexOption.IGNORE_CASE,
+)
+private val SAMSUNG_ALIAS_REGEX = Regex(
+    "(?<![A-Za-z0-9])EXYNOS[A-Za-z0-9_]*(?![A-Za-z0-9])",
+    RegexOption.IGNORE_CASE,
+)
+private val GOOGLE_ALIAS_REGEX = Regex(
+    "(?<![A-Za-z0-9])(TENSOR[A-Za-z0-9_]*|GS\\d{3}|ZUMA[A-Za-z0-9_]*)(?![A-Za-z0-9])",
+    RegexOption.IGNORE_CASE,
+)
+private val HISILICON_ALIAS_REGEX = Regex(
+    "(?<![A-Za-z0-9])(KIRIN[A-Za-z0-9_]*|HI\\d{4}[A-Za-z]?|HI36A0)(?![A-Za-z0-9])",
+    RegexOption.IGNORE_CASE,
+)
+private val XIAOMI_ALIAS_REGEX = Regex(
+    "(?<![A-Za-z0-9])XRING[A-Za-z0-9_]*(?![A-Za-z0-9])",
+    RegexOption.IGNORE_CASE,
 )
 
 private val LITERT_NPU_SELF_PROBE_VENDORS = setOf("mediatek", "google")
@@ -163,32 +189,68 @@ private val NON_QUALCOMM_VENDOR_RULES: List<NonQualcommVendorRule> = listOf(
     NonQualcommVendorRule(
         vendor = "mediatek",
         unsupportedReason = UNSUPPORTED_REASON_MEDIATEK_NPU_CLOSED,
-        pattern = Regex("(?<![A-Z0-9])(MT\\d{4}[A-Z]?|MEDIATEK|DIMENSITY\\w*|HELIO\\w*)(?![A-Z0-9])"),
+        matchesAuth = { raw ->
+            matchesModelToken(raw, "MEDIATEK") ||
+                matchesModelToken(raw, "MTK") ||
+                matchesModelToken(raw, "DIMENSITY") ||
+                hasWordPrefixToken(raw, "MT6") ||
+                hasWordPrefixToken(raw, "MT8")
+        },
+        matchesDisplayAlias = { raw -> MEDIATEK_ALIAS_REGEX.containsMatchIn(raw) },
     ),
     NonQualcommVendorRule(
         vendor = "hisilicon",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(KIRIN\\w*|HI\\d{4}[A-Z]?|HI36A0)(?![A-Z0-9])"),
+        matchesAuth = { raw ->
+            matchesModelToken(raw, "HISILICON") ||
+                matchesModelToken(raw, "KIRIN")
+        },
+        matchesDisplayAlias = { raw -> HISILICON_ALIAS_REGEX.containsMatchIn(raw) },
     ),
     NonQualcommVendorRule(
         vendor = "samsung",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(EXYNOS\\w*|S5E\\d{4}[A-Z]?)(?![A-Z0-9])"),
+        matchesAuth = { raw ->
+            matchesModelToken(raw, "SAMSUNG") ||
+                matchesModelToken(raw, "EXYNOS") ||
+                hasWordPrefixToken(raw, "S5E")
+        },
+        matchesDisplayAlias = { raw -> SAMSUNG_ALIAS_REGEX.containsMatchIn(raw) },
     ),
     NonQualcommVendorRule(
         vendor = "google",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(TENSOR\\w*|GS\\d{3})(?![A-Z0-9])"),
+        matchesAuth = { raw ->
+            matchesModelToken(raw, "GOOGLE") ||
+                matchesModelToken(raw, "TENSOR") ||
+                matchesModelToken(raw, "GS101") ||
+                matchesModelToken(raw, "GS201") ||
+                matchesModelToken(raw, "ZUMA")
+        },
+        matchesDisplayAlias = { raw -> GOOGLE_ALIAS_REGEX.containsMatchIn(raw) },
     ),
     NonQualcommVendorRule(
         vendor = "unisoc",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])(UNISOC|UMS\\d{4}[A-Z]?)(?![A-Z0-9])"),
+        matchesAuth = { raw ->
+            matchesModelToken(raw, "UNISOC") ||
+                matchesModelToken(raw, "SPREADTRUM") ||
+                hasWordPrefixToken(raw, "UMS")
+        },
+    ),
+    NonQualcommVendorRule(
+        vendor = "rockchip",
+        unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
+        matchesAuth = { raw ->
+            matchesModelToken(raw, "ROCKCHIP") ||
+                hasWordPrefixToken(raw, "RK35")
+        },
     ),
     NonQualcommVendorRule(
         vendor = "xiaomi",
         unsupportedReason = UNSUPPORTED_REASON_NON_QUALCOMM_NPU,
-        pattern = Regex("(?<![A-Z0-9])XRING\\w*(?![A-Z0-9])"),
+        matchesAuth = { false },
+        matchesDisplayAlias = { raw -> XIAOMI_ALIAS_REGEX.containsMatchIn(raw) },
     ),
 )
 
@@ -201,55 +263,150 @@ private fun cleanDeviceProp(raw: String?): String {
     return if (trimmed.equals("unknown", ignoreCase = true)) "" else trimmed
 }
 
-private fun matchSocByTokens(vararg sources: String): Pair<SocGuideSpec, String>? {
-    for (source in sources) {
-        if (source.isBlank()) continue
-        val upper = source.uppercase(Locale.ROOT)
-        for (match in QCOM_SM_TOKEN_REGEX.findAll(upper)) {
-            val token = match.groupValues[1]
-            val spec = SOC_GUIDE_SPECS.firstOrNull { candidate ->
-                candidate.modelPrefixes.any { prefix ->
-                    token == prefix ||
-                        (token.startsWith(prefix) && token.length == prefix.length + 1 && token.last().isLetter())
+private fun isAsciiDigit(c: Char): Boolean = c in '0'..'9'
+
+private fun isAsciiAlphanumeric(c: Char): Boolean =
+    isAsciiDigit(c) || c in 'A'..'Z' || c in 'a'..'z'
+
+private fun toAsciiLower(c: Char): Char =
+    if (c in 'A'..'Z') (c.code + 32).toChar() else c
+
+/**
+ * Matches any ASCII-alphanumeric-delimited word that starts with [prefix] (case-insensitive)
+ * followed immediately by an ASCII digit. Mirrors Rust HAL `has_word_prefix_token`.
+ */
+internal fun hasWordPrefixToken(raw: String, prefix: String): Boolean {
+    if (raw.isEmpty() || prefix.isEmpty()) return false
+    var i = 0
+    val n = raw.length
+    while (i < n) {
+        while (i < n && !isAsciiAlphanumeric(raw[i])) i++
+        val start = i
+        while (i < n && isAsciiAlphanumeric(raw[i])) i++
+        val wordLen = i - start
+        if (wordLen > prefix.length && isAsciiDigit(raw[start + prefix.length])) {
+            var eq = true
+            for (j in prefix.indices) {
+                if (toAsciiLower(raw[start + j]) != toAsciiLower(prefix[j])) {
+                    eq = false
+                    break
                 }
             }
-            if (spec != null) {
-                return spec to token
+            if (eq) return true
+        }
+    }
+    return false
+}
+
+/**
+ * Case-insensitive ASCII token-boundary match aligned with Rust HAL `matches_model_token`.
+ * Matches [token] inside [raw] only when neither adjacent character is ASCII alphanumeric.
+ */
+internal fun matchesModelToken(raw: String, token: String): Boolean {
+    if (raw.isEmpty() || token.isEmpty() || token.length > raw.length) return false
+    for (start in 0..(raw.length - token.length)) {
+        var eq = true
+        for (i in token.indices) {
+            if (toAsciiLower(raw[start + i]) != toAsciiLower(token[i])) {
+                eq = false
+                break
             }
         }
-        for ((spec, prefix) in REGISTERED_NON_SM_TOKENS) {
-            val regex = Regex("(?<![A-Z0-9])(${Regex.escape(prefix)}[A-Z]?)(?![A-Z0-9])")
-            val match = regex.find(upper)
-            if (match != null) {
-                return spec to match.groupValues[1]
+        if (!eq) continue
+        val leftOk = start == 0 || !isAsciiAlphanumeric(raw[start - 1])
+        val end = start + token.length
+        val rightOk = end == raw.length || !isAsciiAlphanumeric(raw[end])
+        if (leftOk && rightOk) return true
+    }
+    return false
+}
+
+/**
+ * Parse a trimmed ASCII positive integer `soc_id` (allowing at most one optional leading `'+'`),
+ * aligned with Rust `u32::from_str` while rejecting full-width digits, `"++519"`, `"0"`, negatives,
+ * and `Int` overflow.
+ */
+internal fun parseAsciiPositiveSocId(raw: String?): Int? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    val digits = if (trimmed[0] == '+') trimmed.substring(1) else trimmed
+    if (digits.isEmpty()) return null
+    var value = 0
+    for (ch in digits) {
+        if (ch !in '0'..'9') return null
+        val d = ch - '0'
+        if (value > (Int.MAX_VALUE - d) / 10) return null
+        value = value * 10 + d
+    }
+    return value.takeIf { it > 0 }
+}
+
+private sealed interface TokenMatchResult {
+    data object None : TokenMatchResult
+    data class One(val spec: SocGuideSpec, val displayCode: String) : TokenMatchResult
+    data object Conflict : TokenMatchResult
+}
+
+private fun matchSocModelField(raw: String): TokenMatchResult {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return TokenMatchResult.None
+    var matchedSpec: SocGuideSpec? = null
+    var matchedToken = ""
+    for (spec in SOC_GUIDE_SPECS) {
+        val hit = spec.modelPrefixes
+            .filter { token -> matchesModelToken(trimmed, token) }
+            .maxByOrNull { it.length }
+            ?: continue
+        if (matchedSpec != null && matchedSpec.canonicalCode != spec.canonicalCode) {
+            return TokenMatchResult.Conflict
+        }
+        if (matchedSpec == null || hit.length > matchedToken.length) {
+            matchedSpec = spec
+            matchedToken = hit
+        }
+    }
+    return if (matchedSpec != null) {
+        TokenMatchResult.One(matchedSpec, matchedToken.uppercase(Locale.ROOT))
+    } else {
+        TokenMatchResult.None
+    }
+}
+
+private fun matchSocModelFields(vararg sources: String): TokenMatchResult {
+    var matched: TokenMatchResult.One? = null
+    for (source in sources) {
+        when (val result = matchSocModelField(source)) {
+            TokenMatchResult.None -> Unit
+            TokenMatchResult.Conflict -> return TokenMatchResult.Conflict
+            is TokenMatchResult.One -> {
+                if (matched != null && matched.spec.canonicalCode != result.spec.canonicalCode) {
+                    return TokenMatchResult.Conflict
+                }
+                if (matched == null) {
+                    matched = result
+                }
             }
         }
     }
-    return null
+    return matched ?: TokenMatchResult.None
 }
 
 private fun matchLegacyPreV73QcomToken(vararg sources: String): String? {
     for (source in sources) {
         if (source.isBlank()) continue
-        val upper = source.uppercase(Locale.ROOT)
-        for (match in QCOM_SM_TOKEN_REGEX.findAll(upper)) {
-            val token = match.groupValues[1]
-            val isLegacy = LEGACY_PRE_V73_QCOM_CODES.any { base ->
-                token == base ||
-                    (token.startsWith(base) && token.length == base.length + 1 && token.last().isLetter())
-            }
-            if (isLegacy) {
-                return token
+        for (base in LEGACY_PRE_V73_QCOM_CODES) {
+            if (matchesModelToken(source, base)) {
+                return base
             }
         }
     }
     return null
 }
 
-private fun hasAnyQualcommToken(vararg sources: String): Boolean {
+private fun hasQualcommModelHint(vararg sources: String): Boolean {
     for (source in sources) {
         if (source.isBlank()) continue
-        if (QCOM_SM_TOKEN_REGEX.containsMatchIn(source.uppercase(Locale.ROOT))) {
+        if (QCOM_MODEL_HINT_REGEX.containsMatchIn(source)) {
             return true
         }
     }
@@ -259,24 +416,34 @@ private fun hasAnyQualcommToken(vararg sources: String): Boolean {
 private fun hasPositiveQualcommVendorEvidence(vararg sources: String): Boolean {
     for (source in sources) {
         if (source.isBlank()) continue
-        if (QCOM_VENDOR_REGEX.containsMatchIn(source.uppercase(Locale.ROOT))) {
+        if (matchesModelToken(source, "QCOM") ||
+            matchesModelToken(source, "QTI") ||
+            matchesModelToken(source, "QUALCOMM") ||
+            matchesModelToken(source, "SNAPDRAGON")
+        ) {
             return true
         }
     }
     return false
 }
 
-private fun matchNonQualcommVendorHeuristic(vararg sources: String): NonQualcommVendorRule? {
+private fun collectNonQualcommVendorMatches(vararg sources: String): Map<String, NonQualcommVendorMatch> {
+    val matched = linkedMapOf<String, NonQualcommVendorMatch>()
     for (source in sources) {
         if (source.isBlank()) continue
-        val upper = source.uppercase(Locale.ROOT)
         for (rule in NON_QUALCOMM_VENDOR_RULES) {
-            if (rule.pattern.containsMatchIn(upper)) {
-                return rule
+            val authHit = rule.matchesAuth(source)
+            val displayHit = !authHit && rule.matchesDisplayAlias(source)
+            if (!authHit && !displayHit) continue
+            val existing = matched[rule.vendor]
+            if (existing == null) {
+                matched[rule.vendor] = NonQualcommVendorMatch(rule, hasAuthEvidence = authHit)
+            } else if (authHit && !existing.hasAuthEvidence) {
+                matched[rule.vendor] = existing.copy(hasAuthEvidence = true)
             }
         }
     }
-    return null
+    return matched
 }
 
 private fun classifyRegisteredSpec(
@@ -309,14 +476,19 @@ private fun matchSocBySysfsId(socId: Int?): Pair<SocGuideSpec, String>? {
     return spec to displayCode
 }
 
-private fun fallbackDisplaySocCode(socModel: String, hardware: String, board: String): String {
-    for (candidate in listOf(socModel, hardware, board)) {
+private fun fallbackDisplaySocCode(
+    socModel: String,
+    hardware: String,
+    board: String,
+    socMachine: String = "",
+): String {
+    for (candidate in listOf(socModel, socMachine, hardware, board)) {
         val trimmed = candidate.trim()
         if (trimmed.lowercase(Locale.ROOT) !in GENERIC_HARDWARE_PLACEHOLDERS) {
             return trimmed
         }
     }
-    return listOf(socModel, hardware, board).firstOrNull { it.isNotBlank() }.orEmpty()
+    return listOf(socModel, socMachine, hardware, board).firstOrNull { it.isNotBlank() }.orEmpty()
 }
 
 internal fun resolveDeviceModelGuideInfo(
@@ -327,47 +499,86 @@ internal fun resolveDeviceModelGuideInfo(
     installedPackCount: Int = 0,
     engineReady: Boolean = false,
     litertPluginBundled: Boolean = false,
+    socManufacturer: String? = null,
+    socMachine: String? = null,
+    socFamily: String? = null,
+    boardPlatform: String? = null,
 ): DeviceModelGuideInfo {
     val cleanSocModel = cleanDeviceProp(socModel)
     val cleanHardware = cleanDeviceProp(hardware)
     val cleanBoard = cleanDeviceProp(board)
+    val cleanSocManufacturer = cleanDeviceProp(socManufacturer)
+    val cleanSocMachine = cleanDeviceProp(socMachine)
+    val cleanSocFamily = cleanDeviceProp(socFamily)
+    val cleanBoardPlatform = cleanDeviceProp(boardPlatform)
 
-    val tokenMatch = matchSocByTokens(cleanSocModel, cleanHardware, cleanBoard)
+    val primarySignals = arrayOf(
+        cleanSocManufacturer,
+        cleanSocFamily,
+        cleanHardware,
+        cleanBoardPlatform,
+        cleanSocModel,
+        cleanSocMachine,
+    )
+
+    fun failClosedConflict(): DeviceModelGuideInfo = DeviceModelGuideInfo(
+        socModel = cleanSocModel,
+        hardware = cleanHardware,
+        board = cleanBoard,
+        displaySocCode = fallbackDisplaySocCode(
+            cleanSocModel,
+            cleanHardware,
+            cleanBoard,
+            cleanSocMachine,
+        ),
+        chipNameZh = "",
+        chipNameEn = "",
+        vendor = "",
+        targetTag = "unknown",
+        hexagonArch = "",
+        supportTier = "unknown",
+        chipSupportState = CHIP_SUPPORT_NEEDS_ADAPTATION,
+        unsupportedReason = "",
+        recommendedPackFilename = "",
+        downloadUrl = MODEL_GUIDE_OTHER_URL,
+        installedPackCount = installedPackCount,
+        engineReady = engineReady,
+        litertPluginBundled = litertPluginBundled,
+    )
+
+    // Registered model token scanning ONLY inspects socModel and socMachine (never hardware/board).
+    val tokenResult = matchSocModelFields(cleanSocModel, cleanSocMachine)
+    if (tokenResult is TokenMatchResult.Conflict) {
+        return failClosedConflict()
+    }
+    val tokenMatch = (tokenResult as? TokenMatchResult.One)?.let { it.spec to it.displayCode }
+
+    // Positive authorization-grade Qualcomm vendor evidence is strictly limited to
+    // QCOM / QTI / QUALCOMM / SNAPDRAGON or a registered Qualcomm token match in primarySignals
+    // (Build.BOARD is completely excluded from vendor identification, conflicts, and self_probe).
     val hasQcomVendor = (tokenMatch != null && tokenMatch.first.vendor == "qualcomm") ||
-        hasPositiveQualcommVendorEvidence(cleanSocModel, cleanHardware)
-    val hasAnyQcomSignal = hasQcomVendor || hasAnyQualcommToken(cleanSocModel, cleanHardware, cleanBoard)
-    val nonQcomRuleFromPrimary = matchNonQualcommVendorHeuristic(cleanSocModel, cleanHardware)
-    val nonQcomRule = nonQcomRuleFromPrimary
-        ?: if (!hasQcomVendor) matchNonQualcommVendorHeuristic(cleanBoard) else null
+        hasPositiveQualcommVendorEvidence(*primarySignals)
+    val hasQcomModelHint = hasQualcommModelHint(*primarySignals)
+    val hasAnyQcomSignal = hasQcomVendor || hasQcomModelHint
+    val nonQcomMatchesFromPrimary = collectNonQualcommVendorMatches(*primarySignals)
+    val hasMultiNonQcomConflict = nonQcomMatchesFromPrimary.size >= 2
+    val nonQcomVendorMismatchWithToken =
+        tokenMatch != null && nonQcomMatchesFromPrimary.keys.any { it != tokenMatch.first.vendor }
     val isKnownNonQcom = (tokenMatch != null && tokenMatch.first.vendor != "qualcomm") ||
-        nonQcomRuleFromPrimary != null
+        nonQcomMatchesFromPrimary.isNotEmpty()
 
-    // Bidirectional cross-field vendor conflict (e.g. SM8750 + hardware=mt6991 OR
-    // MT6991 + hardware/board=SM7635 or qcom): fail-closed to needs_adaptation,
-    // never authorize QNN or LiteRT download when vendor signals contradict each other.
-    if (hasAnyQcomSignal && isKnownNonQcom) {
-        return DeviceModelGuideInfo(
-            socModel = cleanSocModel,
-            hardware = cleanHardware,
-            board = cleanBoard,
-            displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard),
-            chipNameZh = "",
-            chipNameEn = "",
-            vendor = "",
-            targetTag = "unknown",
-            hexagonArch = "",
-            supportTier = "unknown",
-            chipSupportState = CHIP_SUPPORT_NEEDS_ADAPTATION,
-            unsupportedReason = "",
-            recommendedPackFilename = "",
-            downloadUrl = MODEL_GUIDE_OTHER_URL,
-            installedPackCount = installedPackCount,
-            engineReady = engineReady,
-            litertPluginBundled = litertPluginBundled,
-        )
+    // Bidirectional cross-field vendor conflict or multi-non-Qualcomm vendor conflict:
+    // fail-closed to needs_adaptation and never authorize QNN or LiteRT download.
+    if (hasMultiNonQcomConflict ||
+        nonQcomVendorMismatchWithToken ||
+        (hasAnyQcomSignal && isKnownNonQcom)
+    ) {
+        return failClosedConflict()
     }
 
-    // Mirror Rust HAL (`crates/voice-hal/src/soc_registry.rs`): only consult Qualcomm sysfs
+    val nonQcomMatch = nonQcomMatchesFromPrimary.values.firstOrNull()
+
+    // Mirror Rust HAL (`crates/voice-hal/src/device/soc_registry.rs`): only consult Qualcomm sysfs
     // `soc_id` when not contradicted by a known non-Qualcomm token or primary vendor signal.
     val sysfsMatch = if (!isKnownNonQcom) matchSocBySysfsId(sysfsSocId) else null
 
@@ -461,7 +672,7 @@ internal fun resolveDeviceModelGuideInfo(
         )
     }
 
-    val legacyQcomToken = matchLegacyPreV73QcomToken(cleanSocModel, cleanHardware, cleanBoard)
+    val legacyQcomToken = matchLegacyPreV73QcomToken(cleanSocModel, cleanSocMachine)
     if (legacyQcomToken != null) {
         return DeviceModelGuideInfo(
             socModel = cleanSocModel,
@@ -484,10 +695,13 @@ internal fun resolveDeviceModelGuideInfo(
         )
     }
 
-    if (nonQcomRule != null) {
+    if (nonQcomMatch != null) {
+        val nonQcomRule = nonQcomMatch.rule
         val chipParam = if (nonQcomRule.vendor == "mediatek") "mt6991" else "other"
         val allowLiteRtSelfProbe =
-            litertPluginBundled && nonQcomRule.vendor in LITERT_NPU_SELF_PROBE_VENDORS
+            litertPluginBundled &&
+                nonQcomMatch.hasAuthEvidence &&
+                nonQcomRule.vendor in LITERT_NPU_SELF_PROBE_VENDORS
         return DeviceModelGuideInfo(
             socModel = cleanSocModel,
             hardware = cleanHardware,
@@ -517,10 +731,10 @@ internal fun resolveDeviceModelGuideInfo(
         socModel = cleanSocModel,
         hardware = cleanHardware,
         board = cleanBoard,
-        displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard),
+        displaySocCode = fallbackDisplaySocCode(cleanSocModel, cleanHardware, cleanBoard, cleanSocMachine),
         chipNameZh = "",
         chipNameEn = "",
-        vendor = if (hasQcomVendor) "qualcomm" else "",
+        vendor = if (hasQcomVendor || hasQcomModelHint) "qualcomm" else "",
         targetTag = "unknown",
         hexagonArch = "",
         supportTier = "unknown",
@@ -535,10 +749,10 @@ internal fun resolveDeviceModelGuideInfo(
 }
 
 object DeviceModelGuide {
-    private fun readSysfsSocId(): Int? = try {
-        val file = File("/sys/devices/soc0/soc_id")
+    private fun readSysfsText(path: String): String? = try {
+        val file = File(path)
         if (file.isFile && file.canRead()) {
-            file.readText().trim().toIntOrNull()
+            file.readText().trim().ifEmpty { null }
         } else {
             null
         }
@@ -546,7 +760,15 @@ object DeviceModelGuide {
         null
     }
 
+    private fun readSysfsSocId(): Int? =
+        parseAsciiPositiveSocId(readSysfsText("/sys/devices/soc0/soc_id"))
+
     internal fun hardware(litertPluginBundled: Boolean = false): DeviceModelGuideInfo {
+        val socManufacturer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Build.SOC_MANUFACTURER
+        } else {
+            ""
+        }
         val socModel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Build.SOC_MODEL
         } else {
@@ -558,6 +780,12 @@ object DeviceModelGuide {
             board = Build.BOARD,
             sysfsSocId = readSysfsSocId(),
             litertPluginBundled = litertPluginBundled,
+            socManufacturer = socManufacturer,
+            socMachine = readSysfsText("/sys/devices/soc0/machine"),
+            socFamily = readSysfsText("/sys/devices/soc0/family"),
+            // Android SDK exposes no public API for `ro.board.platform`; do not reflect hidden
+            // SystemProperties, and fail closed conservatively when absent.
+            boardPlatform = null,
         )
     }
 
