@@ -64,6 +64,7 @@ class MusicEventApplier {
     this._isLockedOneShot,
     this._onReadinessStateChanged,
     this._onActiveSegmentChanged,
+    this._onRevokedSegmentStarted,
   });
 
   final VoicePlatformBridge bridge;
@@ -114,6 +115,8 @@ class MusicEventApplier {
   final bool Function()? _isLockedOneShot;
   final void Function()? _onReadinessStateChanged;
   final void Function()? _onActiveSegmentChanged;
+  final bool Function(String segmentId, String thermalLevel)?
+  _onRevokedSegmentStarted;
   bool get _locked => _isLockedOneShot?.call() ?? false;
 
   String? _awaitingInitialInstanceSegmentId;
@@ -253,6 +256,16 @@ class MusicEventApplier {
       isOneShot: isOneShot,
     );
     if (!seqCheck.accepted) return;
+    if (!isOneShot &&
+        !_locked &&
+        snap.playingFavoriteId == null &&
+        event.segmentId.isNotEmpty &&
+        (event.state == MusicPlaybackState.playing ||
+            event.state == MusicPlaybackState.generating) &&
+        (_onRevokedSegmentStarted?.call(event.segmentId, event.thermalLevel) ??
+            false)) {
+      return;
+    }
     final replay = endless.replay;
     final forSession = isMusicEventForCurrentSession(
       incomingSegmentId: event.segmentId,

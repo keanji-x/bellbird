@@ -207,23 +207,7 @@ class MusicRadioController extends ChangeNotifier {
           _startNewSegment(gen, continueRolling: continueRolling),
       onStopInternal: _stopInternal,
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
-      onSelectNextTake: () async {
-        var cursor = activeTake?.takeId ?? _snap.segmentId;
-        while (true) {
-          final next = _takeRegistry.nextTake(cursor);
-          if (next == null) return false;
-          final beforeGen = _opGen;
-          if (await selectTake(next.takeId)) return true;
-          if (_disposed ||
-              !_active ||
-              _playbackMode != MusicPlaybackMode.lockedOneShot ||
-              _opGen != beforeGen + 1) {
-            return true;
-          }
-          cursor = next.takeId;
-        }
-      },
-      onRerollLockedLyric: rerollLockedLyric,
+      onRerollLockedLyric: _advanceOrRerollLockedTake,
       isRevokedSegmentId: _isRevokedSegmentId,
     );
     _eventApplier = MusicEventApplier(
@@ -280,6 +264,7 @@ class MusicRadioController extends ChangeNotifier {
       isLockedOneShot: () => _playbackMode == MusicPlaybackMode.lockedOneShot,
       onReadinessStateChanged: _recomputeReadiness,
       onActiveSegmentChanged: () => _activeTakeId = null,
+      onRevokedSegmentStarted: _handleRevokedSegmentStarted,
     );
   }
 
@@ -336,7 +321,9 @@ class MusicRadioController extends ChangeNotifier {
   String? _previousStationId;
   String? _queuedNextLyricId;
   final List<String> _recentPoolLyricIds = <String>[];
-  final Map<String, int> _pendingPoolEnableCounts = <String, int>{};
+  final Map<String, Set<int>> _pendingPoolEnableTokens = <String, Set<int>>{};
+  final Map<String, int> _poolMutationSeq = <String, int>{};
+  int _nextPoolEnableToken = 0;
   final Set<String> _pendingPoolDisableIds = <String>{};
   final Set<String> _revokedSegmentIds = <String>{};
   bool _lastCompiledWasPoolVocal = false;
@@ -574,6 +561,7 @@ class MusicRadioController extends ChangeNotifier {
       _playbackMode = MusicPlaybackMode.radio;
     }
     if (_queuedNextLyricId == deletedId) _queuedNextLyricId = null;
+    _poolMutationSeq[deletedId] = (_poolMutationSeq[deletedId] ?? 0) + 1;
     _invalidateQueuedTracksForLyric(deletedId);
     if (hadActiveOrPinned) {
       _pendingStartAfterCooldownOpGen = null;
@@ -1225,9 +1213,28 @@ class MusicRadioController extends ChangeNotifier {
     }
   }
 
+  bool _handleRevokedSegmentStarted(String segId, String eventThermalLevel) {
+    if (!_revokedSegmentIds.remove(segId)) return false;
+    if (_playbackMode != MusicPlaybackMode.radio ||
+        _snap.playingFavoriteId != null) {
+      return false;
+    }
+    if (eventThermalLevel.isNotEmpty) _snap.thermalLevel = eventThermalLevel;
+    if (allowAutoPrebuffer) {
+      unawaited(_startNewSegment(_bumpOpGen(), continueRolling: false));
+    } else {
+      final alt = _endless.pickInstantLocalSlot(extraExcludeId: segId);
+      if (alt != null && alt.track != null) {
+        unawaited(_endless.startLocalRadioSlot(alt.track!, resumeRadioAfter: true));
+      } else {
+        unawaited(_stopInternal(_bumpOpGen(), clearError: true).then((_) => _notify()));
+      }
+    }
+    return true;
+  }
+
   void _invalidateQueuedTracksForLyric(String lyricId) {
     _recentPoolLyricIds.remove(lyricId);
-    _pendingPoolEnableCounts.remove(lyricId);
     final isActiveFreeRadio =
         _playbackMode == MusicPlaybackMode.radio &&
         _snap.isPlaying &&
@@ -1263,17 +1270,17 @@ class MusicRadioController extends ChangeNotifier {
 
   Future<bool> setLyricInRadioPool(String lyricId, bool inRadioPool) async {
     if (_disposed) return false;
+    _poolMutationSeq[lyricId] = (_poolMutationSeq[lyricId] ?? 0) + 1;
     if (inRadioPool) {
-      _pendingPoolEnableCounts[lyricId] =
-          (_pendingPoolEnableCounts[lyricId] ?? 0) + 1;
+      final token = ++_nextPoolEnableToken;
+      (_pendingPoolEnableTokens[lyricId] ??= <int>{}).add(token);
       try {
         return await _studioController.setLyricInRadioPool(lyricId, true);
       } finally {
-        final next = (_pendingPoolEnableCounts[lyricId] ?? 1) - 1;
-        if (next <= 0) {
-          _pendingPoolEnableCounts.remove(lyricId);
-        } else {
-          _pendingPoolEnableCounts[lyricId] = next;
+        final tokens = _pendingPoolEnableTokens[lyricId];
+        tokens?.remove(token);
+        if (tokens != null && tokens.isEmpty) {
+          _pendingPoolEnableTokens.remove(lyricId);
         }
       }
     }
@@ -1283,6 +1290,31 @@ class MusicRadioController extends ChangeNotifier {
       return await _studioController.setLyricInRadioPool(lyricId, false);
     } finally {
       _pendingPoolDisableIds.remove(lyricId);
+    }
+  }
+
+  Future<void> _advanceOrRerollLockedTake() async {
+    if (_disposed ||
+        !_active ||
+        _playbackMode != MusicPlaybackMode.lockedOneShot) {
+      return;
+    }
+    var cursor = activeTake?.takeId ?? _snap.segmentId;
+    while (true) {
+      final next = _takeRegistry.nextTake(cursor);
+      if (next == null) {
+        await rerollLockedLyric();
+        return;
+      }
+      final beforeGen = _opGen;
+      if (await selectTake(next.takeId)) return;
+      if (_disposed ||
+          !_active ||
+          _playbackMode != MusicPlaybackMode.lockedOneShot ||
+          _opGen != beforeGen + 1) {
+        return;
+      }
+      cursor = next.takeId;
     }
   }
 
@@ -1342,14 +1374,20 @@ class MusicRadioController extends ChangeNotifier {
     final draft = _studioController.lyricById(lyricId);
     if (draft == null) return;
     final beforeLockGen = _opGen;
+    final seqBefore = _poolMutationSeq[lyricId] ?? 0;
     await lockLyric(lyricId, startImmediately: true);
+    final latest = _studioController.lyricById(lyricId);
     if (!_disposed &&
         _active &&
         _opGen == beforeLockGen + 1 &&
         _playbackMode == MusicPlaybackMode.lockedOneShot &&
         _pinnedLyricId == lyricId &&
-        !draft.isBuiltIn &&
-        !draft.inRadioPool) {
+        _snap.state != MusicPlaybackState.idle &&
+        _snap.state != MusicPlaybackState.error &&
+        (_poolMutationSeq[lyricId] ?? 0) == seqBefore &&
+        latest != null &&
+        !latest.isBuiltIn &&
+        !latest.inRadioPool) {
       await setLyricInRadioPool(lyricId, true);
     }
   }
@@ -1902,7 +1940,7 @@ class MusicRadioController extends ChangeNotifier {
         .where(
           (d) =>
               d.inRadioPool &&
-              (_pendingPoolEnableCounts[d.id] ?? 0) == 0 &&
+              !(_pendingPoolEnableTokens[d.id]?.isNotEmpty ?? false) &&
               !_pendingPoolDisableIds.contains(d.id) &&
               stripLyricStructureTags(d.rawLyrics).trim().isNotEmpty,
         )

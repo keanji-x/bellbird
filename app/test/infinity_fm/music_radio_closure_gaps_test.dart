@@ -28,56 +28,29 @@ class _ClosureBridge extends FakeVoicePlatformBridge {
   }
 
   @override
-  Future<bool> musicPrebufferNext({
-    required String requestJson, required String segmentId, required String presetId,
-    required int seed, String? lyricId,
-  }) async {
+  Future<bool> musicPrebufferNext({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId}) async {
     prebufferCalls.add((segmentId: segmentId, lyricId: lyricId));
-    return super.musicPrebufferNext(
-      requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId,
-    );
+    return super.musicPrebufferNext(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId);
   }
 
   @override
-  Future<({bool ok, String code})> musicPlayCachedTrack(
-    String id, {int startPositionMs = 0, bool continuousRadio = false}
-  ) async {
+  Future<({bool ok, String code})> musicPlayCachedTrack(String id, {int startPositionMs = 0, bool continuousRadio = false}) async {
     musicPlayedCachedTracks.add((id: id, startPositionMs: startPositionMs));
-    if (nextPlayCachedGate != null) {
-      final g = nextPlayCachedGate!;
-      nextPlayCachedGate = null;
-      return g.future;
-    }
-    return failingCachedIds.contains(id)
-        ? (ok: false, code: 'MISSING_CACHE')
-        : (ok: true, code: 'OK');
+    if (nextPlayCachedGate != null) { final g = nextPlayCachedGate!; nextPlayCachedGate = null; return g.future; }
+    return failingCachedIds.contains(id) ? (ok: false, code: 'MISSING_CACHE') : (ok: true, code: 'OK');
   }
 
   @override
-  Future<bool> musicStageLocalNext({
-    required String id, required String source, required String presetId,
-    String transitionStyle = 'ALBUM_BREATHING_GAP',
-  }) async {
+  Future<bool> musicStageLocalNext({required String id, required String source, required String presetId, String transitionStyle = 'ALBUM_BREATHING_GAP'}) async {
     musicStageLocalNextResult = stageLocalOk;
-    return super.musicStageLocalNext(
-      id: id, source: source, presetId: presetId, transitionStyle: transitionStyle,
-    );
+    return super.musicStageLocalNext(id: id, source: source, presetId: presetId, transitionStyle: transitionStyle);
   }
 
   @override
-  Future<({bool ok, bool reloading})> musicStartSegment({
-    required String requestJson, required String segmentId, required String presetId,
-    required int seed, String? lyricId,
-  }) async {
+  Future<({bool ok, bool reloading})> musicStartSegment({required String requestJson, required String segmentId, required String presetId, required int seed, String? lyricId}) async {
     startCalls.add((requestJson: requestJson, segmentId: segmentId, lyricId: lyricId));
-    if (nextStartGate != null) {
-      final g = nextStartGate!;
-      nextStartGate = null;
-      return g.future;
-    }
-    return super.musicStartSegment(
-      requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId,
-    );
+    if (nextStartGate != null) { final g = nextStartGate!; nextStartGate = null; return g.future; }
+    return super.musicStartSegment(requestJson: requestJson, segmentId: segmentId, presetId: presetId, seed: seed, lyricId: lyricId);
   }
 }
 
@@ -143,19 +116,18 @@ void main() {
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
       expect(fake.startCalls.last.lyricId, isNull);
 
-      // Concurrent opt-in: stays blocked until BOTH writes settle; failed write keeps it blocked.
-      final g1 = Completer<bool>();
-      final g2 = Completer<bool>();
-      fake.saveStudioGates.addAll([g1, g2]);
-      final f1 = ctrl.setLyricInRadioPool(draft.id, true);
-      final f2 = ctrl.setLyricInRadioPool(draft.id, true);
+      // Interleaved enable(1) -> disable -> enable(2): enable(1) finishing keeps enable(2) protected.
+      final g1 = Completer<bool>(), gD = Completer<bool>(), g2 = Completer<bool>();
+      fake.saveStudioGates.addAll([g1, gD, g2]);
+      final e1 = ctrl.setLyricInRadioPool(draft.id, true);
+      final dis = ctrl.setLyricInRadioPool(draft.id, false);
+      final e2 = ctrl.setLyricInRadioPool(draft.id, true);
       await pumpEventQueue();
-      g1.complete(false);
-      expect(await f1, isFalse);
+      g1.complete(true); expect(await e1, isTrue);
+      gD.complete(true); expect(await dis, isTrue);
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
       expect(fake.startCalls.last.lyricId, isNull);
-      g2.complete(false);
-      expect(await f2, isFalse);
+      g2.complete(false); expect(await e2, isFalse);
       await ctrl.applyTune(const MusicTuneConfig(presetId: 'lofi_piano'), startImmediately: true);
       expect(fake.startCalls.last.lyricId, isNull);
 
@@ -192,6 +164,19 @@ void main() {
       gate.complete((ok: true, reloading: false));
       await singFuture;
       expect(ctrl.studio.lyricById(cancelled.id)?.inRadioPool, isFalse);
+
+      // R3 P1 #1: never promote on start failure, engine reload, or mid-lock revoke.
+      for (final mode in ['fail', 'reload', 'revoke']) {
+        final d = (await ctrl.saveLyricDraft(title: 'G_$mode', rawLyrics: '[verse]\nGuard $mode'))!;
+        fake.nextStartGate = Completer<({bool ok, bool reloading})>();
+        final g = fake.nextStartGate!;
+        final f = ctrl.singLyricImmediately(d.id);
+        await pumpEventQueue();
+        if (mode == 'revoke') await ctrl.setLyricInRadioPool(d.id, false);
+        g.complete((ok: mode == 'revoke', reloading: mode == 'reload'));
+        await f;
+        expect(ctrl.studio.lyricById(d.id)?.inRadioPool, isFalse, reason: mode);
+      }
     });
 
     test('revoke & delete immediately overwrite revoked prebuffer/staged vocal slot and block crossfade', () async {
@@ -236,6 +221,57 @@ void main() {
       await pumpEventQueue();
       expect(ctrl.stagedReplayReady, isFalse);
       expect(fake.musicStageLocalNextCalls.last.id, 'inst_2');
+    });
+
+    test('R3 P1 #3: revoked segment starting after pause or under critical thermal is intercepted', () async {
+      final fake = _ClosureBridge()
+        ..musicSessionHistory = MusicSessionHistory(tracks: [
+          _cachedTrack(id: 'inst_1'),
+          _cachedTrack(id: 'vocal_c', seed: 2, isVocal: true, lyricId: null, durationMs: 58240),
+        ]);
+      final ctrl = MusicRadioController(bridge: fake, scheduler: EndlessRadioScheduler(nextRandom01: () => 0.0));
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+      final p2 = (await ctrl.saveLyricDraft(title: 'P2', rawLyrics: '[verse]\nLate handoff'))!;
+      await ctrl.setLyricInRadioPool(p2.id, true);
+      await ctrl.playCachedTrack('inst_1', resumeRadioAfter: true);
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'inst_1', presetId: 'lofi_piano',
+        positionMs: 14000, durationMs: 29440, seekableMs: 29440, npuReleased: true, eventSeq: 2,
+      ));
+      await pumpEventQueue();
+      expect(fake.prebufferCalls.last.lyricId, p2.id);
+      final lateId = fake.prebufferCalls.last.segmentId;
+      await ctrl.togglePlayPause();
+      await ctrl.setLyricInRadioPool(p2.id, false);
+      final startsBefore = fake.startCalls.length;
+      fake.emitMusicEvent(MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: lateId, presetId: 'lofi_piano',
+        positionMs: 100, durationMs: 29440, seekableMs: 29440, eventSeq: 3,
+      ));
+      await pumpEventQueue();
+      expect(fake.startCalls.length, startsBefore + 1);
+      expect(fake.startCalls.last.lyricId, isNull);
+
+      // Under critical thermal with zero replacement local tracks, revoked vocal stops cleanly.
+      fake.musicSessionHistory = MusicSessionHistory(tracks: [_cachedTrack(id: 'v_only', isVocal: true, lyricId: p2.id)]);
+      await ctrl.loadSessionHistory();
+      await ctrl.setLyricInRadioPool(p2.id, true);
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'inst_1', presetId: 'lofi_piano',
+        positionMs: 15000, durationMs: 29440, npuReleased: true,
+        stagedReplayReady: true, stagedReplayState: 'ready', stagedReplayGen: 2,
+        stagedReplayTrackId: 'v_only', stagedReplaySource: 'cached', eventSeq: 4,
+      ));
+      await pumpEventQueue();
+      await ctrl.setLyricInRadioPool(p2.id, false);
+      final stopsBefore = fake.musicStopCount;
+      fake.emitMusicEvent(const MusicPlaybackEvent(
+        state: MusicPlaybackState.playing, segmentId: 'v_only', presetId: 'lofi_piano',
+        positionMs: 100, durationMs: 29440, thermalLevel: 'critical', eventSeq: 5,
+      ));
+      await pumpEventQueue();
+      expect(fake.musicStopCount, greaterThan(stopsBefore));
     });
 
     test('cached pool vocal track is eligible only while opted-in and excluded from interludeCount', () {
@@ -295,6 +331,11 @@ void main() {
       await ctrl.stop();
       gate.complete((ok: false, code: 'CANCELLED'));
       await skipFuture;
+      expect(fake.startCalls.length, beforeInterrupt);
+
+      // R3 P1 #4: skipNext on last take after deactivate() must not reroll.
+      await ctrl.deactivate();
+      await ctrl.skipNext();
       expect(fake.startCalls.length, beforeInterrupt);
     });
   });
