@@ -25,9 +25,9 @@ pub use overlapped_pool::{plan_big_core_worker_masks, OverlappedWorkerPool};
 pub use quant::{CanonicalQ4G32, CanonicalQ8G32, CanonicalQ8G32View, QuantDType};
 pub use repack::{CanonicalQ4Source, RepackCache, REPACK_MAGIC};
 pub use soc_registry::{
-    authorize_accel, find_hexagon_arch, resolve_soc_identity, AccelAuthPolicy, HexagonArchSpec,
-    SocEntry, SocIdentityResolution, SocSignals, SocSupportStatus, HEXAGON_ARCH_SPECS,
-    SOC_REGISTRY_ENTRIES, SOC_REGISTRY_SCHEMA_VERSION,
+    authorize_accel, find_hexagon_arch, resolve_soc_identity, AccelAuthPolicy, CapabilitySupport,
+    HexagonArchSpec, SocEntry, SocIdentityResolution, SocSignals, SocSupportStatus,
+    HEXAGON_ARCH_SPECS, SOC_REGISTRY_ENTRIES, SOC_REGISTRY_SCHEMA_VERSION,
 };
 pub use thread_pool::{
     pin_current_thread_to_mask, ClusterRole, ClusterThreadPool, WorkerCapGuard,

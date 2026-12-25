@@ -39,6 +39,32 @@ impl SocSupportStatus {
     }
 }
 
+/// Tri-state hardware capability declaration (unknown hardware never defaults to supported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilitySupport {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+impl CapabilitySupport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::Unsupported => "unsupported",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+
+    pub const fn is_unsupported(self) -> bool {
+        matches!(self, Self::Unsupported)
+    }
+}
+
 /// Declarative Qualcomm Hexagon HTP architecture capability bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HexagonArchSpec {
@@ -47,7 +73,8 @@ pub struct HexagonArchSpec {
     pub default_qnn_soc_model: u32,
     pub native_w4a16: bool,
     pub preferred_weight_bits: u8,
-    /// Verified hardware VTCM size in MB (0 lets QNN EP select its default).
+    /// Arch-level offline compilation safety budget in MB (0 lets QNN EP select its default).
+    /// Distinct from per-SoC silicon `physical_vtcm_mb` on [`SocEntry`].
     pub vtcm_mb: u8,
     pub example_socs: &'static str,
 }
@@ -64,6 +91,10 @@ pub struct SocEntry {
     pub backend: &'static str,
     pub target_tag: &'static str,
     pub hexagon_arch: u16,
+    /// Tri-state native HTP FP16 support (`Unknown` never implies `Supported`).
+    pub native_fp16: CapabilitySupport,
+    /// Empirically known silicon VTCM size in MB (`0` = unknown).
+    pub physical_vtcm_mb: u8,
     pub status: SocSupportStatus,
 }
 
@@ -109,6 +140,8 @@ pub enum AccelAuthPolicy {
         target_tag: &'static str,
         hexagon_arch: u16,
         native_w4a16: bool,
+        native_fp16: CapabilitySupport,
+        physical_vtcm_mb: u8,
     },
     /// Independent non-Qualcomm device: QNN is skipped before `dlopen`, while non-QNN backends
     /// (e.g. LiteRT / Vulkan) may self-probe and report a valid non-empty target tag.
@@ -483,6 +516,8 @@ pub fn authorize_accel(resolution: &SocIdentityResolution) -> AccelAuthPolicy {
                 target_tag: entry.target_tag,
                 hexagon_arch: entry.hexagon_arch,
                 native_w4a16,
+                native_fp16: entry.native_fp16,
+                physical_vtcm_mb: entry.physical_vtcm_mb,
             }
         }
         SocIdentityResolution::NumericCandidateOnly(_) => AccelAuthPolicy::Denied {
@@ -648,6 +683,8 @@ mod tests {
                 target_tag: "qnn:v79",
                 hexagon_arch: 79,
                 native_w4a16: true,
+                native_fp16: CapabilitySupport::Supported,
+                physical_vtcm_mb: 8,
             }
         ));
     }
@@ -758,6 +795,8 @@ mod tests {
                 target_tag: "qnn:v75",
                 hexagon_arch: 75,
                 native_w4a16: true,
+                native_fp16: CapabilitySupport::Supported,
+                physical_vtcm_mb: 0,
             }
         );
 
@@ -807,6 +846,8 @@ mod tests {
                 target_tag: "qnn:v75",
                 hexagon_arch: 75,
                 native_w4a16: true,
+                native_fp16: CapabilitySupport::Supported,
+                physical_vtcm_mb: 0,
             }
         );
 
@@ -850,6 +891,8 @@ mod tests {
                 target_tag: "qnn:v75",
                 hexagon_arch: 75,
                 native_w4a16: true,
+                native_fp16: CapabilitySupport::Supported,
+                physical_vtcm_mb: 0,
             }
         );
     }
@@ -987,6 +1030,8 @@ mod tests {
                 target_tag: "qnn:v85",
                 hexagon_arch: 85,
                 native_w4a16: true,
+                native_fp16: CapabilitySupport::Supported,
+                physical_vtcm_mb: 8,
             }
         );
 
@@ -1004,6 +1049,8 @@ mod tests {
                 target_tag: "qnn:v85",
                 hexagon_arch: 85,
                 native_w4a16: true,
+                native_fp16: CapabilitySupport::Supported,
+                physical_vtcm_mb: 12,
             }
         );
 
@@ -1038,5 +1085,85 @@ mod tests {
                 spec.arch
             );
         }
+    }
+
+    #[test]
+    fn tristate_fp16_and_physical_vtcm_distinguish_same_arch_socs() {
+        assert_eq!(CapabilitySupport::Supported.as_str(), "supported");
+        assert!(CapabilitySupport::Supported.is_supported());
+        assert!(!CapabilitySupport::Supported.is_unsupported());
+        assert_eq!(CapabilitySupport::Unsupported.as_str(), "unsupported");
+        assert!(!CapabilitySupport::Unsupported.is_supported());
+        assert!(CapabilitySupport::Unsupported.is_unsupported());
+        assert_eq!(CapabilitySupport::Unknown.as_str(), "unknown");
+        assert!(!CapabilitySupport::Unknown.is_supported());
+        assert!(!CapabilitySupport::Unknown.is_unsupported());
+
+        let by_id = |id: &str| {
+            SOC_REGISTRY_ENTRIES
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("missing soc `{id}`"))
+        };
+
+        // v73 split: sm8550 supports FP16 (physical VTCM unknown=0); sm7675 lacks FP16 (4 MB).
+        let sm8550 = by_id("sm8550");
+        let sm7675 = by_id("sm7675");
+        assert_eq!(sm8550.native_fp16, CapabilitySupport::Supported);
+        assert_eq!(sm8550.physical_vtcm_mb, 0);
+        assert_eq!(sm7675.native_fp16, CapabilitySupport::Unsupported);
+        assert_eq!(sm7675.physical_vtcm_mb, 4);
+        assert_eq!(sm7675.status, SocSupportStatus::DetectOnly);
+
+        // sm8635 & sm8735 lack FP16 and have unknown physical VTCM (0).
+        for id in ["sm8635", "sm8735"] {
+            let e = by_id(id);
+            assert_eq!(e.native_fp16, CapabilitySupport::Unsupported);
+            assert_eq!(e.physical_vtcm_mb, 0);
+        }
+
+        // v85 split: physical VTCM is 8 vs 12 MB while arch compile budget stays 8 MB.
+        assert_eq!(by_id("sm8950").physical_vtcm_mb, 8);
+        assert_eq!(by_id("sm8975").physical_vtcm_mb, 12);
+        assert_eq!(find_hexagon_arch(85).unwrap().vtcm_mb, 8);
+
+        // Non-Qualcomm registered entry must keep native_fp16=Unknown and physical_vtcm_mb=0.
+        let mt6991 = by_id("mt6991");
+        assert_eq!(mt6991.native_fp16, CapabilitySupport::Unknown);
+        assert_eq!(mt6991.physical_vtcm_mb, 0);
+    }
+
+    #[test]
+    fn registered_detect_only_always_denies_even_for_non_qualcomm() {
+        static SYNTH_NON_QCOM_DETECT_ONLY: SocEntry = SocEntry {
+            id: "mt_detect_test",
+            vendor: "mediatek",
+            marketing_name: "Test DetectOnly",
+            model_tokens: &["MT9999"],
+            soc_ids: &[],
+            qnn_soc_model: 0,
+            backend: "litert",
+            target_tag: "litert:npu",
+            hexagon_arch: 0,
+            native_fp16: CapabilitySupport::Unknown,
+            physical_vtcm_mb: 0,
+            status: SocSupportStatus::DetectOnly,
+        };
+        assert_eq!(
+            authorize_accel(&SocIdentityResolution::Matched(&SYNTH_NON_QCOM_DETECT_ONLY)),
+            AccelAuthPolicy::Denied {
+                reason: "soc_detect_only"
+            }
+        );
+        // Only unmatched known non-Qualcomm receives AllowSelfProbe.
+        let unmatched = resolve_soc_identity(&SocSignals {
+            soc_manufacturer: Some("MediaTek"),
+            soc_model: Some("MT6989"),
+            ..Default::default()
+        });
+        assert_eq!(
+            authorize_accel(&unmatched),
+            AccelAuthPolicy::AllowSelfProbe { vendor: "mediatek" }
+        );
     }
 }

@@ -172,6 +172,8 @@ struct RawSoc {
     backend: String,
     target_tag: String,
     hexagon_arch: u16,
+    native_fp16: String,
+    physical_vtcm_mb: u8,
     status: String,
 }
 
@@ -376,6 +378,8 @@ fn flush_section(
                 "backend",
                 "target_tag",
                 "hexagon_arch",
+                "native_fp16",
+                "physical_vtcm_mb",
                 "status",
             ];
             for k in fields.keys() {
@@ -421,6 +425,22 @@ fn flush_section(
                 hex_u32 <= u16::MAX as u32,
                 "soc_registry.toml: hexagon_arch overflow for soc `{id}`"
             );
+            let native_fp16 = fields
+                .get("native_fp16")
+                .map(|v| parse_toml_string(v, "soc.native_fp16"))
+                .unwrap_or_else(|| "unknown".to_string());
+            assert!(
+                matches!(native_fp16.as_str(), "supported" | "unsupported" | "unknown"),
+                "soc_registry.toml: invalid native_fp16 `{native_fp16}` for soc `{id}`"
+            );
+            let phys_vtcm_u32 = fields
+                .get("physical_vtcm_mb")
+                .map(|v| parse_toml_u32(v, "soc.physical_vtcm_mb"))
+                .unwrap_or(0);
+            assert!(
+                phys_vtcm_u32 <= 64,
+                "soc_registry.toml: physical_vtcm_mb out of range 0..=64 for soc `{id}`: {phys_vtcm_u32}"
+            );
             let status = parse_toml_string(get("status"), "soc.status");
             assert!(
                 matches!(status.as_str(), "verified" | "compat" | "detect_only"),
@@ -437,6 +457,8 @@ fn flush_section(
                 backend,
                 target_tag,
                 hexagon_arch: hex_u32 as u16,
+                native_fp16,
+                physical_vtcm_mb: phys_vtcm_u32 as u8,
                 status,
             });
         }
@@ -571,6 +593,18 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
                 s.id
             );
         }
+        if s.vendor != "qualcomm" {
+            assert_eq!(
+                s.physical_vtcm_mb, 0,
+                "soc_registry.toml: non-qualcomm soc `{}` must set physical_vtcm_mb=0",
+                s.id
+            );
+            assert_eq!(
+                s.native_fp16, "unknown",
+                "soc_registry.toml: non-qualcomm soc `{}` must set native_fp16=\"unknown\", got `{}`",
+                s.id, s.native_fp16
+            );
+        }
     }
     // Verify each hexagon_arch.default_qnn_soc_model matches at least one registered Qualcomm SoC of that arch.
     for h in &hex_arches {
@@ -618,6 +652,12 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
             "detect_only" => "SocSupportStatus::DetectOnly",
             _ => unreachable!(),
         };
+        let fp16_variant = match s.native_fp16.as_str() {
+            "supported" => "CapabilitySupport::Supported",
+            "unsupported" => "CapabilitySupport::Unsupported",
+            "unknown" => "CapabilitySupport::Unknown",
+            _ => unreachable!(),
+        };
         let tokens_str = s
             .model_tokens
             .iter()
@@ -632,7 +672,7 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
             .join(", ");
         writeln!(
             out,
-            "    SocEntry {{ id: {:?}, vendor: {:?}, marketing_name: {:?}, model_tokens: &[{}], soc_ids: &[{}], qnn_soc_model: {}, backend: {:?}, target_tag: {:?}, hexagon_arch: {}, status: {} }},",
+            "    SocEntry {{ id: {:?}, vendor: {:?}, marketing_name: {:?}, model_tokens: &[{}], soc_ids: &[{}], qnn_soc_model: {}, backend: {:?}, target_tag: {:?}, hexagon_arch: {}, native_fp16: {}, physical_vtcm_mb: {}, status: {} }},",
             s.id,
             s.vendor,
             s.marketing_name,
@@ -642,6 +682,8 @@ fn generate_soc_registry(toml_path: &Path, out_path: &Path) {
             s.backend,
             s.target_tag,
             s.hexagon_arch,
+            fp16_variant,
+            s.physical_vtcm_mb,
             status_variant
         )
         .unwrap();
