@@ -807,13 +807,13 @@ def _chip_sort_key(item):
 
 def table(public, lang):
     zh = lang == "zh"
-    core = public["assets"]["core_qcom"]
     mirrors = public["mirrors"]
     core_ready = bool(public.get("coreReady"))
     guide = f"[{'安装指南' if zh else 'Installation guide'} ↗]({GUIDE}?lang={lang})"
+    latest_url = f"{BASE}/latest"
     if zh:
         first = (
-            f"1. **安装 1 个高通多架构主程序 APK。** [下载 {core['size']} APK]({core['downloadUrl']})"
+            f"1. **安装 1 个高通多架构主程序 APK。** [下载最新版 APK ↗]({latest_url})"
             if core_ready
             else f"1. **安装 1 个高通多架构主程序 APK（`{_MIN_CORE_VERSION}` 即将发布）。** [查看 GitHub Releases ↗]({BASE})"
         )
@@ -825,7 +825,7 @@ def table(public, lang):
         header = "| 芯片 | 架构 | 机型记录 | 模型状态 |"
     else:
         first = (
-            f"1. **Install 1 Qualcomm multi-arch Core APK.** [Download {core['size']} APK]({core['downloadUrl']})"
+            f"1. **Install 1 Qualcomm multi-arch Core APK.** [Download latest APK ↗]({latest_url})"
             if core_ready
             else f"1. **Install 1 Qualcomm multi-arch Core APK (`{_MIN_CORE_VERSION}` coming soon).** [View GitHub Releases ↗]({BASE})"
         )

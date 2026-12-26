@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_catalog import (  # noqa: E402
+    BASE,
     GUIDE,
     MANIFEST,
     MIRRORS,
@@ -126,7 +127,8 @@ def test_routes(manifest, choice):
     for lang in ("zh", "en"):
         text = table(public, lang)
         assert text.count(GUIDE) == 1
-        assert text.count(selected["core_qcom"]["downloadUrl"]) == 1
+        assert text.count(f"{BASE}/latest") == 1
+        assert selected["core_qcom"]["downloadUrl"] not in text
         assert MIRRORS["cn"] in text and MIRRORS["intl"] in text
         for key, chip in public["chips"].items():
             label = chip["nameZh" if lang == "zh" else "name"]
@@ -139,7 +141,7 @@ def test_routes(manifest, choice):
             assert ".bbpack" in row
         assert "ModelPack" not in text
         assert "issues/17" not in text
-        assert text.count(".apk)") == 1
+        assert ".apk)" not in text
 
 
 def test_pre_v0_4_0_core_is_not_marked_bbpack_ready(manifest):
