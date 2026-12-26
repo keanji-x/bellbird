@@ -1,0 +1,22 @@
+[package]
+name = "voice-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "App Store compliant static library entry point for Bellbird on Apple Silicon (iOS 18+ / macOS 15+)"
+
+[lib]
+name = "voice_ios"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+voice-apple-coreml = { path = "../voice-apple-coreml" }
+voice-contract = { path = "../voice-contract" }
+voice-service = { path = "../voice-service", default-features = false, features = ["ace"] }
+
+[dev-dependencies]
+voice-hal = { path = "../voice-hal" }
+voice-runtime = { path = "../voice-runtime" }
+
+[target.'cfg(target_vendor = "apple")'.build-dependencies]
+cc = "1"
