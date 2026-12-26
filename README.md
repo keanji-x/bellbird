@@ -1,7 +1,7 @@
 https://github.com/user-attachments/assets/37e2e178-ed76-4656-8d41-ede3e35868dd
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html#ios-waitlist">iOS Waitlist ↗</a> &nbsp;|&nbsp; QQ Group (CN): <code>1011740043</code>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html#ios-waitlist">iOS Waitlist ↗</a> &nbsp;|&nbsp; <a href="https://qm.qq.com/q/mgUYvN2wpi">QQ Group (CN): 1011740043 ↗</a>
 </p>
 
 # Bellbird
@@ -61,7 +61,7 @@ These recordings were generated offline on a Xiaomi 15. Open a sample to follow 
 
 For playback or loading problems, include your device model, Android version, Core APK version, `.bbpack` model ID/version, reader and playback speed. Remove personal details and private text before submitting.
 
-[Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md) · QQ Group (CN): `1011740043`
+[Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md) · [QQ Group (CN): 1011740043 ↗](https://qm.qq.com/q/mgUYvN2wpi)
 
 <details>
 <summary>Hardware compatibility &amp; permission notes</summary>
