@@ -1578,11 +1578,12 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(
-          find.descendant(
-            of: find.byKey(const Key('radio_playlist_row_now')),
-            matching: find.textContaining('刚刚'),
-          ),
-          findsOneWidget,
+          tester
+              .widget<Text>(
+                find.byKey(const Key('radio_playlist_meta_now')),
+              )
+              .data,
+          equals('03:05 · 刚刚'),
         );
         expect(
           find.byKey(const Key('radio_playlist_meta_hist_cached')),
@@ -1594,7 +1595,7 @@ void main() {
                 find.byKey(const Key('radio_playlist_meta_hist_cached')),
               )
               .data,
-          equals('01:46 · 84 BPM · 12/26 14:32'),
+          equals('01:46 · 12/26 14:32'),
         );
         expect(
           tester
@@ -1602,11 +1603,12 @@ void main() {
                 find.byKey(const Key('radio_playlist_meta_hist_fav')),
               )
               .data,
-          equals('02:08 · 102 BPM · 12/25 22:18'),
+          equals('02:08 · 12/25 22:18'),
         );
+        expect(find.textContaining('BPM'), findsNothing);
         expect(tester.binding.hasScheduledFrame, isFalse);
 
-        // Drill into My Favorites and verify unified MM/DD HH:mm on favorites & recent cache.
+        // Drill into My Favorites and verify unified MM/DD HH:mm on favorites & recent cache (no BPM).
         await tester.tap(
           find.byKey(const Key('radio_open_favorites_subview_btn')),
         );
@@ -1618,6 +1620,7 @@ void main() {
           ),
           findsOneWidget,
         );
+        expect(find.textContaining('BPM'), findsNothing);
 
         await tester.tap(find.byKey(const Key('radio_recent_cache_toggle')));
         await tester.pumpAndSettle();
@@ -1628,6 +1631,7 @@ void main() {
           ),
           findsOneWidget,
         );
+        expect(find.textContaining('BPM'), findsNothing);
         expect(tester.takeException(), isNull);
       },
     );
@@ -1743,7 +1747,7 @@ void main() {
           tester
               .widget<Text>(find.byKey(const Key('radio_playlist_meta_canon_shared')))
               .data,
-          equals('01:30 · 84 BPM · 12/25 10:00'),
+          equals('01:30 · 12/25 10:00'),
         );
 
         await tester.tap(
@@ -1763,6 +1767,93 @@ void main() {
               .data,
           equals('FM 88.4 · 01:30 · 12/24 08:05'),
         );
+      },
+    );
+
+    testWidgets(
+      'playlist mode omits BPM even for deleted custom station favorites and recent tracks',
+      (tester) async {
+        final tFav = DateTime(2026, 12, 25, 22, 18).millisecondsSinceEpoch;
+        final tRec = DateTime(2026, 12, 24, 8, 5).millisecondsSinceEpoch;
+        final deletedFav = MusicFavorite(
+          id: 'f_del_station',
+          title: '雨夜茶屋',
+          caption: 'warm cello',
+          durationMs: 106000,
+          sizeBytes: 2048000,
+          createdAtMs: tFav,
+          presetId: 'fm_deleted_999',
+          seed: 42,
+          bpm: 78,
+          canonicalId: 'canon_f_del_station',
+        );
+        final deletedRecent = _cached(
+          'c_del_station',
+          presetId: 'fm_deleted_999',
+          title: '旧电台余韵',
+          createdAtMs: tRec,
+          canonicalId: 'canon_c_del_station',
+        );
+
+        await tester.pumpWidget(
+          _host(
+            size: const Size(390, 844),
+            child: Builder(
+              builder: (ctx) => TextButton(
+                key: const Key('open_deleted_station_playlist_mode'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  stationTitle: 'FM 88.4 · 深夜钢琴',
+                  stationPlaylist: const [],
+                  favorites: [deletedFav],
+                  recentTracks: [deletedRecent],
+                  lyrics: const [],
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onPlayCachedTrack: (_) {},
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                  onPlayOrTogglePlaylistEntry: (_) async => true,
+                  onTogglePlaylistEntryFavorite: (_) async => true,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(
+          find.byKey(const Key('open_deleted_station_playlist_mode')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('radio_open_favorites_subview_btn')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<Text>(
+                find.byKey(const Key('radio_fav_meta_f_del_station')),
+              )
+              .data,
+          equals('01:46 · 12/25 22:18'),
+        );
+        expect(find.textContaining('BPM'), findsNothing);
+
+        await tester.tap(find.byKey(const Key('radio_recent_cache_toggle')));
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<Text>(
+                find.byKey(const Key('radio_recent_meta_c_del_station')),
+              )
+              .data,
+          equals('01:30 · 12/24 08:05'),
+        );
+        expect(find.textContaining('BPM'), findsNothing);
       },
     );
 
