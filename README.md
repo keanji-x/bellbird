@@ -61,7 +61,7 @@ These recordings were generated offline on a Xiaomi 15. Open a sample to follow 
 
 For playback or loading problems, include your device model, Android version, Core APK version, `.bbpack` model ID/version, reader and playback speed. Remove personal details and private text before submitting.
 
-[Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md)
+[Report a problem](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml) · [Contribute a device report](docs/AI_ONBOARDING.md) · QQ Group (CN): `1011740043`
 
 <details>
 <summary>Hardware compatibility &amp; permission notes</summary>
