@@ -1,7 +1,7 @@
 https://github.com/user-attachments/assets/37e2e178-ed76-4656-8d41-ede3e35868dd
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html#ios-waitlist">iOS Waitlist ↗</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html"><strong>Live Listening Demo ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/en.html#ios-waitlist">iOS Waitlist ↗</a> &nbsp;|&nbsp; QQ Group (CN): <code>1011740043</code>
 </p>
 
 # Bellbird
