@@ -25,6 +25,9 @@ class MusicFavoritesState {
   bool isSegmentFavorited(String segmentId) =>
       segmentId.isNotEmpty && _segmentFavoriteIds.containsKey(segmentId);
 
+  String? favoriteIdForSegment(String segmentId) =>
+      segmentId.isEmpty ? null : _segmentFavoriteIds[segmentId];
+
   void setFavorites(List<MusicFavorite> list) {
     _favorites = list;
   }

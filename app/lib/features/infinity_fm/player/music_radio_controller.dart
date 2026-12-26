@@ -25,11 +25,13 @@ import 'music_resume_ack_gate.dart';
 import 'music_session_history_state.dart';
 import 'music_session_reattach_tracker.dart';
 import 'music_skip_coordinator.dart';
+import 'music_station_playlist.dart';
 import 'music_station_readiness.dart';
 import 'music_take_registry.dart';
 import 'music_warmup_scheduler.dart';
 
 export 'music_playback_intent.dart';
+export 'music_station_playlist.dart';
 export 'music_station_readiness.dart';
 export 'music_take_registry.dart';
 
@@ -1334,6 +1336,85 @@ class MusicRadioController extends ChangeNotifier {
     _continuation.onFavoriteStart();
   }
 
+  String? get _activeCachedTrackId => _snap.isSessionActive
+      ? (_snap.playingCachedId ?? (_replay.activeTrackSource == 'cached' && _snap.segmentId.isNotEmpty ? _snap.segmentId : null))
+      : null;
+
+  String? get _activeFavoriteTrackId {
+    if (!_snap.isSessionActive) return null;
+    final direct = _snap.playingFavoriteId ?? (_replay.activeTrackSource == 'favorite' && _snap.segmentId.isNotEmpty ? _snap.segmentId : null);
+    if (direct != null && direct.isNotEmpty) return direct;
+    final cid = _activeCachedTrackId;
+    return cid == null ? null : _favoritesState.favoriteIdForSegment(cid);
+  }
+
+  List<StationPlaylistEntry> stationPlaylistEntries([String? stationId]) {
+    final target = (stationId != null && stationId.trim().isNotEmpty) ? stationId.trim() : _tune.presetId;
+    final fid = _activeFavoriteTrackId;
+    final cid = _activeCachedTrackId;
+    final fav = fid == null ? null : _favoritesState.favorites.where((f) => f.id == fid).firstOrNull;
+    final cached = cid == null ? null : _history.findById(cid);
+    final take = activeTake;
+    final lyricId = take?.lyricId ?? activeTrackLyricDraft?.id;
+    return buildStationPlaylist(
+      stationId: target, favorites: _favoritesState.favorites, recentTracks: _history.recentTracks,
+      isUnplayedCached: _asyncQueue.isUnplayedFresh, hasActiveTrack: _snap.isSessionActive,
+      activeStationId: fav?.presetId ?? cached?.presetId ?? _tune.presetId, isBenchmarkActive: _isBenchmarkSegmentActive,
+      playingFavoriteId: fid, playingCachedId: cid, activeSegmentId: _snap.segmentId,
+      activeCanonicalId: take?.canonicalId, activeTitle: activeTrackFrozenTitle ?? take?.title ?? activeTrackLyricDraft?.title,
+      activeDurationMs: _snap.durationMs, activeBpm: take?.bpm ?? _tune.effectiveBpm, activeLyricId: lyricId,
+      activeIsVocal: (lyricId?.isNotEmpty ?? false) || (activeTrackLyrics?.trim().isNotEmpty ?? false),
+      activeIsPlaying: _snap.isPlaying, activeIsGenerating: _snap.isGenerating,
+      activeFavoriteStatus: take != null ? favoriteStatusFor(take.takeId) : (isCurrentSegmentFavorited ? TakeFavoriteStatus.saved : TakeFavoriteStatus.notFavorited),
+    );
+  }
+
+  Future<bool> playOrToggleCachedTrack(String id, {bool resumeRadioAfter = true}) async {
+    if (_disposed || id.trim().isEmpty) return false;
+    if (_activeCachedTrackId == id && (_snap.isPlaying || _snap.isPaused)) { await togglePlayPause(); return !_disposed; }
+    return _history.findById(id) == null ? false : playCachedTrack(id, resumeRadioAfter: resumeRadioAfter, fallbackToFreshOnFailure: false);
+  }
+
+  Future<bool> playOrToggleStationEntry(StationPlaylistEntry entry) async {
+    if (_disposed) return false;
+    final fid = _activeFavoriteTrackId, cid = _activeCachedTrackId, seg = _snap.segmentId;
+    final isActive = (entry.favoriteId != null && entry.favoriteId!.isNotEmpty && fid == entry.favoriteId) ||
+        (entry.cachedTrackId != null && entry.cachedTrackId!.isNotEmpty && cid == entry.cachedTrackId) ||
+        (!_snap.isIdle && fid == null && cid == null && seg.isNotEmpty &&
+            (entry.liveSegmentId == seg || entry.cachedTrackId == seg || entry.favoriteId == seg ||
+                (entry.canonicalId.isNotEmpty && activeTake?.canonicalId == entry.canonicalId)));
+    if (isActive) {
+      if (_snap.isGenerating) return true;
+      if (_snap.isPlaying || _snap.isPaused) { await togglePlayPause(); return !_disposed; }
+    }
+    if (entry.favoriteId != null && entry.favoriteId!.isNotEmpty && _favoritesState.favorites.any((f) => f.id == entry.favoriteId)) {
+      return playFavorite(entry.favoriteId!, resumeRadioAfter: true, fallbackToFreshOnFailure: false);
+    }
+    if (entry.cachedTrackId != null && entry.cachedTrackId!.isNotEmpty && _history.findById(entry.cachedTrackId!) != null) {
+      return playCachedTrack(entry.cachedTrackId!, resumeRadioAfter: true, fallbackToFreshOnFailure: false);
+    }
+    return false;
+  }
+
+  /// Uses non-blank [fallbackTitle], else non-blank [entry.title], else `_tune.presetId` for untaked live clips.
+  Future<bool> toggleStationEntryFavorite(StationPlaylistEntry entry, {String? fallbackTitle}) async {
+    if (_disposed) return false;
+    final liveFav = _favoritesState.favorites.where((f) =>
+      (entry.favoriteId != null && entry.favoriteId!.isNotEmpty && f.id == entry.favoriteId) ||
+      (entry.canonicalId.isNotEmpty && f.canonicalId == entry.canonicalId)).firstOrNull;
+    if (liveFav != null) return deleteFavorite(liveFav.id);
+    if (entry.source == StationPlaylistEntrySource.live) {
+      if (entry.liveSegmentId == null || entry.liveSegmentId!.isEmpty || entry.liveSegmentId != _snap.segmentId || _snap.isIdle) return false;
+      if (activeTake != null) {
+        final st = await requestFavoriteTake(activeTake!.takeId);
+        return st == TakeFavoriteStatus.saved || st == TakeFavoriteStatus.pendingEof;
+      }
+      final t = (fallbackTitle ?? '').trim().isNotEmpty ? fallbackTitle!.trim() : entry.title.trim();
+      return saveCurrentClip(title: t.isNotEmpty ? t : _tune.presetId);
+    }
+    return (entry.cachedTrackId != null && entry.cachedTrackId!.isNotEmpty) ? promoteCachedToFavorite(entry.cachedTrackId!) : false;
+  }
+
   Future<bool> playCachedTrack(
     String id, {
     int startPositionMs = 0,
@@ -2618,9 +2699,12 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<bool> deleteFavorite(String id) async {
+    final activeSeg = _activeFavoriteTrackId == id ? _snap.segmentId : null;
     final ok = await _favoritesController.deleteFavorite(id, onDeleted: () async {
       _takeRegistry.markFavoriteDeleted(id);
-      if (_snap.playingFavoriteId == id) await _stopInternal(_bumpOpGen(), clearError: true);
+      if (_activeFavoriteTrackId == id || (activeSeg != null && _snap.isSessionActive && _snap.segmentId == activeSeg)) {
+        await _stopInternal(_bumpOpGen(), clearError: true);
+      }
     });
     if (ok && !_disposed) { _recomputeReadiness(); _notify(); }
     return ok;
@@ -3029,7 +3113,7 @@ class MusicRadioController extends ChangeNotifier {
     _clearResumeAck();
     _studioController.dispose();
     _favoritesController.dispose();
-    _asyncQueue.clearLocalStateOnly();
+    _asyncQueue.clearLocalStateOnly(clearUnplayed: true);
     final sub = _eventSub;
     _eventSub = null;
     if (sub != null) unawaited(sub.cancel());
