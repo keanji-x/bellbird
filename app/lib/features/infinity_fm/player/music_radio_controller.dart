@@ -1336,8 +1336,17 @@ class MusicRadioController extends ChangeNotifier {
     _continuation.onFavoriteStart();
   }
 
-  String? get _activeFavoriteTrackId => _snap.playingFavoriteId ?? (_replay.activeTrackSource == 'favorite' && !_snap.isIdle && _snap.segmentId.isNotEmpty ? _snap.segmentId : null);
-  String? get _activeCachedTrackId => _snap.playingCachedId ?? (_replay.activeTrackSource == 'cached' && !_snap.isIdle && _snap.segmentId.isNotEmpty ? _snap.segmentId : null);
+  String? get _activeCachedTrackId => _snap.isSessionActive
+      ? (_snap.playingCachedId ?? (_replay.activeTrackSource == 'cached' && _snap.segmentId.isNotEmpty ? _snap.segmentId : null))
+      : null;
+
+  String? get _activeFavoriteTrackId {
+    if (!_snap.isSessionActive) return null;
+    final direct = _snap.playingFavoriteId ?? (_replay.activeTrackSource == 'favorite' && _snap.segmentId.isNotEmpty ? _snap.segmentId : null);
+    if (direct != null && direct.isNotEmpty) return direct;
+    final cid = _activeCachedTrackId;
+    return cid == null ? null : _favoritesState.favoriteIdForSegment(cid);
+  }
 
   List<StationPlaylistEntry> stationPlaylistEntries([String? stationId]) {
     final target = (stationId != null && stationId.trim().isNotEmpty) ? stationId.trim() : _tune.presetId;
@@ -2690,9 +2699,12 @@ class MusicRadioController extends ChangeNotifier {
   }
 
   Future<bool> deleteFavorite(String id) async {
+    final activeSeg = _activeFavoriteTrackId == id ? _snap.segmentId : null;
     final ok = await _favoritesController.deleteFavorite(id, onDeleted: () async {
       _takeRegistry.markFavoriteDeleted(id);
-      if (_activeFavoriteTrackId == id) await _stopInternal(_bumpOpGen(), clearError: true);
+      if (_activeFavoriteTrackId == id || (activeSeg != null && _snap.isSessionActive && _snap.segmentId == activeSeg)) {
+        await _stopInternal(_bumpOpGen(), clearError: true);
+      }
     });
     if (ok && !_disposed) { _recomputeReadiness(); _notify(); }
     return ok;

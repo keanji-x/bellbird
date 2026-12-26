@@ -47,14 +47,13 @@ class StationPlaylistEntry {
   }
 }
 
-typedef _Row = ({StationPlaylistEntry entry, int createdAtMs});
+typedef _Row = ({StationPlaylistEntry entry, int createdAtMs, Set<String> aliasIds});
 
 int _maxTs(Iterable<int> xs) => xs.fold(0, (a, b) => a >= b ? a : b);
 
-bool _matches(StationPlaylistEntry a, StationPlaylistEntry b) =>
-    (a.canonicalId.isNotEmpty && a.canonicalId == b.canonicalId) ||
-    [a.favoriteId, a.cachedTrackId].any((id) =>
-        id != null && id.isNotEmpty && (id == b.favoriteId || id == b.cachedTrackId));
+bool _matches(_Row a, _Row b) =>
+    (a.entry.canonicalId.isNotEmpty && a.entry.canonicalId == b.entry.canonicalId) ||
+    a.aliasIds.any(b.aliasIds.contains);
 
 int _favTs(MusicFavorite f) => _maxTs([f.stats.lastPlayedAtMs, f.createdAtMs]);
 
@@ -86,6 +85,7 @@ _Row _mergeRows(_Row x, _Row y, String? playingFavId, String? playingCachedId) {
       favoriteId: isFav ? p.favoriteId : null, favorite: isFav ? p.favorite : null,
     ),
     createdAtMs: _maxTs([x.createdAtMs, y.createdAtMs]),
+    aliasIds: {...x.aliasIds, ...y.aliasIds},
   );
 }
 
@@ -94,7 +94,7 @@ void _mergeInto(List<_Row> rows, _Row inc, String? playingFavId, String? playing
   for (var changed = true; changed;) {
     changed = false;
     for (var i = rows.length - 1; i >= 0; i--) {
-      if (!_matches(rows[i].entry, acc.entry)) continue;
+      if (!_matches(rows[i], acc)) continue;
       acc = _mergeRows(rows.removeAt(i), acc, playingFavId, playingCachedId);
       changed = true;
     }
@@ -135,12 +135,12 @@ List<StationPlaylistEntry> buildStationPlaylist({
   final rows = <_Row>[];
   for (final f in favorites) {
     if (f.presetId != stationId) continue;
-    _mergeInto(rows, (entry: _fromFav(f, _favTs(f)), createdAtMs: f.createdAtMs), playingFavoriteId, playingCachedId);
+    _mergeInto(rows, (entry: _fromFav(f, _favTs(f)), createdAtMs: f.createdAtMs, aliasIds: {if (f.id.isNotEmpty) f.id}), playingFavoriteId, playingCachedId);
   }
   for (final c in recentTracks) {
     if (c.presetId != stationId || (isUnplayedCached(c.id) && c.id != playingCachedId)) continue;
     final ts = _maxTs([c.stats.lastPlayedAtMs, c.lastAccessedAtMs, c.createdAtMs]);
-    _mergeInto(rows, (entry: _fromCached(c, ts), createdAtMs: c.createdAtMs), playingFavoriteId, playingCachedId);
+    _mergeInto(rows, (entry: _fromCached(c, ts), createdAtMs: c.createdAtMs, aliasIds: {if (c.id.isNotEmpty) c.id}), playingFavoriteId, playingCachedId);
   }
   StationPlaylistEntry? current;
   if (hasActiveTrack && activeStationId == stationId && !isBenchmarkActive) {
