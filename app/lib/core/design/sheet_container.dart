@@ -15,6 +15,7 @@ class BraunSheetScaffold extends StatelessWidget {
     required this.palette,
     required this.title,
     required this.child,
+    this.leading,
     this.headerExtra,
     this.onClose,
     this.closeButtonKey,
@@ -36,6 +37,7 @@ class BraunSheetScaffold extends StatelessWidget {
   final MorandiPalette palette;
   final String title;
   final Widget child;
+  final Widget? leading;
   final Widget? headerExtra;
   final VoidCallback? onClose;
   final Key? closeButtonKey;
@@ -89,7 +91,7 @@ class BraunSheetScaffold extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Container(
-            padding: const EdgeInsets.fromLTRB(20, 2, 10, 8),
+            padding: EdgeInsets.fromLTRB(leading != null ? 8 : 20, 2, 10, 8),
             decoration: showDividers
                 ? BoxDecoration(
                     border: Border(
@@ -99,6 +101,10 @@ class BraunSheetScaffold extends StatelessWidget {
                 : null,
             child: Row(
               children: [
+                if (leading != null) ...[
+                  leading!,
+                  const SizedBox(width: 2),
+                ],
                 Expanded(
                   child: Text(
                     title,

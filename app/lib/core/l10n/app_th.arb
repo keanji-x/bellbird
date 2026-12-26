@@ -571,5 +571,15 @@
   "modelLanguageCount": "{count} ภาษา",
   "readingLanguageCountSummary": "โมเดลปัจจุบันรองรับ {count} ภาษา",
   "unlistedLanguageCustomHint": "ยังไม่มีตัวอย่างในตัวสำหรับ {language} กรุณาพิมพ์ข้อความเพื่อทดลองฟัง",
-  "unlistedLanguageCustomAction": "พิมพ์ข้อความ"
+  "unlistedLanguageCustomAction": "พิมพ์ข้อความ",
+  "radioMyFavoritesTitle": "รายการโปรด",
+  "radioStationPlaylistSection": "เพลย์ลิสต์ของคลื่น",
+  "radioNowPlayingBadge": "กำลังเล่น",
+  "radioPlaylistPausedBadge": "หยุดชั่วคราว",
+  "radioPlaylistLiveTag": "สด",
+  "radioPlaylistCacheNote": "เพลงที่ไม่ได้บันทึกจะแคชอัตโนมัติสูงสุด 24 เพลงล่าสุด",
+  "radioPlaylistEmptyHint": "ยังไม่มีเพลงที่เล่นในคลื่นนี้",
+  "radioPlaylistBackTooltip": "กลับไปเพลย์ลิสต์",
+  "radioUnfavoriteTrackTooltip": "นำออกจากรายการโปรด",
+  "radioPlaylistTrackCount": "{count} เพลง"
 }

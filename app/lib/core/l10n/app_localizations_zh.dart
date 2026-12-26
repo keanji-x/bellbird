@@ -1827,4 +1827,36 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get unlistedLanguageCustomAction => '输入试听文本';
+
+  @override
+  String get radioMyFavoritesTitle => '我的收藏';
+
+  @override
+  String get radioStationPlaylistSection => '本台播放列表';
+
+  @override
+  String get radioNowPlayingBadge => '正在播放';
+
+  @override
+  String get radioPlaylistPausedBadge => '已暂停';
+
+  @override
+  String get radioPlaylistLiveTag => '实时流';
+
+  @override
+  String get radioPlaylistCacheNote => '未收藏曲目按最近 24 首自动滚动缓存';
+
+  @override
+  String get radioPlaylistEmptyHint => '本频段还没有播放记录';
+
+  @override
+  String get radioPlaylistBackTooltip => '返回播放列表';
+
+  @override
+  String get radioUnfavoriteTrackTooltip => '取消收藏';
+
+  @override
+  String radioPlaylistTrackCount(int count) {
+    return '$count 首';
+  }
 }

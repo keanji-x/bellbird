@@ -1897,4 +1897,37 @@ class AppLocalizationsTh extends AppLocalizations {
 
   @override
   String get unlistedLanguageCustomAction => 'พิมพ์ข้อความ';
+
+  @override
+  String get radioMyFavoritesTitle => 'รายการโปรด';
+
+  @override
+  String get radioStationPlaylistSection => 'เพลย์ลิสต์ของคลื่น';
+
+  @override
+  String get radioNowPlayingBadge => 'กำลังเล่น';
+
+  @override
+  String get radioPlaylistPausedBadge => 'หยุดชั่วคราว';
+
+  @override
+  String get radioPlaylistLiveTag => 'สด';
+
+  @override
+  String get radioPlaylistCacheNote =>
+      'เพลงที่ไม่ได้บันทึกจะแคชอัตโนมัติสูงสุด 24 เพลงล่าสุด';
+
+  @override
+  String get radioPlaylistEmptyHint => 'ยังไม่มีเพลงที่เล่นในคลื่นนี้';
+
+  @override
+  String get radioPlaylistBackTooltip => 'กลับไปเพลย์ลิสต์';
+
+  @override
+  String get radioUnfavoriteTrackTooltip => 'นำออกจากรายการโปรด';
+
+  @override
+  String radioPlaylistTrackCount(int count) {
+    return '$count เพลง';
+  }
 }

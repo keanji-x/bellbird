@@ -872,4 +872,15 @@ class AppStrings {
   String unlistedLanguageCustomHint(String language) =>
       _l10n.unlistedLanguageCustomHint(language);
   String get unlistedLanguageCustomAction => _l10n.unlistedLanguageCustomAction;
+  String get radioMyFavoritesTitle => _l10n.radioMyFavoritesTitle;
+  String get radioStationPlaylistSection => _l10n.radioStationPlaylistSection;
+  String get radioNowPlayingBadge => _l10n.radioNowPlayingBadge;
+  String get radioPlaylistPausedBadge => _l10n.radioPlaylistPausedBadge;
+  String get radioPlaylistLiveTag => _l10n.radioPlaylistLiveTag;
+  String get radioPlaylistCacheNote => _l10n.radioPlaylistCacheNote;
+  String get radioPlaylistEmptyHint => _l10n.radioPlaylistEmptyHint;
+  String get radioPlaylistBackTooltip => _l10n.radioPlaylistBackTooltip;
+  String get radioUnfavoriteTrackTooltip => _l10n.radioUnfavoriteTrackTooltip;
+  String radioPlaylistTrackCount(int count) =>
+      _l10n.radioPlaylistTrackCount(count);
 }

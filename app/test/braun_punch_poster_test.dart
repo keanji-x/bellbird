@@ -724,8 +724,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Open library sheet and trigger in-app Photo Picker import.
+        // Open library sheet (station playlist), drill into Favorites, trigger in-app Photo Picker import.
         await tester.tap(find.byKey(const Key('music_library_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('radio_open_favorites_subview_btn')),
+        );
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const Key('radio_library_import_poster_btn')),
@@ -1032,6 +1036,10 @@ void main() {
         await tester.pumpAndSettle();
 
         await tester.tap(find.byKey(const Key('music_library_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('radio_open_favorites_subview_btn')),
+        );
         await tester.pumpAndSettle();
 
         // Rapid double-tap while picker is pending must not re-enter.

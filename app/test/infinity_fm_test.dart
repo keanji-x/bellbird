@@ -1329,14 +1329,22 @@ void main() {
         expect(find.byKey(const Key('music_thermal_hint')), findsOneWidget);
         expect(find.text('机身过热 · 已暂停自动预缓冲以散热'), findsOneWidget);
 
-        // Open Archive sheet (pure Songs | Lyrics dual tabs), play/pause/delete favorite.
+        // Open Station Playlist drawer, drill into Favorites & Lyrics sub-views.
         await tester.tap(find.byKey(const Key('music_library_btn')));
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(find.byKey(const Key('radio_library_sheet')), findsOneWidget);
-        expect(find.byKey(const Key('radio_tab_favorites')), findsOneWidget);
-        expect(find.byKey(const Key('radio_tab_lyrics')), findsOneWidget);
+        expect(
+          find.byKey(const Key('radio_station_playlist_view')),
+          findsOneWidget,
+        );
         expect(find.byKey(const Key('radio_tab_presets')), findsNothing);
+        await tester.tap(
+          find.byKey(const Key('radio_open_favorites_subview_btn')),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(find.byKey(const Key('radio_favorites_subview')), findsOneWidget);
         expect(find.text('深夜钢琴 · 00:30'), findsOneWidget);
         expect(find.textContaining('/data/user'), findsNothing);
 
@@ -1354,8 +1362,13 @@ void main() {
         expect(fake.musicDeletedFavoriteIds, ['fav_seed_1']);
         expect(find.text('还没有收藏的歌曲'), findsOneWidget);
 
-        // Switch to Lyrics tab and confirm built-in sample drafts appear.
-        await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
+        // Back to Station Playlist, open Lyrics sub-view and confirm built-in sample drafts appear.
+        await tester.tap(find.byKey(const Key('radio_library_back_btn')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.tap(
+          find.byKey(const Key('radio_open_lyrics_subview_btn')),
+        );
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 250));
         expect(find.text('末班车'), findsOneWidget);
@@ -1628,14 +1641,29 @@ void main() {
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
 
-          // Archive sheet (both Songs & Lyrics tabs)
+          // Station playlist drawer + Favorites & Lyrics sub-views
           await tester.tap(find.byKey(const Key('music_library_btn')));
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 400));
           expect(find.byKey(const Key('radio_library_sheet')), findsOneWidget);
+          expect(
+            find.byKey(const Key('radio_station_playlist_view')),
+            findsOneWidget,
+          );
+          expect(tester.takeException(), isNull);
+          await tester.tap(
+            find.byKey(const Key('radio_open_favorites_subview_btn')),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
           expect(find.byKey(const Key('radio_fav_play_fav_overflow_1')), findsOneWidget);
           expect(tester.takeException(), isNull);
-          await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
+          await tester.tap(find.byKey(const Key('radio_library_back_btn')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+          await tester.tap(
+            find.byKey(const Key('radio_open_lyrics_subview_btn')),
+          );
           await tester.pump();
           await tester.pump(const Duration(milliseconds: 250));
           expect(find.text('末班车'), findsOneWidget);
