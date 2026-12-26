@@ -1076,7 +1076,6 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
       if (entry.durationMs > 0 ||
           entry.source != StationPlaylistEntrySource.live)
         entry.formattedDuration,
-      if (entry.bpm != null && entry.bpm! > 0) '${entry.bpm} BPM',
       if (createdAtLabel.isNotEmpty)
         createdAtLabel
       else if (entry.source == StationPlaylistEntrySource.live)
@@ -1494,10 +1493,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final createdAtLabel = formatRadioCreatedAt(track.createdAtMs);
     final meta = _playlistModeEnabled
         ? [
-            if (st != null)
-              'FM ${st.formattedFrequency}'
-            else if (track.bpm != null && track.bpm! > 0)
-              '${track.bpm} BPM',
+            if (st != null) 'FM ${st.formattedFrequency}',
             track.formattedDuration,
             if (createdAtLabel.isNotEmpty) createdAtLabel,
           ].join(' · ')
@@ -1748,10 +1744,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     );
     final metaParts = _playlistModeEnabled
         ? <String>[
-            if (st != null)
-              'FM ${st.formattedFrequency}'
-            else if (fav.bpm != null && fav.bpm! > 0)
-              '${fav.bpm} BPM',
+            if (st != null) 'FM ${st.formattedFrequency}',
             fav.formattedDuration,
             if (createdAtLabel.isNotEmpty) createdAtLabel,
           ]
