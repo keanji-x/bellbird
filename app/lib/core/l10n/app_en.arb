@@ -874,7 +874,7 @@
   "radioStationPlaylistSection": "Station playlist",
   "radioNowPlayingBadge": "Now playing",
   "radioPlaylistPausedBadge": "Paused",
-  "radioPlaylistLiveTag": "Live",
+  "radioPlaylistLiveTag": "Just now",
   "radioPlaylistCacheNote": "Unsaved tracks auto-cache up to the latest 24",
   "radioPlaylistEmptyHint": "No tracks played on this station yet",
   "radioPlaylistBackTooltip": "Back to playlist",

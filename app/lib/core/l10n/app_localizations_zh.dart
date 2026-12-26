@@ -1841,7 +1841,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get radioPlaylistPausedBadge => '已暂停';
 
   @override
-  String get radioPlaylistLiveTag => '实时流';
+  String get radioPlaylistLiveTag => '刚刚';
 
   @override
   String get radioPlaylistCacheNote => '未收藏曲目按最近 24 首自动滚动缓存';

@@ -33,6 +33,80 @@ String cleanPlaylistDisplayTitle(String raw) {
   return cleaned.replaceAll('《', '').replaceAll('》', '').trim();
 }
 
+const int _kMaxEpochMs = 8640000000000000;
+
+/// Formats a persisted epoch millisecond timestamp as local `MM/DD HH:mm`
+/// (e.g. `12/26 14:32`), or returns an empty string when unset or invalid.
+String formatRadioCreatedAt(int createdAtMs) {
+  if (createdAtMs <= 0 || createdAtMs > _kMaxEpochMs) return '';
+  final dt = DateTime.fromMillisecondsSinceEpoch(createdAtMs).toLocal();
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${two(dt.month)}/${two(dt.day)} ${two(dt.hour)}:${two(dt.minute)}';
+}
+
+int _earliestPositiveMs(int a, int b) {
+  if (a > 0 && b > 0) return a < b ? a : b;
+  if (a > 0) return a;
+  if (b > 0) return b;
+  return 0;
+}
+
+/// Resolves the earliest persisted creation timestamp for a playlist entry,
+/// also scanning [recentTracks] for duplicate cached copies of the same track
+/// so Station Playlist and Favorites always display the exact same timestamp.
+/// Returns `0` for live segments that have not yet been persisted.
+int playlistEntryCreatedAtMs(
+  StationPlaylistEntry entry, [
+  Iterable<MusicCachedTrack> recentTracks = const [],
+]) {
+  var earliest = _earliestPositiveMs(
+    entry.cachedTrack?.createdAtMs ?? 0,
+    entry.favorite?.createdAtMs ?? 0,
+  );
+  final entryCanon = entry.canonicalId.isNotEmpty
+      ? entry.canonicalId
+      : (entry.favorite?.toCatalogTrack(fallbackIsVocal: false).canonicalId ??
+            entry.cachedTrack?.toCatalogTrack().canonicalId ??
+            '');
+  final ids = <String>{
+    if (entry.cachedTrackId != null && entry.cachedTrackId!.isNotEmpty)
+      entry.cachedTrackId!,
+    if (entry.favoriteId != null && entry.favoriteId!.isNotEmpty)
+      entry.favoriteId!,
+  };
+  for (final track in recentTracks) {
+    if (track.createdAtMs <= 0) continue;
+    final matchesId = track.id.isNotEmpty && ids.contains(track.id);
+    final matchesCanon =
+        entryCanon.isNotEmpty && track.toCatalogTrack().canonicalId == entryCanon;
+    if (matchesId || matchesCanon) {
+      earliest = _earliestPositiveMs(earliest, track.createdAtMs);
+    }
+  }
+  return earliest;
+}
+
+/// Resolves the earliest persisted creation timestamp for [fav], checking any
+/// matching cached track (by storage ID or canonical ID) so Favorites and
+/// Station Playlist always display the exact same creation timestamp.
+int resolveFavoriteCreatedAtMs(
+  MusicFavorite fav,
+  Iterable<MusicCachedTrack> recentTracks,
+) {
+  var earliest = fav.createdAtMs > 0 ? fav.createdAtMs : 0;
+  final favCanon = fav.toCatalogTrack(fallbackIsVocal: false).canonicalId;
+  for (final track in recentTracks) {
+    if (track.createdAtMs <= 0) continue;
+    final matchesId = fav.id.isNotEmpty && track.id == fav.id;
+    final matchesCanon =
+        favCanon.isNotEmpty && track.toCatalogTrack().canonicalId == favCanon;
+    if (matchesId || matchesCanon) {
+      earliest = _earliestPositiveMs(earliest, track.createdAtMs);
+    }
+  }
+  return earliest;
+}
+
 bool _showFilledHeart(StationPlaylistEntry entry) =>
     entry.isFavorited ||
     entry.favoriteStatus == TakeFavoriteStatus.saved ||
@@ -995,12 +1069,17 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
         : entry.isPlaying
         ? s.radioNowPlayingBadge
         : s.radioPlaylistPausedBadge;
+    final createdAtLabel = formatRadioCreatedAt(
+      playlistEntryCreatedAtMs(entry, _effectiveRecentTracks),
+    );
     final metaParts = <String>[
       if (entry.durationMs > 0 ||
           entry.source != StationPlaylistEntrySource.live)
         entry.formattedDuration,
       if (entry.bpm != null && entry.bpm! > 0) '${entry.bpm} BPM',
-      if (entry.source == StationPlaylistEntrySource.live)
+      if (createdAtLabel.isNotEmpty)
+        createdAtLabel
+      else if (entry.source == StationPlaylistEntrySource.live)
         s.radioPlaylistLiveTag,
     ];
     final subtitle = metaParts.join(' · ');
@@ -1107,8 +1186,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
                                 const SizedBox(height: 2),
                                 Text(
                                   subtitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  key: Key('radio_playlist_meta_${entry.key}'),
                                   style: TextStyle(
                                     color: pal.iconMuted,
                                     fontSize: 12,
@@ -1413,11 +1491,63 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
         : ((stationLabel != null && stationLabel.isNotEmpty)
               ? stationLabel
               : track.formattedDuration);
-    final meta = [
-      if (st != null) 'FM ${st.formattedFrequency}',
-      if (track.bpm != null && track.bpm! > 0) '${track.bpm} BPM',
-      track.formattedDuration,
-    ].join(' · ');
+    final createdAtLabel = formatRadioCreatedAt(track.createdAtMs);
+    final meta = _playlistModeEnabled
+        ? [
+            if (st != null)
+              'FM ${st.formattedFrequency}'
+            else if (track.bpm != null && track.bpm! > 0)
+              '${track.bpm} BPM',
+            track.formattedDuration,
+            if (createdAtLabel.isNotEmpty) createdAtLabel,
+          ].join(' · ')
+        : [
+            if (st != null) 'FM ${st.formattedFrequency}',
+            if (track.bpm != null && track.bpm! > 0) '${track.bpm} BPM',
+            track.formattedDuration,
+            if (createdAtLabel.isNotEmpty) createdAtLabel,
+          ].join(' · ');
+
+    final Widget recentRowTapTarget = _playlistModeEnabled
+        ? _compactTrackTapTarget(
+            pal: pal,
+            key: Key('radio_recent_play_${track.id}'),
+            leading: Icon(
+              Icons.play_arrow_rounded,
+              size: 20,
+              color: pal.iconMuted,
+            ),
+            title: title,
+            subtitle: meta,
+            subtitleKey: Key('radio_recent_meta_${track.id}'),
+            onTap: widget.onPlayCachedTrack == null
+                ? null
+                : () {
+                    HapticFeedback.selectionClick();
+                    widget.onPlayCachedTrack!(track.id);
+                  },
+          )
+        : KeyedSubtree(
+            key: Key('radio_recent_play_${track.id}'),
+            child: BraunEtchedRow(
+              palette: pal,
+              leading: Icon(
+                Icons.play_arrow_rounded,
+                size: 20,
+                color: pal.iconMuted,
+              ),
+              title: title,
+              subtitle: meta,
+              showBottomBorder: false,
+              contentPadding: const EdgeInsets.symmetric(vertical: 10),
+              onTap: widget.onPlayCachedTrack == null
+                  ? null
+                  : () {
+                      HapticFeedback.selectionClick();
+                      widget.onPlayCachedTrack!(track.id);
+                    },
+            ),
+          );
 
     return Container(
       decoration: BoxDecoration(
@@ -1425,34 +1555,17 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
       ),
       child: Row(
         children: [
-          Expanded(
-            child: KeyedSubtree(
-              key: Key('radio_recent_play_${track.id}'),
-              child: BraunEtchedRow(
-                palette: pal,
-                leading: Icon(
-                  Icons.play_arrow_rounded,
-                  size: 20,
-                  color: pal.iconMuted,
-                ),
-                title: title,
-                subtitle: meta,
-                showBottomBorder: false,
-                contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                onTap: widget.onPlayCachedTrack == null
-                    ? null
-                    : () {
-                        HapticFeedback.selectionClick();
-                        widget.onPlayCachedTrack!(track.id);
-                      },
-              ),
-            ),
-          ),
+          Expanded(child: recentRowTapTarget),
           if (origin != null)
             IconButton(
               key: Key('radio_recent_pin_${track.id}'),
               tooltip: s.radioPinLyricResingTooltip,
               padding: EdgeInsets.zero,
+              style: _playlistModeEnabled
+                  ? const ButtonStyle(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    )
+                  : null,
               onPressed: () {
                 HapticFeedback.selectionClick();
                 widget.onSelectLyric(origin);
@@ -1469,6 +1582,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               key: Key('radio_recent_promote_${track.id}'),
               tooltip: s.radioPromoteFavoriteTooltip,
               padding: EdgeInsets.zero,
+              style: _playlistModeEnabled
+                  ? const ButtonStyle(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    )
+                  : null,
               onPressed: () async {
                 final liveFavKeys = _favoriteIdentitySets(_effectiveFavorites);
                 if ((track.id.isNotEmpty && liveFavKeys.ids.contains(track.id)) ||
@@ -1491,6 +1609,106 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _compactTrackTapTarget({
+    required MorandiPalette pal,
+    required Key key,
+    required Widget leading,
+    required String title,
+    required String subtitle,
+    Key? subtitleKey,
+    String? inlineBadge,
+    bool boldTitle = false,
+    required VoidCallback? onTap,
+  }) {
+    return Semantics(
+      container: true,
+      button: onTap != null,
+      enabled: onTap != null,
+      child: FocusableActionDetector(
+        enabled: onTap != null,
+        actions: onTap == null
+            ? null
+            : <Type, Action<Intent>>{
+                ActivateIntent: CallbackAction<ActivateIntent>(
+                  onInvoke: (_) {
+                    onTap();
+                    return null;
+                  },
+                ),
+              },
+        child: GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 54),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                children: [
+                  SizedBox(width: 24, child: Center(child: leading)),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 2,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: pal.ink,
+                                fontSize: 14.5,
+                                fontWeight: boldTitle
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                height: 1.25,
+                              ),
+                            ),
+                            if (inlineBadge != null && inlineBadge.isNotEmpty)
+                              Text(
+                                inlineBadge,
+                                style: TextStyle(
+                                  color: pal.accent,
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.2,
+                                ),
+                              ),
+                          ],
+                        ),
+                        if (subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            subtitle,
+                            key: subtitleKey,
+                            style: TextStyle(
+                              color: pal.iconMuted,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w400,
+                              fontFeatures: kTabularNums,
+                              height: 1.25,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -1525,20 +1743,30 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               ? cleanStationName
               : (cleanOriginTitle.isNotEmpty ? cleanOriginTitle : null) ??
                     fav.formattedDuration);
-    final metaParts = <String>[
-      if (origin != null &&
-          (!_playlistModeEnabled || cleanOriginTitle.isNotEmpty))
-        (_playlistModeEnabled
-            ? cleanOriginTitle
-            : s.radioLyricOriginTag(origin.title))
-      else if (cleanStationName.isNotEmpty)
-        cleanStationName,
-      if (st != null)
-        'FM ${st.formattedFrequency}'
-      else if (fav.bpm != null && fav.bpm! > 0)
-        '${fav.bpm} BPM',
-      fav.formattedDuration,
-    ];
+    final createdAtLabel = formatRadioCreatedAt(
+      resolveFavoriteCreatedAtMs(fav, _effectiveRecentTracks),
+    );
+    final metaParts = _playlistModeEnabled
+        ? <String>[
+            if (st != null)
+              'FM ${st.formattedFrequency}'
+            else if (fav.bpm != null && fav.bpm! > 0)
+              '${fav.bpm} BPM',
+            fav.formattedDuration,
+            if (createdAtLabel.isNotEmpty) createdAtLabel,
+          ]
+        : <String>[
+            if (origin != null)
+              s.radioLyricOriginTag(origin.title)
+            else if (cleanStationName.isNotEmpty)
+              cleanStationName,
+            if (st != null)
+              'FM ${st.formattedFrequency}'
+            else if (fav.bpm != null && fav.bpm! > 0)
+              '${fav.bpm} BPM',
+            fav.formattedDuration,
+            if (createdAtLabel.isNotEmpty) createdAtLabel,
+          ];
     final meta = metaParts.join(' · ');
     final active = fav.id == activeFavId;
     final playing = active && favState == MusicPlaybackState.playing;
@@ -1569,48 +1797,67 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             color: active ? pal.accent : pal.ink,
           );
 
+    void handleSongTap() {
+      HapticFeedback.selectionClick();
+      if (!_isLive) {
+        setState(() {
+          if (_activeFavId == fav.id) {
+            _favState = _favState == MusicPlaybackState.playing
+                ? MusicPlaybackState.paused
+                : MusicPlaybackState.playing;
+          } else {
+            _activeFavId = fav.id;
+            _favState = MusicPlaybackState.playing;
+          }
+        });
+      }
+      widget.onPlayFavorite(fav.id);
+    }
+
+    final Widget songTapTarget = _playlistModeEnabled
+        ? _compactTrackTapTarget(
+            pal: pal,
+            key: Key('radio_fav_play_${fav.id}'),
+            leading: songLeading,
+            title: title,
+            subtitle: meta,
+            subtitleKey: Key('radio_fav_meta_${fav.id}'),
+            inlineBadge: playing ? s.radioPlayingTag : null,
+            boldTitle: playing,
+            onTap: handleSongTap,
+          )
+        : KeyedSubtree(
+            key: Key('radio_fav_play_${fav.id}'),
+            child: BraunEtchedRow(
+              palette: pal,
+              leading: songLeading,
+              title: title,
+              subtitle: meta,
+              trailingText: playing ? s.radioPlayingTag : null,
+              isActiveState: playing,
+              showBottomBorder: false,
+              contentPadding: const EdgeInsets.symmetric(vertical: 10),
+              onTap: handleSongTap,
+            ),
+          );
+
     return Container(
       decoration: BoxDecoration(
         border: Border(bottom: BorderSide(color: pal.hairline, width: 0.8)),
       ),
       child: Row(
         children: [
-          Expanded(
-            child: KeyedSubtree(
-              key: Key('radio_fav_play_${fav.id}'),
-              child: BraunEtchedRow(
-                palette: pal,
-                leading: songLeading,
-                title: title,
-                subtitle: meta,
-                trailingText: playing ? s.radioPlayingTag : null,
-                isActiveState: playing,
-                showBottomBorder: false,
-                contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                onTap: () {
-                  HapticFeedback.selectionClick();
-                  if (!_isLive) {
-                    setState(() {
-                      if (_activeFavId == fav.id) {
-                        _favState = _favState == MusicPlaybackState.playing
-                            ? MusicPlaybackState.paused
-                            : MusicPlaybackState.playing;
-                      } else {
-                        _activeFavId = fav.id;
-                        _favState = MusicPlaybackState.playing;
-                      }
-                    });
-                  }
-                  widget.onPlayFavorite(fav.id);
-                },
-              ),
-            ),
-          ),
+          Expanded(child: songTapTarget),
           if (origin != null)
             IconButton(
               key: Key('radio_fav_pin_${fav.id}'),
               tooltip: s.radioPinLyricResingTooltip,
               padding: EdgeInsets.zero,
+              style: _playlistModeEnabled
+                  ? const ButtonStyle(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    )
+                  : null,
               onPressed: () {
                 HapticFeedback.selectionClick();
                 widget.onSelectLyric(origin);
@@ -1627,6 +1874,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               key: Key('radio_fav_share_${fav.id}'),
               tooltip: s.radioSharePosterTooltip,
               padding: EdgeInsets.zero,
+              style: _playlistModeEnabled
+                  ? const ButtonStyle(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    )
+                  : null,
               onPressed: () {
                 HapticFeedback.selectionClick();
                 widget.onShareFavorite!(fav);
@@ -1642,6 +1894,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             key: Key('radio_fav_delete_${fav.id}'),
             tooltip: s.radioDeleteFavoriteTooltip,
             padding: EdgeInsets.zero,
+            style: _playlistModeEnabled
+                ? const ButtonStyle(
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  )
+                : null,
             onPressed: () => _deleteFavorite(fav.id),
             constraints: const BoxConstraints.tightFor(width: 40, height: 48),
             icon: PlayerIcon(

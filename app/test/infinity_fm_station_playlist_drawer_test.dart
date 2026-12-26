@@ -10,6 +10,7 @@ import 'package:bellbird/features/infinity_fm/player/infinity_fm_coordinator.dar
 import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
 import 'package:bellbird/features/infinity_fm/studio/lyrics_notebook.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -1439,6 +1440,522 @@ void main() {
         },
       );
     }
+  });
+
+  group('Station Playlist & Favorites — Created-At Timestamp (Wave 9B)', () {
+    test('formatRadioCreatedAt formats local MM/DD HH:mm and guards invalid ms', () {
+      final dt = DateTime(2026, 3, 5, 9, 7);
+      expect(formatRadioCreatedAt(dt.millisecondsSinceEpoch), equals('03/05 09:07'));
+      final dt2 = DateTime(2026, 12, 26, 14, 32);
+      expect(formatRadioCreatedAt(dt2.millisecondsSinceEpoch), equals('12/26 14:32'));
+      expect(formatRadioCreatedAt(0), isEmpty);
+      expect(formatRadioCreatedAt(-1000), isEmpty);
+      expect(formatRadioCreatedAt(9000000000000000), isEmpty);
+    });
+
+    test('playlistEntryCreatedAtMs picks earliest persisted timestamp and 0 for live', () {
+      final tEarly = DateTime(2026, 12, 25, 22, 18).millisecondsSinceEpoch;
+      final tLater = DateTime(2026, 12, 26, 14, 32).millisecondsSinceEpoch;
+      final cached = _cached('c1', createdAtMs: tEarly);
+      final fav = MusicFavorite(
+        id: 'f1',
+        title: '深夜钢琴',
+        caption: 'piano',
+        durationMs: 106000,
+        sizeBytes: 1024000,
+        createdAtMs: tLater,
+        presetId: 'lofi_piano',
+        seed: 7,
+        bpm: 84,
+      );
+      final merged = StationPlaylistEntry(
+        key: 'k_both',
+        canonicalId: 'canon_k_both',
+        source: StationPlaylistEntrySource.favorite,
+        stationId: 'lofi_piano',
+        title: '深夜钢琴',
+        durationMs: 106000,
+        bpm: 84,
+        isVocal: false,
+        isFavorited: true,
+        cachedTrackId: cached.id,
+        favoriteId: fav.id,
+        cachedTrack: cached,
+        favorite: fav,
+      );
+      expect(playlistEntryCreatedAtMs(merged), equals(tEarly));
+      expect(playlistEntryCreatedAtMs(_sampleLive()), equals(0));
+    });
+
+    testWidgets(
+      'displays MM/DD HH:mm uniformly across station playlist, favorites, and recent cache',
+      (tester) async {
+        final t1 = DateTime(2026, 12, 26, 14, 32).millisecondsSinceEpoch;
+        final t2 = DateTime(2026, 12, 25, 22, 18).millisecondsSinceEpoch;
+        final t3 = DateTime(2026, 12, 24, 8, 5).millisecondsSinceEpoch;
+        final cached = _cached('c_hist', title: '雨后微光', createdAtMs: t1);
+        final fav = MusicFavorite(
+          id: 'f_hist',
+          title: '晨光吉他曲',
+          caption: 'guitar',
+          durationMs: 128000,
+          sizeBytes: 2048000,
+          createdAtMs: t2,
+          presetId: 'morning_folk',
+          seed: 42,
+          bpm: 102,
+          canonicalId: 'canon_f_hist',
+        );
+        final recent = _cached(
+          'c_recent',
+          presetId: 'lofi_piano',
+          title: '午夜琴键',
+          createdAtMs: t3,
+          canonicalId: 'canon_c_recent',
+        );
+
+        await tester.pumpWidget(
+          _host(
+            size: const Size(390, 844),
+            child: Builder(
+              builder: (ctx) => TextButton(
+                key: const Key('open_playlist'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  stationTitle: 'FM 88.4 · 深夜钢琴',
+                  stationPlaylist: [
+                    _sampleLive(key: 'now', title: '实时钢琴即兴', isPlaying: true),
+                    StationPlaylistEntry(
+                      key: 'hist_cached',
+                      canonicalId: 'canon_c_hist',
+                      source: StationPlaylistEntrySource.cached,
+                      stationId: 'lofi_piano',
+                      title: '雨后微光',
+                      durationMs: 106000,
+                      bpm: 84,
+                      isVocal: false,
+                      cachedTrackId: cached.id,
+                      cachedTrack: cached,
+                    ),
+                    StationPlaylistEntry(
+                      key: 'hist_fav',
+                      canonicalId: 'canon_f_hist',
+                      source: StationPlaylistEntrySource.favorite,
+                      stationId: 'lofi_piano',
+                      title: '晨光吉他曲',
+                      durationMs: 128000,
+                      bpm: 102,
+                      isVocal: false,
+                      isFavorited: true,
+                      favoriteStatus: TakeFavoriteStatus.saved,
+                      favoriteId: fav.id,
+                      favorite: fav,
+                    ),
+                  ],
+                  favorites: [fav],
+                  recentTracks: [recent],
+                  lyrics: const [],
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onShareFavorite: (_) {},
+                  onImportPoster: () {},
+                  onPlayCachedTrack: (_) {},
+                  onPromoteCachedToFavorite: (_) async => true,
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                  onPlayOrTogglePlaylistEntry: (_) async => true,
+                  onTogglePlaylistEntryFavorite: (_) async => true,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_playlist')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('radio_playlist_row_now')),
+            matching: find.textContaining('刚刚'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const Key('radio_playlist_meta_hist_cached')),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<Text>(
+                find.byKey(const Key('radio_playlist_meta_hist_cached')),
+              )
+              .data,
+          equals('01:46 · 84 BPM · 12/26 14:32'),
+        );
+        expect(
+          tester
+              .widget<Text>(
+                find.byKey(const Key('radio_playlist_meta_hist_fav')),
+              )
+              .data,
+          equals('02:08 · 102 BPM · 12/25 22:18'),
+        );
+        expect(tester.binding.hasScheduledFrame, isFalse);
+
+        // Drill into My Favorites and verify unified MM/DD HH:mm on favorites & recent cache.
+        await tester.tap(
+          find.byKey(const Key('radio_open_favorites_subview_btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('radio_fav_play_f_hist')),
+            matching: find.text('FM 95.2 · 02:08 · 12/25 22:18'),
+          ),
+          findsOneWidget,
+        );
+
+        await tester.tap(find.byKey(const Key('radio_recent_cache_toggle')));
+        await tester.pumpAndSettle();
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('radio_recent_play_c_recent')),
+            matching: find.text('FM 88.4 · 01:30 · 12/24 08:05'),
+          ),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'keeps earliest createdAtMs consistent across Station Playlist & Favorites (including multi-cache & fav.createdAtMs == 0 fallback)',
+      (tester) async {
+        final tEarliest = DateTime(2026, 12, 25, 10, 0).millisecondsSinceEpoch;
+        final tMidCache = DateTime(2026, 12, 25, 11, 0).millisecondsSinceEpoch;
+        final tLater = DateTime(2026, 12, 26, 12, 0).millisecondsSinceEpoch;
+        final tFallback = DateTime(2026, 12, 24, 8, 5).millisecondsSinceEpoch;
+
+        final cachedOldest = _cached(
+          'c_shared_old',
+          presetId: 'lofi_piano',
+          title: '雨夜钢琴',
+          createdAtMs: tEarliest,
+          canonicalId: 'canon_shared',
+        );
+        final cachedNewer = _cached(
+          'c_shared_new',
+          presetId: 'lofi_piano',
+          title: '雨夜钢琴',
+          createdAtMs: tMidCache,
+          canonicalId: 'canon_shared',
+        );
+        final favLater = MusicFavorite(
+          id: 'f_shared',
+          title: '雨夜钢琴',
+          caption: 'piano',
+          durationMs: 90000,
+          sizeBytes: 1024000,
+          createdAtMs: tLater,
+          presetId: 'lofi_piano',
+          seed: 10,
+          bpm: 84,
+          canonicalId: 'canon_shared',
+        );
+        final cachedZero = _cached(
+          'c_zero',
+          presetId: 'lofi_piano',
+          title: '旧磁带',
+          createdAtMs: tFallback,
+          canonicalId: 'canon_zero',
+        );
+        final favZero = MusicFavorite(
+          id: 'f_zero',
+          title: '旧磁带',
+          caption: 'tape',
+          durationMs: 90000,
+          sizeBytes: 1024000,
+          createdAtMs: 0,
+          presetId: 'lofi_piano',
+          seed: 11,
+          bpm: 84,
+          canonicalId: 'canon_zero',
+        );
+
+        await tester.pumpWidget(
+          _host(
+            size: const Size(390, 844),
+            child: Builder(
+              builder: (ctx) => TextButton(
+                key: const Key('open_consistency'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  stationTitle: 'FM 88.4 · 深夜钢琴',
+                  stationPlaylist: [
+                    // Simulates buildStationPlaylist keeping the actively-playing
+                    // newer cache (11:00) on the merged entry while an older
+                    // duplicate cache (10:00) still exists in recentTracks.
+                    StationPlaylistEntry(
+                      key: 'canon_shared',
+                      canonicalId: 'canon_shared',
+                      source: StationPlaylistEntrySource.favorite,
+                      stationId: 'lofi_piano',
+                      title: '雨夜钢琴',
+                      durationMs: 90000,
+                      bpm: 84,
+                      isVocal: false,
+                      isCurrent: true,
+                      isPlaying: true,
+                      isFavorited: true,
+                      favoriteStatus: TakeFavoriteStatus.saved,
+                      favoriteId: favLater.id,
+                      cachedTrackId: cachedNewer.id,
+                      favorite: favLater,
+                      cachedTrack: cachedNewer,
+                    ),
+                  ],
+                  favorites: [favLater, favZero],
+                  recentTracks: [cachedNewer, cachedOldest, cachedZero],
+                  lyrics: const [],
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                  onPlayOrTogglePlaylistEntry: (_) async => true,
+                  onTogglePlaylistEntryFavorite: (_) async => true,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_consistency')));
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('radio_playlist_meta_canon_shared')))
+              .data,
+          equals('01:30 · 84 BPM · 12/25 10:00'),
+        );
+
+        await tester.tap(
+          find.byKey(const Key('radio_open_favorites_subview_btn')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('radio_fav_meta_f_shared')))
+              .data,
+          equals('FM 88.4 · 01:30 · 12/25 10:00'),
+        );
+        expect(
+          tester
+              .widget<Text>(find.byKey(const Key('radio_fav_meta_f_zero')))
+              .data,
+          equals('FM 88.4 · 01:30 · 12/24 08:05'),
+        );
+      },
+    );
+
+    testWidgets(
+      'legacy mode retains both FM and BPM on recent cache rows with createdAtMs',
+      (tester) async {
+        final t = DateTime(2026, 12, 24, 8, 5).millisecondsSinceEpoch;
+        final recent = _cached(
+          'c_leg',
+          presetId: 'lofi_piano',
+          title: '旧磁带',
+          createdAtMs: t,
+          canonicalId: 'canon_c_leg',
+        );
+
+        await tester.pumpWidget(
+          _host(
+            size: const Size(390, 844),
+            child: Builder(
+              builder: (ctx) => TextButton(
+                key: const Key('open_legacy_recent'),
+                onPressed: () => showRadioStationLibrarySheet(
+                  context: ctx,
+                  palette: MorandiPalette.slateMist,
+                  favorites: const [],
+                  recentTracks: [recent],
+                  lyrics: const [],
+                  playingFavoriteId: null,
+                  onPlayFavorite: (_) {},
+                  onDeleteFavorite: (_) async => true,
+                  onPlayCachedTrack: (_) {},
+                  onSelectLyric: (_) {},
+                  onSwitchToInstrumental: () {},
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.byKey(const Key('open_legacy_recent')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('radio_recent_cache_toggle')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.descendant(
+            of: find.byKey(const Key('radio_recent_play_c_leg')),
+            matching: find.text('FM 88.4 · 84 BPM · 01:30 · 12/24 08:05'),
+          ),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'compact Favorites & Recent rows support ActivateIntent, deduplicate title semantics, and never clip timestamps at 320dp @ 1.35x',
+      (tester) async {
+        final tFav = DateTime(2026, 12, 25, 22, 18).millisecondsSinceEpoch;
+        final tHist = DateTime(2026, 12, 26, 14, 32).millisecondsSinceEpoch;
+        final lyric = _lyric('lyr_1', title: '末班车');
+        final favVocal = MusicFavorite(
+          id: 'f_3btn',
+          title: '末班车 #2',
+          caption: 'ballad',
+          durationMs: 106000,
+          sizeBytes: 3100000,
+          createdAtMs: tFav,
+          presetId: 'indie_vocal',
+          seed: 77,
+          bpm: 96,
+          lyricId: lyric.id,
+          isVocal: true,
+          canonicalId: 'canon_f_3btn',
+        );
+        final cached = _cached(
+          'c_320',
+          presetId: 'lofi_piano',
+          title: '午夜琴键',
+          createdAtMs: tHist,
+          canonicalId: 'canon_c_320',
+        );
+        final playedFavs = <String>[];
+        final playedCached = <String>[];
+
+        final semHandle = tester.ensureSemantics();
+        tester.view.physicalSize = const Size(320, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        try {
+          await tester.pumpWidget(
+            _host(
+              size: const Size(320, 640),
+              textScale: 1.35,
+              child: Builder(
+                builder: (ctx) => TextButton(
+                  key: const Key('open_320_ts'),
+                  onPressed: () => showRadioStationLibrarySheet(
+                    context: ctx,
+                    palette: MorandiPalette.slateMist,
+                    stationTitle: 'FM 88.4 · 深夜钢琴',
+                    stationPlaylist: [
+                      _sampleLive(key: 'now', title: '末班车', isPlaying: true),
+                      StationPlaylistEntry(
+                        key: 'hist_ts',
+                        canonicalId: cached.canonicalId,
+                        source: StationPlaylistEntrySource.cached,
+                        stationId: 'lofi_piano',
+                        title: cached.title,
+                        durationMs: cached.durationMs,
+                        bpm: cached.bpm,
+                        isVocal: false,
+                        cachedTrackId: cached.id,
+                        cachedTrack: cached,
+                      ),
+                    ],
+                    favorites: [favVocal],
+                    recentTracks: [cached],
+                    lyrics: [lyric],
+                    playingFavoriteId: null,
+                    onPlayFavorite: playedFavs.add,
+                    onDeleteFavorite: (_) async => true,
+                    onShareFavorite: (_) {},
+                    onImportPoster: () {},
+                    onPlayCachedTrack: playedCached.add,
+                    onPromoteCachedToFavorite: (_) async => true,
+                    onSelectLyric: (_) {},
+                    onSwitchToInstrumental: () {},
+                    onPlayOrTogglePlaylistEntry: (_) async => true,
+                    onTogglePlaylistEntryFavorite: (_) async => true,
+                  ),
+                  child: const Text('open'),
+                ),
+              ),
+            ),
+          );
+
+          await tester.tap(find.byKey(const Key('open_320_ts')));
+          await tester.pumpAndSettle();
+
+          expect(
+            tester.getSize(find.byKey(const Key('radio_library_sheet'))).width,
+            lessThanOrEqualTo(320.0),
+          );
+
+          final histPara = tester.renderObject<RenderParagraph>(
+            find.byKey(const Key('radio_playlist_meta_hist_ts')),
+          );
+          expect(histPara.didExceedMaxLines, isFalse);
+
+          await tester.tap(
+            find.byKey(const Key('radio_open_favorites_subview_btn')),
+          );
+          await tester.pumpAndSettle();
+
+          // 3-button vocal favorite (FM 107.4 + Pin + Share + Delete) never clips timestamp.
+          final favPara = tester.renderObject<RenderParagraph>(
+            find.byKey(const Key('radio_fav_meta_f_3btn')),
+          );
+          expect(favPara.didExceedMaxLines, isFalse);
+
+          // Keyboard ActivateIntent works on favorite row and title is not read twice.
+          final favRowFinder = find.byKey(const Key('radio_fav_play_f_3btn'));
+          final favSemantics = tester.getSemantics(favRowFinder);
+          expect(
+            RegExp('末班车 #2').allMatches(favSemantics.label).length,
+            equals(1),
+          );
+          Actions.invoke(tester.element(favRowFinder), const ActivateIntent());
+          await tester.pump();
+          expect(playedFavs, equals(['f_3btn']));
+
+          // Expand recent cache and verify timestamp is not clipped & ActivateIntent works.
+          await tester.tap(find.byKey(const Key('radio_recent_cache_toggle')));
+          await tester.pumpAndSettle();
+          final recentPara = tester.renderObject<RenderParagraph>(
+            find.byKey(const Key('radio_recent_meta_c_320')),
+          );
+          expect(recentPara.didExceedMaxLines, isFalse);
+
+          final recentRowFinder = find.byKey(const Key('radio_recent_play_c_320'));
+          Actions.invoke(
+            tester.element(recentRowFinder),
+            const ActivateIntent(),
+          );
+          await tester.pump();
+          expect(playedCached, equals(['c_320']));
+          expect(tester.takeException(), isNull);
+        } finally {
+          semHandle.dispose();
+        }
+      },
+    );
   });
 }
 

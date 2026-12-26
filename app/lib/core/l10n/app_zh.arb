@@ -576,7 +576,7 @@
   "radioStationPlaylistSection": "本台播放列表",
   "radioNowPlayingBadge": "正在播放",
   "radioPlaylistPausedBadge": "已暂停",
-  "radioPlaylistLiveTag": "实时流",
+  "radioPlaylistLiveTag": "刚刚",
   "radioPlaylistCacheNote": "未收藏曲目按最近 24 首自动滚动缓存",
   "radioPlaylistEmptyHint": "本频段还没有播放记录",
   "radioPlaylistBackTooltip": "返回播放列表",

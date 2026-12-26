@@ -1911,7 +1911,7 @@ class AppLocalizationsTh extends AppLocalizations {
   String get radioPlaylistPausedBadge => 'หยุดชั่วคราว';
 
   @override
-  String get radioPlaylistLiveTag => 'สด';
+  String get radioPlaylistLiveTag => 'เมื่อสักครู่';
 
   @override
   String get radioPlaylistCacheNote =>
