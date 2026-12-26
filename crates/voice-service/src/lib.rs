@@ -127,6 +127,30 @@ static GLOBAL_VOICES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// Lock order: `INIT_MUTEX` -> `VOICES_DIR_APPLY_MUTEX` -> (`GLOBAL_VOICES_DIR` | `DEFAULT_TTS_SLOT`).
 static VOICES_DIR_APPLY_MUTEX: Mutex<()> = Mutex::new(());
 static INIT_MUTEX: Mutex<()> = Mutex::new(());
+#[cfg(feature = "ace")]
+static ACE_FACTORY_OVERRIDE: RwLock<Option<Arc<dyn voice_runtime::ModelFactory>>> =
+    RwLock::new(None);
+
+/// Register a platform-specific [`voice_runtime::ModelFactory`] override for `ace_music`
+/// (e.g. `AppleAceModelFactory` on Apple Silicon). Unset deployments fall back to
+/// [`voice_ace::AceModelFactory`].
+#[cfg(feature = "ace")]
+pub fn register_ace_model_factory(factory: Arc<dyn voice_runtime::ModelFactory>) {
+    let mut slot = ACE_FACTORY_OVERRIDE
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = Some(factory);
+}
+
+/// Resolve the active `ace_music` model factory (registered override or default QNN factory).
+#[cfg(feature = "ace")]
+pub fn ace_model_factory() -> Arc<dyn voice_runtime::ModelFactory> {
+    ACE_FACTORY_OVERRIDE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::new(voice_ace::AceModelFactory))
+}
 
 /// Serializes tests in `voice-service` that mutate process-global runtime/service state so
 /// `cargo test -p voice-service` is 100% deterministic under default parallel execution.
@@ -630,8 +654,7 @@ fn init_with_output_and_config(
                     thermal: thermal.clone(),
                     config: config.clone(),
                 };
-                let factory: Arc<dyn voice_runtime::ModelFactory> =
-                    Arc::new(voice_ace::AceModelFactory);
+                let factory = ace_model_factory();
                 let (protected, (model, runner)) =
                     rt.load_with_factory_protected_then(&factory, &req, |loaded| {
                         let ace = loaded

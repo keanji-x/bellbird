@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Build BellbirdEngine.xcframework from crates/voice-ios (staticlib, zero dlopen).
+#
+# Host Xcode targets linking BellbirdEngine.xcframework MUST pass `-ObjC` (or
+# `-force_load`) in OTHER_LDFLAGS so `+[BellbirdAppleBackendLoader load]` in
+# `libvoice_ios.a` executes at app launch and registers `AppleAceModelFactory`.
+#
+# Usage:
+#   ./scripts/build-ios-xcframework.sh [--with-sim] [--out-dir <dir>] [--profile release|debug]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+WITH_SIM=0
+PROFILE="release"
+OUT_DIR="${REPO_ROOT}/build/ios"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --with-sim)
+            WITH_SIM=1
+            shift
+            ;;
+        --out-dir)
+            [[ $# -ge 2 ]] || { echo "error: --out-dir requires a path" >&2; exit 2; }
+            OUT_DIR="$2"
+            shift 2
+            ;;
+        --profile)
+            [[ $# -ge 2 ]] || { echo "error: --profile requires release or debug" >&2; exit 2; }
+            PROFILE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            sed -n '2,10p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+case "${PROFILE}" in
+    release) CARGO_RELEASE_FLAG="--release" ;;
+    debug)   CARGO_RELEASE_FLAG="" ;;
+    *)
+        echo "error: invalid --profile '${PROFILE}' (expected release or debug)" >&2
+        exit 2
+        ;;
+esac
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "error: build-ios-xcframework.sh must be run on macOS" >&2
+    exit 1
+fi
+
+command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found" >&2; exit 1; }
+command -v xcodebuild >/dev/null 2>&1 || { echo "error: xcodebuild not found" >&2; exit 1; }
+command -v rustup >/dev/null 2>&1 || { echo "error: rustup not found" >&2; exit 1; }
+
+REQUIRED_TARGETS=("aarch64-apple-ios")
+if [[ "${WITH_SIM}" -eq 1 ]]; then
+    REQUIRED_TARGETS+=("aarch64-apple-ios-sim")
+fi
+
+INSTALLED_TARGETS="$(rustup target list --installed)"
+for tgt in "${REQUIRED_TARGETS[@]}"; do
+    if ! grep -Fxq "${tgt}" <<<"${INSTALLED_TARGETS}"; then
+        echo "error: Rust target '${tgt}' is not installed (run: rustup target add ${tgt})" >&2
+        exit 1
+    fi
+done
+
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+
+# Exclusive staging directory so user files under $OUT_DIR (e.g. $OUT_DIR/headers) are never deleted.
+STAGE_DIR="$(mktemp -d "${OUT_DIR}/.stage-XXXXXX")"
+trap 'rm -rf "${STAGE_DIR}"' EXIT
+
+HEADERS_DIR="${STAGE_DIR}/headers"
+mkdir -p "${HEADERS_DIR}"
+cp "${REPO_ROOT}/crates/voice-contract/include/voice_engine.h" "${HEADERS_DIR}/"
+cp "${REPO_ROOT}/crates/voice-service/include/bellbird_bridge.h" "${HEADERS_DIR}/"
+cat > "${HEADERS_DIR}/module.modulemap" <<'EOF'
+module BellbirdEngine {
+    header "voice_engine.h"
+    header "bellbird_bridge.h"
+    export *
+}
+EOF
+
+TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
+if [[ "${TARGET_DIR}" != /* ]]; then
+    mkdir -p "${TARGET_DIR}"
+    TARGET_DIR="$(cd "${TARGET_DIR}" && pwd)"
+fi
+IOS_LIB="${TARGET_DIR}/aarch64-apple-ios/${PROFILE}/libvoice_ios.a"
+
+echo "==> Building voice-ios for aarch64-apple-ios (${PROFILE})..."
+(
+    cd "${REPO_ROOT}"
+    cargo build -p voice-ios --target aarch64-apple-ios --target-dir "${TARGET_DIR}" ${CARGO_RELEASE_FLAG}
+)
+
+XC_ARGS=(-library "${IOS_LIB}" -headers "${HEADERS_DIR}")
+
+if [[ "${WITH_SIM}" -eq 1 ]]; then
+    SIM_LIB="${TARGET_DIR}/aarch64-apple-ios-sim/${PROFILE}/libvoice_ios.a"
+    echo "==> Building voice-ios for aarch64-apple-ios-sim (${PROFILE})..."
+    (
+        cd "${REPO_ROOT}"
+        cargo build -p voice-ios --target aarch64-apple-ios-sim --target-dir "${TARGET_DIR}" ${CARGO_RELEASE_FLAG}
+    )
+    XC_ARGS+=(-library "${SIM_LIB}" -headers "${HEADERS_DIR}")
+fi
+
+XCFRAMEWORK_PATH="${OUT_DIR}/BellbirdEngine.xcframework"
+rm -rf "${XCFRAMEWORK_PATH}"
+
+echo "==> Creating ${XCFRAMEWORK_PATH}..."
+xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "${XCFRAMEWORK_PATH}"
+
+echo "==> Done: ${XCFRAMEWORK_PATH}"
+echo "    Reminder: host Xcode targets MUST pass -ObjC (or -force_load) in OTHER_LDFLAGS"
+echo "    so +[BellbirdAppleBackendLoader load] auto-registers AppleAceModelFactory."

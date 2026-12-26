@@ -599,6 +599,18 @@ name = "voice-align"
 version = "0.1.0"
 
 [[package]]
+name = "voice-apple-coreml"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "serde_json",
+ "voice-ace",
+ "voice-contract",
+ "voice-hal",
+ "voice-runtime",
+]
+
+[[package]]
 name = "voice-cli"
 version = "0.1.0"
 dependencies = [
@@ -635,6 +647,18 @@ dependencies = [
  "libc",
  "memmap2",
  "voice-contract",
+]
+
+[[package]]
+name = "voice-ios"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "voice-apple-coreml",
+ "voice-contract",
+ "voice-hal",
+ "voice-runtime",
+ "voice-service",
 ]
 
 [[package]]
