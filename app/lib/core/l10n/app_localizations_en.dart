@@ -1900,4 +1900,37 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get unlistedLanguageCustomAction => 'Enter text';
+
+  @override
+  String get radioMyFavoritesTitle => 'My Favorites';
+
+  @override
+  String get radioStationPlaylistSection => 'Station playlist';
+
+  @override
+  String get radioNowPlayingBadge => 'Now playing';
+
+  @override
+  String get radioPlaylistPausedBadge => 'Paused';
+
+  @override
+  String get radioPlaylistLiveTag => 'Live';
+
+  @override
+  String get radioPlaylistCacheNote =>
+      'Unsaved tracks auto-cache up to the latest 24';
+
+  @override
+  String get radioPlaylistEmptyHint => 'No tracks played on this station yet';
+
+  @override
+  String get radioPlaylistBackTooltip => 'Back to playlist';
+
+  @override
+  String get radioUnfavoriteTrackTooltip => 'Remove favorite';
+
+  @override
+  String radioPlaylistTrackCount(int count) {
+    return '$count tracks';
+  }
 }

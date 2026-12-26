@@ -571,5 +571,15 @@
   "modelLanguageCount": "{count} 种语言",
   "readingLanguageCountSummary": "当前模型支持 {count} 种语言",
   "unlistedLanguageCustomHint": "暂无 {language} 内置例句，请输入自定义文本试听",
-  "unlistedLanguageCustomAction": "输入试听文本"
+  "unlistedLanguageCustomAction": "输入试听文本",
+  "radioMyFavoritesTitle": "我的收藏",
+  "radioStationPlaylistSection": "本台播放列表",
+  "radioNowPlayingBadge": "正在播放",
+  "radioPlaylistPausedBadge": "已暂停",
+  "radioPlaylistLiveTag": "实时流",
+  "radioPlaylistCacheNote": "未收藏曲目按最近 24 首自动滚动缓存",
+  "radioPlaylistEmptyHint": "本频段还没有播放记录",
+  "radioPlaylistBackTooltip": "返回播放列表",
+  "radioUnfavoriteTrackTooltip": "取消收藏",
+  "radioPlaylistTrackCount": "{count} 首"
 }

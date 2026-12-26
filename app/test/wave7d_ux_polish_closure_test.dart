@@ -1047,6 +1047,10 @@ void main() {
         await tester.tap(find.byKey(const Key('open_lib')));
         await tester.pumpAndSettle();
 
+        // Wave 9A: openLibrarySheet(initialTab: 0) lands on Station Playlist; drill into Favorites.
+        await tester.tap(find.byKey(const Key('radio_open_favorites_subview_btn')));
+        await tester.pumpAndSettle();
+
         // Pin shown on vocal favorite, absent on instrumental favorite.
         expect(find.byKey(Key('radio_fav_pin_${favCanon.id}')), findsOneWidget);
         expect(find.byKey(Key('radio_fav_pin_${favInst.id}')), findsNothing);
@@ -1063,8 +1067,10 @@ void main() {
           findsNothing,
         );
 
-        // Lyrics tab: exact count = 2 favorites + 1 unique un-favorited take = 3 (NOT 6!).
-        await tester.tap(find.byKey(const Key('radio_tab_lyrics')));
+        // Back to Station Playlist, then open Lyrics sub-view: exact count = 2 favorites + 1 unique un-favorited take = 3 (NOT 6!).
+        await tester.tap(find.byKey(const Key('radio_library_back_btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('radio_open_lyrics_subview_btn')));
         await tester.pumpAndSettle();
         final countBtn = find.byKey(Key('radio_lyric_count_${draft.id}'));
         expect(countBtn, findsOneWidget);

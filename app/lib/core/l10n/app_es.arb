@@ -571,5 +571,15 @@
   "modelLanguageCount": "{count} idiomas",
   "readingLanguageCountSummary": "El modelo actual admite {count} idiomas",
   "unlistedLanguageCustomHint": "Aún no hay ejemplo integrado para {language}. Escribe un texto personalizado para probar.",
-  "unlistedLanguageCustomAction": "Escribir texto"
+  "unlistedLanguageCustomAction": "Escribir texto",
+  "radioMyFavoritesTitle": "Mis favoritos",
+  "radioStationPlaylistSection": "Lista de la emisora",
+  "radioNowPlayingBadge": "Reproduciendo",
+  "radioPlaylistPausedBadge": "En pausa",
+  "radioPlaylistLiveTag": "En vivo",
+  "radioPlaylistCacheNote": "Las pistas sin guardar se guardan hasta las últimas 24",
+  "radioPlaylistEmptyHint": "Aún no hay pistas en esta emisora",
+  "radioPlaylistBackTooltip": "Volver a la lista",
+  "radioUnfavoriteTrackTooltip": "Quitar de favoritos",
+  "radioPlaylistTrackCount": "{count} pistas"
 }

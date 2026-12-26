@@ -869,5 +869,22 @@
       }
     }
   },
-  "unlistedLanguageCustomAction": "Enter text"
+  "unlistedLanguageCustomAction": "Enter text",
+  "radioMyFavoritesTitle": "My Favorites",
+  "radioStationPlaylistSection": "Station playlist",
+  "radioNowPlayingBadge": "Now playing",
+  "radioPlaylistPausedBadge": "Paused",
+  "radioPlaylistLiveTag": "Live",
+  "radioPlaylistCacheNote": "Unsaved tracks auto-cache up to the latest 24",
+  "radioPlaylistEmptyHint": "No tracks played on this station yet",
+  "radioPlaylistBackTooltip": "Back to playlist",
+  "radioUnfavoriteTrackTooltip": "Remove favorite",
+  "radioPlaylistTrackCount": "{count} tracks",
+  "@radioPlaylistTrackCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  }
 }

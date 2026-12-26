@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -7,11 +9,72 @@ import '../../../core/design/player_symbol.dart';
 import '../../../core/design/sheet_container.dart';
 import '../../../core/l10n/app_strings.dart';
 import '../player/music_radio_models.dart';
+import '../player/music_station_playlist.dart';
+import '../player/music_take_registry.dart' show TakeFavoriteStatus;
 import '../studio/braun_tactile_controls.dart';
 import '../studio/fm_station_store.dart';
 import '../studio/lyrics_notebook.dart';
 
-/// Unified Archive drawer (`21/22 收藏双页`) split into **Songs** | **Lyrics**.
+export '../player/music_station_playlist.dart'
+    show StationPlaylistEntry, StationPlaylistEntrySource;
+
+final RegExp _playlistGuillemetPairRe = RegExp(r'《([^《》]*)》');
+
+/// Strips filesystem path leaks and `《...》` book-title marks (including
+/// partial patterns such as `《末班车》 #2`).
+String cleanPlaylistDisplayTitle(String raw) {
+  var cleaned = sanitizeFavoriteTitle(raw);
+  while (_playlistGuillemetPairRe.hasMatch(cleaned)) {
+    cleaned = cleaned.replaceAllMapped(
+      _playlistGuillemetPairRe,
+      (m) => m.group(1)!,
+    );
+  }
+  return cleaned.replaceAll('《', '').replaceAll('》', '').trim();
+}
+
+bool _showFilledHeart(StationPlaylistEntry entry) =>
+    entry.isFavorited ||
+    entry.favoriteStatus == TakeFavoriteStatus.saved ||
+    entry.favoriteStatus == TakeFavoriteStatus.pendingEof ||
+    entry.favoriteStatus == TakeFavoriteStatus.saving;
+
+StationPlaylistEntry _copyEntryWithFavorite(
+  StationPlaylistEntry entry, {
+  required bool isFavorited,
+  required TakeFavoriteStatus favoriteStatus,
+  bool clearFavorite = false,
+}) => StationPlaylistEntry(
+  key: entry.key,
+  canonicalId: entry.canonicalId,
+  source: entry.source,
+  stationId: entry.stationId,
+  title: entry.title,
+  durationMs: entry.durationMs,
+  bpm: entry.bpm,
+  lyricId: entry.lyricId,
+  isVocal: entry.isVocal,
+  isCurrent: entry.isCurrent,
+  isPlaying: entry.isPlaying,
+  isGenerating: entry.isGenerating,
+  isFavorited: isFavorited,
+  favoriteStatus: favoriteStatus,
+  lastPlayedAtMs: entry.lastPlayedAtMs,
+  cachedTrackId: entry.cachedTrackId,
+  favoriteId: clearFavorite ? null : entry.favoriteId,
+  liveSegmentId: entry.liveSegmentId,
+  favorite: clearFavorite ? null : entry.favorite,
+  cachedTrack: entry.cachedTrack,
+);
+
+/// In-sheet navigation views inside the refactored station playlist drawer.
+enum RadioLibrarySheetView { stationPlaylist, favorites, lyrics }
+
+/// Unified station playlist & archive drawer supporting 3 in-place views
+/// (`stationPlaylist` / `favorites` / `lyrics`) with zero stacked modals.
+///
+/// Legacy callers that omit [stationPlaylist] and [liveStationPlaylist] keep
+/// the classic two-tab `Songs | Lyrics` presentation.
 Future<void> showRadioStationLibrarySheet({
   required BuildContext context,
   required MorandiPalette palette,
@@ -42,6 +105,15 @@ Future<void> showRadioStationLibrarySheet({
   ValueChanged<LyricDraft>? onEditDraft,
   int initialTab = 0,
   String? initialLyricFilterId,
+  RadioLibrarySheetView? initialView,
+  String? stationTitle,
+  String? Function()? liveStationTitle,
+  List<StationPlaylistEntry>? stationPlaylist,
+  List<StationPlaylistEntry> Function()? liveStationPlaylist,
+  Future<bool> Function(StationPlaylistEntry entry)?
+  onPlayOrTogglePlaylistEntry,
+  Future<bool> Function(StationPlaylistEntry entry)?
+  onTogglePlaylistEntryFavorite,
   AppLanguageController? languageController,
 }) {
   return showModalBottomSheet<void>(
@@ -68,6 +140,13 @@ Future<void> showRadioStationLibrarySheet({
         livePlaybackState: livePlaybackState,
         initialTab: initialTab,
         initialLyricFilterId: initialLyricFilterId,
+        initialView: initialView,
+        stationTitle: stationTitle,
+        liveStationTitle: liveStationTitle,
+        stationPlaylist: stationPlaylist,
+        liveStationPlaylist: liveStationPlaylist,
+        onPlayOrTogglePlaylistEntry: onPlayOrTogglePlaylistEntry,
+        onTogglePlaylistEntryFavorite: onTogglePlaylistEntryFavorite,
         onPlayFavorite: onPlayFavorite,
         onDeleteFavorite: onDeleteFavorite,
         onShareFavorite: onShareFavorite,
@@ -122,6 +201,13 @@ class _RadioArchiveSheetContent extends StatefulWidget {
     this.livePlaybackState,
     required this.initialTab,
     required this.initialLyricFilterId,
+    this.initialView,
+    this.stationTitle,
+    this.liveStationTitle,
+    this.stationPlaylist,
+    this.liveStationPlaylist,
+    this.onPlayOrTogglePlaylistEntry,
+    this.onTogglePlaylistEntryFavorite,
     required this.onPlayFavorite,
     required this.onDeleteFavorite,
     this.onShareFavorite,
@@ -152,6 +238,15 @@ class _RadioArchiveSheetContent extends StatefulWidget {
   final MusicPlaybackState Function()? livePlaybackState;
   final int initialTab;
   final String? initialLyricFilterId;
+  final RadioLibrarySheetView? initialView;
+  final String? stationTitle;
+  final String? Function()? liveStationTitle;
+  final List<StationPlaylistEntry>? stationPlaylist;
+  final List<StationPlaylistEntry> Function()? liveStationPlaylist;
+  final Future<bool> Function(StationPlaylistEntry entry)?
+  onPlayOrTogglePlaylistEntry;
+  final Future<bool> Function(StationPlaylistEntry entry)?
+  onTogglePlaylistEntryFavorite;
   final ValueChanged<String> onPlayFavorite;
   final Future<bool> Function(String id) onDeleteFavorite;
   final ValueChanged<MusicFavorite>? onShareFavorite;
@@ -170,12 +265,18 @@ class _RadioArchiveSheetContent extends StatefulWidget {
 }
 
 class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
+  late bool _playlistModeEnabled;
+  late RadioLibrarySheetView _view;
   late int _tabIndex;
+  late List<StationPlaylistEntry> _stationPlaylist;
   late List<MusicFavorite> _favorites;
   late List<LyricDraft> _lyrics;
   late String? _activeFavId;
   late MusicPlaybackState _favState;
   late String? _lyricFilterId;
+  final Set<String> _togglingFavoriteKeys = <String>{};
+  int _viewEpoch = 0;
+  int _playRequestSeq = 0;
   bool _recentExpanded = false;
   String? _actionError;
 
@@ -185,6 +286,25 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
   void initState() {
     super.initState();
     _tabIndex = widget.initialTab.clamp(0, 1);
+    _playlistModeEnabled =
+        widget.stationPlaylist != null ||
+        widget.liveStationPlaylist != null ||
+        widget.initialView == RadioLibrarySheetView.stationPlaylist;
+    if (widget.initialView != null) {
+      _view = widget.initialView!;
+    } else if (widget.initialLyricFilterId != null) {
+      _view = RadioLibrarySheetView.favorites;
+    } else if (widget.initialTab == 1) {
+      _view = RadioLibrarySheetView.lyrics;
+    } else if (widget.stationPlaylist != null ||
+        widget.liveStationPlaylist != null) {
+      _view = RadioLibrarySheetView.stationPlaylist;
+    } else {
+      _view = RadioLibrarySheetView.favorites;
+    }
+    _stationPlaylist = List<StationPlaylistEntry>.of(
+      widget.stationPlaylist ?? const [],
+    );
     _favorites = List<MusicFavorite>.of(widget.favorites);
     _lyrics = List<LyricDraft>.of(widget.lyrics);
     _activeFavId = widget.playingFavoriteId;
@@ -192,8 +312,116 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     _lyricFilterId = widget.initialLyricFilterId;
   }
 
+  List<StationPlaylistEntry> get _effectivePlaylist =>
+      widget.liveStationPlaylist != null
+      ? widget.liveStationPlaylist!()
+      : _stationPlaylist;
+
+  String get _effectiveStationTitle {
+    final live = widget.liveStationTitle?.call()?.trim();
+    if (live != null && live.isNotEmpty) return live;
+    return (widget.stationTitle ?? '').trim();
+  }
+
+  void _openSubView(RadioLibrarySheetView target) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _viewEpoch++;
+      _actionError = null;
+      _view = target;
+      if (target == RadioLibrarySheetView.favorites) {
+        _tabIndex = 0;
+      } else if (target == RadioLibrarySheetView.lyrics) {
+        _tabIndex = 1;
+      }
+    });
+  }
+
+  void _goBackToPlaylist() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _viewEpoch++;
+      _actionError = null;
+      _lyricFilterId = null;
+      _view = RadioLibrarySheetView.stationPlaylist;
+    });
+  }
+
+  Future<void> _handlePlaylistRowTap(StationPlaylistEntry entry) async {
+    final cb = widget.onPlayOrTogglePlaylistEntry;
+    if (entry.isGenerating || cb == null) return;
+    HapticFeedback.selectionClick();
+    final originView = _view;
+    final originEpoch = _viewEpoch;
+    final reqSeq = ++_playRequestSeq;
+    if (_actionError != null) {
+      setState(() => _actionError = null);
+    }
+    var ok = false;
+    try {
+      ok = await cb(entry);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok &&
+        mounted &&
+        reqSeq == _playRequestSeq &&
+        _view == originView &&
+        _viewEpoch == originEpoch) {
+      setState(
+        () => _actionError = AppStrings.of(context).radioFavoritePlayFailed,
+      );
+    }
+  }
+
+  Future<void> _togglePlaylistFavorite(StationPlaylistEntry entry) async {
+    final cb = widget.onTogglePlaylistEntryFavorite;
+    if (cb == null ||
+        _togglingFavoriteKeys.contains(entry.key) ||
+        entry.favoriteStatus == TakeFavoriteStatus.pendingEof ||
+        entry.favoriteStatus == TakeFavoriteStatus.saving) {
+      return;
+    }
+    HapticFeedback.selectionClick();
+    final originView = _view;
+    final originEpoch = _viewEpoch;
+    setState(() {
+      _togglingFavoriteKeys.add(entry.key);
+      _actionError = null;
+    });
+    var ok = false;
+    try {
+      ok = await cb(entry);
+    } catch (_) {
+      ok = false;
+    } finally {
+      if (mounted) {
+        setState(() {
+          _togglingFavoriteKeys.remove(entry.key);
+          if (ok && widget.liveStationPlaylist == null) {
+            final nextFav = !_showFilledHeart(entry);
+            final idx = _stationPlaylist.indexWhere((e) => e.key == entry.key);
+            if (idx >= 0) {
+              _stationPlaylist[idx] = _copyEntryWithFavorite(
+                _stationPlaylist[idx],
+                isFavorited: nextFav,
+                favoriteStatus: nextFav
+                    ? TakeFavoriteStatus.saved
+                    : TakeFavoriteStatus.notFavorited,
+                clearFavorite: !nextFav,
+              );
+            }
+          }
+          if (!ok && _view == originView && _viewEpoch == originEpoch) {
+            _actionError = AppStrings.of(context).radioStudioSaveFailed;
+          }
+        });
+      }
+    }
+  }
+
   List<MusicFavorite> get _effectiveFavorites =>
-      _isLive ? (widget.liveFavorites?.call() ?? widget.favorites) : _favorites;
+      widget.liveFavorites != null ? widget.liveFavorites!() : _favorites;
 
   List<MusicCachedTrack> get _effectiveRecentTracks => _isLive
       ? (widget.liveRecentTracks?.call() ?? widget.recentTracks)
@@ -257,7 +485,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     if (!mounted) return;
     setState(() {
       _actionError = null;
-      if (!_isLive) {
+      final removedFav = _effectiveFavorites
+          .where((f) => f.id == id)
+          .firstOrNull;
+      final removedCanon = removedFav?.canonicalId ?? '';
+      if (widget.liveFavorites == null) {
         _favorites = _favorites
             .where((f) => f.id != id)
             .toList(growable: false);
@@ -265,6 +497,30 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
           _activeFavId = null;
           _favState = MusicPlaybackState.idle;
         }
+      }
+      if (widget.liveStationPlaylist == null) {
+        final next = <StationPlaylistEntry>[];
+        for (final item in _stationPlaylist) {
+          final matches =
+              item.favoriteId == id ||
+              (removedCanon.isNotEmpty && item.canonicalId == removedCanon);
+          if (!matches) {
+            next.add(item);
+          } else if (item.source == StationPlaylistEntrySource.favorite &&
+              !item.isCurrent) {
+            continue;
+          } else {
+            next.add(
+              _copyEntryWithFavorite(
+                item,
+                isFavorited: false,
+                favoriteStatus: TakeFavoriteStatus.notFavorited,
+                clearFavorite: true,
+              ),
+            );
+          }
+        }
+        _stationPlaylist = next;
       }
     });
   }
@@ -312,17 +568,47 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final favState = _effectiveFavState;
     final danger = pal.danger;
 
-    final isSongs = _tabIndex == 0;
-    final hasLyricCreate = !isSongs && widget.onCreateLyric != null;
+    final isPlaylist =
+        _playlistModeEnabled && _view == RadioLibrarySheetView.stationPlaylist;
+    final isFavoritesSubView =
+        _playlistModeEnabled && _view == RadioLibrarySheetView.favorites;
+    final isLyricsSubView =
+        _playlistModeEnabled && _view == RadioLibrarySheetView.lyrics;
+    final canGoBackToPlaylist = _playlistModeEnabled && !isPlaylist;
+
+    final isSongs = _playlistModeEnabled ? isFavoritesSubView : _tabIndex == 0;
+    final hasLyricCreate =
+        (_playlistModeEnabled ? isLyricsSubView : !isSongs) &&
+        widget.onCreateLyric != null;
     final hasSongImport = isSongs && widget.onImportPoster != null;
 
-    final String? primaryLabel = isSongs
+    final String headerTitle = _playlistModeEnabled
+        ? (isPlaylist
+              ? (_effectiveStationTitle.isNotEmpty
+                    ? cleanPlaylistDisplayTitle(_effectiveStationTitle)
+                    : s.radioLibraryArchiveTitle)
+              : isFavoritesSubView
+              ? s.radioMyFavoritesTitle
+              : s.radioTabLyrics)
+        : s.radioLibraryArchiveTitle;
+
+    final String? primaryLabel = isPlaylist
+        ? null
+        : isSongs
         ? (hasSongImport ? s.radioImportPosterTooltip : null)
-        : (hasLyricCreate ? '+ ${s.radioWriteLyricsEntry}' : null);
-    final Key? primaryKey = isSongs
+        : (hasLyricCreate
+              ? (_playlistModeEnabled
+                    ? s.radioWriteSongTitle
+                    : '+ ${s.radioWriteLyricsEntry}')
+              : null);
+    final Key? primaryKey = isPlaylist
+        ? null
+        : isSongs
         ? (hasSongImport ? const Key('radio_library_import_poster_btn') : null)
         : (hasLyricCreate ? const Key('radio_lyrics_add_btn') : null);
-    final VoidCallback? primaryAction = isSongs
+    final VoidCallback? primaryAction = isPlaylist
+        ? null
+        : isSongs
         ? (hasSongImport
               ? () {
                   HapticFeedback.selectionClick();
@@ -331,72 +617,559 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               : null)
         : widget.onCreateLyric;
 
-    return BraunSheetScaffold(
-      key: const Key('radio_library_sheet'),
-      palette: pal,
-      title: s.radioLibraryArchiveTitle,
-      primaryButtonLabel: primaryLabel,
-      primaryButtonKey: primaryKey,
-      onPrimaryPressed: primaryAction,
-      secondaryLinkLabel: hasLyricCreate
-          ? '${s.radioBackToInstrumental} ›'
-          : null,
-      secondaryLinkKey: hasLyricCreate
-          ? const Key('radio_switch_instrumental_btn')
-          : null,
-      onSecondaryLink: hasLyricCreate
-          ? () {
-              HapticFeedback.selectionClick();
-              widget.onSwitchToInstrumental();
-            }
-          : null,
-      child: Material(
-        type: MaterialType.transparency,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                _tab(
-                  pal: pal,
-                  key: const Key('radio_tab_favorites'),
-                  label: '${s.radioTabSongs} (${favorites.length})',
-                  selected: isSongs,
-                  onTap: () => setState(() => _tabIndex = 0),
+    final Widget? leading = canGoBackToPlaylist
+        ? Semantics(
+            button: true,
+            label: s.radioPlaylistBackTooltip,
+            child: SizedBox(
+              width: 44,
+              height: 44,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  key: const Key('radio_library_back_btn'),
+                  borderRadius: BorderRadius.circular(22),
+                  splashColor: pal.ink.withValues(alpha: 0.08),
+                  highlightColor: pal.ink.withValues(alpha: 0.05),
+                  onTap: _goBackToPlaylist,
+                  child: Center(
+                    child: PlayerIcon(
+                      PlayerSymbol.back,
+                      size: 20,
+                      color: pal.ink,
+                    ),
+                  ),
                 ),
-                _tab(
-                  pal: pal,
-                  key: const Key('radio_tab_lyrics'),
-                  label: '${s.radioTabLyrics} (${lyrics.length})',
-                  selected: !isSongs,
-                  onTap: () => setState(() => _tabIndex = 1),
-                ),
-              ],
+              ),
             ),
-            const SizedBox(height: 10),
-            if (_actionError != null) ...[
-              Text(
-                _actionError!,
-                key: const Key('radio_library_action_error'),
-                style: TextStyle(color: danger, fontSize: 12),
-              ),
-              const SizedBox(height: 8),
+          )
+        : null;
+
+    final Widget bodyContent = isPlaylist
+        ? _buildStationPlaylist(
+            s,
+            pal,
+            _effectivePlaylist,
+            favorites,
+            lyrics,
+            _effectiveStationTitle,
+          )
+        : isSongs
+        ? KeyedSubtree(
+            key: _playlistModeEnabled
+                ? const Key('radio_favorites_subview')
+                : null,
+            child: _buildSongs(
+              s,
+              pal,
+              favorites,
+              lyrics,
+              stations,
+              activeFavId,
+              favState,
+            ),
+          )
+        : KeyedSubtree(
+            key: _playlistModeEnabled
+                ? const Key('radio_lyrics_subview')
+                : null,
+            child: _buildLyrics(
+              s,
+              pal,
+              favorites,
+              _effectiveRecentTracks,
+              lyrics,
+              showInlineSwitch: !hasLyricCreate,
+            ),
+          );
+
+    final hasFailedLiveFavorite =
+        isPlaylist &&
+        _effectivePlaylist.any(
+          (e) => e.favoriteStatus == TakeFavoriteStatus.failed,
+        );
+    final displayedError =
+        _actionError ??
+        (hasFailedLiveFavorite ? s.radioStudioSaveFailed : null);
+
+    return PopScope(
+      canPop: !canGoBackToPlaylist,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && canGoBackToPlaylist) {
+          _goBackToPlaylist();
+        }
+      },
+      child: BraunSheetScaffold(
+        key: const Key('radio_library_sheet'),
+        palette: pal,
+        title: headerTitle,
+        leading: leading,
+        onClose: _playlistModeEnabled ? () => Navigator.of(context).pop() : null,
+        showDividers: !isPlaylist,
+        primaryButtonLabel: primaryLabel,
+        primaryButtonKey: primaryKey,
+        onPrimaryPressed: primaryAction,
+        secondaryLinkLabel: hasLyricCreate
+            ? '${s.radioBackToInstrumental} ›'
+            : null,
+        secondaryLinkKey: hasLyricCreate
+            ? const Key('radio_switch_instrumental_btn')
+            : null,
+        onSecondaryLink: hasLyricCreate
+            ? () {
+                HapticFeedback.selectionClick();
+                widget.onSwitchToInstrumental();
+              }
+            : null,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!_playlistModeEnabled) ...[
+                Row(
+                  children: [
+                    _tab(
+                      pal: pal,
+                      key: const Key('radio_tab_favorites'),
+                      label: '${s.radioTabSongs} (${favorites.length})',
+                      selected: isSongs,
+                      onTap: () => setState(() {
+                        _viewEpoch++;
+                        _actionError = null;
+                        _tabIndex = 0;
+                        _view = RadioLibrarySheetView.favorites;
+                      }),
+                    ),
+                    _tab(
+                      pal: pal,
+                      key: const Key('radio_tab_lyrics'),
+                      label: '${s.radioTabLyrics} (${lyrics.length})',
+                      selected: !isSongs,
+                      onTap: () => setState(() {
+                        _viewEpoch++;
+                        _actionError = null;
+                        _tabIndex = 1;
+                        _view = RadioLibrarySheetView.lyrics;
+                      }),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (displayedError != null) ...[
+                Text(
+                  displayedError,
+                  key: const Key('radio_library_action_error'),
+                  style: TextStyle(color: danger, fontSize: 12),
+                ),
+                const SizedBox(height: 8),
+              ],
+              bodyContent,
             ],
-            if (isSongs)
-              _buildSongs(s, pal, favorites, lyrics, stations, activeFavId, favState)
-            else
-              _buildLyrics(
-                s,
-                pal,
-                favorites,
-                _effectiveRecentTracks,
-                lyrics,
-                showInlineSwitch: !hasLyricCreate,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStationPlaylist(
+    AppStrings s,
+    MorandiPalette pal,
+    List<StationPlaylistEntry> entries,
+    List<MusicFavorite> favorites,
+    List<LyricDraft> lyrics,
+    String stationTitleFallback,
+  ) {
+    final quickGlassFill = pal.isLight
+        ? Colors.white.withValues(alpha: 0.58)
+        : Colors.white.withValues(alpha: 0.06);
+    final activeRowFill = pal.isLight
+        ? Colors.white.withValues(alpha: 0.70)
+        : Colors.white.withValues(alpha: 0.075);
+
+    return Column(
+      key: const Key('radio_station_playlist_view'),
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: _quickEntryCard(
+                key: const Key('radio_open_favorites_subview_btn'),
+                iconKey: const Key('radio_quick_favorites_icon'),
+                pal: pal,
+                fill: quickGlassFill,
+                symbol: PlayerSymbol.heart,
+                label: s.radioMyFavoritesTitle,
+                count: favorites.length,
+                onTap: () => _openSubView(RadioLibrarySheetView.favorites),
               ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _quickEntryCard(
+                key: const Key('radio_open_lyrics_subview_btn'),
+                pal: pal,
+                fill: quickGlassFill,
+                symbol: PlayerSymbol.music,
+                label: s.radioTabLyrics,
+                count: lyrics.length,
+                onTap: () => _openSubView(RadioLibrarySheetView.lyrics),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(
+                child: Text(
+                  s.radioStationPlaylistSection,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: pal.iconMuted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.3,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Text(
+                s.radioPlaylistTrackCount(entries.length),
+                style: TextStyle(
+                  color: pal.iconMuted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: kTabularNums,
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (entries.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 12),
+            child: Text(
+              s.radioPlaylistEmptyHint,
+              textAlign: TextAlign.center,
+              style: TextStyle(color: pal.iconMuted, fontSize: 13.5),
+            ),
+          )
+        else
+          for (var i = 0; i < entries.length; i++) ...[
+            _playlistRow(
+              s: s,
+              pal: pal,
+              entry: entries[i],
+              activeRowFill: activeRowFill,
+              stationTitleFallback: stationTitleFallback,
+              showBottomDivider:
+                  !entries[i].isCurrent &&
+                  i < entries.length - 1 &&
+                  !entries[i + 1].isCurrent,
+            ),
+            if (entries[i].isCurrent && i < entries.length - 1)
+              const SizedBox(height: 6),
+          ],
+        const SizedBox(height: 14),
+        Text(
+          s.radioPlaylistCacheNote,
+          textAlign: TextAlign.center,
+          style: TextStyle(
+            color: pal.iconMuted,
+            fontSize: 11.5,
+            height: 1.35,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _quickEntryCard({
+    required Key key,
+    Key? iconKey,
+    required MorandiPalette pal,
+    required Color fill,
+    required PlayerSymbol symbol,
+    required String label,
+    required int count,
+    required VoidCallback onTap,
+  }) {
+    return Semantics(
+      button: true,
+      label: '$label, $count',
+      child: GestureDetector(
+        key: key,
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: fill,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: SizedBox(
+            height: 46,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 24,
+                    child: Center(
+                      child: PlayerIcon(
+                        symbol,
+                        key: iconKey,
+                        size: 16,
+                        color: pal.ink,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        softWrap: false,
+                        style: TextStyle(
+                          color: pal.ink,
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '$count',
+                    style: TextStyle(
+                      color: pal.iconMuted,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: kTabularNums,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '›',
+                    style: TextStyle(
+                      color: pal.iconMuted,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w400,
+                      height: 1.0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _playlistRow({
+    required AppStrings s,
+    required MorandiPalette pal,
+    required StationPlaylistEntry entry,
+    required Color activeRowFill,
+    required String stationTitleFallback,
+    required bool showBottomDivider,
+  }) {
+    final cleanedTitle = cleanPlaylistDisplayTitle(entry.title);
+    final title = cleanedTitle.isNotEmpty
+        ? cleanedTitle
+        : cleanPlaylistDisplayTitle(stationTitleFallback);
+    final statusBadge = entry.isGenerating
+        ? s.radioStageArrange
+        : entry.isPlaying
+        ? s.radioNowPlayingBadge
+        : s.radioPlaylistPausedBadge;
+    final metaParts = <String>[
+      if (entry.durationMs > 0 ||
+          entry.source != StationPlaylistEntrySource.live)
+        entry.formattedDuration,
+      if (entry.bpm != null && entry.bpm! > 0) '${entry.bpm} BPM',
+      if (entry.source == StationPlaylistEntrySource.live)
+        s.radioPlaylistLiveTag,
+    ];
+    final subtitle = metaParts.join(' · ');
+    final filled = _showFilledHeart(entry);
+    final isFavBusy = _togglingFavoriteKeys.contains(entry.key);
+    final heartLabel = filled
+        ? s.radioUnfavoriteTrackTooltip
+        : s.radioPromoteFavoriteTooltip;
+
+    // Strictly static 0 fps icons: zero Ticker / AnimationController / spinner.
+    final Widget leadingGlyph = entry.isCurrent
+        ? Icon(
+            entry.isGenerating
+                ? Icons.more_horiz_rounded
+                : entry.isPlaying
+                ? Icons.graphic_eq_rounded
+                : Icons.pause_rounded,
+            key: Key('radio_playlist_leading_${entry.key}'),
+            size: 18,
+            color: pal.accent,
+          )
+        : Container(
+            key: Key('radio_playlist_leading_${entry.key}'),
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: entry.isVocal
+                  ? pal.ink.withValues(alpha: 0.78)
+                  : pal.iconMuted,
+            ),
+          );
+
+    final rowInteractive =
+        !entry.isGenerating && widget.onPlayOrTogglePlaylistEntry != null;
+    final heartInteractive =
+        !isFavBusy && widget.onTogglePlaylistEntryFavorite != null;
+
+    final rowBody = DecoratedBox(
+      decoration: entry.isCurrent
+          ? BoxDecoration(
+              color: activeRowFill,
+              borderRadius: BorderRadius.circular(12),
+            )
+          : const BoxDecoration(),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                button: rowInteractive,
+                enabled: rowInteractive,
+                label: title,
+                child: GestureDetector(
+                  key: Key('radio_playlist_row_${entry.key}'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: rowInteractive
+                      ? () => unawaited(_handlePlaylistRowTap(entry))
+                      : null,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+                    child: Row(
+                      children: [
+                        SizedBox(width: 24, child: Center(child: leadingGlyph)),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 2,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Text(
+                                    title,
+                                    key: Key('radio_playlist_title_${entry.key}'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: pal.ink,
+                                      fontSize: 14.5,
+                                      fontWeight: entry.isCurrent
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      height: 1.25,
+                                    ),
+                                  ),
+                                  if (entry.isCurrent)
+                                    Text(
+                                      statusBadge,
+                                      style: TextStyle(
+                                        color: pal.accent,
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.2,
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              if (subtitle.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: pal.iconMuted,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w400,
+                                    fontFeatures: kTabularNums,
+                                    height: 1.25,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Semantics(
+                button: true,
+                enabled: heartInteractive,
+                toggled: filled,
+                label: heartLabel,
+                child: GestureDetector(
+                  key: Key('radio_playlist_heart_${entry.key}'),
+                  behavior: HitTestBehavior.opaque,
+                  onTap: heartInteractive
+                      ? () => unawaited(_togglePlaylistFavorite(entry))
+                      : null,
+                  child: SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Center(
+                      child: PlayerIcon(
+                        filled ? PlayerSymbol.heartFilled : PlayerSymbol.heart,
+                        size: 19,
+                        color: filled ? pal.accent : pal.iconMuted,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
       ),
+    );
+
+    if (!showBottomDivider) return rowBody;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        rowBody,
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Container(height: 0.8, color: pal.hairline),
+        ),
+      ],
     );
   }
 
@@ -522,7 +1295,9 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               children: [
                 Expanded(
                   child: Text(
-                    s.radioLyricOriginTag(filter.title),
+                    _playlistModeEnabled
+                        ? cleanPlaylistDisplayTitle(filter.title)
+                        : s.radioLyricOriginTag(filter.title),
                     key: const Key('radio_songs_filter_label'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -625,10 +1400,19 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
   ) {
     final st = _stationFor(track.presetId, stations);
     final origin = _lyricFor(track.lyricId, lyrics);
-    final sanitized = sanitizeFavoriteTitle(track.title);
+    final sanitized = _playlistModeEnabled
+        ? cleanPlaylistDisplayTitle(track.title)
+        : sanitizeFavoriteTitle(track.title);
+    final stationLabel = st == null
+        ? null
+        : (_playlistModeEnabled
+              ? cleanPlaylistDisplayTitle(st.displayName(s))
+              : st.displayName(s));
     final title = sanitized.isNotEmpty
         ? sanitized
-        : (st?.displayName(s) ?? track.formattedDuration);
+        : ((stationLabel != null && stationLabel.isNotEmpty)
+              ? stationLabel
+              : track.formattedDuration);
     final meta = [
       if (st != null) 'FM ${st.formattedFrequency}',
       if (track.bpm != null && track.bpm! > 0) '${track.bpm} BPM',
@@ -722,15 +1506,33 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
   ) {
     final st = _stationFor(fav.presetId, stations);
     final origin = _lyricFor(fav.lyricId, lyrics);
-    final sanitized = sanitizeFavoriteTitle(fav.title);
+    final sanitized = _playlistModeEnabled
+        ? cleanPlaylistDisplayTitle(fav.title)
+        : sanitizeFavoriteTitle(fav.title);
+    final cleanStationName = st == null
+        ? ''
+        : (_playlistModeEnabled
+              ? cleanPlaylistDisplayTitle(st.displayName(s))
+              : st.displayName(s));
+    final cleanOriginTitle = origin == null
+        ? ''
+        : (_playlistModeEnabled
+              ? cleanPlaylistDisplayTitle(origin.title)
+              : origin.title);
     final title = sanitized.isNotEmpty
         ? sanitized
-        : (st?.displayName(s) ?? origin?.title ?? fav.formattedDuration);
+        : (cleanStationName.isNotEmpty
+              ? cleanStationName
+              : (cleanOriginTitle.isNotEmpty ? cleanOriginTitle : null) ??
+                    fav.formattedDuration);
     final metaParts = <String>[
-      if (origin != null)
-        s.radioLyricOriginTag(origin.title)
-      else if (st != null)
-        st.displayName(s),
+      if (origin != null &&
+          (!_playlistModeEnabled || cleanOriginTitle.isNotEmpty))
+        (_playlistModeEnabled
+            ? cleanOriginTitle
+            : s.radioLyricOriginTag(origin.title))
+      else if (cleanStationName.isNotEmpty)
+        cleanStationName,
       if (st != null)
         'FM ${st.formattedFrequency}'
       else if (fav.bpm != null && fav.bpm! > 0)
@@ -740,6 +1542,32 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
     final meta = metaParts.join(' · ');
     final active = fav.id == activeFavId;
     final playing = active && favState == MusicPlaybackState.playing;
+    final Widget songLeading = playing
+        ? Icon(
+            Icons.pause_rounded,
+            size: _playlistModeEnabled ? 20 : 21,
+            color: pal.accent,
+          )
+        : _playlistModeEnabled
+        ? Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              color: active
+                  ? pal.accent
+                  : st == null
+                  ? pal.iconMuted
+                  : (st.palette.isLight == pal.isLight
+                        ? st.palette.accent
+                        : st.palette.surfaceTop),
+              shape: BoxShape.circle,
+            ),
+          )
+        : Icon(
+            Icons.play_arrow_rounded,
+            size: 21,
+            color: active ? pal.accent : pal.ink,
+          );
 
     return Container(
       decoration: BoxDecoration(
@@ -752,11 +1580,7 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
               key: Key('radio_fav_play_${fav.id}'),
               child: BraunEtchedRow(
                 palette: pal,
-                leading: Icon(
-                  playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                  size: 21,
-                  color: active ? pal.accent : pal.ink,
-                ),
+                leading: songLeading,
                 title: title,
                 subtitle: meta,
                 trailingText: playing ? s.radioPlayingTag : null,
@@ -961,8 +1785,11 @@ class _RadioArchiveSheetContentState extends State<_RadioArchiveSheetContent> {
             InkWell(
               key: Key('radio_lyric_count_${draft.id}'),
               onTap: () => setState(() {
+                _viewEpoch++;
+                _actionError = null;
                 _lyricFilterId = draft.id;
                 _tabIndex = 0;
+                _view = RadioLibrarySheetView.favorites;
               }),
               borderRadius: BorderRadius.circular(8),
               child: Padding(

@@ -418,6 +418,29 @@ class InfinityFmFlowCoordinator {
       liveStations: () => controller.stations,
       livePlayingFavoriteId: () => controller.playingFavoriteId,
       livePlaybackState: () => controller.state,
+      liveStationTitle: () {
+        if (!_alive) return null;
+        final s = AppStrings.of(getContext());
+        final st = controller.station;
+        return 'FM ${st.frequencyMhz.toStringAsFixed(1)} · ${st.shortDisplayName(s)}';
+      },
+      liveStationPlaylist: () => controller.stationPlaylistEntries(),
+      onPlayOrTogglePlaylistEntry: (entry) async {
+        final ok = await controller.playOrToggleStationEntry(entry);
+        if (!ok && _alive && controller.errorMessage != null) {
+          showSnack(AppStrings.of(getContext()).radioFavoritePlayFailed);
+        }
+        return ok;
+      },
+      onTogglePlaylistEntryFavorite: (entry) =>
+          controller.toggleStationEntryFavorite(
+            entry,
+            fallbackTitle: _alive
+                ? controller.station.shortDisplayName(
+                    AppStrings.of(getContext()),
+                  )
+                : null,
+          ),
       initialTab: initialTab,
       languageController: getLanguageController(),
       onPlayFavorite: (id) async {
@@ -429,7 +452,12 @@ class InfinityFmFlowCoordinator {
       onDeleteFavorite: controller.deleteFavorite,
       onShareFavorite: (fav) => unawaited(_shareFavoritePoster(fav)),
       onImportPoster: () => unawaited(_pickAndImportPoster()),
-      onPlayCachedTrack: (id) => unawaited(controller.playCachedTrack(id)),
+      onPlayCachedTrack: (id) async {
+        final ok = await controller.playOrToggleCachedTrack(id);
+        if (!ok && _alive && controller.errorMessage != null) {
+          showSnack(AppStrings.of(getContext()).radioFavoritePlayFailed);
+        }
+      },
       onPromoteCachedToFavorite: controller.promoteCachedToFavorite,
       onSelectLyric: (draft) {
         unawaited(controller.singLyricImmediately(draft.id));

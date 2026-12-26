@@ -3537,6 +3537,66 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Enter text'**
   String get unlistedLanguageCustomAction;
+
+  /// No description provided for @radioMyFavoritesTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'My Favorites'**
+  String get radioMyFavoritesTitle;
+
+  /// No description provided for @radioStationPlaylistSection.
+  ///
+  /// In en, this message translates to:
+  /// **'Station playlist'**
+  String get radioStationPlaylistSection;
+
+  /// No description provided for @radioNowPlayingBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Now playing'**
+  String get radioNowPlayingBadge;
+
+  /// No description provided for @radioPlaylistPausedBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Paused'**
+  String get radioPlaylistPausedBadge;
+
+  /// No description provided for @radioPlaylistLiveTag.
+  ///
+  /// In en, this message translates to:
+  /// **'Live'**
+  String get radioPlaylistLiveTag;
+
+  /// No description provided for @radioPlaylistCacheNote.
+  ///
+  /// In en, this message translates to:
+  /// **'Unsaved tracks auto-cache up to the latest 24'**
+  String get radioPlaylistCacheNote;
+
+  /// No description provided for @radioPlaylistEmptyHint.
+  ///
+  /// In en, this message translates to:
+  /// **'No tracks played on this station yet'**
+  String get radioPlaylistEmptyHint;
+
+  /// No description provided for @radioPlaylistBackTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to playlist'**
+  String get radioPlaylistBackTooltip;
+
+  /// No description provided for @radioUnfavoriteTrackTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove favorite'**
+  String get radioUnfavoriteTrackTooltip;
+
+  /// No description provided for @radioPlaylistTrackCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count} tracks'**
+  String radioPlaylistTrackCount(int count);
 }
 
 class _AppLocalizationsDelegate
