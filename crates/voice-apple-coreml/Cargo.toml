@@ -1,0 +1,16 @@
+[package]
+name = "voice-apple-coreml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Apple Silicon CoreML ANE AccelBackend, LatentDecoder, and ModelFactory for Bellbird ACE Music"
+
+[dependencies]
+serde_json = "1"
+voice-ace = { path = "../voice-ace" }
+voice-contract = { path = "../voice-contract" }
+voice-hal = { path = "../voice-hal" }
+voice-runtime = { path = "../voice-runtime" }
+
+[target.'cfg(target_vendor = "apple")'.build-dependencies]
+cc = "1"
