@@ -1,4 +1,4 @@
-https://github.com/user-attachments/assets/77ac439b-33ad-436b-aca7-c312dbc2bb0a
+https://github.com/user-attachments/assets/8f326193-6045-4f1c-9a50-25696c115630
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/#ios-waitlist">iOS 版预约 ↗</a> &nbsp;|&nbsp; <a href="https://qm.qq.com/q/mgUYvN2wpi">QQ 交流群：1011740043 ↗</a>
