@@ -7,9 +7,9 @@ const RELEASES = {
       "status": "available",
       "version": "v0.5.0",
       "fileName": "bellbird-v0.5.0-qcom-arm64.apk",
-      "bytes": 62830513,
+      "bytes": 62830209,
       "size": "62.8 MB",
-      "sha256": "44fbc388ef662a90422b06c6131abb12fef3bd3c9d8d22f26f4b72b9594cd17d",
+      "sha256": "623718b39b403fe463d5d5751d53cc256684c5374ff080264dd52163ccf53418",
       "downloadUrl": "https://github.com/keanji-x/bellbird/releases/download/v0.5.0/bellbird-v0.5.0-qcom-arm64.apk",
       "sha256Url": "https://github.com/keanji-x/bellbird/releases/download/v0.5.0/SHA256SUMS.txt",
       "releaseUrl": "https://github.com/keanji-x/bellbird/releases/tag/v0.5.0"

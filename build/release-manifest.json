@@ -57,8 +57,8 @@
       "tag": "v0.5.0",
       "file": "bellbird-v0.5.0-qcom-arm64.apk",
       "version_code": 50099,
-      "bytes": 62830513,
-      "sha256": "44fbc388ef662a90422b06c6131abb12fef3bd3c9d8d22f26f4b72b9594cd17d"
+      "bytes": 62830209,
+      "sha256": "623718b39b403fe463d5d5751d53cc256684c5374ff080264dd52163ccf53418"
     },
     "detect": {
       "tag": "detect-v0.2.0",
