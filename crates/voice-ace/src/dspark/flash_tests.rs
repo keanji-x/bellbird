@@ -95,6 +95,9 @@ impl AccelBackend for MockBe {
     fn backend_id(&self) -> &str { "qnn" }
     fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
     fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+    fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+        Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+    }
     fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
         let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
         Ok(Arc::new(MockSg { id: id.to_string(), health: self.health.clone(), info, state: self.state.clone() }))
@@ -135,7 +138,7 @@ fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw()
         let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x33; 16]);
         let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
         let cfg = AceConfig {
-            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, loop_depth: depth, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             flat_layout: true, model_fp: Some(fp),
@@ -147,7 +150,7 @@ fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw()
         write_dspark_audits(&tmp.0, &cfg, write_has_v8);
         let state = Arc::new(Mutex::new(TraceState::default()));
         let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
-        let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state: state.clone() }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+        let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state: state.clone() }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
         flash.activate_npu().unwrap();
         let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
         mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
@@ -192,7 +195,7 @@ fn verify_block_into_reuses_buffers_across_rounds() {
     let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x44; 16]);
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -204,7 +207,7 @@ fn verify_block_into_reuses_buffers_across_rounds() {
     write_dspark_audits(&tmp.0, &cfg, true);
     let state = Arc::new(Mutex::new(TraceState::default()));
     let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
-    let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+    let flash = Flash::from_backend(Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), state }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
     let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
     let ov = vec![None; backend.num_visits()];
@@ -271,6 +274,9 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(NanGdnSg { id: id.to_string(), health: self.health.clone(), info }))
@@ -280,7 +286,7 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
     let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x55; 16]);
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -291,7 +297,7 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
     };
     write_dspark_audits(&tmp.0, &cfg, true);
     let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
-    let flash = Flash::from_backend(Arc::new(NanGdnBe { health: Arc::new(AccelBackendHealth::new()) }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+    let flash = Flash::from_backend(Arc::new(NanGdnBe { health: Arc::new(AccelBackendHealth::new()) }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
     let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
     assert!(backend.outputs_prevalidated_finite());
@@ -529,6 +535,9 @@ impl AccelBackend for SimBe {
     fn backend_id(&self) -> &str { "qnn" }
     fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
     fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+    fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+        Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+    }
     fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
         let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
         Ok(Arc::new(SimSg { id: id.to_string(), cap: self.cap, health: self.health.clone(), info, sim: self.sim.clone() }))
@@ -561,7 +570,7 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
         let (frames, pmax, lmax, budget, fp) = (16, 16, 16, 24, [0x77; 16]);
         let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
         let cfg = AceConfig {
-            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, loop_depth: depth, dit_steps: 2, dit_cache: 0,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             flat_layout: true, model_fp: Some(fp),
@@ -577,7 +586,7 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
             Arc::new(SimBe { cap, health: Arc::new(AccelBackendHealth::new()), sim: sim.clone() }),
             &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp),
             Some((assets.model_fp(), assets.dims_tuple())),
-        ).unwrap();
+        ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
         flash.activate_npu().unwrap();
         let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
         mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
@@ -594,7 +603,7 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
             Arc::new(SimBe { cap, health: Arc::new(AccelBackendHealth::new()), sim: ref_sim }),
             &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp),
             Some((assets.model_fp(), assets.dims_tuple())),
-        ).unwrap();
+        ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
         ref_flash.activate_npu().unwrap();
         let mut ref_backend = FlashDsparkBackend::new(&ref_flash, &assets, &cfg).unwrap();
         let ref_emb = assets.embed_lm_ids(&prefix_ids).unwrap();
@@ -737,7 +746,7 @@ fn prefix_prefill_cache_rejects_different_flash_instance() {
     let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x88; 16]);
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -754,12 +763,12 @@ fn prefix_prefill_cache_rejects_different_flash_instance() {
         Arc::new(SimBe { cap, health: Arc::new(AccelBackendHealth::new()), sim: sim_a.clone() }),
         &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp),
         Some((assets.model_fp(), assets.dims_tuple())),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     let flash_b = Flash::from_backend(
         Arc::new(SimBe { cap, health: Arc::new(AccelBackendHealth::new()), sim: sim_b.clone() }),
         &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp),
         Some((assets.model_fp(), assets.dims_tuple())),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     assert_ne!(flash_a.instance_id(), flash_b.instance_id());
     flash_a.activate_npu().unwrap();
     flash_b.activate_npu().unwrap();

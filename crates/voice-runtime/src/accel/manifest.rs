@@ -36,27 +36,44 @@ pub struct BundleRequirements {
 impl BundleRequirements {
     /// Fail-closed check against HAL-reported effective SoC capabilities.
     pub fn check_device(&self, npu: &voice_hal::NpuCapability) -> Result<(), &'static str> {
-        let caps = npu.hexagon_capabilities();
-        if self.requires_fp16 {
-            let fp16 = caps
-                .map(|c| c.native_fp16)
-                .unwrap_or(voice_hal::CapabilitySupport::Unknown);
-            match fp16 {
-                voice_hal::CapabilitySupport::Supported => {}
-                voice_hal::CapabilitySupport::Unsupported => return Err("fp16_unsupported"),
-                voice_hal::CapabilitySupport::Unknown => return Err("fp16_unknown"),
+        match npu.auth_policy {
+            voice_hal::AccelAuthPolicy::Denied { reason } => Err(reason),
+            voice_hal::AccelAuthPolicy::Authoritative {
+                hexagon_arch,
+                native_fp16,
+                physical_vtcm_mb,
+                ..
+            } => {
+                if self.requires_fp16 {
+                    match native_fp16 {
+                        voice_hal::CapabilitySupport::Supported => {}
+                        voice_hal::CapabilitySupport::Unsupported => return Err("fp16_unsupported"),
+                        voice_hal::CapabilitySupport::Unknown => return Err("fp16_unknown"),
+                    }
+                }
+                if self.min_vtcm_mb > 0 {
+                    if hexagon_arch == 0 {
+                        return Err("vtcm_insufficient");
+                    }
+                    if physical_vtcm_mb == 0 {
+                        return Err("vtcm_unknown");
+                    }
+                    if physical_vtcm_mb < self.min_vtcm_mb {
+                        return Err("vtcm_insufficient");
+                    }
+                }
+                Ok(())
+            }
+            voice_hal::AccelAuthPolicy::AllowSelfProbe { .. } => {
+                if self.requires_fp16 {
+                    return Err("fp16_unknown");
+                }
+                if self.min_vtcm_mb > 0 {
+                    return Err("vtcm_unknown");
+                }
+                Ok(())
             }
         }
-        if self.min_vtcm_mb > 0 {
-            let vtcm_mb = caps.map(|c| c.physical_vtcm_mb).unwrap_or(0);
-            if vtcm_mb == 0 {
-                return Err("vtcm_unknown");
-            }
-            if vtcm_mb < self.min_vtcm_mb {
-                return Err("vtcm_insufficient");
-            }
-        }
-        Ok(())
     }
 }
 
@@ -886,5 +903,36 @@ mod tests {
             assert_eq!(parse_meta(&dir, bad), BundleManifestStatus::Invalid, "expected Invalid for {bad}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_requirements_checks_auth_policy_capabilities_generically() {
+        assert_eq!(
+            BundleRequirements::default()
+                .check_device(&voice_hal::NpuCapability::denied("apple_simulator_no_ane")),
+            Err("apple_simulator_no_ane")
+        );
+
+        let self_probe = voice_hal::NpuCapability::allow_self_probe("apple");
+        assert_eq!(BundleRequirements::default().check_device(&self_probe), Ok(()));
+        assert_eq!(
+            (BundleRequirements { requires_fp16: true, min_vtcm_mb: 0 }).check_device(&self_probe),
+            Err("fp16_unknown")
+        );
+        assert_eq!(
+            (BundleRequirements { requires_fp16: false, min_vtcm_mb: 4 }).check_device(&self_probe),
+            Err("vtcm_unknown")
+        );
+
+        let non_qcom_auth = voice_hal::NpuCapability::apple_ane();
+        assert_eq!(BundleRequirements::default().check_device(&non_qcom_auth), Ok(()));
+        assert_eq!(
+            (BundleRequirements { requires_fp16: true, min_vtcm_mb: 0 }).check_device(&non_qcom_auth),
+            Ok(())
+        );
+        assert_eq!(
+            (BundleRequirements { requires_fp16: true, min_vtcm_mb: 4 }).check_device(&non_qcom_auth),
+            Err("vtcm_insufficient")
+        );
     }
 }

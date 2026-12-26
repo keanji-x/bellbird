@@ -110,7 +110,7 @@ fn parses_flat_varlen_manifest_and_dir_discovery() {
     // verify_against_assets enforces model_fp binding on flat bundles and all 5 varlen dims.
     let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("bind.qtts"), 8, 4, 16, 16, 24, [0xAB; 16]);
     let mut bind = AceConfig {
-        target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
         dit_seq: 30, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24,
         flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None, npu_decoder: None,
@@ -620,4 +620,120 @@ fn parses_validates_ace_v6_micro_kernel_and_dspark_append_seqs() {
     ] {
         assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err for mutation");
     }
+}
+
+#[test]
+fn parses_non_qnn_accel_bundle_generically_and_preserves_qnn_strict_gates() {
+    let fp = "0123456789abcdef0123456789abcdef";
+    let base_meta = r#""ace_bundle":{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"coreml_ane"}"#;
+
+    // Valid non-QNN bundle with explicit backend_id + target_tag.
+    let cm = format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane",{base_meta}}}"#);
+    let cfg = AceConfig::from_manifest_json(&cm).expect("valid coreml bundle");
+    assert_eq!((cfg.backend_id.as_str(), cfg.target.as_str()), ("coreml", "ane"));
+    assert!(cfg.target_arch().is_err(), "non-qnn target must not parse as QNN arch");
+    assert!(cfg.validate().is_ok());
+
+    // Valid non-QNN bundle with same-backend prefixed decoder_backend or "vulkan", and matching lm_max_seq.
+    for dec in ["coreml", "coreml_ane", "coreml_gpu", "vulkan"] {
+        let json = format!(
+            r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","compile_options":{{"lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"{dec}"}}}}"#
+        );
+        assert!(AceConfig::from_manifest_json(&json).is_ok(), "decoder_backend={dec}");
+    }
+
+    // Valid third backend ("litert") works generically with zero hardcoded backend lists.
+    let litert = format!(
+        r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"litert","target_tag":"litert:npu","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"litert_gpu"}}}}"#
+    );
+    let litert_cfg = AceConfig::from_manifest_json(&litert).expect("generic third backend");
+    assert_eq!((litert_cfg.expected_backend_id(), litert_cfg.expected_target_tag().as_str()), ("litert", "litert:npu"));
+    assert!(litert_cfg.validate().is_ok());
+
+    // Valid non-QNN inferred from target_tag when backend_id is omitted.
+    let inferred = format!(r#"{{"schema_version":1,"model_fp":"{fp}","target_tag":"coreml:ane",{base_meta}}}"#);
+    let inf_cfg = AceConfig::from_manifest_json(&inferred).unwrap();
+    assert_eq!((inf_cfg.backend_id.as_str(), inf_cfg.target.as_str()), ("coreml", "ane"));
+
+    // Reject invalid combinations and preserve QNN htp_arch / target_tag gates.
+    for bad in [
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"qnn:v79",{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml",{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","compile_options":{{"htp_arch":"v79"}},{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","compile_options":{{"lm_max_seq":512}},{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn",{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v75"}},{base_meta}}}"#),
+        // Cross-backend decoder_backend and invalid backend_id / suffix checks.
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn","compile_options":{{"htp_arch":"ane"}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"vulkan"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn","target_tag":"qnn:ane","compile_options":{{"htp_arch":"ane"}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"vulkan"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79"}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"qnn_unknown"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79"}},{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"qnn"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"coreml_"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"coreml_Bad"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"litert","target_tag":"litert:npu","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"coreml_ane"}}}}"#),
+        manifest_json("ane", 328, 128, 16, 122, 27, "vulkan"),
+        manifest_json("v79", 328, 128, 16, 122, 27, "coreml_ane"),
+        // include_decoder: Some(true) MUST NOT bypass cross-backend decoder_backend check.
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"qnn","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79"}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"include_decoder":true,"decoder_backend":"coreml_ane"}}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"include_decoder":true,"decoder_backend":"qnn"}}}}"#),
+        r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"include_decoder":true,"decoder_backend":"coreml_ane"}"#.into(),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"INVALID",{base_meta}}}"#),
+        format!(r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"coreml","target_tag":"coreml:ane","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"decoder_backend":"metal"}}}}"#),
+    ] {
+        assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
+    }
+
+    // Legacy include_decoder: Some(true) with decoder_backend omitted stays compatible.
+    let legacy_inc_only = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"include_decoder":true}"#;
+    assert!(AceConfig::from_manifest_json(legacy_inc_only).is_ok());
+
+    // Runtime verify_against_backend positive/negative checks.
+    use std::sync::Arc;
+    struct FixedBe { id: &'static str, tag: &'static str, health: Arc<voice_runtime::AccelBackendHealth> }
+    impl voice_runtime::AccelBackend for FixedBe {
+        fn backend_id(&self) -> &str { self.id }
+        fn target(&self) -> voice_runtime::AccelTarget { voice_runtime::AccelTarget::from_tag(self.tag).unwrap() }
+        fn health(&self) -> &Arc<voice_runtime::AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: voice_runtime::PerfHint) -> Result<Arc<dyn voice_runtime::CompiledSubgraph>, TtsError> {
+            Err(invalid("must not open"))
+        }
+    }
+    let h = Arc::new(voice_runtime::AccelBackendHealth::new());
+    let qnn_v79_cfg = AceConfig::from_manifest_json(&manifest_json("v79", 328, 128, 16, 122, 27, "vulkan")).unwrap();
+    assert_eq!((cfg.expected_backend_id(), cfg.expected_target_tag().as_str()), ("coreml", "coreml:ane"));
+    assert_eq!((qnn_v79_cfg.expected_backend_id(), qnn_v79_cfg.expected_target_tag().as_str()), ("qnn", "qnn:v79"));
+    assert!(cfg.verify_against_backend(&FixedBe { id: "coreml", tag: "coreml:ane", health: h.clone() }).is_ok());
+    assert!(qnn_v79_cfg.verify_against_backend(&FixedBe { id: "qnn", tag: "qnn:v79", health: h.clone() }).is_ok());
+    assert!(matches!(
+        cfg.verify_against_backend(&FixedBe { id: "qnn", tag: "qnn:v79", health: h.clone() }),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        qnn_v79_cfg.verify_against_backend(&FixedBe { id: "coreml", tag: "coreml:ane", health: h.clone() }),
+        Err(TtsError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        qnn_v79_cfg.verify_against_backend(&FixedBe { id: "qnn", tag: "qnn:v73", health: h.clone() }),
+        Err(TtsError::InvalidArgument(_))
+    ));
+
+    // Non-QNN backend using a Hexagon-looking target ("litert:v79") must never be treated as QNN.
+    let litert_v79_json = format!(
+        r#"{{"schema_version":1,"model_fp":"{fp}","backend_id":"litert","target_tag":"litert:v79","ace_bundle":{{"varlen":true,"capacity":640,"frames":72,"prompt_max":128,"lyrics_max":128,"text_budget":250,"dit_seq":324,"prefill":16}}}}"#
+    );
+    let litert_v79_cfg = AceConfig::from_manifest_json(&litert_v79_json).expect("litert:v79 parses");
+    assert_eq!(litert_v79_cfg.expected_target_tag(), "litert:v79");
+    assert!(litert_v79_cfg.verify_against_backend(&FixedBe { id: "litert", tag: "litert:v79", health: h }).is_ok());
+    assert!(litert_v79_cfg.target_arch().is_err(), "litert:v79 must not expose QNN target_arch");
+    let tmp = crate::TempTestDir::new("litert_v79_qnn_reject");
+    let mut fp_bytes = [0u8; 16];
+    for i in 0..16 {
+        fp_bytes[i] = u8::from_str_radix(&fp[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("m.qtts"), 640, 72, 128, 128, 250, fp_bytes,
+    ));
+    assert!(crate::Flash::open_with_dirs_perf(&tmp.0, &tmp.0, &[], &litert_v79_cfg, &assets, voice_runtime::PerfHint::Balanced).is_err());
+    assert!(crate::pipeline::AceMusicPipeline::open_with_backend(assets, None, tmp.0.clone(), litert_v79_cfg, 0, None).is_err());
 }

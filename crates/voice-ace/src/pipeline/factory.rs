@@ -254,6 +254,7 @@ impl ModelFactory for AceModelFactory {
         let (backend, bundle_dir) =
             PluginAccelBackend::required(&req.device.npu, &req.config.accel, req.cache_dir, "qnn")?;
         let cfg = AceConfig::from_bundle_dir(&bundle_dir)?;
+        cfg.verify_against_backend(&backend)?;
         let model_id = pkg.metadata.model_id.clone();
         let assets = Arc::new(AceAssets::from_container(pkg)?);
         cfg.verify_against_assets(&assets)?;

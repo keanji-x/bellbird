@@ -44,6 +44,12 @@ pub trait LatentDecoder: Send + Sync {
     fn decode_256(&self, _latents_256x128: &[f32], _spectrum_out: &mut [f32]) -> Result<(), TtsError> {
         Err(invalid("256-frame latent decoding is not supported by this decoder"))
     }
+
+    /// Returns `true` when this decoder shares the primary accelerator with LM/DiT
+    /// (e.g. Apple ANE) and should execute synchronously between windows rather than overlapping.
+    fn prefers_sequential_decode(&self) -> bool {
+        false
+    }
 }
 
 /// Center-cropped 48 kHz stereo iSTFT matching upstream `synthesis.h` (`N=4096, hop=480`, Hann).
