@@ -255,15 +255,18 @@ impl AceMusicPipeline {
         let fallback_specs = crate::flash::bundle_fallback_specs(cfg)?;
         #[cfg(test)]
         if let Some(factory) = &self.backend_factory {
+            let be = factory();
+            cfg.verify_against_backend(be.as_ref())?;
             let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
             let init_perf = crate::flash::bundle_init_perf_overrides(cfg);
             return Ok(Flash::from_backend_with_specs(
-                factory(), &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
+                be, &self.bundle_dir, ids, initial_perf, Some(exp), cfg.flat_layout, cfg.model_fp,
                 Some((self.assets.model_fp(), self.assets.dims_tuple())), Some(&fallback_specs),
-            )?.with_subgraph_init_perf(init_perf));
+            )?.with_subgraph_init_perf(init_perf).with_npu(self.npu_cap));
         }
         match &self.backend_override {
             Some(be) => {
+                cfg.verify_against_backend(be.as_ref())?;
                 let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
                 let init_perf = crate::flash::bundle_init_perf_overrides(cfg);
                 Ok(Flash::from_backend_with_specs(

@@ -1055,6 +1055,7 @@ pub fn resolve_decoder_backend(cfg: &AceConfig, bundle_dir: &Path) -> Result<Dec
 /// Runtime configuration for an ACE Music Flash bundle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AceConfig {
+    pub backend_id: String,
     pub target: String,
     pub capacity: usize,
     pub frames: usize,
@@ -1089,7 +1090,7 @@ struct ManifestDto {
     #[serde(default)] lyrics_len: usize,
     dit_seq: usize,
     // Legacy fields accepted and ignored for backward compatibility with existing manifests.
-    #[serde(default)] include_decoder: Option<bool>,
+    #[serde(default, rename = "include_decoder")] _include_decoder: Option<bool>,
     #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] loop_depth: Option<usize>,
     #[serde(default)] dit_steps: Option<usize>,
@@ -1111,12 +1112,16 @@ struct ManifestDto {
 #[derive(Debug, Deserialize)]
 struct AccelBundleDto {
     model_fp: String,
-    compile_options: AccelCompileOpts,
+    #[serde(default)] backend_id: Option<String>,
+    #[serde(default)] compile_options: Option<AccelCompileOpts>,
     #[serde(default)] target_tag: Option<String>,
     ace_bundle: AceBundleMeta,
 }
 #[derive(Debug, Deserialize)]
-struct AccelCompileOpts { htp_arch: String, #[serde(default)] lm_max_seq: Option<usize> }
+struct AccelCompileOpts {
+    #[serde(default)] htp_arch: Option<String>,
+    #[serde(default)] lm_max_seq: Option<usize>,
+}
 #[derive(Debug, Deserialize)]
 struct AceBundleMeta {
     #[serde(default)] varlen: bool,
@@ -1125,18 +1130,37 @@ struct AceBundleMeta {
     // Legacy fields accepted and ignored for backward compatibility with existing manifests.
     #[serde(default, rename = "dit_masked")] _dit_masked: bool,
     #[serde(default, rename = "front_split")] _front_split: bool,
-    #[serde(default)] include_decoder: Option<bool>,
+    #[serde(default, rename = "include_decoder")] _include_decoder: Option<bool>,
     #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
     #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
     #[serde(default)] render_profiles: RenderProfiles,
 }
 
-fn validate_legacy_decoder_backend(explicit: Option<bool>, backend: Option<&str>) -> Result<(), TtsError> {
-    match (explicit, backend) {
-        (Some(_), _) | (None, Some("qnn") | Some("vulkan") | None) => Ok(()),
-        (None, Some(other)) => Err(invalid(format!("unsupported decoder_backend: {other:?}"))),
+fn validate_legacy_decoder_backend(backend: Option<&str>, backend_id: &str) -> Result<(), TtsError> {
+    let Some(b) = backend else {
+        return Ok(());
+    };
+    if backend_id == "qnn" {
+        return if matches!(b, "qnn" | "vulkan") {
+            Ok(())
+        } else {
+            Err(invalid(format!("unsupported decoder_backend: {b:?}")))
+        };
     }
+    if b == "vulkan" || b == backend_id {
+        return Ok(());
+    }
+    if let Some(suffix) = b.strip_prefix(backend_id).and_then(|rest| rest.strip_prefix('_')) {
+        if !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            return Ok(());
+        }
+    }
+    Err(invalid(format!("unsupported decoder_backend: {b:?}")))
 }
 
 impl AceConfig {
@@ -1144,17 +1168,60 @@ impl AceConfig {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
         let cfg = if value.get("ace_bundle").is_some() {
             let d: AccelBundleDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad accel_bundle_manifest: {e}")))?;
-            let (fp, target, b) = (Some(parse_model_fp_hex(&d.model_fp)?), d.compile_options.htp_arch, d.ace_bundle);
-            if d.target_tag.as_deref().is_some_and(|t| t != format!("qnn:{target}")) {
-                return Err(invalid(format!("target_tag disagrees with htp_arch {target}")));
-            }
-            if d.compile_options.lm_max_seq.is_some_and(|m| m != b.capacity) {
+            let backend_id = match d.backend_id.as_deref() {
+                Some(id) => {
+                    if !voice_hal::plugin_abi::is_valid_backend_id(id) {
+                        return Err(invalid(format!("invalid accel bundle backend_id: {id:?}")));
+                    }
+                    id.to_string()
+                }
+                None => match d.target_tag.as_deref() {
+                    Some(tag) => {
+                        if !voice_hal::plugin_abi::is_valid_target_tag(tag) {
+                            return Err(invalid(format!("invalid accel bundle target_tag: {tag:?}")));
+                        }
+                        tag.split(':').next().unwrap_or("qnn").to_string()
+                    }
+                    None => "qnn".to_string(),
+                },
+            };
+            let fp = Some(parse_model_fp_hex(&d.model_fp)?);
+            let b = d.ace_bundle;
+            let target = if backend_id == "qnn" {
+                let co = d.compile_options.as_ref().ok_or_else(|| invalid("missing compile_options"))?;
+                let htp = co.htp_arch.clone().ok_or_else(|| invalid("missing compile_options.htp_arch"))?;
+                parse_target_arch(&htp)?;
+                if d.target_tag.as_deref().is_some_and(|t| t != format!("qnn:{htp}")) {
+                    return Err(invalid(format!("target_tag disagrees with htp_arch {htp}")));
+                }
+                htp
+            } else {
+                if d.compile_options.as_ref().and_then(|co| co.htp_arch.as_deref()).is_some() {
+                    return Err(invalid(format!("{backend_id} bundle must not specify compile_options.htp_arch")));
+                }
+                let tag = d.target_tag.as_deref().ok_or_else(|| {
+                    invalid(format!("{backend_id} bundle requires target_tag"))
+                })?;
+                if !voice_hal::plugin_abi::is_valid_target_tag(tag) {
+                    return Err(invalid(format!("invalid target_tag: {tag:?}")));
+                }
+                let (tag_backend, tag_target) = tag.split_once(':').ok_or_else(|| {
+                    invalid(format!("invalid target_tag: {tag:?}"))
+                })?;
+                if tag_backend != backend_id || tag_target.is_empty() {
+                    return Err(invalid(format!(
+                        "target_tag {tag:?} does not match backend_id {backend_id:?}"
+                    )));
+                }
+                tag_target.to_string()
+            };
+            if d.compile_options.as_ref().and_then(|co| co.lm_max_seq).is_some_and(|m| m != b.capacity) {
                 return Err(invalid("compile_options.lm_max_seq disagrees with ace_bundle.capacity"));
             }
-            validate_legacy_decoder_backend(b.include_decoder, b.decoder_backend.as_deref())?;
+            validate_legacy_decoder_backend(b.decoder_backend.as_deref(), &backend_id)?;
             let render_profiles = b.render_profiles;
             Self {
-                target, capacity: b.capacity, frames: b.frames, prefill: b.prefill,
+                backend_id, target, capacity: b.capacity, frames: b.frames, prefill: b.prefill,
                 prompt_len: b.prompt_max, lyrics_len: b.lyrics_max, dit_seq: b.dit_seq,
                 loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: b.frames,
                 varlen: b.varlen, prompt_max: b.prompt_max, lyrics_max: b.lyrics_max,
@@ -1170,11 +1237,12 @@ impl AceConfig {
                 Some("nested") | None => false,
                 Some(o) => return Err(invalid(format!("unsupported bundle layout: {o:?}"))),
             };
-            validate_legacy_decoder_backend(dto.include_decoder, dto.decoder_backend.as_deref())?;
+            parse_target_arch(&dto.target)?;
+            validate_legacy_decoder_backend(dto.decoder_backend.as_deref(), "qnn")?;
             let render_profiles = dto.render_profiles;
             let (p_max, l_max) = (dto.prompt_max.unwrap_or(if dto.varlen { dto.prompt_len } else { 0 }), dto.lyrics_max.unwrap_or(if dto.varlen { dto.lyrics_len } else { 0 }));
             Self {
-                target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
+                backend_id: "qnn".to_string(), target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
                 prompt_len: if dto.prompt_len > 0 { dto.prompt_len } else { p_max },
                 lyrics_len: if dto.lyrics_len > 0 { dto.lyrics_len } else { l_max },
                 dit_seq: dto.dit_seq,
@@ -1205,7 +1273,16 @@ impl AceConfig {
     }
 
     pub fn validate(&self) -> Result<(), TtsError> {
-        parse_target_arch(&self.target)?;
+        if !voice_hal::plugin_abi::is_valid_backend_id(&self.backend_id) {
+            return Err(invalid(format!("invalid backend_id: {:?}", self.backend_id)));
+        }
+        let expected_tag = self.expected_target_tag();
+        if !voice_hal::plugin_abi::is_valid_target_tag(&expected_tag) {
+            return Err(invalid(format!("invalid target_tag: {expected_tag:?}")));
+        }
+        if self.backend_id == "qnn" {
+            parse_target_arch(&self.target)?;
+        }
         if !(MIN_CAPACITY..=MAX_CAPACITY).contains(&self.capacity) {
             return Err(invalid(format!("capacity {} out of range", self.capacity)));
         }
@@ -1321,7 +1398,35 @@ impl AceConfig {
         Ok(())
     }
 
-    pub fn target_arch(&self) -> Result<u16, TtsError> { parse_target_arch(&self.target) }
+    pub fn target_arch(&self) -> Result<u16, TtsError> {
+        if self.backend_id != "qnn" {
+            return Err(invalid(format!(
+                "target_arch is only defined for backend_id=\"qnn\", got {:?}",
+                self.backend_id
+            )));
+        }
+        parse_target_arch(&self.target)
+    }
+    /// Expected accelerator `backend_id` for this configuration (e.g. `"qnn"`).
+    pub fn expected_backend_id(&self) -> &str {
+        &self.backend_id
+    }
+    /// Expected accelerator `target_tag` for this configuration (e.g. `"qnn:v79"`).
+    pub fn expected_target_tag(&self) -> String {
+        format!("{}:{}", self.backend_id, self.target)
+    }
+    /// Verify that an injected [`voice_runtime::AccelBackend`] matches this config's expected
+    /// backend ID and target tag before opening any subgraphs.
+    pub fn verify_against_backend(&self, backend: &dyn voice_runtime::AccelBackend) -> Result<(), TtsError> {
+        let exp_tag = self.expected_target_tag();
+        if backend.backend_id() != self.backend_id || backend.target().as_str() != exp_tag {
+            return Err(TtsError::InvalidArgument(format!(
+                "ACE config expects backend={:?} target={exp_tag:?}, got backend={:?} target={:?}",
+                self.backend_id, backend.backend_id(), backend.target().as_str(),
+            )));
+        }
+        Ok(())
+    }
     pub fn ctrl_width(&self) -> Result<usize, TtsError> { ctrl_width(self.capacity, self.prefill.max(16)) }
     pub fn dspark_ctrl_width(&self) -> Result<usize, TtsError> {
         let ds = self.dspark.as_ref().ok_or_else(|| invalid("bundle does not declare dspark metadata"))?;

@@ -241,7 +241,305 @@ impl<'scope, 'a> GpuDrainBridge<'scope, 'a> {
     }
 }
 
+enum SequentialSink<'a> {
+    Npu {
+        flash: Arc<crate::Flash>,
+        decoder: Box<RefCell<NpuAceDecoder>>,
+        _bytes_guard: ActiveNpuDecoderBytesGuard<'a>,
+    },
+    External {
+        decoder: Box<RefCell<crate::audio::StreamingLatentDecoder>>,
+        assets: &'a AceAssets,
+        mode_flag: Arc<AtomicU8>,
+        last_mode: Cell<u8>,
+        on_decoder_mode_256: RefCell<&'a mut dyn FnMut(bool)>,
+    },
+}
+
+/// Shared sequential decoder state unifying in-graph NPU decoding and synchronous external
+/// decoding (e.g. Apple ANE). Holds `NpuStageGuard` until after the final vocoder tile completes,
+/// cancellation is checked, and sample count is validated.
+struct SequentialDecoderState<'a> {
+    sink: SequentialSink<'a>,
+    emitted: Cell<usize>,
+    decode_ms: Cell<f64>,
+    remaining_skip: Cell<usize>,
+    skip_applied: Cell<bool>,
+}
+
+impl<'a> SequentialDecoderState<'a> {
+    fn new_npu(
+        flash: Arc<crate::Flash>,
+        decoder: NpuAceDecoder,
+        bytes_guard: ActiveNpuDecoderBytesGuard<'a>,
+    ) -> Self {
+        Self {
+            sink: SequentialSink::Npu {
+                flash,
+                decoder: Box::new(RefCell::new(decoder)),
+                _bytes_guard: bytes_guard,
+            },
+            emitted: Cell::new(0),
+            decode_ms: Cell::new(0.0),
+            remaining_skip: Cell::new(0),
+            skip_applied: Cell::new(false),
+        }
+    }
+
+    fn new_external(
+        ext_dec: Arc<dyn LatentDecoder>,
+        assets: &'a AceAssets,
+        on_decoder_mode_256: &'a mut dyn FnMut(bool),
+    ) -> Self {
+        let mode_flag = Arc::new(AtomicU8::new(0));
+        let mut sdec = crate::audio::StreamingLatentDecoder::new(ext_dec);
+        sdec.set_mode_observer(mode_flag.clone());
+        Self {
+            sink: SequentialSink::External {
+                decoder: Box::new(RefCell::new(sdec)),
+                assets,
+                mode_flag,
+                last_mode: Cell::new(0),
+                on_decoder_mode_256: RefCell::new(on_decoder_mode_256),
+            },
+            emitted: Cell::new(0),
+            decode_ms: Cell::new(0.0),
+            remaining_skip: Cell::new(0),
+            skip_applied: Cell::new(false),
+        }
+    }
+
+    fn sync_mode(&self) {
+        if let SequentialSink::External {
+            mode_flag,
+            last_mode,
+            on_decoder_mode_256,
+            ..
+        } = &self.sink
+        {
+            let cur = mode_flag.load(Ordering::Acquire);
+            if cur != 0 && cur != last_mode.get() {
+                last_mode.set(cur);
+                (on_decoder_mode_256.borrow_mut())(cur == 2);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_window(
+        &self,
+        latents: &[f32],
+        is_final: bool,
+        skip_opt: Option<usize>,
+        total_samples: usize,
+        dec_perf: voice_runtime::PerfHint,
+        tail_perf: voice_runtime::PerfHint,
+        cancel: &CancelToken,
+        on_prog: &mut dyn FnMut(MusicProgress),
+        on_pcm: &mut dyn FnMut(&[f32]),
+    ) -> Result<(), TtsError> {
+        let mut cb_err: Option<TtsError> = None;
+        let mut emit_chunk = |chunk: &[f32]| {
+            if cb_err.is_some() {
+                return;
+            }
+            if cancel.is_cancelled() {
+                cb_err = Some(TtsError::Cancelled);
+                return;
+            }
+            let rem = self.remaining_skip.get();
+            let slice = if rem >= chunk.len() {
+                self.remaining_skip.set(rem - chunk.len());
+                return;
+            } else if rem > 0 {
+                self.remaining_skip.set(0);
+                &chunk[rem..]
+            } else {
+                chunk
+            };
+            if slice.is_empty() {
+                return;
+            }
+            // Notify actual external decoder mode strictly BEFORE emitting the first PCM chunk.
+            self.sync_mode();
+            on_pcm(slice);
+            let next_emitted = self.emitted.get() + slice.len();
+            self.emitted.set(next_emitted);
+            if cancel.is_cancelled() {
+                cb_err = Some(TtsError::Cancelled);
+                return;
+            }
+            on_prog(MusicProgress {
+                stage: MusicStage::DecodingAudio,
+                current: next_emitted,
+                total: total_samples,
+            });
+        };
+
+        let t_d = Instant::now();
+        let res = match &self.sink {
+            SequentialSink::Npu { flash, decoder, .. } => {
+                flash.set_perf_hint(dec_perf);
+                let mut dec = decoder.borrow_mut();
+                dec.set_stage_perf_hints(dec_perf, tail_perf);
+                if let Some(skip) = skip_opt {
+                    if !self.skip_applied.replace(true) {
+                        dec.set_initial_skip_samples(skip);
+                    }
+                }
+                dec.push_finalized_latents(&**flash, latents, is_final, cancel, &mut emit_chunk)
+            }
+            SequentialSink::External { decoder, assets, .. } => {
+                if let Some(skip) = skip_opt {
+                    if !self.skip_applied.replace(true) {
+                        self.remaining_skip.set(skip);
+                    }
+                }
+                let mut dec = decoder.borrow_mut();
+                dec.push_finalized_latents(
+                    latents,
+                    is_final,
+                    |idx, dst| assets.silence_latent_row(idx, dst),
+                    cancel,
+                    &mut emit_chunk,
+                )
+            }
+        };
+        self.sync_mode();
+        self.decode_ms.set(self.decode_ms.get() + t_d.elapsed().as_secs_f64() * 1000.0);
+        if let Some(err) = cb_err {
+            return Err(err);
+        }
+        res
+    }
+
+    fn abort(self, npu_guard: &mut Option<NpuStageGuard<'_>>) {
+        drop(npu_guard.take());
+    }
+
+    fn finish(
+        self,
+        npu_guard: &mut Option<NpuStageGuard<'_>>,
+        latents: &[f32],
+        target_samples: usize,
+        cancel: &CancelToken,
+        on_npu_released: &mut dyn FnMut(&[f32]),
+    ) -> Result<(usize, f64), TtsError> {
+        self.sync_mode();
+        if cancel.is_cancelled() {
+            drop(npu_guard.take());
+            return Err(TtsError::Cancelled);
+        }
+        let got = self.emitted.get();
+        if got != target_samples {
+            drop(npu_guard.take());
+            return Err(invalid(format!(
+                "decoded sample count mismatch: emitted {got} != expected {target_samples}"
+            )));
+        }
+        // Release the primary accelerator lease ONLY AFTER the final vocoder tile completes,
+        // cancellation is checked, and sample count is validated.
+        on_npu_released(latents);
+        drop(npu_guard.take());
+        Ok((got, self.decode_ms.get()))
+    }
+}
+
+struct FlowSlotRequest<'a> {
+    cfg: &'a crate::config::AceConfig,
+    shard_refs: &'a [&'a str],
+    shards: &'a flow::FlowShards,
+    prompt_proj: &'a [f32],
+    lyrics_proj: &'a [f32],
+    use_short_dit: bool,
+    music_tokens: &'a [usize],
+    seed: u64,
+    effective_ref: Option<&'a [f32]>,
+    flow_perf: voice_runtime::PerfHint,
+    seg_id: u64,
+}
+
+type FlowStepHook<'a> =
+    &'a mut dyn FnMut(&mut dyn FnMut(MusicProgress), &mut dyn FnMut(&[f32])) -> Result<(), TtsError>;
+type FlowWindowHook<'a> = &'a mut dyn FnMut(
+    &[f32],
+    usize,
+    bool,
+    &mut dyn FnMut(MusicProgress),
+    &mut dyn FnMut(&[f32]),
+) -> Result<(), TtsError>;
+
 impl AceMusicPipeline {
+    #[allow(clippy::too_many_arguments)]
+    fn render_flow_slot_with_window_hook(
+        &self,
+        flow_req: &FlowSlotRequest<'_>,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(MusicProgress),
+        on_pcm_chunk: &mut dyn FnMut(&[f32]),
+        mut on_step: Option<FlowStepHook<'_>>,
+        on_window: FlowWindowHook<'_>,
+    ) -> Result<Vec<f32>, TtsError> {
+        let has_step = on_step.is_some();
+        self.with_resident_slot(
+            flow_req.cfg,
+            NpuGroupSlot::Flow,
+            flow_req.shard_refs,
+            flow_req.flow_perf,
+            cancel,
+            |m| {
+                let prog_cell = RefCell::new(&mut *on_progress);
+                let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
+                let mut flow_prog = |cur, tot| {
+                    (prog_cell.borrow_mut())(MusicProgress {
+                        stage: MusicStage::RenderingFlow,
+                        current: cur,
+                        total: tot,
+                    });
+                };
+                let mut on_win = |finalized: &[f32], fin_frames: usize, is_final: bool| {
+                    on_window(
+                        finalized,
+                        fin_frames,
+                        is_final,
+                        *prog_cell.borrow_mut(),
+                        *pcm_cell.borrow_mut(),
+                    )
+                };
+                let mut flow_step = || -> Result<(), TtsError> {
+                    match on_step.as_deref_mut() {
+                        Some(f) => f(*prog_cell.borrow_mut(), *pcm_cell.borrow_mut()),
+                        None => Ok(()),
+                    }
+                };
+                let target = flow::FlowRenderTarget {
+                    model: m,
+                    assets: &self.assets,
+                    cfg: flow_req.cfg,
+                    prompt_proj: flow_req.prompt_proj,
+                    lyrics_proj: flow_req.lyrics_proj,
+                    use_short_dit: flow_req.use_short_dit,
+                    shards: flow_req.shards,
+                };
+                let mut callbacks = flow::FlowCallbacks {
+                    on_progress: Some(&mut flow_prog),
+                    on_step: has_step
+                        .then_some(&mut flow_step as &mut dyn FnMut() -> Result<(), TtsError>),
+                };
+                flow::render_multi_window_latents_streaming_with_shards(
+                    &target,
+                    flow_req.music_tokens,
+                    flow_req.seed,
+                    flow_req.effective_ref,
+                    &mut callbacks,
+                    &mut on_win,
+                    flow_req.seg_id,
+                    cancel,
+                )
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_dspark_session_cached<'a>(
         &'a self,
@@ -330,6 +628,7 @@ impl AceMusicPipeline {
             let dec_perf_init = select_decoder_perf_hint(req.is_background, cur_thermal);
             let dec_backend_name = match &self.decoder_backend {
                 AceDecoderBackend::Npu(_) => "npu",
+                AceDecoderBackend::External(dec) if dec.prefers_sequential_decode() => "sync_ext",
                 AceDecoderBackend::External(_) | AceDecoderBackend::Vulkan { .. } => "gpu",
             };
             let bg = u8::from(req.is_background);
@@ -435,15 +734,8 @@ impl AceMusicPipeline {
                 }
                 let stream_res = std::thread::scope(|scope| -> Result<IntraStreamOut, TtsError> {
                     enum StreamOut<'scope, 'a> {
-                        Gpu(GpuDrainBridge<'scope, 'a>),
-                        Npu {
-                            flash: Arc<crate::Flash>,
-                            decoder: Box<RefCell<NpuAceDecoder>>,
-                            _bytes_guard: ActiveNpuDecoderBytesGuard<'a>,
-                            emitted: Cell<usize>,
-                            decode_ms: Cell<f64>,
-                            skip_applied: Cell<bool>,
-                        },
+                        AsyncGpu(GpuDrainBridge<'scope, 'a>),
+                        Sequential(SequentialDecoderState<'a>),
                     }
                     impl StreamOut<'_, '_> {
                         fn drain_ready(
@@ -453,8 +745,8 @@ impl AceMusicPipeline {
                             on_pcm: &mut dyn FnMut(&[f32]),
                         ) -> Result<(), TtsError> {
                             match self {
-                                Self::Gpu(bridge) => bridge.drain_ready(total_samples, on_prog, on_pcm),
-                                Self::Npu { .. } => Ok(()),
+                                Self::AsyncGpu(bridge) => bridge.drain_ready(total_samples, on_prog, on_pcm),
+                                Self::Sequential(_) => Ok(()),
                             }
                         }
 
@@ -472,71 +764,30 @@ impl AceMusicPipeline {
                             on_pcm: &mut dyn FnMut(&[f32]),
                         ) -> Result<(), TtsError> {
                             match self {
-                                Self::Gpu(bridge) => bridge.send_latent_msg(
+                                Self::AsyncGpu(bridge) => bridge.send_latent_msg(
                                     Some((latents.to_vec(), is_final, skip_opt)),
                                     total_samples,
                                     on_prog,
                                     on_pcm,
                                 ),
-                                Self::Npu {
-                                    flash,
-                                    decoder,
-                                    emitted,
-                                    decode_ms,
-                                    skip_applied,
-                                    ..
-                                } => {
-                                    flash.set_perf_hint(dec_perf);
-                                    let mut dec = decoder.borrow_mut();
-                                    dec.set_stage_perf_hints(dec_perf, tail_perf);
-                                    if let Some(skip) = skip_opt {
-                                        if !skip_applied.get() {
-                                            dec.set_initial_skip_samples(skip);
-                                            skip_applied.set(true);
-                                        }
-                                    }
-                                    let t_d = Instant::now();
-                                    let mut cb_err: Option<TtsError> = None;
-                                    let res = dec.push_finalized_latents(
-                                        &**flash,
-                                        latents,
-                                        is_final,
-                                        cancel,
-                                        &mut |chunk| {
-                                            if cb_err.is_some() {
-                                                return;
-                                            }
-                                            if cancel.is_cancelled() {
-                                                cb_err = Some(TtsError::Cancelled);
-                                                return;
-                                            }
-                                            on_pcm(chunk);
-                                            let next_emitted = emitted.get() + chunk.len();
-                                            emitted.set(next_emitted);
-                                            if cancel.is_cancelled() {
-                                                cb_err = Some(TtsError::Cancelled);
-                                                return;
-                                            }
-                                            on_prog(MusicProgress {
-                                                stage: MusicStage::DecodingAudio,
-                                                current: next_emitted,
-                                                total: total_samples,
-                                            });
-                                        },
-                                    );
-                                    decode_ms.set(decode_ms.get() + t_d.elapsed().as_secs_f64() * 1000.0);
-                                    if let Some(err) = cb_err {
-                                        return Err(err);
-                                    }
-                                    res
-                                }
+                                Self::Sequential(state) => state.push_window(
+                                    latents,
+                                    is_final,
+                                    skip_opt,
+                                    total_samples,
+                                    dec_perf,
+                                    tail_perf,
+                                    cancel,
+                                    on_prog,
+                                    on_pcm,
+                                ),
                             }
                         }
 
                         fn abort(self, npu_guard: &mut Option<NpuStageGuard<'_>>) {
                             match self {
-                                Self::Gpu(bridge) => bridge.abort_worker(npu_guard),
-                                Self::Npu { .. } => drop(npu_guard.take()),
+                                Self::AsyncGpu(bridge) => bridge.abort_worker(npu_guard),
+                                Self::Sequential(state) => state.abort(npu_guard),
                             }
                         }
 
@@ -552,7 +803,7 @@ impl AceMusicPipeline {
                             on_pcm_chunk: &mut dyn FnMut(&[f32]),
                         ) -> Result<(usize, f64), TtsError> {
                             match self {
-                                Self::Gpu(bridge) => bridge.finish_gpu_drain(
+                                Self::AsyncGpu(bridge) => bridge.finish_gpu_drain(
                                     npu_guard,
                                     latents,
                                     target_samples,
@@ -560,24 +811,13 @@ impl AceMusicPipeline {
                                     on_progress,
                                     on_pcm_chunk,
                                 ),
-                                Self::Npu { emitted, decode_ms, .. } => {
-                                    if cancel.is_cancelled() {
-                                        drop(npu_guard.take());
-                                        return Err(TtsError::Cancelled);
-                                    }
-                                    let got = emitted.get();
-                                    if got != target_samples {
-                                        drop(npu_guard.take());
-                                        return Err(invalid(format!(
-                                            "decoded sample count mismatch: emitted {got} != expected {target_samples}"
-                                        )));
-                                    }
-                                    // For All-NPU mode, release NPU ONLY AFTER the final vocoder
-                                    // tile completes so Segment k+1 never contends on Hexagon HTP.
-                                    on_npu_released(latents);
-                                    drop(npu_guard.take());
-                                    Ok((got, decode_ms.get()))
-                                }
+                                Self::Sequential(state) => state.finish(
+                                    npu_guard,
+                                    latents,
+                                    target_samples,
+                                    cancel,
+                                    on_npu_released,
+                                ),
                             }
                         }
                     }
@@ -592,16 +832,20 @@ impl AceMusicPipeline {
                                 &self.active_npu_decoder_bytes,
                                 npu_dec.estimated_rss_bytes(),
                             );
-                            StreamOut::Npu {
-                                flash: dec_flash,
-                                decoder: Box::new(RefCell::new(npu_dec)),
-                                _bytes_guard: bytes_guard,
-                                emitted: Cell::new(0),
-                                decode_ms: Cell::new(0.0),
-                                skip_applied: Cell::new(false),
-                            }
+                            StreamOut::Sequential(SequentialDecoderState::new_npu(
+                                dec_flash,
+                                npu_dec,
+                                bytes_guard,
+                            ))
                         }
-                        (_, _, Some(ext_dec)) => StreamOut::Gpu(GpuDrainBridge::spawn(
+                        (_, _, Some(ext_dec)) if ext_dec.prefers_sequential_decode() => {
+                            StreamOut::Sequential(SequentialDecoderState::new_external(
+                                ext_dec.clone(),
+                                &self.assets,
+                                on_decoder_mode_256,
+                            ))
+                        }
+                        (_, _, Some(ext_dec)) => StreamOut::AsyncGpu(GpuDrainBridge::spawn(
                             scope, ext_dec.clone(), self.gpu_gate.clone(), gpu_ticket, seg_id, self.assets.clone(), cancel, on_decoder_mode_256,
                         )),
                         _ => return Err(TtsError::Internal("no active decoder backend".into())),
@@ -1057,36 +1301,34 @@ impl AceMusicPipeline {
             .and_then(|n| n.checked_mul(samples_per_latent_f32))
             .ok_or_else(|| invalid("target_samples overflow"))?;
 
+        let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
+        let flow_req = FlowSlotRequest {
+            cfg: &cfg,
+            shard_refs: &flow_shard_refs,
+            shards: &flow_shards,
+            prompt_proj: &prompt_proj,
+            lyrics_proj: &lyrics_proj,
+            use_short_dit,
+            music_tokens: &music_tokens,
+            seed: req.seed,
+            effective_ref,
+            flow_perf,
+            seg_id,
+        };
         let (latents, emitted_samples, flow_ms, decode_ms) = if let Some(ref npu_meta) = npu_meta_opt {
             // All-NPU monolithic path (0% GPU): render all DiT windows, then run NPU vocoder
             // before calling `on_npu_released` and dropping `npu_guard`.
             on_decoder_mode_256(false);
-            let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
             let t_flow_only = Instant::now();
-            let latents = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, flow_perf, cancel, |m| {
-                let mut flow_prog = |cur, tot| {
-                    on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
-                };
-                let mut on_win = |_finalized: &[f32], _fin_frames: usize, _is_final: bool| -> Result<(), TtsError> {
-                    Ok(())
-                };
-                let target = flow::FlowRenderTarget {
-                    model: m,
-                    assets: &self.assets,
-                    cfg: &cfg,
-                    prompt_proj: &prompt_proj,
-                    lyrics_proj: &lyrics_proj,
-                    use_short_dit,
-                    shards: &flow_shards,
-                };
-                let mut callbacks = flow::FlowCallbacks {
-                    on_progress: Some(&mut flow_prog),
-                    on_step: None,
-                };
-                flow::render_multi_window_latents_streaming_with_shards(
-                    &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, seg_id, cancel,
-                )
-            })?;
+            let mut noop_win = |_: &[f32], _: usize, _: bool, _: &mut dyn FnMut(MusicProgress), _: &mut dyn FnMut(&[f32])| Ok(());
+            let latents = self.render_flow_slot_with_window_hook(
+                &flow_req,
+                cancel,
+                on_progress,
+                on_pcm_chunk,
+                None,
+                &mut noop_win,
+            )?;
             let flow_ms = t_flow_only.elapsed().as_secs_f64() * 1000.0;
 
             let cur_th = self.current_thermal();
@@ -1154,6 +1396,69 @@ impl AceMusicPipeline {
             on_npu_released(&latents);
             drop(npu_guard.take());
             (latents, emitted_samples, flow_ms, decode_ms)
+        } else if ext_decoder_opt
+            .as_ref()
+            .is_some_and(|d| d.prefers_sequential_decode())
+        {
+            // Synchronous external decoder (e.g. Apple ANE): never spawn a GPU worker.
+            // Decode sequentially and hold `npu_guard` until after the final vocoder tile,
+            // cancellation check, and sample count validation succeed.
+            let ext_decoder = ext_decoder_opt.expect("checked is_some");
+            let sync_dec =
+                SequentialDecoderState::new_external(ext_decoder, &self.assets, on_decoder_mode_256);
+            let initial_skip_sent = Cell::new(false);
+            let t_flow_only = Instant::now();
+            let mut on_win = |finalized: &[f32],
+                              _fin_frames: usize,
+                              is_final: bool,
+                              prog: &mut dyn FnMut(MusicProgress),
+                              pcm: &mut dyn FnMut(&[f32])|
+             -> Result<(), TtsError> {
+                let skip_opt = (!initial_skip_sent.replace(true)).then_some(initial_skip_samples);
+                sync_dec.push_window(
+                    finalized,
+                    is_final,
+                    skip_opt,
+                    target_samples,
+                    voice_runtime::PerfHint::Balanced,
+                    voice_runtime::PerfHint::Balanced,
+                    cancel,
+                    prog,
+                    pcm,
+                )
+            };
+            let flow_res = self.render_flow_slot_with_window_hook(
+                &flow_req,
+                cancel,
+                on_progress,
+                on_pcm_chunk,
+                None,
+                &mut on_win,
+            );
+            let flow_ms = (t_flow_only.elapsed().as_secs_f64() * 1000.0 - sync_dec.decode_ms.get()).max(0.0);
+            let latents = match flow_res {
+                Ok(l) => l,
+                Err(err) => {
+                    sync_dec.abort(&mut npu_guard);
+                    return Err(err);
+                }
+            };
+            let mut emit_release = |lat: &[f32]| {
+                if prof {
+                    crate::perf::emit(|| {
+                        format!("ev=npu_release t_ms={} seg={seg_id}", crate::perf::mono_ms())
+                    });
+                }
+                on_npu_released(lat);
+            };
+            let (emitted_samples, decode_ms) = sync_dec.finish(
+                &mut npu_guard,
+                &latents,
+                target_samples,
+                cancel,
+                &mut emit_release,
+            )?;
+            (latents, emitted_samples, flow_ms, decode_ms)
         } else {
             let ext_decoder = ext_decoder_opt
                 .ok_or_else(|| TtsError::Internal("no active decoder backend".into()))?;
@@ -1162,48 +1467,32 @@ impl AceMusicPipeline {
                     scope, ext_decoder, self.gpu_gate.clone(), gpu_ticket, seg_id, self.assets.clone(), cancel, on_decoder_mode_256,
                 );
                 let initial_skip_sent = Cell::new(false);
-
-                let (_, flow_perf) = select_stage_perf_hints(req.is_background, self.current_thermal());
                 let t_flow_only = Instant::now();
-                let flow_res = self.with_resident_slot(&cfg, NpuGroupSlot::Flow, &flow_shard_refs, flow_perf, cancel, |m| {
-                    let prog_cell = RefCell::new(&mut *on_progress);
-                    let pcm_cell = RefCell::new(&mut *on_pcm_chunk);
-                    let mut flow_prog = |cur, tot| {
-                        (prog_cell.borrow_mut())(MusicProgress { stage: MusicStage::RenderingFlow, current: cur, total: tot });
-                    };
-                    let mut on_win = |finalized: &[f32], _fin_frames: usize, is_final: bool| -> Result<(), TtsError> {
-                        let skip_opt = if !initial_skip_sent.get() {
-                            initial_skip_sent.set(true);
-                            Some(initial_skip_samples)
-                        } else {
-                            None
-                        };
-                        bridge.send_latent_msg(
-                            Some((finalized.to_vec(), is_final, skip_opt)),
-                            target_samples,
-                            *prog_cell.borrow_mut(), *pcm_cell.borrow_mut(),
-                        )
-                    };
-                    let mut flow_step = || -> Result<(), TtsError> {
-                        bridge.drain_ready(target_samples, *prog_cell.borrow_mut(), *pcm_cell.borrow_mut())
-                    };
-                    let target = flow::FlowRenderTarget {
-                        model: m,
-                        assets: &self.assets,
-                        cfg: &cfg,
-                        prompt_proj: &prompt_proj,
-                        lyrics_proj: &lyrics_proj,
-                        use_short_dit,
-                        shards: &flow_shards,
-                    };
-                    let mut callbacks = flow::FlowCallbacks {
-                        on_progress: Some(&mut flow_prog),
-                        on_step: Some(&mut flow_step),
-                    };
-                    flow::render_multi_window_latents_streaming_with_shards(
-                        &target, &music_tokens, req.seed, effective_ref, &mut callbacks, &mut on_win, seg_id, cancel,
+                let mut on_win = |finalized: &[f32],
+                                  _fin_frames: usize,
+                                  is_final: bool,
+                                  prog: &mut dyn FnMut(MusicProgress),
+                                  pcm: &mut dyn FnMut(&[f32])|
+                 -> Result<(), TtsError> {
+                    let skip_opt = (!initial_skip_sent.replace(true)).then_some(initial_skip_samples);
+                    bridge.send_latent_msg(
+                        Some((finalized.to_vec(), is_final, skip_opt)),
+                        target_samples,
+                        prog,
+                        pcm,
                     )
-                });
+                };
+                let mut on_step = |prog: &mut dyn FnMut(MusicProgress), pcm: &mut dyn FnMut(&[f32])| {
+                    bridge.drain_ready(target_samples, prog, pcm)
+                };
+                let flow_res = self.render_flow_slot_with_window_hook(
+                    &flow_req,
+                    cancel,
+                    &mut *on_progress,
+                    &mut *on_pcm_chunk,
+                    Some(&mut on_step),
+                    &mut on_win,
+                );
 
                 // `with_resident_slot` has already dropped the resident mutex; drop `lat_tx` now.
                 let flow_ms = t_flow_only.elapsed().as_secs_f64() * 1000.0;
