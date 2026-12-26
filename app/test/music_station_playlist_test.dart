@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:bellbird/features/infinity_fm/player/endless_radio_scheduler.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_controller.dart';
 import 'package:bellbird/features/infinity_fm/player/music_radio_models.dart';
@@ -13,6 +15,9 @@ class _PlaylistBridge extends FakeVoicePlatformBridge {
   String nextSaveCode = 'OK';
   bool nextSaveOk = true;
   bool nextRenderToCacheOk = true;
+  bool failNextCachedOpen = false;
+  int bgCacheStarts = 0;
+  final List<({String jobId, String segId, String presetId, int epoch})> bgJobs = [];
 
   @override
   Future<({bool ok, String code})> musicPlayCachedTrack(
@@ -25,6 +30,10 @@ class _PlaylistBridge extends FakeVoicePlatformBridge {
       startPositionMs: startPositionMs,
       continuousRadio: continuousRadio,
     ));
+    if (failNextCachedOpen) {
+      failNextCachedOpen = false;
+      return (ok: false, code: 'NOT_FOUND');
+    }
     return super.musicPlayCachedTrack(
       id,
       startPositionMs: startPositionMs,
@@ -51,13 +60,18 @@ class _PlaylistBridge extends FakeVoicePlatformBridge {
     int? lyricRevision,
     String? jobId,
     int sessionEpoch = 0,
-  }) async => (
-    ok: nextRenderToCacheOk,
-    code: nextRenderToCacheOk ? 'OK' : 'BUSY',
-    jobId: jobId ?? 'job_1',
-    segmentId: segmentId,
-    sessionEpoch: sessionEpoch,
-  );
+  }) async {
+    bgCacheStarts++;
+    final jid = jobId ?? 'job_$bgCacheStarts';
+    bgJobs.add((jobId: jid, segId: segmentId, presetId: presetId, epoch: sessionEpoch));
+    return (
+      ok: nextRenderToCacheOk,
+      code: nextRenderToCacheOk ? 'OK' : 'BUSY',
+      jobId: jid,
+      segmentId: segmentId,
+      sessionEpoch: sessionEpoch,
+    );
+  }
 
   @override
   Future<({bool ok, String code, MusicFavorite? favorite})>
@@ -347,6 +361,52 @@ void main() {
       expect(list.first.favoriteStatus, TakeFavoriteStatus.saved);
       expect(list.first.isFavorited, isTrue);
     });
+
+    test('transitively merges favorite and cached entries without duplicates or dropping playingCachedId', () {
+      final transitive = buildStationPlaylist(
+        stationId: 'lofi_piano',
+        favorites: [
+          _fav(id: 'f1', canonicalId: 'cid_a', title: 'Fav A', lastPlayedAtMs: 300),
+          _fav(id: 'c_shared', canonicalId: '', title: 'Fav Shared', lastPlayedAtMs: 200),
+        ],
+        recentTracks: [
+          _cached(id: 'c_shared', canonicalId: 'cid_a', title: 'Cached Shared', lastPlayedAtMs: 500),
+          _cached(id: 'c_old_play', canonicalId: 'cid_p', title: 'Playing Old', lastPlayedAtMs: 100),
+          _cached(id: 'c_new', canonicalId: 'cid_p', title: 'Newer Dup', lastPlayedAtMs: 900),
+        ],
+        isUnplayedCached: (id) => id == 'c_old_play',
+        hasActiveTrack: true,
+        activeStationId: 'lofi_piano',
+        playingCachedId: 'c_old_play',
+        activeIsPlaying: true,
+      );
+      expect(transitive, hasLength(2));
+      expect(transitive[0].cachedTrackId, 'c_old_play');
+      expect(transitive[0].isCurrent, isTrue);
+      expect(transitive[0].isPlaying, isTrue);
+      expect(transitive[1].source, StationPlaylistEntrySource.favorite);
+      expect(transitive[1].favoriteId, 'f1');
+      expect(transitive[1].cachedTrackId, 'c_shared');
+      expect(transitive[1].canonicalId, 'cid_a');
+
+      final favWithTwoCached = buildStationPlaylist(
+        stationId: 'lofi_piano',
+        favorites: [_fav(id: 'f_p', canonicalId: 'cid_p', lastPlayedAtMs: 50)],
+        recentTracks: [
+          _cached(id: 'c_old_play', canonicalId: 'cid_p', lastPlayedAtMs: 100),
+          _cached(id: 'c_new', canonicalId: 'cid_p', lastPlayedAtMs: 999),
+        ],
+        isUnplayedCached: (_) => false,
+        hasActiveTrack: true,
+        activeStationId: 'lofi_piano',
+        playingCachedId: 'c_old_play',
+        activeIsPlaying: true,
+      );
+      expect(favWithTwoCached, hasLength(1));
+      expect(favWithTwoCached.single.favoriteId, 'f_p');
+      expect(favWithTwoCached.single.cachedTrackId, 'c_old_play');
+      expect(favWithTwoCached.single.isCurrent, isTrue);
+    });
   });
 
   group('MusicRadioController station playlist API', () {
@@ -461,6 +521,253 @@ void main() {
       // Stale live entry returns false after stopping.
       await ctrl.stop();
       expect(await ctrl.toggleStationEntryFavorite(liveEntry), isFalse);
+    });
+
+    test('auto-promoted cached track toggles pause/resume instead of restarting', () async {
+      final fake = _PlaylistBridge()
+        ..musicSessionHistory = MusicSessionHistory(
+          tracks: [
+            _cached(id: 'c_seed', canonicalId: 'cid_seed', lastPlayedAtMs: 100),
+            _cached(id: 'c_auto', canonicalId: 'cid_auto', lastPlayedAtMs: 200),
+          ],
+        );
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // Simulate seamless auto-promotion into c_auto (playingCachedId is null;
+      // activeTrackSource == 'cached' and segmentId == 'c_auto').
+      await ctrl.playCachedTrack('c_seed', resumeRadioAfter: true);
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: 'c_auto',
+          activeTrackSource: 'cached',
+          positionMs: 1000,
+          durationMs: 29440,
+          eventSeq: 10,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final callsBefore = fake.cachedCalls.length;
+      final autoEntry = ctrl.stationPlaylistEntries('lofi_piano').first;
+      expect(autoEntry.cachedTrackId, 'c_auto');
+      expect(autoEntry.isCurrent, isTrue);
+      expect(autoEntry.isPlaying, isTrue);
+
+      expect(await ctrl.playOrToggleCachedTrack('c_auto'), isTrue);
+      expect(fake.musicPauseCount, 1);
+      expect(fake.cachedCalls.length, callsBefore);
+
+      // Simulate native paused event, then resume via playOrToggleStationEntry.
+      fake.emitMusicEvent(
+        const MusicPlaybackEvent(
+          state: MusicPlaybackState.paused,
+          segmentId: 'c_auto',
+          activeTrackSource: 'cached',
+          positionMs: 1000,
+          durationMs: 29440,
+          eventSeq: 11,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final pausedEntry = ctrl.stationPlaylistEntries('lofi_piano').first;
+      expect(await ctrl.playOrToggleStationEntry(pausedEntry), isTrue);
+      expect(fake.musicResumeCount, 1);
+      expect(fake.cachedCalls.length, callsBefore);
+    });
+
+    test('live track merged with newly saved favorite toggles pause/resume instead of restarting', () async {
+      final fake = _PlaylistBridge();
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      await ctrl.selectStation('city_pop', startImmediately: true);
+      final liveSeg = ctrl.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: liveSeg,
+          presetId: 'city_pop',
+          positionMs: 5000,
+          durationMs: 29440,
+          eventSeq: 20,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final take = ctrl.activeTake!;
+      expect(await ctrl.requestFavoriteTake(take.takeId), TakeFavoriteStatus.saved);
+
+      final merged = ctrl.stationPlaylistEntries('city_pop').first;
+      expect(merged.source, StationPlaylistEntrySource.favorite);
+      expect(merged.favoriteId, isNotNull);
+      expect(merged.canonicalId, take.canonicalId);
+
+      final favPlaysBefore = fake.musicPlayedFavoriteIds.length;
+      expect(await ctrl.playOrToggleStationEntry(merged), isTrue);
+      expect(fake.musicPauseCount, 1);
+      expect(fake.musicPlayedFavoriteIds.length, favPlaysBefore);
+    });
+
+    test('background-produced track stays hidden during history reload and after clearLocalStateOnly until played', () async {
+      final fake = _PlaylistBridge();
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      await ctrl.selectStation('lofi_piano', startImmediately: true);
+      final fgSeg = ctrl.segmentId;
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.playing,
+          segmentId: fgSeg,
+          presetId: 'lofi_piano',
+          positionMs: 1000,
+          durationMs: 29440,
+          npuReleased: true,
+          eventSeq: 30,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(fake.bgJobs, isNotEmpty);
+      final bgJob = fake.bgJobs.last;
+
+      // Put bgJob.segId into session history and verify it NEVER appears during ANY reload notification.
+      final reloadGate = Completer<MusicSessionHistory>();
+      fake.musicSessionHistory = MusicSessionHistory(
+        tracks: [_cached(id: bgJob.segId, station: 'lofi_piano', canonicalId: 'cid_bg', lastPlayedAtMs: 500)],
+      );
+      fake.musicGetSessionHistoryOverride = () => reloadGate.future;
+      var leakedDuringReload = false;
+      void watchLeak() {
+        if (ctrl.stationPlaylistEntries('lofi_piano').any((e) => e.cachedTrackId == bgJob.segId)) {
+          leakedDuringReload = true;
+        }
+      }
+      ctrl.addListener(watchLeak);
+
+      fake.emitMusicEvent(
+        MusicPlaybackEvent(
+          state: MusicPlaybackState.idle,
+          segmentId: bgJob.segId,
+          presetId: 'lofi_piano',
+          productionJobEvent: true,
+          productionJobId: bgJob.jobId,
+          productionJobState: 'cached',
+          productionCacheCommitted: true,
+          productionSessionEpoch: bgJob.epoch,
+          eventSeq: 31,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(leakedDuringReload, isFalse);
+      reloadGate.complete(fake.musicSessionHistory);
+      fake.musicGetSessionHistoryOverride = null;
+      await Future<void>.delayed(Duration.zero);
+      ctrl.removeListener(watchLeak);
+      expect(leakedDuringReload, isFalse);
+      expect(
+        ctrl.stationPlaylistEntries('lofi_piano').any((e) => e.cachedTrackId == bgJob.segId),
+        isFalse,
+      );
+
+      // Switching stations triggers cancel() -> clearLocalStateOnly(); unplayed bg track stays hidden.
+      await ctrl.selectStation('city_pop', startImmediately: false);
+      expect(
+        ctrl.stationPlaylistEntries('lofi_piano').any((e) => e.cachedTrackId == bgJob.segId),
+        isFalse,
+      );
+
+      // Playing the track consumes the unplayed marker so it becomes visible.
+      expect(await ctrl.playCachedTrack(bgJob.segId), isTrue);
+      expect(
+        ctrl.stationPlaylistEntries('lofi_piano').any((e) => e.cachedTrackId == bgJob.segId),
+        isTrue,
+      );
+    });
+
+    test('stale favorite or cached entries fail fast without starting NPU generation', () async {
+      final fake = _PlaylistBridge()
+        ..musicFavorites = [
+          _fav(id: 'f_deleted', station: 'lofi_piano', canonicalId: 'cid_d', lastPlayedAtMs: 100),
+          _fav(id: 'f_disk_gone', station: 'lofi_piano', canonicalId: 'cid_g', lastPlayedAtMs: 200),
+        ]
+        ..musicSessionHistory = MusicSessionHistory(
+          tracks: [
+            _cached(id: 'c_fallback', station: 'lofi_piano', canonicalId: 'cid_d', lastPlayedAtMs: 100),
+          ],
+        );
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      // Missing cached id fails fast without calling bridge or starting NPU.
+      final startsBefore = fake.musicStartCalls.length;
+      expect(await ctrl.playOrToggleCachedTrack('c_missing'), isFalse);
+      expect(fake.cachedCalls, isEmpty);
+      expect(fake.musicStartCalls.length, startsBefore);
+
+      // Disk open failure for existing cached track does NOT fall back to fresh NPU.
+      fake.failNextCachedOpen = true;
+      expect(await ctrl.playOrToggleCachedTrack('c_fallback'), isFalse);
+      expect(fake.musicStartCalls.length, startsBefore);
+
+      // Capture merged entry (f_deleted + c_fallback), then delete f_deleted from live list.
+      final mergedEntry = ctrl.stationPlaylistEntries('lofi_piano').firstWhere((e) => e.favoriteId == 'f_deleted');
+      fake.musicFavorites = fake.musicFavorites.where((f) => f.id != 'f_deleted').toList();
+      await ctrl.deleteFavorite('f_deleted');
+      expect(await ctrl.playOrToggleStationEntry(mergedEntry), isTrue);
+      expect(fake.cachedCalls.last.id, 'c_fallback');
+      expect(fake.musicStartCalls.length, startsBefore);
+
+      // Favorite deleted AND no cached copy -> fail fast (false, 0 NPU starts).
+      final orphanEntry = StationPlaylistEntry(
+        key: 'orphan',
+        canonicalId: 'cid_orphan',
+        source: StationPlaylistEntrySource.favorite,
+        stationId: 'lofi_piano',
+        title: 'Orphan',
+        durationMs: 29440,
+        isVocal: false,
+        favoriteId: 'f_gone_forever',
+      );
+      expect(await ctrl.playOrToggleStationEntry(orphanEntry), isFalse);
+      expect(fake.musicStartCalls.length, startsBefore);
+
+      // Existing favorite whose native open fails must NOT fall back to fresh NPU.
+      final diskGoneEntry = ctrl.stationPlaylistEntries('lofi_piano').firstWhere((e) => e.favoriteId == 'f_disk_gone');
+      fake.musicPlayFavoriteResult = (ok: false, code: 'NOT_FOUND');
+      expect(await ctrl.playOrToggleStationEntry(diskGoneEntry), isFalse);
+      expect(fake.musicStartCalls.length, startsBefore);
+    });
+
+    test('deleting cross-station favorite started with resumeRadioAfter stops playback cleanly', () async {
+      final fake = _PlaylistBridge()
+        ..musicFavorites = [
+          _fav(id: 'f_city', station: 'city_pop', canonicalId: 'cid_city', lastPlayedAtMs: 20),
+        ];
+      final ctrl = MusicRadioController(bridge: fake);
+      addTearDown(ctrl.dispose);
+      await ctrl.activate();
+
+      final cityEntry = ctrl.stationPlaylistEntries('city_pop').single;
+      expect(await ctrl.playOrToggleStationEntry(cityEntry), isTrue);
+      expect(fake.musicPlayedFavoriteDetails.last.continuousRadio, isTrue);
+      expect(ctrl.stationPlaylistEntries('city_pop').single.isCurrent, isTrue);
+      expect(ctrl.stationPlaylistEntries('lofi_piano'), isEmpty);
+
+      final stopsBefore = fake.musicStopCount;
+      expect(await ctrl.deleteFavorite('f_city'), isTrue);
+      expect(fake.musicStopCount, stopsBefore + 1);
+      expect(ctrl.state, MusicPlaybackState.idle);
+      expect(ctrl.stationPlaylistEntries('city_pop'), isEmpty);
+      expect(ctrl.stationPlaylistEntries('lofi_piano'), isEmpty);
     });
   });
 }

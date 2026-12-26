@@ -51,9 +51,56 @@ typedef _Row = ({StationPlaylistEntry entry, int createdAtMs});
 
 int _maxTs(Iterable<int> xs) => xs.fold(0, (a, b) => a >= b ? a : b);
 
-int _findMatch(List<_Row> rows, String id, String cid) => rows.indexWhere((r) =>
-    (cid.isNotEmpty && r.entry.canonicalId == cid) ||
-    (id.isNotEmpty && (r.entry.favoriteId == id || r.entry.cachedTrackId == id)));
+bool _matches(StationPlaylistEntry a, StationPlaylistEntry b) =>
+    (a.canonicalId.isNotEmpty && a.canonicalId == b.canonicalId) ||
+    [a.favoriteId, a.cachedTrackId].any((id) =>
+        id != null && id.isNotEmpty && (id == b.favoriteId || id == b.cachedTrackId));
+
+int _favTs(MusicFavorite f) => _maxTs([f.stats.lastPlayedAtMs, f.createdAtMs]);
+
+_Row _mergeRows(_Row x, _Row y, String? playingFavId, String? playingCachedId) {
+  final a = x.entry, b = y.entry;
+  final isFav = a.favorite != null || b.favorite != null;
+  final fKeepA = playingFavId != null && a.favoriteId == playingFavId;
+  final fKeepB = playingFavId != null && b.favoriteId == playingFavId;
+  final p = isFav
+      ? ((fKeepA || (a.favorite != null && !fKeepB && (b.favorite == null || _favTs(a.favorite!) >= _favTs(b.favorite!)))) ? a : b)
+      : (b.lastPlayedAtMs > a.lastPlayedAtMs ? b : a);
+  final o = identical(p, a) ? b : a;
+  final cSrc = (playingCachedId != null && a.cachedTrackId == playingCachedId) ? a
+      : (playingCachedId != null && b.cachedTrackId == playingCachedId) ? b
+      : (b.cachedTrackId != null && (a.cachedTrackId == null || b.lastPlayedAtMs > a.lastPlayedAtMs || a.favorite != null) ? b : a);
+  final cid = p.canonicalId.isNotEmpty ? p.canonicalId : o.canonicalId;
+  return (
+    entry: StationPlaylistEntry(
+      key: cid.isNotEmpty ? cid : (isFav ? p.favoriteId! : (cSrc.cachedTrackId ?? p.key)),
+      canonicalId: cid, stationId: p.stationId,
+      source: isFav ? StationPlaylistEntrySource.favorite : StationPlaylistEntrySource.cached,
+      title: p.title.isNotEmpty ? p.title : o.title,
+      durationMs: p.durationMs > 0 ? p.durationMs : o.durationMs,
+      bpm: p.bpm ?? o.bpm, lyricId: p.lyricId ?? o.lyricId,
+      isVocal: isFav ? (p.favorite!.isVocal ?? o.isVocal) : p.isVocal,
+      isFavorited: isFav, favoriteStatus: isFav ? TakeFavoriteStatus.saved : TakeFavoriteStatus.notFavorited,
+      lastPlayedAtMs: _maxTs([a.lastPlayedAtMs, b.lastPlayedAtMs]),
+      cachedTrackId: cSrc.cachedTrackId, cachedTrack: cSrc.cachedTrack,
+      favoriteId: isFav ? p.favoriteId : null, favorite: isFav ? p.favorite : null,
+    ),
+    createdAtMs: _maxTs([x.createdAtMs, y.createdAtMs]),
+  );
+}
+
+void _mergeInto(List<_Row> rows, _Row inc, String? playingFavId, String? playingCachedId) {
+  var acc = inc;
+  for (var changed = true; changed;) {
+    changed = false;
+    for (var i = rows.length - 1; i >= 0; i--) {
+      if (!_matches(rows[i].entry, acc.entry)) continue;
+      acc = _mergeRows(rows.removeAt(i), acc, playingFavId, playingCachedId);
+      changed = true;
+    }
+  }
+  rows.add(acc);
+}
 
 int _findCurrent(List<_Row> rows, String? favId, String? cachedId, String segId, String? cid) {
   if (favId != null && favId.isNotEmpty) {
@@ -88,46 +135,12 @@ List<StationPlaylistEntry> buildStationPlaylist({
   final rows = <_Row>[];
   for (final f in favorites) {
     if (f.presetId != stationId) continue;
-    final ts = _maxTs([f.stats.lastPlayedAtMs, f.createdAtMs]);
-    final i = _findMatch(rows, f.id, f.canonicalId);
-    if (i >= 0) {
-      if (ts > rows[i].entry.lastPlayedAtMs) rows[i] = (entry: _fromFav(f, ts), createdAtMs: f.createdAtMs);
-    } else {
-      rows.add((entry: _fromFav(f, ts), createdAtMs: f.createdAtMs));
-    }
+    _mergeInto(rows, (entry: _fromFav(f, _favTs(f)), createdAtMs: f.createdAtMs), playingFavoriteId, playingCachedId);
   }
   for (final c in recentTracks) {
     if (c.presetId != stationId || (isUnplayedCached(c.id) && c.id != playingCachedId)) continue;
     final ts = _maxTs([c.stats.lastPlayedAtMs, c.lastAccessedAtMs, c.createdAtMs]);
-    final i = _findMatch(rows, c.id, c.canonicalId);
-    if (i >= 0) {
-      final prev = rows[i].entry;
-      final fav = prev.favorite;
-      if (fav != null) {
-        final cid = fav.canonicalId.isNotEmpty ? fav.canonicalId : c.canonicalId;
-        final ft = sanitizeFavoriteTitle(fav.title);
-        rows[i] = (
-          entry: StationPlaylistEntry(
-            key: cid.isNotEmpty ? cid : fav.id, canonicalId: cid,
-            source: StationPlaylistEntrySource.favorite, stationId: stationId,
-            title: ft.isNotEmpty ? ft : sanitizeFavoriteTitle(c.title),
-            durationMs: fav.durationMs > 0 ? fav.durationMs : c.durationMs,
-            bpm: fav.bpm ?? c.bpm, lyricId: fav.lyricId ?? c.lyricId,
-            isVocal: fav.isVocal ?? c.isVocal, isFavorited: true,
-            favoriteStatus: TakeFavoriteStatus.saved,
-            lastPlayedAtMs: _maxTs([prev.lastPlayedAtMs, ts]),
-            cachedTrackId: prev.cachedTrackId == playingCachedId && playingCachedId != null ? prev.cachedTrackId : c.id,
-            favoriteId: fav.id, favorite: fav,
-            cachedTrack: prev.cachedTrackId == playingCachedId && playingCachedId != null ? prev.cachedTrack : c,
-          ),
-          createdAtMs: _maxTs([rows[i].createdAtMs, c.createdAtMs]),
-        );
-      } else if (ts > prev.lastPlayedAtMs) {
-        rows[i] = (entry: _fromCached(c, ts), createdAtMs: c.createdAtMs);
-      }
-    } else {
-      rows.add((entry: _fromCached(c, ts), createdAtMs: c.createdAtMs));
-    }
+    _mergeInto(rows, (entry: _fromCached(c, ts), createdAtMs: c.createdAtMs), playingFavoriteId, playingCachedId);
   }
   StationPlaylistEntry? current;
   if (hasActiveTrack && activeStationId == stationId && !isBenchmarkActive) {

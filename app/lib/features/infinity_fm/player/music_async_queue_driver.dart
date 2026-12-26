@@ -327,6 +327,7 @@ class MusicAsyncQueueDriver {
         }
         final epoch = _currentSessionEpoch();
         _onJobCompleted?.call(segId, event.productionProducedMs);
+        _markUnplayedFresh(segId);
         _committingSegmentId = segId;
         _clearActiveJob();
         _progressTracker.update(
@@ -358,7 +359,6 @@ class MusicAsyncQueueDriver {
             // occurring during history reload never stage or play stale audio.
             final revoked = _isRevokedLyricId?.call(meta?.lyricId) ?? false;
             if (!revoked) {
-              _markUnplayedFresh(segId);
               _onCommitPendingFavorites(segId);
             }
             // Hard invariant: NEVER interrupt a playing or paused foreground track.
@@ -469,9 +469,9 @@ class MusicAsyncQueueDriver {
     _waitingResumeForCommit = false;
   }
 
-  void clearLocalStateOnly() {
+  void clearLocalStateOnly({bool clearUnplayed = false}) {
     _nextStartSeq++;
-    _unplayedFreshIds.clear();
+    if (clearUnplayed) _unplayedFreshIds.clear();
     _committingSegmentId = null;
     _pausedReadySegmentId = null;
     _waitingResumeForCommit = false;
