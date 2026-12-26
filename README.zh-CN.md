@@ -1,7 +1,7 @@
 https://github.com/user-attachments/assets/77ac439b-33ad-436b-aca7-c312dbc2bb0a
 
 <p align="center">
-  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/#ios-waitlist">iOS 版预约 ↗</a>
+  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/"><strong>在线试听体验 ↗</strong></a> &nbsp;|&nbsp; <a href="https://keanji-x.github.io/bellbird/#ios-waitlist">iOS 版预约 ↗</a> &nbsp;|&nbsp; QQ 交流群：<code>1011740043</code>
 </p>
 
 # Bellbird
@@ -61,7 +61,7 @@ Bellbird 是一款开源、极速的 Android 离线 AI 音频引擎，让多款�
 
 遇到断音、加载失败或朗读异常时，请注明手机型号、系统版本、Core 主程序版本、`.bbpack` 模型 ID 与版本，以及使用的阅读器和倍速。提交前请移除个人信息和私人书稿。
 
-[反馈问题](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml)　·　[提交设备记录](https://github.com/keanji-x/bellbird/blob/main/docs/AI_ONBOARDING.zh-CN.md)
+[反馈问题](https://github.com/keanji-x/bellbird/issues/new?template=bug_report.yml)　·　[提交设备记录](https://github.com/keanji-x/bellbird/blob/main/docs/AI_ONBOARDING.zh-CN.md)　·　QQ 交流群：`1011740043`
 
 <details>
 <summary>硬件兼容与权限说明</summary>
