@@ -31,7 +31,7 @@ Bellbird 是一款开源、极速的 Android 离线 AI 音频引擎，让多款�
 <!-- support:start -->
 支持高通骁龙 5 代旗舰（v85 / v81 / v79 / v75 / v73，骁龙 8 Gen 2 及以上，QAIRT 2.53.0），并通过内置 LiteRT v2.5.0 实验性支持联发科天玑 / Google Tensor NPU；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。 [安装指南 ↗](https://keanji-x.github.io/bellbird/download.html?lang=zh)
 
-1. **安装 1 个高通多架构主程序 APK。** [下载 61.4 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.4.1/bellbird-v0.4.1-qcom-arm64.apk)
+1. **安装 1 个高通多架构主程序 APK。** [下载 62.8 MB APK](https://github.com/keanji-x/bellbird/releases/download/v0.5.0/bellbird-v0.5.0-qcom-arm64.apk)
 2. **打开 Bellbird，在全屏模型页选源直下 `.bbpack`。** 支持 [国内站 ModelScope](https://modelscope.cn/models/KeanjiX/bellbird)、[国际站 Hugging Face](https://huggingface.co/xiejiann/bellbird) 或本地文件夹导入。
 
 | 芯片 | 架构 | 机型记录 | 模型状态 |
