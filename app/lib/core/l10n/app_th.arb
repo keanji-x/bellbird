@@ -576,7 +576,7 @@
   "radioStationPlaylistSection": "เพลย์ลิสต์ของคลื่น",
   "radioNowPlayingBadge": "กำลังเล่น",
   "radioPlaylistPausedBadge": "หยุดชั่วคราว",
-  "radioPlaylistLiveTag": "สด",
+  "radioPlaylistLiveTag": "เมื่อสักครู่",
   "radioPlaylistCacheNote": "เพลงที่ไม่ได้บันทึกจะแคชอัตโนมัติสูงสุด 24 เพลงล่าสุด",
   "radioPlaylistEmptyHint": "ยังไม่มีเพลงที่เล่นในคลื่นนี้",
   "radioPlaylistBackTooltip": "กลับไปเพลย์ลิสต์",

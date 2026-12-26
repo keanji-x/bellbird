@@ -1914,7 +1914,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get radioPlaylistPausedBadge => 'Paused';
 
   @override
-  String get radioPlaylistLiveTag => 'Live';
+  String get radioPlaylistLiveTag => 'Just now';
 
   @override
   String get radioPlaylistCacheNote =>

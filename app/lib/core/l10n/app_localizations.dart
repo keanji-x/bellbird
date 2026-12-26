@@ -3565,7 +3565,7 @@ abstract class AppLocalizations {
   /// No description provided for @radioPlaylistLiveTag.
   ///
   /// In en, this message translates to:
-  /// **'Live'**
+  /// **'Just now'**
   String get radioPlaylistLiveTag;
 
   /// No description provided for @radioPlaylistCacheNote.

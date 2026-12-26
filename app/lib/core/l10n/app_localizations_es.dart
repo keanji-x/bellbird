@@ -1928,7 +1928,7 @@ class AppLocalizationsEs extends AppLocalizations {
   String get radioPlaylistPausedBadge => 'En pausa';
 
   @override
-  String get radioPlaylistLiveTag => 'En vivo';
+  String get radioPlaylistLiveTag => 'Ahora';
 
   @override
   String get radioPlaylistCacheNote =>

@@ -576,7 +576,7 @@
   "radioStationPlaylistSection": "Lista de la emisora",
   "radioNowPlayingBadge": "Reproduciendo",
   "radioPlaylistPausedBadge": "En pausa",
-  "radioPlaylistLiveTag": "En vivo",
+  "radioPlaylistLiveTag": "Ahora",
   "radioPlaylistCacheNote": "Las pistas sin guardar se guardan hasta las últimas 24",
   "radioPlaylistEmptyHint": "Aún no hay pistas en esta emisora",
   "radioPlaylistBackTooltip": "Volver a la lista",
