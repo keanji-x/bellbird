@@ -4107,6 +4107,70 @@ void main() {
       expect(find.byKey(const Key('model_import_progress_strip')), findsNothing);
     },
   );
+
+  testWidgets(
+    'available music_generation catalog row displays modelCapMusicGen tag in ZH and EN',
+    (tester) async {
+      const guide = DeviceModelGuideInfo(
+        displaySocCode: 'SM8750',
+        hexagonArch: 'v79',
+        supportTier: 'verified',
+        appVersionCode: 50099,
+      );
+      const remoteJson = '''
+{"schemaVersion":1,"updatedAt":"2026-12-26","models":[
+  {"id":"voxcpm2","name":"VoxCPM2 2.0B","sizeBytes":1620019325,"capabilities":["tts","voice_clone"],"status":"available","targets":{"v79":{"version":"model-v4","fileName":"bellbird-voxcpm2-v79.bbpack","sizeBytes":1620019325,"sha256":"","minAppVersionCode":40099,"cnPath":"","intlUrl":""}}},
+  {"id":"music_gen","name":"ACE Music V1 Flash","sizeBytes":4657267879,"capabilities":["music_generation"],"status":"available","targets":{"v79":{"version":"ace-v7","fileName":"bellbird-ace-v79.bbpack","sizeBytes":4657267879,"sha256":"","minAppVersionCode":50099,"cnPath":"","intlUrl":""}}}
+]}
+''';
+
+      for (final (locale, lang, expectedTag) in const [
+        (Locale('zh', 'CN'), AppLanguage.zh, '音乐生成'),
+        (Locale('en', 'US'), AppLanguage.en, 'Music generation'),
+        (Locale('es', 'ES'), AppLanguage.es, 'Generación musical'),
+      ]) {
+        tester.platformDispatcher.localesTestValue = [locale];
+        tester.platformDispatcher.localeTestValue = locale;
+        final bridge = FakeVoicePlatformBridge(
+          voices: const [],
+          engineStatus: const EngineStatus(ready: false),
+          deviceModelGuideInfo: guide,
+        )..remoteCatalogJson = remoteJson;
+
+        await tester.pumpWidget(
+          MaterialApp(
+            key: ValueKey('music_cap_tag_${locale.languageCode}'),
+            home: AppLanguageScope(
+              controller: AppLanguageController(lang),
+              child: Scaffold(
+                body: ModelSelectionPage(
+                  bridge: bridge,
+                  palette: MorandiPalette.slateMist,
+                  guide: guide,
+                  engineStatus: bridge.engineStatus,
+                  onboarding: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final musicRow = find.byKey(const Key('model_row_music_gen'));
+        expect(
+          find.descendant(
+            of: musicRow,
+            matching: find.text('ACE Music V1 Flash'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: musicRow, matching: find.text(expectedTag)),
+          findsOneWidget,
+        );
+      }
+    },
+  );
 }
 
 class _CompleterImportBridge extends FakeVoicePlatformBridge {
