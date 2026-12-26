@@ -123,6 +123,7 @@ class MusicAsyncQueueDriver {
   /// is now entering foreground playback for the very first time (not a replay).
   bool consumeUnplayedFresh(String segId) =>
       segId.isNotEmpty && _unplayedFreshIds.remove(segId);
+  bool isUnplayedFresh(String segId) => segId.isNotEmpty && _unplayedFreshIds.contains(segId);
   bool get isCommitting => _committingSegmentId != null;
   bool get isWaitingForResume => _waitingResumeForCommit;
   String? get pausedReadySegmentId => _pausedReadySegmentId;
