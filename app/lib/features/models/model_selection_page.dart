@@ -206,8 +206,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
       switch (cap) {
         case ModelCapability.voiceClone:
           labels.add(s.modelCapVoiceClone);
-        case ModelCapability.tts:
         case ModelCapability.musicGeneration:
+          labels.add(s.modelCapMusicGen);
+        case ModelCapability.tts:
         case ModelCapability.unknown:
           break;
       }
