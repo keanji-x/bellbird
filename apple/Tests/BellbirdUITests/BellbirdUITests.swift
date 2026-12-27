@@ -143,4 +143,73 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertTrue(initRec.snapshot()[0].0.hasSuffix("/model.qtts"))
         XCTAssertTrue(initRec.snapshot()[0].1.hasSuffix("/accel/coreml"))
     }
+
+    func testLocalizedStationDisplayNamesAndCleanLyricPreview() {
+        let expected: [String: String] = [
+            "lofi_piano": "深夜钢琴", "rainy_jazz": "雨夜爵士", "morning_folk": "晨光木吉他",
+            "focus_ambient": "专注白噪", "city_pop": "日落合成器", "tea_chamber": "茶室弦乐", "indie_vocal": "轻吟民谣",
+        ]
+        for st in FmStation.defaultStations {
+            XCTAssertEqual(st.localizedDisplayName, expected[st.id])
+        }
+        let custom = FmStation(id: "custom_my_tape", name: "My Tape", frequencyMhz: 99.2, caption: "warm tape", bpm: 88, keyscale: "C major")
+        XCTAssertEqual(custom.localizedDisplayName, "My Tape")
+        let preview = RadioViewModel.cleanLyricPreview("[verse]\n第一行歌词\n[chorus]\n第二行歌词")
+        XCTAssertEqual(preview, "第一行歌词 · 第二行歌词")
+        XCTAssertFalse(preview.contains("["))
+    }
+
+    @MainActor
+    func testInChassisNavigationComposerTuneLyricAndBootLifecycle() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.0), demoEngine: DemoBellbirdEngine(durationSecs: 1.0), trackStore: trackStore, modelStore: modelStore, outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+
+        XCTAssertEqual(vm.currentRoute, .stage)
+        vm.navigate(to: .composer)
+        XCTAssertEqual(vm.currentRoute, .composer)
+        XCTAssertTrue(vm.lastNavigationForward)
+        vm.navigate(to: .library(.playlist))
+        vm.navigate(to: .library(.favorites))
+        XCTAssertEqual(vm.routeStack.count, 3)
+        vm.popRoute()
+        XCTAssertEqual(vm.currentRoute, .library(.playlist))
+        XCTAssertFalse(vm.lastNavigationForward)
+        vm.navigate(to: .composer)
+        XCTAssertEqual(vm.currentRoute, .composer)
+        XCTAssertEqual(vm.routeStack.count, 1)
+        vm.popToRoot()
+        XCTAssertEqual(vm.currentRoute, .stage)
+
+        let target = vm.stations[3]
+        vm.navigate(to: .composer)
+        vm.applyComposerTune(station: target, bpm: 108, caption: "crisp tape synth", renderMode: .studio, playNow: true)
+        XCTAssertEqual(vm.currentRoute, .stage)
+        XCTAssertEqual(vm.currentStation.id, target.id)
+        XCTAssertEqual(vm.previousStationFrequencyMhz, vm.stations[0].frequencyMhz)
+        XCTAssertEqual(vm.customBpmOverride, 108)
+        XCTAssertEqual(vm.customCaptionOverride, "crisp tape synth")
+        XCTAssertEqual(vm.renderMode, .studio)
+
+        vm.navigate(to: .lyrics(nil))
+        vm.saveAndSingLyric(id: vm.lyricDrafts.first?.id, title: "雨夜来信", rawLyrics: "[verse]\n灯影落在窗台")
+        XCTAssertEqual(vm.currentRoute, .stage)
+        XCTAssertTrue(vm.lyricDrafts.contains { $0.title == "雨夜来信" && !$0.isBuiltIn })
+
+        vm.previewChoreographyProgress = 0.55
+        XCTAssertEqual(vm.generationProgressFraction, 0.55, accuracy: 0.001)
+        vm.previewChoreographyProgress = nil
+
+        let localModel = root.appendingPathComponent("local_boot")
+        try FileManager.default.createDirectory(at: localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc"), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        vm.importLocalModelDirectory(at: localModel)
+        vm.togglePlayPause()
+        let settled = await waitUntil { !vm.isBootstrappingModel && vm.bootProgress == 1.0 }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(vm.bootStepIndex, 2)
+    }
 }
