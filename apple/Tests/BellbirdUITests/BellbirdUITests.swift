@@ -1,0 +1,146 @@
+import BellbirdCore
+import Foundation
+import XCTest
+@testable import BellbirdUI
+
+private final class SilentAudioPort: AudioOutputPortProtocol, @unchecked Sendable {
+    private let q = DispatchQueue(label: "test.silent.audio")
+    func startIfNeeded() throws {}
+    func schedulePcm16(_ pcm: Data, callbackMode: AudioScheduleCallbackMode, completion: (@Sendable () -> Void)?) throws {
+        q.asyncAfter(deadline: .now() + .milliseconds(15)) { completion?() }
+    }
+    func pause() {}
+    func resume() throws {}
+    func stop() {}
+    func setInterruptionHandler(_ handler: (@Sendable (AudioInterruptionEvent) -> Void)?) {}
+}
+
+private final class SilentNowPlayingPort: NowPlayingPortProtocol, @unchecked Sendable {
+    func updateNowPlaying(title: String, subtitle: String?, durationMs: Int, elapsedMs: Int, isPlaying: Bool) {}
+    func clearNowPlaying() {}
+    func configureRemoteCommands(onPlay: (@Sendable () -> Void)?, onPause: (@Sendable () -> Void)?, onNext: (@Sendable () -> Void)?, onSeekMs: (@Sendable (Int) -> Void)?) {}
+}
+
+private final class FakeWarmupPort: ModelWarmupPortProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var warmedNames: [String] = []
+    func compileAndWarmupModel(at mlmodelcUrl: URL) throws { lock.withLock { warmedNames.append(mlmodelcUrl.deletingPathExtension().lastPathComponent) } }
+    func names() -> [String] { lock.withLock { warmedNames } }
+}
+
+private final class InitRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [(String, String)] = []
+    func record(_ p: String, _ c: String) { lock.withLock { calls.append((p, c)) } }
+    func snapshot() -> [(String, String)] { lock.withLock { calls } }
+}
+
+final class BellbirdUITests: XCTestCase {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellbird_ui_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @MainActor
+    private func waitUntil(_ timeout: TimeInterval = 3.0, condition: @MainActor () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return false
+    }
+
+    func testMorandiPalettesAndStationMapping() {
+        XCTAssertEqual(MorandiPalette.allPalettes.count, 8)
+        XCTAssertEqual(MorandiPalette.byIndex(0).key, "dusty_rose")
+        XCTAssertTrue(MorandiPalette.byIndex(3).key == "oat_khaki" && MorandiPalette.byIndex(3).isLight)
+        XCTAssertTrue(MorandiPalette.byIndex(6).key == "celadon_porcelain" && MorandiPalette.byIndex(6).isLight)
+        XCTAssertFalse(MorandiPalette.byIndex(1).isLight)
+        XCTAssertEqual(MorandiPalette.byKey("oat_aluminum")?.paletteIndex, 3)
+        XCTAssertEqual(MorandiPalette.byIndex(8).key, "dusty_rose")
+        XCTAssertEqual(Set(FmStation.defaultStations.map(\.paletteIndex)).count, 7)
+        XCTAssertTrue(FmStation.defaultStations.allSatisfy { (0..<8).contains($0.paletteIndex) })
+    }
+
+    func testVisibleVocalLinesAndLyricTimings() {
+        let raw = "[intro]\n\n[verse]\nLine one\n[interlude]\n[chorus]\nSecond longer line\n[outro]\n"
+        let lines = RadioViewModel.visibleVocalLines(from: raw)
+        XCTAssertEqual(lines, ["Line one", "Second longer line"])
+        let timings = [
+            LyricLineTiming(lineIndex: 0, startMs: 4_000, endMs: 7_500),
+            LyricLineTiming(lineIndex: 1, startMs: 8_000, endMs: 12_000),
+        ]
+        XCTAssertNil(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 1_500, durationMs: 15_000, timings: timings))
+        XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 4_000, durationMs: 15_000, timings: timings), 0)
+        XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 9_000, durationMs: 15_000, timings: timings), 1)
+        // Fallback linear interpolation without timings
+        XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 1_000, durationMs: 10_000, timings: nil), 0)
+        XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 8_000, durationMs: 10_000, timings: nil), 1)
+    }
+
+    @MainActor
+    func testRadioViewModelDemoPlaybackFavoriteAndCrud() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let warmup = FakeWarmupPort(), initRec = InitRecorder()
+        let realEngine = DemoBellbirdEngine(durationSecs: 1.5) { initRec.record($0, $1) }
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: warmup)
+        let vm = RadioViewModel(realEngine: realEngine, demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+        XCTAssertTrue(vm.isDemoMode)
+
+        // Play demo track, verify archive + natural endless continuation + unique IDs
+        vm.togglePlayPause()
+        let continued = await waitUntil { vm.recentTracks.count >= 2 }
+        XCTAssertTrue(continued)
+        XCTAssertEqual(Set(vm.recentTracks.map(\.id)).count, vm.recentTracks.count)
+        let latest = try XCTUnwrap(vm.recentTracks.first)
+        vm.playCachedTrack(latest)
+        vm.toggleFavoriteCurrent()
+        XCTAssertTrue(vm.currentTrackIsFavorite)
+        XCTAssertEqual(vm.favorites.count, 1)
+        let fav = vm.favorites[0]
+        vm.playFavorite(fav)
+        vm.playMoreLike(fav)
+
+        vm.selectStation(vm.stations[2])
+        XCTAssertEqual(vm.currentStation.id, vm.stations[2].id)
+        vm.seek(ms: 500)
+        XCTAssertEqual(vm.elapsedMs, 500)
+
+        // Custom station & lyric draft CRUD
+        let custom = FmStation(id: "custom_rain", name: "Rain", frequencyMhz: 100.4, caption: "rainy vinyl keys", bpm: 80, keyscale: "D minor", paletteIndex: 6)
+        vm.saveCustomStation(custom)
+        XCTAssertTrue(vm.stations.contains { $0.id == "custom_rain" })
+        vm.deleteCustomStation(id: "custom_rain")
+        XCTAssertFalse(vm.stations.contains { $0.id == "custom_rain" })
+
+        let draft = LyricDraft(id: "draft_test", title: "Test", text: "[verse]\nHello night", inRadioPool: false, updatedAtMs: 100)
+        vm.saveLyricDraft(draft)
+        vm.toggleLyricInRadioPool(id: "draft_test")
+        XCTAssertTrue(vm.lyricDrafts.first { $0.id == "draft_test" }?.inRadioPool == true)
+        vm.deleteLyricDraft(id: "draft_test")
+        XCTAssertFalse(vm.lyricDrafts.contains { $0.id == "draft_test" })
+
+        // Local model import resets playbackState, warms up, and calls realEngine.initModel
+        let localModel = root.appendingPathComponent("local_ace")
+        let coremlDir = localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc")
+        try FileManager.default.createDirectory(at: coremlDir, withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        vm.importLocalModelDirectory(at: localModel)
+        XCTAssertEqual(vm.playbackState, .idle)
+        XCTAssertFalse(vm.isDemoMode)
+        vm.warmupActiveModel()
+        let warmed = await waitUntil { vm.activePack?.warmedUp == true && !vm.isWarmingUp }
+        XCTAssertTrue(warmed)
+        XCTAssertEqual(warmup.names(), ["stage_a"])
+        vm.togglePlayPause()
+        let inited = await waitUntil { !initRec.snapshot().isEmpty }
+        XCTAssertTrue(inited)
+        XCTAssertTrue(initRec.snapshot()[0].0.hasSuffix("/model.qtts"))
+        XCTAssertTrue(initRec.snapshot()[0].1.hasSuffix("/accel/coreml"))
+    }
+}
