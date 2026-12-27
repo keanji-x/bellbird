@@ -230,7 +230,7 @@ public struct MiniRadioBarView: View {
         let statusDotColor: Color = {
             if isBooting || isGenerating { return pal.accent }
             switch viewModel.playbackState {
-            case .playing: return pal.accent
+            case .playing, .generating: return pal.accent
             case .paused: return pal.iconMuted
             case .error: return pal.danger
             case .idle: return pal.ink.opacity(0.24)
