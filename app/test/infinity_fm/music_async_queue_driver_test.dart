@@ -46,7 +46,6 @@ void main() {
       await pumpEventQueue();
       expect(fake.musicRenderToCacheCalls, hasLength(1));
       expect(ctrl.prebuffering, isTrue);
-      expect(ctrl.isPromotedBuffering, isFalse);
 
       final job1 = fake.musicRenderToCacheCalls.single;
       final job1Req = jsonDecode(job1.requestJson) as Map<String, dynamic>;

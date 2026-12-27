@@ -4,8 +4,6 @@ package io.bellbird.tts.music
 /** Pure JVM thermal backoff advice mapping Android `PowerManager.THERMAL_STATUS_*` levels. */
 internal data class MusicThermalAdvice(
     val levelName: String,
-    val prebufferTriggerRatio: Double,
-    val prebufferCooldownMs: Long,
     val allowPrebuffer: Boolean,
     val perfDegraded: Boolean,
 )
@@ -47,37 +45,27 @@ internal object MusicThermalPolicy {
     /**
      * Resolves prebuffer/scheduler thermal advice directly from `max(osStatus, batteryLevel)` so
      * Dart sees real `MODERATE`/`SEVERE` levels before skin temperature exceeds 40 °C.
-     * `MODERATE` keeps `prebufferCooldownMs = 0L` so playback shifts toward local tracks smoothly
-     * without introducing artificial hard stalls.
      */
     fun fromPrebufferStatus(osStatus: Int, batteryTenthsC: Int): MusicThermalAdvice =
         fromStatus(effectiveThermalLevel(osStatus, batteryTenthsC))
 
     val NORMAL = MusicThermalAdvice(
         levelName = "normal",
-        prebufferTriggerRatio = 0.30,
-        prebufferCooldownMs = 0L,
         allowPrebuffer = true,
         perfDegraded = false,
     )
     val MODERATE = MusicThermalAdvice(
         levelName = "moderate",
-        prebufferTriggerRatio = 0.30,
-        prebufferCooldownMs = 0L,
         allowPrebuffer = true,
         perfDegraded = false,
     )
     val SEVERE = MusicThermalAdvice(
         levelName = "severe",
-        prebufferTriggerRatio = 0.70,
-        prebufferCooldownMs = 6_000L,
         allowPrebuffer = true,
         perfDegraded = true,
     )
     val CRITICAL = MusicThermalAdvice(
         levelName = "critical",
-        prebufferTriggerRatio = 1.0,
-        prebufferCooldownMs = 10_000L,
         allowPrebuffer = false,
         perfDegraded = true,
     )
@@ -192,81 +180,26 @@ internal class ThermalStatusPublisher(
 }
 
 /**
- * Cancellable thermal gate shared by `StereoMusicPlayer` and pure JVM unit tests.
- * Ensures `stop()` / `destroy()` / `startSegment()` wake cooldown sleeps immediately.
+ * Shared thermal state holder for `StereoMusicPlayer` and pure JVM unit tests.
  */
 internal class MusicPrebufferThermalGate(
     initialStatus: Int = MusicThermalPolicy.STATUS_NONE,
-    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
-    private val monitor = Object()
     @Volatile private var advice: MusicThermalAdvice = MusicThermalPolicy.fromStatus(initialStatus)
 
     fun updateStatus(status: Int): MusicThermalAdvice {
         val next = MusicThermalPolicy.fromStatus(status)
-        synchronized(monitor) {
-            advice = next
-            monitor.notifyAll()
-        }
+        advice = next
         return next
     }
 
     fun updateState(osStatus: Int, batteryTenthsC: Int): MusicThermalAdvice {
         val next = MusicThermalPolicy.fromPrebufferStatus(osStatus, batteryTenthsC)
-        synchronized(monitor) {
-            advice = next
-            monitor.notifyAll()
-        }
+        advice = next
         return next
     }
 
     fun currentAdvice(): MusicThermalAdvice = advice
 
     fun canStartPrebuffer(): Boolean = advice.allowPrebuffer
-
-    fun wakeAll() = synchronized(monitor) {
-        monitor.notifyAll()
-    }
-
-    /**
-     * Waits for [MusicThermalAdvice.prebufferCooldownMs] if > 0 without blocking cancellation.
-     * Returns `true` when prebuffering is still permitted after the cooldown completes.
-     */
-    fun awaitCooldown(isCancelled: () -> Boolean): Boolean =
-        awaitCooldown(isCancelled = isCancelled, shouldBypass = { false })
-
-    /**
-     * Waits for [MusicThermalAdvice.prebufferCooldownMs] if > 0 without blocking cancellation.
-     * Returns `true` when prebuffering is still permitted after the cooldown completes or when
-     * [shouldBypass] becomes `true` (e.g. promoted to foreground) while not cancelled.
-     */
-    fun awaitCooldown(
-        isCancelled: () -> Boolean,
-        shouldBypass: () -> Boolean,
-        onBeforeWaitForTest: (() -> Unit)? = null,
-    ): Boolean {
-        synchronized(monitor) {
-            if (isCancelled()) return false
-            if (shouldBypass()) return true
-            val initial = advice
-            if (!initial.allowPrebuffer) return false
-            val waitMs = initial.prebufferCooldownMs
-            if (waitMs <= 0L) return true
-            val deadline = clockMs() + waitMs
-            while (!isCancelled()) {
-                if (shouldBypass()) return true
-                val cur = advice
-                if (!cur.allowPrebuffer) return false
-                val remaining = deadline - clockMs()
-                if (remaining <= 0L) return true
-                onBeforeWaitForTest?.invoke()
-                try {
-                    monitor.wait(remaining.coerceAtMost(250L))
-                } catch (_: InterruptedException) {
-                    return false
-                }
-            }
-            return false
-        }
-    }
 }

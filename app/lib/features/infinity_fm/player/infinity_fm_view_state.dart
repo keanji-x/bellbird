@@ -41,16 +41,12 @@ class InfinityFmViewState {
     this.prebufferProgress = 0.0,
     this.waitingForLatePrebuffer = false,
     this.isWaitingBackgroundPrebuffer = false,
-    this.isPromotedBuffering = false,
     this.prebufferStage = MusicGenStage.none,
-    this.prebufferStageCurrent = 0,
-    this.prebufferStageTotal = 0,
     this.positionMs = 0,
     this.durationMs = 0,
     this.seekableMs = 0,
     this.waveformPeaks = const [],
     this.bufferedNext = false,
-    this.bufferedMs = 0,
     this.stagedReplayReady = false,
     this.upNextSource,
     this.prebuffering = false,
@@ -61,14 +57,12 @@ class InfinityFmViewState {
     this.recentTrackCount = 0,
     this.savedBannerActive = false,
     this.saveFailedBanner = false,
-    this.segmentsPlayed = 0,
     this.errorMessage,
     this.thermalLevel = 'normal',
     this.pausedWaitingCooldown = false,
     this.isFavorited = false,
     this.savingFavorite = false,
     this.segmentId = '',
-    this.prebufferedSegmentId,
     this.resumeLyrics = '',
     this.activeTrackLyrics,
     this.isLockedOneShot = false,
@@ -181,16 +175,12 @@ class InfinityFmViewState {
       prebufferProgress: controller.prebufferProgress,
       waitingForLatePrebuffer: controller.waitingForLatePrebuffer,
       isWaitingBackgroundPrebuffer: controller.isWaitingBackgroundPrebuffer,
-      isPromotedBuffering: controller.isPromotedBuffering,
       prebufferStage: controller.prebufferStage,
-      prebufferStageCurrent: controller.prebufferStageCurrent,
-      prebufferStageTotal: controller.prebufferStageTotal,
       positionMs: controller.positionMs,
       durationMs: controller.durationMs,
       seekableMs: controller.seekableMs,
       waveformPeaks: controller.waveformPeaks,
       bufferedNext: controller.bufferedNext,
-      bufferedMs: controller.bufferedMs,
       stagedReplayReady: controller.stagedReplayReady,
       upNextSource: controller.upNextSource,
       prebuffering: controller.prebuffering,
@@ -201,7 +191,6 @@ class InfinityFmViewState {
       recentTrackCount: controller.recentTracks.length,
       savedBannerActive: controller.savedBannerActive,
       saveFailedBanner: controller.saveFailedBanner,
-      segmentsPlayed: controller.segmentsPlayed,
       errorMessage: controller.errorMessage,
       thermalLevel: controller.thermalLevel,
       pausedWaitingCooldown: controller.pausedWaitingCooldown,
@@ -213,7 +202,6 @@ class InfinityFmViewState {
           takeFav == TakeFavoriteStatus.saving ||
           takeFav == TakeFavoriteStatus.pendingEof,
       segmentId: controller.segmentId,
-      prebufferedSegmentId: controller.prebufferedSegmentId,
       resumeLyrics: resumeLyrics,
       activeTrackLyrics: activeTrackLyrics,
       isLockedOneShot:
@@ -233,16 +221,12 @@ class InfinityFmViewState {
   final double prebufferProgress;
   final bool waitingForLatePrebuffer;
   final bool isWaitingBackgroundPrebuffer;
-  final bool isPromotedBuffering;
   final MusicGenStage prebufferStage;
-  final int prebufferStageCurrent;
-  final int prebufferStageTotal;
   final int positionMs;
   final int durationMs;
   final int seekableMs;
   final List<double> waveformPeaks;
   final bool bufferedNext;
-  final int bufferedMs;
   final bool stagedReplayReady;
   final String? upNextSource;
   final bool prebuffering;
@@ -253,14 +237,12 @@ class InfinityFmViewState {
   final int recentTrackCount;
   final bool savedBannerActive;
   final bool saveFailedBanner;
-  final int segmentsPlayed;
   final String? errorMessage;
   final String thermalLevel;
   final bool pausedWaitingCooldown;
   final bool isFavorited;
   final bool savingFavorite;
   final String segmentId;
-  final String? prebufferedSegmentId;
   final String resumeLyrics;
   /// When non-null, overrides [tune.effectiveLyrics] for an active favorite,
   /// playing cached track, frozen take snapshot, or idle resume candidate

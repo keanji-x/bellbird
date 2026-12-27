@@ -28,10 +28,6 @@ internal object StereoCrossfadeMixer {
     const val ALBUM_HEAD_FADE_FRAMES = (SAMPLE_RATE * 0.15).toInt()
     const val ALBUM_HEAD_FADE_BYTES = ALBUM_HEAD_FADE_FRAMES * FRAME_BYTES
 
-    /** 0.2 s short equal-power phase splice between rolling continuation segments. */
-    const val ROLLING_SPLICE_FRAMES = (SAMPLE_RATE * 0.2).toInt()
-    const val ROLLING_SPLICE_BYTES = ROLLING_SPLICE_FRAMES * FRAME_BYTES
-
     /** 0.25 s crisp short crossfade for manual skip next actions. */
     const val MANUAL_SKIP_FADE_FRAMES = (SAMPLE_RATE * 0.25).toInt()
     const val MANUAL_SKIP_FADE_BYTES = MANUAL_SKIP_FADE_FRAMES * FRAME_BYTES

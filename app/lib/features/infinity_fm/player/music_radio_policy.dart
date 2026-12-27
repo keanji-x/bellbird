@@ -5,8 +5,6 @@
 /// exercised directly in pure unit tests.
 library;
 
-import '../../../core/platform/models/music_playback_state.dart';
-
 /// Returns `false` for stale `EventChannel` snapshots belonging to an old
 /// segment/favorite or empty-ID `idle` initialization snapshots when a session
 /// target is already bound.
@@ -50,39 +48,10 @@ bool isMusicEventForCurrentSession({
           incomingSegmentId == handoffTargetSegmentId);
 }
 
-/// Progress fraction of the current segment at which automatic background
-/// prebuffering begins under the given device [thermalLevel].
-///
-/// `'moderate'` keeps the default `0.30` threshold so soft-landing NPU power
-/// scaling never stalls segment continuity.
-double prebufferTriggerRatioForThermal(String thermalLevel) =>
-    switch (thermalLevel) {
-      'severe' => 0.70,
-      'critical' => 1.0,
-      _ => 0.30,
-    };
-
 /// Whether background prebuffering and automatic segment continuation are
 /// permitted under the given device [thermalLevel].
 bool allowsAutoPrebufferForThermal(String thermalLevel) =>
     thermalLevel != 'critical';
-
-/// Whether a segment whose NPU stages have already released ([npuReleased]) may
-/// launch background prebuffering immediately to overlap next-segment NPU work
-/// with current-segment GPU decoding.
-///
-/// Permitted under `'normal'` and `'moderate'` thermal levels while
-/// `generating` or `playing`; only `'severe'` and `'critical'` fall back to
-/// backoff / pause so moderate thermal soft-landing never recreates gaps.
-bool shouldTriggerEarlyPrebuffer({
-  required bool npuReleased,
-  required String thermalLevel,
-  required MusicPlaybackState state,
-}) =>
-    npuReleased &&
-    (thermalLevel == 'normal' || thermalLevel == 'moderate') &&
-    (state == MusicPlaybackState.generating ||
-        state == MusicPlaybackState.playing);
 
 /// Stateful gate suppressing duplicate lockscreen / Bluetooth remote actions
 /// using monotonic sequence numbers when present, falling back to a 400 ms

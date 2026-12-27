@@ -295,18 +295,6 @@ internal class MusicWarmupCoordinator(private val lock: Any) {
         return if (shouldAbort()) WarmupJoinResult.ABORTED else WarmupJoinResult.READY
     }
 
-    fun awaitOrCancelForStart(
-        presetId: String,
-        shouldAbort: () -> Boolean,
-        pollMs: Long = 10L,
-        timeoutMs: Long = DEFAULT_START_JOIN_TIMEOUT_MS,
-    ): Boolean = awaitOrCancelForStartResult(
-        presetId = presetId,
-        shouldAbort = shouldAbort,
-        timeoutMs = timeoutMs,
-        pollMs = pollMs,
-    ) == WarmupJoinResult.READY
-
     companion object {
         const val DEFAULT_START_JOIN_TIMEOUT_MS = 20_000L
     }

@@ -294,17 +294,14 @@ class _InfinityFmCanvasState extends State<InfinityFmCanvas> {
     final showFullTuneChoreography =
         !widget.thermalCooldownBlocked &&
         _vs.state == MusicPlaybackState.generating &&
-        !_vs.isPromotedBuffering &&
         !isWaitingPrebuffer &&
         _vs.positionMs == 0;
     final showBreathingChoreography =
         !widget.thermalCooldownBlocked &&
         !showFullTuneChoreography &&
-        ((_vs.state == MusicPlaybackState.generating &&
-                _vs.isPromotedBuffering) ||
-            (isWaitingPrebuffer &&
-                (_vs.state == MusicPlaybackState.idle ||
-                    _vs.state == MusicPlaybackState.generating)));
+        isWaitingPrebuffer &&
+        (_vs.state == MusicPlaybackState.idle ||
+            _vs.state == MusicPlaybackState.generating);
 
     final effectiveLyrics = _vs.activeTrackLyrics != null
         ? _vs.activeTrackLyrics!.trim()

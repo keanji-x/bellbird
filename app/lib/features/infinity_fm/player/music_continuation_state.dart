@@ -6,7 +6,6 @@
 library;
 
 import '../../../core/platform/models/music_playback_state.dart';
-import 'music_radio_policy.dart';
 
 /// Tracks continuation flags and deduplicated segment counts across native
 /// playback snapshots, pause/resume transitions, and thermal recovery waits.
@@ -123,37 +122,6 @@ class MusicContinuationState {
       !prebuffering &&
       allowAutoPrebuffer &&
       !isPlayingFavorite;
-
-  /// Whether early NPU->GPU overlap prebuffering may be triggered right now.
-  bool canTriggerEarlyPrebuffer({
-    required bool allowAutoPrebuffer,
-    required bool isPlayingFavorite,
-    required String segmentId,
-    required String currentSegmentId,
-    required bool npuReleased,
-    required String thermalLevel,
-    required MusicPlaybackState state,
-    required bool bufferedNext,
-    required bool prebuffering,
-    required bool hasPrebufferedForSegment,
-  }) {
-    if (!allowAutoPrebuffer ||
-        isPlayingFavorite ||
-        !_continuousRadioActive ||
-        _bufferingPaused ||
-        segmentId.isEmpty ||
-        segmentId != currentSegmentId) {
-      return false;
-    }
-    return shouldTriggerEarlyPrebuffer(
-          npuReleased: npuReleased,
-          thermalLevel: thermalLevel,
-          state: state,
-        ) &&
-        !bufferedNext &&
-        !prebuffering &&
-        !hasPrebufferedForSegment;
-  }
 
   void onBeginContinuousPlay() {
     _explicitlyStopped = false;

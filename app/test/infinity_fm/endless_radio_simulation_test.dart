@@ -632,7 +632,6 @@ void main() {
     fake.emitMusicEvent(MusicPlaybackEvent(state: MusicPlaybackState.playing, segmentId: segA, positionMs: 2000, seekableMs: 28000, durationMs: 29440, eventSeq: 15));
     await pumpEventQueue();
     expect(ctrl.runwaySnapshot.safeRunwayMs, 26000);
-    expect(ctrl.isPromotedBuffering, isFalse);
 
     // R3b: vocal station with ONLY local instrumental under critical thermal plays it immediately!
     final vocalDraft = (await ctrl.saveLyricDraft(title: 'V', rawLyrics: '[verse]\nHello vocal'))!;

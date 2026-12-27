@@ -581,26 +581,3 @@ internal class DualSlotPlaybackCoordinator(
         stagedReplayLoading = stagedReplayState == "loading" && activeContinuousRadio && !explicitlyStopped,
     )
 }
-
-internal data class StreamEofCacheCursor(
-    val positionMs: Long,
-    val updateCursor: Boolean,
-)
-
-/** Caller must hold `stateLock`. Updates persistent resume cursor only for the active segment. */
-internal fun resolveStreamEofCacheCursor(
-    activeSegmentId: String,
-    streamSegmentId: String,
-    currentPositionMs: Long,
-): StreamEofCacheCursor =
-    if (activeSegmentId.isNotEmpty() && activeSegmentId == streamSegmentId) {
-        StreamEofCacheCursor(
-            positionMs = currentPositionMs.coerceAtLeast(0L),
-            updateCursor = true,
-        )
-    } else {
-        StreamEofCacheCursor(
-            positionMs = 0L,
-            updateCursor = false,
-        )
-    }
