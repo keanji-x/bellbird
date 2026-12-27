@@ -5,7 +5,7 @@ private func friendlyModelName(for pack: InstalledModelPack) -> String {
     let lower = pack.id.lowercased()
     let modelLower = pack.modelId.lowercased()
     if lower.hasPrefix("ace_flash") || lower.hasPrefix("ace-flash") || modelLower.hasPrefix("ace_flash") || modelLower.hasPrefix("ace-flash") {
-        return "ACE Flash 音乐引擎"
+        return "本地音乐引擎"
     }
     return pack.id
 }
@@ -156,7 +156,7 @@ public struct ModelDeckView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             BraunDetentBar(
                                 options: [
-                                    BraunDetentOption(value: false, label: "CoreML ANE"),
+                                    BraunDetentOption(value: false, label: "本地引擎"),
                                     BraunDetentOption(value: true, label: "演示合成"),
                                 ],
                                 selection: modeBinding,
@@ -171,7 +171,7 @@ public struct ModelDeckView: View {
 
                             if let active = viewModel.activePack {
                                 HStack(spacing: 10) {
-                                    Button("手动预热 ANE") { viewModel.warmupActiveModel() }
+                                    Button("重新准备引擎") { viewModel.warmupActiveModel() }
                                         .buttonStyle(BraunGlassButtonStyle())
                                         .disabled(viewModel.isModelBusy)
                                     Button { pendingDeletePack = active } label: {
