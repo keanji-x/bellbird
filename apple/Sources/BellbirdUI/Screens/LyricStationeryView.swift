@@ -21,9 +21,7 @@ public struct LyricStationeryView: View {
     private var compiledText: String { compileBlocksToLyrics(blocks) }
 
     private var hasSingableLyrics: Bool {
-        blocks.contains {
-            $0.kind.isVocal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        blocks.contains { $0.kind.isVocal && $0.text.contains { $0.isLetter || $0.isNumber } }
     }
 
     private func saveDraftOnly() {

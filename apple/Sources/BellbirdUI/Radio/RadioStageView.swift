@@ -59,7 +59,7 @@ public struct RadioStageView: View {
 
                 Spacer(minLength: 8)
 
-                Button { viewModel.toggleFavoriteCurrent() } label: {
+                Button { viewModel.requestToggleFavoriteCurrent() } label: {
                     BraunIcon(viewModel.currentTrackIsFavorite ? .heartFilled : .heart, size: 20, color: viewModel.currentTrackIsFavorite ? pal.accent : pal.iconMuted)
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())

@@ -33,7 +33,8 @@ public struct TerminalBootView: View {
                 labels: ["检查", "加载", "就绪"],
                 activeLabelIndex: min(2, max(0, viewModel.bootStepIndex)),
                 height: 42,
-                semanticLabel: "准备进度"
+                semanticLabel: "准备进度",
+                accessibilityValueText: ["检查模型", "加载引擎", "准备就绪"][min(2, max(0, viewModel.bootStepIndex))]
             )
             .padding(.horizontal, 8)
             if !viewModel.bootStageCaption.isEmpty {
@@ -88,7 +89,7 @@ public struct ModelDeckView: View {
             ChassisHeaderBar("模型") { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
-                    if viewModel.isImportingModel || !viewModel.importStatusLabel.isEmpty {
+                    if viewModel.isImportingModel {
                         VStack(alignment: .leading, spacing: 8) {
                             BraunLinearScale(
                                 value: viewModel.importProgress,
@@ -104,7 +105,7 @@ public struct ModelDeckView: View {
                         .padding(.top, 4)
                     }
 
-                    if viewModel.isWarmingUp || !viewModel.warmupLabel.isEmpty {
+                    if viewModel.isWarmingUp {
                         VStack(alignment: .leading, spacing: 8) {
                             BraunLinearScale(
                                 value: viewModel.warmupProgress,
@@ -190,6 +191,16 @@ public struct ModelDeckView: View {
                                 }
                                 .padding(.top, 2)
                             }
+                            Button { viewModel.navigate(to: .onboarding) } label: {
+                                HStack {
+                                    Text("重选初始电台").font(.system(size: 13))
+                                    Spacer()
+                                    BraunIcon(.chevronRight, size: 12, color: pal.iconMuted)
+                                }
+                                .foregroundStyle(pal.inkSecondary)
+                                .padding(.vertical, 4)
+                            }
+                            .buttonStyle(.plain)
                         }
                         .padding(.top, 12)
                     }
@@ -273,7 +284,7 @@ public struct StationOnboardingView: View {
                 }
             )
             Spacer(minLength: 40)
-            Button("开始收听") {
+            Button("选定电台") {
                 viewModel.previewPaletteIndex = nil
                 viewModel.selectStation(previewStation)
                 viewModel.popToRoot()

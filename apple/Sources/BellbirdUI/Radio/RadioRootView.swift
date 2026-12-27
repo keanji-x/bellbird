@@ -163,6 +163,14 @@ public struct RadioRootView: View {
                 viewModel.statusMessage = nil
             }
         }
+        .confirmationDialog(
+            "取消收藏「\(viewModel.pendingUnfavorite?.title ?? "")」？",
+            isPresented: Binding(get: { viewModel.pendingUnfavorite != nil }, set: { if !$0 { viewModel.pendingUnfavorite = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("取消收藏", role: .destructive) { viewModel.confirmRemoveFavorite() }
+            Button("保留", role: .cancel) { viewModel.pendingUnfavorite = nil }
+        }
     }
 
     @ViewBuilder

@@ -8,7 +8,6 @@ public struct LibraryView: View {
     public let section: LibrarySection
     public let onRevealFile: ((URL) -> Void)?
     @Environment(\.braunPalette) private var pal
-    @State private var pendingUnfavorite: FavoriteTrack?
     @State private var pendingDeleteDraft: LyricDraft?
 
     public init(viewModel: RadioViewModel, section: LibrarySection, onRevealFile: ((URL) -> Void)? = nil) {
@@ -44,7 +43,7 @@ public struct LibraryView: View {
                         LazyVStack(spacing: 0) {
                             ForEach(stationTracks) { trk in
                                 let isPlaying = trk.id == viewModel.currentTrackSessionKey
-                                let display = RadioViewModel.displayTitle(for: trk.title, station: viewModel.station(forId: trk.stationId))
+                                let display = RadioViewModel.displayTitle(for: trk.title, station: viewModel.station(forId: trk.stationId), seed: trk.seed)
                                 Button {
                                     viewModel.playCachedTrack(trk)
                                     viewModel.popToRoot()
@@ -88,7 +87,7 @@ public struct LibraryView: View {
                         emptyHint("播放时点右上心形即可留存")
                     }
                     ForEach(viewModel.favorites) { fav in
-                        let display = RadioViewModel.displayTitle(for: fav.title, station: viewModel.station(forId: fav.stationId))
+                        let display = RadioViewModel.displayTitle(for: fav.title, station: viewModel.station(forId: fav.stationId), seed: fav.seed)
                         let hasLyrics = !fav.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         HStack(spacing: 10) {
                             Button {
@@ -117,7 +116,7 @@ public struct LibraryView: View {
                                 }
                                 Divider()
                                 Button("取消收藏", role: .destructive) {
-                                    pendingUnfavorite = fav
+                                    viewModel.requestRemoveFavorite(id: fav.id, title: display)
                                 }
                             } label: {
                                 Text("⋯")
@@ -140,19 +139,6 @@ public struct LibraryView: View {
                 .padding(.horizontal, 20)
                 .padding(.bottom, 24)
             }
-        }
-        .confirmationDialog(
-            "取消收藏「\(pendingUnfavorite.map { RadioViewModel.displayTitle(for: $0.title, station: viewModel.station(forId: $0.stationId)) } ?? "")」？",
-            isPresented: Binding(get: { pendingUnfavorite != nil }, set: { if !$0 { pendingUnfavorite = nil } }),
-            titleVisibility: .visible
-        ) {
-            if let fav = pendingUnfavorite {
-                Button("取消收藏", role: .destructive) {
-                    viewModel.removeFavorite(id: fav.id)
-                    pendingUnfavorite = nil
-                }
-            }
-            Button("保留", role: .cancel) { pendingUnfavorite = nil }
         }
     }
 

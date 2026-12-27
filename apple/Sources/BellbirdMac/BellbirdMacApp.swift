@@ -71,6 +71,7 @@ final class BellbirdAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        onSpacebar = nil
         if let spaceMonitor { NSEvent.removeMonitor(spaceMonitor) }
         spaceMonitor = nil
     }
@@ -155,8 +156,8 @@ private struct BellbirdMacWindowContent: View {
             }
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { MacPlatformServices.handleDropProviders($0, into: viewModel) }
             .onAppear {
-                appDelegate.onSpacebar = {
-                    guard viewModel.routeStack.isEmpty, !viewModel.isBootstrappingModel else { return false }
+                appDelegate.onSpacebar = { [weak viewModel] in
+                    guard let viewModel, viewModel.routeStack.isEmpty, !viewModel.isBootstrappingModel else { return false }
                     viewModel.togglePlayPause()
                     return true
                 }
@@ -196,7 +197,7 @@ private struct BellbirdCommands: Commands {
             Button("上一频点") { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(viewModel == nil)
             Button("下一频点") { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(viewModel == nil)
             Divider()
-            Button("收藏 / 取消收藏") { viewModel?.toggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
+            Button("收藏 / 取消收藏") { viewModel?.requestToggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
         }
     }
 }

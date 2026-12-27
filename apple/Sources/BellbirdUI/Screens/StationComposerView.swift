@@ -14,17 +14,22 @@ public struct StationComposerView: View {
 
     public init(viewModel: RadioViewModel) {
         self.viewModel = viewModel
-        let cur = viewModel.currentStation
-        let initialCaption = viewModel.customCaptionOverride ?? cur.caption
+        let draft = viewModel.composerDraft
+        let cur = draft?.station ?? viewModel.currentStation
+        let initialCaption = draft?.caption ?? viewModel.customCaptionOverride ?? cur.caption
         _selectedStation = State(initialValue: cur)
-        _bpm = State(initialValue: viewModel.customBpmOverride ?? cur.bpm)
+        _bpm = State(initialValue: draft?.bpm ?? viewModel.customBpmOverride ?? cur.bpm)
         _caption = State(initialValue: initialCaption)
-        _renderMode = State(initialValue: viewModel.renderMode)
+        _renderMode = State(initialValue: draft?.renderMode ?? viewModel.renderMode)
         _isPromptExpanded = State(initialValue: !cur.isBuiltIn || initialCaption != cur.caption)
     }
 
     private static let minBpm = 60.0
     private static let maxBpm = 160.0
+
+    private func stageDraft() {
+        viewModel.composerDraft = ComposerDraft(station: selectedStation, bpm: bpm, caption: caption, renderMode: renderMode)
+    }
 
     private func previewStation(_ st: FmStation) {
         guard st.id != selectedStation.id else { return }
@@ -33,6 +38,7 @@ public struct StationComposerView: View {
         caption = st.caption
         isPromptExpanded = !st.isBuiltIn
         viewModel.previewPaletteIndex = st.paletteIndex
+        stageDraft()
     }
 
     private func bumpBpm(_ delta: Int) {
@@ -46,10 +52,13 @@ public struct StationComposerView: View {
 
         VStack(spacing: 0) {
             ChassisHeaderBar("调频创作台", onBack: {
-                viewModel.previewPaletteIndex = nil
+                (viewModel.previewPaletteIndex, viewModel.composerDraft) = (nil, nil)
                 viewModel.popRoute()
             }) {
-                Button { viewModel.navigate(to: .stationEditor(nil)) } label: {
+                Button {
+                    stageDraft()
+                    viewModel.navigate(to: .stationEditor(nil))
+                } label: {
                     HStack(spacing: 4) {
                         BraunIcon(.plus, size: 14, color: pal.accent)
                         Text("新建电台")
@@ -81,6 +90,7 @@ public struct StationComposerView: View {
                             HStack {
                                 Spacer()
                                 Button("编辑") {
+                                    stageDraft()
                                     viewModel.navigate(to: .stationEditor(selectedStation))
                                 }
                                 .font(.system(size: 12.5, weight: .medium))
@@ -186,14 +196,7 @@ public struct StationComposerView: View {
                 .buttonStyle(BraunPrimaryButtonStyle())
 
                 Button("写歌词") {
-                    viewModel.applyComposerTune(
-                        station: selectedStation,
-                        bpm: bpm,
-                        caption: caption,
-                        renderMode: renderMode,
-                        playNow: false,
-                        popToRoot: false
-                    )
+                    stageDraft()
                     viewModel.navigate(to: .lyrics(nil))
                 }
                 .buttonStyle(BraunGlassButtonStyle())
@@ -205,10 +208,16 @@ public struct StationComposerView: View {
             viewModel.previewPaletteIndex = selectedStation.paletteIndex
         }
         .onDisappear {
-            viewModel.previewPaletteIndex = nil
+            (viewModel.previewPaletteIndex, viewModel.composerDraft) = (nil, nil)
+        }
+        .onChange(of: viewModel.composerDraft) { _, draft in
+            guard let draft, draft != ComposerDraft(station: selectedStation, bpm: bpm, caption: caption, renderMode: renderMode) else { return }
+            (selectedStation, bpm, caption, renderMode) = (draft.station, draft.bpm, draft.caption, draft.renderMode)
+            isPromptExpanded = !draft.station.isBuiltIn || draft.caption != draft.station.caption
+            viewModel.previewPaletteIndex = draft.station.paletteIndex
         }
         .onChange(of: viewModel.currentStation) { _, updated in
-            guard selectedStation.id != updated.id else { return }
+            guard viewModel.composerDraft == nil, selectedStation.id != updated.id else { return }
             selectedStation = updated
             bpm = viewModel.customBpmOverride ?? updated.bpm
             caption = viewModel.customCaptionOverride ?? updated.caption
@@ -221,6 +230,7 @@ public struct StationComposerView: View {
                     bpm = fresh.bpm
                     caption = fresh.caption
                     isPromptExpanded = !fresh.isBuiltIn
+                    viewModel.previewPaletteIndex = fresh.paletteIndex
                 }
             } else {
                 let fallback = viewModel.currentStation
@@ -228,6 +238,8 @@ public struct StationComposerView: View {
                 bpm = fallback.bpm
                 caption = fallback.caption
                 isPromptExpanded = !fallback.isBuiltIn
+                viewModel.previewPaletteIndex = fallback.paletteIndex
+                viewModel.composerDraft = ComposerDraft(station: fallback, bpm: fallback.bpm, caption: fallback.caption, renderMode: renderMode)
             }
         }
     }
@@ -351,7 +363,8 @@ public struct StationEditorView: View {
                         stationRevision: editingStation?.stationRevision ?? 1
                     )
                     if viewModel.saveCustomStation(saved) {
-                        viewModel.selectStation(saved)
+                        viewModel.composerDraft = ComposerDraft(station: saved, bpm: saved.bpm, caption: saved.caption, renderMode: viewModel.composerDraft?.renderMode ?? viewModel.renderMode)
+                        viewModel.previewPaletteIndex = saved.paletteIndex
                         viewModel.popRoute()
                     }
                 }
@@ -365,7 +378,12 @@ public struct StationEditorView: View {
                     .buttonStyle(BraunGlassButtonStyle())
                     .confirmationDialog("删除电台「\(editingStation.name)」？", isPresented: $confirmDelete, titleVisibility: .visible) {
                         Button("删除", role: .destructive) {
-                            if viewModel.deleteCustomStation(id: editingStation.id) { viewModel.popRoute() }
+                            if viewModel.deleteCustomStation(id: editingStation.id) {
+                                let fallback = viewModel.currentStation
+                                viewModel.composerDraft = ComposerDraft(station: fallback, bpm: fallback.bpm, caption: fallback.caption, renderMode: viewModel.composerDraft?.renderMode ?? viewModel.renderMode)
+                                viewModel.previewPaletteIndex = fallback.paletteIndex
+                                viewModel.popRoute()
+                            }
                         }
                         Button("取消", role: .cancel) {}
                     } message: {
