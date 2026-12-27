@@ -39,7 +39,10 @@ _FORBIDDEN_META_KEYS = frozenset(
     }
 )
 _MAC_RE = re.compile(
-    r"(?:[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})"
+    r"(?:[0-9a-fA-F]{2}(?:[:_-][0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})"
+)
+_HEX_DEVICE_ID_RE = re.compile(
+    r"(?:^|[:_.-])(?=[0-9a-fA-F]{12,}(?:$|[:_.-]))(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{12,}(?:$|[:_.-])"
 )
 _HOME_PATH_RE = re.compile(
     r"(?:/home/[^/\s]+|/Users/[^/\s]+|/data/user/\d+/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)"
@@ -321,7 +324,12 @@ def sanitize_comm(comm: str) -> str:
 def _is_valid_subgraph(raw: str) -> bool:
     if not raw or len(raw) > 32 or raw.startswith(".") or raw.endswith(".") or ".." in raw:
         return False
-    if _MAC_RE.search(raw) or _HOME_PATH_RE.search(raw) or not _SG_RE.fullmatch(raw):
+    if (
+        _MAC_RE.search(raw)
+        or _HEX_DEVICE_ID_RE.search(raw)
+        or _HOME_PATH_RE.search(raw)
+        or not _SG_RE.fullmatch(raw)
+    ):
         return False
     if "." in raw:
         if any(seg.lower() in _BAD_SG_EXTS for seg in raw.split(".")[1:]):
@@ -334,6 +342,7 @@ def _is_valid_target(raw: str) -> bool:
         raw
         and len(raw) <= 32
         and not _MAC_RE.search(raw)
+        and not _HEX_DEVICE_ID_RE.search(raw)
         and not _HOME_PATH_RE.search(raw)
         and _TARGET_RE.fullmatch(raw)
     )
@@ -343,6 +352,7 @@ def _is_valid_label(raw: str) -> bool:
     return bool(
         raw
         and not _MAC_RE.search(raw)
+        and not _HEX_DEVICE_ID_RE.search(raw)
         and not _HOME_PATH_RE.search(raw)
         and _LABEL_RE.fullmatch(raw)
     )

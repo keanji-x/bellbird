@@ -250,7 +250,7 @@ fn is_forbidden_pii_key(key: &str) -> bool {
 
 #[inline]
 fn is_hex_mac_window(b: &[u8]) -> bool {
-    if b.len() != 17 || (b[2] != b'-' && b[2] != b':') {
+    if b.len() != 17 || !matches!(b[2], b'-' | b':' | b'_') {
         return false;
     }
     let sep = b[2];
@@ -272,7 +272,14 @@ fn is_dotted_mac_window(b: &[u8]) -> bool {
 #[inline]
 fn is_hex_mac_like(raw: &str) -> bool {
     let b = raw.as_bytes();
-    b.windows(17).any(is_hex_mac_window) || b.windows(14).any(is_dotted_mac_window)
+    b.windows(17).any(is_hex_mac_window)
+        || b.windows(14).any(is_dotted_mac_window)
+        || raw.split([':', '-', '_', '.']).any(|seg| {
+            seg.len() >= 12
+                && seg.bytes().all(|c| c.is_ascii_hexdigit())
+                && seg.bytes().any(|c| c.is_ascii_digit())
+                && seg.bytes().any(|c| c.is_ascii_alphabetic())
+        })
 }
 
 #[inline]
@@ -325,11 +332,14 @@ fn is_valid_target(raw: &str) -> bool {
 
 #[inline]
 fn is_valid_value(key: &str, val: &str) -> bool {
-    if val.is_empty() || val.len() > MAX_VAL_BYTES || is_hex_mac_like(val) {
+    if val.is_empty() || val.len() > MAX_VAL_BYTES {
         return false;
     }
     if is_valid_number(val) {
         return true;
+    }
+    if is_hex_mac_like(val) {
+        return false;
     }
     if key == "target" && val.contains(':') {
         return is_valid_target(val);
@@ -504,24 +514,33 @@ pub fn emit_kv_for_gen(expected_gen: u64, make: impl FnOnce() -> String) {
     }
 }
 
-/// Legacy free-form debug log output (`stderr` / `logcat` only; NEVER enters capture ring buffer
-/// or `PLATFORM_SINK`, both of which strictly require `validate_kv_line`).
+/// Emit a `BellbirdPerf v2` line strictly to non-capture sinks (`VOICE_PROFILE`, platform
+/// sink, Android DEBUG), NEVER pushing into `CaptureRing` even if a capture session starts
+/// concurrently.
+#[inline]
+pub fn emit_kv_non_capture(make: impl FnOnce() -> String) {
+    let any_non_cap = env_profile_enabled() || platform_sink_enabled() || {
+        #[cfg(target_os = "android")]
+        { android::enabled() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    };
+    if any_non_cap {
+        let line = make();
+        let _ = emit_kv_str_with_gen(&line, 0, false);
+    }
+}
+
+/// Legacy free-form debug log output (`stderr` / `logcat` only; NEVER enters capture ring buffer).
 pub fn log(make: impl FnOnce() -> String) {
-    let env_on = env_profile_enabled();
-    #[cfg(target_os = "android")]
-    let android_on = android::enabled();
-    #[cfg(not(target_os = "android"))]
-    let android_on = false;
-    if !(env_on || android_on) {
-        return;
-    }
-    let line = make();
-    if env_on {
-        write_stderr_fallible(&line);
-    }
-    #[cfg(target_os = "android")]
-    if android_on {
-        android::write(&line);
+    if env_profile_enabled() {
+        write_stderr_fallible(&make());
+    } else {
+        #[cfg(target_os = "android")]
+        if android::enabled() {
+            let line = make();
+            android::write(&line);
+        }
     }
 }
 
@@ -687,6 +706,7 @@ mod tests {
         assert!(validate_kv_line("ev=qnn_open t_ms=10 sg=voxcpm2.locdit target=qnn:v79 htp_shared=ok vtcm_mb=8 open_ms=42.5"));
         assert!(validate_kv_line("ev=future_model_step t_ms=99 custom_metric=-18.4 mode=eco"));
         assert!(validate_kv_line("ev=trace_truncated dropped=42"));
+        assert!(validate_kv_line("ev=stage t_ms=1700000000000 calls=1 total_us=1234567890123"));
 
         // Zero-PII boundaries strictly enforced.
         for bad in [
@@ -703,6 +723,12 @@ mod tests {
             "ev=stage reason=a\\b",
             "ev=stage backend=aa:bb:cc:dd:ee:ff",
             "ev=stage backend=aa-bb-cc-dd-ee-ff",
+            "ev=stage backend=foo_aa_bb_cc_dd_ee_ff",
+            "ev=stage backend=deadbeef01234567",
+            "ev=coreml_open sg=foo_aa_bb_cc_dd_ee_ff",
+            "ev=coreml_open sg=deadbeef01234567",
+            "ev=coreml_open sg=foo_deadbeef01234567",
+            "ev=coreml_open target=coreml:deadbeef01234567",
             "ev=qnn_stat sg=song.mp3",
             "ev=qnn_stat sg=model.onnx",
             "ev=coreml_open sg=dit0.mlmodelc",
@@ -735,7 +761,7 @@ mod tests {
 
         // Emit an early open event followed by enough lines to overflow 32 KiB.
         assert!(emit_kv_str("ev=qnn_open t_ms=10 sg=dit0 target=qnn:v79 open_ms=42.5"));
-        let pad = "a".repeat(32);
+        let pad = "z".repeat(32);
         let mut emitted = 1usize;
         for i in 0..400 {
             let line = format!(
@@ -793,7 +819,7 @@ mod tests {
         let rt = Fault { kind: FaultKind::PluginRuntime, op: None, rc_abs: 4, vendor_code: 8003 };
         emit_accel_fault("run", "qnn:v73", "voxcpm2.base_lm", &ssr);
         emit_accel_fault("invalid_op", "qnn:aa-bb-cc-dd-ee-ff", "/data/local/tmp/evil.so", &rt);
-        emit_accel_fault("open", "qnn:v79", &"a".repeat(40), &ssr);
+        emit_accel_fault("open", "qnn:v79", &"z".repeat(40), &ssr);
         emit_accel_fault("open", "qnn:v79", "aabb.ccdd.eeff", &ssr);
         emit_accel_fault("open", "qnn:v79", "clip.wav.bak", &ssr);
         emit_pcm_anomaly("ming", "non_finite", FaultKind::NonFinite);
@@ -804,7 +830,7 @@ mod tests {
         assert!(lines.iter().all(|l| validate_kv_line(l)));
         assert!(lines[0].ends_with("op=run target=qnn:v73 sg=voxcpm2.base_lm kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[1].ends_with("op=other target=unknown sg=unknown kind=plugin_runtime fault=1 rc=4 vendor=8003"));
-        assert!(lines[2].ends_with(&format!("op=open target=qnn:v79 sg={} kind=npu_ssr fault=8 rc=4 vendor=1007", "a".repeat(32))));
+        assert!(lines[2].ends_with(&format!("op=open target=qnn:v79 sg={} kind=npu_ssr fault=8 rc=4 vendor=1007", "z".repeat(32))));
         assert!(lines[3].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[4].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[5].ends_with("model=ming reason=non_finite kind=non_finite fault=5"));
@@ -878,5 +904,13 @@ mod tests {
         let _first = register_platform_sink(disabled, noop);
         assert!(!register_platform_sink(disabled, noop));
         assert!(!platform_sink_enabled());
+    }
+
+    #[test]
+    fn emit_kv_non_capture_never_enters_capture_ring() {
+        let _serial = test_capture_lock();
+        let _guard = CaptureGuard::start();
+        emit_kv_non_capture(|| "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=1.00".to_owned());
+        assert!(drain_capture_lines().is_empty());
     }
 }

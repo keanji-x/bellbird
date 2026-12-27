@@ -203,6 +203,9 @@ def test_strict_pii_filtering_for_model_exts_and_mac_variants() -> None:
         "aabb.ccdd.eeff",
         "foo_aa-bb-cc-dd-ee-ff",
         "foo_aa:bb:cc:dd:ee:ff",
+        "foo_aa_bb_cc_dd_ee_ff",
+        "deadbeef01234567",
+        "foo_deadbeef01234567",
     ]:
         clean, _ = sanitize_event_fields("coreml_open", {"sg": bad_sg})
         assert "sg" not in clean, f"expected sg reject for {bad_sg!r}"
@@ -212,6 +215,9 @@ def test_strict_pii_filtering_for_model_exts_and_mac_variants() -> None:
         "aa-bb-cc-dd-ee-ff",
         "foo_aa-bb-cc-dd-ee-ff",
         "foo_aa:bb:cc:dd:ee:ff",
+        "foo_aa_bb_cc_dd_ee_ff",
+        "deadbeef01234567",
+        "foo_deadbeef01234567",
     ]:
         for key in ("fn", "stage", "name", "backend"):
             clean, _ = sanitize_event_fields("stage", {key: bad_lbl})
@@ -220,11 +226,19 @@ def test_strict_pii_filtering_for_model_exts_and_mac_variants() -> None:
     for bad_tgt in [
         "coreml:aa-bb-cc-dd-ee-ff",
         "coreml:aa:bb:cc:dd:ee:ff",
+        "coreml:aa_bb_cc_dd_ee_ff",
         "coreml:aabb.ccdd.eeff",
+        "coreml:deadbeef01234567",
         "foo_aa-bb-cc-dd-ee-ff:ane",
+        "foo_aa_bb_cc_dd_ee_ff:ane",
+        "deadbeef01234567:ane",
     ]:
         clean, _ = sanitize_event_fields("coreml_open", {"target": bad_tgt})
         assert "target" not in clean, f"expected target reject for {bad_tgt!r}"
+
+    # Pure decimal timestamps must remain accepted.
+    clean_ts, _ = sanitize_event_fields("stage", {"t_ms": "1700000000000"})
+    assert clean_ts["t_ms"] == 1700000000000.0
 
 
 def test_late_drop_coreml_stat_does_not_distort_energy_window_or_throttle(tmp_path: Path) -> None:
@@ -274,6 +288,51 @@ ev=coreml_stat t_ms=9000 sg=dit0 role=pri cu=ane calls=5 setup_ms=1.0 run_ms=50.
         for t in range(1000, 9500, 500)
     ]
     assert _rule_thermal_throttle_inflection(pts, run.events, al) is None
+
+
+def test_batch_of_late_coreml_stat_does_not_break_clock_alignment(tmp_path: Path) -> None:
+    from bellbird_prof.clock_align import align_clocks
+    from bellbird_prof.parser import PerfEvent
+
+    late_stats = "\n".join(
+        f"ev=coreml_stat t_ms=70000 sg=dit{i} role=pri cu=ane calls=5 setup_ms=1.0 run_ms=50.0 copy_ms=1.0"
+        for i in range(10)
+    )
+    inp = tmp_path / "late_batch.txt"
+    inp.write_text(
+        f"""## Bellbird diagnostics v2
+```text
+soc=M3Pro soc_vendor=apple soc_match=self_probe
+[PERF_TRACE]
+ev=seg_start t_ms=1000 seg=1 bg=0 thermal=0 lm_perf=0 dit_perf=0 dec_perf=0 dec_backend=sync_ext frames=50
+ev=hw_sample t_ms=1000 therm_os=0 soc_w=4.00
+ev=hw_sample t_ms=2000 therm_os=0 soc_w=4.00
+ev=hw_sample t_ms=3000 therm_os=0 soc_w=4.00
+ev=seg_end t_ms=3000 seg=1 wall_ms=2000.0 pcm_samples=192000
+ev=hw_sample t_ms=10000 therm_os=0 soc_w=4.00
+{late_stats}
+```""",
+        encoding="utf-8",
+    )
+    summary = analyze_run(str(inp), write_outputs=False)
+    assert summary["clock_alignment"]["precise_attribution"] is True
+    assert summary["clock_alignment"]["mode"] == "boottime_native"
+    assert summary["kpis"]["total_j"] == 8.0
+
+    # Also verify Branch 2b directly with external sys_samples (no in-stream hw_sample events).
+    ext_evs = [
+        PerfEvent("seg_start", 1000.0, {}, {}),
+        PerfEvent("seg_end", 3000.0, {}, {}),
+        *[PerfEvent("coreml_stat", 70000.0, {}, {}) for _ in range(10)],
+    ]
+    ext_sps = [
+        HwSample(t_up_ms=1000.0, soc_w=4.0),
+        HwSample(t_up_ms=2000.0, soc_w=4.0),
+        HwSample(t_up_ms=3000.0, soc_w=4.0),
+    ]
+    al = align_clocks(ext_evs, ext_sps)
+    assert al.precise_attribution is True
+    assert al.mode == "boottime_native"
 
 
 def test_multifunction_coreml_open_aggregation_and_zero_call_stat_guard(tmp_path: Path) -> None:

@@ -217,10 +217,9 @@ impl CoreMlOpenEvent {
                 self.open_ms,
             )
         };
-        if let Some(expected_gen) = self.capture_gen {
-            diagnostics::emit_kv_for_gen(expected_gen, make);
-        } else {
-            diagnostics::emit_kv(make);
+        match self.capture_gen {
+            Some(expected_gen) => diagnostics::emit_kv_for_gen(expected_gen, make),
+            None => diagnostics::emit_kv_non_capture(make),
         }
     }
 }
@@ -408,10 +407,9 @@ impl CoreMlModelPerf {
                 snap.copy_us,
             )
         };
-        if let Some(expected_gen) = snap.capture_gen {
-            diagnostics::emit_kv_for_gen(expected_gen, make);
-        } else {
-            diagnostics::emit_kv(make);
+        match snap.capture_gen {
+            Some(expected_gen) => diagnostics::emit_kv_for_gen(expected_gen, make),
+            None => diagnostics::emit_kv_non_capture(make),
         }
     }
 
@@ -644,7 +642,46 @@ mod tests {
         assert!(filter_os_log_line("ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=1.00").is_some());
         assert!(filter_os_log_line("free form /Users/alice/secret").is_none());
         assert!(filter_os_log_line("ev=coreml_open sg=secret.mlmodelc").is_none());
+        assert!(!diagnostics::validate_kv_line("ev=coreml_open t_ms=1 sg=foo_aa_bb_cc_dd_ee_ff target=coreml:ane cu=ane fn=main open_ms=1.00"));
+        assert!(!diagnostics::validate_kv_line("ev=coreml_open t_ms=1 sg=deadbeef01234567 target=coreml:ane cu=ane fn=main open_ms=1.00"));
+        assert!(!diagnostics::validate_kv_line("ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=deadbeef01234567 open_ms=1.00"));
         write_apple_os_log("free form /Users/alice/secret");
+    }
+
+    #[test]
+    fn non_capture_snapshots_never_leak_into_new_capture_session() {
+        let _serial = perf_test_lock();
+        diagnostics::set_capture_active(false);
+        let _ = diagnostics::drain_capture_lines();
+
+        // Build both deferred payloads while capture is INACTIVE (`capture_gen == None`).
+        let open_ev = CoreMlOpenEvent::new(
+            "dit0",
+            Some("verify_8"),
+            CoreMlComputeUnits::CpuAndNeuralEngine,
+            12.5,
+        );
+        assert!(open_ev.capture_gen.is_none());
+
+        let perf = CoreMlModelPerf::new(
+            "dit0",
+            "pri",
+            CoreMlComputeUnits::CpuAndNeuralEngine,
+            Some("verify_8"),
+        );
+        let snap = PerfSnapshot {
+            calls: 4,
+            setup_us: 100,
+            exec_us: 1000,
+            copy_us: 50,
+            capture_gen: None,
+        };
+
+        // Start a capture session AFTER constructing the snapshots.
+        let _guard = CaptureGuard::start();
+        open_ev.emit();
+        perf.emit_snapshot(snap);
+        assert!(diagnostics::drain_capture_lines().is_empty());
     }
 
     #[test]
