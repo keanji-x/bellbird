@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import stat
+import struct
 import sys
 import tempfile
 import zipfile
@@ -48,6 +49,10 @@ SIGNATURE_NAME = "pack_manifest.sig"
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SIGNATURE_BYTES = 256
 MAX_ZIP_ENTRIES = 512
+MAX_COREML_ZIP_ENTRIES = 4096
+MAX_MLMODELC_DEPTH = 8
+MAX_MLMODELC_ENTRIES = 2048
+MAX_AUDIT_JSON_BYTES = 64 * 1024
 MAX_ZIP_CD_BYTES = 16 * 1024 * 1024
 MAX_ENTRY_BYTES = 6 * 1024 * 1024 * 1024
 # Keep parity with Android `BbpackInstaller.kt` (`MAX_TOTAL_BYTES = 12 GiB`).
@@ -141,6 +146,10 @@ def _is_allowed_content_path(rel: str, model_file: str, accel_backend: str) -> b
         return True
     if accel_backend != "none" and rel.startswith(f"accel/{accel_backend}/"):
         return True
+    if accel_backend == "coreml":
+        # CoreML .bbpack archives may contain only `<modelFile>.qtts` and pure-data
+        # `accel/coreml/...` payloads (App Store 2.5.2 coverage across 100% of entries).
+        return False
     # Allow legacy `prosody/*` entries when verifying/inspecting existing signed archives.
     # New packs no longer accept `--prosody-dir`.
     if rel.startswith("voices/") or rel.startswith("prosody/"):
@@ -261,6 +270,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
         raise BbpackError(
             f"accelBackend='litert' requires targetArch in ('litert', 'litert_npu', 'litert_gpu'), got {target_arch!r}"
         )
+    if accel_backend == "coreml" and target_arch.lower() != "ane":
+        raise BbpackError(
+            f"accelBackend='coreml' requires targetArch='ane', got {target_arch!r}"
+        )
 
     qnn_sdk_version = manifest["qnnSdkVersion"]
     if not isinstance(qnn_sdk_version, str) or len(qnn_sdk_version) > 64:
@@ -325,6 +338,96 @@ _ALLOWED_GRAPH_VARIANTS = ("fp16_mixed", "int_only")
 _ALLOWED_REQUIRES_KEYS = frozenset(("fp16", "min_vtcm_mb"))
 _MAX_MIN_VTCM_MB = 64
 _SAFE_ACCEL_SUFFIXES = (".onnx", ".onnx.data", ".tflite", ".bin", ".json")
+_COREML_SAFE_DATA_SUFFIXES = (
+    ".mil",
+    ".bin",
+    ".json",
+    ".plist",
+    ".espresso.net",
+    ".espresso.shape",
+    ".espresso.weights",
+)
+_COREML_FORBIDDEN_EXEC_SUFFIXES = (
+    ".dylib",
+    ".so",
+    ".framework",
+    ".sh",
+    ".py",
+    ".exe",
+    ".o",
+    ".a",
+    ".dll",
+    ".bundle",
+    ".app",
+    ".kext",
+    ".command",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".js",
+    ".wasm",
+)
+_COREML_FORBIDDEN_MAGIC_4 = (
+    b"\xfe\xed\xfa\xce",  # Mach-O 32-bit BE
+    b"\xce\xfa\xed\xfe",  # Mach-O 32-bit LE
+    b"\xfe\xed\xfa\xcf",  # Mach-O 64-bit BE
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit LE
+    b"\xca\xfe\xba\xbe",  # Mach-O fat / universal BE
+    b"\xbe\xba\xfe\xca",  # Mach-O fat / universal LE
+    b"\xca\xfe\xba\xbf",  # Mach-O fat64 / universal 64-bit BE
+    b"\xbf\xba\xfe\xca",  # Mach-O fat64 / universal 64-bit LE
+    b"\x7fELF",           # ELF
+)
+_COREML_BASE_REQUIRED_SUBGRAPHS = frozenset((
+    "prompt0",
+    "prompt1",
+    "lyrics0",
+    "lyrics1",
+    "music0",
+    "music1",
+    "music2",
+    "music3",
+    "music4",
+    "music5",
+    "write",
+    "head",
+    "dit0",
+    "dit1",
+    "dit2",
+    "front_cond",
+    "front_step",
+    "tail",
+))
+_COREML_DSPARK_EXTRA_SUBGRAPHS = frozenset(("dspark_draft", "head_raw"))
+COREML_CPU_STAGES_FILENAME = "cpu_stages.qtts"
+CPU_HOSTED_SUBGRAPHS = (
+    "write",
+    "front_cond",
+    "front_step",
+    "tail",
+    "prompt0",
+    "prompt1",
+    "lyrics0",
+    "lyrics1",
+)
+_COREML_CPU_HOSTED_SET = frozenset(CPU_HOSTED_SUBGRAPHS)
+_COREML_HYBRID_REQUIRED_SPLIT_DITS = frozenset(("dit0", "dit1", "dit2"))
+_COREML_CHAINABLE_SUBGRAPHS = frozenset(
+    ("prompt0", "prompt1", "lyrics0", "lyrics1", "dit0", "dit1", "dit2", "tail")
+)
+_COREML_RESERVED_NON_LOGICAL_IDS = frozenset(
+    ("dspark_append", "vocoder_256", "vocoder_128")
+)
+_COREML_VOCODER_DIRS = ("vocoder_256.mlmodelc", "vocoder_128.mlmodelc")
+_ACE_MIN_CAPACITY = 8
+_ACE_MAX_CAPACITY = 24576
+_ACE_MAX_TENSOR_LEN = 16 * 1024 * 1024
+_ACE_TEXT_DIM = 1024
+_ACE_DIT_HIDDEN_DIM = 2048
+_ACE_MAX_DIT_STEPS = 64
+_COREML_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_COREML_SHARD_RE = re.compile(r"^([A-Za-z0-9._-]+)_([a-z])\.mlmodelc$")
 _INT64_MIN = -(1 << 63)
 _INT64_MAX = (1 << 63) - 1
 _MAX_BUNDLE_JSON_DEPTH = 16
@@ -406,6 +509,599 @@ def _is_safe_accel_asset_name(name: str) -> bool:
         return False
     low = name.lower()
     return any(low.endswith(s) for s in _SAFE_ACCEL_SUFFIXES)
+
+
+def _is_coreml_safe_id(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(_COREML_SAFE_ID_RE.match(value))
+        and ".." not in value
+    )
+
+
+def _check_coreml_magic_bytes(head: bytes, label: str) -> None:
+    if len(head) >= 2 and head[:2] == b"#!":
+        raise BbpackError(f"Executable script shebang rejected in CoreML entry: {label!r}")
+    if len(head) >= 4 and head[:4] in _COREML_FORBIDDEN_MAGIC_4:
+        raise BbpackError(f"Executable binary (Mach-O/ELF) rejected in CoreML entry: {label!r}")
+
+
+def _validate_coreml_entry_path(rel: str) -> tuple[str, str]:
+    """Validate one `accel/coreml/...` relative path against pure-data App Store 2.5.2 rules.
+
+    Returns `(kind, group)` where:
+      - `("manifest", "accel_bundle_manifest.json")`
+      - `("cpu_stages", "cpu_stages.qtts")`
+      - `("audit", "<name>.audit.json")`
+      - `("bin", "<name>.bin")`
+      - `("mlmodelc", "<dir>.mlmodelc")`
+    """
+    prefix = "accel/coreml/"
+    if not rel.startswith(prefix):
+        raise BbpackError(f"Invalid CoreML entry prefix: {rel!r}")
+    sub = rel[len(prefix) :]
+    if not sub or sub.startswith("/") or sub.endswith("/") or "//" in sub or "\\" in sub:
+        raise BbpackError(f"Unsafe CoreML entry path: {rel!r}")
+    parts = sub.split("/")
+    for seg in parts:
+        if not seg or seg in (".", "..") or seg.startswith(".") or ".." in seg:
+            raise BbpackError(f"Unsafe CoreML path segment in {rel!r}")
+        low_seg = seg.lower()
+        if any(low_seg.endswith(ext) for ext in _COREML_FORBIDDEN_EXEC_SUFFIXES):
+            raise BbpackError(f"Executable/library suffix rejected in CoreML entry: {rel!r}")
+
+    if len(parts) == 1:
+        name = parts[0]
+        if name == ACCEL_BUNDLE_MANIFEST_NAME:
+            return ("manifest", name)
+        if name == COREML_CPU_STAGES_FILENAME:
+            return ("cpu_stages", name)
+        low = name.lower()
+        if low.endswith(".audit.json"):
+            stem = name[: -len(".audit.json")]
+            if not _is_coreml_safe_id(stem):
+                raise BbpackError(f"Unsafe CoreML audit JSON name: {rel!r}")
+            return ("audit", name)
+        if low.endswith(".bin") and len(name) <= 160:
+            return ("bin", name)
+        raise BbpackError(f"Disallowed top-level CoreML entry: {rel!r}")
+
+    root_dir = parts[0]
+    if not root_dir.endswith(".mlmodelc") or len(root_dir) <= len(".mlmodelc"):
+        raise BbpackError(f"CoreML nested entries are only allowed inside *.mlmodelc/: {rel!r}")
+    dir_stem = root_dir[: -len(".mlmodelc")]
+    if not _is_coreml_safe_id(dir_stem):
+        raise BbpackError(f"Unsafe CoreML .mlmodelc directory name: {rel!r}")
+
+    nested_dir_depth = len(parts) - 2
+    if nested_dir_depth > MAX_MLMODELC_DEPTH:
+        raise BbpackError(
+            f"CoreML model entry exceeds max depth {MAX_MLMODELC_DEPTH}: {rel!r}"
+        )
+
+    leaf = parts[-1].lower()
+    if not any(leaf.endswith(ext) for ext in _COREML_SAFE_DATA_SUFFIXES):
+        raise BbpackError(f"Non-data file suffix rejected inside CoreML .mlmodelc: {rel!r}")
+    return ("mlmodelc", root_dir)
+
+
+def _validate_coreml_audit_json(raw: bytes, rel: str) -> None:
+    if not raw or len(raw) > MAX_AUDIT_JSON_BYTES:
+        raise BbpackError(
+            f"CoreML audit JSON size ({len(raw)}) out of bounds (1..={MAX_AUDIT_JSON_BYTES}): {rel!r}"
+        )
+    try:
+        parsed = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_make_no_dup_hook(error_cls=BbpackError, context=rel),
+            parse_int=_parse_bundle_int,
+            parse_float=_parse_bundle_float,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                BbpackError(f"Invalid JSON constant in CoreML audit JSON {rel!r}: {c}")
+            ),
+        )
+    except BbpackError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise BbpackError(f"Malformed CoreML audit JSON {rel!r}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise BbpackError(f"CoreML audit JSON must be a JSON object: {rel!r}")
+    _check_bundle_json_depth(parsed)
+
+
+def _require_coreml_int(
+    mapping: Mapping[str, Any],
+    key: str,
+    ctx: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    allowed: tuple[int, ...] | None = None,
+) -> int:
+    if key not in mapping:
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} missing required integer {ctx}.{key}")
+    val = mapping[key]
+    if type(val) is not int:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} {ctx}.{key} must be an integer, got {val!r}"
+        )
+    if allowed is not None and val not in allowed:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} {ctx}.{key}={val} must be one of {allowed}"
+        )
+    if min_val is not None and val < min_val:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} {ctx}.{key}={val} must be >= {min_val}"
+        )
+    if max_val is not None and val > max_val:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} {ctx}.{key}={val} must be <= {max_val}"
+        )
+    return val
+
+
+def _to_coreml_f32(val: Any, ctx: str) -> float:
+    if type(val) is bool or not isinstance(val, (int, float)) or not math.isfinite(val):
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} non-finite or non-numeric float in {ctx}")
+    try:
+        out = struct.unpack("<f", struct.pack("<f", float(val)))[0]
+    except OverflowError as exc:
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} f32 overflow in {ctx}") from exc
+    if not math.isfinite(out):
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} non-finite f32 in {ctx}")
+    return out
+
+
+def _is_valid_coreml_decoder_backend(val: Any) -> bool:
+    if not isinstance(val, str):
+        return False
+    if val in ("coreml", "vulkan"):
+        return True
+    if val.startswith("coreml_"):
+        suffix = val[len("coreml_") :]
+        return bool(suffix) and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in suffix)
+    return False
+
+
+def _validate_coreml_render_profiles(rp: Any) -> None:
+    if not isinstance(rp, dict) or not set(rp) <= {"fast", "balanced", "studio"}:
+        raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid ace_bundle.render_profiles")
+    for tier, prof in rp.items():
+        ctx = f"ace_bundle.render_profiles.{tier}"
+        if not isinstance(prof, dict) or set(prof) != {"loop_depth", "dit_steps", "grid", "rk2", "cache"}:
+            raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx} keys")
+        _require_coreml_int(prof, "loop_depth", ctx, allowed=(1, 2))
+        steps = _require_coreml_int(prof, "dit_steps", ctx, min_val=1, max_val=_ACE_MAX_DIT_STEPS)
+        if type(prof["rk2"]) is not bool:
+            raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} {ctx}.rk2 must be bool")
+        grid, cache = prof["grid"], prof["cache"]
+        gtype = grid.get("type") if isinstance(grid, dict) else None
+        if gtype == "uniform" and set(grid) == {"type"}:
+            pass
+        elif gtype == "power" and set(grid) == {"type", "gamma"}:
+            g = grid["gamma"]
+            if type(g) is bool or not isinstance(g, (int, float)) or not math.isfinite(g) or not (0.1 <= float(g) <= 8.0):
+                raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.grid.gamma")
+        elif gtype == "explicit" and set(grid) == {"type", "timesteps"}:
+            ts_raw = grid["timesteps"]
+            if not isinstance(ts_raw, list) or len(ts_raw) != steps + 1:
+                raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.grid.timesteps")
+            ts = [_to_coreml_f32(v, f"{ctx}.grid.timesteps") for v in ts_raw]
+            if ts[0] != 1.0 or ts[-1] != 0.0 or any(ts[i] <= ts[i + 1] for i in range(steps)):
+                raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.grid.timesteps")
+        else:
+            raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.grid")
+        ctype = cache.get("type") if isinstance(cache, dict) else None
+        if ctype == "none" and set(cache) == {"type"}:
+            pass
+        elif ctype == "taylor_seer_dit01" and set(cache) == {"type", "min_steps", "skip_steps", "damp_d0", "damp_d1"}:
+            _require_coreml_int(cache, "min_steps", f"{ctx}.cache", min_val=3, max_val=steps)
+            skips = cache["skip_steps"]
+            if (not isinstance(skips, list) or not skips
+                    or any(type(s) is not int or not (2 <= s < steps) for s in skips)
+                    or len(set(skips)) != len(skips)):
+                raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.cache.skip_steps")
+            for k in ("damp_d0", "damp_d1"):
+                dv = _to_coreml_f32(cache[k], f"{ctx}.cache.{k}")
+                if not (0.0 <= dv <= 2.0):
+                    raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.cache damping")
+        else:
+            raise BbpackError(f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid {ctx}.cache")
+
+
+_ANYCASE_FP_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _validate_cpu_stages_meta_bytes(raw_meta: bytes, expected_fp: str, label: str) -> None:
+    try:
+        meta = json.loads(
+            raw_meta.decode("utf-8", errors="strict"),
+            object_pairs_hook=_no_dup_bundle_manifest_pairs_hook,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                BbpackError(f"Invalid JSON constant in {label} metadata: {c}")
+            ),
+        )
+    except BbpackError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+        raise BbpackError(f"Malformed QTTS metadata JSON in {label}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise BbpackError(f"{label} metadata root must be a JSON object")
+    mc = meta.get("model_config")
+    if isinstance(mc, dict) and "model_fp" in mc:
+        val = mc["model_fp"]
+        if not isinstance(val, str) or not _ANYCASE_FP_HEX_RE.match(val) or val.lower() != expected_fp:
+            raise BbpackError(f"{label} metadata model_fp mismatch (expected {expected_fp}, got {val!r})")
+    for key in ("model_fp", "modelFp"):
+        if key in meta:
+            val = meta[key]
+            if not isinstance(val, str) or not _ANYCASE_FP_HEX_RE.match(val) or val.lower() != expected_fp:
+                raise BbpackError(f"{label} metadata {key} mismatch (expected {expected_fp}, got {val!r})")
+
+
+def _validate_coreml_bundle_manifest(
+    root: Mapping[str, Any],
+    files_map: Mapping[str, str],
+    *,
+    expected_model_fp: str | None = None,
+) -> None:
+    if root.get("target_tag") != "coreml:ane":
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle requires target_tag == 'coreml:ane', got {root.get('target_tag')!r}"
+        )
+
+    if "model_fp" not in root:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle requires 'model_fp'"
+        )
+    bundle_fp = root["model_fp"]
+    if not isinstance(bundle_fp, str) or not MODEL_FP_HEX_RE.match(bundle_fp):
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid model_fp: {bundle_fp!r}"
+        )
+    if expected_model_fp is not None and bundle_fp != expected_model_fp:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} model_fp mismatch: bundle={bundle_fp}, pack={expected_model_fp}"
+        )
+
+    if "short_dit" in root and root["short_dit"] is not None:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} short_dit is not supported on CoreML ANE"
+        )
+
+    ace_bundle = root.get("ace_bundle")
+    if not isinstance(ace_bundle, dict):
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle requires 'ace_bundle' object"
+        )
+    if ace_bundle.get("varlen") is not True:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle requires ace_bundle.varlen == true"
+        )
+    if "short_dit" in ace_bundle and ace_bundle["short_dit"] is not None:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} short_dit is not supported on CoreML ANE"
+        )
+
+    # Mirror `AceConfig::from_manifest_json` + `AceConfig::validate` dimension/runtime invariants.
+    capacity = _require_coreml_int(
+        ace_bundle, "capacity", "ace_bundle",
+        min_val=_ACE_MIN_CAPACITY, max_val=_ACE_MAX_CAPACITY,
+    )
+    frames = _require_coreml_int(ace_bundle, "frames", "ace_bundle", min_val=1)
+    if capacity <= frames:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid varlen dimensions: capacity ({capacity}) must be > frames ({frames})"
+        )
+    prefill = _require_coreml_int(
+        ace_bundle, "prefill", "ace_bundle", allowed=(8, 16), max_val=capacity,
+    )
+    _ = prefill
+    prompt_max = _require_coreml_int(ace_bundle, "prompt_max", "ace_bundle", min_val=1)
+    lyrics_max = _require_coreml_int(ace_bundle, "lyrics_max", "ace_bundle", min_val=1)
+    text_budget = _require_coreml_int(ace_bundle, "text_budget", "ace_bundle", min_val=1)
+    dit_seq = _require_coreml_int(ace_bundle, "dit_seq", "ace_bundle", min_val=1)
+    expected_dit_seq = text_budget + 2 + frames
+    if dit_seq != expected_dit_seq:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} ace_bundle.dit_seq={dit_seq} != expected {expected_dit_seq} (text_budget + 2 + frames)"
+        )
+    for label, length, dim in (
+        ("dit_seq * DIT_HIDDEN_DIM", dit_seq, _ACE_DIT_HIDDEN_DIM),
+        ("prompt_max * TEXT_DIM", prompt_max, _ACE_TEXT_DIM),
+        ("prompt_max * DIT_HIDDEN_DIM", prompt_max, _ACE_DIT_HIDDEN_DIM),
+        ("lyrics_max * TEXT_DIM", lyrics_max, _ACE_TEXT_DIM),
+        ("lyrics_max * DIT_HIDDEN_DIM", lyrics_max, _ACE_DIT_HIDDEN_DIM),
+    ):
+        if length * dim > _ACE_MAX_TENSOR_LEN:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} {label} ({length * dim}) exceeds MAX_TENSOR_LEN ({_ACE_MAX_TENSOR_LEN})"
+            )
+
+    if "loop_depth" in ace_bundle and ace_bundle["loop_depth"] is not None:
+        _require_coreml_int(ace_bundle, "loop_depth", "ace_bundle", allowed=(1, 2))
+    if "dit_steps" in ace_bundle and ace_bundle["dit_steps"] is not None:
+        _require_coreml_int(
+            ace_bundle, "dit_steps", "ace_bundle",
+            min_val=1, max_val=_ACE_MAX_DIT_STEPS,
+        )
+    if "dit_cache" in ace_bundle and ace_bundle["dit_cache"] is not None:
+        _require_coreml_int(ace_bundle, "dit_cache", "ace_bundle", allowed=(0, 3, 4))
+    if "tokens" in ace_bundle and ace_bundle["tokens"] is not None:
+        _require_coreml_int(
+            ace_bundle, "tokens", "ace_bundle",
+            min_val=1, max_val=capacity,
+        )
+    if "decoder_backend" in ace_bundle and ace_bundle["decoder_backend"] is not None:
+        if not _is_valid_coreml_decoder_backend(ace_bundle["decoder_backend"]):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} unsupported CoreML ace_bundle.decoder_backend: {ace_bundle['decoder_backend']!r}"
+            )
+    if "render_profiles" in ace_bundle:
+        _validate_coreml_render_profiles(ace_bundle["render_profiles"])
+
+    if "compile_options" in root and root["compile_options"] is not None:
+        co = root["compile_options"]
+        if not isinstance(co, dict):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} 'compile_options' must be a JSON object"
+            )
+        if co.get("htp_arch") is not None:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle must not specify compile_options.htp_arch"
+            )
+        if "lm_max_seq" in co and co["lm_max_seq"] is not None:
+            lm_max_seq = _require_coreml_int(co, "lm_max_seq", "compile_options")
+            if lm_max_seq != capacity:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} compile_options.lm_max_seq={lm_max_seq} disagrees with ace_bundle.capacity={capacity}"
+                )
+
+    sgs = root.get("subgraphs")
+    declared_ids: list[str] = []
+    if isinstance(sgs, list):
+        if not sgs:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} 'subgraphs' must be a non-empty list or object"
+            )
+        seen_ids: set[str] = set()
+        for item in sgs:
+            if not _is_coreml_safe_id(item):
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid CoreML subgraph id: {item!r}"
+                )
+            if item in seen_ids:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} duplicate CoreML subgraph id: {item!r}"
+                )
+            seen_ids.add(item)
+            declared_ids.append(item)
+    elif isinstance(sgs, dict):
+        if not sgs:
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} 'subgraphs' must be a non-empty list or object"
+            )
+        for key, val in sgs.items():
+            if not _is_coreml_safe_id(key):
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid CoreML subgraph id: {key!r}"
+                )
+            if not isinstance(val, dict):
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} subgraph entry for {key!r} must be a JSON object"
+                )
+            declared_ids.append(key)
+    else:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle requires 'subgraphs' as a non-empty list or object"
+        )
+
+    reserved_declared = sorted(set(declared_ids) & _COREML_RESERVED_NON_LOGICAL_IDS)
+    if reserved_declared:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} physical asset id(s) must not be declared in logical 'subgraphs': {reserved_declared}"
+        )
+
+    dspark = ace_bundle.get("dspark")
+    required_ids = set(_COREML_BASE_REQUIRED_SUBGRAPHS)
+    if dspark is not None:
+        if not isinstance(dspark, dict):
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} ace_bundle.dspark must be a JSON object"
+            )
+        required_ids.update(_COREML_DSPARK_EXTRA_SUBGRAPHS)
+    missing_req = sorted(required_ids - set(declared_ids))
+    if missing_req:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle missing required subgraph(s): {missing_req}"
+        )
+
+    # Classify all `accel/coreml/` entries and enforce per-.mlmodelc depth & entry-count bounds.
+    prefix = "accel/coreml/"
+    dir_prefixes = {"/".join(parts[:i]) for rel in files_map for parts in (rel.split("/"),) for i in range(1, len(parts))}
+    if conflicts := sorted(set(files_map) & dir_prefixes):
+        raise BbpackError(f"CoreML archive file/directory prefix conflict: {conflicts}")
+    has_cpu_stages = f"{prefix}{COREML_CPU_STAGES_FILENAME}" in files_map
+    if has_cpu_stages and dspark is None:
+        raise BbpackError(
+            f"{ACCEL_BUNDLE_MANIFEST_NAME} 16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires ace_bundle.dspark"
+        )
+    mlmodelc_nested: dict[str, set[str]] = {}
+    top_bins: set[str] = set()
+    top_audits: set[str] = set()
+    for rel in files_map:
+        if not rel.startswith(prefix):
+            continue
+        kind, group = _validate_coreml_entry_path(rel)
+        if kind == "mlmodelc":
+            sub_inside = rel[len(prefix) + len(group) + 1 :]
+            segs = sub_inside.split("/")
+            tracked = mlmodelc_nested.setdefault(group, set())
+            # Count every intermediate directory and file (matching `validate_mlmodelc_dir`).
+            for i in range(1, len(segs) + 1):
+                tracked.add("/".join(segs[:i]))
+            if len(tracked) > MAX_MLMODELC_ENTRIES:
+                raise BbpackError(
+                    f"CoreML model {group!r} exceeds max entry count {MAX_MLMODELC_ENTRIES}"
+                )
+        elif kind == "bin":
+            top_bins.add(group)
+        elif kind == "audit":
+            top_audits.add(group)
+
+    mlmodelc_dirs = set(mlmodelc_nested.keys())
+    allowed_mlmodelc: set[str] = set()
+
+    # Validate each declared logical subgraph has `<id>.audit.json` and single dir or exact `_a`/`_b` pair.
+    for sg_id in declared_ids:
+        audit_name = f"{sg_id}.audit.json"
+        if audit_name not in top_audits:
+            raise BbpackError(
+                f"Missing CoreML audit JSON for subgraph {sg_id!r}: expected {audit_name!r}"
+            )
+        base_dir = f"{sg_id}.mlmodelc"
+        has_base = base_dir in mlmodelc_dirs
+        shard_letters: list[str] = []
+        shard_prefix = f"{sg_id}_"
+        for d in mlmodelc_dirs:
+            if not d.startswith(shard_prefix):
+                continue
+            m = _COREML_SHARD_RE.match(d)
+            if m and m.group(1) == sg_id:
+                shard_letters.append(m.group(2))
+        shard_letters.sort()
+
+        if shard_letters and sg_id not in _COREML_CHAINABLE_SUBGRAPHS:
+            raise BbpackError(
+                f"CoreML subgraph {sg_id!r} does not allow physical sub-shard splitting"
+            )
+        if has_base and shard_letters:
+            raise BbpackError(
+                f"Ambiguous CoreML subgraph {sg_id!r}: both base .mlmodelc and sub-shard chain exist"
+            )
+        if shard_letters:
+            if shard_letters != ["a", "b"]:
+                raise BbpackError(
+                    f"CoreML sub-shard chain for {sg_id!r} must be exact _a/_b, got {shard_letters}"
+                )
+            allowed_mlmodelc.add(f"{sg_id}_a.mlmodelc")
+            allowed_mlmodelc.add(f"{sg_id}_b.mlmodelc")
+        elif has_base:
+            if has_cpu_stages and sg_id in _COREML_HYBRID_REQUIRED_SPLIT_DITS:
+                raise BbpackError(
+                    f"16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires two-shard _a/_b for {sg_id!r}"
+                )
+            allowed_mlmodelc.add(base_dir)
+        elif has_cpu_stages and sg_id in _COREML_CPU_HOSTED_SET:
+            continue
+        else:
+            raise BbpackError(
+                f"Missing CoreML subgraph model directory for {sg_id!r}"
+            )
+
+    # Vocoder contract: classic allows 256/128; 16-slot hybrid requires vocoder_256 only.
+    found_vocoders = [v for v in _COREML_VOCODER_DIRS if v in mlmodelc_dirs]
+    if has_cpu_stages:
+        if "vocoder_256.mlmodelc" not in mlmodelc_dirs:
+            raise BbpackError(
+                f"16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle requires vocoder_256.mlmodelc"
+            )
+        if "vocoder_128.mlmodelc" in mlmodelc_dirs:
+            raise BbpackError(
+                f"16-slot {COREML_CPU_STAGES_FILENAME} hybrid bundle forbids vocoder_128.mlmodelc"
+            )
+    elif not found_vocoders:
+        raise BbpackError(
+            "CoreML bundle requires at least one of vocoder_256.mlmodelc or vocoder_128.mlmodelc"
+        )
+    allowed_mlmodelc.update(found_vocoders)
+
+    # Reject orphaned `<name>.audit.json` not belonging to any declared logical subgraph.
+    expected_audits = {f"{sg_id}.audit.json" for sg_id in declared_ids}
+    orphan_audits = sorted(top_audits - expected_audits)
+    if orphan_audits:
+        raise BbpackError(
+            f"Orphaned CoreML audit JSON file(s) not declared in 'subgraphs': {orphan_audits}"
+        )
+
+    # Validate optional dspark metadata & assets (matching Rust `DsparkMeta` serde + validate).
+    allowed_bins: set[str] = set()
+    if dspark is not None:
+        _require_coreml_int(dspark, "block_size", "ace_bundle.dspark", allowed=(8,))
+        _require_coreml_int(dspark, "verify_n", "ace_bundle.dspark", allowed=(8,), max_val=capacity)
+        # Non-Option `#[serde(default = "...")]` usize fields reject null in Rust serde_json.
+        if "layers" in dspark:
+            _require_coreml_int(dspark, "layers", "ace_bundle.dspark", allowed=(5,))
+        if "kv_heads" in dspark:
+            _require_coreml_int(dspark, "kv_heads", "ace_bundle.dspark", allowed=(2,))
+        if "head_dim" in dspark:
+            _require_coreml_int(dspark, "head_dim", "ace_bundle.dspark", allowed=(256,))
+        if "width" in dspark:
+            _require_coreml_int(dspark, "width", "ace_bundle.dspark", allowed=(2048,))
+        base_append = 1
+        if "append_seq" in dspark and dspark["append_seq"] is not None:
+            base_append = _require_coreml_int(dspark, "append_seq", "ace_bundle.dspark", allowed=(1,))
+        if "append_seqs" in dspark and dspark["append_seqs"] is not None:
+            seqs = dspark["append_seqs"]
+            if not isinstance(seqs, list) or not seqs:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} ace_bundle.dspark.append_seqs must be a non-empty list"
+                )
+            seen_seqs: set[int] = set()
+            for s in seqs:
+                if type(s) is not int or s <= 0 or s > capacity or s in seen_seqs:
+                    raise BbpackError(
+                        f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid ace_bundle.dspark.append_seqs entry: {s!r}"
+                    )
+                seen_seqs.add(s)
+            if base_append not in seen_seqs:
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} ace_bundle.dspark.append_seqs must contain append_seq={base_append}"
+                )
+        if any(
+            (m := _COREML_SHARD_RE.match(d)) and m.group(1) == "dspark_append"
+            for d in mlmodelc_dirs
+        ):
+            raise BbpackError(
+                "CoreML dspark_append does not allow physical sub-shard splitting"
+            )
+        if "dspark_append.mlmodelc" not in mlmodelc_dirs:
+            raise BbpackError(
+                "CoreML bundle with dspark requires single directory dspark_append.mlmodelc"
+            )
+        allowed_mlmodelc.add("dspark_append.mlmodelc")
+        markov_asset = dspark.get("markov_asset")
+        if markov_asset is not None:
+            if (
+                not isinstance(markov_asset, str)
+                or "/" in markov_asset
+                or "\\" in markov_asset
+                or ".." in markov_asset
+                or markov_asset.startswith(".")
+                or not markov_asset.lower().endswith(".bin")
+                or len(markov_asset) > 160
+            ):
+                raise BbpackError(
+                    f"{ACCEL_BUNDLE_MANIFEST_NAME} invalid dspark.markov_asset: {markov_asset!r}"
+                )
+            if markov_asset not in top_bins:
+                raise BbpackError(
+                    f"Missing declared CoreML dspark.markov_asset: {markov_asset!r}"
+                )
+            allowed_bins.add(markov_asset)
+        elif "dspark_markov.bin" in top_bins:
+            allowed_bins.add("dspark_markov.bin")
+
+    stray_mlmodelc = sorted(mlmodelc_dirs - allowed_mlmodelc)
+    if stray_mlmodelc:
+        raise BbpackError(
+            f"Undeclared stray CoreML .mlmodelc directories: {stray_mlmodelc}"
+        )
+    stray_bins = sorted(top_bins - allowed_bins)
+    if stray_bins:
+        raise BbpackError(
+            f"Undeclared stray top-level CoreML .bin files: {stray_bins}"
+        )
 
 
 def _validate_bundle_requirements(accel_backend: str, root: Mapping[str, Any]) -> None:
@@ -499,8 +1195,11 @@ def _validate_accel_bundle_manifest(
     accel_backend: str,
     files_map: Mapping[str, str],
     manifest_bytes: bytes,
+    *,
+    expected_model_fp: str | None = None,
 ) -> None:
-    """Enforce exact Android BbpackInstaller.resolveSignedBbpackAccelPlan two-way parity."""
+    """Enforce exact Android BbpackInstaller.resolveSignedBbpackAccelPlan two-way parity,
+    or CoreML pure-data `.mlmodelc` bundle parity for `accelBackend == 'coreml'`."""
     if accel_backend == "none":
         return
     if not manifest_bytes or len(manifest_bytes) > MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
@@ -542,6 +1241,16 @@ def _validate_accel_bundle_manifest(
                 f"{ACCEL_BUNDLE_MANIFEST_NAME} backend_id={root['backend_id']!r} != {accel_backend!r}"
             )
     _validate_bundle_requirements(accel_backend, root)
+
+    if accel_backend == "coreml":
+        if root.get("backend_id") != "coreml":
+            raise BbpackError(
+                f"{ACCEL_BUNDLE_MANIFEST_NAME} CoreML bundle requires backend_id == 'coreml'"
+            )
+        _validate_coreml_bundle_manifest(
+            root, files_map, expected_model_fp=expected_model_fp
+        )
+        return
 
     declared: dict[str, str] = {}
 
@@ -977,6 +1686,10 @@ def cmd_pack(args: argparse.Namespace) -> int:
         raise BbpackError(
             f"accelBackend='litert' requires targetArch in ('litert', 'litert_npu', 'litert_gpu'), got {target_arch!r}"
         )
+    if accel_backend == "coreml" and target_arch.lower() != "ane":
+        raise BbpackError(
+            f"accelBackend='coreml' requires targetArch='ane', got {target_arch!r}"
+        )
     qnn_sdk_version = args.qnn_sdk_version or ""
     if len(qnn_sdk_version) > 64:
         raise BbpackError(f"Invalid qnnSdkVersion: {qnn_sdk_version!r}")
@@ -999,11 +1712,18 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if not accel_files:
             raise BbpackError(f"No files found in --accel-dir: {args.accel_dir}")
         for arc_path, src in accel_files:
-            entries.append((arc_path, src, zipfile.ZIP_DEFLATED))
+            compress = (
+                zipfile.ZIP_STORED
+                if accel_backend == "coreml" and arc_path == f"accel/coreml/{COREML_CPU_STAGES_FILENAME}"
+                else zipfile.ZIP_DEFLATED
+            )
+            entries.append((arc_path, src, compress))
     elif accel_backend != "none":
         raise BbpackError(f"--accel-backend={accel_backend!r} requires --accel-dir")
 
     if args.voices_dir:
+        if accel_backend == "coreml":
+            raise BbpackError("--voices-dir is not allowed for CoreML .bbpack archives")
         for arc_path, src in _collect_dir_files(Path(args.voices_dir), "voices"):
             entries.append((arc_path, src, zipfile.ZIP_DEFLATED))
 
@@ -1014,10 +1734,35 @@ def cmd_pack(args: argparse.Namespace) -> int:
         if arc_path in seen or arc_path in (MANIFEST_NAME, SIGNATURE_NAME):
             raise BbpackError(f"Duplicate or reserved archive entry: {arc_path!r}")
         seen.add(arc_path)
+        st = _assert_regular_file_no_symlink(src) if accel_backend == "coreml" or (accel_backend != "none" and arc_path.startswith(f"accel/{accel_backend}/")) else None
+        if accel_backend == "coreml" and (st.st_mode & 0o111) != 0:
+            raise BbpackError(f"Executable permission bit rejected on CoreML entry: {arc_path!r}")
         if accel_backend != "none" and arc_path.startswith(f"accel/{accel_backend}/"):
-            st = _assert_regular_file_no_symlink(src)
             if st.st_size <= 0:
                 raise BbpackError(f"Empty accelerator entry rejected: {arc_path!r}")
+            if accel_backend == "coreml":
+                kind, _ = _validate_coreml_entry_path(arc_path)
+                with src.open("rb") as fh:
+                    head = fh.read(4)
+                _check_coreml_magic_bytes(head, arc_path)
+                if kind == "audit":
+                    if st.st_size > MAX_AUDIT_JSON_BYTES:
+                        raise BbpackError(
+                            f"CoreML audit JSON exceeds {MAX_AUDIT_JSON_BYTES} bytes: {arc_path!r}"
+                        )
+                    _validate_coreml_audit_json(src.read_bytes(), arc_path)
+                elif kind == "cpu_stages":
+                    cs_hdr = _read_qtts_header(src, verify_crc=True, error_cls=BbpackError)
+                    if cs_hdr["model_fp_hex"] != model_fp:
+                        raise BbpackError(
+                            f"{COREML_CPU_STAGES_FILENAME} modelFp mismatch: sidecar={cs_hdr['model_fp_hex']}, model={model_fp}"
+                        )
+                    with src.open("rb") as mf:
+                        mf.seek(cs_hdr["meta_offset"])
+                        raw_meta = mf.read(cs_hdr["meta_size"])
+                    if len(raw_meta) != cs_hdr["meta_size"]:
+                        raise BbpackError(f"Truncated QTTS metadata in {arc_path!r}")
+                    _validate_cpu_stages_meta_bytes(raw_meta, model_fp, arc_path)
         files_map[arc_path] = _sha256_file(src)
 
     manifest = validate_manifest(
@@ -1042,7 +1787,12 @@ def cmd_pack(args: argparse.Namespace) -> int:
             raise BbpackError(f"Missing {bundle_manifest_arc}")
         with bundle_src.open("rb") as f:
             bundle_manifest_bytes = f.read(MAX_ACCEL_BUNDLE_MANIFEST_BYTES + 1)
-        _validate_accel_bundle_manifest(accel_backend, files_map, bundle_manifest_bytes)
+        _validate_accel_bundle_manifest(
+            accel_backend,
+            files_map,
+            bundle_manifest_bytes,
+            expected_model_fp=model_fp,
+        )
     manifest_bytes = _canonical_manifest_bytes(manifest)
     if len(manifest_bytes) > MAX_MANIFEST_BYTES:
         raise BbpackError(f"{MANIFEST_NAME} exceeds {MAX_MANIFEST_BYTES} bytes")
@@ -1059,9 +1809,12 @@ def cmd_pack(args: argparse.Namespace) -> int:
         sig_bytes = _sign_manifest_bytes(manifest_bytes, Path(signing_key_arg))
 
     total_archive_entries = len(entries) + 1 + (1 if sig_bytes is not None else 0)
-    if total_archive_entries > MAX_ZIP_ENTRIES:
+    max_zip_entries = (
+        MAX_COREML_ZIP_ENTRIES if accel_backend == "coreml" else MAX_ZIP_ENTRIES
+    )
+    if total_archive_entries > max_zip_entries:
         raise BbpackError(
-            f"Archive entry count ({total_archive_entries}) exceeds Android limit ({MAX_ZIP_ENTRIES})"
+            f"Archive entry count ({total_archive_entries}) exceeds limit ({max_zip_entries})"
         )
 
     out_path = Path(args.output)
@@ -1133,9 +1886,9 @@ def verify_bbpack(
 
     with zf:
         infos = zf.infolist()
-        if len(infos) > MAX_ZIP_ENTRIES:
+        if len(infos) > MAX_COREML_ZIP_ENTRIES:
             raise BbpackError(
-                f"Archive entry count ({len(infos)}) exceeds limit ({MAX_ZIP_ENTRIES})"
+                f"Archive entry count ({len(infos)}) exceeds limit ({MAX_COREML_ZIP_ENTRIES})"
             )
         # Approximate Central Directory size (46-byte fixed header + name + extra + comment per entry).
         cd_est_bytes = sum(
@@ -1153,6 +1906,10 @@ def verify_bbpack(
             infos_by_name[name] = info
 
         if MANIFEST_NAME not in infos_by_name:
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise BbpackError(
+                    f"Archive entry count ({len(infos)}) exceeds limit ({MAX_ZIP_ENTRIES})"
+                )
             raise BbpackError(f"Missing {MANIFEST_NAME}")
         manifest_info = infos_by_name[MANIFEST_NAME]
         if manifest_info.file_size > MAX_MANIFEST_BYTES:
@@ -1160,6 +1917,23 @@ def verify_bbpack(
         with zf.open(manifest_info, "r") as f:
             manifest_bytes = f.read(MAX_MANIFEST_BYTES + 1)
         manifest = validate_manifest(_strict_parse_manifest_bytes(manifest_bytes))
+
+        max_zip_entries = (
+            MAX_COREML_ZIP_ENTRIES
+            if manifest["accelBackend"] == "coreml"
+            else MAX_ZIP_ENTRIES
+        )
+        if len(infos) > max_zip_entries:
+            raise BbpackError(
+                f"Archive entry count ({len(infos)}) exceeds limit ({max_zip_entries})"
+            )
+        if manifest["accelBackend"] == "coreml":
+            for name, info in infos_by_name.items():
+                mode = info.external_attr >> 16
+                if (mode & 0o111) != 0:
+                    raise BbpackError(
+                        f"Executable permission bit rejected on CoreML entry: {name!r} (mode={oct(mode)})"
+                    )
 
         has_accel = manifest["accelBackend"] != "none" or any(
             rel.startswith("accel/") for rel in manifest["files"]
@@ -1211,9 +1985,14 @@ def verify_bbpack(
         total_bytes_read = 0
         for rel in sorted(declared_content_names):
             info = infos_by_name[rel]
+            coreml_kind: str | None = None
+            if accel_backend == "coreml" and rel.startswith("accel/coreml/"):
+                coreml_kind, _ = _validate_coreml_entry_path(rel)
             h = hashlib.sha256()
             header = bytearray()
+            entry_head = bytearray()
             bundle_buf = bytearray() if rel == bundle_manifest_rel else None
+            audit_buf = bytearray() if coreml_kind == "audit" else None
             entry_bytes_read = 0
             with zf.open(info, "r") as f:
                 while True:
@@ -1226,15 +2005,24 @@ def verify_bbpack(
                         raise BbpackError(f"Entry {rel!r} exceeds MAX_ENTRY_BYTES ({MAX_ENTRY_BYTES})")
                     if total_bytes_read > MAX_TOTAL_BYTES:
                         raise BbpackError(f"Archive exceeds MAX_TOTAL_BYTES ({MAX_TOTAL_BYTES})")
-                    if rel == model_file and len(header) < QTTS_HEADER_BYTES:
+                    if (rel == model_file or coreml_kind == "cpu_stages") and len(header) < QTTS_HEADER_BYTES:
                         need = QTTS_HEADER_BYTES - len(header)
                         header.extend(chunk[:need])
+                    if accel_backend == "coreml" and rel.startswith("accel/coreml/") and len(entry_head) < 4:
+                        need_h = 4 - len(entry_head)
+                        entry_head.extend(chunk[:need_h])
                     if bundle_buf is not None:
                         if len(bundle_buf) + len(chunk) > MAX_ACCEL_BUNDLE_MANIFEST_BYTES:
                             raise BbpackError(
                                 f"{ACCEL_BUNDLE_MANIFEST_NAME} exceeds {MAX_ACCEL_BUNDLE_MANIFEST_BYTES} bytes"
                             )
                         bundle_buf.extend(chunk)
+                    if audit_buf is not None:
+                        if len(audit_buf) + len(chunk) > MAX_AUDIT_JSON_BYTES:
+                            raise BbpackError(
+                                f"CoreML audit JSON exceeds {MAX_AUDIT_JSON_BYTES} bytes: {rel!r}"
+                            )
+                        audit_buf.extend(chunk)
                     h.update(chunk)
             actual_sha = h.hexdigest()
             expected_sha = manifest["files"][rel]
@@ -1244,31 +2032,49 @@ def verify_bbpack(
                 )
             if accel_backend != "none" and rel.startswith(f"accel/{accel_backend}/") and entry_bytes_read <= 0:
                 raise BbpackError(f"Empty accelerator entry rejected: {rel!r}")
-            if rel == model_file:
+            if accel_backend == "coreml" and rel.startswith("accel/coreml/"):
+                _check_coreml_magic_bytes(bytes(entry_head), rel)
+                if audit_buf is not None:
+                    _validate_coreml_audit_json(bytes(audit_buf), rel)
+            if rel == model_file or coreml_kind == "cpu_stages":
                 if entry_bytes_read != info.file_size:
                     raise BbpackError(
-                        f"ZIP entry size mismatch for {model_file!r}: "
+                        f"ZIP entry size mismatch for {rel!r}: "
                         f"header={info.file_size}, actual={entry_bytes_read}"
                     )
                 hdr_info = _verify_qtts_header_bytes(
                     bytes(header),
                     verify_crc=True,
                     file_size=entry_bytes_read,
-                    path_label=f"archive entry {model_file!r}",
+                    path_label=f"archive entry {rel!r}",
                     error_cls=BbpackError,
                 )
                 actual_fp = hdr_info["model_fp_hex"]
                 if actual_fp != manifest["modelFp"]:
                     raise BbpackError(
-                        f"modelFp mismatch for {model_file!r}: expected {manifest['modelFp']}, got {actual_fp}"
+                        f"modelFp mismatch for {rel!r}: expected {manifest['modelFp']}, got {actual_fp}"
                     )
+                if coreml_kind == "cpu_stages":
+                    with zf.open(info, "r") as mf:
+                        rem = hdr_info["meta_offset"]
+                        while rem > 0 and (skip := mf.read(min(rem, HASH_CHUNK_BYTES))):
+                            rem -= len(skip)
+                        raw_meta = mf.read(hdr_info["meta_size"]) if rem == 0 else b""
+                    if len(raw_meta) != hdr_info["meta_size"]:
+                        raise BbpackError(f"Truncated QTTS metadata in {rel!r}")
+                    _validate_cpu_stages_meta_bytes(raw_meta, manifest["modelFp"], rel)
             if bundle_buf is not None:
                 bundle_manifest_bytes = bytes(bundle_buf)
 
         if bundle_manifest_rel is not None:
             if bundle_manifest_bytes is None:
                 raise BbpackError(f"Missing {bundle_manifest_rel}")
-            _validate_accel_bundle_manifest(accel_backend, manifest["files"], bundle_manifest_bytes)
+            _validate_accel_bundle_manifest(
+                accel_backend,
+                manifest["files"],
+                bundle_manifest_bytes,
+                expected_model_fp=manifest["modelFp"],
+            )
 
         return {
             "ok": True,

@@ -1511,3 +1511,661 @@ def test_bundle_manifest_64kib_boundary_and_capability_contract(
         bbpack._validate_accel_bundle_manifest("qnn", files_qnn, neg_zero_raw)
     # P1-1 valid explicit requires.fp16=false with compile_options.fp16_precision=false.
     _check_bundle("qnn", "v73", "graph.bin", graph_bytes, {"requires": {"fp16": False}, "compile_options": {"htp_arch": "v73", "fp16_precision": False}})
+
+
+def _write_mlmodelc_dir(base: Path, name: str, *, extra_files: dict[str, bytes] | None = None) -> None:
+    d = base / name
+    (d / "weights").mkdir(parents=True, exist_ok=True)
+    (d / "metadata.json").write_bytes(b'{"ok":true}')
+    (d / "model.mil").write_bytes(b"program(1.0) {}")
+    (d / "weights" / "weight.bin").write_bytes(b"WEIGHTDATA")
+    if extra_files:
+        for rel, payload in extra_files.items():
+            target = d / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+
+
+def _make_coreml_accel_dir(
+    root: Path,
+    *,
+    subgraphs_mode: str = "list",
+    with_dspark: bool = True,
+    with_split_dit2: bool = True,
+    model_fp: str | None = "0123456789abcdef0123456789abcdef",
+    vocoder: str = "vocoder_256",
+    drop_subgraphs: tuple[str, ...] = (),
+    drop_audits: tuple[str, ...] = (),
+    extra_manifest: dict | None = None,
+    extra_ace: dict | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    ids = list(sorted(bbpack._COREML_BASE_REQUIRED_SUBGRAPHS))
+    if with_dspark:
+        ids.extend(sorted(bbpack._COREML_DSPARK_EXTRA_SUBGRAPHS))
+    ids = [sg for sg in ids if sg not in drop_subgraphs]
+    for sg in ids:
+        if sg not in drop_audits:
+            (root / f"{sg}.audit.json").write_bytes(b'{"inputs":{},"outputs":{}}')
+        if sg == "dit2" and with_split_dit2:
+            _write_mlmodelc_dir(root, "dit2_a.mlmodelc")
+            _write_mlmodelc_dir(root, "dit2_b.mlmodelc")
+        else:
+            _write_mlmodelc_dir(root, f"{sg}.mlmodelc")
+    if with_dspark:
+        _write_mlmodelc_dir(root, "dspark_append.mlmodelc")
+        (root / "dspark_markov.bin").write_bytes(b"ACMK0001dummy")
+    if vocoder:
+        _write_mlmodelc_dir(root, f"{vocoder}.mlmodelc")
+
+    ace_bundle: dict = {
+        "varlen": True,
+        "capacity": 1152,
+        "frames": 256,
+        "prompt_max": 256,
+        "lyrics_max": 384,
+        "text_budget": 510,
+        "dit_seq": 768,
+        "prefill": 16,
+    }
+    if with_dspark:
+        ace_bundle["dspark"] = {
+            "block_size": 8,
+            "verify_n": 8,
+            "append_seq": 1,
+            "markov_asset": "dspark_markov.bin",
+        }
+    if extra_ace:
+        ace_bundle.update(extra_ace)
+
+    subgraphs_val: list | dict = ids if subgraphs_mode == "list" else {sg: {} for sg in ids}
+    manifest: dict = {
+        "schema_version": 1,
+        "backend_id": "coreml",
+        "target_tag": "coreml:ane",
+        "ace_bundle": ace_bundle,
+        "subgraphs": subgraphs_val,
+    }
+    if model_fp is not None:
+        manifest["model_fp"] = model_fp
+    if extra_manifest:
+        manifest.update(extra_manifest)
+    (root / "accel_bundle_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def test_coreml_pack_sign_verify_list_dict_shards_and_over_512_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    priv = tmp_path / "coreml.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+
+    qtts = tmp_path / "ace.qtts"
+    qtts.write_bytes(_make_qtts_bytes())
+
+    # 1. List subgraphs + _a/_b split dit2 + dspark_append + dspark_markov + >512 entries.
+    accel_list = _make_coreml_accel_dir(tmp_path / "coreml_list", subgraphs_mode="list")
+    many_dir = accel_list / "prompt0.mlmodelc" / "shards"
+    many_dir.mkdir(parents=True)
+    for i in range(520):
+        (many_dir / f"s{i:04d}.bin").write_bytes(b"ok")
+
+    out_list = tmp_path / "coreml-list.bbpack"
+    rc = bbpack.main([
+        "pack",
+        "--output", str(out_list),
+        "--pack-id", "ace-coreml-ane",
+        "--model-id", "ace_music",
+        "--pack-version", "1.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--model", str(qtts),
+        "--accel-dir", str(accel_list),
+        "--signing-key", str(priv),
+    ])
+    assert rc == 0
+    capsys.readouterr()
+
+    with zipfile.ZipFile(out_list, "r") as zf:
+        infos = zf.infolist()
+        assert len(infos) > bbpack.MAX_ZIP_ENTRIES
+        assert len(infos) <= bbpack.MAX_COREML_ZIP_ENTRIES
+        for info in infos:
+            if info.filename.startswith("accel/coreml/"):
+                assert ((info.external_attr >> 16) & 0o777) == 0o644
+
+    res = bbpack.verify_bbpack(out_list, public_key_hex=pub, require_signature=True)
+    assert res["ok"] is True
+    assert res["signatureVerified"] is True
+    assert res["accelBackend"] == "coreml"
+    assert res["targetArch"] == "ane"
+
+    # 2. Dict subgraphs format + vocoder_128 + no dspark.
+    accel_dict = _make_coreml_accel_dir(
+        tmp_path / "coreml_dict",
+        subgraphs_mode="dict",
+        with_dspark=False,
+        with_split_dit2=False,
+        vocoder="vocoder_128",
+    )
+    out_dict = tmp_path / "coreml-dict.bbpack"
+    rc = bbpack.main([
+        "pack",
+        "--output", str(out_dict),
+        "--pack-id", "ace-coreml-dict",
+        "--model-id", "ace_music",
+        "--pack-version", "1.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--model", str(qtts),
+        "--accel-dir", str(accel_dict),
+        "--signing-key", str(priv),
+    ])
+    assert rc == 0
+    assert bbpack.verify_bbpack(out_dict, public_key_hex=pub, require_signature=True)["ok"] is True
+
+    # 3. Android (qnn) archive with >512 entries must still be rejected by verify_bbpack.
+    import hashlib
+    qtts_bytes = _make_qtts_bytes()
+    qnn_files = {"accel_bundle_manifest.json": b"", "g0.bin": b"g"}
+    fmap = {"g0.bin": hashlib.sha256(b"g").hexdigest()}
+    for i in range(512):
+        name = f"extra_{i:03d}.bin"
+        qnn_files[name] = b"x"
+        fmap[name] = hashlib.sha256(b"x").hexdigest()
+    qnn_files["accel_bundle_manifest.json"] = json.dumps(
+        {"schema_version": 1, "backend_id": "qnn", "files": fmap}
+    ).encode("utf-8")
+    qnn_over = tmp_path / "qnn_over_512.bbpack"
+    _write_signed_archive(qnn_over, priv, qtts_bytes, "qnn", "v79", qnn_files)
+    with pytest.raises(bbpack.BbpackError, match="exceeds limit"):
+        bbpack.verify_bbpack(qnn_over, public_key_hex=pub, require_signature=True)
+
+
+def test_coreml_negative_security_and_manifest_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    priv = tmp_path / "sec.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+    qtts = tmp_path / "ace.qtts"
+    qtts_bytes = _make_qtts_bytes()
+    qtts.write_bytes(qtts_bytes)
+
+    def _try_pack(accel_dir: Path, *, target_arch: str = "ane", name: str = "bad.bbpack") -> int:
+        return bbpack.main([
+            "pack",
+            "--output", str(tmp_path / name),
+            "--pack-id", "coreml-neg",
+            "--model-id", "ace_music",
+            "--pack-version", "1.0.0",
+            "--target-arch", target_arch,
+            "--accel-backend", "coreml",
+            "--model", str(qtts),
+            "--accel-dir", str(accel_dir),
+            "--signing-key", str(priv),
+        ])
+
+    # Wrong targetArch
+    d_arch = _make_coreml_accel_dir(tmp_path / "d_arch")
+    assert _try_pack(d_arch, target_arch="v79") == 1
+
+    # .dylib file rejected
+    d_dylib = _make_coreml_accel_dir(tmp_path / "d_dylib")
+    (d_dylib / "prompt0.mlmodelc" / "evil.dylib").write_bytes(b"data")
+    assert _try_pack(d_dylib) == 1
+
+    # Mach-O magic inside .bin rejected
+    d_macho = _make_coreml_accel_dir(tmp_path / "d_macho")
+    (d_macho / "prompt0.mlmodelc" / "weights" / "weight.bin").write_bytes(b"\xcf\xfa\xed\xfe\x00\x00\x00\x00")
+    assert _try_pack(d_macho) == 1
+
+    # ELF magic inside .bin rejected
+    d_elf = _make_coreml_accel_dir(tmp_path / "d_elf")
+    (d_elf / "prompt0.mlmodelc" / "weights" / "weight.bin").write_bytes(b"\x7fELF\x02\x01\x01\x00")
+    assert _try_pack(d_elf) == 1
+
+    # Shebang script magic inside .bin rejected
+    d_sh = _make_coreml_accel_dir(tmp_path / "d_sh")
+    (d_sh / "prompt0.mlmodelc" / "weights" / "weight.bin").write_bytes(b"#!/bin/sh\necho hi")
+    assert _try_pack(d_sh) == 1
+
+    # Executable permission bit rejected on pack
+    d_exec = _make_coreml_accel_dir(tmp_path / "d_exec")
+    os.chmod(d_exec / "prompt0.mlmodelc" / "weights" / "weight.bin", 0o755)
+    assert _try_pack(d_exec) == 1
+
+    # Executable permission bit also rejected on verify_bbpack
+    d_good = _make_coreml_accel_dir(tmp_path / "d_good")
+    entries_exec: dict[str, bytes] = {}
+    for p in sorted(d_good.rglob("*")):
+        if p.is_file():
+            entries_exec[p.relative_to(d_good).as_posix()] = p.read_bytes()
+    exec_zip = tmp_path / "exec_attr.bbpack"
+    _write_signed_archive(exec_zip, priv, qtts_bytes, "coreml", "ane", entries_exec)
+    exec_zip_tampered = tmp_path / "exec_attr_bad.bbpack"
+    with zipfile.ZipFile(exec_zip, "r") as zin, zipfile.ZipFile(exec_zip_tampered, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename.endswith("weight.bin"):
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+            zout.writestr(info, data)
+    with pytest.raises(bbpack.BbpackError, match="Executable permission"):
+        bbpack.verify_bbpack(exec_zip_tampered, public_key_hex=pub, require_signature=True)
+
+    # Excess nesting depth (> MAX_MLMODELC_DEPTH) rejected
+    d_depth = _make_coreml_accel_dir(tmp_path / "d_depth")
+    deep = d_depth / "prompt0.mlmodelc"
+    for i in range(bbpack.MAX_MLMODELC_DEPTH + 1):
+        deep = deep / f"d{i}"
+    deep.mkdir(parents=True)
+    (deep / "leaf.bin").write_bytes(b"ok")
+    assert _try_pack(d_depth) == 1
+
+    # Zero-byte file rejected
+    d_empty = _make_coreml_accel_dir(tmp_path / "d_empty")
+    (d_empty / "prompt0.mlmodelc" / "empty.bin").write_bytes(b"")
+    assert _try_pack(d_empty) == 1
+
+    # model_fp mismatch rejected
+    d_fp = _make_coreml_accel_dir(tmp_path / "d_fp", model_fp="f" * 32)
+    assert _try_pack(d_fp) == 1
+
+    # Stray undeclared .mlmodelc directory rejected
+    d_stray = _make_coreml_accel_dir(tmp_path / "d_stray")
+    _write_mlmodelc_dir(d_stray, "sneaky.mlmodelc")
+    assert _try_pack(d_stray) == 1
+
+    # Stray top-level file rejected
+    d_misc = _make_coreml_accel_dir(tmp_path / "d_misc")
+    (d_misc / "notes.txt").write_bytes(b"hi")
+    assert _try_pack(d_misc) == 1
+
+    # Missing vocoder rejected
+    d_novoc = _make_coreml_accel_dir(tmp_path / "d_novoc", vocoder="")
+    assert _try_pack(d_novoc) == 1
+
+    # Mixing base dit2.mlmodelc with dit2_a/dit2_b rejected
+    d_mix = _make_coreml_accel_dir(tmp_path / "d_mix")
+    _write_mlmodelc_dir(d_mix, "dit2.mlmodelc")
+    assert _try_pack(d_mix) == 1
+
+    # Non-chainable subgraph split (music0_a / music0_b) rejected
+    d_badsplit = _make_coreml_accel_dir(tmp_path / "d_badsplit")
+    import shutil
+    shutil.rmtree(d_badsplit / "music0.mlmodelc")
+    _write_mlmodelc_dir(d_badsplit, "music0_a.mlmodelc")
+    _write_mlmodelc_dir(d_badsplit, "music0_b.mlmodelc")
+    assert _try_pack(d_badsplit) == 1
+
+    # short_dit rejected (object, false, 0, {} on either root or ace_bundle)
+    for label, root_extra, ace_extra in [
+        ("short_dit_obj", {}, {"short_dit": {"frames": 128, "dit_seq": 640}}),
+        ("short_dit_false", {}, {"short_dit": False}),
+        ("short_dit_zero", {}, {"short_dit": 0}),
+        ("short_dit_root_false", {"short_dit": False}, {}),
+        ("short_dit_root_zero", {"short_dit": 0}, {}),
+    ]:
+        d_short = _make_coreml_accel_dir(
+            tmp_path / f"d_{label}", extra_manifest=root_extra, extra_ace=ace_extra
+        )
+        assert _try_pack(d_short, name=f"{label}.bbpack") == 1, label
+
+    # dspark non-Option usize fields reject null (matching Rust serde_json)
+    for field in ("layers", "kv_heads", "head_dim", "width"):
+        d_null_ds = _make_coreml_accel_dir(
+            tmp_path / f"d_null_ds_{field}",
+            extra_ace={
+                "dspark": {
+                    "block_size": 8,
+                    "verify_n": 8,
+                    "append_seq": 1,
+                    "markov_asset": "dspark_markov.bin",
+                    field: None,
+                }
+            },
+        )
+        assert _try_pack(d_null_ds, name=f"null_ds_{field}.bbpack") == 1, field
+
+    # Non-standard JSON constants (NaN / Infinity / -Infinity) rejected in audit JSON
+    for label, payload in [
+        ("audit_nan", b'{"x": NaN}'),
+        ("audit_inf", b'{"x": Infinity}'),
+        ("audit_ninf", b'{"x": -Infinity}'),
+    ]:
+        d_bad_audit = _make_coreml_accel_dir(tmp_path / f"d_{label}")
+        (d_bad_audit / "music0.audit.json").write_bytes(payload)
+        assert _try_pack(d_bad_audit, name=f"{label}.bbpack") == 1, label
+
+    # Orphaned .audit.json not declared in subgraphs rejected
+    d_orphan_audit = _make_coreml_accel_dir(tmp_path / "d_orphan_audit")
+    (d_orphan_audit / "orphan.audit.json").write_bytes(b'{"inputs":{}}')
+    assert _try_pack(d_orphan_audit, name="orphan_audit.bbpack") == 1
+
+    # Physical asset ids (dspark_append / vocoder_256 / vocoder_128) must not be declared in logical subgraphs
+    for reserved_id in ("dspark_append", "vocoder_256", "vocoder_128"):
+        d_reserved = _make_coreml_accel_dir(tmp_path / f"d_res_{reserved_id}")
+        man_path = d_reserved / "accel_bundle_manifest.json"
+        man_obj = json.loads(man_path.read_text(encoding="utf-8"))
+        man_obj["subgraphs"].append(reserved_id)
+        man_path.write_text(json.dumps(man_obj), encoding="utf-8")
+        (d_reserved / f"{reserved_id}.audit.json").write_bytes(b'{"inputs":{}}')
+        if reserved_id == "vocoder_128":
+            _write_mlmodelc_dir(d_reserved, "vocoder_128.mlmodelc")
+        assert _try_pack(d_reserved, name=f"res_{reserved_id}.bbpack") == 1, reserved_id
+
+    # varlen=false rejected
+    d_novar = _make_coreml_accel_dir(tmp_path / "d_novar", extra_ace={"varlen": False})
+    assert _try_pack(d_novar) == 1
+
+    # Missing model_fp rejected
+    d_nofp = _make_coreml_accel_dir(tmp_path / "d_nofp", model_fp=None)
+    assert _try_pack(d_nofp) == 1
+
+    # Missing required base subgraph (`write`) rejected
+    d_missing_base = _make_coreml_accel_dir(
+        tmp_path / "d_missing_base", with_dspark=False, drop_subgraphs=("write",)
+    )
+    assert _try_pack(d_missing_base) == 1
+
+    # Missing required DSpark subgraph (`dspark_draft`) rejected
+    d_missing_ds = _make_coreml_accel_dir(
+        tmp_path / "d_missing_ds", with_dspark=True, drop_subgraphs=("dspark_draft",)
+    )
+    assert _try_pack(d_missing_ds) == 1
+
+    # Missing required `<id>.audit.json` rejected in pack & verify
+    d_noaudit = _make_coreml_accel_dir(
+        tmp_path / "d_noaudit", drop_audits=("music0",)
+    )
+    assert _try_pack(d_noaudit) == 1
+    noaudit_entries = {
+        p.relative_to(d_noaudit).as_posix(): p.read_bytes()
+        for p in sorted(d_noaudit.rglob("*"))
+        if p.is_file()
+    }
+    noaudit_zip = tmp_path / "noaudit_verify.bbpack"
+    _write_signed_archive(noaudit_zip, priv, qtts_bytes, "coreml", "ane", noaudit_entries)
+    with pytest.raises(bbpack.BbpackError, match="audit JSON"):
+        bbpack.verify_bbpack(noaudit_zip, public_key_hex=pub, require_signature=True)
+
+    # Invalid dit_seq / dimensions / runtime parameters rejected
+    for label, ace_override in [
+        ("bad_dit_seq", {"dit_seq": 999}),
+        ("bad_capacity", {"capacity": 4}),
+        ("cap_le_frames", {"capacity": 256, "frames": 256}),
+        ("bad_prefill", {"prefill": 12}),
+        ("bad_loop_depth", {"loop_depth": 3}),
+        ("bad_dit_steps", {"dit_steps": 65}),
+        ("bad_dit_cache", {"dit_cache": 1}),
+        ("bad_tokens", {"tokens": 2000}),
+        ("bad_dspark_block", {"dspark": {"block_size": 4, "verify_n": 8, "markov_asset": "dspark_markov.bin"}}),
+    ]:
+        d_bad_dim = _make_coreml_accel_dir(
+            tmp_path / f"d_{label}", extra_ace=ace_override
+        )
+        assert _try_pack(d_bad_dim, name=f"{label}.bbpack") == 1, label
+
+    # FAT64 Mach-O magic numbers (BE and LE) rejected
+    for label, magic in [
+        ("fat64_be", b"\xca\xfe\xba\xbf\x00\x00\x00\x01"),
+        ("fat64_le", b"\xbf\xba\xfe\xca\x01\x00\x00\x00"),
+    ]:
+        d_fat64 = _make_coreml_accel_dir(tmp_path / f"d_{label}")
+        (d_fat64 / "prompt0.mlmodelc" / "weights" / "weight.bin").write_bytes(magic)
+        assert _try_pack(d_fat64, name=f"{label}.bbpack") == 1, label
+
+    # voices/ and prosody/ entries rejected for CoreML in both pack and verify
+    voices_dir = tmp_path / "voices_for_coreml"
+    voices_dir.mkdir()
+    (voices_dir / "voice.bin").write_bytes(b"voice-data")
+    assert bbpack.main([
+        "pack",
+        "--output", str(tmp_path / "coreml_voices.bbpack"),
+        "--pack-id", "coreml-voices-neg",
+        "--model-id", "ace_music",
+        "--pack-version", "1.0.0",
+        "--target-arch", "ane",
+        "--accel-backend", "coreml",
+        "--model", str(qtts),
+        "--accel-dir", str(d_good),
+        "--voices-dir", str(voices_dir),
+        "--signing-key", str(priv),
+    ]) == 1
+
+    import hashlib
+    for forbidden_rel in ("voices/voice.bin", "prosody/director.bin"):
+        fmap = {"model.qtts": hashlib.sha256(qtts_bytes).hexdigest()}
+        payloads: dict[str, bytes] = {}
+        for p in sorted(d_good.rglob("*")):
+            if p.is_file():
+                rel = f"accel/coreml/{p.relative_to(d_good).as_posix()}"
+                data = p.read_bytes()
+                fmap[rel] = hashlib.sha256(data).hexdigest()
+                payloads[rel] = data
+        payloads[forbidden_rel] = b"forbidden-payload"
+        fmap[forbidden_rel] = hashlib.sha256(b"forbidden-payload").hexdigest()
+        man = {
+            "packSchemaVersion": 1,
+            "packId": "coreml-forbid",
+            "modelId": "ace_music",
+            "packVersion": "1.0.0",
+            "targetArch": "ane",
+            "accelBackend": "coreml",
+            "qnnSdkVersion": "",
+            "minAppVersionCode": 40001,
+            "modelFile": "model.qtts",
+            "modelFp": "0123456789abcdef0123456789abcdef",
+            "files": fmap,
+        }
+        man_bytes = bbpack._canonical_manifest_bytes(man)
+        sig_bytes = bbpack._sign_manifest_bytes(man_bytes, priv)
+        bad_zip = tmp_path / f"forbid_{forbidden_rel.replace('/', '_')}.bbpack"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("pack_manifest.json", man_bytes)
+            zf.writestr("pack_manifest.sig", sig_bytes)
+            zf.writestr("model.qtts", qtts_bytes)
+            for rel, data in payloads.items():
+                zf.writestr(rel, data)
+        with pytest.raises(bbpack.BbpackError, match="not allowed"):
+            bbpack.verify_bbpack(bad_zip, public_key_hex=pub, require_signature=True)
+
+    # Audit JSON rejects float overflow (1e400), excessive nesting depth, and oversized integers
+    for bad_audit_label, bad_audit_bytes in [
+        ("overflow_float", b'{"score": 1e400}'),
+        ("deep_nest", b'{"a":' * 20 + b'1' + b'}' * 20),
+        ("huge_int", b'{"n": ' + b'9' * 5000 + b'}'),
+    ]:
+        with pytest.raises(bbpack.BbpackError):
+            bbpack._validate_coreml_audit_json(bad_audit_bytes, f"{bad_audit_label}.audit.json")
+
+
+def _make_16slot_coreml_accel_dir(
+    root: Path,
+    *,
+    cpu_stages_bytes: bytes | None = None,
+    with_dspark: bool = True,
+    split_dits: tuple[str, ...] = ("dit0", "dit1", "dit2"),
+    vocoders: tuple[str, ...] = ("vocoder_256",),
+    drop_audits: tuple[str, ...] = (),
+) -> Path:
+    _make_coreml_accel_dir(
+        root,
+        with_dspark=with_dspark,
+        with_split_dit2=False,
+        vocoder="",
+        drop_audits=drop_audits,
+    )
+    import shutil
+
+    for sg in bbpack.CPU_HOSTED_SUBGRAPHS:
+        p = root / f"{sg}.mlmodelc"
+        if p.exists():
+            shutil.rmtree(p)
+    for dit in split_dits:
+        shutil.rmtree(root / f"{dit}.mlmodelc")
+        _write_mlmodelc_dir(root, f"{dit}_a.mlmodelc")
+        _write_mlmodelc_dir(root, f"{dit}_b.mlmodelc")
+    for voc in vocoders:
+        _write_mlmodelc_dir(root, f"{voc}.mlmodelc")
+    if cpu_stages_bytes is not None:
+        (root / bbpack.COREML_CPU_STAGES_FILENAME).write_bytes(cpu_stages_bytes)
+    return root
+
+
+def test_coreml_16slot_cpu_stages_hybrid_roundtrip_and_guards(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    priv = tmp_path / "h16.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+    fp_ok = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    qtts_bytes = _make_qtts_bytes(fp=fp_ok)
+    qtts = tmp_path / "ace.qtts"
+    qtts.write_bytes(qtts_bytes)
+
+    def _pack(accel_dir: Path, name: str) -> tuple[int, Path]:
+        out = tmp_path / name
+        rc = bbpack.main([
+            "pack", "--output", str(out), "--pack-id", "ace-16slot", "--model-id", "ace_music",
+            "--pack-version", "1.0.0", "--target-arch", "ane", "--accel-backend", "coreml",
+            "--model", str(qtts), "--accel-dir", str(accel_dir), "--signing-key", str(priv),
+        ])
+        return rc, out
+
+    # Positive round-trip: 8 CPU-hosted .mlmodelc omitted (audits kept), dit0..2 _a/_b, vocoder_256 only.
+    good_dir = _make_16slot_coreml_accel_dir(tmp_path / "s16_ok", cpu_stages_bytes=qtts_bytes)
+    rc, good_arc = _pack(good_dir, "s16_ok.bbpack")
+    assert rc == 0
+    with zipfile.ZipFile(good_arc, "r") as zf:
+        cs_info = zf.getinfo(f"accel/coreml/{bbpack.COREML_CPU_STAGES_FILENAME}")
+        assert cs_info.compress_type == zipfile.ZIP_STORED
+        assert ((cs_info.external_attr >> 16) & 0o777) == 0o644
+    res = bbpack.verify_bbpack(good_arc, public_key_hex=pub, require_signature=True)
+    assert res["ok"] is True and res["signatureVerified"] is True
+
+    # Negative pack cases matching bundle.rs 16-slot invariants.
+    neg_cases = [
+        ("bad_fp", dict(cpu_stages_bytes=_make_qtts_bytes(fp=b"\x5a" * 16))),
+        ("corrupt_hdr", dict(cpu_stages_bytes=b"not-a-qtts")),
+        ("empty_cs", dict(cpu_stages_bytes=b"")),
+        ("no_dspark", dict(cpu_stages_bytes=qtts_bytes, with_dspark=False)),
+        ("single_dit0", dict(cpu_stages_bytes=qtts_bytes, split_dits=("dit1", "dit2"))),
+        ("no_v256", dict(cpu_stages_bytes=qtts_bytes, vocoders=("vocoder_128",))),
+        ("both_voc", dict(cpu_stages_bytes=qtts_bytes, vocoders=("vocoder_256", "vocoder_128"))),
+        ("no_write_audit", dict(cpu_stages_bytes=qtts_bytes, drop_audits=("write",))),
+        ("no_sidecar", dict(cpu_stages_bytes=None)),
+    ]
+    for label, kw in neg_cases:
+        d = _make_16slot_coreml_accel_dir(tmp_path / f"s16_{label}", **kw)
+        assert _pack(d, f"s16_{label}.bbpack")[0] == 1, label
+
+    # Verify-side guards: forged signed archives with mismatched fp, bad header, or exec mode must fail.
+    for label, payload, mode, match in [
+        ("v_bad_fp", _make_qtts_bytes(fp=b"\x5a" * 16), 0o644, "modelFp mismatch"),
+        ("v_corrupt", b"not-a-qtts", 0o644, "QTTS"),
+    ]:
+        entries = {
+            p.relative_to(good_dir).as_posix(): p.read_bytes()
+            for p in sorted(good_dir.rglob("*")) if p.is_file()
+        }
+        entries[bbpack.COREML_CPU_STAGES_FILENAME] = payload
+        arc = tmp_path / f"{label}.bbpack"
+        _write_signed_archive(arc, priv, qtts_bytes, "coreml", "ane", entries)
+        with pytest.raises(bbpack.BbpackError, match=match):
+            bbpack.verify_bbpack(arc, public_key_hex=pub, require_signature=True)
+
+    # Exec permission bit on cpu_stages.qtts rejected in pack and verify; bad magic & extra .qtts rejected.
+    d_exec = _make_16slot_coreml_accel_dir(tmp_path / "s16_exec", cpu_stages_bytes=qtts_bytes)
+    os.chmod(d_exec / bbpack.COREML_CPU_STAGES_FILENAME, 0o755)
+    assert _pack(d_exec, "s16_exec.bbpack")[0] == 1
+    d_extra = _make_16slot_coreml_accel_dir(tmp_path / "s16_extra", cpu_stages_bytes=qtts_bytes)
+    (d_extra / "other.qtts").write_bytes(qtts_bytes)
+    assert _pack(d_extra, "s16_extra.bbpack")[0] == 1
+    exec_arc = tmp_path / "s16_v_exec.bbpack"
+    with zipfile.ZipFile(good_arc, "r") as zin, zipfile.ZipFile(exec_arc, "w") as zout:
+        for info in zin.infolist():
+            if info.filename.endswith(bbpack.COREML_CPU_STAGES_FILENAME):
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+            zout.writestr(info, zin.read(info.filename))
+    with pytest.raises(bbpack.BbpackError, match="Executable permission"):
+        bbpack.verify_bbpack(exec_arc, public_key_hex=pub, require_signature=True)
+
+
+def test_coreml_r1_review_guards(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    priv = tmp_path / "r1.pem"
+    bbpack.main(["keygen", "--private-key", str(priv)])
+    pub = capsys.readouterr().out.strip()
+    fp_bytes = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    qtts_bytes = _make_qtts_bytes(fp=fp_bytes)
+    qtts = tmp_path / "ace.qtts"
+    qtts.write_bytes(qtts_bytes)
+
+    def _pack(accel_dir: Path, name: str, model_path: Path = qtts) -> tuple[int, Path]:
+        out = tmp_path / name
+        return bbpack.main(["pack", "--output", str(out), "--pack-id", "ace-r1", "--model-id", "ace_music", "--pack-version", "1.0.0", "--target-arch", "ane", "--accel-backend", "coreml", "--model", str(model_path), "--accel-dir", str(accel_dir), "--signing-key", str(priv)]), out
+
+    # P1-1: 0755 rejected on ace.qtts (pack & verify) and pack_manifest.json / .sig (verify).
+    base_dir = _make_16slot_coreml_accel_dir(tmp_path / "r1_base", cpu_stages_bytes=qtts_bytes)
+    qtts_exec = tmp_path / "ace_exec.qtts"
+    qtts_exec.write_bytes(qtts_bytes)
+    os.chmod(qtts_exec, 0o755)
+    assert _pack(base_dir, "r1_qexec.bbpack", model_path=qtts_exec)[0] == 1
+    rc, good_arc = _pack(base_dir, "r1_ok.bbpack")
+    assert rc == 0
+    for target in ("ace.qtts", "pack_manifest.json", "pack_manifest.sig"):
+        bad_arc = tmp_path / f"r1_exec_{target.replace('.', '_')}.bbpack"
+        with zipfile.ZipFile(good_arc, "r") as zin, zipfile.ZipFile(bad_arc, "w") as zout:
+            for info in zin.infolist():
+                if info.filename == target:
+                    info.external_attr = (stat.S_IFREG | 0o755) << 16
+                zout.writestr(info, zin.read(info.filename))
+        with pytest.raises(bbpack.BbpackError, match="Executable permission"):
+            bbpack.verify_bbpack(bad_arc, public_key_hex=pub, require_signature=True)
+
+    # P1-2: Duplicate key in audit JSON rejected.
+    with pytest.raises(bbpack.BbpackError, match="[Dd]uplicate"):
+        bbpack._validate_coreml_audit_json(b'{"a":{"b":1},"a":2}', "music0.audit.json")
+
+    # P2-1: decoder_backend (matching AceConfig: coreml, coreml_*, vulkan) & render_profiles (f32 + defaults).
+    valid_rp = {"fast": {"loop_depth": 1, "dit_steps": 4, "grid": {"type": "power", "gamma": 1.4}, "rk2": False, "cache": {"type": "taylor_seer_dit01", "min_steps": 3, "skip_steps": [2], "damp_d0": 0.75, "damp_d1": 0.65}}}
+    for label, extra_ace, ok in [
+        ("db_ok", {"decoder_backend": "coreml_ane", "render_profiles": valid_rp}, True),
+        ("db_vk", {"decoder_backend": "vulkan", "render_profiles": {}}, True),
+        ("db_qnn", {"decoder_backend": "qnn"}, False),
+        ("db_bad_pfx", {"decoder_backend": "coreml_"}, False),
+        ("rp_empty_tier", {"render_profiles": {"fast": {}}}, False),
+        ("rp_bad_tier", {"render_profiles": {"ultra": valid_rp["fast"]}}, False),
+        ("rp_unhash_skip", {"render_profiles": {"fast": {**valid_rp["fast"], "cache": {**valid_rp["fast"]["cache"], "skip_steps": [[2]]}}}}, False),
+        ("rp_f32_grid", {"render_profiles": {"fast": {**valid_rp["fast"], "dit_steps": 2, "grid": {"type": "explicit", "timesteps": [1.0, 1.0 - 1e-10, 0.0]}, "cache": {"type": "none"}}}}, False),
+    ]:
+        assert (_pack(_make_coreml_accel_dir(tmp_path / f"r1_{label}", extra_ace=extra_ace), f"r1_{label}.bbpack")[0] == 0) is ok, label
+
+    # P2-2: File/directory prefix conflict rejected.
+    d_conf = _make_coreml_accel_dir(tmp_path / "r1_conf")
+    entries = {p.relative_to(d_conf).as_posix(): p.read_bytes() for p in sorted(d_conf.rglob("*")) if p.is_file()}
+    entries["prompt0.mlmodelc/model.mil/x.bin"] = b"clash"
+    _write_signed_archive(tmp_path / "r1_conf.bbpack", priv, qtts_bytes, "coreml", "ane", entries)
+    with pytest.raises(bbpack.BbpackError, match="prefix conflict"):
+        bbpack.verify_bbpack(tmp_path / "r1_conf.bbpack", public_key_hex=pub, require_signature=True)
+
+    # P2-3: cpu_stages.qtts metadata checks (uppercase hex ok; mismatch & dup keys rejected in pack & verify).
+    def _cs_qtts(meta_bytes: bytes) -> bytes:
+        hdr = bytearray(128)
+        hdr[0:8], hdr[8:12], hdr[16:32] = b"QTTS0001", (1).to_bytes(4, "little"), fp_bytes
+        struct.pack_into("<QQ", hdr, 32, 128, len(meta_bytes))
+        struct.pack_into("<I", hdr, 100, zlib.crc32(hdr[:100]) & 0xFFFFFFFF)
+        return bytes(hdr) + meta_bytes + b"body"
+
+    d_up = _make_16slot_coreml_accel_dir(tmp_path / "r1_up", cpu_stages_bytes=_cs_qtts(json.dumps({"model_config": {"model_fp": fp_bytes.hex().upper()}}).encode()))
+    assert _pack(d_up, "r1_up.bbpack")[0] == 0
+    for lbl, mbytes, pat in [
+        ("mfp", json.dumps({"model_config": {"model_fp": "5a" * 16}}).encode(), "metadata model_fp mismatch"),
+        ("dup", b'{"model_config":{"model_fp":"' + b"5a" * 16 + b'","model_fp":"' + fp_bytes.hex().encode() + b'"}}', "[Dd]uplicate"),
+    ]:
+        d_m = _make_16slot_coreml_accel_dir(tmp_path / f"r1_{lbl}", cpu_stages_bytes=_cs_qtts(mbytes))
+        assert _pack(d_m, f"r1_{lbl}.bbpack")[0] == 1
+        _write_signed_archive(tmp_path / f"r1_{lbl}_v.bbpack", priv, qtts_bytes, "coreml", "ane", {p.relative_to(d_m).as_posix(): p.read_bytes() for p in sorted(d_m.rglob("*")) if p.is_file()})
+        with pytest.raises(bbpack.BbpackError, match=pat):
+            bbpack.verify_bbpack(tmp_path / f"r1_{lbl}_v.bbpack", public_key_hex=pub, require_signature=True)
