@@ -13,7 +13,9 @@ members = [
     "crates/voice-voxcpm",
     "crates/voice-ming",
     "crates/voice-ace",
+    "crates/voice-apple-coreml",
     "crates/voice-service",
+    "crates/voice-ios",
     "crates/voice-cli",
 ]
 
