@@ -89,7 +89,7 @@ const { assets, chips, mirrors = {} } = RELEASES;
 const coreReady = Boolean(RELEASES.coreReady);
 const minCoreVersion =
   typeof RELEASES.minCoreVersion === "string" ? RELEASES.minCoreVersion.trim() : "";
-const coreFile = assets.core_qcom;
+const latestRelease = `${RELEASES_URL}/latest`;
 const detectUrl = assets.detect?.downloadUrl || RELEASES_URL;
 const mirrorCn = mirrors.cn || "https://modelscope.cn/models/KeanjiX/bellbird";
 const mirrorIntl = mirrors.intl || "https://huggingface.co/xiejiann/bellbird";
@@ -168,12 +168,12 @@ function showGuidance(reason, chipInfo = null) {
         ? chipLabel(chipInfo)
         : tr("联发科天玑", "MediaTek Dimensity");
     titleEl.textContent = tr(
-      "暂不支持联发科天玑 NPU",
-      "MediaTek Dimensity NPU not yet supported",
+      "天玑 NPU 实验性支持",
+      "Experimental Dimensity NPU support",
     );
     bodyEl.textContent = tr(
-      `${label} 的 NeuroPilot NPU 暂未向第三方应用开放，目前无法启用 NPU 加速。我们计划后续独立通过 Vulkan Compute GPU 后端支持天玑芯片。`,
-      `MediaTek NeuroPilot NPU on ${label} is closed and NDA-gated for third-party apps. Future Dimensity support is planned separately via Vulkan Compute GPU.`,
+      `${label} 可尝试通过 LiteRT 运行 Ming 3.0。请在应用内查看可用模型。`,
+      `Try Ming 3.0 with LiteRT on ${label}. Check available models in the app.`,
     );
     scopeEl.textContent = supportedSummary();
     actionsEl.append(
@@ -249,17 +249,17 @@ if (en) {
   get("brand-link").href = "./index.html?lang=en";
   document.querySelector("h1").textContent = "Install Bellbird";
   document.querySelector("meta[name=description]").content =
-    "Download the single Qualcomm multi-arch Bellbird Core APK, check supported chipsets, and download .bbpack models in-app.";
+    "Download the single Android ARM64 Bellbird Core APK, check supported chipsets, and download .bbpack models in-app.";
   get("step1-title").textContent = "Download Core APK";
   get("step2-title").textContent = "Open Bellbird & download a model";
-  get("step3-title").textContent = "Start listening";
-  get("coreLabel").textContent = "Bellbird Qualcomm Core (1 APK)";
+  get("step3-title").textContent = "Get started";
+  get("coreLabel").textContent = "Bellbird Android Core (1 APK)";
   get("upgrade").querySelector("summary").textContent = "Before upgrading";
   get("warning").textContent =
     "In-place downgrade may be unavailable. Open Bellbird after installing to download a matching model. ";
   get("notes").textContent = "Release notes ↗";
   get("boundary-note").textContent =
-    "Supports Qualcomm Snapdragon flagships with native W4A16 (Snapdragon 8 Elite Gen 6 / 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Dimensity is planned via Vulkan GPU.";
+    "Supports Qualcomm Snapdragon flagships with native W4A16 (Snapdragon 8 Elite Gen 6 / 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2). v69 (8+/8 Gen 1 and earlier) and pure-CPU builds are unsupported; Ming 3.0 has experimental LiteRT support on Dimensity and Tensor.";
   get("help-prefix").textContent = "Unsure about your chipset?";
   get("detect-link").textContent = "Download Bellbird-Detect.apk";
   get("issue-link").textContent = "File device report ↗";
@@ -290,7 +290,7 @@ if (en) {
       textContent: "In Bellbird",
     }),
     document.createTextNode(
-      ", finish downloading a model and set Bellbird as your preferred Android TTS engine.",
+      ", download a matching model. Open Infinity FM on supported devices for music. For reading, set Bellbird as your preferred Android TTS engine.",
     ),
   );
   steps[1].replaceChildren(
@@ -310,17 +310,17 @@ if (RELEASES.unverified) {
 // Core APK download row
 const coreBtn = get("core");
 const statusNote = get("modelStatusNote");
-if (coreReady && coreFile?.downloadUrl) {
+if (coreReady) {
   coreBtn.classList.remove("btn--disabled");
   coreBtn.classList.add("btn--primary");
   coreBtn.removeAttribute("aria-disabled");
-  coreBtn.href = coreFile.downloadUrl;
-  coreBtn.textContent = "↓ " + coreFile.size;
+  coreBtn.href = latestRelease;
+  coreBtn.textContent = tr("获取最新版 ↗", "Latest release ↗");
   get("coreMeta").textContent = tr(
-    `Android · ARM64 · 自动识别高通 NPU · ${coreFile.version}`,
-    `Android · ARM64 · Auto-detects Snapdragon NPU · ${coreFile.version}`,
+    "Android · ARM64 · 在 GitHub 发布页的 Assets 中选择 .apk 文件",
+    "Android · ARM64 · Choose the .apk file under Assets on GitHub",
   );
-  get("notes").href = coreFile.releaseUrl;
+  get("notes").href = latestRelease;
 } else {
   coreBtn.classList.remove("btn--primary");
   coreBtn.classList.add("btn--disabled");

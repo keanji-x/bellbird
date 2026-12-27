@@ -179,7 +179,7 @@ main {
   #lines button:hover {
     opacity: 1;
   }
-  nav a:hover,
+  nav a:where(:not(.setup)):hover,
   .deck button:hover {
     color: var(--accent);
   }
@@ -389,7 +389,7 @@ dialog small {
   nav {
     gap: 15px;
   }
-  nav a {
+  nav a:where(:not(.setup)) {
     font-size: 0;
     gap: 0;
   }
@@ -490,7 +490,7 @@ body:not(.gallery) #home {
 nav {
   gap: 14px;
 }
-nav a {
+nav a:where(:not(.setup)) {
   height: 43px;
   border: 1px solid #ffffff50;
   border-radius: 30px;
@@ -635,12 +635,12 @@ nav a {
   nav {
     gap: 9px;
   }
-  nav a {
+  nav a:where(:not(.setup)) {
     width: 36px;
     height: 36px;
     padding: 0;
   }
-  nav a svg {
+  nav a:where(:not(.setup)) svg {
     width: 17px;
   }
 }
