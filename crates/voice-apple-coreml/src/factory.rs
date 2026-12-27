@@ -151,6 +151,7 @@ impl ModelFactory for AppleAceModelFactory {
             .with_thermal(Arc::clone(&req.thermal))
             .with_npu(authorized_npu),
         );
+        crate::perf::emit_apple_hw_sample(None);
         Ok(Arc::new(AceLoadedModel::new(pipeline, model_id)))
     }
 }

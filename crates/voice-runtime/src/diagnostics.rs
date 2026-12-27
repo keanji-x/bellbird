@@ -151,6 +151,39 @@ mod android {
     }
 }
 
+struct PlatformSink {
+    enabled: fn() -> bool,
+    write: fn(&str),
+}
+
+static PLATFORM_SINK: OnceLock<PlatformSink> = OnceLock::new();
+
+/// Register an optional platform-specific `BellbirdPerf v2` log sink (e.g. OS unified logging).
+///
+/// First registration wins via `OnceLock::set`; returns `true` if installed or `false` if a
+/// sink was already registered.
+pub fn register_platform_sink(enabled: fn() -> bool, write: fn(&str)) -> bool {
+    PLATFORM_SINK.set(PlatformSink { enabled, write }).is_ok()
+}
+
+#[inline]
+fn platform_sink_enabled() -> bool {
+    PLATFORM_SINK.get().is_some_and(|sink| (sink.enabled)())
+}
+
+#[cfg(test)]
+#[inline]
+fn dispatch_platform_sink(sink: Option<&PlatformSink>, line: &str) -> bool {
+    let Some(s) = sink else {
+        return false;
+    };
+    if !(s.enabled)() || !validate_kv_line(line) {
+        return false;
+    }
+    (s.write)(line);
+    true
+}
+
 fn env_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -388,10 +421,10 @@ fn push_capture_line(line: &str, expected_gen: u64) {
     }
 }
 
-/// Returns `true` if any `BellbirdPerf v2` sink is enabled (capture ring, env, or Android DEBUG).
+/// Returns `true` if any `BellbirdPerf v2` sink is enabled (capture ring, env, platform, or Android DEBUG).
 #[inline]
 pub fn enabled() -> bool {
-    let local = capture_active() || env_profile_enabled();
+    let local = capture_active() || env_profile_enabled() || platform_sink_enabled();
     #[cfg(target_os = "android")]
     { local || android::enabled() }
     #[cfg(not(target_os = "android"))]
@@ -400,11 +433,12 @@ pub fn enabled() -> bool {
 
 fn emit_kv_str_with_gen(line: &str, cap_gen: u64, cap_on: bool) -> bool {
     let env_on = env_profile_enabled();
+    let plat_on = platform_sink_enabled();
     #[cfg(target_os = "android")]
     let android_on = android::enabled();
     #[cfg(not(target_os = "android"))]
     let android_on = false;
-    if !(cap_on || env_on || android_on) || !validate_kv_line(line) {
+    if !(cap_on || env_on || plat_on || android_on) || !validate_kv_line(line) {
         return false;
     }
     if cap_on {
@@ -412,6 +446,11 @@ fn emit_kv_str_with_gen(line: &str, cap_gen: u64, cap_on: bool) -> bool {
     }
     if env_on {
         write_stderr_fallible(&format!("BellbirdPerf: {line}"));
+    }
+    if plat_on {
+        if let Some(sink) = PLATFORM_SINK.get() {
+            (sink.write)(line);
+        }
     }
     #[cfg(target_os = "android")]
     if android_on {
@@ -429,7 +468,7 @@ pub fn emit_kv_str(line: &str) -> bool {
 pub fn emit_kv(make: impl FnOnce() -> String) {
     let cap_gen = CAPTURE_GEN.load(Ordering::Acquire);
     let cap_on = capture_active();
-    let any_on = cap_on || env_profile_enabled() || {
+    let any_on = cap_on || env_profile_enabled() || platform_sink_enabled() || {
         #[cfg(target_os = "android")]
         { android::enabled() }
         #[cfg(not(target_os = "android"))]
@@ -441,16 +480,29 @@ pub fn emit_kv(make: impl FnOnce() -> String) {
     }
 }
 
-/// Legacy free-form debug log output (`stderr` / `logcat` only; NEVER enters capture ring buffer).
+/// Legacy free-form debug log output (`stderr` / platform sink / `logcat` only; NEVER enters capture ring buffer).
 pub fn log(make: impl FnOnce() -> String) {
-    if env_profile_enabled() {
-        write_stderr_fallible(&make());
-    } else {
-        #[cfg(target_os = "android")]
-        if android::enabled() {
-            let line = make();
-            android::write(&line);
+    let env_on = env_profile_enabled();
+    let plat_on = platform_sink_enabled();
+    #[cfg(target_os = "android")]
+    let android_on = android::enabled();
+    #[cfg(not(target_os = "android"))]
+    let android_on = false;
+    if !(env_on || plat_on || android_on) {
+        return;
+    }
+    let line = make();
+    if env_on {
+        write_stderr_fallible(&line);
+    }
+    if plat_on {
+        if let Some(sink) = PLATFORM_SINK.get() {
+            (sink.write)(&line);
         }
+    }
+    #[cfg(target_os = "android")]
+    if android_on {
+        android::write(&line);
     }
 }
 
@@ -748,5 +800,61 @@ mod tests {
         ] {
             assert!(!validate_kv_line(bad), "expected reject for {bad:?}");
         }
+    }
+
+    #[test]
+    fn platform_sink_dispatch_enforces_enabled_and_zero_pii() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SINK_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static SINK_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn mock_enabled() -> bool {
+            SINK_ENABLED.with(|c| c.get())
+        }
+        fn mock_write(line: &str) {
+            SINK_LINES.with(|v| v.borrow_mut().push(line.to_owned()));
+        }
+
+        let sink = PlatformSink { enabled: mock_enabled, write: mock_write };
+
+        // Disabled sink receives nothing even for valid lines.
+        SINK_ENABLED.with(|c| c.set(false));
+        assert!(!dispatch_platform_sink(Some(&sink), "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.50"));
+        assert!(!dispatch_platform_sink(None, "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.50"));
+        SINK_LINES.with(|v| assert!(v.borrow().is_empty()));
+
+        // Enabled sink rejects invalid / PII lines and forwards valid KV lines.
+        SINK_ENABLED.with(|c| c.set(true));
+        for bad in [
+            "ev=coreml_open path=/Users/alice/model.mlmodelc",
+            "ev=coreml_stat sg=aa:bb:cc:dd:ee:ff calls=1",
+            "ev=coreml_open text=secret",
+            "not_kv",
+        ] {
+            assert!(!dispatch_platform_sink(Some(&sink), bad), "expected reject for {bad:?}");
+        }
+        assert!(dispatch_platform_sink(
+            Some(&sink),
+            "ev=coreml_open t_ms=10 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.50"
+        ));
+        SINK_LINES.with(|v| {
+            let lines = v.borrow();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].starts_with("ev=coreml_open "));
+        });
+    }
+
+    #[test]
+    fn register_platform_sink_is_first_wins() {
+        fn disabled() -> bool {
+            false
+        }
+        fn noop(_line: &str) {}
+        // First registration in this process succeeds; subsequent calls return false.
+        let _first = register_platform_sink(disabled, noop);
+        assert!(!register_platform_sink(disabled, noop));
+        assert!(!platform_sink_enabled());
     }
 }

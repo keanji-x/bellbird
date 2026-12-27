@@ -97,12 +97,12 @@ impl CoreMlLatentDecoder {
     ) -> Result<Self, TtsError> {
         let (v256_path, v128_path) = resolve_vocoder_paths(bundle_dir, cfg.allow_256)?;
         let model_256 = match v256_path {
-            Some(ref p) => Some(CoreMlModel::open(p, None, ANE_UNITS)?),
+            Some(ref p) => Some(CoreMlModel::open_tagged(p, None, ANE_UNITS, "vocoder_256", "voc")?),
             None => None,
         };
         let model_128 = v128_path
             .as_ref()
-            .map(|p| LazyCoreMlFn::new(p.clone(), None));
+            .map(|p| LazyCoreMlFn::new_tagged(p.clone(), None, "vocoder_128", "voc"));
 
         // Eagerly load vocoder_128 only when vocoder_256 is absent; otherwise keep it lazy so
         // unused vocoder_128 never occupies Apple's E5RT bundle cache or RAM.
@@ -164,6 +164,7 @@ impl LatentDecoder for CoreMlLatentDecoder {
             model
                 .predict(&ins, &mut outs)
                 .map_err(|e| TtsError::Internal(format!("CoreML vocoder_128 failed: {e}")))?;
+            crate::perf::emit_apple_hw_sample(None);
             return Ok(());
         }
         if self.model_256.is_some() {
@@ -212,6 +213,7 @@ impl LatentDecoder for CoreMlLatentDecoder {
         model
             .predict(&ins, &mut outs)
             .map_err(|e| TtsError::Internal(format!("CoreML vocoder_256 failed: {e}")))?;
+        crate::perf::emit_apple_hw_sample(None);
         Ok(())
     }
 

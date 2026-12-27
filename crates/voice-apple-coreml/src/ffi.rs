@@ -330,6 +330,8 @@ pub struct CoreMlModel {
     #[cfg(target_vendor = "apple")]
     handle: *mut c_void,
     predict_lock: Mutex<()>,
+    #[cfg(target_vendor = "apple")]
+    perf: Option<crate::perf::CoreMlModelPerf>,
 }
 
 // Safety: `handle` is exclusively owned, closed in `Drop`, and every prediction call is
@@ -356,8 +358,30 @@ impl CoreMlModel {
         fn_name: Option<&str>,
         compute_units: CoreMlComputeUnits,
     ) -> Result<Self, TtsError> {
+        Self::open_inner(mlmodelc_path, fn_name, compute_units, None)
+    }
+
+    /// Open a compiled `.mlmodelc` model and attach lock-free `BellbirdPerf v2` telemetry
+    /// (`ev=coreml_open` on success and periodic/drop `ev=coreml_stat` flushes).
+    pub fn open_tagged(
+        mlmodelc_path: &Path,
+        fn_name: Option<&str>,
+        compute_units: CoreMlComputeUnits,
+        sg: &str,
+        role: &'static str,
+    ) -> Result<Self, TtsError> {
+        Self::open_inner(mlmodelc_path, fn_name, compute_units, Some((sg, role)))
+    }
+
+    fn open_inner(
+        mlmodelc_path: &Path,
+        fn_name: Option<&str>,
+        compute_units: CoreMlComputeUnits,
+        tag: Option<(&str, &'static str)>,
+    ) -> Result<Self, TtsError> {
         #[cfg(target_vendor = "apple")]
         {
+            let t0 = tag.map(|_| std::time::Instant::now());
             let path_str = mlmodelc_path.to_str().ok_or_else(|| {
                 TtsError::InvalidModel(format!("non-UTF8 CoreML path: {}", mlmodelc_path.display()))
             })?;
@@ -389,14 +413,20 @@ impl CoreMlModel {
                     mlmodelc_path.display()
                 )));
             }
+            let perf = tag.map(|(sg, role)| {
+                let open_ms = t0.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+                crate::perf::emit_coreml_open(sg, fn_name, compute_units, open_ms);
+                crate::perf::CoreMlModelPerf::new(sg, role, compute_units, fn_name)
+            });
             Ok(Self {
                 handle,
                 predict_lock: Mutex::new(()),
+                perf,
             })
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (mlmodelc_path, fn_name, compute_units);
+            let _ = (mlmodelc_path, fn_name, compute_units, tag);
             Err(unsupported_err())
         }
     }
@@ -454,6 +484,9 @@ impl CoreMlModel {
                         .to_string_lossy()
                         .into_owned();
                     return Err(format!("CoreML predict rc={rc}: {msg}"));
+                }
+                if let Some(ref perf) = self.perf {
+                    perf.record(timing);
                 }
                 Ok(timing)
             }
@@ -607,6 +640,8 @@ mod tests {
             #[cfg(target_vendor = "apple")]
             handle: std::ptr::null_mut(),
             predict_lock: Mutex::new(()),
+            #[cfg(target_vendor = "apple")]
+            perf: None,
         });
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));

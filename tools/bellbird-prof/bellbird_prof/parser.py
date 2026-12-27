@@ -132,9 +132,13 @@ ALLOWED_EVENTS = frozenset(
         "fallback",
         "qnn_open",
         "qnn_stat",
+        "coreml_open",
+        "coreml_stat",
         "vk_open",
         "vk_blk",
         "litert_stat",
+        "accel_err",
+        "pcm_anomaly",
         "hw_sample",
         "trace_truncated",
         "seg_start",
@@ -157,13 +161,14 @@ ALLOWED_EVENTS = frozenset(
     }
 )
 
-_OPEN_LABEL_KEYS = frozenset({"stage", "name", "backend"})
+_OPEN_LABEL_KEYS = frozenset({"stage", "name", "backend", "fn"})
 
 _ENUM_ALLOWLIST: Dict[str, frozenset] = {
     "cat": frozenset({"npu", "gpu", "cpu", "io", "sched"}),
     "lm_backend": frozenset({"npu", "gpu", "cpu"}),
-    "dec_backend": frozenset({"npu", "gpu", "cpu"}),
-    "role": frozenset({"fg", "bg", "buf", "tts", "pri", "pf16", "aux"}),
+    "dec_backend": frozenset({"npu", "gpu", "cpu", "sync_ext"}),
+    "role": frozenset({"fg", "bg", "buf", "tts", "pri", "pf16", "voc", "aux"}),
+    "cu": frozenset({"ane", "gpu", "cpu"}),
     "delegate": frozenset({"npu", "gpu", "cpu"}),
     "htp_shared": frozenset({"ok", "off", "part", "fallback"}),
     "component": frozenset({"prefill", "decode", "lm", "dit", "vocoder", "audio"}),
@@ -200,7 +205,7 @@ _INT_KEYS = frozenset(
 
 _FLOAT_KEYS = frozenset(
     {
-        "t_ms", "dur_us", "wall_ms", "total_us", "max_us", "run_ms", "bnd_ms", "open_ms",
+        "t_ms", "dur_us", "wall_ms", "total_us", "max_us", "run_ms", "bnd_ms", "setup_ms", "copy_ms", "open_ms",
         "ttfa_ms", "audio_ms", "rtf", "rms_dbfs", "avg_commit", "draft_ms", "markov_ms",
         "verify_npu_ms", "verify_cpu_ms", "accept_ms", "rollback_ms", "append_ms",
         "wait_rb_ms", "cond_ms", "dit0_ms", "dit1_ms", "dit2_ms", "tail_ms", "cpu_ms",
@@ -212,6 +217,7 @@ _FLOAT_KEYS = frozenset(
         "b4_ms", "b5_ms", "b6_ms", "b7_ms", "out7_ms", "i_ua", "v_mv", "bat_c", "therm_hr",
         "gap_ms", "buf_ms", "hr", "open_us", "read1_us", "accepted1_us", "callback_us",
         "max_callback_us", "wait_ms", "elapsed_ms",
+        "mem_mb", "soc_w", "ane_w", "cpu_w", "gpu_w",
     }
 )
 
@@ -421,6 +427,11 @@ class HwSample:
     gpu_busy_pct: Optional[float] = None
     app_pid: Optional[int] = None
     threads: List[ThreadSample] = field(default_factory=list)
+    soc_w: Optional[float] = None
+    mem_mb: Optional[float] = None
+    ane_w: Optional[float] = None
+    cpu_w: Optional[float] = None
+    gpu_w: Optional[float] = None
 
 
 @dataclass
@@ -585,6 +596,13 @@ def _parse_perf_payload(
     )
 
 
+def _nonneg_float(val: Any) -> Optional[float]:
+    fv = safe_float(val)
+    if fv is None or fv < 0.0:
+        return None
+    return fv
+
+
 def _hw_sample_from_event(ev: PerfEvent) -> Optional[HwSample]:
     if ev.t_ms is None:
         return None
@@ -606,6 +624,11 @@ def _hw_sample_from_event(ev: PerfEvent) -> Optional[HwSample]:
         bat_c=safe_float(f.get("bat_c")),
         therm_os=safe_int(f.get("therm_os")),
         therm_hr=safe_float(f.get("therm_hr")),
+        soc_w=_nonneg_float(f.get("soc_w")),
+        mem_mb=_nonneg_float(f.get("mem_mb")),
+        ane_w=_nonneg_float(f.get("ane_w")),
+        cpu_w=_nonneg_float(f.get("cpu_w")),
+        gpu_w=_nonneg_float(f.get("gpu_w")),
     )
 
 

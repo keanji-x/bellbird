@@ -4,6 +4,8 @@
 #import <Foundation/Foundation.h>
 #import <TargetConditionals.h>
 #import <dispatch/dispatch.h>
+#import <mach/mach.h>
+#import <os/log.h>
 
 #include <chrono>
 #include <cstdio>
@@ -521,6 +523,36 @@ int32_t bb_coreml_compute_plan_audit(
 int32_t bb_apple_thermal_state(void) {
     @autoreleasepool {
         return static_cast<int32_t>([[NSProcessInfo processInfo] thermalState]);
+    }
+}
+
+int32_t bb_apple_phys_footprint_kb(uint64_t* out_kb) {
+    if (!out_kb) {
+        return -1;
+    }
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    const kern_return_t kr = task_info(
+        mach_task_self(),
+        TASK_VM_INFO,
+        reinterpret_cast<task_info_t>(&info),
+        &count
+    );
+    if (kr != KERN_SUCCESS) {
+        return -1;
+    }
+    *out_kb = static_cast<uint64_t>(info.phys_footprint / 1024);
+    return 0;
+}
+
+void bb_apple_os_log(const char* msg) {
+    static os_log_t s_log = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s_log = os_log_create("io.bellbird.tts", "BellbirdPerf");
+    });
+    if (msg && msg[0] != '\0') {
+        os_log_with_type(s_log, OS_LOG_TYPE_INFO, "%{public}s", msg);
     }
 }
 

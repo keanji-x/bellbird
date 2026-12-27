@@ -79,15 +79,33 @@ impl CoreMlBackendConfig {
 pub(crate) struct LazyCoreMlFn {
     mlc_path: PathBuf,
     function_name: Option<String>,
+    tag: Option<(String, &'static str)>,
     model: OnceLock<CoreMlModel>,
     open_mu: Mutex<()>,
 }
 
 impl LazyCoreMlFn {
+    #[allow(dead_code)]
     pub(crate) fn new(mlc_path: PathBuf, function_name: Option<&str>) -> Self {
         Self {
             mlc_path,
             function_name: function_name.map(str::to_string),
+            tag: None,
+            model: OnceLock::new(),
+            open_mu: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn new_tagged(
+        mlc_path: PathBuf,
+        function_name: Option<&str>,
+        sg: &str,
+        role: &'static str,
+    ) -> Self {
+        Self {
+            mlc_path,
+            function_name: function_name.map(str::to_string),
+            tag: Some((sg.to_owned(), role)),
             model: OnceLock::new(),
             open_mu: Mutex::new(()),
         }
@@ -104,8 +122,17 @@ impl LazyCoreMlFn {
         if let Some(m) = self.model.get() {
             return Ok(m);
         }
-        let opened = CoreMlModel::open(&self.mlc_path, self.function_name.as_deref(), ANE_UNITS)
-            .map_err(|e| e.to_string())?;
+        let opened = match self.tag {
+            Some((ref sg, role)) => CoreMlModel::open_tagged(
+                &self.mlc_path,
+                self.function_name.as_deref(),
+                ANE_UNITS,
+                sg,
+                role,
+            ),
+            None => CoreMlModel::open(&self.mlc_path, self.function_name.as_deref(), ANE_UNITS),
+        }
+        .map_err(|e| e.to_string())?;
         let _ = self.model.set(opened);
         Ok(self.model.get().expect("just initialized"))
     }
@@ -322,7 +349,7 @@ fn open_chained_models(
     let paths = resolve_subgraph_model_paths(graph_dir, subgraph_id, cfg.max_chain_shards)?;
     let mut models = Vec::with_capacity(paths.len());
     for p in paths {
-        models.push(CoreMlModel::open(&p, None, ANE_UNITS)?);
+        models.push(CoreMlModel::open_tagged(&p, None, ANE_UNITS, subgraph_id, "pri")?);
     }
     Ok(models)
 }
@@ -451,7 +478,7 @@ impl CoreMlAccelBackend {
             "head" => {
                 let mlc = open_single_model_path(graph_dir, "head")?;
                 SubgraphKind::LazySingle4D {
-                    model: LazyCoreMlFn::new(mlc, None),
+                    model: LazyCoreMlFn::new_tagged(mlc, None, "head", "pri"),
                 }
             }
             "dit0" | "dit1" | "dit2" => {
@@ -471,28 +498,28 @@ impl CoreMlAccelBackend {
             "front_cond" => {
                 let mlc = open_single_model_path(graph_dir, "front_cond")?;
                 SubgraphKind::FrontCond {
-                    model: CoreMlModel::open(&mlc, None, ANE_UNITS)?,
+                    model: CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "front_cond", "pri")?,
                     frames: self.cfg.frames,
                 }
             }
             "front_step" => {
                 let mlc = open_single_model_path(graph_dir, "front_step")?;
                 SubgraphKind::FrontStep {
-                    model: CoreMlModel::open(&mlc, None, ANE_UNITS)?,
+                    model: CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "front_step", "pri")?,
                     frames: self.cfg.frames,
                 }
             }
             "write" | "head_raw" => {
                 let mlc = open_single_model_path(graph_dir, subgraph_id)?;
                 SubgraphKind::FixedBatch4D {
-                    model: LazyCoreMlFn::new(mlc, Some("n8")),
+                    model: LazyCoreMlFn::new_tagged(mlc, Some("n8"), subgraph_id, "pri"),
                     batch_n: 8,
                 }
             }
             "music0" | "music1" | "music2" | "music3" | "music4" | "music5" => {
                 let mlc = open_single_model_path(graph_dir, subgraph_id)?;
-                let decode_1 = LazyCoreMlFn::new(mlc.clone(), Some("decode_1"));
-                let verify_8 = LazyCoreMlFn::new(mlc, Some("verify_8"));
+                let decode_1 = LazyCoreMlFn::new_tagged(mlc.clone(), Some("decode_1"), subgraph_id, "pri");
+                let verify_8 = LazyCoreMlFn::new_tagged(mlc, Some("verify_8"), subgraph_id, "pri");
                 let has_tap = matches!(subgraph_id, "music0" | "music1" | "music4" | "music5");
                 let cap = self.cfg.capacity;
                 let slots = Box::new(Mutex::new([const { None }; RECURRENT_MAX_SLOTS as usize]));
@@ -507,8 +534,8 @@ impl CoreMlAccelBackend {
             "dspark_draft" => {
                 let mlc = open_single_model_path(graph_dir, "dspark_draft")?;
                 let app_mlc = open_single_model_path(graph_dir, "dspark_append")?;
-                let draft = CoreMlModel::open(&mlc, None, ANE_UNITS)?;
-                let append_n4 = LazyCoreMlFn::new(app_mlc, Some("n4"));
+                let draft = CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "dspark_draft", "pri")?;
+                let append_n4 = LazyCoreMlFn::new_tagged(app_mlc, Some("n4"), "dspark_append", "pri");
                 let cap = self.cfg.capacity;
                 let slots = Box::new(Mutex::new([const { None }; RECURRENT_MAX_SLOTS as usize]));
                 SubgraphKind::DsparkKvPair {
