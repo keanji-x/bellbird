@@ -7,17 +7,19 @@ private final class SilentAudioPort: AudioOutputPortProtocol, @unchecked Sendabl
     private let q = DispatchQueue(label: "test.silent.audio")
     private let lock = NSLock()
     private var delayMs = 15
-    var completionDelayMs: Int {
-        get { lock.withLock { delayMs } }
-        set { lock.withLock { delayMs = newValue } }
-    }
+    private var epoch = 0
+    func setCompletionDelayMs(_ ms: Int) { lock.withLock { delayMs = ms } }
     func startIfNeeded() throws {}
     func schedulePcm16(_ pcm: Data, callbackMode: AudioScheduleCallbackMode, completion: (@Sendable () -> Void)?) throws {
-        q.asyncAfter(deadline: .now() + .milliseconds(completionDelayMs)) { completion?() }
+        let (expected, delay) = lock.withLock { (epoch, delayMs) }
+        q.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+            guard let self, self.lock.withLock({ self.epoch }) == expected else { return }
+            completion?()
+        }
     }
     func pause() {}
     func resume() throws {}
-    func stop() {}
+    func stop() { lock.withLock { epoch &+= 1 } }
     func setInterruptionHandler(_ handler: (@Sendable (AudioInterruptionEvent) -> Void)?) {}
 }
 
@@ -334,7 +336,7 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertNil(vm.pendingUnfavorite)
 
         // applyComposerTune cancels pending selectStation debounce without spawning a second track
-        audioPort.completionDelayMs = 800
+        audioPort.setCompletionDelayMs(800)
         vm.playCachedTrack(vm.recentTracks[0])
         let sessionBefore = vm.currentTrackSessionKey
         vm.selectStation(vm.stations[2])
