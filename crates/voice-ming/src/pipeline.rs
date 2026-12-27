@@ -324,9 +324,21 @@ impl Drop for ScratchLease<'_> {
     }
 }
 
+fn validate_ming_package(pkg: &WeightPackage) -> Result<(), TtsError> {
+    if pkg.metadata.voices.is_empty()
+        || pkg.metadata.sample_rate != 44100
+        || pkg.metadata.voices.iter().any(|v| v.voice_id.is_empty())
+    {
+        return Err(TtsError::InvalidModel(
+            "Ming dense expects at least one named IP voice and 44100 Hz".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub struct MingPipeline {
     weights: Arc<CpuWeights>,
-    backend: PluginAccelBackend,
+    backend: Arc<dyn AccelBackend>,
     graphs: PathBuf,
     profile: DeviceProfile,
     pool: Arc<ClusterThreadPool>,
@@ -336,6 +348,47 @@ pub struct MingPipeline {
     resident: Mutex<Option<Arc<Resident>>>,
     residency_epoch: AtomicU64,
     rate: u32,
+}
+
+impl MingPipeline {
+    /// Construct a [`MingPipeline`] backed by an arbitrary [`AccelBackend`] implementation
+    /// (such as a dynamic plugin backend or a platform-native accelerator backend).
+    pub fn load_with_backend(
+        pkg: Arc<WeightPackage>,
+        backend: Arc<dyn AccelBackend>,
+        graphs: PathBuf,
+        profile: DeviceProfile,
+        thermal: Arc<AtomicU8>,
+        hint: PerfHint,
+        output: OutputMode,
+    ) -> Result<Self, TtsError> {
+        validate_ming_package(&pkg)?;
+        let pool = ClusterThreadPool::for_role(
+            &profile,
+            ClusterRole::PerfSteady,
+            Some(MING_LM_MAX_THREADS),
+        );
+        pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
+        let model = Self {
+            weights: Arc::new(CpuWeights::try_new(pkg, |p| Backbone::load(p))?),
+            backend,
+            graphs,
+            profile,
+            pool: Arc::new(pool),
+            thermal,
+            thermal_governor: Arc::new(Mutex::new(ThermalGovernor::new())),
+            hint,
+            resident: Mutex::new(None),
+            residency_epoch: AtomicU64::new(0),
+            rate: if output == OutputMode::Native {
+                44100
+            } else {
+                voice_contract::AUDIO_SAMPLE_RATE
+            },
+        };
+        model.activate_npu()?;
+        Ok(model)
+    }
 }
 
 pub struct MingFactory(pub OutputMode);
@@ -354,14 +407,7 @@ impl ModelFactory for MingFactory {
             Some(p) => p.clone(),
             None => Arc::new(WeightPackage::open(req.source)?),
         };
-        if pkg.metadata.voices.is_empty()
-            || pkg.metadata.sample_rate != 44100
-            || pkg.metadata.voices.iter().any(|v| v.voice_id.is_empty())
-        {
-            return Err(TtsError::InvalidModel(
-                "Ming dense expects at least one named IP voice and 44100 Hz".into(),
-            ));
-        }
+        validate_ming_package(&pkg)?;
         let (backend, graphs) = {
             let _phase = observation::enter(observation::Phase::InitPlugin);
             PluginAccelBackend::required_any(
@@ -371,31 +417,15 @@ impl ModelFactory for MingFactory {
                 voice_hal::plugin_abi::DEFAULT_PLUGIN_BACKENDS,
             )?
         };
-        let pool = ClusterThreadPool::for_role(
-            req.device,
-            ClusterRole::PerfSteady,
-            Some(MING_LM_MAX_THREADS),
-        );
-        pool.set_spin_iters(MING_NORMAL_SPIN_ITERS);
-        let model = MingPipeline {
-            weights: Arc::new(CpuWeights::try_new(pkg, |p| Backbone::load(p))?),
-            backend,
+        Ok(Arc::new(MingPipeline::load_with_backend(
+            pkg,
+            Arc::new(backend),
             graphs,
-            profile: req.device.clone(),
-            pool: Arc::new(pool),
-            thermal: req.thermal.clone(),
-            thermal_governor: Arc::new(Mutex::new(ThermalGovernor::new())),
-            hint: req.config.accel.initial_perf_hint,
-            resident: Mutex::new(None),
-            residency_epoch: AtomicU64::new(0),
-            rate: if self.0 == OutputMode::Native {
-                44100
-            } else {
-                voice_contract::AUDIO_SAMPLE_RATE
-            },
-        };
-        model.activate_npu()?;
-        Ok(Arc::new(model))
+            req.device.clone(),
+            req.thermal.clone(),
+            req.config.accel.initial_perf_hint,
+            self.0,
+        )?))
     }
 }
 
@@ -465,7 +495,7 @@ impl LoadedModel for MingPipeline {
         let pkg = self.weights.borrow_owner();
         let opened = Arc::new(Resident::open(
             pkg,
-            &self.backend,
+            self.backend.as_ref(),
             &self.graphs,
             self.hint,
         )?);

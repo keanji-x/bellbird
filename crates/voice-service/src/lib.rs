@@ -152,6 +152,86 @@ pub fn ace_model_factory() -> Arc<dyn voice_runtime::ModelFactory> {
         .unwrap_or_else(|| Arc::new(voice_ace::AceModelFactory))
 }
 
+type TtsFactoryOverride = fn(OutputMode) -> TtsRegistration;
+static TTS_FACTORY_OVERRIDES: RwLock<Vec<(&'static str, TtsFactoryOverride)>> =
+    RwLock::new(Vec::new());
+
+/// Register a platform-specific [`TtsRegistration`] factory override for a primary TTS
+/// architecture key (e.g. `"ming_dense"`, `"voxcpm2"`).
+///
+/// Upserts idempotently by `arch`; empty or whitespace-only keys are ignored. Unset
+/// architectures fall back to their default Cargo-feature factory.
+pub fn register_tts_factory_override(
+    arch: &'static str,
+    build: fn(OutputMode) -> TtsRegistration,
+) {
+    let key = arch.trim();
+    if key.is_empty() {
+        return;
+    }
+    let mut slots = TTS_FACTORY_OVERRIDES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some((_, existing)) = slots.iter_mut().find(|(k, _)| *k == key) {
+        *existing = build;
+    } else {
+        slots.push((key, build));
+    }
+}
+
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
+fn tts_factory_override(arch: &str) -> Option<TtsFactoryOverride> {
+    TTS_FACTORY_OVERRIDES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == arch)
+        .map(|(_, build)| *build)
+}
+
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
+fn resolve_tts_registration(arch: &'static str, output: OutputMode) -> TtsRegistration {
+    if let Some(build) = tts_factory_override(arch) {
+        return build(output);
+    }
+    match arch {
+        #[cfg(feature = "ming")]
+        "ming_dense" => TtsRegistration::new(voice_ming::MingFactory(output)),
+        #[cfg(feature = "voxcpm")]
+        "voxcpm2" => TtsRegistration::new(match output {
+            OutputMode::Contract => voice_voxcpm::VoxCpmModelFactory::contract(),
+            OutputMode::Native => voice_voxcpm::VoxCpmModelFactory::native(),
+        }),
+        _ => unreachable!("unsupported primary TTS arch: {arch}"),
+    }
+}
+
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
+struct LiveTtsFactory {
+    arch: &'static str,
+    output: OutputMode,
+}
+
+#[cfg(any(feature = "voxcpm", feature = "ming"))]
+impl voice_runtime::ModelFactory for LiveTtsFactory {
+    fn supports_arch(&self, arch: &str) -> bool {
+        resolve_tts_registration(self.arch, self.output)
+            .factory()
+            .supports_arch(arch)
+    }
+    /// Always report [`NpuPolicy::ExclusiveNpu`] (matching both `MingFactory` and
+    /// `VoxCpmModelFactory`) to prevent a TOCTOU window where an override swapped between
+    /// `npu_policy()` and `load()` could bypass exclusive NPU admission.
+    fn npu_policy(&self) -> NpuPolicy {
+        NpuPolicy::ExclusiveNpu
+    }
+    fn load(&self, req: &ModelLoadRequest<'_>) -> Result<Arc<dyn LoadedModel>, TtsError> {
+        resolve_tts_registration(self.arch, self.output)
+            .factory()
+            .load(req)
+    }
+}
+
 /// Serializes tests in `voice-service` that mutate process-global runtime/service state so
 /// `cargo test -p voice-service` is 100% deterministic under default parallel execution.
 #[cfg(test)]
@@ -166,12 +246,9 @@ pub fn tts_registrations(output: OutputMode) -> Vec<TtsRegistration> {
     let _ = output;
     vec![
         #[cfg(feature = "ming")]
-        TtsRegistration::new(voice_ming::MingFactory(output)),
+        resolve_tts_registration("ming_dense", output),
         #[cfg(feature = "voxcpm")]
-        TtsRegistration::new(match output {
-            OutputMode::Contract => voice_voxcpm::VoxCpmModelFactory::contract(),
-            OutputMode::Native => voice_voxcpm::VoxCpmModelFactory::native(),
-        }),
+        resolve_tts_registration("voxcpm2", output),
         #[cfg(all(feature = "mock-backend", not(any(feature = "voxcpm", feature = "ming"))))]
         TtsRegistration::new(MockModelFactory),
     ]
@@ -234,10 +311,21 @@ where
 }
 
 fn register_tts_factories(rt: &EngineRuntime, output: OutputMode) {
-    for entry in tts_registrations(output) {
-        rt.register_factory(Arc::clone(entry.factory()));
-    }
-    #[cfg(all(feature = "mock-backend", any(feature = "voxcpm", feature = "ming")))]
+    #[cfg(not(any(feature = "voxcpm", feature = "ming", feature = "mock-backend")))]
+    let _ = rt;
+    #[cfg(not(any(feature = "voxcpm", feature = "ming")))]
+    let _ = output;
+    #[cfg(feature = "ming")]
+    rt.register_factory(Arc::new(LiveTtsFactory {
+        arch: "ming_dense",
+        output,
+    }));
+    #[cfg(feature = "voxcpm")]
+    rt.register_factory(Arc::new(LiveTtsFactory {
+        arch: "voxcpm2",
+        output,
+    }));
+    #[cfg(feature = "mock-backend")]
     rt.register_factory(Arc::new(MockModelFactory));
 }
 
@@ -1509,6 +1597,9 @@ mod tests {
     #[cfg(any(feature = "voxcpm", feature = "ming"))]
     #[test]
     fn service_tts_registrations_cover_enabled_backends() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for mode in [OutputMode::Contract, OutputMode::Native] {
             let regs = tts_registrations(mode);
             for arch in ["ming_dense", "voxcpm2", "voxcpm15", "voxcpm1.5", "voxcpm-1.5", "mock"] {
@@ -1587,5 +1678,337 @@ mod tests {
         assert!(tok.is_cancelled());
         notify_thermal_status(2);
         assert_eq!(runtime().thermal().load(Ordering::Acquire), 2);
+    }
+
+    struct TtsOverrideGuard {
+        saved: Vec<(&'static str, TtsFactoryOverride)>,
+    }
+
+    impl TtsOverrideGuard {
+        fn capture_and_clear() -> Self {
+            let mut slots = TTS_FACTORY_OVERRIDES
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let saved = std::mem::take(&mut *slots);
+            Self { saved }
+        }
+    }
+
+    impl Drop for TtsOverrideGuard {
+        fn drop(&mut self) {
+            let mut slots = TTS_FACTORY_OVERRIDES
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *slots = std::mem::take(&mut self.saved);
+        }
+    }
+
+    #[test]
+    fn register_tts_factory_override_ignores_blank_and_upserts_idempotently() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TtsOverrideGuard::capture_and_clear();
+
+        struct StubFactory(&'static str);
+        impl voice_runtime::ModelFactory for StubFactory {
+            fn supports_arch(&self, arch: &str) -> bool {
+                arch == self.0
+            }
+            fn npu_policy(&self) -> NpuPolicy {
+                NpuPolicy::ExclusiveNpu
+            }
+            fn load(
+                &self,
+                _req: &voice_runtime::ModelLoadRequest<'_>,
+            ) -> Result<Arc<dyn LoadedModel>, TtsError> {
+                unreachable!()
+            }
+        }
+        impl voice_models::factory::TtsFactory for StubFactory {
+            type Pipeline = voice_models::mock::MockPipeline;
+        }
+
+        fn build_a(_: OutputMode) -> TtsRegistration {
+            TtsRegistration::new(StubFactory("override_a"))
+        }
+        fn build_b(_: OutputMode) -> TtsRegistration {
+            TtsRegistration::new(StubFactory("override_b"))
+        }
+
+        register_tts_factory_override("", build_a);
+        register_tts_factory_override("   \t\n", build_a);
+        assert!(TTS_FACTORY_OVERRIDES.read().unwrap().is_empty());
+
+        register_tts_factory_override("test_arch", build_a);
+        register_tts_factory_override("test_arch", build_b);
+        let (key, build) = {
+            let slots = TTS_FACTORY_OVERRIDES.read().unwrap();
+            assert_eq!(slots.len(), 1);
+            slots[0]
+        };
+        assert_eq!(key, "test_arch");
+        assert!(build(OutputMode::Contract)
+            .factory()
+            .supports_arch("override_b"));
+    }
+
+    #[cfg(feature = "ming")]
+    #[test]
+    fn late_tts_factory_override_applies_to_already_initialized_runtime() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TtsOverrideGuard::capture_and_clear();
+
+        struct LateOverrideFactory;
+        impl voice_runtime::ModelFactory for LateOverrideFactory {
+            fn supports_arch(&self, arch: &str) -> bool {
+                arch == "ming_dense" || arch == "override:late_ming"
+            }
+            fn npu_policy(&self) -> NpuPolicy {
+                NpuPolicy::ExclusiveNpu
+            }
+            fn load(
+                &self,
+                _req: &voice_runtime::ModelLoadRequest<'_>,
+            ) -> Result<Arc<dyn LoadedModel>, TtsError> {
+                Err(TtsError::Internal("late_override_invoked".into()))
+            }
+        }
+        impl voice_models::factory::TtsFactory for LateOverrideFactory {
+            type Pipeline = voice_models::mock::MockPipeline;
+        }
+        fn build_late(_: OutputMode) -> TtsRegistration {
+            TtsRegistration::new(LateOverrideFactory)
+        }
+
+        // Initialize process-global runtime BEFORE registering the override.
+        let rt = runtime();
+        register_tts_factory_override("ming_dense", build_late);
+
+        let reg = tts_registrations(OutputMode::Contract)
+            .into_iter()
+            .find(|e| e.factory().supports_arch("ming_dense"))
+            .expect("ming_dense registration present");
+        assert!(reg.factory().supports_arch("override:late_ming"));
+
+        // Minimal valid metadata-only QTTS0001 header for `rt.load_package`.
+        let qtts_path = std::env::temp_dir().join(format!(
+            "voice-service-late-override-{}.qtts",
+            std::process::id()
+        ));
+        let meta = br#"{"model_arch":"ming_dense","model_id":"late_test","preset":"ming_dense","sample_rate":44100,"frame_rate_hz":12.5,"voices":[]}"#;
+        let meta_off = 128u64;
+        let mut hdr = Vec::with_capacity(100);
+        hdr.extend_from_slice(b"QTTS0001");
+        hdr.extend_from_slice(&1u32.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&[0u8; 16]);
+        for v in [meta_off, meta.len() as u64, 0, 0, 0, 0, 0, 0] {
+            hdr.extend_from_slice(&v.to_le_bytes());
+        }
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        let crc = voice_runtime::package::crc32_ieee(&hdr);
+        let mut buf = vec![0u8; 128 + meta.len()];
+        buf[..100].copy_from_slice(&hdr);
+        buf[100..104].copy_from_slice(&crc.to_le_bytes());
+        buf[128..].copy_from_slice(meta);
+        std::fs::write(&qtts_path, buf).unwrap();
+
+        let err = rt.load_package(
+            &ModelSource::FilePath(qtts_path.to_str().unwrap().into()),
+            Path::new("."),
+            ModelLoadConfig::default(),
+        );
+        let _ = std::fs::remove_file(&qtts_path);
+        assert!(
+            matches!(err, Err(TtsError::Internal(ref msg)) if msg == "late_override_invoked"),
+            "runtime().load_package must dispatch to late override, got: {err:?}"
+        );
+    }
+
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
+    #[test]
+    fn live_tts_factory_keeps_exclusive_npu_policy_with_coresident_override() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TtsOverrideGuard::capture_and_clear();
+
+        struct CoResidentOverride;
+        impl voice_runtime::ModelFactory for CoResidentOverride {
+            fn supports_arch(&self, arch: &str) -> bool {
+                arch == TARGET_ARCH
+            }
+            fn npu_policy(&self) -> NpuPolicy {
+                NpuPolicy::CoResident
+            }
+            fn load(
+                &self,
+                _req: &voice_runtime::ModelLoadRequest<'_>,
+            ) -> Result<Arc<dyn LoadedModel>, TtsError> {
+                unreachable!()
+            }
+        }
+        impl voice_models::factory::TtsFactory for CoResidentOverride {
+            type Pipeline = voice_models::mock::MockPipeline;
+        }
+        #[cfg(feature = "ming")]
+        const TARGET_ARCH: &str = "ming_dense";
+        #[cfg(all(not(feature = "ming"), feature = "voxcpm"))]
+        const TARGET_ARCH: &str = "voxcpm2";
+        fn build_coresident(_: OutputMode) -> TtsRegistration {
+            TtsRegistration::new(CoResidentOverride)
+        }
+
+        register_tts_factory_override(TARGET_ARCH, build_coresident);
+        assert_eq!(
+            resolve_tts_registration(TARGET_ARCH, OutputMode::Contract)
+                .factory()
+                .npu_policy(),
+            NpuPolicy::CoResident
+        );
+        let live = LiveTtsFactory {
+            arch: TARGET_ARCH,
+            output: OutputMode::Contract,
+        };
+        assert_eq!(
+            voice_runtime::ModelFactory::npu_policy(&live),
+            NpuPolicy::ExclusiveNpu
+        );
+    }
+
+    #[cfg(feature = "voxcpm")]
+    #[test]
+    fn live_tts_factory_delegates_supports_arch_for_voxcpm2_aliases() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TtsOverrideGuard::capture_and_clear();
+
+        let live = LiveTtsFactory {
+            arch: "voxcpm2",
+            output: OutputMode::Contract,
+        };
+        for alias in ["voxcpm", "voxcpm2", "voxcpm-2", "VOXCPM2.0"] {
+            assert!(
+                voice_runtime::ModelFactory::supports_arch(&live, alias),
+                "expected LiveTtsFactory(voxcpm2) to accept alias `{alias}`"
+            );
+        }
+        for rejected in ["ming_dense", "voxcpm1.5"] {
+            assert!(
+                !voice_runtime::ModelFactory::supports_arch(&live, rejected),
+                "expected LiveTtsFactory(voxcpm2) to reject `{rejected}`"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "voxcpm", feature = "ming"))]
+    #[test]
+    fn tts_factory_override_applies_to_contract_and_native_without_disturbing_other_archs() {
+        let _serial = TEST_GLOBAL_SERVICE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = TtsOverrideGuard::capture_and_clear();
+
+        struct OverrideFactory {
+            arch: &'static str,
+            tag: &'static str,
+        }
+        impl voice_runtime::ModelFactory for OverrideFactory {
+            fn supports_arch(&self, arch: &str) -> bool {
+                arch == self.arch || arch == self.tag
+            }
+            fn npu_policy(&self) -> NpuPolicy {
+                NpuPolicy::ExclusiveNpu
+            }
+            fn load(
+                &self,
+                _req: &voice_runtime::ModelLoadRequest<'_>,
+            ) -> Result<Arc<dyn LoadedModel>, TtsError> {
+                unreachable!()
+            }
+        }
+        impl voice_models::factory::TtsFactory for OverrideFactory {
+            type Pipeline = voice_models::mock::MockPipeline;
+        }
+
+        #[cfg(feature = "ming")]
+        fn build_ming(mode: OutputMode) -> TtsRegistration {
+            let tag = match mode {
+                OutputMode::Contract => "override:ming:contract",
+                OutputMode::Native => "override:ming:native",
+            };
+            TtsRegistration::new(OverrideFactory {
+                arch: "ming_dense",
+                tag,
+            })
+        }
+
+        #[cfg(feature = "voxcpm")]
+        fn build_vox(mode: OutputMode) -> TtsRegistration {
+            let tag = match mode {
+                OutputMode::Contract => "override:vox:contract",
+                OutputMode::Native => "override:vox:native",
+            };
+            TtsRegistration::new(OverrideFactory {
+                arch: "voxcpm2",
+                tag,
+            })
+        }
+
+        #[cfg(feature = "ming")]
+        {
+            register_tts_factory_override("ming_dense", build_ming);
+            for (mode, expected_tag) in [
+                (OutputMode::Contract, "override:ming:contract"),
+                (OutputMode::Native, "override:ming:native"),
+            ] {
+                let regs = tts_registrations(mode);
+                let ming_reg = regs
+                    .iter()
+                    .find(|e| e.factory().supports_arch("ming_dense"))
+                    .expect("ming_dense registration present");
+                assert!(ming_reg.factory().supports_arch(expected_tag));
+                #[cfg(feature = "voxcpm")]
+                {
+                    let vox_reg = regs
+                        .iter()
+                        .find(|e| e.factory().supports_arch("voxcpm2"))
+                        .expect("voxcpm2 registration preserved");
+                    assert!(!vox_reg.factory().supports_arch("override:vox:contract"));
+                    assert!(!vox_reg.factory().supports_arch("override:vox:native"));
+                }
+            }
+            // Clear ming override before testing voxcpm isolation.
+            TTS_FACTORY_OVERRIDES.write().unwrap().clear();
+        }
+
+        #[cfg(feature = "voxcpm")]
+        {
+            register_tts_factory_override("voxcpm2", build_vox);
+            for (mode, expected_tag) in [
+                (OutputMode::Contract, "override:vox:contract"),
+                (OutputMode::Native, "override:vox:native"),
+            ] {
+                let regs = tts_registrations(mode);
+                let vox_reg = regs
+                    .iter()
+                    .find(|e| e.factory().supports_arch("voxcpm2"))
+                    .expect("voxcpm2 registration present");
+                assert!(vox_reg.factory().supports_arch(expected_tag));
+                #[cfg(feature = "ming")]
+                {
+                    let ming_reg = regs
+                        .iter()
+                        .find(|e| e.factory().supports_arch("ming_dense"))
+                        .expect("ming_dense registration preserved");
+                    assert!(!ming_reg.factory().supports_arch("override:ming:contract"));
+                    assert!(!ming_reg.factory().supports_arch("override:ming:native"));
+                }
+            }
+        }
     }
 }

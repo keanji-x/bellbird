@@ -1168,3 +1168,328 @@ fn ming_thermal_governor_hysteresis_and_native_rtf() {
     assert_eq!(native_audio_ms(88_200, 44_100), 2000.0);
     assert_eq!(compute_rtf(500.0, native_audio_ms(88_200, 44_100)), 0.25);
 }
+
+struct TaggedMockBackend {
+    target_tag: &'static str,
+    health: Arc<AccelBackendHealth>,
+    opened: Mutex<Vec<String>>,
+}
+
+impl AccelBackend for TaggedMockBackend {
+    fn backend_id(&self) -> &str {
+        self.target_tag
+            .split_once(':')
+            .map_or(self.target_tag, |(id, _)| id)
+    }
+    fn target(&self) -> AccelTarget {
+        AccelTarget::from_tag(self.target_tag).unwrap()
+    }
+    fn health(&self) -> &Arc<AccelBackendHealth> {
+        &self.health
+    }
+    fn open_subgraph(
+        &self,
+        subgraph_id: &str,
+        _graph_dir: &Path,
+        _model_fp: [u8; 16],
+        _initial_perf_hint: PerfHint,
+    ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+        self.opened.lock().unwrap().push(subgraph_id.to_string());
+        Ok(Arc::new(DummySubgraph {
+            id: subgraph_id.to_string(),
+            health: self.health.clone(),
+        }))
+    }
+}
+
+/// Build a sparse 24-layer `ming_dense` `.qtts` container that passes full `WeightPackage::open`
+/// and `Backbone::load` validation while keeping zero-filled weight bodies as filesystem holes.
+fn write_sparse_ming_qtts(qtts_path: &Path, sample_rate: u32, voices: serde_json::Value) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const WIDTH: u64 = 896;
+    const FF: u64 = 4864;
+    let align = |n: usize| (n + 63) & !63;
+
+    let meta = serde_json::json!({
+        "model_arch": "ming_dense",
+        "model_id": "ming_sparse_test",
+        "preset": "ming_dense",
+        "sample_rate": sample_rate,
+        "frame_rate_hz": 12.5,
+        "model_config": {
+            "prefix": [0],
+            "suffix": [0],
+            "speaker_pad": 0
+        },
+        "voices": voices,
+    });
+    let meta_bytes = meta.to_string().into_bytes();
+
+    let mut vocab = serde_json::Map::new();
+    let mut n_ext = 0u32;
+    for b in 0u32..=255 {
+        let ch = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b)
+        {
+            char::from_u32(b).unwrap()
+        } else {
+            let c = char::from_u32(256 + n_ext).unwrap();
+            n_ext += 1;
+            c
+        };
+        vocab.insert(ch.to_string(), serde_json::Value::from(b));
+    }
+    let tok_json = serde_json::to_vec(&serde_json::json!({
+        "model": { "vocab": vocab, "merges": [] }
+    }))
+    .unwrap();
+    let mut vocab_sec = Vec::with_capacity(16 + tok_json.len());
+    vocab_sec.extend_from_slice(&0u32.to_le_bytes()); // vocab_count (empty remap)
+    vocab_sec.extend_from_slice(&256u32.to_le_bytes()); // orig_vocab_size
+    vocab_sec.extend_from_slice(&(tok_json.len() as u32).to_le_bytes());
+    vocab_sec.extend_from_slice(&0u32.to_le_bytes());
+    vocab_sec.extend_from_slice(&tok_json);
+
+    struct TensorSpec {
+        name: String,
+        dtype: u16,
+        ndim: u16,
+        shape0: u64,
+        shape1: u64,
+        byte_len: usize,
+        q8_rows: Option<usize>,
+    }
+    let spec = |name: String, dtype, ndim, shape0, shape1, byte_len, q8_rows| TensorSpec {
+        name,
+        dtype,
+        ndim,
+        shape0,
+        shape1,
+        byte_len,
+        q8_rows,
+    };
+    let mut specs = vec![
+        spec("embeddings".into(), 2, 2, 256, WIDTH, 256 * WIDTH as usize * 2, None),
+        spec("model.model.norm.weight".into(), 0, 1, WIDTH, 0, WIDTH as usize * 4, None),
+        spec("stop_head.weight".into(), 0, 2, 2, WIDTH, 2 * WIDTH as usize * 4, None),
+        spec("stop_head.bias".into(), 0, 1, 2, 0, 2 * 4, None),
+        spec("audio.decoder.fc1.weight".into(), 1, 2, WIDTH, 64, WIDTH as usize * 64 * 2, None),
+        spec("audio.decoder.fc1.bias".into(), 1, 1, WIDTH, 0, WIDTH as usize * 2, None),
+    ];
+    for i in 0..24 {
+        specs.push(spec(format!("layers.{i}.input_layernorm.weight"), 0, 1, WIDTH, 0, WIDTH as usize * 4, None));
+        specs.push(spec(format!("layers.{i}.post_attention_layernorm.weight"), 0, 1, WIDTH, 0, WIDTH as usize * 4, None));
+        specs.push(spec(format!("layers.{i}.bias"), 0, 1, 1152, 0, 1152 * 4, None));
+        specs.push(spec(format!("layers.{i}.qkv"), 5, 2, 1152, WIDTH, 1152 * (WIDTH as usize + 4), Some(1152)));
+        specs.push(spec(format!("layers.{i}.out"), 5, 2, WIDTH, WIDTH, WIDTH as usize * (WIDTH as usize + 4), Some(WIDTH as usize)));
+        specs.push(spec(format!("layers.{i}.gate_up"), 5, 2, FF * 2, WIDTH, (FF * 2) as usize * (WIDTH as usize + 4), Some((FF * 2) as usize)));
+        specs.push(spec(format!("layers.{i}.down"), 5, 2, WIDTH, FF, WIDTH as usize * (FF as usize + 4), Some(WIDTH as usize)));
+    }
+
+    let meta_off = 128usize;
+    let vocab_off = align(meta_off + meta_bytes.len());
+    let tidx_off = align(vocab_off + vocab_sec.len());
+    let tidx_len: usize = specs.iter().map(|s| 4 + s.name.len() + 56).sum();
+    let mut payload_cur = align(tidx_off + tidx_len);
+
+    let mut tidx_buf = Vec::with_capacity(tidx_len);
+    let mut scale_writes: Vec<(usize, usize)> = Vec::new();
+    for s in &specs {
+        let off = align(payload_cur);
+        payload_cur = off + s.byte_len;
+        if let Some(rows) = s.q8_rows {
+            scale_writes.push((off, rows));
+        }
+        tidx_buf.extend_from_slice(&(s.name.len() as u32).to_le_bytes());
+        tidx_buf.extend_from_slice(s.name.as_bytes());
+        for h in [0u16, s.dtype, 0u16, s.ndim] {
+            tidx_buf.extend_from_slice(&h.to_le_bytes());
+        }
+        for q in [s.shape0, s.shape1, 0u64, 0u64, off as u64, s.byte_len as u64] {
+            tidx_buf.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+
+    let mut hdr = Vec::with_capacity(100);
+    hdr.extend_from_slice(b"QTTS0001");
+    hdr.extend_from_slice(&1u32.to_le_bytes());
+    hdr.extend_from_slice(&0u32.to_le_bytes());
+    hdr.extend_from_slice(&[0u8; 16]);
+    for v in [
+        meta_off as u64,
+        meta_bytes.len() as u64,
+        vocab_off as u64,
+        vocab_sec.len() as u64,
+        0,
+        0,
+        tidx_off as u64,
+        tidx_len as u64,
+    ] {
+        hdr.extend_from_slice(&v.to_le_bytes());
+    }
+    hdr.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+    let crc = voice_runtime::package::crc32_ieee(&hdr);
+
+    let mut file = std::fs::File::create(qtts_path).unwrap();
+    file.set_len(payload_cur as u64).unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.write_all(&hdr).unwrap();
+    file.write_all(&crc.to_le_bytes()).unwrap();
+    file.seek(SeekFrom::Start(meta_off as u64)).unwrap();
+    file.write_all(&meta_bytes).unwrap();
+    file.seek(SeekFrom::Start(vocab_off as u64)).unwrap();
+    file.write_all(&vocab_sec).unwrap();
+    file.seek(SeekFrom::Start(tidx_off as u64)).unwrap();
+    file.write_all(&tidx_buf).unwrap();
+
+    // Populate strictly positive finite scales for every RowQ8 tensor; quant bodies stay sparse zeros.
+    let one_le = 1.0_f32.to_le_bytes();
+    let max_rows = scale_writes.iter().map(|(_, r)| *r).max().unwrap_or(0);
+    let mut ones = Vec::with_capacity(max_rows * 4);
+    for _ in 0..max_rows {
+        ones.extend_from_slice(&one_le);
+    }
+    for (off, rows) in scale_writes {
+        file.seek(SeekFrom::Start(off as u64)).unwrap();
+        file.write_all(&ones[..rows * 4]).unwrap();
+    }
+    file.flush().unwrap();
+}
+
+#[test]
+fn load_with_backend_reports_generic_target_and_supports_park_activate() {
+    let base = std::env::temp_dir().join(format!("ming-load-backend-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    write_full_ming_manifest(&base);
+    let qtts_path = base.join("ming_full.qtts");
+    write_sparse_ming_qtts(
+        &qtts_path,
+        44100,
+        serde_json::json!([
+            { "voice_id": "v1", "display_name": "V1", "language_tag": "zh", "preview_text": "p" }
+        ]),
+    );
+    let pkg = Arc::new(
+        WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap(),
+    );
+
+    let mut profile = DeviceProfile::probe();
+    profile.npu.auth_policy = voice_hal::AccelAuthPolicy::AllowSelfProbe {
+        vendor: "mock",
+    };
+
+    for (mode, expected_rate) in [
+        (OutputMode::Contract, voice_contract::AUDIO_SAMPLE_RATE),
+        (OutputMode::Native, 44100),
+    ] {
+        let backend = Arc::new(TaggedMockBackend {
+            target_tag: "mock:npu",
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        });
+        let pipeline = MingPipeline::load_with_backend(
+            Arc::clone(&pkg),
+            backend.clone(),
+            base.clone(),
+            profile.clone(),
+            Arc::new(AtomicU8::new(0)),
+            PerfHint::Balanced,
+            mode,
+        )
+        .expect("load_with_backend should succeed with mock AccelBackend");
+
+        assert_eq!(pipeline.model_id(), "ming_sparse_test");
+        assert_eq!(pipeline.arch(), "ming_dense");
+        assert_eq!(pipeline.output_sample_rate(), expected_rate);
+        assert_eq!(pipeline.residency(), ResidencyState::Active);
+        assert!(pipeline.is_htp_active());
+        assert_eq!(backend.opened.lock().unwrap().len(), 20);
+
+        let info = pipeline.execution_info().expect("execution_info present");
+        assert_eq!(info.execution_profile, "HybridAccel(mock:npu)");
+        assert_eq!(info.loc_dit_backend, "mock-npu");
+
+        pipeline.park_npu().expect("park_npu succeeds");
+        assert_eq!(pipeline.residency(), ResidencyState::Parked);
+        assert!(!pipeline.is_htp_active());
+        let parked_info = pipeline.execution_info().expect("parked execution_info");
+        assert_eq!(parked_info.execution_profile, "CpuOnly");
+        assert_eq!(parked_info.loc_dit_backend, "cpu");
+
+        pipeline.activate_npu().expect("activate_npu succeeds");
+        assert_eq!(pipeline.residency(), ResidencyState::Active);
+        assert!(pipeline.is_htp_active());
+        let reactivated_info = pipeline
+            .execution_info()
+            .expect("reactivated execution_info");
+        assert_eq!(reactivated_info.execution_profile, "HybridAccel(mock:npu)");
+        assert_eq!(reactivated_info.loc_dit_backend, "mock-npu");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn load_with_backend_rejects_invalid_package_metadata() {
+    let base = std::env::temp_dir().join(format!("ming-invalid-meta-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    write_full_ming_manifest(&base);
+
+    let cases = [
+        ("empty_voices.qtts", 44100, serde_json::json!([])),
+        (
+            "bad_rate.qtts",
+            24000,
+            serde_json::json!([
+                { "voice_id": "v1", "display_name": "V1", "language_tag": "zh", "preview_text": "p" }
+            ]),
+        ),
+        (
+            "empty_voice_id.qtts",
+            44100,
+            serde_json::json!([
+                { "voice_id": "", "display_name": "V1", "language_tag": "zh", "preview_text": "p" }
+            ]),
+        ),
+    ];
+
+    for (name, rate, voices) in cases {
+        let qtts_path = base.join(name);
+        write_sparse_ming_qtts(&qtts_path, rate, voices);
+        let pkg = Arc::new(
+            WeightPackage::open(&voice_contract::ModelSource::FilePath(
+                qtts_path.to_str().unwrap().into(),
+            ))
+            .unwrap(),
+        );
+        let backend = Arc::new(TaggedMockBackend {
+            target_tag: "mock:npu",
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        });
+        let err = MingPipeline::load_with_backend(
+            pkg,
+            backend.clone(),
+            base.clone(),
+            DeviceProfile::probe(),
+            Arc::new(AtomicU8::new(0)),
+            PerfHint::Balanced,
+            OutputMode::Contract,
+        );
+        assert!(
+            matches!(err, Err(TtsError::InvalidModel(_))),
+            "case {name} must return InvalidModel"
+        );
+        assert!(
+            backend.opened.lock().unwrap().is_empty(),
+            "case {name} must fail before opening subgraphs"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
