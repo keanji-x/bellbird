@@ -961,7 +961,8 @@ fn prefill_failure_falls_back_to_cpu_without_poisoning_backend() {
         fail_id: "ming.prefill2".into(),
         fail_at_pos: None,
     };
-    let resident = Resident::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap();
+    let resident =
+        Resident::open(&pkg, &backend, &base, PerfHint::Balanced, DEFAULT_FLOW_STEPS).unwrap();
     resident
         .prefill
         .seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
@@ -1046,7 +1047,8 @@ fn decode_failure_exports_kv_and_falls_back_to_cpu_without_poisoning_backend() {
         fail_id: "ming.dec3".into(),
         fail_at_pos: Some(fail_pos),
     };
-    let resident = Resident::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap();
+    let resident =
+        Resident::open(&pkg, &backend, &base, PerfHint::Balanced, DEFAULT_FLOW_STEPS).unwrap();
     resident
         .prefill
         .seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
@@ -1404,6 +1406,7 @@ fn load_with_backend_reports_generic_target_and_supports_park_activate() {
 
         assert_eq!(pipeline.model_id(), "ming_sparse_test");
         assert_eq!(pipeline.arch(), "ming_dense");
+        assert_eq!(pipeline.flow_steps(), DEFAULT_FLOW_STEPS);
         assert_eq!(pipeline.output_sample_rate(), expected_rate);
         assert_eq!(pipeline.residency(), ResidencyState::Active);
         assert!(pipeline.is_htp_active());
@@ -1490,6 +1493,91 @@ fn load_with_backend_rejects_invalid_package_metadata() {
             "case {name} must fail before opening subgraphs"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn load_with_backend_and_flow_steps_accepts_six_and_rejects_out_of_range() {
+    let base = std::env::temp_dir().join(format!("ming-flow-steps-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    write_full_ming_manifest(&base);
+    let qtts_path = base.join("ming_flow.qtts");
+    write_sparse_ming_qtts(
+        &qtts_path,
+        44100,
+        serde_json::json!([
+            { "voice_id": "v1", "display_name": "V1", "language_tag": "zh", "preview_text": "p" }
+        ]),
+    );
+    let pkg = Arc::new(
+        WeightPackage::open(&voice_contract::ModelSource::FilePath(
+            qtts_path.to_str().unwrap().into(),
+        ))
+        .unwrap(),
+    );
+
+    let mut profile = DeviceProfile::probe();
+    profile.npu.auth_policy = voice_hal::AccelAuthPolicy::AllowSelfProbe { vendor: "mock" };
+
+    for invalid in [0, MAX_FLOW_STEPS + 1] {
+        let backend = Arc::new(TaggedMockBackend {
+            target_tag: "mock:npu",
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::default(),
+        });
+        let err = MingPipeline::load_with_backend_and_flow_steps(
+            Arc::clone(&pkg),
+            backend.clone(),
+            base.clone(),
+            profile.clone(),
+            Arc::new(AtomicU8::new(0)),
+            PerfHint::Balanced,
+            OutputMode::Contract,
+            invalid,
+        );
+        assert!(
+            matches!(err, Err(TtsError::InvalidArgument(_))),
+            "flow_steps={invalid} must return InvalidArgument"
+        );
+        assert!(
+            backend.opened.lock().unwrap().is_empty(),
+            "flow_steps={invalid} must fail before opening subgraphs"
+        );
+    }
+
+    let backend = Arc::new(TaggedMockBackend {
+        target_tag: "mock:npu",
+        health: Arc::new(AccelBackendHealth::new()),
+        opened: Mutex::default(),
+    });
+    let pipeline = MingPipeline::load_with_backend_and_flow_steps(
+        pkg,
+        backend,
+        base.clone(),
+        profile,
+        Arc::new(AtomicU8::new(0)),
+        PerfHint::Balanced,
+        OutputMode::Native,
+        6,
+    )
+    .expect("load_with_backend_and_flow_steps(6) should succeed");
+    assert_eq!(pipeline.flow_steps(), 6);
+    pipeline.park_npu().expect("park_npu succeeds");
+    pipeline.activate_npu().expect("activate_npu succeeds");
+    assert_eq!(pipeline.flow_steps(), 6);
+    assert_eq!(
+        pipeline
+            .resident
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .step
+            .flow_steps(),
+        6
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
