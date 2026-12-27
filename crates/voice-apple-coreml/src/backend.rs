@@ -31,6 +31,9 @@ use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgr
 use crate::bundle::{
     resolve_subgraph_model_paths, supports_physical_subshard_chain, DEFAULT_MAX_CHAIN_SHARDS,
 };
+use crate::cpu_stages::{
+    is_cpu_hosted_subgraph, is_regular_cpu_stages_file, CpuStagesStore, CPU_STAGES_FILENAME,
+};
 use crate::ffi::{CoreMlComputeUnits, CoreMlInput, CoreMlModel, CoreMlOutput};
 use crate::layout::{
     check_dspark_kv_valid_rows_finite, check_f16_slice_finite, checked_f16_to_f32,
@@ -108,11 +111,23 @@ impl LazyCoreMlFn {
     }
 }
 
+/// Binding mode for the optional 16-slot `cpu_stages.qtts` pure-Rust CPU stages.
+enum CpuStagesBinding {
+    /// Validated hybrid store injected by `AppleAceModelFactory` (single shared handle).
+    Bound(Arc<CpuStagesStore>),
+    /// Validated full-ANE bundle injected by `AppleAceModelFactory` (never switches modes).
+    Disabled,
+    /// Direct constructor mode (tests/tools): lazily binds once if `cpu_stages.qtts` exists.
+    Auto(OnceLock<Arc<CpuStagesStore>>),
+}
+
 /// CoreML ANE [`AccelBackend`] for Bellbird ACE Music `.mlmodelc` bundles.
 pub struct CoreMlAccelBackend {
     target: AccelTarget,
     health: Arc<AccelBackendHealth>,
     cfg: CoreMlBackendConfig,
+    cpu_stages: CpuStagesBinding,
+    cpu_stages_open_mu: Mutex<()>,
 }
 
 impl CoreMlAccelBackend {
@@ -121,6 +136,8 @@ impl CoreMlAccelBackend {
             target: AccelTarget::from_tag("coreml:ane").expect("valid coreml:ane tag"),
             health: Arc::new(AccelBackendHealth::new()),
             cfg,
+            cpu_stages: CpuStagesBinding::Auto(OnceLock::new()),
+            cpu_stages_open_mu: Mutex::new(()),
         }
     }
 
@@ -128,8 +145,101 @@ impl CoreMlAccelBackend {
         Self::new(CoreMlBackendConfig::from_ace_config(cfg))
     }
 
+    /// Construct a backend pinned to the exact validated `cpu_stages` decision from
+    /// [`crate::bundle::validate_coreml_bundle`] (reusing the same `Arc<CpuStagesStore>`).
+    pub fn from_ace_config_with_cpu_stages(
+        cfg: &AceConfig,
+        cpu_stages: Option<Arc<CpuStagesStore>>,
+    ) -> Self {
+        let binding = match cpu_stages {
+            Some(store) => CpuStagesBinding::Bound(store),
+            None => CpuStagesBinding::Disabled,
+        };
+        Self {
+            target: AccelTarget::from_tag("coreml:ane").expect("valid coreml:ane tag"),
+            health: Arc::new(AccelBackendHealth::new()),
+            cfg: CoreMlBackendConfig::from_ace_config(cfg),
+            cpu_stages: binding,
+            cpu_stages_open_mu: Mutex::new(()),
+        }
+    }
+
     pub fn config(&self) -> &CoreMlBackendConfig {
         &self.cfg
+    }
+
+    #[inline]
+    pub fn has_bound_cpu_stages(&self) -> bool {
+        matches!(self.cpu_stages, CpuStagesBinding::Bound(_))
+    }
+
+    fn resolve_cpu_stages(
+        &self,
+        graph_dir: &Path,
+        model_fp: [u8; 16],
+    ) -> Result<Option<Arc<CpuStagesStore>>, TtsError> {
+        let store_opt = match &self.cpu_stages {
+            CpuStagesBinding::Bound(store) => {
+                let qtts_path = graph_dir.join(CPU_STAGES_FILENAME);
+                if store.path() != qtts_path {
+                    return Err(TtsError::InvalidModel(format!(
+                        "CoreMlAccelBackend bound to {}, cannot serve {}",
+                        store.path().display(),
+                        qtts_path.display()
+                    )));
+                }
+                Some(Arc::clone(store))
+            }
+            CpuStagesBinding::Disabled => None,
+            CpuStagesBinding::Auto(cell) => {
+                let qtts_path = graph_dir.join(CPU_STAGES_FILENAME);
+                if !is_regular_cpu_stages_file(&qtts_path)? {
+                    return Ok(None);
+                }
+                if let Some(store) = cell.get() {
+                    if store.path() != qtts_path {
+                        return Err(TtsError::InvalidModel(format!(
+                            "CoreMlAccelBackend already bound to {}, cannot switch to {}",
+                            store.path().display(),
+                            qtts_path.display()
+                        )));
+                    }
+                    Some(Arc::clone(store))
+                } else {
+                    let _guard = self
+                        .cpu_stages_open_mu
+                        .lock()
+                        .map_err(|_| TtsError::Internal("cpu_stages open lock poisoned".into()))?;
+                    if let Some(store) = cell.get() {
+                        if store.path() != qtts_path {
+                            return Err(TtsError::InvalidModel(format!(
+                                "CoreMlAccelBackend already bound to {}, cannot switch to {}",
+                                store.path().display(),
+                                qtts_path.display()
+                            )));
+                        }
+                        Some(Arc::clone(store))
+                    } else {
+                        let store = Arc::new(CpuStagesStore::open_with_fingerprint(
+                            &qtts_path,
+                            Some(model_fp),
+                        )?);
+                        let _ = cell.set(Arc::clone(&store));
+                        Some(store)
+                    }
+                }
+            }
+        };
+
+        // Unconditionally pin `model_fp` on BOTH `Auto` and `Bound` modes, first open AND cache hit.
+        if let Some(ref store) = store_opt {
+            if store.model_fp() != model_fp {
+                return Err(TtsError::InvalidModel(format!(
+                    "{CPU_STAGES_FILENAME} model_fp mismatch against requested subgraph fingerprint"
+                )));
+            }
+        }
+        Ok(store_opt)
     }
 }
 
@@ -234,14 +344,98 @@ impl AccelBackend for CoreMlAccelBackend {
         &self,
         subgraph_id: &str,
         graph_dir: &Path,
-        _model_fp: [u8; 16],
+        model_fp: [u8; 16],
         _initial_perf_hint: PerfHint,
     ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+        if is_cpu_hosted_subgraph(subgraph_id) {
+            if let Some(store) = self.resolve_cpu_stages(graph_dir, model_fp)? {
+                return store.open_subgraph(subgraph_id, Arc::clone(&self.health));
+            }
+        }
         Ok(Arc::new(self.open_subgraph_inner(subgraph_id, graph_dir)?))
     }
 }
 
+/// Unique `(model_path, function_name)` key identifying one compiled CoreML ANE function slot
+/// (each occupies 2 entries in Apple's per-app `com.apple.e5rt.e5bundlecache`).
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CoreMlFnKey {
+    pub model_path: PathBuf,
+    pub function_name: Option<String>,
+}
+
 impl CoreMlAccelBackend {
+    /// Resolve the exact `(model_path, function_name)` targets that `open_subgraph` routes
+    /// through CoreML ANE for `subgraph_id` (empty when routed to CPU stages).
+    #[cfg(test)]
+    pub(crate) fn coreml_fn_targets_for(
+        &self,
+        graph_dir: &Path,
+        subgraph_id: &str,
+        model_fp: [u8; 16],
+        include_lm_decode_1: bool,
+    ) -> Result<Vec<CoreMlFnKey>, TtsError> {
+        if is_cpu_hosted_subgraph(subgraph_id) && self.resolve_cpu_stages(graph_dir, model_fp)?.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        match subgraph_id {
+            "prompt0" | "prompt1" | "lyrics0" | "lyrics1" | "dit0" | "dit1" | "dit2" | "tail" => {
+                for p in resolve_subgraph_model_paths(graph_dir, subgraph_id, self.cfg.max_chain_shards)? {
+                    out.push(CoreMlFnKey {
+                        model_path: p,
+                        function_name: None,
+                    });
+                }
+            }
+            "head" => {
+                // Lazy in DSpark mode (never opened during normal execution).
+                let _ = open_single_model_path(graph_dir, "head")?;
+            }
+            "write" | "head_raw" => {
+                out.push(CoreMlFnKey {
+                    model_path: open_single_model_path(graph_dir, subgraph_id)?,
+                    function_name: Some("n8".to_string()),
+                });
+            }
+            "front_cond" | "front_step" => {
+                out.push(CoreMlFnKey {
+                    model_path: open_single_model_path(graph_dir, subgraph_id)?,
+                    function_name: None,
+                });
+            }
+            "music0" | "music1" | "music2" | "music3" | "music4" | "music5" => {
+                let mlc = open_single_model_path(graph_dir, subgraph_id)?;
+                out.push(CoreMlFnKey {
+                    model_path: mlc.clone(),
+                    function_name: Some("verify_8".to_string()),
+                });
+                if include_lm_decode_1 {
+                    out.push(CoreMlFnKey {
+                        model_path: mlc,
+                        function_name: Some("decode_1".to_string()),
+                    });
+                }
+            }
+            "dspark_draft" => {
+                out.push(CoreMlFnKey {
+                    model_path: open_single_model_path(graph_dir, "dspark_draft")?,
+                    function_name: None,
+                });
+                out.push(CoreMlFnKey {
+                    model_path: open_single_model_path(graph_dir, "dspark_append")?,
+                    function_name: Some("n4".to_string()),
+                });
+            }
+            other => {
+                return Err(TtsError::InvalidModel(format!(
+                    "unsupported CoreML ACE subgraph id `{other}`"
+                )));
+            }
+        }
+        Ok(out)
+    }
     fn open_subgraph_inner(
         &self,
         subgraph_id: &str,
@@ -1718,5 +1912,232 @@ mod tests {
         assert!(validate_valid_mask("dit0", 2, [3, 1, 0, 0], 3, 4).is_err());
         assert!(validate_valid_mask("dit0", 3, [4, 1, 1, 0], 4, 4).is_err());
         assert!(validate_valid_mask("dit0", 1, [4, 0, 0, 0], 3, 4).is_err());
+    }
+
+    #[test]
+    fn open_subgraph_routes_8_cpu_stages_without_mlmodelc_when_sidecar_present() {
+        use voice_contract::CancelToken;
+        use voice_hal::plugin_abi::AccelPerfHint;
+
+        let dir = std::env::temp_dir().join(format!(
+            "voice_apple_coreml_backend_cpu16_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::cpu_stages::tests::write_sparse_full_cpu_stages_qtts(
+            &dir.join(CPU_STAGES_FILENAME),
+        );
+
+        let fp_ok = [0xAA; 16];
+        let fp_bad = [0x5A; 16];
+        let backend = CoreMlAccelBackend::new(CoreMlBackendConfig::new(1152, 256));
+        // Auto mode: first open with mismatched model_fp MUST fail closed (never opens sidecar).
+        assert!(backend
+            .open_subgraph("write", &dir, [0u8; 16], PerfHint::Balanced)
+            .is_err());
+        assert!(backend
+            .open_subgraph("write", &dir, fp_bad, PerfHint::Balanced)
+            .is_err());
+
+        let cancel = CancelToken::new();
+        let params = AccelRunParams::new(1, AccelPerfHint::Balanced);
+
+        // Auto mode: first open with matching model_fp succeeds, populates OnceLock.
+        for id in crate::cpu_stages::CPU_HOSTED_SUBGRAPHS {
+            let sg = backend
+                .open_subgraph(id, &dir, fp_ok, PerfHint::Balanced)
+                .unwrap_or_else(|e| panic!("open_subgraph({id}) failed: {e}"));
+            assert_eq!(sg.subgraph_id(), *id);
+            assert_eq!(sg.backend_name(), "AppleCPU");
+        }
+        // Auto mode: cache hit with mismatched model_fp MUST still fail closed!
+        assert!(backend
+            .open_subgraph("write", &dir, [0u8; 16], PerfHint::Balanced)
+            .is_err());
+        assert!(backend
+            .open_subgraph("write", &dir, fp_bad, PerfHint::Balanced)
+            .is_err());
+
+        // Execute `write` end-to-end on Linux via the hybrid backend (no CoreML needed).
+        let write_sg = backend
+            .open_subgraph("write", &dir, fp_ok, PerfHint::Balanced)
+            .unwrap();
+        let x = vec![0.5f32; LM_WIDTH];
+        let mut y = vec![1.0f32; LM_WIDTH];
+        write_sg
+            .run_guarded(
+                "write_test",
+                &[TensorIn::new(c"x", &x, 2, [1, LM_WIDTH as u32, 0, 0])],
+                &mut [TensorOut::new(c"y", &mut y, 2, [1, LM_WIDTH as u32, 0, 0])],
+                &params,
+                &cancel,
+            )
+            .unwrap();
+        assert!(y.iter().all(|&v| v == 0.0));
+
+        // Execute `tail` end-to-end on Linux via the hybrid backend (varlen requires valid_mask).
+        let tail_sg = backend
+            .open_subgraph("tail", &dir, fp_ok, PerfHint::Balanced)
+            .unwrap();
+        let tx = vec![0.25f32; 4 * DIT_HIDDEN_DIM];
+        let tvm = vec![0.0f32, 0.0, 1.0, 1.0];
+        let mut ty = vec![1.0f32; 2 * LATENT_DIM];
+        tail_sg
+            .run_guarded(
+                "tail_test",
+                &[
+                    TensorIn::new(c"x", &tx, 2, [4, DIT_HIDDEN_DIM as u32, 0, 0]),
+                    TensorIn::new(c"valid_mask", &tvm, 2, [4, 1, 0, 0]),
+                ],
+                &mut [TensorOut::new(c"y", &mut ty, 2, [2, LATENT_DIM as u32, 0, 0])],
+                &params,
+                &cancel,
+            )
+            .unwrap();
+        assert!(ty.iter().all(|&v| v == 0.0));
+
+        // Bound mode reuses the exact validated store handle, rejects mismatched model_fp on
+        // first open AND repeated hits, and keeps music0..5 lazy.
+        let fp = "aa".repeat(16);
+        std::fs::write(
+            dir.join("accel_bundle_manifest.json"),
+            format!(
+                r#"{{"schema_version":1,"backend_id":"coreml","target_tag":"coreml:ane","model_fp":"{fp}","ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16}},"subgraphs":["music0"]}}"#
+            ),
+        )
+        .unwrap();
+        let ace_cfg = AceConfig::from_bundle_dir(&dir).unwrap();
+        let store = Arc::new(
+            CpuStagesStore::open_with_fingerprint(&dir.join(CPU_STAGES_FILENAME), Some(fp_ok))
+                .unwrap(),
+        );
+        let bound_backend = CoreMlAccelBackend::from_ace_config_with_cpu_stages(
+            &ace_cfg,
+            Some(Arc::clone(&store)),
+        );
+        assert!(bound_backend.has_bound_cpu_stages());
+        // Bound first open with wrong fp fails closed
+        assert!(bound_backend
+            .open_subgraph("write", &dir, [0u8; 16], PerfHint::Balanced)
+            .is_err());
+        let w2 = bound_backend
+            .open_subgraph("write", &dir, fp_ok, PerfHint::Balanced)
+            .unwrap();
+        assert_eq!(w2.backend_name(), "AppleCPU");
+        // Bound subsequent call with wrong fp fails closed
+        assert!(bound_backend
+            .open_subgraph("write", &dir, fp_bad, PerfHint::Balanced)
+            .is_err());
+
+        // Disabled mode ignores sidecar even if present (never drifts from validated full-ANE mode).
+        let disabled_backend = CoreMlAccelBackend::from_ace_config_with_cpu_stages(&ace_cfg, None);
+        assert!(!disabled_backend.has_bound_cpu_stages());
+        assert!(disabled_backend
+            .open_subgraph("write", &dir, fp_ok, PerfHint::Balanced)
+            .is_err());
+
+        // Budget verification: build real 16-slot layout on disk and record exact unique
+        // `(model_path, function_name)` sets across CPU stages, short/long songs, and tail step.
+        let mk_mlc = |name: &str| {
+            let p = dir.join(name);
+            std::fs::create_dir_all(p.join("weights")).unwrap();
+            std::fs::write(p.join("metadata.json"), br#"{"ok":true}"#).unwrap();
+            std::fs::write(p.join("weights").join("weight.bin"), b"abcd").unwrap();
+        };
+        for i in 0..6 {
+            mk_mlc(&format!("music{i}.mlmodelc"));
+        }
+        for name in [
+            "head.mlmodelc",
+            "head_raw.mlmodelc",
+            "dspark_draft.mlmodelc",
+            "dspark_append.mlmodelc",
+            "dit0_a.mlmodelc",
+            "dit0_b.mlmodelc",
+            "dit1_a.mlmodelc",
+            "dit1_b.mlmodelc",
+            "dit2_a.mlmodelc",
+            "dit2_b.mlmodelc",
+            "vocoder_256.mlmodelc",
+        ] {
+            mk_mlc(name);
+        }
+        let m0 = bound_backend
+            .open_subgraph_inner("music0", &dir)
+            .expect("music0 lazy open");
+        assert!(matches!(m0.kind, SubgraphKind::RecurrentLm { .. }));
+
+        let all_subgraphs = [
+            "prompt0",
+            "prompt1",
+            "lyrics0",
+            "lyrics1",
+            "write",
+            "front_cond",
+            "front_step",
+            "tail",
+            "music0",
+            "music1",
+            "music2",
+            "music3",
+            "music4",
+            "music5",
+            "head",
+            "head_raw",
+            "dspark_draft",
+            "dit0",
+            "dit1",
+            "dit2",
+        ];
+        let mut steady_fns = std::collections::HashSet::new();
+        let mut peak_fns = std::collections::HashSet::new();
+        for id in all_subgraphs {
+            for k in bound_backend
+                .coreml_fn_targets_for(&dir, id, fp_ok, false)
+                .unwrap()
+            {
+                assert!(
+                    !crate::cpu_stages::is_cpu_hosted_subgraph(id),
+                    "CPU-hosted subgraph `{id}` must produce 0 CoreML targets"
+                );
+                steady_fns.insert(k);
+            }
+            for k in bound_backend
+                .coreml_fn_targets_for(&dir, id, fp_ok, true)
+                .unwrap()
+            {
+                peak_fns.insert(k);
+            }
+        }
+        // Both short songs (<=128f via decode_128_via_256) and long songs use vocoder_256 only.
+        let (v256, v128) = crate::bundle::resolve_vocoder_paths(&dir, true).unwrap();
+        assert!(v128.is_none());
+        let voc_key = CoreMlFnKey {
+            model_path: v256.expect("vocoder_256 present"),
+            function_name: None,
+        };
+        steady_fns.insert(voc_key.clone());
+        peak_fns.insert(voc_key);
+
+        assert!(
+            steady_fns
+                .iter()
+                .all(|k| !k.model_path.ends_with("vocoder_128.mlmodelc")),
+            "vocoder_128 must never appear in 16-slot hybrid route"
+        );
+        assert_eq!(
+            steady_fns.len(),
+            crate::bundle::HYBRID_STEADY_ANE_FUNCTIONS,
+            "steady unique ANE (model, fn) count must equal 16"
+        );
+        assert_eq!(
+            peak_fns.len(),
+            crate::bundle::HYBRID_PEAK_ANE_FUNCTIONS,
+            "peak unique ANE (model, fn) count (with rare tail decode_1) must equal 22"
+        );
+        assert!(peak_fns.len() <= crate::bundle::HYBRID_PEAK_ANE_FUNCTIONS);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

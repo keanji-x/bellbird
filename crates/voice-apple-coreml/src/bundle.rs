@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use voice_ace::config::AceConfig;
 use voice_contract::TtsError;
@@ -16,10 +17,24 @@ use voice_runtime::accel::{
 };
 use voice_runtime::observation::Catalog;
 
+use crate::cpu_stages::{
+    is_cpu_hosted_subgraph, is_regular_cpu_stages_file, CpuStagesStore, CPU_STAGES_FILENAME,
+};
+
 pub const MAX_MLMODELC_DEPTH: usize = 8;
 pub const MAX_MLMODELC_ENTRIES: usize = 2048;
 pub const MAX_AUDIT_JSON_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_MAX_CHAIN_SHARDS: usize = 2;
+
+/// Steady-state active CoreML ANE function budget for the 16-slot hybrid layout:
+/// `music0..5` (`verify_8`, 6) + `dspark_draft` (1) + `dspark_append` (`n4`, 1) +
+/// `head_raw` (`n8`, 1) + `dit0..2` (`_a/_b`, 6) + `vocoder_256` (1) = **16 functions (32 E5RT bundles)**.
+pub const HYBRID_STEADY_ANE_FUNCTIONS: usize = 16;
+
+/// Worst-case active CoreML ANE function count when an extreme song tail (`pos + 8 > capacity`)
+/// lazily triggers `music0..5 decode_1`: 16 + 6 = **22 functions (44 E5RT bundles)**, still well
+/// under M4 Pro's 52-bundle and M3 Pro's 60-bundle E5RT LRU ceilings.
+pub const HYBRID_PEAK_ANE_FUNCTIONS: usize = 22;
 
 const BASE_REQUIRED_SUBGRAPHS: [&str; 18] = [
     "prompt0",
@@ -55,13 +70,18 @@ pub(crate) fn supports_physical_subshard_chain(subgraph_id: &str) -> bool {
 }
 
 /// Summary returned after validating a read-only CoreML ACE bundle directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ValidatedCoreMlBundle {
     pub bundle_dir: PathBuf,
+    pub cfg: AceConfig,
     pub subgraphs: Vec<String>,
     pub requirements: BundleRequirements,
     pub vocoder_256: Option<PathBuf>,
     pub vocoder_128: Option<PathBuf>,
+    pub has_cpu_stages: bool,
+    /// Single opened & validated `CpuStagesStore` handed directly to `CoreMlAccelBackend`
+    /// so validation and runtime share the exact same instance (zero double-open / mode drift).
+    pub cpu_stages: Option<Arc<CpuStagesStore>>,
 }
 
 /// Statistics collected while walking a `.mlmodelc` directory tree.
@@ -454,6 +474,22 @@ pub fn validate_coreml_bundle_with_chain_limit(
         return Err(invalid("CoreML ACE bundle requires varlen=true"));
     }
 
+    let cpu_stages_path = bundle_dir.join(CPU_STAGES_FILENAME);
+    let has_cpu_stages = is_regular_cpu_stages_file(&cpu_stages_path)?;
+    let cpu_stages = if has_cpu_stages {
+        if cfg.dspark.is_none() {
+            return Err(invalid(
+                "16-slot cpu_stages hybrid bundle requires dspark metadata",
+            ));
+        }
+        Some(Arc::new(CpuStagesStore::open_with_fingerprint(
+            &cpu_stages_path,
+            cfg.model_fp,
+        )?))
+    } else {
+        None
+    };
+
     let required = required_logical_subgraphs(&cfg)?;
     let declared: HashSet<&str> = manifest_meta.subgraphs.iter().map(String::as_str).collect();
     for req_id in &required {
@@ -466,7 +502,16 @@ pub fn validate_coreml_bundle_with_chain_limit(
 
     for id in &manifest_meta.subgraphs {
         validate_audit_json(bundle_dir, id)?;
-        resolve_subgraph_model_paths(bundle_dir, id, max_chain_shards)?;
+        if has_cpu_stages && is_cpu_hosted_subgraph(id) {
+            continue;
+        }
+        let paths = resolve_subgraph_model_paths(bundle_dir, id, max_chain_shards)?;
+        if has_cpu_stages && matches!(id.as_str(), "dit0" | "dit1" | "dit2") && paths.len() != 2 {
+            return Err(invalid(format!(
+                "16-slot cpu_stages hybrid bundle requires two-shard `_a/_b` safe envelope for `{id}`, found {} shard(s)",
+                paths.len()
+            )));
+        }
     }
 
     if let Some(ref ds) = cfg.dspark {
@@ -485,13 +530,28 @@ pub fn validate_coreml_bundle_with_chain_limit(
     }
 
     let (vocoder_256, vocoder_128) = resolve_vocoder_paths(bundle_dir, true)?;
+    if has_cpu_stages {
+        if vocoder_256.is_none() {
+            return Err(invalid(
+                "16-slot cpu_stages hybrid bundle requires vocoder_256.mlmodelc",
+            ));
+        }
+        if vocoder_128.is_some() {
+            return Err(invalid(
+                "16-slot cpu_stages hybrid bundle forbids vocoder_128.mlmodelc (short songs use decode_128_via_256)",
+            ));
+        }
+    }
 
     Ok(ValidatedCoreMlBundle {
         bundle_dir: bundle_dir.to_path_buf(),
+        cfg,
         subgraphs: manifest_meta.subgraphs,
         requirements: manifest_meta.requirements,
         vocoder_256,
         vocoder_128,
+        has_cpu_stages,
+        cpu_stages,
     })
 }
 
@@ -791,5 +851,118 @@ mod tests {
         std::fs::write(tmp.0.join("bad.audit.json"), b"[1,2,3]").unwrap();
         assert!(validate_audit_json(&tmp.0, "bad").is_err());
         assert!(validate_audit_json(&tmp.0, "missing").is_err());
+    }
+
+    fn write_16_slot_bundle(dir: &Path, fp_byte: u8) {
+        write_full_bundle(dir, true, "");
+        // Upgrade dit0 and dit1 to two-shard `_a/_b` safe envelope as required for 16-slot hybrid.
+        for id in ["dit0", "dit1"] {
+            std::fs::remove_dir_all(dir.join(format!("{id}.mlmodelc"))).unwrap();
+            write_valid_mlmodelc(&dir.join(format!("{id}_a.mlmodelc")));
+            write_valid_mlmodelc(&dir.join(format!("{id}_b.mlmodelc")));
+        }
+        // Remove all 8 CPU-hosted .mlmodelc dirs while keeping their .audit.json files.
+        for id in crate::cpu_stages::CPU_HOSTED_SUBGRAPHS {
+            std::fs::remove_dir_all(dir.join(format!("{id}.mlmodelc"))).unwrap();
+        }
+        crate::cpu_stages::tests::write_sparse_full_cpu_stages_qtts_with_fp(
+            &dir.join(CPU_STAGES_FILENAME),
+            [fp_byte; 16],
+            None,
+        );
+    }
+
+    #[test]
+    fn validates_16_slot_bundle_with_cpu_stages_and_enforces_core_ane_and_audit() {
+        let tmp = TempDir::new("slot16_valid");
+        write_16_slot_bundle(&tmp.0, 0xAA);
+        let validated = validate_coreml_bundle(&tmp.0).expect("16-slot bundle valid");
+        assert!(validated.has_cpu_stages);
+        assert!(validated.cpu_stages.is_some());
+
+        // Without cpu_stages.qtts, PR-2 backward-compat MUST reject missing write/text .mlmodelc.
+        let tmp_no_sidecar = TempDir::new("slot16_no_sidecar");
+        write_16_slot_bundle(&tmp_no_sidecar.0, 0xAA);
+        std::fs::remove_file(tmp_no_sidecar.0.join(CPU_STAGES_FILENAME)).unwrap();
+        assert!(validate_coreml_bundle(&tmp_no_sidecar.0).is_err());
+
+        // Mismatched model_fp (0xAA manifest vs 0x5A sidecar) MUST fail closed.
+        let tmp_bad_fp = TempDir::new("slot16_bad_fp");
+        write_16_slot_bundle(&tmp_bad_fp.0, 0x5A);
+        let err = validate_coreml_bundle(&tmp_bad_fp.0).expect_err("fp mismatch must fail");
+        assert!(err.to_string().contains("fingerprint"), "unexpected err: {err}");
+
+        // Single-shard dit0 MUST be rejected in 16-slot hybrid mode.
+        let tmp_single_dit = TempDir::new("slot16_single_dit");
+        write_16_slot_bundle(&tmp_single_dit.0, 0xAA);
+        std::fs::remove_dir_all(tmp_single_dit.0.join("dit0_a.mlmodelc")).unwrap();
+        std::fs::remove_dir_all(tmp_single_dit.0.join("dit0_b.mlmodelc")).unwrap();
+        write_valid_mlmodelc(&tmp_single_dit.0.join("dit0.mlmodelc"));
+        assert!(validate_coreml_bundle(&tmp_single_dit.0).is_err());
+
+        // Missing vocoder_256 (only vocoder_128) MUST be rejected in 16-slot hybrid mode.
+        let tmp_no_v256 = TempDir::new("slot16_no_v256");
+        write_16_slot_bundle(&tmp_no_v256.0, 0xAA);
+        std::fs::remove_dir_all(tmp_no_v256.0.join("vocoder_256.mlmodelc")).unwrap();
+        write_valid_mlmodelc(&tmp_no_v256.0.join("vocoder_128.mlmodelc"));
+        assert!(validate_coreml_bundle(&tmp_no_v256.0).is_err());
+
+        // Coexisting vocoder_128.mlmodelc MUST also be rejected in 16-slot hybrid mode.
+        let tmp_both_voc = TempDir::new("slot16_both_voc");
+        write_16_slot_bundle(&tmp_both_voc.0, 0xAA);
+        write_valid_mlmodelc(&tmp_both_voc.0.join("vocoder_128.mlmodelc"));
+        let err = validate_coreml_bundle(&tmp_both_voc.0)
+            .expect_err("vocoder_128 coexistence must be rejected in 16-slot hybrid mode");
+        assert!(
+            err.to_string().contains("vocoder_128"),
+            "unexpected err: {err}"
+        );
+
+        // Missing dspark metadata MUST be rejected in 16-slot hybrid mode.
+        let tmp_no_ds = TempDir::new("slot16_no_dspark");
+        write_full_bundle(&tmp_no_ds.0, false, "");
+        for id in ["dit0", "dit1"] {
+            std::fs::remove_dir_all(tmp_no_ds.0.join(format!("{id}.mlmodelc"))).unwrap();
+            write_valid_mlmodelc(&tmp_no_ds.0.join(format!("{id}_a.mlmodelc")));
+            write_valid_mlmodelc(&tmp_no_ds.0.join(format!("{id}_b.mlmodelc")));
+        }
+        for id in crate::cpu_stages::CPU_HOSTED_SUBGRAPHS {
+            std::fs::remove_dir_all(tmp_no_ds.0.join(format!("{id}.mlmodelc"))).unwrap();
+        }
+        crate::cpu_stages::tests::write_sparse_full_cpu_stages_qtts_with_fp(
+            &tmp_no_ds.0.join(CPU_STAGES_FILENAME),
+            [0xAA; 16],
+            None,
+        );
+        assert!(validate_coreml_bundle(&tmp_no_ds.0).is_err());
+
+        // Missing audit JSON for a CPU-hosted subgraph must still fail.
+        std::fs::remove_file(tmp.0.join("write.audit.json")).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+        std::fs::write(tmp.0.join("write.audit.json"), br#"{"inputs":{},"outputs":{}}"#).unwrap();
+
+        // Missing any core ANE subgraph must still fail.
+        std::fs::remove_dir_all(tmp.0.join("music0.mlmodelc")).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
+
+        // Empty or corrupt cpu_stages.qtts must fail closed.
+        let tmp_bad = TempDir::new("slot16_corrupt");
+        write_full_bundle(&tmp_bad.0, true, "");
+        std::fs::write(tmp_bad.0.join(CPU_STAGES_FILENAME), b"not-a-qtts").unwrap();
+        assert!(validate_coreml_bundle(&tmp_bad.0).is_err());
+        std::fs::write(tmp_bad.0.join(CPU_STAGES_FILENAME), b"").unwrap();
+        assert!(validate_coreml_bundle(&tmp_bad.0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_cpu_stages_qtts() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new("slot16_symlink");
+        write_full_bundle(&tmp.0, true, "");
+        let real = tmp.0.join("real_cpu.qtts");
+        crate::cpu_stages::tests::write_sparse_full_cpu_stages_qtts(&real);
+        symlink(&real, tmp.0.join(CPU_STAGES_FILENAME)).unwrap();
+        assert!(validate_coreml_bundle(&tmp.0).is_err());
     }
 }
