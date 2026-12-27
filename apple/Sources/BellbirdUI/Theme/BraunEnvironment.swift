@@ -20,6 +20,8 @@ public enum BraunPanelStyle: Equatable, Sendable {
 
 public extension EnvironmentValues {
     @Entry var braunPalette: MorandiPalette = .slateMist
+    @Entry var braunStrings: BellbirdStrings = .english
+    @Entry var braunLanguage: ResolvedAppLanguage = .english
     @Entry var braunPanelStyle: BraunPanelStyle = .fullPage
     @Entry var braunPanelIsRoot: Bool = true
     @Entry var braunClosePanel: (@MainActor @Sendable () -> Void)? = nil

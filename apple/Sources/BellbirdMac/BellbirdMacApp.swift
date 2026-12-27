@@ -92,12 +92,14 @@ struct BellbirdMacApp: App {
         do {
             let trackStore = try AppleTrackStore(rootDirectory: dataDir.appendingPathComponent("tracks", isDirectory: true))
             let modelStore = try AppleModelStore(modelsRoot: dataDir.appendingPathComponent("models", isDirectory: true))
+            let sysLang = AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: Locale.current.identifier)
+            let zh = sysLang == .chinese
             var modelError: String?
             if modelStore.activePack() == nil, let modelDir = MacPlatformServices.envValue("BELLBIRD_MODEL_DIR") {
                 do {
                     try modelStore.registerLocalDirectory(at: URL(fileURLWithPath: (modelDir as NSString).expandingTildeInPath, isDirectory: true))
                 } catch {
-                    modelError = RadioViewModel.friendlyModelError(error, fallback: "挂载模型目录失败")
+                    modelError = RadioViewModel.friendlyModelError(error, fallback: zh ? "挂载模型目录失败" : "Couldn’t mount model directory", language: sysLang)
                 }
             }
             let vm = RadioViewModel(realEngine: client, trackStore: trackStore, modelStore: modelStore)
@@ -109,17 +111,19 @@ struct BellbirdMacApp: App {
             self.viewModel = vm
             self.startupError = nil
         } catch {
+            let zh = AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: Locale.current.identifier) == .chinese
             self.viewModel = nil
-            self.startupError = "启动失败，请检查本地存储权限后重试"
+            self.startupError = zh ? "启动失败，请检查本地存储权限后重试" : "Startup failed. Check local storage permissions and try again."
         }
     }
 
     var body: some Scene {
+        let sysZh = AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: Locale.current.identifier) == .chinese
         WindowGroup("Bellbird · Infinity FM") {
             if let viewModel {
                 BellbirdMacWindowContent(viewModel: viewModel, engine: engine, appDelegate: appDelegate)
             } else {
-                Text(startupError ?? "初始化失败").font(.system(size: 13)).padding(24).frame(minWidth: 380, minHeight: 240)
+                Text(startupError ?? (sysZh ? "初始化失败" : "Initialization failed")).font(.system(size: 13)).padding(24).frame(minWidth: 380, minHeight: 240)
             }
         }
         .windowStyle(.hiddenTitleBar)
@@ -137,10 +141,10 @@ private struct BellbirdMacWindowContent: View {
     var body: some View {
         let actions = RadioPlatformActions(
             onPickLocalModelDirectory: {
-                if let url = MacPlatformServices.pickLocalModelDirectory() { viewModel.importLocalModelDirectory(at: url) }
+                if let url = MacPlatformServices.pickLocalModelDirectory(isChinese: viewModel.resolvedLanguage == .chinese) { viewModel.importLocalModelDirectory(at: url) }
             },
             onPickBbpackFile: {
-                if let url = MacPlatformServices.pickBbpackFile() { MacPlatformServices.importBbpackWithPrompt(at: url, into: viewModel) }
+                if let url = MacPlatformServices.pickBbpackFile(isChinese: viewModel.resolvedLanguage == .chinese) { MacPlatformServices.importBbpackWithPrompt(at: url, into: viewModel) }
             },
             onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) }
         )
@@ -179,26 +183,41 @@ private struct BellbirdCommands: Commands {
     let viewModel: RadioViewModel?
 
     var body: some Commands {
+        let s = viewModel?.strings ?? .english
         CommandGroup(replacing: .newItem) {
-            Button("挂载本地模型目录…") {
-                if let vm = viewModel, let url = MacPlatformServices.pickLocalModelDirectory() { vm.importLocalModelDirectory(at: url) }
+            Button(s.menuMountModelDir) {
+                if let vm = viewModel, let url = MacPlatformServices.pickLocalModelDirectory(isChinese: vm.resolvedLanguage == .chinese) { vm.importLocalModelDirectory(at: url) }
             }.keyboardShortcut("o", modifiers: .command).disabled(viewModel == nil)
-            Button("导入 .bbpack 模型包…") {
-                if let vm = viewModel, let url = MacPlatformServices.pickBbpackFile() { MacPlatformServices.importBbpackWithPrompt(at: url, into: vm) }
+            Button(s.menuImportBbpack) {
+                if let vm = viewModel, let url = MacPlatformServices.pickBbpackFile(isChinese: vm.resolvedLanguage == .chinese) { MacPlatformServices.importBbpackWithPrompt(at: url, into: vm) }
             }.keyboardShortcut("o", modifiers: [.command, .shift]).disabled(viewModel == nil)
-            Button("模型设置…") { viewModel?.navigate(to: .modelSetup) }
+            Button(s.menuModelSettings) { viewModel?.navigate(to: .modelSetup) }
                 .keyboardShortcut(",", modifiers: .command).disabled(viewModel == nil)
+            Divider()
+            Menu(s.language) {
+                ForEach(AppLanguagePreference.allCases, id: \.self) { pref in
+                    Button {
+                        viewModel?.languagePreference = pref
+                    } label: {
+                        if viewModel?.languagePreference == pref {
+                            Label(pref.label(in: s), systemImage: "checkmark")
+                        } else {
+                            Text(pref.label(in: s))
+                        }
+                    }
+                }
+            }.disabled(viewModel == nil)
         }
-        CommandMenu("播放") {
-            Button("播放 / 暂停") { viewModel?.togglePlayPause() }.keyboardShortcut("p", modifiers: .command).disabled(viewModel == nil)
-            Button("上一首") { viewModel?.previousTrack() }.keyboardShortcut(.leftArrow, modifiers: .command).disabled(viewModel == nil)
-            Button("下一首") { viewModel?.nextTrack() }.keyboardShortcut(.rightArrow, modifiers: .command).disabled(viewModel == nil)
+        CommandMenu(s.menuPlayback) {
+            Button(s.menuPlayPause) { viewModel?.togglePlayPause() }.keyboardShortcut("p", modifiers: .command).disabled(viewModel == nil)
+            Button(s.prevTrack) { viewModel?.previousTrack() }.keyboardShortcut(.leftArrow, modifiers: .command).disabled(viewModel == nil)
+            Button(s.nextTrack) { viewModel?.nextTrack() }.keyboardShortcut(.rightArrow, modifiers: .command).disabled(viewModel == nil)
             Divider()
             let onStage = viewModel?.routeStack.isEmpty == true && viewModel?.isBootstrappingModel == false
-            Button("上一频点") { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(!onStage)
-            Button("下一频点") { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(!onStage)
+            Button(s.menuPrevStation) { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(!onStage)
+            Button(s.menuNextStation) { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(!onStage)
             Divider()
-            Button("收藏 / 取消收藏") { viewModel?.requestToggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
+            Button(s.menuToggleFavorite) { viewModel?.requestToggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
         }
     }
 }

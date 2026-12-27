@@ -8,6 +8,8 @@ public struct RadioStageView: View {
     public let viewModel: RadioViewModel
     public let isStageVisible: Bool
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
 
     public init(viewModel: RadioViewModel, isStageVisible: Bool = true) {
         self.viewModel = viewModel
@@ -50,7 +52,7 @@ public struct RadioStageView: View {
             if viewModel.isDemoMode || viewModel.installedPacks.isEmpty {
                 Button { viewModel.navigate(to: .modelSetup) } label: {
                     HStack(spacing: 4) {
-                        Text(viewModel.installedPacks.isEmpty ? "演示模式 · 导入模型" : "演示模式")
+                        Text(viewModel.installedPacks.isEmpty ? s.demoImportModel : s.demoMode)
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(pal.warning)
                         BraunIcon(.chevronRight, size: 10, color: pal.warning)
@@ -58,13 +60,13 @@ public struct RadioStageView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("导入模型或切换引擎")
+                .accessibilityLabel(s.importOrSwitchEngineLabel)
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 4) {
                 Button { viewModel.navigate(to: .composer) } label: {
                     HStack(spacing: 6) {
-                        Text(viewModel.currentStation.localizedDisplayName)
+                        Text(viewModel.currentStation.displayName(in: lang))
                             .font(.system(size: 28, weight: .semibold))
                             .foregroundStyle(pal.ink)
                             .lineLimit(1)
@@ -73,7 +75,7 @@ public struct RadioStageView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("切换或调制电台")
+                .accessibilityLabel(s.switchOrTuneLabel)
 
                 Spacer(minLength: 8)
 
@@ -83,7 +85,36 @@ public struct RadioStageView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(viewModel.currentTrackIsFavorite ? "取消收藏" : "收藏当前曲目")
+                .accessibilityLabel(viewModel.currentTrackIsFavorite ? s.unfavorite : s.favorite)
+
+                Menu {
+                    Menu(s.language) {
+                        ForEach(AppLanguagePreference.allCases, id: \.self) { pref in
+                            Button {
+                                viewModel.languagePreference = pref
+                            } label: {
+                                if viewModel.languagePreference == pref {
+                                    Label(pref.label(in: s), systemImage: "checkmark")
+                                } else {
+                                    Text(pref.label(in: s))
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button(s.chooseDefaultStation) { viewModel.navigate(to: .onboarding) }
+                    Button(s.modelsAndEngine) { viewModel.navigate(to: .modelSetup) }
+                } label: {
+                    BraunIcon(.more, size: 19, color: pal.iconMuted)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                #endif
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel(s.more)
             }
         }
     }
@@ -116,8 +147,9 @@ public struct RadioStageView: View {
             ) ?? 0
             let clamped = min(max(0, activeIdx), lines.count - 1)
             let display = viewModel.currentDisplayTitle
+            let stationName = viewModel.currentStation.displayName(in: lang)
             BraunScriptStageView(
-                title: display.isEmpty ? viewModel.currentStation.localizedDisplayName : display,
+                title: display.isEmpty ? stationName : display,
                 takeIndex: nil,
                 isLocked: viewModel.isLyricLocked,
                 onToggleLock: { viewModel.toggleLyricLock() },
@@ -138,7 +170,7 @@ public struct RadioStageView: View {
                     seekSessionKey: viewModel.currentTrackSessionKey,
                     onSeekMs: { viewModel.seek(ms: $0) }
                 )
-                if !display.isEmpty && display != viewModel.currentStation.localizedDisplayName {
+                if !display.isEmpty && display != viewModel.currentStation.displayName(in: lang) {
                     Text(display)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(pal.inkSecondary)
@@ -155,10 +187,10 @@ public struct RadioStageView: View {
         let showCrystalBar = !(viewModel.playbackState == .idle && viewModel.durationMs <= 0)
         let triad: ([TriadLedState], String, Color?) = {
             switch viewModel.playbackState {
-            case .playing: ([.done, .done, .done], "播放中", nil)
-            case .paused: ([.done, .done, .idle], "已暂停", nil)
-            case .error: ([.active, .idle, .idle], "信号中断", pal.danger)
-            case .idle, .generating: ([.idle, .idle, .idle], "点播放开始", nil)
+            case .playing: ([.done, .done, .done], s.playing, nil)
+            case .paused: ([.done, .done, .idle], s.paused, nil)
+            case .error: ([.active, .idle, .idle], s.signalLost, pal.danger)
+            case .idle, .generating: ([.idle, .idle, .idle], s.tapPlayToBegin, nil)
             }
         }()
         return VStack(alignment: .leading, spacing: isTight ? 6 : 10) {
@@ -183,14 +215,14 @@ public struct RadioStageView: View {
         let sec = pal.ink.opacity(0.84)
         let targetH: CGFloat = isTight ? 44 : BraunMetrics.controlTargetHeight
         let playSymbol: BraunSymbol = viewModel.playbackState == .playing ? .pause : (viewModel.playbackState == .generating ? .stop : .play)
-        let playLabel = viewModel.playbackState == .playing ? "暂停" : (viewModel.playbackState == .generating ? "停止生成" : "播放")
+        let playLabel = viewModel.playbackState == .playing ? s.pause : (viewModel.playbackState == .generating ? s.stopGenerating : s.play)
         return HStack(spacing: 0) {
-            deckButton(.sliders, "创作台", sec, targetH) { viewModel.navigate(to: .composer) }
-            deckButton(.skipPrevious, "上一首", sec, targetH) { viewModel.previousTrack() }
+            deckButton(.sliders, s.composer, sec, targetH) { viewModel.navigate(to: .composer) }
+            deckButton(.skipPrevious, s.prevTrack, sec, targetH) { viewModel.previousTrack() }
             BraunTransportPlayButton(symbol: playSymbol, label: playLabel, color: pal.ink) { viewModel.togglePlayPause() }
                 .frame(maxWidth: .infinity, minHeight: targetH)
-            deckButton(.skipNext, "下一首", sec, targetH) { viewModel.nextTrack() }
-            deckButton(.musicList, "电台库", sec, targetH) { viewModel.navigate(to: .library(.playlist)) }
+            deckButton(.skipNext, s.nextTrack, sec, targetH) { viewModel.nextTrack() }
+            deckButton(.musicList, s.library, sec, targetH) { viewModel.navigate(to: .library(.playlist)) }
         }
     }
 
@@ -209,6 +241,8 @@ public struct RadioStageView: View {
 public struct MiniRadioBarView: View {
     public let viewModel: RadioViewModel
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
 
     public init(viewModel: RadioViewModel) {
         self.viewModel = viewModel
@@ -222,20 +256,20 @@ public struct MiniRadioBarView: View {
             : 0
         let triad: ([TriadLedState], String, Color?) = {
             if isBooting {
-                return (triadStatesForProgress(viewModel.bootProgress), viewModel.bootStageCaption.isEmpty ? "正在准备" : viewModel.bootStageCaption, nil)
+                return (triadStatesForProgress(viewModel.bootProgress), s.bootStepValue(viewModel.bootStepIndex), nil)
             }
             switch viewModel.playbackState {
             case .generating:
                 let pct = viewModel.hasKnownGenerationProgress ? " · \(Int((viewModel.generationProgressFraction * 100).rounded()))%" : ""
                 return (triadStatesForProgress(viewModel.generationProgressFraction, allReady: viewModel.progress.stage == .done), "\(viewModel.generationStageLabel)\(pct)", nil)
             case .playing:
-                return ([.done, .done, .done], "播放中", nil)
+                return ([.done, .done, .done], s.playing, nil)
             case .paused:
-                return ([.done, .done, .idle], "已暂停", nil)
+                return ([.done, .done, .idle], s.paused, nil)
             case .error:
-                return ([.active, .idle, .idle], "信号中断", pal.danger)
+                return ([.active, .idle, .idle], s.signalLost, pal.danger)
             case .idle:
-                return ([.idle, .idle, .idle], "已就绪", nil)
+                return ([.idle, .idle, .idle], s.stepReady, nil)
             }
         }()
 
@@ -250,14 +284,14 @@ public struct MiniRadioBarView: View {
         }()
 
         let playSymbol: BraunSymbol = viewModel.playbackState == .playing ? .pause : ((isGenerating || isBooting) ? .stop : .play)
-        let playLabel = viewModel.playbackState == .playing ? "暂停" : ((isGenerating || isBooting) ? "停止" : "播放")
+        let playLabel = viewModel.playbackState == .playing ? s.pause : ((isGenerating || isBooting) ? s.stop : s.play)
 
         VStack(spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 6, height: 6)
-                Text(viewModel.currentStation.localizedDisplayName)
+                Text(viewModel.currentStation.displayName(in: lang))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(pal.ink)
                     .lineLimit(1)
@@ -274,7 +308,7 @@ public struct MiniRadioBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(viewModel.currentTrackIsFavorite ? "取消收藏" : "收藏当前曲目")
+                .accessibilityLabel(viewModel.currentTrackIsFavorite ? s.unfavorite : s.favorite)
             }
 
             if isBooting || isGenerating {
@@ -313,7 +347,7 @@ public struct MiniRadioBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("上一首")
+                .accessibilityLabel(s.prevTrack)
 
                 Button {
                     if isBooting { viewModel.cancelBootstrap() } else { viewModel.togglePlayPause() }
@@ -331,7 +365,7 @@ public struct MiniRadioBarView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("下一首")
+                .accessibilityLabel(s.nextTrack)
             }
         }
         .padding(.horizontal, 18)

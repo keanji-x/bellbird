@@ -739,4 +739,60 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertEqual(vm.bootProgress, 1.0)
         XCTAssertNil(vm.errorMessage)
     }
+
+    @MainActor
+    func testLanguagePreferencePersistenceRadioPoolAndBilingualTitles() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "bellbird.l10n.test.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let vm = RadioViewModel(
+            realEngine: DemoBellbirdEngine(durationSecs: 1.5),
+            demoEngine: DemoBellbirdEngine(durationSecs: 1.5),
+            trackStore: trackStore, modelStore: modelStore,
+            outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort(),
+            localeIdentifier: "ja-JP", defaults: defaults, languagePreferenceKey: "lang.key"
+        )
+
+        // Auto falls back to US English on non-Chinese system locales
+        XCTAssertEqual(vm.languagePreference, .auto)
+        XCTAssertEqual(vm.resolvedLanguage, .english)
+        XCTAssertEqual(vm.effectiveLocaleIdentifier, "en-US")
+        let englishPool = MusicPromptCompiler.filterRadioPoolDrafts(vm.lyricDrafts, localeIdentifier: vm.effectiveLocaleIdentifier)
+        XCTAssertFalse(englishPool.contains { $0.isBuiltIn && MusicPromptCompiler.containsCJK($0.text) })
+        XCTAssertTrue(englishPool.contains { $0.id == "lyric_builtin_twilight_hum" })
+
+        // Switching to Chinese persists and enables built-in Chinese lyrics in the random pool
+        vm.languagePreference = .chinese
+        XCTAssertEqual(defaults.string(forKey: "lang.key"), "chinese")
+        XCTAssertEqual(vm.resolvedLanguage, .chinese)
+        XCTAssertEqual(vm.effectiveLocaleIdentifier, "zh-Hans")
+        let chinesePool = MusicPromptCompiler.filterRadioPoolDrafts(vm.lyricDrafts, localeIdentifier: vm.effectiveLocaleIdentifier)
+        XCTAssertTrue(chinesePool.contains { $0.id == "lyric_builtin_last_train" })
+
+        // Reloading restores persisted preference even on English system locale
+        let vmReloaded = RadioViewModel(
+            realEngine: DemoBellbirdEngine(durationSecs: 1.5),
+            demoEngine: DemoBellbirdEngine(durationSecs: 1.5),
+            trackStore: trackStore, modelStore: modelStore,
+            outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort(),
+            localeIdentifier: "en-US", defaults: defaults, languagePreferenceKey: "lang.key"
+        )
+        XCTAssertEqual(vmReloaded.languagePreference, .chinese)
+        XCTAssertEqual(vmReloaded.resolvedLanguage, .chinese)
+
+        // Bilingual displayTitle, station names, and mood summaries
+        let piano = FmStation.defaultStations[0]
+        XCTAssertEqual(piano.displayName(in: .english), "Lo-Fi Piano")
+        XCTAssertEqual(piano.displayName(in: .chinese), "深夜钢琴")
+        XCTAssertNotNil(piano.moodSummary(in: .english))
+        XCTAssertFalse(MusicPromptCompiler.containsCJK(piano.moodSummary(in: .english) ?? ""))
+        XCTAssertNotNil(piano.moodSummary(in: .chinese))
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano · #2048", station: piano, seed: 2048, language: .english), "Lo-Fi Piano")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "深夜钢琴 · #2048", station: piano, seed: 2048, language: .english), "Lo-Fi Piano")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano · #2048", station: piano, seed: 2048, language: .chinese), "深夜钢琴")
+    }
 }

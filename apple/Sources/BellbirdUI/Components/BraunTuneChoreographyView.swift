@@ -49,6 +49,7 @@ public struct BraunTuneChoreographyView: View {
     public let staticBreathePhase: Double
 
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var startDate: Date = .now
@@ -108,7 +109,7 @@ public struct BraunTuneChoreographyView: View {
     private func progressStrip(_ raw: Double) -> some View {
         let clamped = raw.isFinite ? min(1, max(0, raw)) : 0
         let pct = Int((clamped * 100).rounded())
-        let label = statusLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "编曲中"
+        let label = statusLabel?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? s.composing
         let states = (triadStates?.count == 3 ? triadStates : nil) ?? triadStatesForProgress(clamped, allReady: clamped >= 1.0)
         return VStack(spacing: 8) {
             GeometryReader { proxy in

@@ -9,6 +9,8 @@ public struct StationGlassRail: View {
     public let showFrequency: Bool
     public let onSelect: (FmStation) -> Void
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
     @Namespace private var railSpace
 
     public init(stations: [FmStation], selectedStationId: String, showFrequency: Bool = true, onSelect: @escaping (FmStation) -> Void) {
@@ -50,13 +52,13 @@ public struct StationGlassRail: View {
             Menu {
                 ForEach(sorted) { st in
                     Button { onSelect(st) } label: {
-                        if st.id == selectedStationId { Label("\(st.localizedDisplayName)  \(st.formattedFrequency)", systemImage: "checkmark") }
-                        else { Text("\(st.localizedDisplayName)  \(st.formattedFrequency)") }
+                        if st.id == selectedStationId { Label("\(st.displayName(in: lang))  \(st.formattedFrequency)", systemImage: "checkmark") }
+                        else { Text("\(st.displayName(in: lang))  \(st.formattedFrequency)") }
                     }
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text("全部").font(.system(size: 12.5, weight: .medium)).foregroundStyle(pal.ink)
+                    Text(s.allStations).font(.system(size: 12.5, weight: .medium)).foregroundStyle(pal.ink)
                     BraunIcon(.chevronDown, size: 11, color: pal.iconMuted)
                 }
                 .padding(.horizontal, 10)
@@ -69,7 +71,7 @@ public struct StationGlassRail: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .braunGlassCapsule(interactive: true)
-            .accessibilityLabel("全部电台")
+            .accessibilityLabel(s.allStationsLabel)
         }
         .frame(minHeight: 40)
     }
@@ -82,14 +84,16 @@ private struct StationRailItem: View {
     let namespace: Namespace.ID
     let onTap: () -> Void
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunLanguage) private var lang
     @State private var isHovered = false
 
     var body: some View {
         let targetPal = MorandiPalette.byIndex(station.paletteIndex)
         let dotColor = (targetPal.isLight && !pal.isLight) ? targetPal.surfaceTop : targetPal.accent
+        let stationName = station.displayName(in: lang)
         let content = HStack(spacing: 6) {
             Circle().fill(dotColor.opacity(isSelected ? 1.0 : 0.72)).frame(width: isSelected ? 7 : 6, height: isSelected ? 7 : 6)
-            Text(station.localizedDisplayName)
+            Text(stationName)
                 .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? pal.ink : (isHovered ? pal.ink : pal.inkSecondary)).lineLimit(1)
             if isSelected && showFrequency {
@@ -102,6 +106,6 @@ private struct StationRailItem: View {
         }
         .buttonStyle(.plain).frame(minHeight: 40).onHover { isHovered = $0 }
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityLabel("\(station.localizedDisplayName) \(station.formattedFrequency) MHz")
+        .accessibilityLabel("\(stationName) \(station.formattedFrequency) MHz")
     }
 }
