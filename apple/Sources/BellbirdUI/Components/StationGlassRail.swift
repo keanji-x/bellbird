@@ -30,10 +30,18 @@ public struct StationGlassRail: View {
                             }
                         }
                         .scrollTargetLayout()
-                        .padding(2)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 2)
                     }
                 }
                 .scrollTargetBehavior(.viewAligned)
+                .mask {
+                    HStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: 14)
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 14)
+                    }
+                }
                 .onAppear { proxy.scrollTo(selectedStationId, anchor: .center) }
                 .onChange(of: selectedStationId) { _, newId in
                     withAnimation(.spring(duration: 0.3, bounce: 0.08)) { proxy.scrollTo(newId, anchor: .center) }
@@ -51,12 +59,16 @@ public struct StationGlassRail: View {
                     Text("全部").font(.system(size: 12.5, weight: .medium)).foregroundStyle(pal.ink)
                     BraunIcon(.chevronDown, size: 11, color: pal.iconMuted)
                 }
-                .padding(.horizontal, 10).frame(height: 36).braunGlassCapsule(interactive: true)
             }
             #if os(macOS)
             .menuStyle(.borderlessButton)
             #endif
-            .menuIndicator(.hidden).fixedSize().accessibilityLabel("全部电台")
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .frame(height: 36)
+            .braunGlassCapsule(interactive: true)
+            .accessibilityLabel("全部电台")
         }
         .frame(minHeight: 40)
     }
