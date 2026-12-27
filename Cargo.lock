@@ -607,6 +607,7 @@ dependencies = [
  "voice-ace",
  "voice-contract",
  "voice-hal",
+ "voice-nn",
  "voice-runtime",
 ]
 

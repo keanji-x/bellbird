@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod bundle;
+pub mod cpu_stages;
 pub mod factory;
 pub mod ffi;
 pub mod layout;
@@ -16,7 +17,13 @@ pub use bundle::{
     required_logical_subgraphs, resolve_subgraph_model_paths, resolve_vocoder_paths,
     validate_audit_json, validate_coreml_bundle, validate_coreml_bundle_with_chain_limit,
     validate_mlmodelc_dir, MlModelcStats, ValidatedCoreMlBundle, DEFAULT_MAX_CHAIN_SHARDS,
-    MAX_AUDIT_JSON_BYTES, MAX_MLMODELC_DEPTH, MAX_MLMODELC_ENTRIES,
+    HYBRID_PEAK_ANE_FUNCTIONS, HYBRID_STEADY_ANE_FUNCTIONS, MAX_AUDIT_JSON_BYTES,
+    MAX_MLMODELC_DEPTH, MAX_MLMODELC_ENTRIES,
+};
+pub use cpu_stages::{
+    is_cpu_hosted_subgraph, validate_cpu_stages_container, validate_cpu_stages_fingerprint,
+    CpuStagesStore, CPU_HOSTED_SUBGRAPHS, CPU_STAGES_FILENAME, MAX_EPHEMERAL_Q4_REPACK_BYTES,
+    MAX_Q4_K, MAX_RESIDENT_Q4_REPACK_BYTES, MAX_SAFE_ACT_ABS, MIN_SAFE_ACT_RANGE,
 };
 pub use factory::AppleAceModelFactory;
 pub use ffi::{

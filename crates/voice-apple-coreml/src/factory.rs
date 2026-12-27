@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use voice_ace::assets::{AceAssets, ACE_ARCH};
-use voice_ace::config::AceConfig;
 use voice_ace::pipeline::{AceLoadedModel, AceMusicPipeline};
 use voice_contract::TtsError;
 use voice_hal::{AccelAuthPolicy, NpuCapability};
@@ -116,7 +115,7 @@ impl ModelFactory for AppleAceModelFactory {
         let validated = validate_coreml_bundle(&bundle_dir)?;
         check_bundle_requirements(&validated.requirements, &authorized_npu)?;
 
-        let cfg = AceConfig::from_bundle_dir(&bundle_dir)?;
+        let cfg = validated.cfg;
         if cfg.short_dit.is_some() {
             return Err(TtsError::InvalidModel(
                 "short_dit is not supported by the CoreML ANE backend".into(),
@@ -135,7 +134,8 @@ impl ModelFactory for AppleAceModelFactory {
             ));
         }
 
-        let backend = CoreMlAccelBackend::from_ace_config(&cfg);
+        let backend =
+            CoreMlAccelBackend::from_ace_config_with_cpu_stages(&cfg, validated.cpu_stages);
         cfg.verify_against_backend(&backend)?;
         let backend_arc: Arc<dyn AccelBackend> = Arc::new(backend);
         let vocoder = Arc::new(CoreMlLatentDecoder::open_bundle(&bundle_dir)?);
