@@ -8,6 +8,7 @@ import '../../core/l10n/app_strings.dart';
 import '../../core/platform/models/model_benchmark.dart';
 import '../../core/capabilities/model_capabilities.dart';
 import 'model_catalog.dart';
+import 'model_identity.dart';
 import '../../core/platform/models/model_guide_info.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
@@ -31,6 +32,30 @@ typedef OpenBenchmarkCallback = Future<void> Function({
   Future<void> Function()? onModelChanged,
 });
 
+typedef RequestModelSwitchCallback = void Function({
+  required String fileName,
+  required ModelModality? targetModality,
+  required String? targetModelLabel,
+});
+
+/// Formats a [ModelFeedback] event into its localized snackbar copy.
+String formatModelFeedbackMessage(ModelFeedback feedback, AppStrings s) =>
+    switch (feedback.kind) {
+      ModelFeedbackKind.downloadSuccess => s.modelDownloadSuccessSnack,
+      ModelFeedbackKind.selectedRestart => s.modelSelectedRestartSnack,
+      ModelFeedbackKind.savedNeedsRestart => s.modelSavedNeedsRestartSnack,
+      ModelFeedbackKind.selectedActive => s.modelSelectedActiveSnack,
+      ModelFeedbackKind.selectFailed => s.modelSelectFailedSnack,
+      ModelFeedbackKind.deleted => s.modelDeletedSnack,
+      ModelFeedbackKind.deleteFailed => s.modelDeleteFailedSnack,
+      ModelFeedbackKind.importSuccess => s.modelImportSuccessSnack(feedback.count),
+      ModelFeedbackKind.errorMessage =>
+        s.modelErrorMessage(feedback.code, isImport: feedback.isImport),
+      ModelFeedbackKind.versionUnknown => s.modelVersionUnknownNotice,
+      ModelFeedbackKind.updateRequired => s.modelUpdateRequiredNotice,
+      ModelFeedbackKind.sourceUnpublished => s.modelSourceUnpublishedNotice,
+    };
+
 /// v4 cardless functionalist model selection page.
 ///
 /// Serves both:
@@ -52,6 +77,7 @@ class ModelSelectionPage extends StatefulWidget {
     this.onModelReady,
     this.onOpenSettings,
     this.onOpenBenchmark,
+    this.onRequestModelSwitch,
   });
 
   final VoicePlatformBridge bridge;
@@ -65,6 +91,7 @@ class ModelSelectionPage extends StatefulWidget {
   final Future<void> Function()? onModelReady;
   final VoidCallback? onOpenSettings;
   final OpenBenchmarkCallback? onOpenBenchmark;
+  final RequestModelSwitchCallback? onRequestModelSwitch;
 
   @override
   State<ModelSelectionPage> createState() => _ModelSelectionPageState();
@@ -144,23 +171,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
 
   void _handleFeedback(ModelFeedback feedback) {
     if (!mounted) return;
-    final s = AppStrings.of(context);
-    final message = switch (feedback.kind) {
-      ModelFeedbackKind.downloadSuccess => s.modelDownloadSuccessSnack,
-      ModelFeedbackKind.selectedRestart => s.modelSelectedRestartSnack,
-      ModelFeedbackKind.savedNeedsRestart => s.modelSavedNeedsRestartSnack,
-      ModelFeedbackKind.selectedActive => s.modelSelectedActiveSnack,
-      ModelFeedbackKind.selectFailed => s.modelSelectFailedSnack,
-      ModelFeedbackKind.deleted => s.modelDeletedSnack,
-      ModelFeedbackKind.deleteFailed => s.modelDeleteFailedSnack,
-      ModelFeedbackKind.importSuccess => s.modelImportSuccessSnack(feedback.count),
-      ModelFeedbackKind.errorMessage =>
-        s.modelErrorMessage(feedback.code, isImport: feedback.isImport),
-      ModelFeedbackKind.versionUnknown => s.modelVersionUnknownNotice,
-      ModelFeedbackKind.updateRequired => s.modelUpdateRequiredNotice,
-      ModelFeedbackKind.sourceUnpublished => s.modelSourceUnpublishedNotice,
-    };
-    _showSnack(message);
+    _showSnack(formatModelFeedbackMessage(feedback, AppStrings.of(context)));
     if (!widget.onboarding &&
         !_poppedOnActivation &&
         feedback.activatedModel &&
@@ -267,17 +278,58 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
     ]);
   }
 
-  Future<void> _selectInstalledModel(String fileName) async {
-    if (_controller.downloading || _controller.importing) return;
+  String? _switchTargetLabel(InstalledLocalModel item, AppStrings s) {
+    if (!item.isBbpack) return null;
+    final match = _controller.catalogEntryForInstalledItem(item);
+    if (match != null) return _entryName(match, s);
+    final packId = item.packId?.trim() ?? '';
+    return safePackIdPattern.hasMatch(packId) ? packId : null;
+  }
+
+  Future<void> _selectInstalledModel(
+    InstalledLocalModel item, {
+    required bool isActive,
+  }) async {
+    if (_controller.downloading ||
+        _controller.importing ||
+        _controller.switching ||
+        !item.compatible) {
+      return;
+    }
     HapticFeedback.selectionClick();
-    await _controller.selectInstalledModel(fileName);
+    if (isActive) {
+      if (!widget.onboarding &&
+          !_poppedOnActivation &&
+          Navigator.of(context).canPop()) {
+        _poppedOnActivation = true;
+        Navigator.of(context).pop();
+      }
+      return;
+    }
+    if (!widget.onboarding && widget.onRequestModelSwitch != null) {
+      final targetModality = _isMusicInstalledItem(item)
+          ? ModelModality.music
+          : (_controller.catalogEntryForInstalledItem(item) != null
+                ? ModelModality.tts
+                : null);
+      final targetModelLabel = _switchTargetLabel(item, AppStrings.of(context));
+      widget.onRequestModelSwitch!(
+        fileName: item.fileName,
+        targetModality: targetModality,
+        targetModelLabel: targetModelLabel,
+      );
+      return;
+    }
+    await _controller.selectInstalledModel(item.fileName);
   }
 
   Future<void> _confirmAndDeleteModel(
     InstalledLocalModel item, {
     required bool isActive,
   }) async {
-    if (_controller.downloading || _controller.importing) return;
+    if (_controller.downloading || _controller.importing || _controller.switching) {
+      return;
+    }
     final s = AppStrings.of(context);
     final displayName = _installedDisplayName(item, s);
     final confirmed = await showDialog<bool>(
@@ -313,7 +365,9 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
   }
 
   Future<void> _handlePrimaryAction() async {
-    if (_controller.downloading || _controller.importing) return;
+    if (_controller.downloading || _controller.importing || _controller.switching) {
+      return;
+    }
     HapticFeedback.selectionClick();
     await _controller.handlePrimaryAction();
   }
@@ -421,7 +475,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                             const SizedBox(height: 24),
                             ModelSourceSelector(
                               source: c.source,
-                              disabled: c.downloading || c.importing,
+                              disabled:
+                                  c.downloading || c.importing || c.switching,
                               pal: pal,
                               hairline: hairline,
                               onSelect: _selectSource,
@@ -607,8 +662,8 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
           incompatible: !item.compatible,
           isMusic: _isMusicInstalledItem(item),
           pal: pal,
-          onTap: item.compatible
-              ? () => _selectInstalledModel(item.fileName)
+          onTap: item.compatible && !c.switching
+              ? () => _selectInstalledModel(item, isActive: isActive)
               : null,
           benchmarkActionLabel:
               (item.compatible && widget.onOpenBenchmark != null)
@@ -623,7 +678,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
                   )
               : null,
           deleteTooltip: s.modelDeleteTooltip,
-          onDeleteTap: (c.downloading || c.importing)
+          onDeleteTap: (c.downloading || c.importing || c.switching)
               ? null
               : () => _confirmAndDeleteModel(item, isActive: isActive),
         ),
@@ -698,6 +753,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
         c.resolveTargetDownloadUrl(selectedTarget, c.source) == null;
     final disablePrimaryCta =
         c.importing ||
+        c.switching ||
         onlineBlockedByChip ||
         versionUnknown ||
         updateRequired ||
@@ -791,7 +847,7 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               secondaryLinkKey: c.source == ModelSource.local
                   ? const Key('model_import_folder_secondary_btn')
                   : null,
-              onSecondaryLink: c.source == ModelSource.local
+              onSecondaryLink: c.source == ModelSource.local && !c.switching
                   ? c.importFromFolder
                   : null,
             ),
@@ -802,10 +858,11 @@ class _ModelSelectionPageState extends State<ModelSelectionPage> {
               palette: pal,
               buttonKey: const Key('model_manage_import_file_btn'),
               label: s.modelImportFileBtn,
-              onPressed: c.importFromFile,
+              enabled: !c.switching,
+              onPressed: c.switching ? null : c.importFromFile,
               secondaryLinkLabel: '${s.modelImportFolderBtn} ›',
               secondaryLinkKey: const Key('model_manage_import_btn'),
-              onSecondaryLink: c.importFromFolder,
+              onSecondaryLink: c.switching ? null : c.importFromFolder,
             ),
           ],
           if (widget.onboarding && widget.onRecheck != null) ...[

@@ -142,6 +142,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
     _modelStore.updateEngineStatus(_ctrl.engineStatus);
     final isMusic =
+        !_ctrl.modelSwitching &&
         _ctrl.engineStatus.ready &&
         _ctrl.capabilities.modality == ModelModality.music;
     if (isMusic && !_musicCtrl.active) {
@@ -331,7 +332,12 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     }
   }
 
-  Future<void> _openSettings() => _enableReading(openSheet: true);
+  Future<void> _openSettings() {
+    if (!mounted || _ctrl.modelSwitching || _modelStore.switching) {
+      return Future<void>.value();
+    }
+    return _enableReading(openSheet: true);
+  }
 
   Future<void> _enableReading({bool openSheet = false}) async {
     if (!_ctrl.beginConfiguring()) return;
@@ -393,7 +399,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
     String? initialTargetLocalFileStamp,
     Future<void> Function()? onModelChanged,
   }) async {
-    if (!mounted) return;
+    if (!mounted || _ctrl.modelSwitching || _modelStore.switching) return;
     await Navigator.of(context).push<ModelBenchmarkRecord?>(
       MaterialPageRoute(
         builder: (_) => AppLanguageScope(
@@ -415,9 +421,10 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
   }
 
   Future<void> _openModelSelectionPage() async {
+    var switchTriggered = false;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => AppLanguageScope(
+        builder: (routeContext) => AppLanguageScope(
           controller: _effectiveLanguageController,
           child: ModelSelectionPage(
             bridge: _bridge,
@@ -427,16 +434,76 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
             engineStatus: _ctrl.engineStatus,
             onboarding: false,
             onOpenBenchmark: _openBenchmarkFromModels,
+            onRequestModelSwitch:
+                ({
+                  required String fileName,
+                  required ModelModality? targetModality,
+                  required String? targetModelLabel,
+                }) {
+                  if (switchTriggered ||
+                      !mounted ||
+                      _ctrl.modelSwitching ||
+                      _modelStore.switching ||
+                      _modelStore.hasActiveTransfer) {
+                    return;
+                  }
+                  switchTriggered = true;
+                  if (Navigator.of(routeContext).canPop()) {
+                    Navigator.of(routeContext).pop();
+                  }
+                  unawaited(
+                    _runModelSwitchFromHome(
+                      fileName: fileName,
+                      targetModality: targetModality,
+                      targetModelLabel: targetModelLabel,
+                    ),
+                  );
+                },
           ),
         ),
       ),
     );
-    if (mounted) {
+    if (mounted && !switchTriggered) {
       await _ctrl.recheckModelPack();
     }
   }
 
+  Future<void> _runModelSwitchFromHome({
+    required String fileName,
+    required ModelModality? targetModality,
+    required String? targetModelLabel,
+  }) async {
+    if (!mounted ||
+        _ctrl.modelSwitching ||
+        _modelStore.switching ||
+        _modelStore.hasActiveTransfer) {
+      return;
+    }
+    final token = _ctrl.beginModelSwitch(
+      targetModality: targetModality,
+      targetModelLabel: targetModelLabel,
+    );
+    final origin = Object();
+    void onFeedback(ModelFeedback feedback) {
+      if (!mounted || !identical(feedback.origin, origin)) return;
+      _showSnack(formatModelFeedbackMessage(feedback, AppStrings.of(context)));
+    }
+
+    _modelStore.addFeedbackListener(onFeedback);
+    try {
+      await _modelStore.selectInstalledModel(fileName, origin: origin);
+    } on Object {
+      if (mounted) {
+        _showSnack(AppStrings.of(context).modelSelectFailedSnack);
+      }
+    } finally {
+      _modelStore.removeFeedbackListener(onFeedback);
+      _ctrl.endModelSwitch(token);
+    }
+  }
+
   Future<ReadingSettingsAction?> _showSettingsSheet() async {
+    if (!mounted || _ctrl.modelSwitching || _modelStore.switching) return null;
     final action = await showReadingSettings(
       context: context,
       palette: _ctrl.currentVoice.palette,
@@ -509,6 +576,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
         paletteEpoch: 'boot_${_ctrl.paletteEpoch}',
         initProgress: _ctrl.initProgress,
         showLoadingHint: _ctrl.showLoadingHint,
+        showSwitchModelAction: !_ctrl.modelSwitching,
         onSwitchModel: _openModelSelectionPage,
         modelShortName: _ctrl.startupModelLabel,
       );
@@ -869,6 +937,7 @@ class _BraunVoiceHomeState extends State<BraunVoiceHome>
       isFavorited: header.isFavorited,
       savingFavorite: header.savingFavorite,
       onSettings: _openSettings,
+      settingsEnabled: !(_ctrl.modelSwitching || _modelStore.switching),
     );
   }
 }

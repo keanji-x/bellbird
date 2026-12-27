@@ -319,6 +319,7 @@ class ModelStoreController extends ChangeNotifier {
   Map<String, ModelBenchmarkRecord> _benchmarks = const {};
   ActiveModelTransfer? _activeTransfer;
   bool _ownsActiveFuture = false;
+  bool _switching = false;
   bool _started = false;
   bool _disposed = false;
 
@@ -348,6 +349,7 @@ class ModelStoreController extends ChangeNotifier {
       _activeTransfer != null && !_activeTransfer!.isLocalImport;
   bool get importing =>
       _activeTransfer != null && _activeTransfer!.isLocalImport;
+  bool get switching => _switching;
   bool get cancelling => _activeTransfer?.cancelling ?? false;
   bool get isChipSupported =>
       _guide.chipSupportState == ChipSupportState.supported;
@@ -469,6 +471,7 @@ class ModelStoreController extends ChangeNotifier {
     _lastSeenSeq = 0;
     _activeTransfer = null;
     _ownsActiveFuture = false;
+    _switching = false;
     _downloadSub?.cancel();
     _downloadSub = null;
     if (wasSubscribed && !_disposed) {
@@ -1063,7 +1066,7 @@ class ModelStoreController extends ChangeNotifier {
     int? expectedBytes,
     Object? origin,
   }) async {
-    if (_disposed || hasActiveTransfer || !isChipSupported) return;
+    if (_disposed || hasActiveTransfer || _switching || !isChipSupported) return;
     final activeBridge = _bridge;
     final requestId = _nextDownloadRequestId++;
     final bridgeGen = _bridgeGen;
@@ -1204,7 +1207,7 @@ class ModelStoreController extends ChangeNotifier {
     required bool singleFile,
     Object? origin,
   }) async {
-    if (_disposed || hasActiveTransfer) return;
+    if (_disposed || hasActiveTransfer || _switching) return;
     final activeBridge = _bridge;
     final bridgeGen = _bridgeGen;
     final sessionGen = ++_transferSessionGen;
@@ -1356,53 +1359,62 @@ class ModelStoreController extends ChangeNotifier {
     String fileName, {
     Object? origin,
   }) async {
-    if (_disposed || hasActiveTransfer) return null;
+    if (_disposed || hasActiveTransfer || _switching) return null;
     final bridgeGen = _bridgeGen;
     final gen = ++_selectGen;
-    final res = await _bridge.selectLocalModel(fileName: fileName);
-    if (_disposed || bridgeGen != _bridgeGen) return null;
-    // Always sync parent/local UI to the actual engine state (covers fallback,
-    // unload, and pop-in-flight).
-    await _notifyEngineStateChanged();
-    if (_disposed || bridgeGen != _bridgeGen) return null;
-    await _notifyActivation();
-    if (_disposed || bridgeGen != _bridgeGen) return null;
-    await refreshEngineStatus();
-    if (_disposed || bridgeGen != _bridgeGen || gen != _selectGen) return null;
-    if (!res.ok) {
-      if (res.code == 'CANCELLED') return null;
-      _emitFeedback(
-        res.code == 'APP_UPDATE_REQUIRED' ||
-                res.code == 'ARCH_INCOMPATIBLE' ||
-                res.code == 'UNTRUSTED_SIGNATURE'
-            ? ModelFeedback(
-                ModelFeedbackKind.errorMessage,
-                code: res.code,
-                origin: origin,
-              )
-            : ModelFeedback(ModelFeedbackKind.selectFailed, origin: origin),
-      );
-      return null;
+    _switching = true;
+    _notify();
+    try {
+      final res = await _bridge.selectLocalModel(fileName: fileName);
+      if (_disposed || bridgeGen != _bridgeGen) return null;
+      // Always sync parent/local UI to the actual engine state (covers fallback,
+      // unload, and pop-in-flight).
+      await _notifyEngineStateChanged();
+      if (_disposed || bridgeGen != _bridgeGen) return null;
+      await _notifyActivation();
+      if (_disposed || bridgeGen != _bridgeGen) return null;
+      await refreshEngineStatus();
+      if (_disposed || bridgeGen != _bridgeGen || gen != _selectGen) return null;
+      if (!res.ok) {
+        if (res.code == 'CANCELLED') return null;
+        _emitFeedback(
+          res.code == 'APP_UPDATE_REQUIRED' ||
+                  res.code == 'ARCH_INCOMPATIBLE' ||
+                  res.code == 'UNTRUSTED_SIGNATURE'
+              ? ModelFeedback(
+                  ModelFeedbackKind.errorMessage,
+                  code: res.code,
+                  origin: origin,
+                )
+              : ModelFeedback(ModelFeedbackKind.selectFailed, origin: origin),
+        );
+        return null;
+      }
+      final selected = res.selectedFileName ?? fileName;
+      if (res.requiresRestart) {
+        _emitFeedback(
+          ModelFeedback(ModelFeedbackKind.selectedRestart, origin: origin),
+        );
+      } else if (res.initialized) {
+        _emitFeedback(
+          ModelFeedback(
+            ModelFeedbackKind.selectedActive,
+            activatedModel: true,
+            origin: origin,
+          ),
+        );
+      } else {
+        _emitFeedback(
+          ModelFeedback(ModelFeedbackKind.savedNeedsRestart, origin: origin),
+        );
+      }
+      return selected;
+    } finally {
+      if (!_disposed && bridgeGen == _bridgeGen && gen == _selectGen) {
+        _switching = false;
+        _notify();
+      }
     }
-    final selected = res.selectedFileName ?? fileName;
-    if (res.requiresRestart) {
-      _emitFeedback(
-        ModelFeedback(ModelFeedbackKind.selectedRestart, origin: origin),
-      );
-    } else if (res.initialized) {
-      _emitFeedback(
-        ModelFeedback(
-          ModelFeedbackKind.selectedActive,
-          activatedModel: true,
-          origin: origin,
-        ),
-      );
-    } else {
-      _emitFeedback(
-        ModelFeedback(ModelFeedbackKind.savedNeedsRestart, origin: origin),
-      );
-    }
-    return selected;
   }
 
   /// Deletes an installed local model pack or `.qtts` file.
@@ -1411,7 +1423,7 @@ class ModelStoreController extends ChangeNotifier {
     InstalledLocalModel item, {
     bool refreshBenchmarksAfter = true,
   }) async {
-    if (_disposed || hasActiveTransfer) return false;
+    if (_disposed || hasActiveTransfer || _switching) return false;
     final bridgeGen = _bridgeGen;
     final res = await _bridge.deleteLocalModel(fileName: item.fileName);
     if (_disposed || bridgeGen != _bridgeGen) return false;

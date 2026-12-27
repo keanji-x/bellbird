@@ -24,6 +24,7 @@ class TerminalBootWorkspace extends TerminalWorkspace {
     required this.initProgress,
     required this.showLoadingHint,
     required this.onSwitchModel,
+    this.showSwitchModelAction = true,
     this.modelShortName,
   });
 
@@ -36,6 +37,7 @@ class TerminalBootWorkspace extends TerminalWorkspace {
   final EngineInitProgress? initProgress;
   final bool showLoadingHint;
   final VoidCallback onSwitchModel;
+  final bool showSwitchModelAction;
   final String? modelShortName;
 
   static double progressForStage(EngineInitStage? stage) => switch (stage) {
@@ -168,38 +170,56 @@ class TerminalBootWorkspace extends TerminalWorkspace {
                       ),
                     ],
                     SizedBox(height: compact ? 8 : 10),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 320),
-                      child: Text(
-                        '${s.engineCalibrationBadge} · ${(progress * 100).round()}%',
-                        key: const Key('boot_calibration_readout'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                          letterSpacing: 1.0,
-                          color: palette.inkSecondary.withValues(alpha: 0.88),
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                    SizedBox(height: compact ? 16 : 22),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 320),
-                      child: BraunLinearScale(
-                        key: const Key('boot_calibration_scale'),
-                        palette: palette,
-                        value: progress,
-                        divisions: 40,
-                        labels: [
-                          '01 ${s.engineStepVerify}',
-                          '02 ${s.engineStepLoad}',
-                          '03 ${s.engineStepReady}',
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(end: progress),
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 240),
+                      curve: Curves.easeOutCubic,
+                      builder: (context, animatedProgress, _) => Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 320),
+                            child: Text(
+                              '${s.engineCalibrationBadge} · ${(animatedProgress * 100).round()}%',
+                              key: const Key('boot_calibration_readout'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500,
+                                letterSpacing: 1.0,
+                                color: palette.inkSecondary.withValues(
+                                  alpha: 0.88,
+                                ),
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
+                          ),
+                          SizedBox(height: compact ? 16 : 22),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 320),
+                            child: BraunLinearScale(
+                              key: const Key('boot_calibration_scale'),
+                              palette: palette,
+                              value: animatedProgress,
+                              divisions: 40,
+                              labels: [
+                                '01 ${s.engineStepVerify}',
+                                '02 ${s.engineStepLoad}',
+                                '03 ${s.engineStepReady}',
+                              ],
+                              activeLabelIndex: activeAnchorIndexForProgress(
+                                animatedProgress,
+                              ),
+                              height: compact ? 36.0 : 40.0,
+                            ),
+                          ),
                         ],
-                        activeLabelIndex: activeAnchorIndexForProgress(progress),
-                        height: compact ? 36.0 : 40.0,
                       ),
                     ),
                     SizedBox(height: compact ? 16 : 22),
@@ -248,44 +268,48 @@ class TerminalBootWorkspace extends TerminalWorkspace {
       padding: EdgeInsets.fromLTRB(24, 0, 24, bottomPadding),
       child: SizedBox(
         height: 48,
-        child: Center(
-          child: _fade(
-            context,
-            TextButton(
-              key: const Key('boot_switch_model_btn'),
-              onPressed: onSwitchModel,
-              style: TextButton.styleFrom(
-                foregroundColor: palette.inkSecondary,
-                minimumSize: const Size(48, 48),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-              ),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      AppStrings.of(context).bootSwitchModelAction,
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: 0.25,
-                        color: palette.inkSecondary.withValues(alpha: 0.90),
-                        decoration: TextDecoration.none,
+        child: showSwitchModelAction
+            ? Center(
+                child: _fade(
+                  context,
+                  TextButton(
+                    key: const Key('boot_switch_model_btn'),
+                    onPressed: onSwitchModel,
+                    style: TextButton.styleFrom(
+                      foregroundColor: palette.inkSecondary,
+                      minimumSize: const Size(48, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            AppStrings.of(context).bootSwitchModelAction,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              letterSpacing: 0.25,
+                              color: palette.inkSecondary.withValues(
+                                alpha: 0.90,
+                              ),
+                              decoration: TextDecoration.none,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.chevron_right_rounded,
+                            size: 16,
+                            color: palette.inkSecondary.withValues(alpha: 0.72),
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 2),
-                    Icon(
-                      Icons.chevron_right_rounded,
-                      size: 16,
-                      color: palette.inkSecondary.withValues(alpha: 0.72),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-          ),
-        ),
+              )
+            : const SizedBox.shrink(),
       ),
     );
   }

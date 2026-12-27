@@ -78,6 +78,10 @@ class HomePlaybackController extends ChangeNotifier {
   (String, String?, ModelModality, String?)? _lastRecordedAppearance;
   bool _showLoadingHint = false;
   Timer? _loadingHintTimer;
+  bool _modelSwitching = false;
+  ModelModality? _switchTargetModality;
+  String? _switchTargetLabel;
+  int _switchEpoch = 0;
   VoiceItem? _pendingVoice;
   int _selectionRevision = 0;
   int _voiceActionEpoch = 0;
@@ -107,7 +111,8 @@ class HomePlaybackController extends ChangeNotifier {
   PreviewPhase get phase => playback.value.phase;
   double get amplitude => playback.value.amplitude;
   int get requestId => _requestId;
-  bool get loading => _loading;
+  bool get loading => _loading || _modelSwitching;
+  bool get modelSwitching => _modelSwitching;
   bool get showWaitHint => _showWaitHint;
   EngineInitProgress? get initProgress => _initProgress;
   bool get _hasStartupMismatch =>
@@ -115,20 +120,29 @@ class HomePlaybackController extends ChangeNotifier {
       (_initProgress?.modality != null &&
           _startupSnapshot?.lastModality != _initProgress!.modality);
 
-  ModelModality? get startupModality => _hasStartupMismatch
-      ? _initProgress?.modality
-      : (_initProgress?.modality ?? _startupSnapshot?.lastModality);
+  ModelModality? get startupModality {
+    if (_modelSwitching) {
+      return _initProgress?.modality ?? _switchTargetModality;
+    }
+    return _hasStartupMismatch
+        ? _initProgress?.modality
+        : (_initProgress?.modality ?? _startupSnapshot?.lastModality);
+  }
+
   String? get startupModelLabel {
     final live = _initProgress?.modelName.trim() ?? '';
     if (live.isNotEmpty) return live;
+    if (_modelSwitching) return _switchTargetLabel;
     return _hasStartupMismatch ? null : _startupSnapshot?.modelLabel;
   }
-  MorandiPalette get startupPalette =>
-      (_hasStartupMismatch
-          ? null
-          : MorandiPalette.byKey(_startupSnapshot?.paletteKey)) ??
-      MorandiPalette.defaultSurface;
-  bool get showLoadingHint => _showLoadingHint;
+
+  MorandiPalette get startupPalette => _modelSwitching
+      ? MorandiPalette.defaultSurface
+      : ((_hasStartupMismatch
+                ? null
+                : MorandiPalette.byKey(_startupSnapshot?.paletteKey)) ??
+            MorandiPalette.defaultSurface);
+  bool get showLoadingHint => _showLoadingHint || _modelSwitching;
   bool get configuring => _configuring;
   Future<void> get voiceLoad => _voiceLoad;
   EngineStatus get engineStatus => _engineStatus;
@@ -153,11 +167,11 @@ class HomePlaybackController extends ChangeNotifier {
   int get paletteEpoch => _paletteEpoch;
 
   bool get voicesUnavailable =>
-      !_loading &&
+      !loading &&
       _engineStatus.ready &&
       ModelModality.fromRaw(_engineStatus.modality) != ModelModality.music &&
       _voices.isEmpty;
-  bool get missingModel => !_loading && !_engineStatus.ready;
+  bool get missingModel => !loading && !_engineStatus.ready;
   String get modelDownloadUrl =>
       _modelGuideInfo?.downloadUrl ?? DeviceModelGuideInfo.defaultDownloadUrl;
 
@@ -378,13 +392,46 @@ class HomePlaybackController extends ChangeNotifier {
     _showLoadingHint = false;
   }
 
+  /// Enters immediate calibration mode for an explicit user-initiated model
+  /// switch, keeping internal [_loading] separate so native hydration still runs.
+  int beginModelSwitch({
+    ModelModality? targetModality,
+    String? targetModelLabel,
+  }) {
+    final epoch = ++_switchEpoch;
+    final trimmed = targetModelLabel?.trim() ?? '';
+    _modelSwitching = true;
+    _switchTargetModality = targetModality;
+    _switchTargetLabel = trimmed.isEmpty ? null : trimmed;
+    _initProgress = null;
+    _fromPalette = MorandiPalette.defaultSurface;
+    _paletteEpoch++;
+    ++_requestId;
+    _invalidatePendingVoiceSelection();
+    if (phase.active) {
+      unawaited(stopPreview());
+    } else {
+      _notify();
+    }
+    return epoch;
+  }
+
+  /// Exits model-switch calibration mode when [epoch] matches the active switch.
+  void endModelSwitch(int epoch) {
+    if (epoch != _switchEpoch || !_modelSwitching) return;
+    _modelSwitching = false;
+    _switchTargetModality = null;
+    _switchTargetLabel = null;
+    _notify();
+  }
+
   void _subscribeEngineInit() {
     _engineInitSub = bridge.engineInitEvents.listen(
       (progress) {
         if (_disposed || progress.stage == EngineInitStage.traceUpdated) return;
         _initProgress = progress;
-        if (_loading) {
-          if (_hasStartupMismatch) {
+        if (loading) {
+          if (!_modelSwitching && _hasStartupMismatch) {
             _fromPalette = MorandiPalette.defaultSurface;
             _paletteEpoch++;
           }
@@ -430,139 +477,164 @@ class HomePlaybackController extends ChangeNotifier {
     final revision = _refreshRevision;
     final langRevision = _languageRevision;
 
-    // Stage 1: restore language and last-known neutral appearance without
-    // waiting on native EngineBridge initialization. During a hot-reload,
-    // skip applying the prior model's cached snapshot hints so a cross-modality
-    // switch never flashes the old modality's title or palette.
-    final startup = await bridge.getStartupSnapshot();
-    if (_disposed) return;
-    if (langRevision == _languageRevision) {
-      _languageController?.setPreference(
-        AppLanguage.fromStorageKey(startup.appLanguage),
-      );
-    }
-    if (!isHotReload) {
-      _startupSnapshot = startup;
-      if (_loading) {
-        _fromPalette = startupPalette;
-        _paletteEpoch++;
-        _notify();
-      }
-    }
-
-    // Stage 2 (authoritative): wait once on engine init, then load the catalog
-    // strictly according to reported engine capabilities.
-    final status = await bridge.getEngineStatus();
-    if (_disposed) return;
-
-    if (!status.ready) {
-      // In CRASH_LOOP recovery mode, present the recovery banner immediately without waiting
-      // on multi-GB `.bbpack` SHA-256 verification inside `getDeviceModelGuideInfo()`.
-      final modelGuide = status.isCrashLoopDeferred
-          ? (_modelGuideInfo ?? DeviceModelGuideInfo.fallback())
-          : await bridge.getDeviceModelGuideInfo();
+    var loadVoicesFailed = false;
+    try {
+      // Stage 1: restore language and last-known neutral appearance without
+      // waiting on native EngineBridge initialization. During a hot-reload,
+      // skip applying the prior model's cached snapshot hints so a cross-modality
+      // switch never flashes the old modality's title or palette.
+      final startup = await bridge.getStartupSnapshot();
       if (_disposed) return;
+      if (langRevision == _languageRevision) {
+        _languageController?.setPreference(
+          AppLanguage.fromStorageKey(startup.appLanguage),
+        );
+      }
+      if (!isHotReload) {
+        _startupSnapshot = startup;
+        if (_loading) {
+          _fromPalette = startupPalette;
+          _paletteEpoch++;
+          _notify();
+        }
+      }
+
+      // Stage 2 (authoritative): wait once on engine init, then load the catalog
+      // strictly according to reported engine capabilities.
+      final status = await bridge.getEngineStatus();
+      if (_disposed) return;
+
+      if (!status.ready) {
+        // In CRASH_LOOP recovery mode, present the recovery banner immediately without waiting
+        // on multi-GB `.bbpack` SHA-256 verification inside `getDeviceModelGuideInfo()`.
+        final modelGuide = status.isCrashLoopDeferred
+            ? (_modelGuideInfo ?? DeviceModelGuideInfo.fallback())
+            : await bridge.getDeviceModelGuideInfo();
+        if (_disposed) return;
+        final languageCode = _languageCode();
+        final needsCanvasReset =
+            _engineStatus.ready ||
+            _fromPalette != MorandiPalette.defaultSurface ||
+            playback.value.voice != VoiceItem.placeholder ||
+            _voices.isNotEmpty ||
+            _catalog != null;
+        if (revision == _refreshRevision) {
+          _engineStatus = status;
+          _modelGuideInfo = modelGuide;
+          reading.refresh(startup.readingSetup, modelReady: false);
+        }
+        _catalog = null;
+        _voices = const [];
+        _lastRecordedAppearance = null;
+        _invalidatePendingVoiceSelection();
+        _stopLoadingHintTimer();
+        _loading = false;
+        _fromPalette = MorandiPalette.defaultSurface;
+        if (needsCanvasReset) {
+          _paletteEpoch++;
+        }
+        if (playback.value.voice != VoiceItem.placeholder ||
+            playback.value.phase != PreviewPhase.ready ||
+            playback.value.amplitude != 0.0) {
+          playback.value = (
+            voice: VoiceItem.placeholder,
+            phase: PreviewPhase.ready,
+            amplitude: 0.0,
+          );
+        }
+        if (!passage.isCustom) {
+          _timeline = PassageTimeline(
+            _defaultPassageFor(VoiceItem.placeholder, languageCode),
+          );
+        }
+        _recomputeEstimatedSeconds();
+        _notify();
+        return;
+      }
+
+      loadVoicesFailed = true;
+      final (catalog, voices, activeId) = await _loadVoices(status);
+      loadVoicesFailed = false;
+      if (_disposed) return;
+      final matchedIdx = voices.indexWhere((v) => v.voiceId == activeId);
+      final activeVoice = voices.isEmpty
+          ? VoiceItem.placeholder
+          : voices[matchedIdx >= 0 ? matchedIdx : 0];
       final languageCode = _languageCode();
-      final needsCanvasReset = _engineStatus.ready ||
-          _fromPalette != MorandiPalette.defaultSurface ||
-          playback.value.voice != VoiceItem.placeholder ||
-          _voices.isNotEmpty ||
-          _catalog != null;
+      _saveUiAppearance(activeVoice, status: status);
+
+      final prevEngineStatus = _engineStatus;
       if (revision == _refreshRevision) {
         _engineStatus = status;
-        _modelGuideInfo = modelGuide;
-        reading.refresh(startup.readingSetup, modelReady: false);
+        _modelGuideInfo = null;
+        reading.refresh(startup.readingSetup, modelReady: true);
       }
-      _catalog = null;
-      _voices = const [];
-      _lastRecordedAppearance = null;
-      _invalidatePendingVoiceSelection();
+      if (status.engineGeneration != prevEngineStatus.engineGeneration ||
+          !listEquals(
+            status.supportedLanguages,
+            prevEngineStatus.supportedLanguages,
+          )) {
+        _invalidatePendingVoiceSelection();
+      }
+      _catalog = catalog;
+      _voices = voices;
       _stopLoadingHintTimer();
       _loading = false;
-      _fromPalette = MorandiPalette.defaultSurface;
-      if (needsCanvasReset) {
-        _paletteEpoch++;
-      }
-      if (playback.value.voice != VoiceItem.placeholder ||
-          playback.value.phase != PreviewPhase.ready ||
-          playback.value.amplitude != 0.0) {
-        playback.value = (
-          voice: VoiceItem.placeholder,
-          phase: PreviewPhase.ready,
-          amplitude: 0.0,
-        );
+      _fromPalette = activeVoice.palette;
+      playback.value = (
+        voice: activeVoice,
+        phase: phase == PreviewPhase.queued
+            ? PreviewPhase.queued
+            : PreviewPhase.ready,
+        amplitude: 0.0,
+      );
+      final nextSupported =
+          ModelModality.fromRaw(status.modality) == ModelModality.music
+          ? const <String>[]
+          : status.supportedLanguages;
+      if (nextSupported.isNotEmpty && _preferredReadingLanguage != null) {
+        final pref =
+            LanguageRegistryGen.canonicalCode(_preferredReadingLanguage) ??
+            LanguageRegistryGen.primarySubtag(_preferredReadingLanguage);
+        if (pref == null || !nextSupported.contains(pref)) {
+          _preferredReadingLanguage = null;
+        }
       }
       if (!passage.isCustom) {
-        _timeline = PassageTimeline(
-          _defaultPassageFor(VoiceItem.placeholder, languageCode),
+        final nextPassage = _defaultPassageFor(
+          activeVoice,
+          languageCode,
+          supportedLanguages: nextSupported,
         );
+        if (nextPassage.id != passage.id) {
+          _progress = 0.0;
+          _retryProgress = 0.0;
+          _scrubProgress = null;
+        }
+        _timeline = PassageTimeline(nextPassage);
       }
       _recomputeEstimatedSeconds();
       _notify();
-      return;
-    }
-
-    final (catalog, voices, activeId) = await _loadVoices(status);
-    if (_disposed) return;
-    final matchedIdx = voices.indexWhere((v) => v.voiceId == activeId);
-    final activeVoice = voices.isEmpty
-        ? VoiceItem.placeholder
-        : voices[matchedIdx >= 0 ? matchedIdx : 0];
-    final languageCode = _languageCode();
-    _saveUiAppearance(activeVoice, status: status);
-
-    final prevEngineStatus = _engineStatus;
-    if (revision == _refreshRevision) {
-      _engineStatus = status;
-      _modelGuideInfo = null;
-      reading.refresh(startup.readingSetup, modelReady: true);
-    }
-    if (status.engineGeneration != prevEngineStatus.engineGeneration ||
-        !listEquals(
-          status.supportedLanguages,
-          prevEngineStatus.supportedLanguages,
-        )) {
-      _invalidatePendingVoiceSelection();
-    }
-    _catalog = catalog;
-    _voices = voices;
-    _stopLoadingHintTimer();
-    _loading = false;
-    _fromPalette = activeVoice.palette;
-    playback.value = (
-      voice: activeVoice,
-      phase: phase == PreviewPhase.queued
-          ? PreviewPhase.queued
-          : PreviewPhase.ready,
-      amplitude: 0.0,
-    );
-    final nextSupported =
-        ModelModality.fromRaw(status.modality) == ModelModality.music
-        ? const <String>[]
-        : status.supportedLanguages;
-    if (nextSupported.isNotEmpty && _preferredReadingLanguage != null) {
-      final pref =
-          LanguageRegistryGen.canonicalCode(_preferredReadingLanguage) ??
-          LanguageRegistryGen.primarySubtag(_preferredReadingLanguage);
-      if (pref == null || !nextSupported.contains(pref)) {
-        _preferredReadingLanguage = null;
+    } on Object {
+      if (!_disposed && loadVoicesFailed) {
+        _catalog = null;
+        _voices = const [];
+        _invalidatePendingVoiceSelection();
+      }
+    } finally {
+      if (!_disposed && _loading) {
+        _stopLoadingHintTimer();
+        _loading = false;
+        if (playback.value.phase == PreviewPhase.loading) {
+          playback.value = (
+            voice: playback.value.voice,
+            phase: PreviewPhase.ready,
+            amplitude: 0.0,
+          );
+        }
+        _notify();
       }
     }
-    if (!passage.isCustom) {
-      final nextPassage = _defaultPassageFor(
-        activeVoice,
-        languageCode,
-        supportedLanguages: nextSupported,
-      );
-      if (nextPassage.id != passage.id) {
-        _progress = 0.0;
-        _retryProgress = 0.0;
-        _scrubProgress = null;
-      }
-      _timeline = PassageTimeline(nextPassage);
-    }
-    _recomputeEstimatedSeconds();
-    _notify();
   }
 
   Future<(RoleCatalog?, List<VoiceItem>, String)> _loadVoices(
@@ -599,11 +671,15 @@ class HomePlaybackController extends ChangeNotifier {
     ++_refreshRevision;
     _invalidatePendingVoiceSelection();
     _loading = true;
-    _initProgress = null;
+    if (!_modelSwitching) {
+      _initProgress = null;
+    }
     _startupSnapshot = null;
     _lastRecordedAppearance = null;
     _fromPalette = MorandiPalette.defaultSurface;
     _paletteEpoch++;
+    _catalog = null;
+    _voices = const [];
     playback.value = (
       voice: VoiceItem.placeholder,
       phase: PreviewPhase.loading,
@@ -685,7 +761,12 @@ class HomePlaybackController extends ChangeNotifier {
         }
       });
     }
-    if (voicesUnavailable || modelChanged) await reloadVoices();
+    final needsTtsVoiceHydrate =
+        !_loading &&
+        status.ready &&
+        ModelModality.fromRaw(status.modality) != ModelModality.music &&
+        _voices.isEmpty;
+    if (needsTtsVoiceHydrate || modelChanged) await reloadVoices();
   }
 
   /// Apply an authoritative [EngineStatus] returned from native without triggering another open.
