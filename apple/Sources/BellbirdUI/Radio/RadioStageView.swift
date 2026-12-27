@@ -192,3 +192,138 @@ public struct RadioStageView: View {
         .accessibilityLabel(label)
     }
 }
+
+/// Compact desktop mini-radio bar displayed when chassis height is below 360pt.
+public struct MiniRadioBarView: View {
+    public let viewModel: RadioViewModel
+    @Environment(\.braunPalette) private var pal
+
+    public init(viewModel: RadioViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public var body: some View {
+        let isBooting = viewModel.isBootstrappingModel
+        let isGenerating = viewModel.playbackState == .generating
+        let progress = viewModel.durationMs > 0
+            ? min(1, max(0, Double(viewModel.elapsedMs) / Double(viewModel.durationMs)))
+            : 0
+        let triad: ([TriadLedState], String, Color?) = {
+            if isBooting {
+                return (triadStatesForProgress(viewModel.bootProgress), viewModel.bootStageCaption.isEmpty ? "正在准备" : viewModel.bootStageCaption, nil)
+            }
+            switch viewModel.playbackState {
+            case .generating:
+                let pct = viewModel.hasKnownGenerationProgress ? " · \(Int((viewModel.generationProgressFraction * 100).rounded()))%" : ""
+                return (triadStatesForProgress(viewModel.generationProgressFraction, allReady: viewModel.progress.stage == .done), "\(viewModel.generationStageLabel)\(pct)", nil)
+            case .playing:
+                return ([.done, .done, .done], "播放中", nil)
+            case .paused:
+                return ([.done, .done, .idle], "已暂停", nil)
+            case .error:
+                return ([.active, .idle, .idle], "信号中断", pal.danger)
+            case .idle:
+                return ([.idle, .idle, .idle], "已就绪", nil)
+            }
+        }()
+
+        let statusDotColor: Color = {
+            if isBooting || isGenerating { return pal.accent }
+            switch viewModel.playbackState {
+            case .playing: return pal.accent
+            case .paused: return pal.iconMuted
+            case .error: return pal.danger
+            case .idle: return pal.ink.opacity(0.24)
+            }
+        }()
+
+        let playSymbol: BraunSymbol = viewModel.playbackState == .playing ? .pause : ((isGenerating || isBooting) ? .stop : .play)
+        let playLabel = viewModel.playbackState == .playing ? "暂停" : ((isGenerating || isBooting) ? "停止" : "播放")
+
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 6, height: 6)
+                Text(viewModel.currentStation.localizedDisplayName)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(pal.ink)
+                    .lineLimit(1)
+                if !isGenerating && !isBooting {
+                    Text(triad.1)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(triad.2 ?? pal.iconMuted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 6)
+                Button { viewModel.requestToggleFavoriteCurrent() } label: {
+                    BraunIcon(viewModel.currentTrackIsFavorite ? .heartFilled : .heart, size: 17, color: viewModel.currentTrackIsFavorite ? pal.accent : pal.iconMuted)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(viewModel.currentTrackIsFavorite ? "取消收藏" : "收藏当前曲目")
+            }
+
+            if isBooting || isGenerating {
+                BraunSignalTriad(states: triad.0, label: triad.1, emphasizeLabel: false, colorOverride: triad.2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 20)
+            } else {
+                HStack(spacing: 8) {
+                    Text(DotMatrixWaveView.formatTime(viewModel.elapsedMs))
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(pal.iconMuted)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(pal.ink.opacity(pal.isLight ? 0.14 : 0.16))
+                            Capsule()
+                                .fill(pal.accent)
+                                .frame(width: max(0, geo.size.width * progress))
+                        }
+                    }
+                    .frame(height: 3)
+                    Text(DotMatrixWaveView.formatTime(viewModel.durationMs))
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(pal.iconMuted)
+                }
+                .frame(height: 20)
+                .opacity(viewModel.durationMs > 0 ? 1 : 0.45)
+            }
+
+            HStack(spacing: 28) {
+                Button { viewModel.previousTrack() } label: {
+                    BraunIcon(.skipPrevious, size: 19, color: pal.ink.opacity(0.84))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("上一首")
+
+                Button {
+                    if isBooting { viewModel.cancelBootstrap() } else { viewModel.togglePlayPause() }
+                } label: {
+                    BraunIcon(playSymbol, size: 24, color: pal.ink)
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(playLabel)
+
+                Button { viewModel.nextTrack() } label: {
+                    BraunIcon(.skipNext, size: 19, color: pal.ink.opacity(0.84))
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("下一首")
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+}
