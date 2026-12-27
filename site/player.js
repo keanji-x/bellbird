@@ -1028,7 +1028,7 @@ if (en) {
   $("#download .primary").textContent = "Installation guide ↗";
   $("#download .primary").href = "download.html?lang=en";
   const secondaryLink = $("#download .secondary-link");
-  if (secondaryLink) secondaryLink.textContent = "Browse all GitHub Releases ↗";
+  if (secondaryLink) secondaryLink.textContent = "Latest GitHub release ↗";
   $("#picker strong").textContent = "Choose a voice";
   document
     .querySelectorAll(".close")
@@ -1248,14 +1248,11 @@ for (const [id, chip] of Object.entries(RELEASES.chips).sort(
   row.insertCell().append(link);
 }
 
-document.querySelectorAll(".setup").forEach(
-  (b) =>
-    (b.onclick = () => {
-      audio.pause();
-      picker.close();
-      $("#download").showModal();
-    }),
-);
+$("#after").onclick = () => {
+  audio.pause();
+  picker.close();
+  $("#download").showModal();
+};
 
 const initialTrackParam = Number(params.get("track"));
 const initialTrack =
@@ -1284,7 +1281,7 @@ function transition(isHome) {
   window.scrollTo(0, 0);
   $(isHome ? "#listen" : ".toggle").focus({ preventScroll: true });
 }
-$("#back").onclick = () => history.back();
+$("#back").onclick = () => location.assign("./index.html?lang=" + lang);
 window.addEventListener("popstate", () => {
   if (location.hash === "#listen") {
     const idx = Number.isInteger(history.state?.album) ? history.state.album : initialTrack;

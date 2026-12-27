@@ -5,14 +5,14 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="下载 1 个 Bellbird 高通通用主程序 APK，查看支持芯片并在应用内选源直下 .bbpack 模型。"
+      content="下载 1 个 Bellbird Android ARM64 主程序 APK，查看支持芯片并在应用内选源直下 .bbpack 模型。"
     />
     <meta property="og:site_name" content="Bellbird" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Bellbird · 安装指南" />
     <meta
       property="og:description"
-      content="三步完成 Bellbird 离线 AI 听书安装：1 个高通通用主程序 APK，打开应用自动识别芯片并直下 .bbpack 模型。"
+      content="三步完成 Bellbird 离线 AI 音频引擎安装：1 个 Android ARM64 主程序 APK，打开应用自动识别芯片并直下 .bbpack 模型。"
     />
     <meta
       property="og:url"
@@ -106,7 +106,7 @@
 
         <div class="row">
           <div class="row-text">
-            <b id="coreLabel">Bellbird 高通通用主程序（1 个 APK）</b>
+            <b id="coreLabel">Bellbird Android ARM64 主程序（1 个 APK）</b>
             <small id="coreMeta"></small>
           </div>
           <a class="btn btn--disabled" id="core" aria-disabled="true"></a>
@@ -126,7 +126,7 @@
 
         <div class="chip-block">
           <p class="boundary-note" id="boundary-note">
-            支持具备原生 W4A16 的高通骁龙旗舰芯片（骁龙 8 Elite Gen 6 / 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。天玑等非高通芯片规划后续走 Vulkan GPU。
+            支持具备原生 W4A16 的高通骁龙旗舰芯片（骁龙 8 Elite Gen 6 / 8 Elite Gen 5 / 8 Elite / 8 Gen 3 / 8 Gen 2）；不支持 v69（8+/8 Gen 1 及更早）与纯 CPU 通用包。天玑与 Google Tensor 可通过 LiteRT 实验性运行 Ming 3.0。
           </p>
           <p class="inline-help">
             <span id="help-prefix">不确定本机芯片？</span>
@@ -183,12 +183,12 @@
         <div class="step-head">
           <h2>
             <span class="number">03</span
-            ><span id="step3-title">开始听书</span>
+            ><span id="step3-title">开始使用</span>
           </h2>
         </div>
         <p class="steps">
           <strong>在 Bellbird 里</strong
-          >，完成模型下载后将 Bellbird 设为手机首选文字转语音引擎。
+          >，下载匹配的模型。支持音乐生成的设备可打开 Infinity FM。听书时将 Bellbird 设为手机首选文字转语音引擎。
         </p>
         <p class="steps">
           <strong>在阅读器里</strong>，打开一本书，选择「系统朗读」或「系统
@@ -248,8 +248,8 @@
     </main>
 
     <script src="releases.js?v=6"></script>
-    <script src="download.js?v=16"></script>
-    <script src="waitlist.js?v=3"></script>
+    <script src="download.js?v=17"></script>
+    <script type="module" src="waitlist.js?v=4"></script>
     <script src="landscape.js?v=3"></script>
   </body>
 </html>
