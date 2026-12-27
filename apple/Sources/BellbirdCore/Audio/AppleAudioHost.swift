@@ -371,7 +371,7 @@ public final class AppleAudioHost: @unchecked Sendable {
     @discardableResult
     private func scheduleSlicesOnOutputQueue(_ slices: [OutputSlice], pauseBeforeFirst: Bool = false) -> Bool {
         guard !slices.isEmpty else { return true }; let ctrlQ = controlQueue
-        let failure: (Error, UInt64, UInt64, String)? = onOutputQueue {
+        let failure: (Error, UInt64, UInt64, String)? = onOutputQueue { () -> (Error, UInt64, UInt64, String)? in
             var didPause = false
             for slice in slices where !slice.data.isEmpty {
                 guard withStateLock({ (hostGeneration == slice.hostGen && playbackEpoch == slice.epoch) || (slice.allowPrecommitted && precommittedNext?.gen == slice.hostGen && precommittedNext?.epoch == slice.epoch) }) else { return nil }
