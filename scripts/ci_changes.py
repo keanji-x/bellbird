@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-LANES = ("full", "rust_cpp", "python_heavy", "flutter", "android")
+LANES = ("full", "rust_cpp", "python_heavy", "flutter", "android", "apple")
 
 _FULL_EXACT = {
     ".github/workflows/ci.yml",
@@ -33,6 +33,7 @@ _DOC_META_EXACT = {
     "README.md",
     "README.zh-CN.md",
     "SECURITY.md",
+    "TRADEMARKS.md",
 }
 
 _DOC_META_PREFIXES = (
@@ -130,6 +131,11 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
 
         if p.startswith(("crates/voice-service/include/", "crates/voice-contract/")):
             result["android"] = True
+            result["apple"] = True
+            matched = True
+
+        if p.startswith(("apple/", "crates/voice-ios/", "crates/voice-apple-coreml/")) or p == "scripts/build-ios-xcframework.sh":
+            result["apple"] = True
             matched = True
 
         if p.startswith(("tools/", "scripts/", "build/")):
@@ -149,7 +155,12 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
         elif p.startswith("app/android/"):
             result["android"] = True
             matched = True
-        elif p.startswith(
+        elif p in (
+            "app/.metadata",
+            "app/.gitignore",
+            "app/LICENSE",
+            "app/NOTICE",
+        ) or p.startswith(
             (
                 "app/lib/",
                 "app/test/",

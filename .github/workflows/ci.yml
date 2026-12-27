@@ -23,6 +23,7 @@ jobs:
       python_heavy: ${{ steps.filter.outputs.python_heavy }}
       flutter: ${{ steps.filter.outputs.flutter }}
       android: ${{ steps.filter.outputs.android }}
+      apple: ${{ steps.filter.outputs.apple }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -55,7 +56,8 @@ jobs:
             "${{ needs.changes.outputs.rust_cpp }}" \
             "${{ needs.changes.outputs.python_heavy }}" \
             "${{ needs.changes.outputs.flutter }}" \
-            "${{ needs.changes.outputs.android }}"; do
+            "${{ needs.changes.outputs.android }}" \
+            "${{ needs.changes.outputs.apple }}"; do
             if [ "$val" != "true" ] && [ "$val" != "false" ]; then
               echo "::error::Invalid or missing lane output value: '${val}'"
               exit 1
@@ -296,3 +298,51 @@ jobs:
           flutter.sdk=${FLUTTER_ROOT}
           EOF
           cd app/android && gradle :app:testDebugUnitTest --no-daemon
+
+  apple-tests:
+    name: Apple Swift Package & macOS Bridge
+    needs: changes
+    if: needs.changes.outputs.apple == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Enforce A4 and A5 static rules
+        run: |
+          check_zero_matches() {
+            local label="$1"
+            shift
+            local rc=0
+            grep "$@" && rc=0 || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::${label}: forbidden match found"
+              exit 1
+            elif [ "$rc" -ne 1 ]; then
+              echo "::error::${label}: grep failed with exit code ${rc}"
+              exit "$rc"
+            fi
+          }
+          check_zero_matches "A4 (no SwiftUI/AppKit/UIKit in BellbirdCore)" \
+            -rnE '^[[:space:]]*(@[[:alpha:]_]+[[:space:]]+)?((public|internal|package|private|fileprivate)[[:space:]]+)?import[[:space:]]+(SwiftUI|AppKit|UIKit)\b' \
+            apple/Sources/BellbirdCore/
+          check_zero_matches "A5 (zero external Swift packages in Package.swift)" \
+            -nE '\.package\(' \
+            apple/Package.swift
+
+      - name: Pure Swift tests (without XCFramework)
+        run: swift test --package-path apple
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v2-apple-macos"
+
+      - name: Build macOS BellbirdEngine.xcframework
+        run: ./scripts/build-ios-xcframework.sh --macos-only --profile debug --out-dir apple/Frameworks
+
+      - name: Swift tests with native BellbirdEngine.xcframework
+        run: rm -rf apple/.build && swift test --package-path apple --manifest-cache none -Xswiftc -DBELLBIRD_REQUIRE_NATIVE_BRIDGE
