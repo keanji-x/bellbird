@@ -14,6 +14,7 @@ use voice_runtime::accel::{AccelBackendHealth, AccelOffloadConfig, PerfHint};
 use voice_runtime::diagnostics;
 use voice_runtime::observation::{self, enter, Phase};
 use voice_runtime::package::QttsContainer;
+use voice_runtime::stream::SignalEpoch;
 use voice_runtime::VocoderPrecision;
 
 const BUILTIN_ANCHOR_WAIT_POLL_MS: u64 = 10;
@@ -278,12 +279,14 @@ pub(super) fn recover_prepared_resident(
     result
 }
 
-/// Acquire a synthesis worker permit with bounded cancellable polling so tapping Save right
-/// after stopping Preview on Full-NPU (`max_concurrent == 1`) waits cleanly for the preview to stop.
+/// Acquire a synthesis worker permit using a bounded `Condvar` wait on `signal` so tapping Save
+/// right after stopping Preview on Full-NPU (`max_concurrent == 1`) wakes immediately when the
+/// active permit drops while still reacting promptly to external cancellation.
 pub(super) fn acquire_style_anchor_permit<P, A>(
     cancel: &CancelToken,
     deadline: Instant,
-    poll_interval: std::time::Duration,
+    max_wait_step: std::time::Duration,
+    signal: &SignalEpoch,
     mut try_acquire: A,
 ) -> Result<P, TtsError>
 where
@@ -293,13 +296,16 @@ where
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
+        let seen = signal.epoch();
         match try_acquire() {
             Ok(permit) => return Ok(permit),
             Err(err) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     return Err(err);
                 }
-                std::thread::sleep(poll_interval);
+                let rem = deadline.saturating_duration_since(now).min(max_wait_step);
+                let _ = signal.wait_timeout_since(seen, rem);
             }
         }
     }

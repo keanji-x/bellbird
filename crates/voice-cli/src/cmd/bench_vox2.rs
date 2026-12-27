@@ -9,7 +9,7 @@ use voice_models::text_frontend::split_sentences;
 use voice_runtime::accel::{AccelOffloadConfig, AccelPolicy, PerfHint};
 use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::VocoderPrecision;
-use voice_voxcpm::accel::resolve_voxcpm_htp_bundle;
+use voice_voxcpm::accel::resolve_voxcpm_accel_bundle;
 use voice_voxcpm::{VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache};
 
 use crate::sys_metrics::read_peak_rss_mb;
@@ -170,7 +170,7 @@ pub(crate) fn run_bench_vox2_batch(args: &[String]) {
     let container =
         QttsContainer::open(&ModelSource::FilePath(qtts_path.clone())).expect("open .qtts");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
-    if container.arch() != ModelArch::VoxCpm15 {
+    if container.arch() != ModelArch::VoxCpm2 {
         eprintln!(
             "bench-vox2-batch requires a VoxCPM .qtts model, got {:?}",
             container.arch()
@@ -186,12 +186,13 @@ pub(crate) fn run_bench_vox2_batch(args: &[String]) {
 
     let t_bind = Instant::now();
     let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-    let htp_bundle = resolve_voxcpm_htp_bundle(
+    let htp_bundle = resolve_voxcpm_accel_bundle(
         &profile,
         &repack_dir,
         container.model_fingerprint,
         dims_preview.dit_mean_mode,
         &accel_cfg,
+        None,
     );
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");
     let vox = VoxCpm15Engine::load_with_bundle_and_precision(

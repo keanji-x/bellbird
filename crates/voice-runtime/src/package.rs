@@ -210,21 +210,21 @@ impl From<QttsVoiceMeta> for VoiceInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelArch {
-    VoxCpm15,
+    VoxCpm2,
     Unknown(String),
 }
 
 impl ModelArch {
     pub fn from_arch_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "voxcpm" | "voxcpm2" | "voxcpm2.0" | "voxcpm-2" => Self::VoxCpm15,
+            "voxcpm" | "voxcpm2" | "voxcpm2.0" | "voxcpm-2" => Self::VoxCpm2,
             other => Self::Unknown(other.to_owned()),
         }
     }
 
     pub fn as_str(&self) -> &str {
         match self {
-            Self::VoxCpm15 => "voxcpm2",
+            Self::VoxCpm2 => "voxcpm2",
             Self::Unknown(s) => s.as_str(),
         }
     }
@@ -1418,12 +1418,12 @@ mod tests {
             "model_config": { "architecture": "voxcpm2", "patch_size": 4 }
         }"#;
         let meta: QttsMetadata = serde_json::from_str(vox_json).expect("parse voxcpm2 meta");
-        assert_eq!(meta.arch(), ModelArch::VoxCpm15);
+        assert_eq!(meta.arch(), ModelArch::VoxCpm2);
         assert_eq!(meta.sample_rate, 48000);
         assert_eq!(meta.model_config["patch_size"], 4);
 
         for alias in ["voxcpm2", "voxcpm2.0", "voxcpm-2", "voxcpm"] {
-            assert_eq!(ModelArch::from_arch_str(alias), ModelArch::VoxCpm15, "alias={alias}");
+            assert_eq!(ModelArch::from_arch_str(alias), ModelArch::VoxCpm2, "alias={alias}");
         }
         for retired in ["voxcpm15", "voxcpm1.5", "voxcpm-1.5", "VOXCPM15"] {
             assert_eq!(

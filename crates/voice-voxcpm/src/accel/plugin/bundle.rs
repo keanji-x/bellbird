@@ -561,22 +561,3 @@ pub(crate) fn resolve_voxcpm_accel_bundle_with_publish(
         health,
     }
 }
-
-/// Backward-compatible wrapper around [`resolve_voxcpm_accel_bundle`] for explicit `plugin_dir`
-/// CLI/benchmark callers.
-pub fn resolve_voxcpm_htp_bundle(
-    profile: &DeviceProfile,
-    cache_dir: &Path,
-    model_fp: [u8; 16],
-    dit_mean_mode: bool,
-    config: &AccelOffloadConfig,
-) -> VoxCpmHtpBundle {
-    resolve_voxcpm_accel_bundle(
-        profile,
-        cache_dir,
-        model_fp,
-        dit_mean_mode,
-        config,
-        None,
-    )
-}

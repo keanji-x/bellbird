@@ -48,6 +48,60 @@ pub trait BatchPcmStream: Send {
 
 pub const STREAM_CHANNEL_CAPACITY: usize = 64;
 
+/// Monotonic `Mutex<u64> + Condvar` epoch signal for lost-wakeup-free cancellable waits.
+pub struct SignalEpoch {
+    epoch: std::sync::Mutex<u64>,
+    changed: std::sync::Condvar,
+}
+
+impl Default for SignalEpoch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignalEpoch {
+    pub const fn new() -> Self {
+        Self {
+            epoch: std::sync::Mutex::new(0),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    pub fn notify(&self) {
+        let mut g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    /// Block until the epoch advances past `seen` or `timeout` elapses; returns the latest epoch.
+    pub fn wait_timeout_since(&self, seen: u64, timeout: Duration) -> u64 {
+        let g = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *g != seen {
+            return *g;
+        }
+        let (g, _) = self
+            .changed
+            .wait_timeout_while(g, timeout, |cur| *cur == seen)
+            .unwrap_or_else(|e| e.into_inner());
+        *g
+    }
+}
+
+static PERMIT_SIGNAL: SignalEpoch = SignalEpoch::new();
+
+/// Process-wide signal notified whenever a [`WorkerPermit`] is released.
+#[inline]
+pub fn worker_permit_signal() -> &'static SignalEpoch {
+    &PERMIT_SIGNAL
+}
+
 /// Bound real inference workers across pipelines before allocating their queues and pools.
 /// Allow simultaneous system TTS and preview while cool. Existing streams survive a level change.
 pub struct WorkerPermit(&'static AtomicUsize);
@@ -90,6 +144,7 @@ impl WorkerPermit {
 impl Drop for WorkerPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
+        PERMIT_SIGNAL.notify();
     }
 }
 
@@ -105,6 +160,8 @@ pub struct PcmBudget {
     rate: NonZeroU32,
     state: std::sync::Mutex<BudgetState>,
     changed: std::sync::Condvar,
+    #[cfg(test)]
+    space_waits: AtomicUsize,
 }
 
 struct BudgetState {
@@ -112,6 +169,8 @@ struct BudgetState {
     paused: bool,
     // Terminal event or full channel before the byte target was reached.
     release_start: bool,
+    // Incremented on consumer recv / release / drop so full-channel senders avoid lost wakeups.
+    tx_gen: u64,
     config: Buffering,
 }
 
@@ -130,9 +189,12 @@ impl PcmBudget {
                 bytes: 0,
                 paused: false,
                 release_start: false,
+                tx_gen: 0,
                 config: Buffering::immediate(),
             }),
             changed: std::sync::Condvar::new(),
+            #[cfg(test)]
+            space_waits: AtomicUsize::new(0),
         }
     }
 
@@ -181,12 +243,40 @@ impl PcmBudget {
     fn release(&self, n: usize) {
         let mut q = self.lock_state();
         q.bytes = q.bytes.saturating_sub(n);
+        q.tx_gen = q.tx_gen.wrapping_add(1);
         self.changed.notify_all();
     }
 
     fn release_start(&self) {
-        self.lock_state().release_start = true;
+        let mut q = self.lock_state();
+        q.release_start = true;
+        // Do NOT increment `tx_gen`: full-channel senders call `release_start()` themselves
+        // before waiting for space, and bumping `tx_gen` here would cause a 100% CPU busy-spin.
         self.changed.notify_all();
+    }
+
+    fn space_epoch(&self) -> u64 {
+        self.lock_state().tx_gen
+    }
+
+    pub fn notify_space(&self) {
+        let mut q = self.lock_state();
+        q.tx_gen = q.tx_gen.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn wait_for_space_since(&self, seen: u64, cancel: &CancelToken, timeout: Duration) {
+        let q = self.lock_state();
+        if q.tx_gen != seen || cancel.is_cancelled() {
+            return;
+        }
+        #[cfg(test)]
+        self.space_waits.fetch_add(1, Ordering::Relaxed);
+        // External C cancellation is atomic and cannot directly notify this Condvar; bound wait.
+        let _ = self
+            .changed
+            .wait_timeout_while(q, timeout, |s| s.tx_gen == seen && !cancel.is_cancelled())
+            .unwrap_or_else(|e| e.into_inner());
     }
 
     fn wait_for_start(&self, cancel: &CancelToken, worker: &JoinHandle<()>) {
@@ -270,8 +360,8 @@ impl Drop for WorkerPcmStream {
         // Cancel AND disconnect the receiver BEFORE joining the worker thread so a full
         // bounded sync_channel can NEVER deadlock `voice_stream_free`.
         self.cancel.cancel();
-        self.budget.changed.notify_all();
         drop(self.rx.take());
+        self.budget.notify_space();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -309,10 +399,20 @@ impl WorkerPcmStream {
             Ok(StreamItem::PcmBytes(bytes)) => {
                 self.pending = bytes;
                 self.pending_pos = 0;
+                self.budget.notify_space();
             }
-            Ok(StreamItem::Done) => self.state = ReadState::Done,
-            Ok(StreamItem::Error(TtsError::Cancelled)) => self.state = ReadState::Cancelled,
-            Ok(StreamItem::Error(err)) => self.state = ReadState::PendingError(err),
+            Ok(StreamItem::Done) => {
+                self.state = ReadState::Done;
+                self.budget.notify_space();
+            }
+            Ok(StreamItem::Error(TtsError::Cancelled)) => {
+                self.state = ReadState::Cancelled;
+                self.budget.notify_space();
+            }
+            Ok(StreamItem::Error(err)) => {
+                self.state = ReadState::PendingError(err);
+                self.budget.notify_space();
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 self.state = if self.cancel.is_cancelled() {
@@ -402,12 +502,13 @@ pub fn send_stream_item_cancellable(
         if cancel.is_cancelled() {
             return Err(TtsError::Cancelled);
         }
+        let seen = budget.space_epoch();
         match tx.try_send(item) {
             Ok(()) => return Ok(()),
             Err(TrySendError::Full(returned)) => {
                 budget.release_start();
                 item = returned;
-                std::thread::sleep(Duration::from_millis(2));
+                budget.wait_for_space_since(seen, cancel, Duration::from_millis(10));
             }
             Err(TrySendError::Disconnected(_)) => {
                 return Err(TtsError::Cancelled);
@@ -753,5 +854,97 @@ mod tests {
             assert_eq!(recv.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
             join.join().unwrap();
         }
+    }
+
+    #[test]
+    fn send_stream_item_cancellable_wakes_on_space_notify_and_cancel() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let budget = Arc::new(PcmBudget::default());
+        let cancel = CancelToken::new();
+        // Fill the channel so the next send blocks on the Condvar.
+        send_stream_item_cancellable(&tx, StreamItem::PcmBytes(vec![1, 2]), &cancel, &budget)
+            .unwrap();
+
+        // 1. Consumer drain + notify_space wakes sender promptly without busy-spinning.
+        let seen_before = budget.space_epoch();
+        budget.release_start();
+        assert_eq!(
+            budget.space_epoch(),
+            seen_before,
+            "release_start must not advance tx_gen"
+        );
+        let tx_w = tx.clone();
+        let b_w = Arc::clone(&budget);
+        let c_w = cancel.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let res = send_stream_item_cancellable(
+                &tx_w,
+                StreamItem::PcmBytes(vec![3, 4]),
+                &c_w,
+                &b_w,
+            );
+            done_tx.send(res).unwrap();
+        });
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(55)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let waits = budget.space_waits.load(Ordering::Relaxed);
+        assert!(
+            (1..=12).contains(&waits),
+            "expected bounded Condvar waits over 55ms (no busy-spin), got {waits}"
+        );
+        assert!(matches!(rx.recv(), Ok(StreamItem::PcmBytes(v)) if v == [1, 2]));
+        budget.notify_space();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
+        sender.join().unwrap();
+
+        // 2. External cancel unblocks a full-channel sender promptly.
+        let c2 = CancelToken::new();
+        let c2_w = c2.clone();
+        let b_w2 = Arc::clone(&budget);
+        let (done_tx2, done_rx2) = mpsc::channel();
+        let sender2 = std::thread::spawn(move || {
+            let res = send_stream_item_cancellable(
+                &tx,
+                StreamItem::PcmBytes(vec![5, 6]),
+                &c2_w,
+                &b_w2,
+            );
+            done_tx2.send(res).unwrap();
+        });
+        assert_eq!(
+            done_rx2.recv_timeout(Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        c2.cancel();
+        assert_eq!(
+            done_rx2.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(TtsError::Cancelled)
+        );
+        sender2.join().unwrap();
+    }
+
+    #[test]
+    fn worker_permit_drop_notifies_signal_epoch() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let sig = worker_permit_signal();
+        let permit = WorkerPermit::reserve(&COUNT, ThermalLevel::None, 1).unwrap();
+        let seen = sig.epoch();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let next = sig.wait_timeout_since(seen, Duration::from_secs(5));
+            done_tx.send(next).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let t0 = std::time::Instant::now();
+        drop(permit);
+        let next = done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_ne!(next, seen);
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        waiter.join().unwrap();
     }
 }

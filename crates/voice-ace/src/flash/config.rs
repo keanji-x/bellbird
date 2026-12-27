@@ -552,8 +552,7 @@ fn check_tensor_elems(label: &str, dims: &[usize]) -> Result<usize, TtsError> {
 }
 
 impl NpuDecoderMeta {
-    /// Subgraph IDs for the 3rd resident NPU group:
-    /// `[pre, front, lo, mid, hi]` for `ace-v6` micro-kernels, or `[pre, front, tail]` for `ace-v5`.
+    /// Subgraph IDs for the 3rd resident NPU group (`[pre, front, lo, mid, hi]`).
     pub fn subgraph_ids(&self) -> Vec<&str> {
         match &self.tail.micro_kernel {
             Some(mk) => vec![
@@ -619,105 +618,55 @@ impl NpuDecoderMeta {
                 self.front.output_shape
             )));
         }
-        if self.tail.micro_kernel.is_some() {
-            let tail = &self.tail;
-            if !self.freq_bins.is_multiple_of(tail.b4_freq_bins) {
-                return Err(invalid(format!(
-                    "npu_decoder micro_kernel freq_bins={} not divisible by b4_freq_bins={}",
-                    self.freq_bins, tail.b4_freq_bins
-                )));
-            }
-            let freq_scale = self.freq_bins / tail.b4_freq_bins;
-            if !tail.strips[0].out_lo.is_multiple_of(freq_scale)
-                || !tail.strips[0].out_hi.is_multiple_of(freq_scale)
-            {
-                return Err(invalid(format!(
-                    "npu_decoder micro_kernel strip[0] out range [{}..{}) not aligned to freq_scale={freq_scale}",
-                    tail.strips[0].out_lo, tail.strips[0].out_hi
-                )));
-            }
-            let core_hi_0 = tail.strips[0].out_hi / freq_scale;
-            // Require strictly unclipped interior halo (`1 <= b4_halo < core_hi_0`) so
-            // saturated halos cannot collapse interior strips onto repeated `[0, b4_freq_bins)` ranges.
-            let b4_halo = tail.strips[0]
-                .b4_hi
-                .checked_sub(core_hi_0)
-                .filter(|&h| h >= 1 && h < core_hi_0)
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "invalid npu_decoder micro_kernel b4_halo from strip[0].b4_hi={} core_hi_0={core_hi_0} (b4_freq_bins={})",
-                        tail.strips[0].b4_hi, tail.b4_freq_bins
-                    ))
-                })?;
-            for (idx, s) in tail.strips.iter().enumerate() {
-                if !s.out_lo.is_multiple_of(freq_scale) || !s.out_hi.is_multiple_of(freq_scale) {
-                    return Err(invalid(format!(
-                        "npu_decoder micro_kernel strip[{idx}] out range [{}..{}) not aligned to freq_scale={freq_scale}",
-                        s.out_lo, s.out_hi
-                    )));
-                }
-                let core_lo = s.out_lo / freq_scale;
-                let core_hi = s.out_hi / freq_scale;
-                let exp_b4_lo = core_lo.saturating_sub(b4_halo);
-                let exp_b4_hi = core_hi.saturating_add(b4_halo).min(tail.b4_freq_bins);
-                if s.b4_lo != exp_b4_lo || s.b4_hi != exp_b4_hi {
-                    return Err(invalid(format!(
-                        "npu_decoder micro_kernel strip[{idx}] b4 range [{}..{}) != expected [{exp_b4_lo}..{exp_b4_hi}) for core [{core_lo}..{core_hi}) halo={b4_halo}",
-                        s.b4_lo, s.b4_hi
-                    )));
-                }
-            }
-            return Ok(());
+        if self.tail.micro_kernel.is_none() {
+            return Err(invalid(
+                "legacy ace-v5 monolithic dec_tail is retired; ace_bundle.npu_decoder.tail.micro_kernel is required",
+            ));
         }
-        if self.tail.stft_frames != 64
-            || self.tail.halo_stft != 9
-            || self.tail.stride_stft != 46
-            || self.tail.num_strips != 16
-            || self.tail.b4_freq_bins != 128
-            || self.tail.output_shape != [1, 2, 64, 2048]
-            || self.tail.strips.len() != 16
-        {
+        let tail = &self.tail;
+        if !self.freq_bins.is_multiple_of(tail.b4_freq_bins) {
             return Err(invalid(format!(
-                "unsupported npu_decoder.tail v1 geometry: stft={} halo={} stride={} strips={} (len={}) b4_bins={} out={:?}",
-                self.tail.stft_frames,
-                self.tail.halo_stft,
-                self.tail.stride_stft,
-                self.tail.num_strips,
-                self.tail.strips.len(),
-                self.tail.b4_freq_bins,
-                self.tail.output_shape
+                "npu_decoder micro_kernel freq_bins={} not divisible by b4_freq_bins={}",
+                self.freq_bins, tail.b4_freq_bins
             )));
         }
-        const EXPECTED_V5_STRIPS: [(&str, usize, usize, usize, usize); 16] = [
-            ("x_0", 0, 11, 0, 128),
-            ("x_1", 5, 19, 128, 256),
-            ("x_2", 13, 27, 256, 384),
-            ("x_3", 21, 35, 384, 512),
-            ("x_4", 29, 43, 512, 640),
-            ("x_5", 37, 51, 640, 768),
-            ("x_6", 45, 59, 768, 896),
-            ("x_7", 53, 67, 896, 1024),
-            ("x_8", 61, 75, 1024, 1152),
-            ("x_9", 69, 83, 1152, 1280),
-            ("x_10", 77, 91, 1280, 1408),
-            ("x_11", 85, 99, 1408, 1536),
-            ("x_12", 93, 107, 1536, 1664),
-            ("x_13", 101, 115, 1664, 1792),
-            ("x_14", 109, 123, 1792, 1920),
-            ("x_15", 117, 128, 1920, 2048),
-        ];
-        for (idx, (strip, &(exp_name, exp_b4_lo, exp_b4_hi, exp_out_lo, exp_out_hi))) in
-            self.tail.strips.iter().zip(EXPECTED_V5_STRIPS.iter()).enumerate()
+        let freq_scale = self.freq_bins / tail.b4_freq_bins;
+        if !tail.strips[0].out_lo.is_multiple_of(freq_scale)
+            || !tail.strips[0].out_hi.is_multiple_of(freq_scale)
         {
-            if strip.input != exp_name
-                || strip.b4_lo != exp_b4_lo
-                || strip.b4_hi != exp_b4_hi
-                || strip.out_lo != exp_out_lo
-                || strip.out_hi != exp_out_hi
-            {
+            return Err(invalid(format!(
+                "npu_decoder micro_kernel strip[0] out range [{}..{}) not aligned to freq_scale={freq_scale}",
+                tail.strips[0].out_lo, tail.strips[0].out_hi
+            )));
+        }
+        let core_hi_0 = tail.strips[0].out_hi / freq_scale;
+        // Require strictly unclipped interior halo (`1 <= b4_halo < core_hi_0`) so
+        // saturated halos cannot collapse interior strips onto repeated `[0, b4_freq_bins)` ranges.
+        let b4_halo = tail.strips[0]
+            .b4_hi
+            .checked_sub(core_hi_0)
+            .filter(|&h| h >= 1 && h < core_hi_0)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "invalid npu_decoder micro_kernel b4_halo from strip[0].b4_hi={} core_hi_0={core_hi_0} (b4_freq_bins={})",
+                    tail.strips[0].b4_hi, tail.b4_freq_bins
+                ))
+            })?;
+        for (idx, s) in tail.strips.iter().enumerate() {
+            if !s.out_lo.is_multiple_of(freq_scale) || !s.out_hi.is_multiple_of(freq_scale) {
                 return Err(invalid(format!(
-                    "unsupported npu_decoder.tail.strips[{idx}]: got ({:?}, [{}..{}), [{}..{})) != expected ({exp_name:?}, [{exp_b4_lo}..{exp_b4_hi}), [{exp_out_lo}..{exp_out_hi}))",
-                    strip.input, strip.b4_lo, strip.b4_hi, strip.out_lo, strip.out_hi
+                    "npu_decoder micro_kernel strip[{idx}] out range [{}..{}) not aligned to freq_scale={freq_scale}",
+                    s.out_lo, s.out_hi
+                )));
+            }
+            let core_lo = s.out_lo / freq_scale;
+            let core_hi = s.out_hi / freq_scale;
+            let exp_b4_lo = core_lo.saturating_sub(b4_halo);
+            let exp_b4_hi = core_hi.saturating_add(b4_halo).min(tail.b4_freq_bins);
+            if s.b4_lo != exp_b4_lo || s.b4_hi != exp_b4_hi {
+                return Err(invalid(format!(
+                    "npu_decoder micro_kernel strip[{idx}] b4 range [{}..{}) != expected [{exp_b4_lo}..{exp_b4_hi}) for core [{core_lo}..{core_hi}) halo={b4_halo}",
+                    s.b4_lo, s.b4_hi
                 )));
             }
         }
@@ -836,166 +785,118 @@ impl NpuDecoderMeta {
             )));
         }
         let b4_c = front.output_shape[1];
-        if let Some(ref mk) = tail.micro_kernel {
-            if tail.b4_freq_bins == 0
-                || tail.num_strips < 3
-                || tail.num_strips > 16
-                || tail.strips.len() != tail.num_strips
-            {
+        let mk = tail.micro_kernel.as_ref().ok_or_else(|| {
+            invalid(
+                "legacy ace-v5 monolithic dec_tail is retired; ace_bundle.npu_decoder.tail.micro_kernel is required",
+            )
+        })?;
+        if tail.b4_freq_bins == 0
+            || tail.num_strips < 3
+            || tail.num_strips > 16
+            || tail.strips.len() != tail.num_strips
+        {
+            return Err(invalid(format!(
+                "invalid npu_decoder micro_kernel strips: num_strips={} len={} b4_freq_bins={}",
+                tail.num_strips,
+                tail.strips.len(),
+                tail.b4_freq_bins
+            )));
+        }
+        check_tensor_name("tail.micro_kernel.x_input", &mk.x_input)?;
+        let strip_out_w = tail.strips[0].out_hi.saturating_sub(tail.strips[0].out_lo);
+        if strip_out_w == 0 {
+            return Err(invalid("npu_decoder micro_kernel strip output width must be > 0"));
+        }
+        if tail.output_shape != [1, 2, tail.stft_frames, strip_out_w] {
+            return Err(invalid(format!(
+                "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {strip_out_w}]",
+                tail.output_shape, tail.stft_frames
+            )));
+        }
+        check_tensor_elems("tail.output", &tail.output_shape)?;
+        let mut prev_out_hi = 0usize;
+        let mut mid_b4_w: Option<usize> = None;
+        for (idx, s) in tail.strips.iter().enumerate() {
+            if s.input != mk.x_input {
                 return Err(invalid(format!(
-                    "invalid npu_decoder micro_kernel strips: num_strips={} len={} b4_freq_bins={}",
-                    tail.num_strips,
-                    tail.strips.len(),
-                    tail.b4_freq_bins
+                    "npu_decoder micro_kernel strip[{idx}].input {:?} != x_input {:?}",
+                    s.input, mk.x_input
                 )));
             }
-            check_tensor_name("tail.micro_kernel.x_input", &mk.x_input)?;
-            let strip_out_w = tail.strips[0].out_hi.saturating_sub(tail.strips[0].out_lo);
-            if strip_out_w == 0 {
-                return Err(invalid("npu_decoder micro_kernel strip output width must be > 0"));
-            }
-            if tail.output_shape != [1, 2, tail.stft_frames, strip_out_w] {
+            if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
                 return Err(invalid(format!(
-                    "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {strip_out_w}]",
-                    tail.output_shape, tail.stft_frames
+                    "invalid micro_kernel strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
+                    s.b4_lo, s.b4_hi, tail.b4_freq_bins
                 )));
             }
-            check_tensor_elems("tail.output", &tail.output_shape)?;
-            let mut prev_out_hi = 0usize;
-            let mut mid_b4_w: Option<usize> = None;
-            for (idx, s) in tail.strips.iter().enumerate() {
-                if s.input != mk.x_input {
-                    return Err(invalid(format!(
-                        "npu_decoder micro_kernel strip[{idx}].input {:?} != x_input {:?}",
-                        s.input, mk.x_input
-                    )));
-                }
-                if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
-                    return Err(invalid(format!(
-                        "invalid micro_kernel strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
-                        s.b4_lo, s.b4_hi, tail.b4_freq_bins
-                    )));
-                }
-                let w = s.b4_hi - s.b4_lo;
-                if idx > 0 && idx + 1 < tail.num_strips {
-                    match mid_b4_w {
-                        None => mid_b4_w = Some(w),
-                        Some(exp) if exp != w => {
-                            return Err(invalid(format!(
-                                "npu_decoder micro_kernel interior strip[{idx}] b4 width {w} != {exp}"
-                            )));
-                        }
-                        Some(_) => {}
+            let w = s.b4_hi - s.b4_lo;
+            if idx > 0 && idx + 1 < tail.num_strips {
+                match mid_b4_w {
+                    None => mid_b4_w = Some(w),
+                    Some(exp) if exp != w => {
+                        return Err(invalid(format!(
+                            "npu_decoder micro_kernel interior strip[{idx}] b4 width {w} != {exp}"
+                        )));
                     }
-                }
-                if s.out_lo != prev_out_hi
-                    || s.out_lo >= s.out_hi
-                    || s.out_hi > self.freq_bins
-                    || s.out_hi - s.out_lo != strip_out_w
-                {
-                    return Err(invalid(format!(
-                        "invalid micro_kernel strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, width {strip_out_w}, max {})",
-                        s.out_lo, s.out_hi, self.freq_bins
-                    )));
-                }
-                check_tensor_elems(&format!("tail.strips[{idx}]"), &[1, b4_c, tail.stft_frames, w])?;
-                prev_out_hi = s.out_hi;
-            }
-            if prev_out_hi != self.freq_bins {
-                return Err(invalid(format!(
-                    "npu_decoder micro_kernel strips end at {prev_out_hi} != freq_bins={}",
-                    self.freq_bins
-                )));
-            }
-            let [rows, pair, cols] = mk.snake_table_shape;
-            if rows != tail.num_strips - 2 || pair != 2 || cols == 0 || cols > 4096 {
-                return Err(invalid(format!(
-                    "invalid npu_decoder micro_kernel snake_table_shape={:?} (expected [{}, 2, 1..=4096])",
-                    mk.snake_table_shape,
-                    tail.num_strips - 2
-                )));
-            }
-            if mk.snake_inputs.is_empty() {
-                return Err(invalid("npu_decoder micro_kernel snake_inputs must not be empty"));
-            }
-            let mut seen_snake = std::collections::BTreeSet::new();
-            for (idx, si) in mk.snake_inputs.iter().enumerate() {
-                check_tensor_name(&format!("tail.micro_kernel.snake_inputs[{idx}].name"), &si.name)?;
-                if si.name == mk.x_input {
-                    return Err(invalid(format!(
-                        "npu_decoder micro_kernel snake_inputs[{idx}].name {:?} collides with x_input",
-                        si.name
-                    )));
-                }
-                if !seen_snake.insert(si.name.as_str()) {
-                    return Err(invalid(format!(
-                        "duplicate npu_decoder micro_kernel snake input: {:?}",
-                        si.name
-                    )));
-                }
-                if si.row >= 2
-                    || si.len == 0
-                    || si.offset.checked_add(si.len).is_none_or(|end| end > cols)
-                {
-                    return Err(invalid(format!(
-                        "invalid npu_decoder micro_kernel snake_inputs[{idx}]: row={} offset={} len={} (cols={cols})",
-                        si.row, si.offset, si.len
-                    )));
+                    Some(_) => {}
                 }
             }
-            mk.decode_snake_table()?;
-        } else {
-            if tail.output_shape != [1, 2, tail.stft_frames, self.freq_bins] {
-                return Err(invalid(format!(
-                    "npu_decoder.tail.output_shape={:?} != [1, 2, {}, {}]",
-                    tail.output_shape, tail.stft_frames, self.freq_bins
-                )));
-            }
-            check_tensor_elems("tail.output", &tail.output_shape)?;
-            if tail.b4_freq_bins == 0
-                || tail.num_strips == 0
-                || tail.num_strips > 16
-                || tail.strips.len() != tail.num_strips
+            if s.out_lo != prev_out_hi
+                || s.out_lo >= s.out_hi
+                || s.out_hi > self.freq_bins
+                || s.out_hi - s.out_lo != strip_out_w
             {
                 return Err(invalid(format!(
-                    "invalid npu_decoder.tail strips: num_strips={} len={} b4_freq_bins={}",
-                    tail.num_strips,
-                    tail.strips.len(),
-                    tail.b4_freq_bins
+                    "invalid micro_kernel strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, width {strip_out_w}, max {})",
+                    s.out_lo, s.out_hi, self.freq_bins
                 )));
             }
-            let mut prev_out_hi = 0usize;
-            let mut seen_names = std::collections::BTreeSet::new();
-            for (idx, s) in tail.strips.iter().enumerate() {
-                check_tensor_name(&format!("tail.strips[{idx}].input"), &s.input)?;
-                if !seen_names.insert(s.input.as_str()) {
-                    return Err(invalid(format!("duplicate npu_decoder tail strip input: {:?}", s.input)));
-                }
-                if s.b4_lo >= s.b4_hi || s.b4_hi > tail.b4_freq_bins {
-                    return Err(invalid(format!(
-                        "invalid strip[{idx}] b4 range [{}..{}) for b4_freq_bins={}",
-                        s.b4_lo, s.b4_hi, tail.b4_freq_bins
-                    )));
-                }
-                if s.out_lo != prev_out_hi || s.out_lo >= s.out_hi || s.out_hi > self.freq_bins {
-                    return Err(invalid(format!(
-                        "invalid/overlapping strip[{idx}] out range [{}..{}) (expected start {prev_out_hi}, max {})",
-                        s.out_lo, s.out_hi, self.freq_bins
-                    )));
-                }
-                check_tensor_elems(
-                    &format!("tail.strips[{idx}]"),
-                    &[1, b4_c, tail.stft_frames, s.b4_hi - s.b4_lo],
-                )?;
-                prev_out_hi = s.out_hi;
-            }
-            if prev_out_hi != self.freq_bins {
+            check_tensor_elems(&format!("tail.strips[{idx}]"), &[1, b4_c, tail.stft_frames, w])?;
+            prev_out_hi = s.out_hi;
+        }
+        if prev_out_hi != self.freq_bins {
+            return Err(invalid(format!(
+                "npu_decoder micro_kernel strips end at {prev_out_hi} != freq_bins={}",
+                self.freq_bins
+            )));
+        }
+        let [rows, pair, cols] = mk.snake_table_shape;
+        if rows != tail.num_strips - 2 || pair != 2 || cols == 0 || cols > 4096 {
+            return Err(invalid(format!(
+                "invalid npu_decoder micro_kernel snake_table_shape={:?} (expected [{}, 2, 1..=4096])",
+                mk.snake_table_shape,
+                tail.num_strips - 2
+            )));
+        }
+        if mk.snake_inputs.is_empty() {
+            return Err(invalid("npu_decoder micro_kernel snake_inputs must not be empty"));
+        }
+        let mut seen_snake = std::collections::BTreeSet::new();
+        for (idx, si) in mk.snake_inputs.iter().enumerate() {
+            check_tensor_name(&format!("tail.micro_kernel.snake_inputs[{idx}].name"), &si.name)?;
+            if si.name == mk.x_input {
                 return Err(invalid(format!(
-                    "npu_decoder tail strips end at {prev_out_hi} != freq_bins={}",
-                    self.freq_bins
+                    "npu_decoder micro_kernel snake_inputs[{idx}].name {:?} collides with x_input",
+                    si.name
+                )));
+            }
+            if !seen_snake.insert(si.name.as_str()) {
+                return Err(invalid(format!(
+                    "duplicate npu_decoder micro_kernel snake input: {:?}",
+                    si.name
+                )));
+            }
+            if si.row >= 2
+                || si.len == 0
+                || si.offset.checked_add(si.len).is_none_or(|end| end > cols)
+            {
+                return Err(invalid(format!(
+                    "invalid npu_decoder micro_kernel snake_inputs[{idx}]: row={} offset={} len={} (cols={cols})",
+                    si.row, si.offset, si.len
                 )));
             }
         }
+        mk.decode_snake_table()?;
         Ok(())
     }
 }
@@ -1081,35 +982,6 @@ pub struct AceConfig {
 }
 
 #[derive(Debug, Deserialize)]
-struct ManifestDto {
-    target: String,
-    capacity: usize,
-    frames: usize,
-    prefill: usize,
-    #[serde(default)] prompt_len: usize,
-    #[serde(default)] lyrics_len: usize,
-    dit_seq: usize,
-    // Legacy fields accepted and ignored for backward compatibility with existing manifests.
-    #[serde(default, rename = "include_decoder")] _include_decoder: Option<bool>,
-    #[serde(default)] decoder_backend: Option<String>,
-    #[serde(default)] loop_depth: Option<usize>,
-    #[serde(default)] dit_steps: Option<usize>,
-    #[serde(default)] dit_cache: Option<u32>,
-    #[serde(default)] tokens: Option<usize>,
-    #[serde(default)] varlen: bool,
-    #[serde(default)] prompt_max: Option<usize>,
-    #[serde(default)] lyrics_max: Option<usize>,
-    #[serde(default)] text_budget: Option<usize>,
-    #[serde(default, rename = "dit_masked")] _dit_masked: bool,
-    #[serde(default, rename = "front_split")] _front_split: bool,
-    #[serde(default)] layout: Option<String>,
-    #[serde(default)] dspark: Option<DsparkMeta>,
-    #[serde(default)] short_dit: Option<ShortDitMeta>,
-    #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
-    #[serde(default)] render_profiles: RenderProfiles,
-}
-
-#[derive(Debug, Deserialize)]
 struct AccelBundleDto {
     model_fp: String,
     #[serde(default)] backend_id: Option<String>,
@@ -1166,7 +1038,12 @@ fn validate_legacy_decoder_backend(backend: Option<&str>, backend_id: &str) -> R
 impl AceConfig {
     pub fn from_manifest_json(json: &str) -> Result<Self, TtsError> {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
-        let cfg = if value.get("ace_bundle").is_some() {
+        if value.get("ace_bundle").is_none() {
+            return Err(invalid(
+                "legacy bundle_manifest.json is retired; expected accel_bundle_manifest.json with ace_bundle",
+            ));
+        }
+        let cfg = {
             let d: AccelBundleDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad accel_bundle_manifest: {e}")))?;
             let backend_id = match d.backend_id.as_deref() {
                 Some(id) => {
@@ -1230,41 +1107,21 @@ impl AceConfig {
                 npu_decoder: b.npu_decoder,
                 render_profiles, solver_override: None,
             }
-        } else {
-            let dto: ManifestDto = serde_json::from_value(value).map_err(|e| invalid(format!("bad manifest JSON: {e}")))?;
-            let flat_layout = match dto.layout.as_deref() {
-                Some("flat") => true,
-                Some("nested") | None => false,
-                Some(o) => return Err(invalid(format!("unsupported bundle layout: {o:?}"))),
-            };
-            parse_target_arch(&dto.target)?;
-            validate_legacy_decoder_backend(dto.decoder_backend.as_deref(), "qnn")?;
-            let render_profiles = dto.render_profiles;
-            let (p_max, l_max) = (dto.prompt_max.unwrap_or(if dto.varlen { dto.prompt_len } else { 0 }), dto.lyrics_max.unwrap_or(if dto.varlen { dto.lyrics_len } else { 0 }));
-            Self {
-                backend_id: "qnn".to_string(), target: dto.target, capacity: dto.capacity, frames: dto.frames, prefill: dto.prefill,
-                prompt_len: if dto.prompt_len > 0 { dto.prompt_len } else { p_max },
-                lyrics_len: if dto.lyrics_len > 0 { dto.lyrics_len } else { l_max },
-                dit_seq: dto.dit_seq,
-                loop_depth: dto.loop_depth.unwrap_or(2), dit_steps: dto.dit_steps.unwrap_or(15),
-                dit_cache: dto.dit_cache.unwrap_or(0), tokens: dto.tokens.unwrap_or(dto.frames),
-                varlen: dto.varlen, prompt_max: p_max, lyrics_max: l_max, text_budget: dto.text_budget.unwrap_or(0),
-                flat_layout, model_fp: None,
-                dspark: dto.dspark, short_dit: dto.short_dit, npu_decoder: dto.npu_decoder,
-                render_profiles, solver_override: None,
-            }
         };
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Discover `accel_bundle_manifest.json` (flat) first, then `bundle_manifest.json` (nested).
+    /// Load `accel_bundle_manifest.json` from a flat accelerator bundle directory.
     pub fn from_bundle_dir(dir: &Path) -> Result<Self, TtsError> {
-        for name in ["accel_bundle_manifest.json", "bundle_manifest.json"] {
-            let p = dir.join(name);
-            if p.is_file() { return Self::from_manifest_path(&p); }
+        let p = dir.join("accel_bundle_manifest.json");
+        if p.is_file() {
+            return Self::from_manifest_path(&p);
         }
-        Err(invalid(format!("no ACE manifest found in {}", dir.display())))
+        Err(invalid(format!(
+            "no accel_bundle_manifest.json found in {}",
+            dir.display()
+        )))
     }
 
     pub fn from_manifest_path(path: &Path) -> Result<Self, TtsError> {

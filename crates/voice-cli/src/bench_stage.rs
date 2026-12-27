@@ -8,7 +8,7 @@ use voice_contract::{CancelToken, ModelSource, AUDIO_SAMPLE_RATE};
 use voice_dsp::{SonicTimeScaler, StreamingResampler};
 use voice_hal::{ClusterRole, ClusterThreadPool, DeviceProfile};
 use voice_models::text_frontend::split_sentences;
-use voice_voxcpm::accel::{resolve_voxcpm_htp_bundle, PatchSolveInput};
+use voice_voxcpm::accel::{resolve_voxcpm_accel_bundle, PatchSolveInput};
 use voice_voxcpm::{
     fill_deterministic_gaussian, AudioVaeDecoder, AudioVaeStage, VoxCpm15Dims, VoxCpm15Engine,
     VoxCpmGenerateConfig, VoxCpmSharedCache,
@@ -296,7 +296,7 @@ pub fn run(args: &[String]) -> Result<Value> {
             let path = opts.qtts.ok_or("missing model")?;
             let container = QttsContainer::open(&ModelSource::FilePath(path.into()))?;
             match (opts.stage, container.arch()) {
-                ("vox-ar", ModelArch::VoxCpm15) => {
+                ("vox-ar", ModelArch::VoxCpm2) => {
                     let profile = DeviceProfile::probe();
                     let cache = container.open_or_build_repack_cache(
                         std::path::Path::new(opts.repack.ok_or("missing --repack-dir")?),
@@ -332,17 +332,18 @@ pub fn run(args: &[String]) -> Result<Value> {
                         float_checksum,
                     )
                 }
-                ("locdit", ModelArch::VoxCpm15) => {
+                ("locdit", ModelArch::VoxCpm2) => {
                     let profile = DeviceProfile::probe();
                     let cache_dir = Path::new(opts.repack.ok_or("missing --repack-dir")?);
                     let cache = container.open_or_build_repack_cache(cache_dir, profile.isa_tier)?;
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
-                    let htp_bundle = resolve_voxcpm_htp_bundle(
+                    let htp_bundle = resolve_voxcpm_accel_bundle(
                         &profile,
                         cache_dir,
                         container.model_fingerprint,
                         dims.dit_mean_mode,
                         &opts.accel,
+                        None,
                     );
                     let exec_profile = htp_bundle.profile;
                     let shared = VoxCpmSharedCache::from_qtts(&container)?;
@@ -407,7 +408,7 @@ pub fn run(args: &[String]) -> Result<Value> {
                     report["peak_rss_mb"] = json!(crate::sys_metrics::read_peak_rss_mb());
                     Ok(report)
                 }
-                ("audiovae", ModelArch::VoxCpm15) => {
+                ("audiovae", ModelArch::VoxCpm2) => {
                     let dims = VoxCpm15Dims::from_qtts(&container)?;
                     let precision = opts.vocoder_precision.unwrap_or(VocoderPrecision::Auto);
                     let decoder = AudioVaeDecoder::load_with_precision(&container, &dims, precision)?;

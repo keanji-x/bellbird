@@ -109,7 +109,7 @@ impl GdnHeadScratch {
 ///
 /// `q_src`, `k_src`, `v_src`, and `out` are row-major `[seq_len, d]` slices; `decays` and `betas`
 /// have length `seq_len`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_gdn_recurrence_head(
     q_src: &[f32],

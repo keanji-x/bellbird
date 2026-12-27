@@ -28,7 +28,7 @@ use super::VoxCpm15Pipeline;
 use voice_runtime::accel::PerfHint;
 use voice_runtime::diagnostics;
 use voice_runtime::package::QttsContainer;
-use voice_runtime::stream::WorkerPermit;
+use voice_runtime::stream::{worker_permit_signal, WorkerPermit};
 use voice_runtime::thermal;
 use voice_models::ref_audio::{
     preprocess_reference_pcm16_with_options, RefAudioOptions, MAX_INPUT_SAMPLE_RATE,
@@ -951,6 +951,7 @@ impl VoxCpm15Pipeline {
                     cancel,
                     permit_deadline,
                     std::time::Duration::from_millis(STYLE_ANCHOR_PERMIT_POLL_MS),
+                    worker_permit_signal(),
                     || {
                         let max_concurrent = {
                             let guard = self.current_prepared()?;

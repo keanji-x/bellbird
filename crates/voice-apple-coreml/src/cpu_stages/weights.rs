@@ -26,7 +26,7 @@ use voice_contract::{ModelSource, TtsError};
 use voice_hal::arena::StaticArena;
 use voice_hal::kleidiai::{query_q4_layout, KleidiCpuBackend, RepackedQ4Matrix};
 use voice_hal::ops::{matmul_q8_g32_view, sgemm_nt_f32_f16, sgemm_nt_f32_f32};
-use voice_hal::quant::{bf16_to_f32, f16_to_f32, CanonicalQ4G32, QuantDType};
+use voice_hal::quant::{CanonicalQ4G32, QuantDType};
 use voice_hal::thread_pool::{ClusterRole, ClusterThreadPool};
 use voice_hal::topology::{DeviceProfile, IsaTier};
 use voice_nn::tensor::bytes_as_slice;
@@ -99,20 +99,19 @@ pub(crate) struct Q4Cache {
 }
 
 impl Q4Cache {
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn tensor_count(&self) -> usize {
         self.repacked.len()
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn packed_bytes(&self) -> usize {
         self.packed_bytes
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn contains(&self, weight_name: &str) -> bool {
         self.repacked.contains_key(weight_name)
     }
@@ -812,8 +811,8 @@ impl CpuStagesStore {
         &self.text_dims
     }
 
+    #[cfg(test)]
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn resident_q4_cache(&self) -> Option<&Q4Cache> {
         self.helper_q4.as_ref()
     }
@@ -1206,17 +1205,5 @@ fn add_bias_inplace(m: usize, n: usize, bias: &[f32], dst: &mut [f32]) {
         for (y, &b) in row.iter_mut().zip(bias.iter()) {
             *y += b;
         }
-    }
-}
-
-/// Convert a scalar raw float (F32/F16/BF16) helper used by tests & utilities.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn decode_float_elem(dtype: QuantDType, raw: &[u8]) -> f32 {
-    match dtype {
-        QuantDType::F32 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-        QuantDType::F16 => f16_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
-        QuantDType::Bf16 => bf16_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
-        _ => f32::NAN,
     }
 }

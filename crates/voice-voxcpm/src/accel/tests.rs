@@ -241,7 +241,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
     let host_profile = DeviceProfile::from_classified("x86_64", IsaFeatures::default(), 4, vec![]);
 
     // 1. plugin_dir = None -> silent CpuOnly
-    let b1 = resolve_voxcpm_htp_bundle(
+    let b1 = resolve_voxcpm_accel_bundle(
         &host_profile,
         cache,
         fp,
@@ -254,6 +254,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
             plugin_dir: None,
             ..AccelOffloadConfig::default()
         },
+        None,
     );
     assert_eq!(b1.profile, ExecutionProfile::CpuOnly);
     assert!(b1.loc_dit_b1.is_none());
@@ -263,7 +264,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
 
     // 2. plugin_dir = Some(missing) on non-NPU host -> CpuOnly
     let missing = PathBuf::from("/tmp/voice-models-missing-plugin-9999");
-    let b2 = resolve_voxcpm_htp_bundle(
+    let b2 = resolve_voxcpm_accel_bundle(
         &host_profile,
         cache,
         fp,
@@ -276,13 +277,14 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
             plugin_dir: Some(missing.clone()),
             ..AccelOffloadConfig::default()
         },
+        None,
     );
     assert_eq!(b2.profile, ExecutionProfile::CpuOnly);
     assert!(b2.loc_dit_b1.is_none());
 
     // 3. plugin_dir = Some(missing) on simulated Qualcomm NPU -> exercises dlopen path & falls back
     let qcom_profile = host_profile.with_npu(NpuCapability::qualcomm(69, true));
-    let b3 = resolve_voxcpm_htp_bundle(
+    let b3 = resolve_voxcpm_accel_bundle(
         &qcom_profile,
         cache,
         fp,
@@ -292,6 +294,7 @@ fn resolve_htp_bundle_falls_back_gracefully_to_cpu_only() {
             plugin_dir: Some(missing),
             ..AccelOffloadConfig::default()
         },
+        None,
     );
     assert_eq!(b3.profile, ExecutionProfile::CpuOnly);
     assert!(b3.loc_dit_b1.is_none());
@@ -1887,7 +1890,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
 
     // 1. Explicit CLI dual-dir (`--plugin-dir plugin/`, `--repack-dir repack/`):
     //    MUST pass `plugin/` as cache_dir so QNN finds `plugin/voxcpm2.locdit.b1.ctx.onnx`!
-    let b_cli = resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, false, &cfg);
+    let b_cli = resolve_voxcpm_accel_bundle(&profile, &repack_dir, fp, false, &cfg, None);
     assert_eq!(
         b_cli.profile,
         ExecutionProfile::HybridAccel(AccelTarget::from_tag("qnn:v79").unwrap()),
@@ -1901,7 +1904,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         ..cfg.clone()
     };
     let b_empty_dir =
-        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, false, &cfg_empty_graph_dir);
+        resolve_voxcpm_accel_bundle(&profile, &repack_dir, fp, false, &cfg_empty_graph_dir, None);
     assert_eq!(
         b_empty_dir.profile,
         ExecutionProfile::CpuOnly,
@@ -1912,7 +1915,7 @@ const char* voice_accel_last_error_v3(void* a) { (void)a; return "graph not foun
         ..cfg.clone()
     };
     let b_empty_str =
-        resolve_voxcpm_htp_bundle(&profile, &repack_dir, fp, false, &cfg_empty_str);
+        resolve_voxcpm_accel_bundle(&profile, &repack_dir, fp, false, &cfg_empty_str, None);
     assert_eq!(
         b_empty_str.profile,
         ExecutionProfile::CpuOnly,

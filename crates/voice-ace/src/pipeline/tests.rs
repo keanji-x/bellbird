@@ -3693,6 +3693,16 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
 }
 
 fn synth_test_npu_decoder_meta() -> crate::config::NpuDecoderMeta {
+    let raw = vec![0u8; 14 * 2 * 4 * 4];
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut snake_b64 = String::with_capacity(raw.len().div_ceil(3) * 4);
+    for ch in raw.chunks(3) {
+        let (a, b, c) = (ch[0] as usize, *ch.get(1).unwrap_or(&0) as usize, *ch.get(2).unwrap_or(&0) as usize);
+        snake_b64.push(TBL[a >> 2] as char);
+        snake_b64.push(TBL[((a & 3) << 4) | (b >> 4)] as char);
+        snake_b64.push(if ch.len() > 1 { TBL[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+        snake_b64.push(if ch.len() > 2 { TBL[c & 63] as char } else { '=' });
+    }
     crate::config::NpuDecoderMeta {
         schema_version: 1,
         sample_rate: 48_000,
@@ -3719,33 +3729,44 @@ fn synth_test_npu_decoder_meta() -> crate::config::NpuDecoderMeta {
             stride_frames: 54,
         },
         tail: crate::config::NpuDecoderTailMeta {
-            subgraph: "dec_tail".into(),
+            subgraph: "dec_tail_mid".into(),
             output: "spectrum".into(),
-            output_shape: [1, 2, 64, 2048],
-            stft_frames: 64,
+            output_shape: [1, 2, 80, 128],
+            stft_frames: 80,
             halo_stft: 9,
-            stride_stft: 46,
+            stride_stft: 62,
             num_strips: 16,
             b4_freq_bins: 128,
             strips: vec![
-                crate::config::NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 11, out_lo: 0, out_hi: 128 },
-                crate::config::NpuDecoderStripMeta { input: "x_1".into(), b4_lo: 5, b4_hi: 19, out_lo: 128, out_hi: 256 },
-                crate::config::NpuDecoderStripMeta { input: "x_2".into(), b4_lo: 13, b4_hi: 27, out_lo: 256, out_hi: 384 },
-                crate::config::NpuDecoderStripMeta { input: "x_3".into(), b4_lo: 21, b4_hi: 35, out_lo: 384, out_hi: 512 },
-                crate::config::NpuDecoderStripMeta { input: "x_4".into(), b4_lo: 29, b4_hi: 43, out_lo: 512, out_hi: 640 },
-                crate::config::NpuDecoderStripMeta { input: "x_5".into(), b4_lo: 37, b4_hi: 51, out_lo: 640, out_hi: 768 },
-                crate::config::NpuDecoderStripMeta { input: "x_6".into(), b4_lo: 45, b4_hi: 59, out_lo: 768, out_hi: 896 },
-                crate::config::NpuDecoderStripMeta { input: "x_7".into(), b4_lo: 53, b4_hi: 67, out_lo: 896, out_hi: 1024 },
-                crate::config::NpuDecoderStripMeta { input: "x_8".into(), b4_lo: 61, b4_hi: 75, out_lo: 1024, out_hi: 1152 },
-                crate::config::NpuDecoderStripMeta { input: "x_9".into(), b4_lo: 69, b4_hi: 83, out_lo: 1152, out_hi: 1280 },
-                crate::config::NpuDecoderStripMeta { input: "x_10".into(), b4_lo: 77, b4_hi: 91, out_lo: 1280, out_hi: 1408 },
-                crate::config::NpuDecoderStripMeta { input: "x_11".into(), b4_lo: 85, b4_hi: 99, out_lo: 1408, out_hi: 1536 },
-                crate::config::NpuDecoderStripMeta { input: "x_12".into(), b4_lo: 93, b4_hi: 107, out_lo: 1536, out_hi: 1664 },
-                crate::config::NpuDecoderStripMeta { input: "x_13".into(), b4_lo: 101, b4_hi: 115, out_lo: 1664, out_hi: 1792 },
-                crate::config::NpuDecoderStripMeta { input: "x_14".into(), b4_lo: 109, b4_hi: 123, out_lo: 1792, out_hi: 1920 },
-                crate::config::NpuDecoderStripMeta { input: "x_15".into(), b4_lo: 117, b4_hi: 128, out_lo: 1920, out_hi: 2048 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 0, b4_hi: 11, out_lo: 0, out_hi: 128 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 5, b4_hi: 19, out_lo: 128, out_hi: 256 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 13, b4_hi: 27, out_lo: 256, out_hi: 384 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 21, b4_hi: 35, out_lo: 384, out_hi: 512 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 29, b4_hi: 43, out_lo: 512, out_hi: 640 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 37, b4_hi: 51, out_lo: 640, out_hi: 768 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 45, b4_hi: 59, out_lo: 768, out_hi: 896 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 53, b4_hi: 67, out_lo: 896, out_hi: 1024 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 61, b4_hi: 75, out_lo: 1024, out_hi: 1152 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 69, b4_hi: 83, out_lo: 1152, out_hi: 1280 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 77, b4_hi: 91, out_lo: 1280, out_hi: 1408 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 85, b4_hi: 99, out_lo: 1408, out_hi: 1536 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 93, b4_hi: 107, out_lo: 1536, out_hi: 1664 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 101, b4_hi: 115, out_lo: 1664, out_hi: 1792 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 109, b4_hi: 123, out_lo: 1792, out_hi: 1920 },
+                crate::config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 117, b4_hi: 128, out_lo: 1920, out_hi: 2048 },
             ],
-            micro_kernel: None,
+            micro_kernel: Some(crate::config::NpuDecoderMicroKernelMeta {
+                lo_subgraph: "dec_tail_lo".into(),
+                mid_subgraph: "dec_tail_mid".into(),
+                hi_subgraph: "dec_tail_hi".into(),
+                x_input: "x".into(),
+                snake_table_shape: [14, 2, 4],
+                snake_inputs: vec![
+                    crate::config::NpuDecoderSnakeInputMeta { name: "a".into(), row: 0, offset: 0, len: 2 },
+                    crate::config::NpuDecoderSnakeInputMeta { name: "b".into(), row: 1, offset: 2, len: 2 },
+                ],
+                mid_snake_f32_le_b64: snake_b64,
+            }),
         },
     }
 }
@@ -3900,7 +3921,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     let ev = events.lock().unwrap().clone();
     let rel_pos = ev.iter().position(|s| s == "on_npu_released").expect("on_npu_released must fire");
     assert_eq!(rel_pos, ev.len() - 1, "on_npu_released must fire strictly after final dec_tail: {ev:?}");
-    assert!(ev.iter().any(|s| s == "dec_tail"));
+    assert!(ev.iter().any(|s| s == "dec_tail_mid"));
 
     // 3. park_resident_npu clears lm, flow, AND dec.
     pipe.park_resident_npu().unwrap();
@@ -3923,7 +3944,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     let cancel = CancelToken::new();
     let _ = pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
     let _ = pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Flow, &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"], PerfHint::Balanced, true, &cancel).unwrap();
-    pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel).unwrap();
+    pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"], PerfHint::Balanced, true, &cancel).unwrap();
     {
         let g = pipe_fb.resident.lock().unwrap();
         assert!(g.dual_residency_enabled, "dual residency should stay enabled when lm+dec coexist");
@@ -3945,7 +3966,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     let pipe_fb2 = AceMusicPipeline::with_backend_and_npu_decoder(assets, tmp.0.clone(), cfg, be_fb2, meta).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let _ = pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
     let _ = pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Flow, &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"], PerfHint::Balanced, true, &cancel).unwrap();
-    pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel).unwrap();
+    pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"], PerfHint::Balanced, true, &cancel).unwrap();
     {
         let g = pipe_fb2.resident.lock().unwrap();
         assert!(!g.dual_residency_enabled && !g.triple_residency_enabled);
@@ -4072,7 +4093,7 @@ fn triple_residency_fallback_avoids_thrash_and_park_resets_flags() {
     });
     let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone()).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let flow_ids = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
-    let dec_ids = ["dec_pre", "dec_front", "dec_tail"];
+    let dec_ids = ["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"];
     let cancel = CancelToken::new();
 
     // 1. 2-slot backend: ensure_triple_resident_unlocked disables triple_residency_enabled, returns Ok(None),
@@ -4157,7 +4178,7 @@ fn ace_loaded_model_reports_live_residency_and_footprint() {
     let cancel = CancelToken::new();
     let _ = model
         .pipeline()
-        .ensure_resident_slot(&model.pipeline().cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel)
+        .ensure_resident_slot(&model.pipeline().cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"], PerfHint::Balanced, true, &cancel)
         .unwrap();
     assert_eq!(model.residency(), ResidencyState::Active);
     let fp1 = model.memory_footprint();
@@ -4274,7 +4295,7 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
         &pipe.cfg,
         music::shard_ids(),
         &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"],
-        &["dec_pre", "dec_front", "dec_tail"],
+        &["dec_pre", "dec_front", "dec_tail_lo", "dec_tail_mid", "dec_tail_hi"],
         PerfHint::Burst,
         PerfHint::Balanced,
         PerfHint::Balanced,

@@ -300,7 +300,7 @@ int32_t voice_accel_prepare_cache_v3(
 
 ## 5. 资产与缓存体系：`.qtts` 单一真相源 + 零投毒
 
-当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/cpu/repack.rs` 的 `QRPK0003` 与 `plugins/voice-plugin-qnn/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）；QNN 插件自身已按 4 种执行器模式模块化拆至 `plugins/voice-plugin-qnn/src/`（`exec_stateless.cpp`、`exec_kv.cpp`、`exec_recurrent.cpp`、`exec_kv_pair.cpp`）：
+当前各派生缓存由对应模块各自管理（`crates/voice-hal/src/cpu/repack.rs` 的 `QRPK0003` 与 `plugins/common/cache_identity.h` 的 `accel_bundle_manifest.json` 校验）；QNN 插件自身已按 4 种执行器模式模块化拆至 `plugins/voice-plugin-qnn/src/`（`exec_stateless.cpp`、`exec_kv.cpp`、`exec_recurrent.cpp`、`exec_kv_pair.cpp`）：
 
 ```text
 <cache_dir>/

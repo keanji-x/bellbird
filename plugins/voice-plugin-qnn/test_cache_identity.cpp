@@ -1,7 +1,7 @@
 // Host regression test for PR #1 Review Item 1:
 // Verifies FIPS 180-4 SHA-256 and proves switching W8A16 -> W8A8 -> W8A16 in one shared
 // cache directory yields distinct graph-bound cache entries and selects the exact active graph.
-#include "cache_identity.h"
+#include "../common/cache_identity.h"
 #include "src/qnn_perf.h"
 #include "graph_plan.h"
 

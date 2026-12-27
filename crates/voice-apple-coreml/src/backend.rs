@@ -85,17 +85,6 @@ pub(crate) struct LazyCoreMlFn {
 }
 
 impl LazyCoreMlFn {
-    #[allow(dead_code)]
-    pub(crate) fn new(mlc_path: PathBuf, function_name: Option<&str>) -> Self {
-        Self {
-            mlc_path,
-            function_name: function_name.map(str::to_string),
-            tag: None,
-            model: OnceLock::new(),
-            open_mu: Mutex::new(()),
-        }
-    }
-
     pub(crate) fn new_tagged(
         mlc_path: PathBuf,
         function_name: Option<&str>,
