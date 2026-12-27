@@ -5,6 +5,7 @@ import io.bellbird.tts.music.CrossfadeTrigger
 import io.bellbird.tts.music.DualSlotPlaybackCoordinator
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicPrebufferThermalGate
+import io.bellbird.tts.music.MusicSessionCache
 import io.bellbird.tts.music.PauseCrossfadeSignal
 import io.bellbird.tts.music.RollingStereoPcmBuffer
 import io.bellbird.tts.music.StatefulHeadFadeIn
@@ -17,6 +18,7 @@ import io.bellbird.tts.music.runStreamingSegmentLoop
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -710,6 +712,54 @@ class MusicWave4TransitionsTest {
         assertEquals("hf_b", restoredB?.segmentId)
         assertEquals("hf_b", out.nextBuffered?.segmentId)
         assertEquals(-1, seekTarget.get())
+    }
+
+    @Test
+    fun wave4R4P1_2_earlyProducedBWhileAIsActivePreservesACursorUntilBActivates() {
+        val dir = Files.createTempDirectory("wave4_r4_eof_cursor").toFile()
+        try {
+            val cache = MusicSessionCache(dir, minDurationMs = 0L)
+            val pcmA = constantStereoPcm(48_000, 3_000)
+            val pcmB = constantStereoPcm(48_000, -3_000)
+
+            cache.recordTrack(
+                pcm = pcmA,
+                title = "Track A",
+                presetId = "lofi_piano",
+                seed = 1L,
+                bpm = 84,
+                caption = "piano",
+                id = "seg_a",
+                createdAtMs = 1_000L,
+                positionMs = 750L,
+                updateCursor = true,
+            )
+
+            // Background production records B with updateCursor = false, preserving A's cursor.
+            val savedB = cache.recordProducedAsset(
+                pcm = pcmB,
+                title = "Track B",
+                presetId = "lofi_piano",
+                seed = 2L,
+                bpm = 84,
+                caption = "piano",
+                id = "seg_b",
+                createdAtMs = 2_000L,
+            )
+            assertEquals("seg_b", savedB?.id)
+            val afterProducedB = cache.loadHistory()
+            assertEquals("seg_a", afterProducedB.lastTrackId)
+            assertEquals(750L, afterProducedB.lastPositionMs)
+            assertEquals(listOf("seg_b", "seg_a"), afterProducedB.tracks.map { it.id })
+
+            // Activating B updates the persistent resume cursor to B's playback position.
+            assertTrue(cache.updatePlaybackCursor("seg_b", 420L))
+            val afterActiveB = cache.loadHistory()
+            assertEquals("seg_b", afterActiveB.lastTrackId)
+            assertEquals(420L, afterActiveB.lastPositionMs)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

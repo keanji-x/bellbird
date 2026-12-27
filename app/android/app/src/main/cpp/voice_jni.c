@@ -16,7 +16,7 @@ static int jni_clear_if_exception(JNIEnv* env) {
 }
 
 static void write_status(JNIEnv* env, jintArray j_out_status, VoiceStatus st) {
-    if (!j_out_status || (*env)->ExceptionCheck(env)) {
+    if (!j_out_status || jni_clear_if_exception(env)) {
         return;
     }
     jsize len = (*env)->GetArrayLength(env, j_out_status);
@@ -489,9 +489,12 @@ Java_io_bellbird_tts_EngineBridge_nativeBatchReadPcmInto(
         (jint)meta.sentence_done,
         (jint)meta.is_final
     };
-    if (!(*env)->ExceptionCheck(env)) {
-        (*env)->SetIntArrayRegion(env, j_out_meta, 0, 4, meta_arr);
-        jni_clear_if_exception(env);
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
+    }
+    (*env)->SetIntArrayRegion(env, j_out_meta, 0, 4, meta_arr);
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
     }
     return (jint)status;
 }
@@ -625,8 +628,9 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromPcm(
     }
     jstring result = utf8_to_jstring(env, out_json);
     voice_free_string(out_json);
-    if (jni_clear_if_exception(env)) {
+    if (jni_clear_if_exception(env) || !result) {
         if (result) (*env)->DeleteLocalRef(env, result);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     return result;
@@ -694,8 +698,9 @@ Java_io_bellbird_tts_EngineBridge_nativeCreateVoiceFromStyle(
     }
     jstring result = utf8_to_jstring(env, out_json);
     voice_free_string(out_json);
-    if (jni_clear_if_exception(env)) {
+    if (jni_clear_if_exception(env) || !result) {
         if (result) (*env)->DeleteLocalRef(env, result);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     return result;
@@ -762,8 +767,9 @@ Java_io_bellbird_tts_EngineBridge_nativeRenameCustomVoice(
     }
     jstring result = utf8_to_jstring(env, out_json);
     voice_free_string(out_json);
-    if (jni_clear_if_exception(env)) {
+    if (jni_clear_if_exception(env) || !result) {
         if (result) (*env)->DeleteLocalRef(env, result);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     return result;
@@ -830,8 +836,9 @@ Java_io_bellbird_tts_EngineBridge_nativeImportAnchorWav(
     }
     jstring result = utf8_to_jstring(env, out_json);
     voice_free_string(out_json);
-    if (jni_clear_if_exception(env)) {
+    if (jni_clear_if_exception(env) || !result) {
         if (result) (*env)->DeleteLocalRef(env, result);
+        write_status(env, j_out_status, VOICE_ERR_INTERNAL);
         return NULL;
     }
     return result;
@@ -1189,9 +1196,12 @@ Java_io_bellbird_tts_EngineBridge_nativeReadPcmInto(
     );
 
     jint meta_arr[2] = { (jint)meta.bytes_written, (jint)meta.is_final };
-    if (!(*env)->ExceptionCheck(env)) {
-        (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
-        jni_clear_if_exception(env);
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
+    }
+    (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
     }
     return (jint)status;
 }
@@ -1467,9 +1477,12 @@ Java_io_bellbird_tts_EngineBridge_nativeMusicReadPcmInto(
         &meta
     );
     jint meta_arr[2] = { (jint)meta.bytes_written, (jint)meta.is_final };
-    if (!(*env)->ExceptionCheck(env)) {
-        (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
-        jni_clear_if_exception(env);
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
+    }
+    (*env)->SetIntArrayRegion(env, j_out_meta, 0, 2, meta_arr);
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
     }
     return (jint)status;
 }
@@ -1494,7 +1507,10 @@ Java_io_bellbird_tts_EngineBridge_nativeMusicGetProgress(
         (const BellbirdMusicStreamHandle*)(uintptr_t)stream_ptr,
         &prog
     );
-    if (status == VOICE_OK && !(*env)->ExceptionCheck(env)) {
+    if (jni_clear_if_exception(env)) {
+        return (jint)VOICE_ERR_INTERNAL;
+    }
+    if (status == VOICE_OK) {
         jlong vals[5] = {
             (jlong)prog.stage,
             (jlong)prog.current,
@@ -1504,7 +1520,9 @@ Java_io_bellbird_tts_EngineBridge_nativeMusicGetProgress(
         };
         jsize copy_len = (out_len >= 5) ? 5 : 4;
         (*env)->SetLongArrayRegion(env, j_out_progress, 0, copy_len, vals);
-        jni_clear_if_exception(env);
+        if (jni_clear_if_exception(env)) {
+            return (jint)VOICE_ERR_INTERNAL;
+        }
     }
     return (jint)status;
 }
