@@ -66,6 +66,8 @@ class StatefulCachedGraph(Graph):
         calib=None,
         tap_layer=None,
         emit_gdn_trace=False,
+        emit_align_attn_head=None,
+        align_prefix_cap=None,
     ):
         super().__init__(weights, "lm", n, quant=quant, calib=calib)
         if n < 1:
@@ -76,6 +78,13 @@ class StatefulCachedGraph(Graph):
             raise ValueError("StatefulCachedGraph requires layers=4")
         if emit_gdn_trace and n not in TRACE_VERIFY_SIZES:
             raise ValueError("emit_gdn_trace is defined for verify block n=8 or n=9")
+        if (emit_align_attn_head is None) != (align_prefix_cap is None):
+            raise ValueError("emit_align_attn_head and align_prefix_cap must both be set or both be None")
+        if emit_align_attn_head is not None:
+            if not (0 <= emit_align_attn_head < 8):
+                raise ValueError(f"emit_align_attn_head={emit_align_attn_head} out of range 0..8")
+            if not (0 < align_prefix_cap <= capacity):
+                raise ValueError(f"align_prefix_cap={align_prefix_cap} out of range 1..={capacity}")
         self.capacity = capacity
         # Reserve room for chunk >= 16 so n=1, verify block, and prefill share identical ctrl_width.
         self.ctrl_width, self.gdn_rows = layout(capacity, layers=layers, min_chunk=max(n, 16))
@@ -90,6 +99,9 @@ class StatefulCachedGraph(Graph):
         self.tap_layer = tap_layer
         self.emit_gdn_trace = emit_gdn_trace
         self.gdn_trace_parts = []
+        self.emit_align_attn_head = emit_align_attn_head
+        self.align_prefix_cap = align_prefix_cap
+        self.align_attn_out = None
 
     def read_gdn(self, *dims):
         rows, rem = divmod(int(np.prod(dims)), WIDTH)
@@ -151,7 +163,13 @@ class StatefulCachedGraph(Graph):
         biased = self.op(
             "Add", logits, self.cut(self.control, 1, 64, 64 + self.capacity + self.n)
         )
-        return self.op("MatMul", self.op("Softmax", biased, axis=-1), v)
+        probs = self.op("Softmax", biased, axis=-1)
+        if self.emit_align_attn_head is not None:
+            head_slice = self.cut(probs, 0, self.emit_align_attn_head, self.emit_align_attn_head + 1)
+            prefix_slice = self.cut(head_slice, 2, 0, self.align_prefix_cap)
+            reshaped = self.op("Reshape", prefix_slice, [self.n, self.align_prefix_cap])
+            self.align_attn_out = self.op("Cast", reshaped, to=onnx.TensorProto.FLOAT16)
+        return self.op("MatMul", probs, v)
 
     def _named_output(self, tensor, name):
         self.op("Identity", tensor)
@@ -206,6 +224,13 @@ class StatefulCachedGraph(Graph):
             outputs.append(
                 onnx.helper.make_tensor_value_info("gdn_trace", tp.FLOAT16, [3 * TRACE_ROWS_PER_LAYER, WIDTH])
             )
+        if self.emit_align_attn_head is not None:
+            if self.align_attn_out is None:
+                raise ValueError("align_attn_out was not captured during shard build")
+            self._named_output(self.align_attn_out, "align_attn")
+            outputs.append(
+                onnx.helper.make_tensor_value_info("align_attn", tp.FLOAT16, [n, self.align_prefix_cap])
+            )
         graph = onnx.helper.make_graph(
             self.nodes, f"ace_lm_stateful_{index}", inputs, outputs, list(self.params.values())
         )
@@ -232,6 +257,8 @@ def build(
     calib=None,
     tap_layer=None,
     emit_gdn_trace=False,
+    emit_align_attn_head=None,
+    align_prefix_cap=None,
 ):
     if name in ("write", "inject"):
         export(weights, name, path, rows=n, quant=quant, calib=calib)
@@ -248,6 +275,8 @@ def build(
         calib=calib,
         tap_layer=tap_layer,
         emit_gdn_trace=emit_gdn_trace,
+        emit_align_attn_head=emit_align_attn_head,
+        align_prefix_cap=align_prefix_cap,
     ).shard(index, path)
 
 

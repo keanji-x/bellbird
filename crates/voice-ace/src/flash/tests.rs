@@ -43,7 +43,7 @@ fn flat_bundle_uses_bundle_dir_and_requires_bound_model_fp() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
         dit_seq: 30, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24,
-        flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None,
+        flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: RenderProfiles::default(), solver_override: None,
     };
     assert!(f_ok.verify_bound_assets(&cfg, &assets).is_ok() && f_ok.verify_bound_assets(&cfg, &other).is_err() && f_no_fp.verify_bound_assets(&cfg, &assets).is_err());
@@ -784,7 +784,7 @@ fn select_decoder_tail_perf_hint_and_micro_kernel_fallback_specs() {
         dit_seq: 384, loop_depth: 1, dit_steps: 5, dit_cache: 4, tokens: 64,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 126,
         flat_layout: true, model_fp: Some([0x42; 16]),
-        dspark: None, short_dit: None, npu_decoder: None,
+        dspark: None, short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: RenderProfiles::default(), solver_override: None,
     };
     assert!(bundle_init_perf_overrides_with_env(&base_cfg, None, None).is_empty());
@@ -997,7 +997,7 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: config::LM_WIDTH,
             append_seq: Some(1), append_seqs: Some(vec![1, 4, 16]), markov_asset: None,
         }),
-        short_dit: None, npu_decoder: None,
+        short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: RenderProfiles::default(), solver_override: None,
     };
     let fb = bundle_fallback_specs(&cfg).unwrap();

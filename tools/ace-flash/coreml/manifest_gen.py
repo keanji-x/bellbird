@@ -12,7 +12,9 @@ Pure Python stdlib (zero `coremltools`, `torch`, or `numpy` dependency).
 from __future__ import annotations
 
 import json
+import math
 import re
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +64,10 @@ DEFAULT_TEXT_BUDGET = 510
 DEFAULT_PREFILL = 16
 DEFAULT_APPEND_SEQS: tuple[int, ...] = (1, 4, 16)
 DEFAULT_MARKOV_ASSET = "dspark_markov.bin"
+DEFAULT_ALIGN_SHARD = "music4"
+DEFAULT_ALIGN_LOOKAHEAD_MS = 700
+DEFAULT_ALIGN_BLANK_PROB = 0.20
+VALID_ALIGN_SHARDS: frozenset[str] = frozenset(f"music{i}" for i in range(6))
 
 BASE_LOGICAL_SUBGRAPHS: tuple[str, ...] = (
     "prompt0",
@@ -171,6 +177,42 @@ def validate_bundle_dims(
 _validate_manifest_dims = validate_bundle_dims
 
 
+def _validate_align_attn(
+    *,
+    capacity: int,
+    align_prefix_cap: int | None,
+    align_lookahead_ms: int,
+    align_blank_prob: float,
+    align_shard: str,
+) -> dict[str, Any] | None:
+    if align_prefix_cap is None:
+        return None
+    if align_shard not in VALID_ALIGN_SHARDS:
+        raise ValueError(f"align_shard={align_shard!r} must be one of music0..=music5")
+    if not _is_strict_int(align_prefix_cap) or not (0 < align_prefix_cap <= capacity):
+        raise ValueError(f"align_prefix_cap={align_prefix_cap!r} must be in 1..={capacity}")
+    if not _is_strict_int(align_lookahead_ms) or not (0 <= align_lookahead_ms <= 5000):
+        raise ValueError(f"align_lookahead_ms={align_lookahead_ms!r} must be in 0..=5000")
+    if (
+        isinstance(align_blank_prob, bool)
+        or not isinstance(align_blank_prob, (int, float))
+        or not math.isfinite(align_blank_prob)
+        or not (0.0 < align_blank_prob < 1.0)
+    ):
+        raise ValueError(f"align_blank_prob={align_blank_prob!r} must be finite in (0.0, 1.0)")
+    f32_val = struct.unpack("<f", struct.pack("<f", float(align_blank_prob)))[0]
+    if not (0.0 < f32_val < 1.0):
+        raise ValueError(
+            f"align_blank_prob={align_blank_prob!r} rounds to {f32_val!r} in f32 (must be strictly in (0.0, 1.0))"
+        )
+    return {
+        "shard": align_shard,
+        "prefix_cap": int(align_prefix_cap),
+        "lookahead_ms": int(align_lookahead_ms),
+        "blank_prob": float(align_blank_prob),
+    }
+
+
 def build_coreml_manifest(
     *,
     model_fp: str,
@@ -184,6 +226,10 @@ def build_coreml_manifest(
     append_seqs: tuple[int, ...] | list[int] = DEFAULT_APPEND_SEQS,
     markov_asset: str = DEFAULT_MARKOV_ASSET,
     quant_label: str = "p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_q4",
+    align_prefix_cap: int | None = None,
+    align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
+    align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
+    align_shard: str = DEFAULT_ALIGN_SHARD,
 ) -> dict[str, Any]:
     """Build `accel_bundle_manifest.json` matching `bundle.rs`, `config.rs`, and `manifest.rs`."""
     if not MODEL_FP_RE.match(model_fp):
@@ -198,7 +244,37 @@ def build_coreml_manifest(
         append_seqs=append_seqs,
         dit_seq=dit_seq,
     )
+    align_meta = _validate_align_attn(
+        capacity=capacity,
+        align_prefix_cap=align_prefix_cap,
+        align_lookahead_ms=align_lookahead_ms,
+        align_blank_prob=align_blank_prob,
+        align_shard=align_shard,
+    )
     subgraphs = list(BASE_LOGICAL_SUBGRAPHS) + list(DSPARK_LOGICAL_SUBGRAPHS)
+    ace_bundle: dict[str, Any] = {
+        "varlen": True,
+        "capacity": int(capacity),
+        "frames": int(frames),
+        "prompt_max": int(prompt_max),
+        "lyrics_max": int(lyrics_max),
+        "text_budget": int(text_budget),
+        "dit_seq": int(resolved_dit_seq),
+        "prefill": int(prefill),
+        "dspark": {
+            "block_size": DSPARK_BLOCK_SIZE,
+            "verify_n": DSPARK_VERIFY_N,
+            "layers": DSPARK_LAYERS,
+            "kv_heads": DSPARK_KV_HEADS,
+            "head_dim": DSPARK_HEAD_DIM,
+            "width": DSPARK_WIDTH,
+            "append_seq": 1,
+            "append_seqs": seqs,
+            "markov_asset": markov_asset,
+        },
+    }
+    if align_meta is not None:
+        ace_bundle["align_attn"] = align_meta
     manifest: dict[str, Any] = {
         "schema_version": 1,
         "backend_id": "coreml",
@@ -209,27 +285,7 @@ def build_coreml_manifest(
             "ane_subgraphs": "cpuAndNeuralEngine",
             "vocoder_256": "cpuAndNeuralEngine",
         },
-        "ace_bundle": {
-            "varlen": True,
-            "capacity": int(capacity),
-            "frames": int(frames),
-            "prompt_max": int(prompt_max),
-            "lyrics_max": int(lyrics_max),
-            "text_budget": int(text_budget),
-            "dit_seq": int(resolved_dit_seq),
-            "prefill": int(prefill),
-            "dspark": {
-                "block_size": DSPARK_BLOCK_SIZE,
-                "verify_n": DSPARK_VERIFY_N,
-                "layers": DSPARK_LAYERS,
-                "kv_heads": DSPARK_KV_HEADS,
-                "head_dim": DSPARK_HEAD_DIM,
-                "width": DSPARK_WIDTH,
-                "append_seq": 1,
-                "append_seqs": seqs,
-                "markov_asset": markov_asset,
-            },
-        },
+        "ace_bundle": ace_bundle,
         "subgraphs": subgraphs,
     }
     encoded = json.dumps(manifest, indent=2).encode("utf-8")
@@ -249,6 +305,10 @@ def build_coreml_audits(
     prefill: int = DEFAULT_PREFILL,
     append_seqs: tuple[int, ...] | list[int] = DEFAULT_APPEND_SEQS,
     source_sha256: str = ZERO_SHA256,
+    align_prefix_cap: int | None = None,
+    align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
+    align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
+    align_shard: str = DEFAULT_ALIGN_SHARD,
 ) -> dict[str, dict[str, Any]]:
     """Build all 20 logical `<id>.audit.json` dicts matching `voice-ace` and `bundle.rs`."""
     if len(source_sha256) != 64 or not all(c in "0123456789abcdef" for c in source_sha256):
@@ -262,6 +322,13 @@ def build_coreml_audits(
         prefill=prefill,
         append_seqs=append_seqs,
         dit_seq=dit_seq,
+    )
+    align_meta = _validate_align_attn(
+        capacity=capacity,
+        align_prefix_cap=align_prefix_cap,
+        align_lookahead_ms=align_lookahead_ms,
+        align_blank_prob=align_blank_prob,
+        align_shard=align_shard,
     )
     dit_seq = resolved_dit_seq
     cw = lm_ctrl_width(capacity, max(prefill, 16))
@@ -298,6 +365,23 @@ def build_coreml_audits(
         }
         if i in DSPARK_TAP_SHARDS:
             v8_out["tap_out"] = [DSPARK_VERIFY_N, LM_WIDTH]
+        dec_out: dict[str, list[int]] = {
+            "hidden_out": [1, LM_WIDTH],
+            "gdn_out": [DSPARK_GDN_ROWS, DSPARK_GDN_HEAD_DIM],
+            "k_new": [2, 1, DSPARK_HEAD_DIM],
+            "v_new": [2, 1, DSPARK_HEAD_DIM],
+        }
+        pf_out: dict[str, list[int]] = {
+            "hidden_out": [prefill, LM_WIDTH],
+            "gdn_out": [DSPARK_GDN_ROWS, DSPARK_GDN_HEAD_DIM],
+            "k_new": [2, prefill, DSPARK_HEAD_DIM],
+            "v_new": [2, prefill, DSPARK_HEAD_DIM],
+        }
+        if align_meta is not None and sg_id == align_meta["shard"]:
+            pcap = align_meta["prefix_cap"]
+            dec_out["align_attn"] = [1, pcap]
+            pf_out["align_attn"] = [prefill, pcap]
+            v8_out["align_attn"] = [DSPARK_VERIFY_N, pcap]
         audits[sg_id] = {
             "subgraph": sg_id,
             "backend": "coreml:ane",
@@ -309,12 +393,7 @@ def build_coreml_audits(
                 "k_in": [2, capacity, DSPARK_HEAD_DIM],
                 "v_in": [2, capacity, DSPARK_HEAD_DIM],
             },
-            "outputs": {
-                "hidden_out": [1, LM_WIDTH],
-                "gdn_out": [DSPARK_GDN_ROWS, DSPARK_GDN_HEAD_DIM],
-                "k_new": [2, 1, DSPARK_HEAD_DIM],
-                "v_new": [2, 1, DSPARK_HEAD_DIM],
-            },
+            "outputs": dec_out,
             "pf_inputs": {
                 "hidden_in": [prefill, LM_WIDTH],
                 "ctrl_in": [prefill, cw],
@@ -322,12 +401,7 @@ def build_coreml_audits(
                 "k_in": [2, capacity, DSPARK_HEAD_DIM],
                 "v_in": [2, capacity, DSPARK_HEAD_DIM],
             },
-            "pf_outputs": {
-                "hidden_out": [prefill, LM_WIDTH],
-                "gdn_out": [DSPARK_GDN_ROWS, DSPARK_GDN_HEAD_DIM],
-                "k_new": [2, prefill, DSPARK_HEAD_DIM],
-                "v_new": [2, prefill, DSPARK_HEAD_DIM],
-            },
+            "pf_outputs": pf_out,
             "v8_inputs": {
                 "hidden_in": [DSPARK_VERIFY_N, LM_WIDTH],
                 "ctrl_in": [DSPARK_VERIFY_N, cw],
@@ -445,6 +519,10 @@ def write_coreml_manifest_and_audits(
     append_seqs: tuple[int, ...] | list[int] = DEFAULT_APPEND_SEQS,
     quant_label: str = "p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_q4",
     source_sha256: str = ZERO_SHA256,
+    align_prefix_cap: int | None = None,
+    align_lookahead_ms: int = DEFAULT_ALIGN_LOOKAHEAD_MS,
+    align_blank_prob: float = DEFAULT_ALIGN_BLANK_PROB,
+    align_shard: str = DEFAULT_ALIGN_SHARD,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Write `accel_bundle_manifest.json` and all 20 `<id>.audit.json` files into `out_dir`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -459,6 +537,10 @@ def write_coreml_manifest_and_audits(
         prefill=prefill,
         append_seqs=append_seqs,
         quant_label=quant_label,
+        align_prefix_cap=align_prefix_cap,
+        align_lookahead_ms=align_lookahead_ms,
+        align_blank_prob=align_blank_prob,
+        align_shard=align_shard,
     )
     audits = build_coreml_audits(
         capacity=capacity,
@@ -470,6 +552,10 @@ def write_coreml_manifest_and_audits(
         prefill=prefill,
         append_seqs=append_seqs,
         source_sha256=source_sha256,
+        align_prefix_cap=align_prefix_cap,
+        align_lookahead_ms=align_lookahead_ms,
+        align_blank_prob=align_blank_prob,
+        align_shard=align_shard,
     )
     for sg_id, doc in audits.items():
         (out_dir / f"{sg_id}.audit.json").write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")

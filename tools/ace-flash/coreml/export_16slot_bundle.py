@@ -41,6 +41,9 @@ from coreml.compat_gate import (  # noqa: E402
     validate_mlmodelc_tree,
 )
 from coreml.manifest_gen import (  # noqa: E402
+    DEFAULT_ALIGN_BLANK_PROB,
+    DEFAULT_ALIGN_LOOKAHEAD_MS,
+    DEFAULT_ALIGN_SHARD,
     DEFAULT_APPEND_SEQS,
     DEFAULT_CAPACITY,
     DEFAULT_FRAMES,
@@ -106,8 +109,9 @@ def _validate_reuse_manifest(
     lyrics_max: int,
     text_budget: int,
     dit_seq: int,
-) -> None:
-    """Verify source `reuse_dir/accel_bundle_manifest.json` core dims match target params.
+    prefill: int = DEFAULT_PREFILL,
+) -> dict | None:
+    """Verify source `reuse_dir/accel_bundle_manifest.json` core dims match and return optional `align_attn`.
 
     Note: `model_fp` is intentionally allowed to differ so slim `--omit-vk-blob` parent `.qtts`
     containers can re-bind unchanged `.mlmodelc` graphs to a new `cpu_stages.qtts` + manifest.
@@ -136,6 +140,7 @@ def _validate_reuse_manifest(
         "lyrics_max": lyrics_max,
         "text_budget": text_budget,
         "dit_seq": dit_seq,
+        "prefill": prefill,
     }
     for key, want in expected.items():
         got = ace.get(key)
@@ -143,6 +148,11 @@ def _validate_reuse_manifest(
             raise ValueError(
                 f"--reuse-coreml-dir manifest ace_bundle[{key!r}]={got!r} disagrees with requested {key}={want!r}"
             )
+
+    src_align = ace.get("align_attn")
+    if src_align is not None and not isinstance(src_align, dict):
+        raise ValueError(f"--reuse-coreml-dir manifest align_attn must be a JSON object, got {src_align!r}")
+    return src_align
 
 
 def _stage_reused_coreml_models(reuse_dir: Path, stage_dir: Path) -> None:
@@ -181,6 +191,7 @@ def _export_fresh_coreml_models(
     frames: int,
     dit_seq: int,
     compile_bin: Path | None,
+    align_prefix_cap: int | None = None,
 ) -> None:
     """Export all 16 core ANE `.mlmodelc` models + mandatory `head.mlmodelc`."""
     import coremltools as ct
@@ -231,7 +242,16 @@ def _export_fresh_coreml_models(
         name = f"music{s_idx}"
         fns = []
         for fn_name, n, ev in (("decode_1", 1, False), ("verify_8", 8, True), ("prefill_16", 16, False)):
-            mod = al.build_lm_shard_module(weights, s_idx, n, capacity=capacity, emit_verify=ev)
+            emit_align = align_prefix_cap is not None and s_idx == al.DEFAULT_ALIGN_ATTN_SHARD
+            mod = al.build_lm_shard_module(
+                weights,
+                s_idx,
+                n,
+                capacity=capacity,
+                emit_verify=ev,
+                emit_align_attn_head=(al.DEFAULT_ALIGN_ATTN_HEAD if emit_align else None),
+                align_prefix_cap=(align_prefix_cap if emit_align else None),
+            )
             ex = (
                 torch.randn(1, 2048, 1, n),
                 torch.ones(1, n, 32),
@@ -275,6 +295,8 @@ def _export_fresh_coreml_models(
                 outs.append(ct.TensorType("gdn_trace", dtype=np.float16))
                 if al.DSPARK_SHARD_TAP_LAYER[s_idx] is not None:
                     outs.append(ct.TensorType("tap_out", dtype=np.float16))
+            if emit_align:
+                outs.append(ct.TensorType("align_attn", dtype=np.float16))
             fns.append((fn_name, mod, ex, ins, outs))
         al.save_multifn_mlc(
             fns,
@@ -454,6 +476,7 @@ def assemble_16slot_bundle(
     lyrics_max: int = DEFAULT_LYRICS_MAX,
     text_budget: int = DEFAULT_TEXT_BUDGET,
     prefill: int = DEFAULT_PREFILL,
+    align_prefix_cap: int | None = None,
 ) -> Path:
     """Export or reuse 16 core ANE models + `head`, pack `cpu_stages.qtts`, validate, and publish."""
     validate_model_fp_hex(model_fp)
@@ -465,6 +488,15 @@ def assemble_16slot_bundle(
         lyrics_max=lyrics_max,
         text_budget=text_budget,
     )
+    if prefill != DEFAULT_PREFILL:
+        raise ValueError(
+            f"16-slot CoreML exporter requires fixed prefill={DEFAULT_PREFILL}, got prefill={prefill}"
+        )
+    if reuse_coreml_dir is not None and align_prefix_cap is not None:
+        raise ValueError(
+            "--align-prefix-cap cannot be combined with --reuse-coreml-dir "
+            "(reused .mlmodelc models have fixed outputs; align_attn is inherited from source manifest)"
+        )
     _assert_disjoint_output(
         out_dir,
         [
@@ -478,8 +510,12 @@ def assemble_16slot_bundle(
         ],
     )
 
+    eff_align_cap = align_prefix_cap
+    eff_align_shard = DEFAULT_ALIGN_SHARD
+    eff_align_lookahead = DEFAULT_ALIGN_LOOKAHEAD_MS
+    eff_align_blank = DEFAULT_ALIGN_BLANK_PROB
     if reuse_coreml_dir is not None:
-        _validate_reuse_manifest(
+        src_align = _validate_reuse_manifest(
             reuse_coreml_dir,
             capacity=capacity,
             frames=frames,
@@ -487,7 +523,21 @@ def assemble_16slot_bundle(
             lyrics_max=lyrics_max,
             text_budget=text_budget,
             dit_seq=dit_seq,
+            prefill=prefill,
         )
+        if src_align is not None:
+            allowed_keys = {"shard", "prefix_cap", "lookahead_ms", "blank_prob"}
+            extra = set(src_align) - allowed_keys
+            if extra or "shard" not in src_align or "prefix_cap" not in src_align or src_align["prefix_cap"] is None:
+                raise ValueError(f"--reuse-coreml-dir manifest align_attn has invalid keys/cap: {src_align!r}")
+            eff_align_cap = src_align["prefix_cap"]
+            eff_align_shard = src_align["shard"]
+            eff_align_lookahead = (
+                src_align["lookahead_ms"] if "lookahead_ms" in src_align else DEFAULT_ALIGN_LOOKAHEAD_MS
+            )
+            eff_align_blank = (
+                src_align["blank_prob"] if "blank_prob" in src_align else DEFAULT_ALIGN_BLANK_PROB
+            )
 
     out_resolved = out_dir.resolve()
     _assert_safe_output_dir(out_resolved, overwrite_nonempty=overwrite_nonempty)
@@ -521,6 +571,7 @@ def assemble_16slot_bundle(
                 frames=frames,
                 dit_seq=dit_seq,
                 compile_bin=compile_bin,
+                align_prefix_cap=align_prefix_cap,
             )
 
         if not (stage_dir / "dspark_markov.bin").is_file() or (stage_dir / "dspark_markov.bin").is_symlink():
@@ -545,6 +596,10 @@ def assemble_16slot_bundle(
             dit_seq=dit_seq,
             prefill=prefill,
             quant_label=f"p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_{text_quant}",
+            align_prefix_cap=eff_align_cap,
+            align_shard=eff_align_shard,
+            align_lookahead_ms=eff_align_lookahead,
+            align_blank_prob=eff_align_blank,
         )
 
         # Gate staged output BEFORE touching `out_dir`.
@@ -590,6 +645,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
     p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
     p.add_argument("--prefill", type=int, default=DEFAULT_PREFILL)
+    p.add_argument(
+        "--align-prefix-cap",
+        type=int,
+        default=None,
+        help="Optional prefix key cap (e.g. 512) to emit music4 align_attn output",
+    )
     return p
 
 
@@ -633,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
         lyrics_max=args.lyrics_max,
         text_budget=args.text_budget,
         prefill=args.prefill,
+        align_prefix_cap=args.align_prefix_cap,
     )
     print(f"Assembled 16-slot CoreML bundle at {out} (model_fp={fp_hex})")
     return 0

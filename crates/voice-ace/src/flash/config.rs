@@ -101,6 +101,54 @@ impl DsparkMeta {
     }
 }
 
+fn default_align_lookahead_ms() -> u32 { 700 }
+fn default_align_blank_prob() -> f32 { 0.20 }
+
+/// Optional native lyric-alignment attention output metadata declared in manifests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlignAttnMeta {
+    pub shard: String,
+    pub prefix_cap: usize,
+    #[serde(default = "default_align_lookahead_ms")]
+    pub lookahead_ms: u32,
+    #[serde(default = "default_align_blank_prob")]
+    pub blank_prob: f32,
+}
+
+impl AlignAttnMeta {
+    pub fn validate(&self, capacity: usize) -> Result<(), TtsError> {
+        if !matches!(
+            self.shard.as_str(),
+            "music0" | "music1" | "music2" | "music3" | "music4" | "music5"
+        ) {
+            return Err(invalid(format!(
+                "unsupported align_attn.shard {:?} (expected music0..=music5)",
+                self.shard
+            )));
+        }
+        if self.prefix_cap == 0 || self.prefix_cap > capacity {
+            return Err(invalid(format!(
+                "align_attn.prefix_cap={} out of range 1..={capacity}",
+                self.prefix_cap
+            )));
+        }
+        if self.lookahead_ms > 5_000 {
+            return Err(invalid(format!(
+                "align_attn.lookahead_ms={} exceeds max 5000",
+                self.lookahead_ms
+            )));
+        }
+        if !self.blank_prob.is_finite() || self.blank_prob <= 0.0 || self.blank_prob >= 1.0 {
+            return Err(invalid(format!(
+                "align_attn.blank_prob={} must be finite in (0.0, 1.0)",
+                self.blank_prob
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Optional short-window DiT metadata declared in manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ShortDitMeta {
@@ -977,6 +1025,7 @@ pub struct AceConfig {
     pub dspark: Option<DsparkMeta>,
     pub short_dit: Option<ShortDitMeta>,
     pub npu_decoder: Option<NpuDecoderMeta>,
+    pub align_attn: Option<AlignAttnMeta>,
     pub render_profiles: RenderProfiles,
     pub solver_override: Option<crate::flow::FlowSolverSpec>,
 }
@@ -1006,6 +1055,7 @@ struct AceBundleMeta {
     #[serde(default)] decoder_backend: Option<String>,
     #[serde(default)] dspark: Option<DsparkMeta>, #[serde(default)] short_dit: Option<ShortDitMeta>,
     #[serde(default)] npu_decoder: Option<NpuDecoderMeta>,
+    #[serde(default)] align_attn: Option<AlignAttnMeta>,
     #[serde(default)] render_profiles: RenderProfiles,
 }
 
@@ -1105,6 +1155,7 @@ impl AceConfig {
                 text_budget: b.text_budget,
                 flat_layout: true, model_fp: fp, dspark: b.dspark, short_dit: b.short_dit,
                 npu_decoder: b.npu_decoder,
+                align_attn: b.align_attn,
                 render_profiles, solver_override: None,
             }
         };
@@ -1184,6 +1235,9 @@ impl AceConfig {
         }
         if let Some(ref nd) = self.npu_decoder {
             nd.validate()?;
+        }
+        if let Some(ref aa) = self.align_attn {
+            aa.validate(self.capacity)?;
         }
         Ok(())
     }
