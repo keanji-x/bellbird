@@ -371,10 +371,11 @@ public final class AppleAudioHost: @unchecked Sendable {
     @discardableResult
     private func scheduleSlicesOnOutputQueue(_ slices: [OutputSlice], pauseBeforeFirst: Bool = false) -> Bool {
         guard !slices.isEmpty else { return true }; let ctrlQ = controlQueue
-        let failure: (Error, UInt64, UInt64, String)? = onOutputQueue { () -> (Error, UInt64, UInt64, String)? in
+        var failure: (err: any Error, hGen: UInt64, ep: UInt64, segId: String)?
+        onOutputQueue {
             var didPause = false
             for slice in slices where !slice.data.isEmpty {
-                guard withStateLock({ (hostGeneration == slice.hostGen && playbackEpoch == slice.epoch) || (slice.allowPrecommitted && precommittedNext?.gen == slice.hostGen && precommittedNext?.epoch == slice.epoch) }) else { return nil }
+                guard withStateLock({ (hostGeneration == slice.hostGen && playbackEpoch == slice.epoch) || (slice.allowPrecommitted && precommittedNext?.gen == slice.hostGen && precommittedNext?.epoch == slice.epoch) }) else { return }
                 if pauseBeforeFirst && !didPause { outputPort.pause(); didPause = true }
                 var offset = 0
                 while offset < slice.data.count {
@@ -382,17 +383,17 @@ public final class AppleAudioHost: @unchecked Sendable {
                     let chunk = (offset == 0 && end == slice.data.count) ? slice.data : Data(slice.data[offset..<end])
                     let useConsumed = (end == slice.data.count) && slice.lastUsesConsumed, frames = (useConsumed || slice.countsTowardProgress) ? (chunk.count / Self.frameBytes) : 0
                     let hGen = slice.hostGen, ep = slice.epoch, isSt = slice.isStreamChunk; offset = end
-                    let cb: @Sendable () -> Void = useConsumed
-                        ? { [weak self] in self?.handleBodyLastChunkConsumed(hostGen: hGen, epoch: ep, frameCount: frames) }
-                        : { [weak self] in self?.handleChunkPlayedBack(hostGen: hGen, epoch: ep, frameCount: frames, isStreamChunk: isSt) }
-                    do { try outputPort.schedulePcm16(chunk, callbackMode: useConsumed ? .consumed : .playedBack) { ctrlQ.async(execute: cb) } } catch { return (error, hGen, ep, slice.segmentId) }
+                    let cb: @Sendable () -> Void
+                    if useConsumed { cb = { [weak self] in self?.handleBodyLastChunkConsumed(hostGen: hGen, epoch: ep, frameCount: frames) } }
+                    else { cb = { [weak self] in self?.handleChunkPlayedBack(hostGen: hGen, epoch: ep, frameCount: frames, isStreamChunk: isSt) } }
+                    do { try outputPort.schedulePcm16(chunk, callbackMode: useConsumed ? .consumed : .playedBack) { ctrlQ.async { cb() } } }
+                    catch { failure = (error, hGen, ep, slice.segmentId); return }
                 }
             }
-            return nil
         }
-        guard let (err, hGen, ep, segId) = failure else { return true }
-        let target = withStateLock { (precommittedNext?.gen == hGen && precommittedNext?.epoch == ep) ? (hostGeneration, playbackEpoch) : (hGen, ep) }
-        failOrCancel(hostGen: target.0, epoch: target.1, expectedGenOnly: false, segmentId: segId, isCancel: false, message: String(describing: err)); return false
+        guard let fail = failure else { return true }
+        let target = withStateLock { (precommittedNext?.gen == fail.hGen && precommittedNext?.epoch == fail.ep) ? (hostGeneration, playbackEpoch) : (fail.hGen, fail.ep) }
+        failOrCancel(hostGen: target.0, epoch: target.1, expectedGenOnly: false, segmentId: fail.segId, isCancel: false, message: String(describing: fail.err)); return false
     }
     private static func splitBodyAndTail(pcm: Data) -> SplitPcm {
         let len = pcm.count, tailBytes = len < 2 * frameBytes ? 0 : len > tailRetentionBytes ? tailRetentionBytes
