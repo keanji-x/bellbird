@@ -6,6 +6,8 @@ public struct LyricStationeryView: View {
     public let viewModel: RadioViewModel
     public let editingDraft: LyricDraft?
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
     @FocusState private var titleFocused: Bool
     @State private var title: String
     @State private var blocks: [LyricBlock]
@@ -18,7 +20,9 @@ public struct LyricStationeryView: View {
             _title = State(initialValue: saved.title)
             _blocks = State(initialValue: saved.blocks)
         } else {
-            _title = State(initialValue: editingDraft?.title ?? "")
+            let rawTitle = editingDraft?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let initialTitle = (rawTitle == "Untitled" || rawTitle == "未命名词稿") ? "" : (editingDraft?.title ?? "")
+            _title = State(initialValue: initialTitle)
             let parsed = editingDraft.map { parseLyricsToBlocks($0.text) } ?? []
             _blocks = State(initialValue: parsed.isEmpty ? [LyricBlock(kind: .verse), LyricBlock(kind: .chorus)] : parsed)
         }
@@ -47,7 +51,7 @@ public struct LyricStationeryView: View {
         let hasCjk = body.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         let draft = LyricDraft(
             id: targetId,
-            title: cleanTitle.isEmpty ? "未命名词稿" : cleanTitle,
+            title: cleanTitle,
             text: body,
             languageTag: hasCjk ? "zh-CN" : "en-US",
             isBuiltIn: false,
@@ -61,8 +65,8 @@ public struct LyricStationeryView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            ChassisHeaderBar("写一首歌", onBack: { viewModel.popRoute() }) {
-                Button("存草稿") { saveDraftOnly() }
+            ChassisHeaderBar(s.writeSongTitle, onBack: { viewModel.popRoute() }) {
+                Button(s.saveDraft) { saveDraftOnly() }
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(compiledText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? pal.iconMuted.opacity(0.5) : pal.accent)
                     .buttonStyle(.plain)
@@ -71,7 +75,7 @@ public struct LyricStationeryView: View {
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
-                    TextField("曲目名称（可选）", text: $title)
+                    TextField(s.songTitlePlaceholder, text: $title)
                         .braunEtchedField(isFocused: titleFocused)
                         .focused($titleFocused)
                     ForEach($blocks) { $block in
@@ -89,7 +93,7 @@ public struct LyricStationeryView: View {
                         Button {
                             blocks.append(LyricBlock(kind: kind))
                         } label: {
-                            Text("+ \(kind.displayName)")
+                            Text("+ \(kind.localizedName(in: lang))")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(pal.inkSecondary)
                                 .padding(.horizontal, 12)
@@ -104,14 +108,14 @@ public struct LyricStationeryView: View {
             .padding(.vertical, 8)
 
             if viewModel.isDemoMode {
-                Text("演示模式暂不支持人声演唱，词稿可先保存")
+                Text(s.demoVocalNote)
                     .font(.system(size: 12))
                     .foregroundStyle(pal.iconMuted)
                     .padding(.horizontal, 20)
                     .padding(.top, 2)
             }
 
-            Button("开始唱") {
+            Button(s.singNow) {
                 viewModel.saveAndSingLyric(id: editingDraft?.id, title: title, rawLyrics: compiledText)
             }
             .buttonStyle(BraunPrimaryButtonStyle())
@@ -142,15 +146,15 @@ public struct LyricStationeryView: View {
                                 block.wrappedValue.kind = kind
                             } label: {
                                 if kind == currentKind {
-                                    Label(kind.displayName, systemImage: "checkmark")
+                                    Label(kind.localizedName(in: lang), systemImage: "checkmark")
                                 } else {
-                                    Text(kind.displayName)
+                                    Text(kind.localizedName(in: lang))
                                 }
                             }
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Text(String(format: "%02d · %@", index + 1, currentKind.displayName))
+                            Text(String(format: "%02d · %@", index + 1, currentKind.localizedName(in: lang)))
                                 .font(.system(size: 12, weight: .semibold))
                                 .monospacedDigit()
                                 .tracking(0.3)
@@ -163,7 +167,7 @@ public struct LyricStationeryView: View {
                     #endif
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .accessibilityLabel("选择段落类型")
+                    .accessibilityLabel(s.selectSectionKindLabel)
 
                     Spacer()
 
@@ -178,16 +182,16 @@ public struct LyricStationeryView: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("删除段落")
+                        .accessibilityLabel(s.deleteSectionLabel)
                     }
                 }
                 if currentKind == .instrumental {
-                    Text("纯器乐间奏，不填人声")
+                    Text(s.instrumentalHint)
                         .font(.system(size: 13))
                         .foregroundStyle(pal.iconMuted.opacity(0.8))
                         .padding(.vertical, 6)
                 } else {
-                    TextField("在此书写歌词…", text: block.text, axis: .vertical)
+                    TextField(s.lyricLinePlaceholder, text: block.text, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: 15))
                         .lineSpacing(6)

@@ -28,31 +28,33 @@ enum MacPlatformServices {
         return appSupport.appendingPathComponent("Bellbird", isDirectory: true)
     }
 
-    static func pickLocalModelDirectory() -> URL? {
-        let panel = makeOpenPanel(title: "选择本地模型目录", prompt: "挂载", chooseDirs: true)
+    static func pickLocalModelDirectory(isChinese: Bool = false) -> URL? {
+        let panel = makeOpenPanel(title: isChinese ? "选择本地模型目录" : "Choose Local Model Directory", prompt: isChinese ? "挂载" : "Mount", chooseDirs: true)
         return panel.runModal() == .OK ? panel.url : nil
     }
 
-    static func pickBbpackFile() -> URL? {
-        let panel = makeOpenPanel(title: "选择 .bbpack 模型包", prompt: "导入", chooseDirs: false)
+    static func pickBbpackFile(isChinese: Bool = false) -> URL? {
+        let panel = makeOpenPanel(title: isChinese ? "选择 .bbpack 模型包" : "Choose .bbpack Model Pack", prompt: isChinese ? "导入" : "Import", chooseDirs: false)
         if let bbType = UTType(filenameExtension: "bbpack", conformingTo: .data) {
             panel.allowedContentTypes = [bbType]
         }
         return panel.runModal() == .OK ? panel.url : nil
     }
 
-    static func promptTrustedPublicKeyHex(defaultHex: String? = nil) -> String? {
+    static func promptTrustedPublicKeyHex(defaultHex: String? = nil, isChinese: Bool = false) -> String? {
         if let envKey = envValue("BELLBIRD_BBPACK_PUBKEY"), isLowerHex64(envKey) {
             return envKey
         }
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "输入 Ed25519 信任公钥"
-        alert.informativeText = "导入 .bbpack 前需验证签名。请输入 64 位小写十六进制公钥，取消或无效格式将中止导入。"
-        alert.addButton(withTitle: "导入")
-        alert.addButton(withTitle: "取消")
+        alert.messageText = isChinese ? "输入 Ed25519 信任公钥" : "Enter Trusted Ed25519 Public Key"
+        alert.informativeText = isChinese
+            ? "导入 .bbpack 前需验证签名。请输入 64 位小写十六进制公钥，取消或无效格式将中止导入。"
+            : "Signature verification is required before importing a .bbpack file. Enter a 64-character lowercase hex public key."
+        alert.addButton(withTitle: isChinese ? "导入" : "Import")
+        alert.addButton(withTitle: isChinese ? "取消" : "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 390, height: 24))
-        field.placeholderString = "64 位小写十六进制 Ed25519 公钥"
+        field.placeholderString = isChinese ? "64 位小写十六进制 Ed25519 公钥" : "64-character lowercase hex Ed25519 key"
         if let defaultHex, !defaultHex.isEmpty { field.stringValue = defaultHex }
         alert.accessoryView = field
         alert.window.initialFirstResponder = field
@@ -62,8 +64,9 @@ enum MacPlatformServices {
     }
 
     static func importBbpackWithPrompt(at url: URL, into viewModel: RadioViewModel) {
-        guard let pubHex = promptTrustedPublicKeyHex() else {
-            viewModel.statusMessage = "已取消或公钥格式无效（需 64 位小写十六进制）"
+        let zh = viewModel.resolvedLanguage == .chinese
+        guard let pubHex = promptTrustedPublicKeyHex(isChinese: zh) else {
+            viewModel.reportStatusNotice(.invalidPublicKey)
             return
         }
         viewModel.importBbpack(at: url, trustedPublicKeyHex: pubHex)
@@ -108,7 +111,9 @@ enum MacPlatformServices {
                 handled = true
             }
         }
-        if !handled { viewModel.statusMessage = "请拖放本地模型目录或 .bbpack 文件" }
+        if !handled {
+            viewModel.reportStatusNotice(.invalidDroppedModel)
+        }
     }
 
     static func installSpacebarMonitor(handler: @escaping @MainActor @Sendable () -> Bool) -> Any? {

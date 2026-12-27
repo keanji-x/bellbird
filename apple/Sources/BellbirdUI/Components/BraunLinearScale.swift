@@ -13,6 +13,7 @@ public struct BraunLinearScale: View {
     public let onDecrement: (() -> Void)?
 
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     @State private var lastDragValue: Double?
     private static let sideInset: CGFloat = 4
 
@@ -76,7 +77,7 @@ public struct BraunLinearScale: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(semanticLabel ?? "刻度")
+        .accessibilityLabel(semanticLabel ?? s.scaleLabel)
         .accessibilityValue(accessibilityValueText ?? "\(Int((normalized * 100).rounded()))%")
         .modifier(OptionalAdjustableAction(onIncrement: onIncrement, onDecrement: onDecrement))
     }

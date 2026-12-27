@@ -8,6 +8,7 @@ public struct BraunCrystalProgressBar: View {
     public let onSeekStart, onSeekChanged, onSeekEnd: ((Double) -> Void)?
 
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
 
     public init(
         progress: Double, currentLabel: String, endLabel: String, divisions: Int = 32,
@@ -39,7 +40,7 @@ public struct BraunCrystalProgressBar: View {
             .frame(height: 44)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("播放进度")
+        .accessibilityLabel(s.playProgressLabel)
         .accessibilityValue("\(currentLabel) / \(endLabel)")
         .accessibilityAdjustableAction { direction in
             guard let onSeekEnd else { return }

@@ -76,7 +76,7 @@ final class BraunDesignSystemTests: XCTestCase {
     }
 
     func testBraunSymbolPathsAndRulerHelpers() {
-        XCTAssertEqual(BraunSymbol.allCases.count, 24)
+        XCTAssertEqual(BraunSymbol.allCases.count, 25)
         let box = CGRect(x: 0, y: 0, width: 24, height: 24)
         for symbol in BraunSymbol.allCases {
             let path = BraunSymbolShape(symbol: symbol).path(in: box)
@@ -86,6 +86,7 @@ final class BraunDesignSystemTests: XCTestCase {
         }
         XCTAssertTrue(BraunSymbol.npuBolt.isFilled)
         XCTAssertTrue(BraunSymbol.heartFilled.isFilled)
+        XCTAssertTrue(BraunSymbol.more.isFilled)
         XCTAssertFalse(BraunSymbol.heart.isFilled)
         XCTAssertFalse(BraunSymbol.music.isFilled)
 
@@ -129,5 +130,28 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 99, delta: -1, count: 5), 3)
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 2, delta: 1, count: 0), 0)
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 2, delta: -1, count: -3), 0)
+    }
+
+    func testLanguageResolutionAndBilingualMetadata() {
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "en-US"), .english)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "ja-JP"), .english)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "de-DE"), .english)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "fr_FR"), .english)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "zh-Hans-CN"), .chinese)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "zh-Hant-TW"), .chinese)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: "  ZH_CN  "), .chinese)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .english, systemLocaleIdentifier: "zh-Hans-CN"), .english)
+        XCTAssertEqual(AppLanguagePreference.resolve(preference: .chinese, systemLocaleIdentifier: "en-US"), .chinese)
+
+        XCTAssertEqual(ResolvedAppLanguage.english.localeIdentifier, "en-US")
+        XCTAssertEqual(ResolvedAppLanguage.chinese.localeIdentifier, "zh-Hans")
+        XCTAssertFalse(BellbirdStrings.forLanguage(.english).isChinese)
+        XCTAssertTrue(BellbirdStrings.forLanguage(.chinese).isChinese)
+        XCTAssertEqual(LyricSectionKind.verse.localizedName(in: .english), "Verse")
+        XCTAssertEqual(LyricSectionKind.preChorus.localizedName(in: .english), "Pre-Chorus")
+        XCTAssertEqual(LyricSectionKind.chorus.localizedName(in: .chinese), "副歌")
+        XCTAssertEqual(MorandiPalette.dustyRose.displayName(in: .english), "Dusty Rose")
+        XCTAssertEqual(MorandiPalette.oatKhaki.displayName(in: .english), "Oat Khaki")
+        XCTAssertEqual(MorandiPalette.celadonPorcelain.displayName(in: .chinese), "陶瓷青白")
     }
 }

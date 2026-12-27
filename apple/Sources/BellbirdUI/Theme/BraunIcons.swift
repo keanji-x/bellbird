@@ -4,11 +4,11 @@ public enum BraunSymbol: CaseIterable, Sendable {
     case music, npuBolt, cpu, sliders, skipPrevious, skipNext
     case heart, heartFilled, musicList, settings, lock, lockOpen
     case back, plus, trash, waveform, folder, check
-    case close, chevronDown, chevronRight, play, pause, stop
+    case close, chevronDown, chevronRight, play, pause, stop, more
 
     public var isFilled: Bool {
         switch self {
-        case .npuBolt, .heartFilled, .play, .pause, .stop: true
+        case .npuBolt, .heartFilled, .play, .pause, .stop, .more: true
         default: false
         }
     }
@@ -158,6 +158,10 @@ public struct BraunSymbolShape: Shape {
             p.addRoundedRect(in: CGRect(x: 13.6, y: 5.2, width: 3.6, height: 13.6), cornerSize: CGSize(width: 1.2, height: 1.2))
         case .stop:
             p.addRoundedRect(in: CGRect(x: 6, y: 6, width: 12, height: 12), cornerSize: CGSize(width: 2.2, height: 2.2))
+        case .more:
+            for cx in [6.0, 12.0, 18.0] {
+                p.addEllipse(in: CGRect(x: cx - 1.45, y: 12.0 - 1.45, width: 2.9, height: 2.9))
+            }
         }
         let scale = min(rect.width, rect.height) / 24.0
         return p.applying(CGAffineTransform(translationX: rect.midX - 12 * scale, y: rect.midY - 12 * scale).scaledBy(x: scale, y: scale))

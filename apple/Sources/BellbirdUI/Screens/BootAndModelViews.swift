@@ -1,11 +1,11 @@
 import BellbirdCore
 import SwiftUI
 
-private func friendlyModelName(for pack: InstalledModelPack) -> String {
+private func friendlyModelName(for pack: InstalledModelPack, strings s: BellbirdStrings) -> String {
     let lower = pack.id.lowercased()
     let modelLower = pack.modelId.lowercased()
     if lower.hasPrefix("ace_flash") || lower.hasPrefix("ace-flash") || modelLower.hasPrefix("ace_flash") || modelLower.hasPrefix("ace-flash") {
-        return "本地音乐引擎"
+        return s.localMusicEngine
     }
     return pack.id
 }
@@ -14,15 +14,24 @@ private func friendlyModelName(for pack: InstalledModelPack) -> String {
 public struct TerminalBootView: View {
     public let viewModel: RadioViewModel
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
 
     public init(viewModel: RadioViewModel) { self.viewModel = viewModel }
 
     public var body: some View {
+        let stepCaption: String = {
+            guard !viewModel.bootStageCaption.isEmpty else { return "" }
+            switch viewModel.bootStepIndex {
+            case 0: return s.checkingModelEllipsis
+            case 1: return s.loadingEngineEllipsis
+            default: return s.modelReady
+            }
+        }()
         VStack(spacing: 0) {
             Spacer(minLength: 40)
             BraunIcon(.music, size: 44, color: pal.ink)
                 .padding(.bottom, 18)
-            Text("正在准备音乐")
+            Text(s.preparingMusic)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(pal.ink)
                 .lineLimit(1)
@@ -30,15 +39,15 @@ public struct TerminalBootView: View {
             BraunLinearScale(
                 value: viewModel.bootProgress,
                 divisions: 40,
-                labels: ["检查", "加载", "就绪"],
+                labels: [s.stepCheck, s.stepLoad, s.stepReady],
                 activeLabelIndex: min(2, max(0, viewModel.bootStepIndex)),
                 height: 42,
-                semanticLabel: "准备进度",
-                accessibilityValueText: ["检查模型", "加载引擎", "准备就绪"][min(2, max(0, viewModel.bootStepIndex))]
+                semanticLabel: s.progressLabel,
+                accessibilityValueText: s.bootStepValue(viewModel.bootStepIndex)
             )
             .padding(.horizontal, 8)
-            if !viewModel.bootStageCaption.isEmpty {
-                Text(viewModel.bootStageCaption)
+            if !stepCaption.isEmpty {
+                Text(stepCaption)
                     .font(.system(size: 12.5))
                     .foregroundStyle(pal.iconMuted)
                     .lineLimit(2)
@@ -51,7 +60,7 @@ public struct TerminalBootView: View {
                 viewModel.navigate(to: .modelSetup)
             } label: {
                 HStack(spacing: 4) {
-                    Text("更换模型")
+                    Text(s.changeModel)
                         .font(.system(size: 13, weight: .medium))
                     BraunIcon(.chevronRight, size: 12, color: pal.iconMuted)
                 }
@@ -65,12 +74,13 @@ public struct TerminalBootView: View {
     }
 }
 
-/// Minimal in-chassis model deck with engineering controls folded inside "高级选项".
+/// Minimal in-chassis model deck with engineering controls folded inside Advanced.
 public struct ModelDeckView: View {
     public let viewModel: RadioViewModel
     public let onPickLocalDirectory: (() -> Void)?
     public let onPickBbpack: (() -> Void)?
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     @State private var showAdvanced = false
     @State private var pendingDeletePack: InstalledModelPack?
 
@@ -86,7 +96,7 @@ public struct ModelDeckView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            ChassisHeaderBar("模型") { viewModel.popRoute() }
+            ChassisHeaderBar(s.modelsTitle) { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     if viewModel.isImportingModel {
@@ -95,9 +105,9 @@ public struct ModelDeckView: View {
                                 value: viewModel.importProgress,
                                 divisions: 40,
                                 height: 32,
-                                semanticLabel: "导入进度"
+                                semanticLabel: s.importProgressLabel
                             )
-                            Text(viewModel.importStatusLabel.isEmpty ? "正在导入模型…" : viewModel.importStatusLabel)
+                            Text(viewModel.importStatusLabel.isEmpty ? s.importingModelEllipsis : viewModel.importStatusLabel)
                                 .font(.system(size: 12))
                                 .monospacedDigit()
                                 .foregroundStyle(pal.iconMuted)
@@ -110,10 +120,10 @@ public struct ModelDeckView: View {
                             BraunLinearScale(
                                 value: viewModel.warmupProgress,
                                 divisions: 40,
-                                labels: ["检查", "准备", "就绪"],
+                                labels: [s.stepCheck, s.stepPrepare, s.stepReady],
                                 activeLabelIndex: viewModel.warmupProgress < 0.35 ? 0 : (viewModel.warmupProgress < 0.99 ? 1 : 2),
                                 height: 36,
-                                semanticLabel: "模型准备进度"
+                                semanticLabel: s.modelPrepProgressLabel
                             )
                             Text(viewModel.warmupLabel)
                                 .font(.system(size: 12))
@@ -123,9 +133,9 @@ public struct ModelDeckView: View {
                         .padding(.top, 4)
                     }
 
-                    BraunSectionHeader("已安装模型")
+                    BraunSectionHeader(s.installedModels)
                     if viewModel.installedPacks.isEmpty {
-                        Text("尚未导入模型包。可先使用演示模式体验。")
+                        Text(s.noModelInstalled)
                             .font(.system(size: 13))
                             .foregroundStyle(pal.iconMuted)
                             .padding(.vertical, 8)
@@ -134,10 +144,10 @@ public struct ModelDeckView: View {
                             ForEach(viewModel.installedPacks) { pack in
                                 let isActive = viewModel.activePack?.id == pack.id
                                 BraunEtchedRow(
-                                    title: friendlyModelName(for: pack),
-                                    subtitle: pack.warmedUp ? "已就绪" : "待准备",
+                                    title: friendlyModelName(for: pack, strings: s),
+                                    subtitle: pack.warmedUp ? s.modelReady : s.modelPending,
                                     leadingDotColor: isActive ? pal.accent : (pack.warmedUp ? pal.success : pal.iconMuted.opacity(0.45)),
-                                    trailingText: isActive ? "当前" : "启用",
+                                    trailingText: isActive ? s.activeLabel : s.activateLabel,
                                     isActiveState: isActive,
                                     onTap: { if !isActive && !viewModel.isModelBusy { viewModel.activateModelPack(id: pack.id) } }
                                 )
@@ -146,32 +156,32 @@ public struct ModelDeckView: View {
                     }
 
                     if let onPickBbpack {
-                        Button("导入模型包", action: onPickBbpack)
+                        Button(s.importModelPack, action: onPickBbpack)
                             .buttonStyle(BraunPrimaryButtonStyle())
                             .disabled(viewModel.isModelBusy)
                             .padding(.top, 6)
                     }
 
-                    DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
+                    DisclosureGroup(s.advancedOptions, isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 14) {
                             BraunDetentBar(
                                 options: [
-                                    BraunDetentOption(value: false, label: "本地引擎"),
-                                    BraunDetentOption(value: true, label: "演示合成"),
+                                    BraunDetentOption(value: false, label: s.localEngineMode),
+                                    BraunDetentOption(value: true, label: s.demoSynthMode),
                                 ],
                                 selection: modeBinding,
                                 borderless: true
                             )
 
                             if let onPickLocalDirectory {
-                                Button("挂载本地模型目录", action: onPickLocalDirectory)
+                                Button(s.mountLocalDir, action: onPickLocalDirectory)
                                     .buttonStyle(BraunGlassButtonStyle())
                                     .disabled(viewModel.isModelBusy)
                             }
 
                             if let active = viewModel.activePack {
                                 HStack(spacing: 10) {
-                                    Button("重新准备引擎") { viewModel.warmupActiveModel() }
+                                    Button(s.prepareEngineAgain) { viewModel.warmupActiveModel() }
                                         .buttonStyle(BraunGlassButtonStyle())
                                         .disabled(viewModel.isModelBusy)
                                     Button { pendingDeletePack = active } label: {
@@ -181,21 +191,21 @@ public struct ModelDeckView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(viewModel.isModelBusy)
-                                    .accessibilityLabel(active.directoryName.isEmpty ? "解除关联" : "删除模型")
+                                    .accessibilityLabel(active.directoryName.isEmpty ? s.unlinkAction : s.deletePackAction)
                                 }
 
                                 VStack(alignment: .leading, spacing: 4) {
-                                    detailLine("包 ID", active.id)
-                                    detailLine("版本", active.packVersion)
+                                    detailLine(s.packIdLabel, active.id)
+                                    detailLine(s.versionLabel, active.packVersion)
                                     if !active.modelFp.isEmpty {
-                                        detailLine("指纹", active.modelFp.uppercased())
+                                        detailLine(s.fingerprintLabel, active.modelFp.uppercased())
                                     }
                                 }
                                 .padding(.top, 2)
                             }
                             Button { viewModel.navigate(to: .onboarding) } label: {
                                 HStack {
-                                    Text("重选初始电台").font(.system(size: 13))
+                                    Text(s.chooseDefaultStation).font(.system(size: 13))
                                     Spacer()
                                     BraunIcon(.chevronRight, size: 12, color: pal.iconMuted)
                                 }
@@ -216,22 +226,20 @@ public struct ModelDeckView: View {
             }
         }
         .confirmationDialog(
-            pendingDeletePack.map { $0.directoryName.isEmpty ? "解除本地模型关联？" : "删除模型安装包？" } ?? "",
+            pendingDeletePack.map { $0.directoryName.isEmpty ? s.unlinkLocalModel : s.deleteModelPackTitle } ?? "",
             isPresented: Binding(get: { pendingDeletePack != nil }, set: { if !$0 { pendingDeletePack = nil } }),
             titleVisibility: .visible
         ) {
             if let pack = pendingDeletePack {
-                Button(pack.directoryName.isEmpty ? "解除关联" : "删除安装包", role: .destructive) {
+                Button(pack.directoryName.isEmpty ? s.unlinkAction : s.deletePackAction, role: .destructive) {
                     viewModel.deleteModelPack(id: pack.id)
                     pendingDeletePack = nil
                 }
             }
-            Button("取消", role: .cancel) { pendingDeletePack = nil }
+            Button(s.cancel, role: .cancel) { pendingDeletePack = nil }
         } message: {
             if let pack = pendingDeletePack {
-                Text(pack.directoryName.isEmpty
-                     ? "仅移除目录引用，不会删除磁盘上的原始文件。"
-                     : "将删除已导入的模型文件，删除后需重新导入。")
+                Text(pack.directoryName.isEmpty ? s.unlinkMessage : s.deletePackMessage)
             }
         }
     }
@@ -241,7 +249,7 @@ public struct ModelDeckView: View {
             Text(label)
                 .font(.system(size: 11.5))
                 .foregroundStyle(pal.iconMuted)
-                .frame(width: 40, alignment: .leading)
+                .frame(width: 68, alignment: .leading)
             Text(value)
                 .font(.system(size: 11.5))
                 .monospaced()
@@ -255,6 +263,8 @@ public struct ModelDeckView: View {
 public struct StationOnboardingView: View {
     public let viewModel: RadioViewModel
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
     @State private var previewStation: FmStation
 
     public init(viewModel: RadioViewModel) {
@@ -271,7 +281,7 @@ public struct StationOnboardingView: View {
                 .tracking(-1.2)
                 .foregroundStyle(pal.ink)
                 .contentTransition(.numericText())
-            Text(previewStation.localizedDisplayName)
+            Text(previewStation.displayName(in: lang))
                 .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(pal.ink.opacity(0.92))
                 .padding(.top, 8)
@@ -286,7 +296,7 @@ public struct StationOnboardingView: View {
                 }
             )
             Spacer(minLength: 40)
-            Button("选定电台") {
+            Button(s.selectStationCta) {
                 viewModel.previewPaletteIndex = nil
                 viewModel.selectStation(previewStation)
                 viewModel.popToRoot()

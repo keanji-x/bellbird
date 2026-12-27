@@ -6,6 +6,8 @@ import SwiftUI
 public struct StationComposerView: View {
     public let viewModel: RadioViewModel
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
     @Environment(\.braunPanelStyle) private var panelStyle
     @State private var selectedStation: FmStation
     @State private var bpm: Int
@@ -91,8 +93,8 @@ public struct StationComposerView: View {
 
     public var body: some View {
         let sortedStations = viewModel.stations.sorted { $0.frequencyMhz < $1.frequencyMhz }
-        let headerTitle = panelStyle == .fullPage ? "调频创作台" : "创作台"
-        let createTitle = panelStyle == .fullPage ? "新建电台" : "新建"
+        let headerTitle = panelStyle == .fullPage ? s.composerFullTitle : s.composerCompactTitle
+        let createTitle = panelStyle == .fullPage ? s.newStationFull : s.newStationCompact
 
         VStack(spacing: 0) {
             ChassisHeaderBar(headerTitle, onBack: {
@@ -122,7 +124,7 @@ public struct StationComposerView: View {
             }
 
             HStack(spacing: 10) {
-                Button("生成并播放") {
+                Button(s.generateAndPlay) {
                     viewModel.applyComposerTune(
                         station: selectedStation,
                         bpm: bpm,
@@ -133,7 +135,7 @@ public struct StationComposerView: View {
                 }
                 .buttonStyle(BraunPrimaryButtonStyle())
 
-                Button("写歌词") {
+                Button(s.writeLyrics) {
                     stageDraft()
                     viewModel.navigate(to: .lyrics(nil))
                 }
@@ -194,26 +196,27 @@ public struct StationComposerView: View {
 
     private func composerBody(sortedStations: [FmStation]) -> some View {
         let isCaptionModified = caption != selectedStation.caption
-        let showSummary = selectedStation.isBuiltIn && !isCaptionModified && !isPromptExpanded && selectedStation.localizedMoodSummary != nil
+        let moodText = selectedStation.moodSummary(in: lang)
+        let showSummary = selectedStation.isBuiltIn && !isCaptionModified && !isPromptExpanded && moodText != nil
 
         return VStack(alignment: .leading, spacing: 14) {
             dualTumblerSection(sortedStations: sortedStations)
 
             VStack(alignment: .leading, spacing: 4) {
                 if showSummary {
-                    compactSectionHeader("声音描述", trailingTitle: "编辑提示词") {
+                    compactSectionHeader(s.soundDescription, trailingTitle: s.editPrompt) {
                         withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = true }
                     }
-                    Text(selectedStation.localizedMoodSummary ?? "")
+                    Text(moodText ?? "")
                         .font(.system(size: 13))
                         .foregroundStyle(pal.inkSecondary)
                         .lineLimit(2)
                         .padding(.vertical, 2)
                 } else {
                     let trailing: String? = isCaptionModified
-                        ? "还原"
-                        : (selectedStation.isBuiltIn && selectedStation.localizedMoodSummary != nil ? "收起" : nil)
-                    compactSectionHeader("声音描述", trailingTitle: trailing, onTrailingAction: trailing == nil ? nil : {
+                        ? s.reset
+                        : (selectedStation.isBuiltIn && moodText != nil ? s.collapse : nil)
+                    compactSectionHeader(s.soundDescription, trailingTitle: trailing, onTrailingAction: trailing == nil ? nil : {
                         if isCaptionModified {
                             caption = selectedStation.caption
                             isPromptExpanded = !selectedStation.isBuiltIn
@@ -223,7 +226,7 @@ public struct StationComposerView: View {
                             withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = false }
                         }
                     })
-                    TextField("描述乐器、氛围与空间感…", text: $caption, axis: .vertical)
+                    TextField(s.promptPlaceholder, text: $caption, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13.5))
                         .foregroundStyle(pal.ink)
@@ -235,12 +238,12 @@ public struct StationComposerView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                compactSectionHeader("音质档位")
+                compactSectionHeader(s.quality)
                 BraunDetentBar(
                     options: [
-                        BraunDetentOption(value: MusicRenderMode.fast, label: "极速"),
-                        BraunDetentOption(value: MusicRenderMode.balanced, label: "均衡"),
-                        BraunDetentOption(value: MusicRenderMode.studio, label: "录音室"),
+                        BraunDetentOption(value: MusicRenderMode.fast, label: s.qualityFast),
+                        BraunDetentOption(value: MusicRenderMode.balanced, label: s.qualityBalanced),
+                        BraunDetentOption(value: MusicRenderMode.studio, label: s.qualityStudio),
                     ],
                     selection: $renderMode,
                     borderless: true
@@ -262,8 +265,8 @@ public struct StationComposerView: View {
                 HStack(alignment: .top, spacing: gap) {
                     VStack(alignment: .leading, spacing: 6) {
                         compactSectionHeader(
-                            "电台频率",
-                            trailingTitle: selectedStation.isBuiltIn ? nil : "编辑",
+                            s.stationFrequency,
+                            trailingTitle: selectedStation.isBuiltIn ? nil : s.edit,
                             onTrailingAction: selectedStation.isBuiltIn ? nil : {
                                 stageDraft()
                                 viewModel.navigate(to: .stationEditor(selectedStation))
@@ -274,8 +277,8 @@ public struct StationComposerView: View {
                             selection: stationBinding,
                             rowHeight: 44,
                             visibleRows: 3,
-                            semanticLabel: "电台频率",
-                            valueLabel: { "\($0.localizedDisplayName) \($0.formattedFrequency) MHz" }
+                            semanticLabel: s.stationFrequency,
+                            valueLabel: { "\($0.displayName(in: lang)) \($0.formattedFrequency) MHz" }
                         ) { st, isSelected in
                             stationWheelRow(st, isSelected: isSelected)
                         }
@@ -284,8 +287,8 @@ public struct StationComposerView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         compactSectionHeader(
-                            "速度",
-                            trailingTitle: bpmChanged ? "还原" : nil,
+                            s.tempo,
+                            trailingTitle: bpmChanged ? s.reset : nil,
                             onTrailingAction: bpmChanged ? {
                                 bpm = clampBpm(selectedStation.bpm)
                                 syncStationEdit()
@@ -297,7 +300,7 @@ public struct StationComposerView: View {
                             selection: bpmBinding,
                             rowHeight: 44,
                             visibleRows: 3,
-                            semanticLabel: "速度",
+                            semanticLabel: s.tempo,
                             valueLabel: { "\($0) BPM" }
                         ) { value, isSelected in
                             bpmWheelRow(value, isSelected: isSelected)
@@ -317,7 +320,7 @@ public struct StationComposerView: View {
             Circle()
                 .fill(dotColor.opacity(isSelected ? 1.0 : 0.72))
                 .frame(width: isSelected ? 7 : 6, height: isSelected ? 7 : 6)
-            Text(st.localizedDisplayName)
+            Text(st.displayName(in: lang))
                 .font(.system(size: 13.5, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? pal.ink : pal.iconMuted)
                 .lineLimit(1)
@@ -386,6 +389,8 @@ public struct StationEditorView: View {
     public let viewModel: RadioViewModel
     public let editingStation: FmStation?
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
     @FocusState private var nameFocused: Bool
     @State private var name: String
     @State private var caption: String
@@ -431,19 +436,19 @@ public struct StationEditorView: View {
         let occupied = viewModel.stations.filter { $0.id != editingStation?.id }.map(\.frequencyMhz)
         let canSave = !name.trimmingCharacters(in: .whitespaces).isEmpty && !caption.trimmingCharacters(in: .whitespaces).isEmpty
         VStack(spacing: 0) {
-            ChassisHeaderBar(editingStation == nil ? "新建电台" : "编辑电台") { viewModel.popRoute() }
+            ChassisHeaderBar(editingStation == nil ? s.newStationFull : s.editStationTitle) { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 16) {
-                    TextField("电台名称", text: $name)
+                    TextField(s.stationNamePlaceholder, text: $name)
                         .braunEtchedField(isFocused: nameFocused)
                         .focused($nameFocused)
                     VStack(alignment: .leading, spacing: 6) {
-                        BraunSectionHeader("频点 \(String(format: "%.1f", freq)) MHz")
+                        BraunSectionHeader(s.frequencyHeader(String(format: "%.1f", freq)))
                         BraunFmRulerView(frequencyMhz: freq, occupiedFrequencies: occupied, height: 48, onPickFrequency: { freq = $0 })
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        BraunSectionHeader("声音描述")
-                        TextField("描述乐器与情绪…", text: $caption, axis: .vertical)
+                        BraunSectionHeader(s.soundDescription)
+                        TextField(s.soundEditorPlaceholder, text: $caption, axis: .vertical)
                             .textFieldStyle(.plain)
                             .font(.system(size: 13.5))
                             .foregroundStyle(pal.ink)
@@ -453,20 +458,20 @@ public struct StationEditorView: View {
                             .braunGlassSurface(cornerRadius: 12, interactive: false)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        BraunSectionHeader("速度", trailingTitle: "\(bpm) BPM")
+                        BraunSectionHeader(s.tempo, trailingTitle: "\(bpm) BPM")
                         BraunLinearScale(
                             value: min(1, max(0, Double(bpm - 40) / 200.0)),
                             divisions: 40,
                             height: 32,
                             onChanged: { bpm = Int((40 + $0 * 200).rounded()) },
-                            semanticLabel: "速度",
+                            semanticLabel: s.tempo,
                             accessibilityValueText: "\(bpm) BPM",
                             onIncrement: { bpm = min(240, bpm + 2) },
                             onDecrement: { bpm = max(40, bpm - 2) }
                         )
                     }
                     VStack(alignment: .leading, spacing: 8) {
-                        BraunSectionHeader("机身颜色", trailingTitle: MorandiPalette.byIndex(paletteIndex).name)
+                        BraunSectionHeader(s.chassisColor, trailingTitle: MorandiPalette.byIndex(paletteIndex).displayName(in: lang))
                         HStack(spacing: 10) {
                             ForEach(MorandiPalette.allPalettes, id: \.paletteIndex) { item in
                                 let selected = item.paletteIndex == paletteIndex
@@ -482,7 +487,7 @@ public struct StationEditorView: View {
                                         }
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel(item.name)
+                                .accessibilityLabel(item.displayName(in: lang))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                             }
                         }
@@ -492,7 +497,7 @@ public struct StationEditorView: View {
                 .padding(.bottom, 18)
             }
             VStack(spacing: 10) {
-                Button("保存电台") {
+                Button(s.saveStation) {
                     let saved = FmStation(
                         id: editingStation?.id ?? "custom_\(UUID().uuidString.prefix(8).lowercased())",
                         name: name.trimmingCharacters(in: .whitespaces),
@@ -519,12 +524,12 @@ public struct StationEditorView: View {
                 .disabled(!canSave)
 
                 if let editingStation, !editingStation.isBuiltIn {
-                    Button("删除此电台") {
+                    Button(s.deleteStation) {
                         confirmDelete = true
                     }
                     .buttonStyle(BraunGlassButtonStyle())
-                    .confirmationDialog("删除电台「\(editingStation.name)」？", isPresented: $confirmDelete, titleVisibility: .visible) {
-                        Button("删除", role: .destructive) {
+                    .confirmationDialog(s.confirmDeleteStationTitle(editingStation.name), isPresented: $confirmDelete, titleVisibility: .visible) {
+                        Button(s.delete, role: .destructive) {
                             if viewModel.deleteCustomStation(id: editingStation.id) {
                                 viewModel.composerStationEdits.removeValue(forKey: editingStation.id)
                                 let fallback = viewModel.currentStation
@@ -533,9 +538,9 @@ public struct StationEditorView: View {
                                 viewModel.popRoute()
                             }
                         }
-                        Button("取消", role: .cancel) {}
+                        Button(s.cancel, role: .cancel) {}
                     } message: {
-                        Text("删除后无法恢复。")
+                        Text(s.cannotUndo)
                     }
                 }
             }

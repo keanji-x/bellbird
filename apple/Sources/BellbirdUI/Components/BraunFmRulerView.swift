@@ -42,6 +42,7 @@ public struct BraunFmRulerView: View {
     public let onSelectStation: ((FmStation) -> Void)?
     public let onPickFrequency: ((Double) -> Void)?
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     private static let sideInset: CGFloat = 10
     private static let axisLabels = [88, 92, 96, 100, 104, 108]
 
@@ -76,7 +77,7 @@ public struct BraunFmRulerView: View {
         }
         .frame(height: height)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("调频刻度尺")
+        .accessibilityLabel(s.fmRulerLabel)
         .accessibilityValue(String(format: "%.1f MHz", frequencyMhz))
         .accessibilityAdjustableAction { direction in
             let step: Int

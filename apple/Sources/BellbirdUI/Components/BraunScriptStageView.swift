@@ -5,17 +5,7 @@ public enum LyricSectionKind: String, CaseIterable, Codable, Hashable, Sendable 
     case intro, verse, preChorus, chorus, bridge, outro, instrumental
     public var wireTag: String { self == .preChorus ? "pre-chorus" : rawValue }
     public var isVocal: Bool { self != .instrumental }
-    public var displayName: String {
-        switch self {
-        case .intro: "前奏"
-        case .verse: "主歌"
-        case .preChorus: "导歌"
-        case .chorus: "副歌"
-        case .bridge: "桥段"
-        case .outro: "尾声"
-        case .instrumental: "间奏"
-        }
-    }
+    public var displayName: String { localizedName(in: .chinese) }
     public static func fromTag(_ raw: String) -> LyricSectionKind? {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if key == "prechorus" || key == "pre_chorus" { return .preChorus }
@@ -103,6 +93,7 @@ public struct BraunScriptStageView: View {
     public let prevStanzaBreaks, nextStanzaBreaks: Set<Int>
     public let activeScrollToken: Int
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     @State private var userHoldingScroll = false
     @State private var resumeTask: Task<Void, Never>?
 
@@ -174,7 +165,7 @@ public struct BraunScriptStageView: View {
                     BraunIcon(isLocked ? .lock : .lockOpen, size: 16, color: isLocked ? pal.accent : pal.iconMuted).frame(width: 32, height: 32).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(isLocked ? "已锁定词稿" : "未锁定词稿")
+                .accessibilityLabel(isLocked ? s.lyricsLockedLabel : s.lyricsUnlockedLabel)
             }
         }
     }

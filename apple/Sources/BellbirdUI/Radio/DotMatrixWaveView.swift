@@ -10,6 +10,7 @@ public struct DotMatrixWaveView: View {
     public let onSeekMs: (Int) -> Void
 
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
 
     public init(
         seedKey: String,
@@ -31,7 +32,7 @@ public struct DotMatrixWaveView: View {
         .id(seekSessionKey)
         .frame(height: 116)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("器乐声波点阵")
+        .accessibilityLabel(s.waveformMatrixLabel)
         .accessibilityValue(Self.formatTime(elapsedMs))
     }
 

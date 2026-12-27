@@ -8,6 +8,8 @@ public struct LibraryView: View {
     public let section: LibrarySection
     public let onRevealFile: ((URL) -> Void)?
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
+    @Environment(\.braunLanguage) private var lang
     @State private var pendingDeleteDraft: LyricDraft?
 
     public init(viewModel: RadioViewModel, section: LibrarySection, onRevealFile: ((URL) -> Void)? = nil) {
@@ -28,22 +30,28 @@ public struct LibraryView: View {
         let stationTracks = viewModel.recentTracks.filter { $0.stationId == viewModel.currentStation.id }
         let favoriteIds = Set(viewModel.favorites.map(\.id))
         return VStack(spacing: 0) {
-            ChassisHeaderBar("\(viewModel.currentStation.localizedDisplayName) · 最近播放") { viewModel.popRoute() }
+            ChassisHeaderBar(s.recentHeader(viewModel.currentStation.displayName(in: lang))) { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
                     BraunGlassContainer(spacing: 10) {
                         HStack(spacing: 10) {
-                            glassTile(.heart, "收藏", viewModel.favorites.count) { viewModel.navigate(to: .library(.favorites)) }
-                            glassTile(.music, "词稿", viewModel.lyricDrafts.count) { viewModel.navigate(to: .library(.lyrics)) }
+                            glassTile(.heart, s.favorites, viewModel.favorites.count) { viewModel.navigate(to: .library(.favorites)) }
+                            glassTile(.music, s.lyrics, viewModel.lyricDrafts.count) { viewModel.navigate(to: .library(.lyrics)) }
                         }
                     }
                     if stationTracks.isEmpty {
-                        emptyHint("听过的歌会留在这里")
+                        emptyHint(s.recentEmpty)
                     } else {
                         LazyVStack(spacing: 0) {
                             ForEach(stationTracks) { trk in
                                 let isPlaying = trk.id == viewModel.currentTrackSessionKey
-                                let display = RadioViewModel.displayTitle(for: trk.title, station: viewModel.station(forId: trk.stationId), seed: trk.seed)
+                                let display = RadioViewModel.displayTitle(
+                                    for: trk.title,
+                                    station: viewModel.station(forId: trk.stationId),
+                                    seed: trk.seed,
+                                    language: lang,
+                                    isInstrumentalAutoTitle: trk.lyrics.isEmpty && trk.lyricId == nil
+                                )
                                 Button {
                                     viewModel.playCachedTrack(trk)
                                     viewModel.popToRoot()
@@ -80,14 +88,20 @@ public struct LibraryView: View {
 
     private var favoritesView: some View {
         VStack(spacing: 0) {
-            ChassisHeaderBar("收藏") { viewModel.popRoute() }
+            ChassisHeaderBar(s.favorites) { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
                     if viewModel.favorites.isEmpty {
-                        emptyHint("播放时点右上心形即可留存")
+                        emptyHint(s.favoritesEmpty)
                     }
                     ForEach(viewModel.favorites) { fav in
-                        let display = RadioViewModel.displayTitle(for: fav.title, station: viewModel.station(forId: fav.stationId), seed: fav.seed)
+                        let display = RadioViewModel.displayTitle(
+                            for: fav.title,
+                            station: viewModel.station(forId: fav.stationId),
+                            seed: fav.seed,
+                            language: lang,
+                            isInstrumentalAutoTitle: fav.lyrics.isEmpty && fav.lyricId == nil
+                        )
                         let hasLyrics = !fav.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         HStack(spacing: 10) {
                             Button {
@@ -101,21 +115,21 @@ public struct LibraryView: View {
                             .buttonStyle(.plain)
 
                             Menu {
-                                Button(hasLyrics ? "用这首词再唱" : "同台再作") {
+                                Button(hasLyrics ? s.singAgainWithLyrics : s.moreLikeThis) {
                                     viewModel.playMoreLike(fav)
                                     viewModel.popToRoot()
                                 }
                                 if let onRevealFile {
-                                    Button("在访达中显示") {
+                                    Button(s.revealInFinder) {
                                         if let url = viewModel.favoriteWavUrl(id: fav.id) {
                                             onRevealFile(url)
                                         } else {
-                                            viewModel.statusMessage = "未找到音频文件"
+                                            viewModel.reportStatusNotice(.missingAudioFile)
                                         }
                                     }
                                 }
                                 Divider()
-                                Button("取消收藏", role: .destructive) {
+                                Button(s.unfavorite, role: .destructive) {
                                     viewModel.requestRemoveFavorite(id: fav.id, title: display)
                                 }
                             } label: {
@@ -130,7 +144,7 @@ public struct LibraryView: View {
                             #endif
                             .menuIndicator(.hidden)
                             .fixedSize()
-                            .accessibilityLabel("更多操作")
+                            .accessibilityLabel(s.moreActionsLabel)
                         }
                         .padding(.vertical, 12)
                         .overlay(alignment: .bottom) { BraunHairlineDivider(color: pal.hairline) }
@@ -144,11 +158,11 @@ public struct LibraryView: View {
 
     private var lyricsView: some View {
         VStack(spacing: 0) {
-            ChassisHeaderBar("词稿", onBack: { viewModel.popRoute() }) {
+            ChassisHeaderBar(s.lyrics, onBack: { viewModel.popRoute() }) {
                 Button { viewModel.navigate(to: .lyrics(nil)) } label: {
                     HStack(spacing: 4) {
                         BraunIcon(.plus, size: 14, color: pal.accent)
-                        Text("写一首歌")
+                        Text(s.writeSongTitle)
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundStyle(pal.accent)
                     }
@@ -157,15 +171,18 @@ public struct LibraryView: View {
             }
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
+                    if viewModel.lyricDrafts.isEmpty {
+                        emptyHint(s.lyricsEmpty)
+                    }
                     ForEach(viewModel.lyricDrafts) { draft in
                         let preview = RadioViewModel.cleanLyricPreview(draft.text)
                         HStack(alignment: .top, spacing: 10) {
                             Button { viewModel.navigate(to: .lyrics(draft)) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(draft.title)
+                                    Text(s.draftTitle(for: draft.title))
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(pal.ink)
-                                    Text(preview.isEmpty ? "空白词稿" : preview)
+                                    Text(preview.isEmpty ? s.blankDraft : preview)
                                         .font(.system(size: 12.5))
                                         .foregroundStyle(pal.iconMuted)
                                         .lineLimit(2)
@@ -176,7 +193,7 @@ public struct LibraryView: View {
                             .buttonStyle(.plain)
 
                             Button { viewModel.toggleLyricInRadioPool(id: draft.id) } label: {
-                                Text(draft.inRadioPool ? "随机选用" : "仅手动")
+                                Text(draft.inRadioPool ? s.autoPick : s.manualOnly)
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(draft.inRadioPool ? pal.accent : pal.iconMuted)
                                     .padding(.horizontal, 8)
@@ -192,7 +209,7 @@ public struct LibraryView: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel("删除词稿")
+                                .accessibilityLabel(s.deleteDraft)
                             }
                         }
                         .padding(.vertical, 12)
@@ -204,19 +221,19 @@ public struct LibraryView: View {
             }
         }
         .confirmationDialog(
-            "删除词稿「\(pendingDeleteDraft?.title ?? "")」？",
+            s.confirmDeleteDraftTitle(pendingDeleteDraft.map { s.draftTitle(for: $0.title) } ?? ""),
             isPresented: Binding(get: { pendingDeleteDraft != nil }, set: { if !$0 { pendingDeleteDraft = nil } }),
             titleVisibility: .visible
         ) {
             if let draft = pendingDeleteDraft {
-                Button("删除", role: .destructive) {
+                Button(s.delete, role: .destructive) {
                     viewModel.deleteLyricDraft(id: draft.id)
                     pendingDeleteDraft = nil
                 }
             }
-            Button("取消", role: .cancel) { pendingDeleteDraft = nil }
+            Button(s.cancel, role: .cancel) { pendingDeleteDraft = nil }
         } message: {
-            Text("删除后无法恢复。")
+            Text(s.cannotUndo)
         }
     }
 
@@ -274,6 +291,6 @@ public struct LibraryView: View {
     private func formatDate(_ ms: Int64) -> String {
         guard ms > 0 else { return "" }
         return Date(timeIntervalSince1970: Double(ms) / 1_000)
-            .formatted(.dateTime.month().day())
+            .formatted(.dateTime.month().day().locale(lang.locale))
     }
 }

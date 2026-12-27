@@ -46,6 +46,7 @@ struct ChassisHeaderBar<Trailing: View>: View {
     let onBack: () -> Void
     private let trailing: Trailing
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     @Environment(\.braunPanelStyle) private var panelStyle
     @Environment(\.braunPanelIsRoot) private var isPanelRoot
     @Environment(\.braunClosePanel) private var closePanel
@@ -67,7 +68,7 @@ struct ChassisHeaderBar<Trailing: View>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("返回")
+                .accessibilityLabel(s.back)
             }
 
             Text(title)
@@ -86,7 +87,7 @@ struct ChassisHeaderBar<Trailing: View>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("关闭")
+                .accessibilityLabel(s.close)
             }
         }
         .frame(height: 44)
@@ -128,6 +129,7 @@ private struct ChassisGlassDrawer<Content: View>: View {
     let onDismiss: () -> Void
     private let content: Content
     @Environment(\.braunPalette) private var pal
+    @Environment(\.braunStrings) private var s
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var handleDragOffset: CGFloat = 0
@@ -172,7 +174,7 @@ private struct ChassisGlassDrawer<Content: View>: View {
                 .frame(height: Self.grabberHeight)
                 .contentShape(Rectangle())
                 .highPriorityGesture(dismissGesture)
-                .accessibilityLabel("下拉关闭")
+                .accessibilityLabel(s.pullToClose)
 
             content
                 .environment(\.drawerDragController, headerDrag)
@@ -242,6 +244,8 @@ public struct RadioRootView: View {
 
     public var body: some View {
         let pal = viewModel.palette
+        let lang = viewModel.resolvedLanguage
+        let s = viewModel.strings
         GeometryReader { geo in
             let layout = ChassisLayoutMode.resolve(size: geo.size)
             let showDrawer = layout == .compact
@@ -282,6 +286,9 @@ public struct RadioRootView: View {
             }
         }
         .environment(\.braunPalette, pal)
+        .environment(\.braunStrings, s)
+        .environment(\.braunLanguage, lang)
+        .environment(\.locale, lang.locale)
         .preferredColorScheme(pal.preferredColorScheme)
         .focusable()
         .focusEffectDisabled()
@@ -299,12 +306,12 @@ public struct RadioRootView: View {
             }
         }
         .confirmationDialog(
-            "取消收藏「\(viewModel.pendingUnfavorite?.title ?? "")」？",
+            s.confirmUnfavoriteTitle(viewModel.pendingUnfavorite?.title ?? ""),
             isPresented: Binding(get: { viewModel.pendingUnfavorite != nil }, set: { if !$0 { viewModel.pendingUnfavorite = nil } }),
             titleVisibility: .visible
         ) {
-            Button("取消收藏", role: .destructive) { viewModel.confirmRemoveFavorite() }
-            Button("保留", role: .cancel) { viewModel.pendingUnfavorite = nil }
+            Button(s.unfavorite, role: .destructive) { viewModel.confirmRemoveFavorite() }
+            Button(s.keep, role: .cancel) { viewModel.pendingUnfavorite = nil }
         }
     }
 
