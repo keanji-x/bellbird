@@ -1,3 +1,4 @@
+import { setupDial } from "./panel.js";
 import { stations } from "./samples.js";
 import { setupWaitlist } from "./waitlist.js";
 const $ = (s) => document.querySelector(s),
@@ -14,13 +15,13 @@ try {
   language = language || localStorage.getItem("bellbird.locale");
 } catch {}
 let en = language === "en";
-let syncKey = () => {};
+
 function update() {
   $("#key").setAttribute(
     "aria-label",
     en ? (audio.paused ? "Play" : "Pause") : audio.paused ? "播放" : "暂停",
   );
-  syncKey();
+
   $("#key").textContent = audio.paused ? "▶" : "Ⅱ";
   body.classList.toggle("on", !audio.paused);
   $("#pc").textContent = en
@@ -99,6 +100,7 @@ window.addEventListener("resize", () => layout(progress));
 update();
 let index = 0,
   indicate = () => {
+    document.getElementById("dial").dataset.station = String(index);
     for (const [id, i] of [
       ["music", 0],
       ["tts", 1],
@@ -180,7 +182,7 @@ $("#music").onclick = () => selectStation(0);
 $("#tts").onclick = () => selectStation(1);
 const retry = () => (en ? "Press the play button to retry" : "请按播放键重试");
 function sampleInfo() {
-  const duration = Math.round(audio.duration);
+  const duration = Math.round(audio.duration || sample().seconds);
   $("#sample").textContent =
     $("h2").textContent +
     (duration ? "  ·  " + fmt(duration).padStart(5, "0") : "");
@@ -202,7 +204,7 @@ function trackInfo() {
       ? "TTS 朗读"
       : "音乐生成";
 }
-let renderLabels;
+
 function localize() {
   $("#cues").lang = en ? "en" : "zh-CN";
   document.documentElement.lang = en ? "en" : "zh-CN";
@@ -217,11 +219,12 @@ function localize() {
   $("article p").textContent = en
     ? "Fast, low-power AI audio engine"
     : "高速、低功耗的 AI 音频引擎";
-  if (renderLabels) renderLabels();
-  else {
-    $("#music").innerHTML = en ? "Music" : "音乐<br>生成";
-    $("#tts").innerHTML = en ? "TTS" : "TTS<br>朗读";
-  }
+  $("#music textPath").textContent = en ? "Music" : "音乐生成";
+  $("#tts textPath").textContent = en ? "TTS" : "TTS 朗读";
+  $("#dial").setAttribute(
+    "aria-label",
+    en ? "Switch sample category" : "切换试听类别",
+  );
   $("#download").title = en
     ? "Download the latest Bellbird release"
     : "下载 Bellbird 最新版";
@@ -254,31 +257,5 @@ $("#lang").onclick = () => {
 selectStation(0, true);
 localize();
 layout(0);
-const state = {
-  get index() {
-    return index;
-  },
-  get en() {
-    return en;
-  },
-};
-if (
-  $("canvas").getContext("webgl2", {
-    alpha: true,
-    antialias: true,
-    powerPreference: "low-power",
-  })
-) {
-  import("./panel.js")
-    .then((m) => m.setup(state, selectStation))
-    .then((panel) => {
-      ({ syncKey, indicate, renderLabels } = panel);
-      lastCue = "";
-      follow();
-    })
-    .catch((err) => {
-      body.classList.remove("ready");
-      console.warn("Using basic player", err);
-    });
-}
 setupWaitlist(() => en);
+setupDial(selectStation);

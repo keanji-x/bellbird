@@ -33,8 +33,18 @@ const latest = "https://github.com/keanji-x/bellbird/releases/latest";
         });
       });
       const click = (sel) => (mobile ? page.tap(sel) : page.click(sel));
+      const initialRequests = [];
+      page.on("request", (req) => initialRequests.push(req.url()));
       await page.goto(url("?lang=zh"));
-      await page.waitForSelector(".ready");
+      await page.waitForSelector("#dial");
+      assert.deepEqual(
+        initialRequests.filter((u) => /\.mp3|\.glb|three\.min\.js/.test(u)),
+        [],
+      );
+      assert.equal(
+        await page.evaluate(() => document.querySelector("audio").preload),
+        "none",
+      );
       for (const sel of ["#android", "#download"])
         assert.equal(await page.getAttribute(sel, "href"), latest);
       assert.equal(
@@ -61,6 +71,14 @@ const latest = "https://github.com/keanji-x/bellbird/releases/latest";
           "true",
         );
       }
+      await page.focus("#dial");
+      await page.keyboard.press("Enter");
+      assert.equal(await page.getAttribute("#tts", "aria-pressed"), "true");
+      await page.mouse.move(dial.x, dial.y);
+      await page.mouse.down();
+      await page.mouse.move(dial.x - 52, dial.y, { steps: 5 });
+      await page.mouse.up();
+      assert.equal(await page.getAttribute("#music", "aria-pressed"), "true");
       await click("#key");
       const playing = (file) =>
         page.waitForFunction((file) => {
