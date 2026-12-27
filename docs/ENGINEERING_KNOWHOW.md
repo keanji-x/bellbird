@@ -1,7 +1,7 @@
 # Bellbird 端侧异构工程 Know-How 与芯片避坑录
 
 > **文档定位**：只沉淀 Bellbird 在 **VoxCPM2 / Ming / ACE-Step** 多轮手机真机调优中用真实数据与血泪踩出来的硬核经验。
-> **写作纪律**：严格区分**跨模型通用的反直觉系统原理（Part I）**、**移动 UMA 内存墙实战基建（Part II）**与**特定厂商 SDK 避坑表（Part III）**——不把常规工程常识强行包装成“反直觉”，也不把某家厂商的私有怪癖伪装成通用原理。
+> **写作纪律**：严格区分**跨模型通用的反直觉系统原理（Part I）**、**移动 UMA 内存墙实战基建（Part II）**与**特定厂商 SDK 避坑表（Part III）**——不把常规工程常识强行包装成“反直觉”，也不把某家厂商的私有怪癖伪装成通用原理。Apple Silicon / CoreML ANE 专项踩坑与工程 Know-How 另见 [APPLE_ANE_KNOWHOW.md](APPLE_ANE_KNOWHOW.md)。
 
 ---
 
