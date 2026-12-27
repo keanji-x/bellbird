@@ -59,8 +59,9 @@ void main() {
       expect(find.text('Ming 3.0 TTS 0.5B'), findsOneWidget);
       expect(find.text('7 种语言'), findsOneWidget);
       expect(find.textContaining('文字转语音'), findsNothing);
+      expect(find.text('ACE Music V1 Flash'), findsOneWidget);
       expect(find.text('音乐生成'), findsOneWidget);
-      expect(find.text('即将支持'), findsOneWidget);
+      expect(find.text('即将支持'), findsNothing);
       expect(
         find.descendant(
           of: find.byKey(const Key('model_row_voxcpm2')),
@@ -87,10 +88,10 @@ void main() {
       expect(find.textContaining('推荐'), findsNothing);
       expect(find.textContaining('kHz'), findsNothing);
 
-      // Coming-soon row is non-selectable.
+      // Available music row is selectable.
       await tester.tap(find.byKey(const Key('model_row_music_gen')));
       await tester.pumpAndSettle();
-      expect(find.text('VoxCPM2 2.0B'), findsOneWidget);
+      expect(find.text('ACE Music V1 Flash'), findsOneWidget);
     },
   );
 
@@ -2395,6 +2396,7 @@ void main() {
         findsOneWidget,
       );
       expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
+      expect(find.text('ACE Music V1 Flash'), findsOneWidget);
       expect(find.text('音乐生成'), findsOneWidget);
       expect(
         find.descendant(
@@ -3033,7 +3035,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('model_row_voxcpm2')), findsOneWidget);
-      expect(find.text('Obtener ›'), findsOneWidget);
+      expect(find.byKey(const Key('model_row_music_gen')), findsOneWidget);
+      expect(find.text('Obtener ›'), findsNWidgets(2));
       expect(tester.takeException(), isNull);
 
       final onboardingBridge = FakeVoicePlatformBridge(
