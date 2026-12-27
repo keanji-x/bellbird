@@ -4,14 +4,6 @@ import Foundation
 import BellbirdEngine
 #endif
 
-/// Process-wide serial coordinator linearizing lifecycle bumps with host archive commits (A7: no FFI/I/O inside `sync`).
-internal enum BellbirdLifecycleCoordinator {
-    private static let queueKey = DispatchSpecificKey<Bool>()
-    static let commitQueue: DispatchQueue = { let q = DispatchQueue(label: "io.bellbird.apple.lifecycle.commit", qos: .userInitiated); q.setSpecific(key: queueKey, value: true); return q }()
-    static var queueForTesting: DispatchQueue { commitQueue }
-    static func sync<T>(_ body: () throws -> T) rethrows -> T { DispatchQueue.getSpecific(key: queueKey) == true ? try body() : try commitQueue.sync(execute: body) }
-}
-
 /// Process-wide single-lane serial ANE engine client wrapping the `BellbirdEngine` C-ABI.
 /// Invariant (A7): `stateLock` guards only metadata/generation and never spans FFI, I/O, or ARC token drops.
 public final class BellbirdEngineClient: BellbirdEngineProtocol, @unchecked Sendable {
@@ -67,14 +59,14 @@ public final class BellbirdEngineClient: BellbirdEngineProtocol, @unchecked Send
 
     private func withLifecycleMutation(_ body: () throws -> Void) throws {
         guard DispatchQueue.getSpecific(key: Self.aneQueueKey) != true else { throw BellbirdEngineError.reentrantCall }
-        let (prev, busyStream): (ActiveSlot?, Bool) = try BellbirdLifecycleCoordinator.sync {
-            coord.stateLock.lock(); defer { coord.stateLock.unlock() }
-            if coord.mutatingLifecycle { throw BellbirdEngineError.busy }
-            coord.generation &+= 1; let prev = coord.activeSlot
-            if prev?.isStream == true { return (prev, true) }
-            coord.mutatingLifecycle = true; return (prev, false)
-        }
-        prev?.cancelToken.cancel(); if busyStream { throw BellbirdEngineError.busy }
+        coord.stateLock.lock()
+        if coord.mutatingLifecycle { coord.stateLock.unlock(); throw BellbirdEngineError.busy }
+        coord.generation &+= 1
+        let prev = coord.activeSlot
+        if prev?.isStream == true { coord.stateLock.unlock(); prev?.cancelToken.cancel(); throw BellbirdEngineError.busy }
+        coord.mutatingLifecycle = true
+        coord.stateLock.unlock()
+        prev?.cancelToken.cancel()
         defer { coord.stateLock.lock(); coord.mutatingLifecycle = false; coord.stateLock.unlock() }
         try withAneQueue(body)
     }
