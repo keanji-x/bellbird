@@ -478,6 +478,8 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
 
     struct MicroRunner {
         snake_table: Vec<f32>,
+        pre_calls: AtomicUsize,
+        front_calls: AtomicUsize,
         tail_calls: AtomicUsize,
         tail_perfs: std::sync::Mutex<Vec<(String, PerfHint)>>,
         cur_perf: std::sync::Mutex<PerfHint>,
@@ -523,6 +525,7 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         }
         fn run_multi(&self, id: &str, inputs: &[(&str, &[f32])], _cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
             if id == "dec_pre" {
+                self.pre_calls.fetch_add(1, Ordering::Relaxed);
                 let lat = inputs[0].1;
                 let mut out = vec![0.0f32; 2 * 2 * 16 * 4];
                 for side in 0..2 {
@@ -535,6 +538,7 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
                 }
                 Ok(out)
             } else if id == "dec_front" {
+                self.front_calls.fetch_add(1, Ordering::Relaxed);
                 let x = inputs[0].1;
                 let mut out = vec![0.0f32; 2 * 32 * 8];
                 for t in 0..8 {
@@ -591,6 +595,8 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         .collect();
     let runner = MicroRunner {
         snake_table: snake_table.clone(),
+        pre_calls: 0.into(),
+        front_calls: 0.into(),
         tail_calls: 0.into(),
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced),
@@ -604,8 +610,10 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         .push_stft_frames(&mono_spec, total_lat * 4, true, &mut |c| mono_pcm.extend_from_slice(c))
         .unwrap();
 
-    // Streaming parity + Burst tail perf switching & Balanced restore.
+    // Streaming parity + buffer reuse + Burst tail perf switching & Balanced restore.
     let mut dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), 0).unwrap();
+    let out_ptr = dec.out_buf.as_ptr();
+    let out_cap = dec.out_buf.capacity();
     dec.set_stage_perf_hints(PerfHint::Balanced, PerfHint::Burst);
     let mut got_pcm = Vec::new();
     let cancel = CancelToken::new();
@@ -613,6 +621,12 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
         dec.push_finalized_latents(&runner, &latents[..end * LATENT_DIM], end == total_lat, &cancel, &mut |c| got_pcm.extend_from_slice(c))
             .unwrap();
     }
+    assert_eq!(dec.out_buf.as_ptr(), out_ptr, "out_buf must never reallocate");
+    assert_eq!(dec.out_buf.capacity(), out_cap, "out_buf capacity must stay fixed");
+    assert_eq!(dec.b4_ring[0].cap_frames(), 0, "b4_ring must release after final tail");
+    let full_pre = runner.pre_calls.load(Ordering::Relaxed);
+    let full_front = runner.front_calls.load(Ordering::Relaxed);
+    let full_tail = runner.tail_calls.load(Ordering::Relaxed);
     assert_eq!(got_pcm.len(), mono_pcm.len());
     let max_err = got_pcm.iter().zip(&mono_pcm).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
     assert!(max_err < 1e-5, "micro-kernel max_err={max_err}");
@@ -622,9 +636,52 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
     assert!(runner.tail_perfs.lock().unwrap().iter().any(|(id, _)| id == "dec_tail_mid"));
     assert!(runner.tail_perfs.lock().unwrap().iter().any(|(id, _)| id == "dec_tail_hi"));
 
+    // Ring capacity & worst-case RSS budget for production 16-strip ace-v6/v7 micro-kernel geometry.
+    let v6_prod_meta = NpuDecoderMeta {
+        schema_version: 1,
+        sample_rate: 48_000,
+        stft_scale: 4,
+        freq_bins: 2048,
+        pre: NpuDecoderPreMeta {
+            subgraph: "dec_pre".into(), input: "latent".into(), output: "pre_out".into(),
+            input_shape: [128, LATENT_DIM], output_shape: [2, 1024, 128, 8],
+            frames: 128, halo_frames: 2, stride_frames: 124,
+        },
+        front: NpuDecoderFrontMeta {
+            subgraph: "dec_front".into(), input: "side_in".into(), output: "b4_out".into(),
+            input_shape: [1, 1024, 64, 8], output_shape: [1, 512, 256, 128],
+            frames: 64, halo_frames: 5, stride_frames: 54,
+        },
+        tail: NpuDecoderTailMeta {
+            subgraph: "dec_tail_mid".into(), output: "spectrum".into(), output_shape: [1, 2, 80, 128],
+            stft_frames: 80, halo_stft: 9, stride_stft: 62, num_strips: 16, b4_freq_bins: 128,
+            strips: (0..16)
+                .map(|i| {
+                    let out_lo = i * 128;
+                    let b4_lo = if i == 0 { 0 } else { i * 8 - 3 };
+                    let b4_hi = if i == 15 { 128 } else { (i + 1) * 8 + 3 };
+                    NpuDecoderStripMeta { input: "x".into(), b4_lo, b4_hi, out_lo, out_hi: out_lo + 128 }
+                })
+                .collect(),
+            micro_kernel: Some(NpuDecoderMicroKernelMeta {
+                lo_subgraph: "dec_tail_lo".into(),
+                mid_subgraph: "dec_tail_mid".into(),
+                hi_subgraph: "dec_tail_hi".into(),
+                x_input: "x".into(),
+                snake_table_shape: [14, 2, 238],
+                snake_inputs: vec![NpuDecoderSnakeInputMeta { name: "a".into(), row: 0, offset: 0, len: 238 }],
+                mid_snake_f32_le_b64: zero_snake_b64(14, 238),
+            }),
+        },
+    };
+    assert_eq!(ring_caps_for_meta(&v6_prod_meta).unwrap(), (191, 335));
+    let v6_rss = estimate_npu_decoder_rss_bytes(&v6_prod_meta).unwrap();
+    assert!(v6_rss <= MAX_NPU_DECODER_SCRATCH_BYTES as u64, "ace-v6 rss={v6_rss}");
+    assert!(v6_rss > 200 * 1024 * 1024 && v6_rss < 320 * 1024 * 1024, "ace-v6 rss={v6_rss}");
+
     // Thermal step-down keeps tail at Balanced.
     let bal_runner = MicroRunner {
-        snake_table: snake_table.clone(), tail_calls: 0.into(),
+        snake_table: snake_table.clone(), pre_calls: 0.into(), front_calls: 0.into(), tail_calls: 0.into(),
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: false,
     };
@@ -633,24 +690,34 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
     bal_dec.push_finalized_latents(&bal_runner, &latents, true, &CancelToken::new(), &mut |_| {}).unwrap();
     assert!(bal_runner.tail_perfs.lock().unwrap().iter().all(|(_, p)| *p == PerfHint::Balanced));
 
-    // Rolling skip emits exact suffix.
-    let skip_samples = 12 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+    // Rolling skip emits exact suffix AND reduces pre/front/tail compute calls.
+    let skip_samples = 24 * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
     let skip_runner = MicroRunner {
-        snake_table: snake_table.clone(), tail_calls: 0.into(),
+        snake_table: snake_table.clone(), pre_calls: 0.into(), front_calls: 0.into(), tail_calls: 0.into(),
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: false,
     };
     let mut skip_dec = NpuAceDecoder::new_with_structural_validation(meta.clone(), skip_samples).unwrap();
+    assert!(skip_dec.base_lat > 0, "expected skip-decode base_lat > 0");
     let mut skip_pcm = Vec::new();
     skip_dec.push_finalized_latents(&skip_runner, &latents, true, &CancelToken::new(), &mut |c| skip_pcm.extend_from_slice(c)).unwrap();
     assert_eq!(skip_pcm.len(), mono_pcm.len() - skip_samples);
     let skip_err = skip_pcm.iter().zip(&mono_pcm[skip_samples..]).map(|(a, b)| (*a - *b).abs()).fold(0.0f32, f32::max);
     assert!(skip_err < 1e-5, "micro-kernel skip max_err={skip_err}");
+    let (sp, sf, st) = (
+        skip_runner.pre_calls.load(Ordering::Relaxed),
+        skip_runner.front_calls.load(Ordering::Relaxed),
+        skip_runner.tail_calls.load(Ordering::Relaxed),
+    );
+    assert!(
+        sp < full_pre && sf < full_front && st < full_tail,
+        "prefix skip must reduce calls: ({sp},{sf},{st}) vs full ({full_pre},{full_front},{full_tail})"
+    );
 
     // Cancel mid-strip stops promptly AND restores front_perf via RAII guard.
     let tok = CancelToken::new();
     let c_runner = MicroRunner {
-        snake_table: snake_table.clone(), tail_calls: 0.into(),
+        snake_table: snake_table.clone(), pre_calls: 0.into(), front_calls: 0.into(), tail_calls: 0.into(),
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: Some((1, tok.clone())), nan_on_mid: false,
     };
@@ -663,7 +730,7 @@ fn micro_kernel_npu_vocoder_streaming_parity_skip_cancel_and_perf_hint_restore()
 
     // Non-finite mid output fails closed AND restores front_perf via RAII guard.
     let nan_runner = MicroRunner {
-        snake_table, tail_calls: 0.into(),
+        snake_table, pre_calls: 0.into(), front_calls: 0.into(), tail_calls: 0.into(),
         tail_perfs: std::sync::Mutex::new(Vec::new()),
         cur_perf: std::sync::Mutex::new(PerfHint::Balanced), cancel_on_strip: None, nan_on_mid: true,
     };

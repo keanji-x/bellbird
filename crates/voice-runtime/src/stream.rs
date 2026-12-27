@@ -160,6 +160,8 @@ pub struct PcmBudget {
     rate: NonZeroU32,
     state: std::sync::Mutex<BudgetState>,
     changed: std::sync::Condvar,
+    #[cfg(test)]
+    space_waits: AtomicUsize,
 }
 
 struct BudgetState {
@@ -191,6 +193,8 @@ impl PcmBudget {
                 config: Buffering::immediate(),
             }),
             changed: std::sync::Condvar::new(),
+            #[cfg(test)]
+            space_waits: AtomicUsize::new(0),
         }
     }
 
@@ -246,7 +250,8 @@ impl PcmBudget {
     fn release_start(&self) {
         let mut q = self.lock_state();
         q.release_start = true;
-        q.tx_gen = q.tx_gen.wrapping_add(1);
+        // Do NOT increment `tx_gen`: full-channel senders call `release_start()` themselves
+        // before waiting for space, and bumping `tx_gen` here would cause a 100% CPU busy-spin.
         self.changed.notify_all();
     }
 
@@ -265,6 +270,8 @@ impl PcmBudget {
         if q.tx_gen != seen || cancel.is_cancelled() {
             return;
         }
+        #[cfg(test)]
+        self.space_waits.fetch_add(1, Ordering::Relaxed);
         // External C cancellation is atomic and cannot directly notify this Condvar; bound wait.
         let _ = self
             .changed
@@ -858,7 +865,14 @@ mod tests {
         send_stream_item_cancellable(&tx, StreamItem::PcmBytes(vec![1, 2]), &cancel, &budget)
             .unwrap();
 
-        // 1. Consumer drain + notify_space wakes sender promptly.
+        // 1. Consumer drain + notify_space wakes sender promptly without busy-spinning.
+        let seen_before = budget.space_epoch();
+        budget.release_start();
+        assert_eq!(
+            budget.space_epoch(),
+            seen_before,
+            "release_start must not advance tx_gen"
+        );
         let tx_w = tx.clone();
         let b_w = Arc::clone(&budget);
         let c_w = cancel.clone();
@@ -873,8 +887,13 @@ mod tests {
             done_tx.send(res).unwrap();
         });
         assert_eq!(
-            done_rx.recv_timeout(Duration::from_millis(25)),
+            done_rx.recv_timeout(Duration::from_millis(55)),
             Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let waits = budget.space_waits.load(Ordering::Relaxed);
+        assert!(
+            (1..=12).contains(&waits),
+            "expected bounded Condvar waits over 55ms (no busy-spin), got {waits}"
         );
         assert!(matches!(rx.recv(), Ok(StreamItem::PcmBytes(v)) if v == [1, 2]));
         budget.notify_space();
