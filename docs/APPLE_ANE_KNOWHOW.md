@@ -56,7 +56,7 @@
 
 - M3 Pro 上表现正常的 **12L 文本塔**与 **8L+Refiner `dit2`**，零改动搬到 M4 Pro (`h16s`) 直接触发 E5RT 缓存失效（冷编 `115 s`、每次热启动仍重编 `28–35 s`、内存暴涨 `+1.86 GiB`）。
 - **永久跨代防雷 3 件套**：
-  1. **单图安全包络硬上限**（[quant_rules.py](../tools/ace-flash/coreml/quant_rules.py)）：每张 `.mlmodelc` 强制 **`≤ 4–6 层`（含 Cross-Attention `≤ 4 层`）、MIL 算子 `≤ 6,000`、权重 `≤ 250 MiB`**；
+  1. **单图安全包络硬上限**（[quant_rules.py](../tools/ace-flash/coreml/quant_rules.py)）：每张 `.mlmodelc` 强制 **`≤ 4–6 层`（含 Cross-Attention `≤ 4 层`）、MIL 算子 `≤ 5,500`（`MAX_MIL_OPS_PER_SHARD = 5500`）、权重 `≤ 250 MiB`**；
   2. **物理/逻辑分片解耦**（[bundle.rs](../crates/voice-apple-coreml/src/bundle.rs)）：Runtime 透明串联 `<id>_a/_b.mlmodelc`，调整未来新芯片物理切分只需发纯数据 `.bbpack`，零业务代码改动；
   3. **跨代两轮加载门禁**（[compat_gate.py](../tools/ace-flash/coreml/compat_gate.py)）：在 ≥2 代真机对每张子图连续跑两轮，强制断言 `ANE ≥ 95%`、**第 2 次热加载 `< 500 ms` 且 `< 120 MiB`**、`cos ≥ 0.995`、`e5bundlecache` 集合增量 `≤ 32` 且 `round1 ⊆ round2`（零 LRU 淘汰）。
 
@@ -74,7 +74,7 @@
 | **A4** | `softplus` 恒偏 `+ln(2) = 0.6931` | `in_proj_a(y) + dt_bias` 后接 `abs()` 触发 ANE `conv+add+abs` 错误融合 | 禁用 MIL `abs`，改用 **`torch.maximum(a, -a)`** |
 | **A5** | MIL `clip` 出现 `+Inf`；padding 噪点污染 L2-norm | 单边 `torch.clamp(min=...)` 把 FP32 `FLT_MAX` 溢出成 FP16 `+Inf`；ANE conv 在 padding 留 `~1e-3` 残噪 | 所有 `clamp` 显式给定有限 `min`/`max`；GDN `q`/`k` 显式乘 **`valid_mask`** |
 | **A6** | `Prompt L3 SNR = -3.71 dB`、`24L cos = 0.234`（**电音元凶 #1**） | 当 `n == head_dim (256)` 时，冗余 2D 往返转置融合进 ANE `o_proj` 发生 2048 通道错排 | Attention 输出直接 **`.permute(0, 2, 1).reshape(1, C, 1, n)`**（修复 `+42.88 dB` 至 `47.13 dB`） |
-| **A7** | `DiT 24L SNR < 9 dB` 严重金属电音（**电音元凶 #2**） | ANE 内置 `F.silu` / `torch.sigmoid` 查表精度地基差（`max_abs = 0.015`），经 GDN + 6 步 ODE 指数放大 | 禁用内置 `silu`/`sigmoid`，改用 4-op **`silu_fast(x) = x / (1 + exp(clamp(-x, -10, 10)))`** 与 `sigmoid_fast`（原生 `exp` 精度 `66.21 dB`，DiT 24L 拉回 `26.47 dB`） |
+| **A7** | `DiT 24L SNR < 9 dB` 严重金属电音（**电音元凶 #2**） | ANE 内置 `F.silu` / `torch.sigmoid` 查表精度地基差（`max_abs = 0.015`），经 GDN + 6 步 ODE 指数放大 | 禁用内置 `silu`/`sigmoid`，改用全负指数、零 FP16 溢出的 **`sigmoid_fast(x) = exp(clamp(x, -14, 0)) / (1 + exp(clamp(-max(x, -x), -14, 0)))`** 与 **`silu_fast(x) = x * sigmoid_fast(x)`**（原生 `exp` 精度 `66.21 dB`，DiT 24L 拉回 `26.47 dB`） |
 | **A8** | 量化 `0/0` NaN 警告；因果 `conv1d` 掉 CPU；`.all` 爆 `5.9 GiB` | ① `1e-6` 在 FP16 下溢为 0；② `F.pad + Conv2d(groups=6144)` 掉 CPU；③ `MLComputeUnitsAll` 跨 ANE/GPU 切图复制巨额张量（Vocoder SNR 跌至 `40.8 dB`） | ① `fix_dead_zero_rows` 用 **`eps = 1e-4`**；② 长序列因果 conv1d 改 4-tap 静态移位；③ **桥接层硬拒 `MLComputeUnitsAll`**（[coreml_bridge.mm](../crates/voice-apple-coreml/objc/coreml_bridge.mm)） |
 
 ---
