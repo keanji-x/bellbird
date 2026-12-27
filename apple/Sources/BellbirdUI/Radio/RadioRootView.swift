@@ -332,17 +332,30 @@ public struct RadioRootView: View {
                     .onTapGesture { viewModel.popToRoot() }
                     .transition(.opacity)
 
-                ChassisGlassDrawer(onDismiss: { viewModel.popToRoot() }) {
-                    drawerRouteStack
-                        .frame(
-                            height: isLibraryTop ? min(max(220, size.height * 0.66), maxDrawerContentHeight) : nil
-                        )
-                        .frame(maxHeight: maxDrawerContentHeight)
+                VStack(spacing: 0) {
+                    Spacer(minLength: topSafeInset + 20)
+                        .allowsHitTesting(false)
+
+                    ChassisGlassDrawer(onDismiss: { viewModel.popToRoot() }) {
+                        Group {
+                            if isLibraryTop {
+                                drawerRouteStack
+                                    .frame(height: min(max(220, size.height * 0.62), maxDrawerContentHeight))
+                            } else {
+                                ViewThatFits(in: .vertical) {
+                                    drawerRouteStack
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    drawerRouteStack
+                                        .frame(height: maxDrawerContentHeight)
+                                }
+                            }
+                        }
                         .environment(\.braunPanelStyle, .drawer)
                         .environment(\.braunPanelIsRoot, viewModel.routeStack.count == 1)
                         .environment(\.braunClosePanel, { viewModel.popToRoot() })
+                    }
                 }
-                .frame(maxHeight: maxDrawerHeight)
+                .ignoresSafeArea(edges: .bottom)
                 .transition(drawerTransition)
             }
 
