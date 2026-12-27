@@ -212,7 +212,7 @@ fn verify_block_into_reuses_buffers_across_rounds() {
     let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
     let ov = vec![None; backend.num_visits()];
     let toks = [0usize; DSPARK_BLOCK_SIZE];
-    let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+    let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new(), align_attn: None };
     backend.verify_block_into(0, &toks, &ov, &mut out, &CancelToken::new()).unwrap();
     let taps_ptr = out.taps.as_ptr();
     let gdn_ptr = out.gdn_outs[0].as_ptr();
@@ -302,7 +302,7 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
     let mut backend = FlashDsparkBackend::new(&flash, &assets, &cfg).unwrap();
     assert!(backend.outputs_prevalidated_finite());
     let ov = vec![None; backend.num_visits()];
-    let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+    let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new(), align_attn: None };
     assert!(backend.verify_block_into(0, &[0; DSPARK_BLOCK_SIZE], &ov, &mut out, &CancelToken::new()).is_err());
 }
 
@@ -607,7 +607,7 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
         ref_flash.activate_npu().unwrap();
         let mut ref_backend = FlashDsparkBackend::new(&ref_flash, &assets, &cfg).unwrap();
         let ref_emb = assets.embed_lm_ids(&prefix_ids).unwrap();
-        let (ref_last_hidden, ref_prev_gdn, _, _) =
+        let (ref_last_hidden, ref_prev_gdn, _, _, _) =
             ref_backend.prefill_prefix(&ref_emb, prefix_len, false, &CancelToken::new()).unwrap();
         drop(ref_backend);
 
@@ -719,10 +719,12 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
     let base_key = PrefixPrefillKey {
         prefix_ids: vec![1, 2, 3], loop_depth: 1, capacity: 64,
         model_fp: Some([1; 16]), assets_fp: [2; 16], dspark_append_seq: Some(1),
+        align_shard: None, align_prefix_cap: None,
     };
     let entry = PrefixPrefillCache {
         flash_instance_id: 42,
         key: base_key.clone(), last_hidden: Vec::new(), prev_gdn: Vec::new(), prefix_taps: Vec::new(),
+        last_align_row: None,
     };
     assert!(entry.matches(&base_key));
     assert!(entry.matches_for_flash(42, &base_key));
@@ -828,4 +830,299 @@ fn prefix_prefill_cache_rejects_different_flash_instance() {
     let _ = sb2.step_until(&mut bb2, &markov, 10, params, None, None, &CancelToken::new()).unwrap();
     drop(bb2);
     assert_eq!(sb2.into_result().tokens, toks_b);
+}
+
+#[test]
+fn dspark_align_attn_matches_serial_on_partial_accept_early_eos_and_cache_hit() {
+    use crate::config::AlignAttnMeta;
+    use crate::frontend::PreparedLyricsAlignment;
+    use crate::pipeline::align::AlignAttnCollector;
+    use crate::pipeline::music::{generate_stateful_in_memory_with_align, shard_ids as serial_shard_ids};
+    use voice_align::lyric_align::{LyricLineSpec, LyricWordSpec};
+
+    const ALIGN_CAP: usize = 16;
+    const VOCAL_COLS: [usize; 4] = [2, 3, 5, 6];
+
+    struct AlignParityState {
+        seq_pos_calls: Vec<(String, usize, usize, bool)>,
+    }
+    struct AlignParitySg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo, state: Arc<Mutex<AlignParityState>> }
+    impl CompiledSubgraph for AlignParitySg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, ins: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], p: &AccelRunParams) -> Result<(), String> {
+            let pos = (p.seq_pos & 0x00FF_FFFF) as usize;
+            let n = if self.id == "dspark_draft" && outs.is_empty() {
+                return Ok(());
+            } else {
+                ins[0].data.len() / LM_WIDTH
+            };
+            let has_align = outs.iter().any(|o| o.name.to_str() == Ok("align_attn"));
+            self.state.lock().unwrap().seq_pos_calls.push((self.id.clone(), pos, n, has_align));
+            for o in outs {
+                o.data.fill(0.0);
+                match o.name.to_str().unwrap_or("") {
+                    "hidden_out" if self.id == "music5" => {
+                        o.data.fill(4.0);
+                    }
+                    "align_attn" => {
+                        for r in 0..n {
+                            let abs_p = pos + r;
+                            // Position-specific row across ALL columns so reading padded pos 15
+                            // instead of valid pos 11 fails bit-for-bit parity immediately.
+                            let row = &mut o.data[r * ALIGN_CAP..(r + 1) * ALIGN_CAP];
+                            for (c, v) in row.iter_mut().enumerate() {
+                                *v = (abs_p as f32 + 1.0) * 0.001 + (c as f32) * 0.0001;
+                            }
+                            let target_col = if abs_p < 18 { VOCAL_COLS[0] } else { VOCAL_COLS[2] };
+                            row[target_col] = 0.80 + (abs_p as f32) * 0.005;
+                            row[target_col + 1] = 0.75 + (abs_p as f32) * 0.005;
+                        }
+                    }
+                    "y" if self.id == "head_raw" || self.id == "head" => {
+                        for r in 0..n {
+                            o.data[r * LM_VOCAB + 2] = 10.0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+    }
+    struct AlignParityBe { health: Arc<AccelBackendHealth>, state: Arc<Mutex<AlignParityState>> }
+    impl AccelBackend for AlignParityBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(AlignParitySg { id: id.to_string(), health: self.health.clone(), info, state: self.state.clone() }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("dsf_align_parity");
+    let (cap, frames, pmax, lmax, budget, fp) = (64, 16, 16, 16, 24, [0x77; 16]);
+    let assets = crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp);
+    let align_meta = AlignAttnMeta { shard: "music4".into(), prefix_cap: ALIGN_CAP, lookahead_ms: 0, blank_prob: 0.20 };
+    let cfg = AceConfig {
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 2, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp),
+        dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
+        short_dit: None, npu_decoder: None, align_attn: Some(align_meta.clone()),
+        render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_dspark_audits(&tmp.0, &cfg, true);
+    std::fs::write(tmp.0.join("head.audit.json"), format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,{LM_WIDTH}]}},"outputs":{{"y":[1,{LM_VOCAB}]}}}}"#)).unwrap();
+    // Upgrade music4 audit to declare align_attn.
+    let (cw, gr, tr) = (cfg.ctrl_width().unwrap(), DSPARK_GDN_ROWS_PER_SHARD, DSPARK_TRACE_ROWS_PER_SHARD);
+    std::fs::write(tmp.0.join("music4.audit.json"), format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{LM_WIDTH}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256],"align_attn":[1,{ALIGN_CAP}]}},"v8_inputs":{{"hidden_in":[8,{LM_WIDTH}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{LM_WIDTH}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256],"tap_out":[8,{LM_WIDTH}],"gdn_trace":[{tr},128],"align_attn":[8,{ALIGN_CAP}]}}}}"#
+    )).unwrap();
+
+    let state = Arc::new(Mutex::new(AlignParityState { seq_pos_calls: Vec::new() }));
+    let serial_state = Arc::new(Mutex::new(AlignParityState { seq_pos_calls: Vec::new() }));
+    let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cw, prefill: cfg.prefill };
+    let flash = Flash::from_backend(Arc::new(AlignParityBe { health: Arc::new(AccelBackendHealth::new()), state: state.clone() }), &tmp.0, &DSPARK_SHARD_IDS, PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
+    flash.activate_npu().unwrap();
+    let serial_flash = Flash::from_backend(Arc::new(AlignParityBe { health: Arc::new(AccelBackendHealth::new()), state: serial_state }), &tmp.0, serial_shard_ids(), PerfHint::Burst, Some(exp), true, Some(fp), Some((assets.model_fp(), assets.dims_tuple()))).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
+    serial_flash.activate_npu().unwrap();
+
+    let mut mk_bytes = Vec::with_capacity(16 + 4 * LM_VOCAB);
+    mk_bytes.extend_from_slice(crate::dspark::MARKOV_MAGIC);
+    mk_bytes.extend_from_slice(&(LM_VOCAB as u32).to_le_bytes());
+    mk_bytes.extend_from_slice(&1u32.to_le_bytes());
+    mk_bytes.resize(16 + 4 * LM_VOCAB, 0);
+    let markov = MarkovHead::from_bytes(&mk_bytes).unwrap();
+
+    let la = PreparedLyricsAlignment {
+        prefix_token_indices: VOCAL_COLS.to_vec(),
+        lines: vec![
+            LyricLineSpec { line_index: 0, text: "line zero".into(), token_start: 0, token_end: 2, words: vec![LyricWordSpec { text: "line".into(), token_start: 0, token_end: 1 }, LyricWordSpec { text: "zero".into(), token_start: 1, token_end: 2 }] },
+            LyricLineSpec { line_index: 1, text: "line one".into(), token_start: 2, token_end: 4, words: vec![LyricWordSpec { text: "line".into(), token_start: 2, token_end: 3 }, LyricWordSpec { text: "one".into(), token_start: 3, token_end: 4 }] },
+        ],
+    };
+    let prefix_ids = vec![256u32; 12];
+    let params = SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() };
+
+    // Real serial LM collector baseline (prefix_len=12, 12 tokens -> frames from pos 11..=22).
+    let mut serial_col = AlignAttnCollector::try_new(&cfg, &serial_flash, Some(&la)).unwrap().unwrap();
+    let serial_toks = generate_stateful_in_memory_with_align(
+        &serial_flash, &assets, &cfg, &prefix_ids, 12, 7, params, None, Some(&mut serial_col), &CancelToken::new(),
+    ).unwrap();
+    let serial_bits: Vec<u32> = serial_col.raw_probs().iter().map(|v| v.to_bits()).collect();
+    let serial_tl = serial_col.finish(&la, &align_meta).unwrap();
+    assert_eq!(serial_toks.len(), 12);
+
+    // Run 1: cold prefill + DSpark verify (12 tokens) MUST match real serial LM bit-for-bit including frame 0.
+    let mut cache_slot = None;
+    let col1 = AlignAttnCollector::try_new(&cfg, &flash, Some(&la)).unwrap().unwrap();
+    let (mut b1, mut s1, hit1) = start_dspark_flash_session_with_cache_and_align(
+        &flash, &assets, &cfg, &markov, &prefix_ids, 12, 7, params, &mut cache_slot, 0, Some(col1), &CancelToken::new(),
+    ).unwrap();
+    assert!(!hit1);
+    let _ = s1.step_until(&mut b1, &markov, 12, params, None, None, &CancelToken::new()).unwrap();
+    drop(b1);
+    let c1 = s1.take_align_collector().unwrap();
+    let toks1 = s1.into_result().tokens;
+    assert_eq!(toks1, serial_toks);
+    assert_eq!(c1.frames(), 12);
+    assert_eq!(c1.raw_probs().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), serial_bits);
+    assert_eq!(c1.finish(&la, &align_meta).unwrap(), serial_tl);
+    // Verify music4 align_attn was only captured on the final prefill chunk (pos=8, not pos=0).
+    let m4_prefill_0 = state.lock().unwrap().seq_pos_calls.iter().find(|c| c.0 == "music4" && c.1 == 0).unwrap().3;
+    assert!(!m4_prefill_0);
+
+    // Run 2: prefix cache HIT skips prefill and preserves exact frame 0 & raw rows bit-for-bit.
+    state.lock().unwrap().seq_pos_calls.clear();
+    let col2 = AlignAttnCollector::try_new(&cfg, &flash, Some(&la)).unwrap().unwrap();
+    let (mut b2, mut s2, hit2) = start_dspark_flash_session_with_cache_and_align(
+        &flash, &assets, &cfg, &markov, &prefix_ids, 12, 7, params, &mut cache_slot, 0, Some(col2), &CancelToken::new(),
+    ).unwrap();
+    assert!(hit2);
+    let _ = s2.step_until(&mut b2, &markov, 12, params, None, None, &CancelToken::new()).unwrap();
+    drop(b2);
+    let c2 = s2.take_align_collector().unwrap();
+    assert_eq!(s2.into_result().tokens, serial_toks);
+    assert_eq!(c2.raw_probs().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), serial_bits);
+    assert!(!state.lock().unwrap().seq_pos_calls.iter().any(|c| c.0 == "music4" && c.1 < 12));
+
+    // Run 3: forced cache invalidation (poison cached last_align_row) MUST miss, re-run prefill,
+    // repopulate a finite last_align_row, and match serial raw rows bit-for-bit including frame 0.
+    state.lock().unwrap().seq_pos_calls.clear();
+    cache_slot.as_mut().unwrap().last_align_row.as_mut().unwrap()[VOCAL_COLS[0]] = f32::NAN;
+    let col3 = AlignAttnCollector::try_new(&cfg, &flash, Some(&la)).unwrap().unwrap();
+    let (mut b3, mut s3, hit3) = start_dspark_flash_session_with_cache_and_align(
+        &flash, &assets, &cfg, &markov, &prefix_ids, 12, 7, params, &mut cache_slot, 0, Some(col3), &CancelToken::new(),
+    ).unwrap();
+    assert!(!hit3, "poisoned cached last_align_row MUST trigger cache miss");
+    let _ = s3.step_until(&mut b3, &markov, 12, params, None, None, &CancelToken::new()).unwrap();
+    drop(b3);
+    let c3 = s3.take_align_collector().unwrap();
+    assert_eq!(s3.into_result().tokens, serial_toks);
+    assert_eq!(c3.raw_probs().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), serial_bits);
+    assert!(cache_slot.as_ref().unwrap().last_align_row.as_ref().unwrap().iter().all(|v| v.is_finite()));
+    assert!(state.lock().unwrap().seq_pos_calls.iter().any(|c| c.0 == "music4" && c.1 == 8 && c.3));
+
+    // Run 4: forced cache key invalidation (align_prefix_cap mismatch) MUST miss and recompute cleanly.
+    state.lock().unwrap().seq_pos_calls.clear();
+    cache_slot.as_mut().unwrap().key.align_prefix_cap = Some(ALIGN_CAP - 1);
+    let col4 = AlignAttnCollector::try_new(&cfg, &flash, Some(&la)).unwrap().unwrap();
+    let (mut b4, mut s4, hit4) = start_dspark_flash_session_with_cache_and_align(
+        &flash, &assets, &cfg, &markov, &prefix_ids, 12, 7, params, &mut cache_slot, 0, Some(col4), &CancelToken::new(),
+    ).unwrap();
+    assert!(!hit4, "mutated cache key align_prefix_cap MUST trigger cache miss");
+    let _ = s4.step_until(&mut b4, &markov, 12, params, None, None, &CancelToken::new()).unwrap();
+    drop(b4);
+    let c4 = s4.take_align_collector().unwrap();
+    assert_eq!(s4.into_result().tokens, serial_toks);
+    assert_eq!(c4.raw_probs().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), serial_bits);
+    assert!(state.lock().unwrap().seq_pos_calls.iter().any(|c| c.0 == "music4" && c.1 == 8 && c.3));
+
+    // Run 3: Distinct per-position raw attention rows & distinct draft/target tokens covering
+    // partial accept + replacement, bonus token, tail step (pos + b > cap), early EOS, and cache key invalidation.
+    struct RawParityBe { cap: usize, target_seq: Vec<usize>, eos_at: Option<usize> }
+    impl RawParityBe {
+        fn row(abs_pos: usize) -> Vec<f32> {
+            let mut r = vec![0.0f32; ALIGN_CAP];
+            for (c, v) in r.iter_mut().enumerate() {
+                *v = (abs_pos as f32 + 1.0) * 0.001 + (c as f32) * 0.0001;
+            }
+            r
+        }
+    }
+    impl DsparkBackend for RawParityBe {
+        fn block_size(&self) -> usize { DSPARK_BLOCK_SIZE }
+        fn vocab_size(&self) -> usize { LM_VOCAB }
+        fn capacity(&self) -> usize { self.cap }
+        fn gdn_layers_per_shard(&self) -> usize { DSPARK_GDN_LAYERS_PER_SHARD }
+        fn num_visits(&self) -> usize { 1 }
+        fn draft_logits(&mut self, pos: usize, _: usize, _: &CancelToken) -> Result<Vec<f32>, TtsError> {
+            let mut l = vec![-10.0f32; DSPARK_BLOCK_SIZE * LM_VOCAB];
+            // Agree on offsets 0..2, diverge on offset 2 (forces partial accept + replacement on round 1),
+            // agree on all 7 drafts on round 2 (forces full accept + bonus token).
+            for r in 0..DSPARK_BLOCK_SIZE {
+                let abs_next = pos + r + 1;
+                let draft_tok = if abs_next == 15 { 99 } else { self.target_seq.get(abs_next - 12).copied().unwrap_or(2) };
+                l[r * LM_VOCAB + draft_tok] = 10.0;
+            }
+            Ok(l)
+        }
+        fn verify_block(&mut self, pos: usize, _: &[usize], _: &[Option<&[f32]>], _: &CancelToken) -> Result<VerifyOutput, TtsError> {
+            let mut l = vec![-10.0f32; DSPARK_BLOCK_SIZE * LM_VOCAB];
+            let mut eos = vec![(-10.0f32, -10.0f32); DSPARK_BLOCK_SIZE];
+            let mut align = Vec::with_capacity(DSPARK_BLOCK_SIZE * ALIGN_CAP);
+            for r in 0..DSPARK_BLOCK_SIZE {
+                let abs_next = pos + r + 1;
+                let tok = self.target_seq.get(abs_next - 12).copied().unwrap_or(2);
+                l[r * LM_VOCAB + tok] = 10.0;
+                if self.eos_at == Some(abs_next - 12) { eos[r] = (100.0, -10.0); }
+                align.extend_from_slice(&Self::row(pos + r));
+            }
+            Ok(VerifyOutput {
+                logits: l, eos_logits: eos, taps: vec![0.0; DSPARK_BLOCK_SIZE * DSPARK_TAP_TOTAL_DIM],
+                gdn_outs: vec![vec![0.0; GDN_SHARD_ELEMS]], gdn_traces: vec![vec![0.0; TRACE_SHARD_ELEMS]],
+                align_attn: Some(align),
+            })
+        }
+        fn verify_single(&mut self, pos: usize, _: usize, _: &[Option<&[f32]>], _: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
+            let mut l = vec![-10.0f32; LM_VOCAB];
+            let abs_next = pos + 1;
+            let tok = self.target_seq.get(abs_next - 12).copied().unwrap_or(2);
+            l[tok] = 10.0;
+            let eos = if self.eos_at == Some(abs_next - 12) { (100.0, -10.0) } else { (-10.0, -10.0) };
+            Ok(VerifySingleOutput { logits: l, eos_logit: eos, gdn_outs: vec![vec![0.0; GDN_SHARD_ELEMS]], align_attn: Some(Self::row(pos)) })
+        }
+        fn append_kv(&mut self, _: usize, _: &[f32], _: usize, _: &CancelToken) -> Result<(), TtsError> { Ok(()) }
+    }
+
+    let target_seq: Vec<usize> = (0..16).map(|i| 10 + i).collect();
+    // (a) Partial accept + reject/replace + bonus token + tail step (cap=26, prefix=12, max=14 -> tail at pos=19..25).
+    let mut full_be = RawParityBe { cap: 26, target_seq: target_seq.clone(), eos_at: None };
+    let mut full_sess = DsparkSession::new(&full_be, &markov, 12, target_seq[0], vec![vec![0.0; GDN_SHARD_ELEMS]], false, 14, 1).unwrap();
+    let col_full = AlignAttnCollector::try_new(&cfg, &flash, Some(&la)).unwrap().unwrap();
+    full_sess.attach_align_collector(col_full, &RawParityBe::row(11)).unwrap();
+    let done_full = full_sess.step_until(&mut full_be, &markov, 14, params, None, None, &CancelToken::new()).unwrap();
+    assert!(done_full);
+    let c_full = full_sess.take_align_collector().unwrap();
+    let full_res = full_sess.into_result();
+    assert_eq!(full_res.tokens, target_seq[..14]);
+    assert!(full_res.stats.rollbacks >= 1 && full_res.stats.tail_steps >= 1);
+    let mut expected_raw = Vec::new();
+    for abs_p in 11..25usize {
+        let r = RawParityBe::row(abs_p);
+        for &idx in &VOCAL_COLS { expected_raw.push(r[idx]); }
+    }
+    assert_eq!(c_full.frames(), 14);
+    assert_eq!(
+        c_full.raw_probs().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected_raw.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "DSpark raw compact align rows must match serial oracle bit-for-bit"
+    );
+
+    // (b) Early EOS mid-block discards EOS-predicting row (eos at token index 5 -> 5 tokens, 5 frames).
+    let mut eos_be = RawParityBe { cap: 32, target_seq: target_seq.clone(), eos_at: Some(5) };
+    let mut eos_sess = DsparkSession::new(&eos_be, &markov, 12, target_seq[0], vec![vec![0.0; GDN_SHARD_ELEMS]], false, 16, 1).unwrap();
+    let col_eos = AlignAttnCollector::try_new(&cfg, &flash, Some(&la)).unwrap().unwrap();
+    eos_sess.attach_align_collector(col_eos, &RawParityBe::row(11)).unwrap();
+    assert!(eos_sess.step_until(&mut eos_be, &markov, 16, params, None, None, &CancelToken::new()).unwrap());
+    let c_eos = eos_sess.take_align_collector().unwrap();
+    let eos_res = eos_sess.into_result();
+    assert_eq!(eos_res.tokens.len(), 5);
+    assert_eq!(c_eos.frames(), 5);
+    assert_eq!(c_eos.raw_probs(), &expected_raw[..5 * VOCAL_COLS.len()]);
+
+    // (c) Prefix cache invalidates when align_shard changes.
+    let mut other_cfg = cfg.clone();
+    other_cfg.align_attn.as_mut().unwrap().shard = "music5".into();
+    let k_orig = PrefixPrefillKey::from_run(&cfg, &assets, &prefix_ids);
+    let k_other = PrefixPrefillKey::from_run(&other_cfg, &assets, &prefix_ids);
+    assert_ne!(k_orig, k_other);
 }

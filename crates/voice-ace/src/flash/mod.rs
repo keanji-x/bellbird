@@ -343,13 +343,14 @@ fn pf_seq_len(pf_inputs: Option<&BTreeMap<String, Vec<u32>>>, key: Option<&str>)
     dims.first().copied().map(|v| v as usize)
 }
 
-/// Optional extra tensors for `Flash::run_recurrent_slot_ext` (`.v8` verify & rollback).
+/// Optional extra tensors for `Flash::run_recurrent_slot_ext` (`.v8` verify, rollback & align).
 #[derive(Default)]
 pub struct RecurrentExtArgs<'a> {
     pub gdn_override: Option<&'a [f32]>,
     pub tap_out: Option<&'a mut [f32]>,
     pub gdn_trace_out: Option<&'a mut [f32]>,
     pub gdn_out: Option<&'a mut [f32]>,
+    pub align_attn_out: Option<&'a mut [f32]>,
 }
 
 /// Reflected verify-sibling metadata exposed by an active `RecurrentStateful` shard.
@@ -371,6 +372,7 @@ struct RecurrentSpec {
     verify_n: Option<usize>,
     verify_tap_cols: Option<usize>,
     verify_trace_shape: Option<(usize, usize)>,
+    align_attn_cap: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -404,6 +406,23 @@ fn parse_recurrent_dims(inputs: &BTreeMap<String, Vec<u32>>) -> Result<ParsedRec
     Ok(ParsedRecurrentDims { n: h[0] as usize, h: h[1] as usize, cw: c[1] as usize, kv_h: k[0] as usize, cap: k[1] as usize, hd: k[2] as usize, gdn: (g[0] as usize, g[1] as usize) })
 }
 
+fn parse_align_attn_cap(
+    outputs: &BTreeMap<String, Vec<u32>>,
+    expected_n: usize,
+    expected_cap: usize,
+    label: &str,
+) -> Result<Option<usize>, TtsError> {
+    let Some(dims) = outputs.get("align_attn") else {
+        return Ok(None);
+    };
+    if dims.len() != 2 || dims[0] as usize != expected_n || dims[1] == 0 || dims[1] as usize > expected_cap {
+        return Err(invalid(format!(
+            "invalid recurrent {label} align_attn shape {dims:?} (expected [{expected_n}, 1..={expected_cap}])"
+        )));
+    }
+    Ok(Some(dims[1] as usize))
+}
+
 fn validate_recurrent_spec(
     s: &Spec,
     expected_cap: usize,
@@ -419,14 +438,21 @@ fn validate_recurrent_spec(
             "recurrent spec mismatch: got n={n} cap={cap} h={h} cw={cw}, expected n=1 cap={expected_cap} h={expected_hidden} cw={expected_ctrl_w}"
         )));
     }
+    let align_attn_cap = parse_align_attn_cap(&s.outputs, 1, expected_cap, "base")?;
     let mut valid_ns = vec![1];
     match (&s.pf_inputs, &s.pf_outputs) {
-        (Some(pi), Some(_)) if expected_pf_chunk > 1 => {
+        (Some(pi), Some(po)) if expected_pf_chunk > 1 => {
             let pf = parse_recurrent_dims(pi)?;
             if pf.n != expected_pf_chunk || pf.cap != expected_cap || pf.h != expected_hidden || pf.cw != expected_ctrl_w || pf.kv_h != kv_h || pf.hd != hd || pf.gdn != gdn_shape {
                 return Err(invalid(format!(
                     "recurrent pf spec mismatch: got n={} cap={} h={} cw={}, expected n={expected_pf_chunk} cap={expected_cap} h={expected_hidden} cw={expected_ctrl_w}",
                     pf.n, pf.cap, pf.h, pf.cw
+                )));
+            }
+            let pf_align = parse_align_attn_cap(po, pf.n, expected_cap, "pf")?;
+            if pf_align != align_attn_cap {
+                return Err(invalid(format!(
+                    "recurrent pf align_attn mismatch: base={align_attn_cap:?} pf={pf_align:?}"
                 )));
             }
             valid_ns.push(pf.n);
@@ -461,11 +487,17 @@ fn validate_recurrent_spec(
                 if tr.len() != 2 || tr[0] == 0 || tr[1] == 0 { return Err(invalid("invalid recurrent v8 gdn_trace shape")); }
                 verify_trace_shape = Some((tr[0] as usize, tr[1] as usize));
             }
+            let v8_align = parse_align_attn_cap(vo, vf.n, expected_cap, "v8")?;
+            if v8_align != align_attn_cap {
+                return Err(invalid(format!(
+                    "recurrent v8 align_attn mismatch: base={align_attn_cap:?} v8={v8_align:?}"
+                )));
+            }
             if !valid_ns.contains(&vf.n) { valid_ns.push(vf.n); }
             verify_n = Some(vf.n);
         }
     }
-    Ok(RecurrentSpec { hidden_dim: h, ctrl_dim: cw, capacity: cap, gdn_shape, valid_ns, verify_n, verify_tap_cols, verify_trace_shape })
+    Ok(RecurrentSpec { hidden_dim: h, ctrl_dim: cw, capacity: cap, gdn_shape, valid_ns, verify_n, verify_tap_cols, verify_trace_shape, align_attn_cap })
 }
 
 fn parse_kv_pair_spec(s: &Spec, expected_cap: Option<usize>, has_append_ctx: bool, max_append_seq: usize) -> Result<KvPairSpec, TtsError> {
@@ -950,6 +982,14 @@ impl Flash {
         }))
     }
 
+    /// Return the optional `align_attn` prefix capacity declared by an active recurrent shard.
+    pub fn recurrent_align_attn_cap(&self, id: &str) -> Result<Option<usize>, TtsError> {
+        let graphs = self.active_graphs()?;
+        let spec = graphs.as_ref().and_then(|m| m.get(id)).and_then(|g| g.recurrent.as_ref())
+            .ok_or_else(|| invalid(format!("recurrent graph not active: {id}")))?;
+        Ok(spec.align_attn_cap)
+    }
+
     pub fn run(&self, id: &str, x: &[f32], cancel: &CancelToken) -> Result<Vec<f32>, TtsError> {
         let mut output = Vec::new();
         self.run_into(id, x, &mut output, 0, cancel)?;
@@ -1052,7 +1092,7 @@ impl Flash {
             }
             ins.push(TensorIn::new(c"gdn_in", g_in, 2, [gr as u32, gc as u32, 0, 0]));
         }
-        let mut outs = Vec::with_capacity(4);
+        let mut outs = Vec::with_capacity(5);
         outs.push(TensorOut::new(c"hidden_out", hidden_out, 2, [n_u, h_u, 0, 0]));
         if let Some(tap) = ext.tap_out {
             let tc = spec.verify_tap_cols.ok_or_else(|| invalid(format!("{id}: tap_out unavailable")))?;
@@ -1073,6 +1113,13 @@ impl Flash {
                 return Err(invalid(format!("gdn_out length {} != expected {gdn_len}", g_out.len())));
             }
             outs.push(TensorOut::new(c"gdn_out", g_out, 2, [gr as u32, gc as u32, 0, 0]));
+        }
+        if let Some(align) = ext.align_attn_out {
+            let cap = spec.align_attn_cap.ok_or_else(|| invalid(format!("{id}: align_attn unavailable")))?;
+            if align.len() != n.checked_mul(cap).ok_or_else(|| invalid("align_attn overflow"))? {
+                return Err(invalid(format!("{id}: align_attn shape mismatch for n={n}, cap={cap}")));
+            }
+            outs.push(TensorOut::new(c"align_attn", align, 2, [n_u, cap as u32, 0, 0]));
         }
         let mut params = AccelRunParams::new(1, self.perf_hint().to_abi());
         params.seq_pos = config::pack_recurrent_seq_pos(slot, pos)?;

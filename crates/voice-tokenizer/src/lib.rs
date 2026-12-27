@@ -16,6 +16,11 @@ use voice_contract::TtsError;
 pub mod sentencepiece;
 pub use sentencepiece::SentencePieceBpeTokenizer;
 
+/// Normalize text to Unicode NFC using the tokenizer crate's existing dependency.
+pub fn nfc_string(text: &str) -> String {
+    text.nfc().collect()
+}
+
 pub const MAX_TOKENIZER_JSON_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_BPE_VOCAB_ENTRIES: usize = 262_144;
 pub const MAX_BPE_MERGES: usize = 300_000;
@@ -262,9 +267,24 @@ pub(crate) fn bpe_merge_ids(
     schedule: MergeSchedule,
     out: &mut Vec<u32>,
 ) {
+    bpe_merge_ids_with_spans(ids, merges, schedule, out, None);
+}
+
+pub(crate) fn bpe_merge_ids_with_spans(
+    ids: &mut [u32],
+    merges: &HashMap<(u32, u32), (u32, u32)>,
+    schedule: MergeSchedule,
+    out: &mut Vec<u32>,
+    mut out_spans: Option<&mut Vec<usize>>,
+) {
     let n = ids.len();
     if n <= 1 {
         out.extend_from_slice(ids);
+        if let Some(os) = out_spans {
+            if n == 1 {
+                os.push(1);
+            }
+        }
         return;
     }
 
@@ -275,6 +295,7 @@ pub(crate) fn bpe_merge_ids(
         .map(|i| if i + 1 == n { usize::MAX } else { i + 1 })
         .collect();
     let mut alive = vec![true; n];
+    let mut spans: Vec<usize> = if out_spans.is_some() { vec![1; n] } else { Vec::new() };
 
     let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
     for i in 0..(n - 1) {
@@ -301,6 +322,9 @@ pub(crate) fn bpe_merge_ids(
                             {
                                 if cur_rank == round_rank {
                                     ids[cur_left] = merged_id;
+                                    if !spans.is_empty() {
+                                        spans[cur_left] += spans[right];
+                                    }
                                     alive[right] = false;
                                     let after = next[right];
                                     next[cur_left] = after;
@@ -361,6 +385,9 @@ pub(crate) fn bpe_merge_ids(
                 }
 
                 ids[left] = merged_id;
+                if !spans.is_empty() {
+                    spans[left] += spans[right];
+                }
                 alive[right] = false;
                 let after = next[right];
                 next[left] = after;
@@ -387,6 +414,9 @@ pub(crate) fn bpe_merge_ids(
     while cur != usize::MAX {
         if alive[cur] {
             out.push(ids[cur]);
+            if let Some(os) = out_spans.as_deref_mut() {
+                os.push(spans[cur]);
+            }
         }
         cur = next[cur];
     }
@@ -538,6 +568,22 @@ impl ByteLevelBpeTokenizer {
     /// Encode plain body text strictly via NFC + Qwen2 pre-tokenization + ByteLevel BPE.
     /// Special/added tokens (e.g. literal `<|im_start|>`) are ALWAYS treated as ordinary text.
     pub fn encode_plain_text(&self, text: &str) -> Vec<u32> {
+        self.encode_plain_text_inner(text, None)
+    }
+
+    /// Encode plain body text and return `(token_ids, token_raw_utf8_bytes)` sharing the exact
+    /// same encoding path as [`Self::encode_plain_text`].
+    pub fn encode_plain_text_with_tokens(&self, text: &str) -> (Vec<u32>, Vec<Vec<u8>>) {
+        let mut token_bytes = Vec::new();
+        let ids = self.encode_plain_text_inner(text, Some(&mut token_bytes));
+        (ids, token_bytes)
+    }
+
+    fn encode_plain_text_inner(
+        &self,
+        text: &str,
+        mut out_bytes: Option<&mut Vec<Vec<u8>>>,
+    ) -> Vec<u32> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -553,15 +599,29 @@ impl ByteLevelBpeTokenizer {
             if let Some(&sid) = self.sym_to_id.get(&byte_buf) {
                 if let Some(vid) = self.sym_vocab_id[sid as usize] {
                     ids.push(vid);
+                    if let Some(ob) = out_bytes.as_deref_mut() {
+                        ob.push(piece.as_bytes().to_vec());
+                    }
                     continue;
                 }
             }
-            self.bpe_encode_mapped(&byte_buf, &mut ids);
+            self.bpe_encode_mapped(
+                &byte_buf,
+                piece.as_bytes(),
+                &mut ids,
+                out_bytes.as_deref_mut(),
+            );
         }
         ids
     }
 
-    fn bpe_encode_mapped(&self, mapped: &str, out: &mut Vec<u32>) {
+    fn bpe_encode_mapped(
+        &self,
+        mapped: &str,
+        raw_bytes: &[u8],
+        out: &mut Vec<u32>,
+        mut out_bytes: Option<&mut Vec<Vec<u8>>>,
+    ) {
         let mut syms: Vec<u32> = Vec::with_capacity(mapped.len());
         let mut buf = [0u8; 4];
         for ch in mapped.chars() {
@@ -570,13 +630,32 @@ impl ByteLevelBpeTokenizer {
             }
         }
         let mut merged = Vec::with_capacity(syms.len());
-        bpe_merge_ids(&mut syms, &self.merges, MergeSchedule::RoundBatch, &mut merged);
-        for sid in merged {
+        let mut merged_spans = out_bytes.as_ref().map(|_| Vec::with_capacity(syms.len()));
+        bpe_merge_ids_with_spans(
+            &mut syms,
+            &self.merges,
+            MergeSchedule::RoundBatch,
+            &mut merged,
+            merged_spans.as_mut(),
+        );
+        let mut byte_pos = 0usize;
+        for (idx, sid) in merged.into_iter().enumerate() {
+            let span_len = merged_spans.as_ref().map_or(0, |s| s[idx]);
             if let Some(vid) = self.sym_vocab_id[sid as usize] {
                 out.push(vid);
+                if let Some(ob) = out_bytes.as_deref_mut() {
+                    ob.push(raw_bytes[byte_pos..byte_pos + span_len].to_vec());
+                }
             } else if let Some(fb) = self.intermediate_fallback.get(&sid) {
                 out.extend_from_slice(fb);
+                if let Some(ob) = out_bytes.as_deref_mut() {
+                    debug_assert_eq!(fb.len(), span_len);
+                    for &b in &raw_bytes[byte_pos..byte_pos + span_len] {
+                        ob.push(vec![b]);
+                    }
+                }
             }
+            byte_pos += span_len;
         }
     }
 }
@@ -1076,5 +1155,62 @@ mod tests {
             err.to_string().contains("max entries"),
             "expected max entries rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn encode_plain_text_with_tokens_matches_ids_and_nfc_bytes() {
+        let (mut vocab, btc) = base_byte_vocab();
+        let ni_b = encode_bytes_to_bpe_str("你", &btc);
+        let hao_b = encode_bytes_to_bpe_str("好", &btc);
+        let ni_b0 = btc["你".as_bytes()[0] as usize].to_string();
+        let ni_b1 = btc["你".as_bytes()[1] as usize].to_string();
+        let ni_b2 = btc["你".as_bytes()[2] as usize].to_string();
+        let ni_b01 = format!("{ni_b0}{ni_b1}");
+        let hao_b0 = btc["好".as_bytes()[0] as usize].to_string();
+        let hao_b1 = btc["好".as_bytes()[1] as usize].to_string();
+        let hao_b2 = btc["好".as_bytes()[2] as usize].to_string();
+        let hao_b01 = format!("{hao_b0}{hao_b1}");
+        // Include intermediate-only symbol ("ab" absent, "abc" present) to cover fallback bytes.
+        vocab.insert("abc".into(), json!(256u32));
+        vocab.insert(ni_b01.clone(), json!(257u32));
+        vocab.insert(ni_b.clone(), json!(258u32));
+        vocab.insert(hao_b01.clone(), json!(259u32));
+        vocab.insert(hao_b.clone(), json!(260u32));
+        vocab.insert(format!("{ni_b}{hao_b}"), json!(261u32));
+        let doc = json!({
+            "model": {
+                "type": "BPE",
+                "vocab": vocab,
+                "merges": [
+                    "a b",
+                    "ab c",
+                    format!("{ni_b0} {ni_b1}"),
+                    format!("{ni_b01} {ni_b2}"),
+                    format!("{hao_b0} {hao_b1}"),
+                    format!("{hao_b01} {hao_b2}"),
+                    [ni_b, hao_b]
+                ]
+            }
+        });
+        let tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(
+            serde_json::to_vec(&doc).unwrap().as_slice(),
+        )
+        .unwrap();
+
+        for sample in [
+            "",
+            "Golden sun, don't stop! We're flying abcx ab",
+            "雨点敲打着玻璃窗\n你好世界",
+            "夜空の星を見る e\u{0301}",
+            "오늘 밤 달빛 아래",
+        ] {
+            let expected_ids = tok.encode_plain_text(sample);
+            let (ids, bytes) = tok.encode_plain_text_with_tokens(sample);
+            assert_eq!(ids, expected_ids);
+            assert_eq!(bytes.len(), ids.len());
+            let joined: Vec<u8> = bytes.into_iter().flatten().collect();
+            let nfc: String = sample.nfc().collect();
+            assert_eq!(joined, nfc.as_bytes());
+        }
     }
 }

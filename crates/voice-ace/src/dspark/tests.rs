@@ -161,7 +161,7 @@ impl DsparkBackend for FakeDspark {
             4 => eos[self.b - 1].0 = f32::NAN,
             _ => {}
         }
-        Ok(VerifyOutput { logits, eos_logits: eos, taps: vec![1.0; self.b * 4], gdn_outs: vec![go; self.visits], gdn_traces: vec![tr; self.visits] })
+        Ok(VerifyOutput { logits, eos_logits: eos, taps: vec![1.0; self.b * 4], gdn_outs: vec![go; self.visits], gdn_traces: vec![tr; self.visits], align_attn: None })
     }
     fn verify_single(&mut self, pos: usize, _t: usize, ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
         self.single_calls += 1;
@@ -169,7 +169,7 @@ impl DsparkBackend for FakeDspark {
         let mut logits = vec![-10.0f32; self.v];
         let step = pos - self.prefix_len + 1;
         logits[self.target_seq.get(step).copied().unwrap_or(0) % self.v] = 10.0;
-        Ok(VerifySingleOutput { logits, eos_logit: (-10.0, -10.0), gdn_outs: vec![vec![0.0; GDN_LAYER_ELEMS]; self.visits] })
+        Ok(VerifySingleOutput { logits, eos_logit: (-10.0, -10.0), gdn_outs: vec![vec![0.0; GDN_LAYER_ELEMS]; self.visits], align_attn: None })
     }
     fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, _c: &CancelToken) -> Result<(), TtsError> {
         assert_eq!(taps.len(), m * 4);
@@ -494,6 +494,7 @@ fn causal_row0_alignment_uses_row0_and_ignores_last_row() {
                 taps: vec![1.0; 8 * 4],
                 gdn_outs: vec![vec![0.0; GDN_LAYER_ELEMS]],
                 gdn_traces: vec![vec![0.0; TRACE_LAYER_ELEMS]],
+                align_attn: None,
             })
         }
         fn verify_single(&mut self, _pos: usize, _tok: usize, _ov: &[Option<&[f32]>], _c: &CancelToken) -> Result<VerifySingleOutput, TtsError> {

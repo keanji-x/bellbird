@@ -165,7 +165,7 @@ fn recurrent_and_stateless_pf8_validation() {
     flash.activate_npu().unwrap();
     assert_eq!(flash.recurrent_verify_info("music0").unwrap().unwrap(), RecurrentVerifyInfo { verify_n: 8, gdn_shape: (2, 4), tap_cols: Some(4), trace_shape: Some((3, 4)) });
     let (mut ho, mut tap, mut tr, mut go) = (vec![0.0; 32], vec![0.0; 32], vec![0.0; 12], vec![0.0; 8]);
-    flash.run_recurrent_slot_ext("music0", &[0.0; 32], &[0.0; 8 * 128], 8, 1, 4, &mut ho, RecurrentExtArgs { gdn_override: Some(&[0.5; 8]), tap_out: Some(&mut tap), gdn_trace_out: Some(&mut tr), gdn_out: Some(&mut go) }, &CancelToken::new()).unwrap();
+    flash.run_recurrent_slot_ext("music0", &[0.0; 32], &[0.0; 8 * 128], 8, 1, 4, &mut ho, RecurrentExtArgs { gdn_override: Some(&[0.5; 8]), tap_out: Some(&mut tap), gdn_trace_out: Some(&mut tr), gdn_out: Some(&mut go), align_attn_out: None }, &CancelToken::new()).unwrap();
     assert_eq!(*sp.lock().unwrap(), config::pack_recurrent_seq_pos(1, 4).unwrap());
     assert_eq!(li.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["hidden_in", "ctrl_in", "gdn_in"]);
     assert_eq!(lo.lock().unwrap().iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), vec!["hidden_out", "tap_out", "gdn_trace", "gdn_out"]);
@@ -1423,4 +1423,84 @@ fn qnn_activate_npu_denies_before_probe_and_open_without_bypass() {
         assert_eq!(be_none.probes.load(Ordering::SeqCst), 0);
         assert_eq!(be_none.opens.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn recurrent_align_attn_validates_decode_prefill_verify_and_backward_compat() {
+    type OutShapeLog = Arc<Mutex<Vec<(String, Vec<u32>)>>>;
+    struct AlignSpySg { h: Arc<AccelBackendHealth>, info: voice_hal::plugin_abi::AccelInfo, last_out: OutShapeLog }
+    impl CompiledSubgraph for AlignSpySg {
+        fn subgraph_id(&self) -> &str { "music4" }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &voice_hal::plugin_abi::AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            *self.last_out.lock().unwrap() = outs.iter().map(|o| (o.name.to_string_lossy().into(), o.dims[..o.rank as usize].to_vec())).collect();
+            for o in outs { o.data.fill(0.5); }
+            Ok(())
+        }
+    }
+    struct AlignSpyBe { h: Arc<AccelBackendHealth>, last_out: OutShapeLog }
+    impl AccelBackend for AlignSpyBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
+            Ok(Arc::new(AlignSpySg { h: self.h.clone(), info, last_out: self.last_out.clone() }))
+        }
+    }
+
+    let tmp = TempTestDir::new("align_attn");
+    let rec_dir = tmp.0.join("music4");
+    std::fs::create_dir_all(&rec_dir).unwrap();
+    std::fs::write(rec_dir.join("music4.pf16.ctx.onnx"), b"stub").unwrap();
+    std::fs::write(rec_dir.join("music4.v8.ctx.onnx"), b"stub").unwrap();
+    let exp = ExpectedRecurrent { capacity: 32, hidden: 4, ctrl_w: 128, prefill: 16 };
+    let last_out = Arc::new(Mutex::new(Vec::new()));
+    let mk = || Arc::new(AlignSpyBe { h: Arc::new(AccelBackendHealth::new()), last_out: last_out.clone() });
+
+    let mk_audit = |base_a: &str, pf_a: &str, v8_a: &str| format!(
+        r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,4],"ctrl_in":[1,128],"gdn_in":[2,4],"k_in":[2,32,4],"v_in":[2,32,4]}},"outputs":{{"hidden_out":[1,4],"gdn_out":[2,4],"k_new":[2,1,4],"v_new":[2,1,4]{base_a}}},"pf_inputs":{{"hidden_in":[16,4],"ctrl_in":[16,128],"gdn_in":[2,4],"k_in":[2,32,4],"v_in":[2,32,4]}},"pf_outputs":{{"hidden_out":[16,4],"gdn_out":[2,4],"k_new":[2,16,4],"v_new":[2,16,4]{pf_a}}},"v8_inputs":{{"hidden_in":[8,4],"ctrl_in":[8,128],"gdn_in":[2,4],"k_in":[2,32,4],"v_in":[2,32,4]}},"v8_outputs":{{"hidden_out":[8,4],"gdn_out":[2,4],"k_new":[2,8,4],"v_new":[2,8,4]{v8_a}}}}}"#
+    );
+
+    // 1. Consistent align_attn across decode (n=1), prefill (n=16), and verify (n=8).
+    std::fs::write(rec_dir.join("audit.json"), mk_audit(r#","align_attn":[1,12]"#, r#","align_attn":[16,12]"#, r#","align_attn":[8,12]"#)).unwrap();
+    let flash = Flash::from_backend(mk(), &tmp.0, &["music4"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
+    flash.activate_npu().unwrap();
+    assert_eq!(flash.recurrent_align_attn_cap("music4").unwrap(), Some(12));
+    for n in [1usize, 16, 8] {
+        let (mut ho, mut al) = (vec![0.0; n * 4], vec![0.0; n * 12]);
+        flash.run_recurrent_slot_ext("music4", &vec![0.0; n * 4], &vec![0.0; n * 128], n, 0, 0, &mut ho, RecurrentExtArgs { align_attn_out: Some(&mut al), ..RecurrentExtArgs::default() }, &CancelToken::new()).unwrap();
+        assert_eq!(*last_out.lock().unwrap(), vec![("hidden_out".into(), vec![n as u32, 4]), ("align_attn".into(), vec![n as u32, 12])]);
+        assert!(al.iter().all(|&v| v == 0.5));
+    }
+    // Wrong buffer len rejected.
+    let mut bad_al = vec![0.0; 11];
+    assert!(flash.run_recurrent_slot_ext("music4", &[0.0; 4], &[0.0; 128], 1, 0, 0, &mut [0.0; 4], RecurrentExtArgs { align_attn_out: Some(&mut bad_al), ..RecurrentExtArgs::default() }, &CancelToken::new()).is_err());
+
+    // 2. Sibling mismatches and out-of-range caps rejected.
+    for (ba, pa, va) in [
+        (r#","align_attn":[1,12]"#, r#","align_attn":[16,10]"#, r#","align_attn":[8,12]"#),
+        (r#","align_attn":[1,12]"#, "", r#","align_attn":[8,12]"#),
+        (r#","align_attn":[1,12]"#, r#","align_attn":[16,12]"#, ""),
+        ("", r#","align_attn":[16,12]"#, ""),
+        ("", "", r#","align_attn":[8,12]"#),
+        (r#","align_attn":[1,33]"#, r#","align_attn":[16,33]"#, r#","align_attn":[8,33]"#),
+    ] {
+        std::fs::write(rec_dir.join("audit.json"), mk_audit(ba, pa, va)).unwrap();
+        let f_bad = Flash::from_backend(mk(), &tmp.0, &["music4"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
+        assert!(f_bad.activate_npu().is_err(), "expected mismatch reject for ({ba}, {pa}, {va})");
+    }
+
+    // 3. Backward compatibility: absent align_attn parses as None and rejects callers asking for it.
+    std::fs::write(rec_dir.join("audit.json"), mk_audit("", "", "")).unwrap();
+    let f_none = Flash::from_backend(mk(), &tmp.0, &["music4"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
+    f_none.activate_npu().unwrap();
+    assert_eq!(f_none.recurrent_align_attn_cap("music4").unwrap(), None);
+    let mut al = vec![0.0; 12];
+    assert!(f_none.run_recurrent_slot_ext("music4", &[0.0; 4], &[0.0; 128], 1, 0, 0, &mut [0.0; 4], RecurrentExtArgs { align_attn_out: Some(&mut al), ..RecurrentExtArgs::default() }, &CancelToken::new()).is_err());
 }

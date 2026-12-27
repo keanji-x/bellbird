@@ -30,7 +30,7 @@ const LM_SHARDS: [&str; 6] = ["music0", "music1", "music2", "music3", "music4", 
 pub use super::prefix_cache::{PrefixPrefillCache, PrefixPrefillKey};
 use super::prefix_cache::cache_entry_shape_valid;
 
-type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool, Option<Vec<f32>>);
+type PrefillState = (Vec<f32>, Vec<Vec<f32>>, bool, Option<Vec<f32>>, Option<Vec<f32>>);
 
 fn last_music3_step(visits: &[(usize, u8)]) -> Result<usize, TtsError> {
     visits
@@ -127,6 +127,7 @@ pub struct FlashDsparkBackend<'a> {
     norm_buf: Vec<f32>,
     draft_in: Vec<f32>,
     draft_out: Vec<f32>,
+    align_target: Option<(usize, usize)>,
 }
 
 impl<'a> FlashDsparkBackend<'a> {
@@ -185,7 +186,24 @@ impl<'a> FlashDsparkBackend<'a> {
             norm_buf: vec![0.0f32; b * LM_WIDTH],
             draft_in: vec![0.0f32; b * LM_WIDTH],
             draft_out: vec![0.0f32; b * LM_WIDTH],
+            align_target: None,
         })
+    }
+
+    pub(crate) fn set_align_target(&mut self, target: Option<(usize, usize)>) -> Result<(), TtsError> {
+        if let Some((shard_idx, cap)) = target {
+            if shard_idx >= LM_SHARDS.len() || cap == 0 {
+                return Err(invalid(format!("invalid align target ({shard_idx}, {cap})")));
+            }
+            if self.model.recurrent_align_attn_cap(LM_SHARDS[shard_idx])? != Some(cap) {
+                return Err(invalid(format!(
+                    "{}: align_attn cap mismatch vs requested {cap}",
+                    LM_SHARDS[shard_idx]
+                )));
+            }
+        }
+        self.align_target = target;
+        Ok(())
     }
 
     pub fn model_instance_id(&self) -> u64 {
@@ -201,6 +219,7 @@ impl<'a> FlashDsparkBackend<'a> {
         mut taps_out: Option<&mut [f32]>,
         mut gdn_outs: Option<&mut [Vec<f32>]>,
         mut gdn_traces: Option<&mut [Vec<f32>]>,
+        mut align_out: Option<&mut [f32]>,
         cancel: &CancelToken,
     ) -> Result<(), TtsError> {
         if gdn_overrides.len() != self.visits.len() {
@@ -210,6 +229,7 @@ impl<'a> FlashDsparkBackend<'a> {
         let span = n * LM_WIDTH;
         let decay = self.assets.loop_decay();
         let mut write_buf = Vec::new();
+        let mut align_captured = false;
         for (step_idx, &(shard_idx, slot_id)) in self.visits.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
@@ -222,11 +242,19 @@ impl<'a> FlashDsparkBackend<'a> {
                 ortho_inject_cpu(&mut self.hidden_buf[..span], &write_buf, decay, n);
             }
             let ts = if taps_out.is_some() { tap_slot(shard_idx, step_idx, self.last_m3) } else { None };
+            let align_attn_out = match (align_out.as_deref_mut(), self.align_target) {
+                (Some(buf), Some((a_shard, a_cap))) if shard_idx == a_shard && !align_captured => {
+                    align_captured = true;
+                    Some(&mut buf[..n * a_cap])
+                }
+                _ => None,
+            };
             let ext = RecurrentExtArgs {
                 gdn_override: gdn_overrides[step_idx],
                 tap_out: if matches!(ts, Some((_, true))) { Some(&mut self.tap_buf[..span]) } else { None },
                 gdn_trace_out: gdn_traces.as_deref_mut().map(|v| v[step_idx].as_mut_slice()),
                 gdn_out: gdn_outs.as_deref_mut().map(|v| v[step_idx].as_mut_slice()),
+                align_attn_out,
             };
             self.model.run_recurrent_slot_ext(
                 LM_SHARDS[shard_idx],
@@ -274,6 +302,8 @@ impl<'a> FlashDsparkBackend<'a> {
             None
         };
         let mut last_hidden = vec![0.0f32; LM_WIDTH];
+        let mut last_align_row = self.align_target.map(|(_, cap)| vec![0.0f32; cap]);
+        let mut align_block = self.align_target.map(|(_, cap)| vec![0.0f32; b * cap]);
         let mut initial_has_override = false;
         let no_ov = vec![None; n_visits];
 
@@ -285,9 +315,16 @@ impl<'a> FlashDsparkBackend<'a> {
             self.hidden_buf.fill(0.0);
             self.hidden_buf[..keep * LM_WIDTH].copy_from_slice(&prefix_emb[pos * LM_WIDTH..(pos + keep) * LM_WIDTH]);
             let is_partial = keep < b;
+            let is_last_chunk = pos + keep == prefix_len;
             let tr_opt = if is_partial { Some(gdn_traces.as_mut_slice()) } else { None };
-            self.run_visits(pos, b, &no_ov, Some(&mut taps), Some(&mut gdn_outs), tr_opt, cancel)?;
+            let align_opt = if is_last_chunk { align_block.as_deref_mut() } else { None };
+            self.run_visits(pos, b, &no_ov, Some(&mut taps), Some(&mut gdn_outs), tr_opt, align_opt, cancel)?;
             last_hidden.copy_from_slice(&self.hidden_buf[(keep - 1) * LM_WIDTH..keep * LM_WIDTH]);
+            if let (Some(dst), Some(blk), Some((_, cap))) = (last_align_row.as_mut(), align_block.as_deref(), self.align_target) {
+                if is_last_chunk {
+                    dst.copy_from_slice(&blk[(keep - 1) * cap..keep * cap]);
+                }
+            }
             let keep_taps = &taps[..keep * DSPARK_TAP_TOTAL_DIM];
             self.model.append_kv_pair_rows("dspark_draft", 0, pos, keep_taps, keep, cancel)?;
             if let Some(buf) = prefix_taps.as_mut() {
@@ -304,7 +341,7 @@ impl<'a> FlashDsparkBackend<'a> {
                 copy_roundtrip_f16_parallel(&gdn_outs, &mut prev_gdn, None)?;
             }
         }
-        Ok((last_hidden, prev_gdn, initial_has_override, prefix_taps))
+        Ok((last_hidden, prev_gdn, initial_has_override, prefix_taps, last_align_row))
     }
 }
 
@@ -331,7 +368,7 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     }
 
     fn verify_block(&mut self, pos: usize, tokens: &[usize], gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifyOutput, TtsError> {
-        let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() };
+        let mut out = VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new(), align_attn: None };
         self.verify_block_into(pos, tokens, gdn_overrides, &mut out, cancel)?;
         Ok(out)
     }
@@ -362,7 +399,18 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
         if out.gdn_traces.len() != n_visits || out.gdn_traces.iter().any(|v| v.len() != TRACE_SHARD_ELEMS) {
             out.gdn_traces = vec![vec![0.0f32; TRACE_SHARD_ELEMS]; n_visits];
         }
-        self.run_visits(pos, b, gdn_overrides, Some(&mut out.taps), Some(&mut out.gdn_outs), Some(&mut out.gdn_traces), cancel)?;
+        let align_opt = match self.align_target {
+            Some((_, cap)) => {
+                let buf = out.align_attn.get_or_insert_with(Vec::new);
+                buf.resize(b * cap, 0.0);
+                Some(buf.as_mut_slice())
+            }
+            None => {
+                out.align_attn = None;
+                None
+            }
+        };
+        self.run_visits(pos, b, gdn_overrides, Some(&mut out.taps), Some(&mut out.gdn_outs), Some(&mut out.gdn_traces), align_opt, cancel)?;
         let norm_w = self.assets.lm_norm_weight();
         rms_norm_rows(&self.hidden_buf, norm_w, &mut self.norm_buf)?;
         let logits = self.model.run("head_raw", &self.norm_buf, cancel)?;
@@ -381,7 +429,8 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
     fn verify_single(&mut self, pos: usize, token: usize, gdn_overrides: &[Option<&[f32]>], cancel: &CancelToken) -> Result<VerifySingleOutput, TtsError> {
         self.assets.lm_music_embed_row(token, &mut self.hidden_buf[..LM_WIDTH])?;
         let mut gdn_outs = vec![vec![0.0f32; GDN_SHARD_ELEMS]; self.visits.len()];
-        self.run_visits(pos, 1, gdn_overrides, None, Some(&mut gdn_outs), None, cancel)?;
+        let mut align_single = self.align_target.map(|(_, cap)| vec![0.0f32; cap]);
+        self.run_visits(pos, 1, gdn_overrides, None, Some(&mut gdn_outs), None, align_single.as_deref_mut(), cancel)?;
         let norm_w = self.assets.lm_norm_weight();
         rms_norm_rows(&self.hidden_buf[..LM_WIDTH], norm_w, &mut self.norm_buf[..LM_WIDTH])?;
         let logits = self.model.run("head_raw", &self.norm_buf[..LM_WIDTH], cancel)?;
@@ -389,7 +438,7 @@ impl DsparkBackend for FlashDsparkBackend<'_> {
             return Err(invalid(format!("verify_single head_raw len {} != {LM_VOCAB}", logits.len())));
         }
         let eos_logit = rms_norm_dot_pair(&self.hidden_buf[..LM_WIDTH], norm_w, &self.emb_eos, &self.emb_im_end);
-        Ok(VerifySingleOutput { logits, eos_logit, gdn_outs })
+        Ok(VerifySingleOutput { logits, eos_logit, gdn_outs, align_attn: align_single })
     }
 
     fn append_kv(&mut self, pos: usize, taps: &[f32], m: usize, cancel: &CancelToken) -> Result<(), TtsError> {
@@ -473,7 +522,7 @@ pub fn start_dspark_flash_session<'a>(
     let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
     let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
     let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
-    let (last_hidden, prev_gdn, initial_has_override, _) =
+    let (last_hidden, prev_gdn, initial_has_override, _, _) =
         backend.prefill_prefix(&prefix_emb, prefix_len, false, cancel)?;
     finalize_dspark_session_start(
         model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
@@ -506,13 +555,13 @@ pub fn start_dspark_flash_session_with_cache<'a>(
     cache_slot: &mut Option<PrefixPrefillCache>,
     cancel: &CancelToken,
 ) -> Result<(FlashDsparkBackend<'a>, DsparkSession, bool), TtsError> {
-    start_dspark_flash_session_with_cache_seg(
-        model, assets, cfg, markov, lm_prefix_ids, max_tokens, seed, params, cache_slot, 0, cancel,
+    start_dspark_flash_session_with_cache_and_align(
+        model, assets, cfg, markov, lm_prefix_ids, max_tokens, seed, params, cache_slot, 0, None, cancel,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_dspark_flash_session_with_cache_seg<'a>(
+pub(crate) fn start_dspark_flash_session_with_cache_and_align<'a>(
     model: &'a Flash,
     assets: &'a AceAssets,
     cfg: &'a AceConfig,
@@ -523,29 +572,41 @@ pub(crate) fn start_dspark_flash_session_with_cache_seg<'a>(
     params: SampleParams,
     cache_slot: &mut Option<PrefixPrefillCache>,
     seg_id: u64,
+    align_collector: Option<crate::pipeline::align::AlignAttnCollector>,
     cancel: &CancelToken,
 ) -> Result<(FlashDsparkBackend<'a>, DsparkSession, bool), TtsError> {
     let t_pf0 = crate::perf::enabled().then(std::time::Instant::now);
     let prefix_len = validate_dspark_start(cfg, lm_prefix_ids, max_tokens, params)?;
     let mut backend = FlashDsparkBackend::new(model, assets, cfg)?;
+    let align_target = align_collector.as_ref().map(|c| (c.shard_idx, c.prefix_cap));
+    let align_key_target = align_target.map(|(idx, cap)| (LM_SHARDS[idx], cap));
+    let align_cap = align_target.map(|(_, cap)| cap);
+    backend.set_align_target(align_target)?;
     let flash_id = backend.model_instance_id();
-    let key = PrefixPrefillKey::from_run(cfg, assets, lm_prefix_ids);
+    let key = PrefixPrefillKey::from_run_with_align(cfg, assets, lm_prefix_ids, align_key_target);
     let n_visits = backend.visits.len();
 
     let hit = cache_slot.as_ref().is_some_and(|c| {
-        c.matches_for_flash(flash_id, &key) && cache_entry_shape_valid(c, prefix_len, n_visits)
+        c.matches_for_flash(flash_id, &key)
+            && cache_entry_shape_valid(c, prefix_len, n_visits, align_cap)
     });
 
-    let (last_hidden, prev_gdn, initial_has_override, cache_hit) = if hit {
+    let (last_hidden, prev_gdn, initial_has_override, last_align_row, cache_hit) = if hit {
         let cached = cache_slot.as_ref().expect("checked above");
         backend
             .model
             .append_kv_pair_rows("dspark_draft", 0, 0, &cached.prefix_taps, prefix_len, cancel)?;
-        (cached.last_hidden.clone(), cached.prev_gdn.clone(), true, true)
+        (
+            cached.last_hidden.clone(),
+            cached.prev_gdn.clone(),
+            true,
+            cached.last_align_row.clone(),
+            true,
+        )
     } else {
         *cache_slot = None;
         let prefix_emb = assets.embed_lm_ids(lm_prefix_ids)?;
-        let (lh, pg, init_ov, taps_opt) =
+        let (lh, pg, init_ov, taps_opt, align_row_opt) =
             backend.prefill_prefix(&prefix_emb, prefix_len, true, cancel)?;
         let prefix_taps = taps_opt.expect("prefix_taps collected when collect_taps=true");
         *cache_slot = Some(PrefixPrefillCache {
@@ -554,14 +615,18 @@ pub(crate) fn start_dspark_flash_session_with_cache_seg<'a>(
             last_hidden: lh.clone(),
             prev_gdn: pg.clone(),
             prefix_taps,
+            last_align_row: align_row_opt.clone(),
         });
-        (lh, pg, init_ov, false)
+        (lh, pg, init_ov, align_row_opt, false)
     };
 
-    let (backend, session) = finalize_dspark_session_start(
+    let (backend, mut session) = finalize_dspark_session_start(
         model, assets, markov, backend, prefix_len, &last_hidden, prev_gdn,
         initial_has_override, max_tokens, seed, params, cancel,
     )?;
+    if let (Some(col), Some(row)) = (align_collector, last_align_row.as_deref()) {
+        session.attach_align_collector(col, row)?;
+    }
     if let Some(t0) = t_pf0 {
         let wall_ms = crate::perf::us_to_ms(crate::perf::elapsed_us(t0));
         let cached = u8::from(cache_hit);

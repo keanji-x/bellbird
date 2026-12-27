@@ -1,5 +1,6 @@
 //! End-to-end staged ACE Music Flash pipeline (TextEnc -> LM -> Multi-Window DiT -> Streaming iSTFT).
 
+pub mod align;
 pub mod audio;
 pub mod factory;
 pub mod flow;
@@ -129,12 +130,14 @@ pub struct StageTimings { pub text_ms: f64, pub lm_ms: f64, pub flow_ms: f64, pu
 pub struct GeneratedSongInfo {
     pub sample_rate: u32, pub channels: usize, pub frames: usize, pub total_samples: usize,
     pub music_tokens: Vec<usize>, pub latents: Vec<f32>, pub timings: StageTimings, pub resolved_language: String,
+    pub lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline>,
 }
 
 #[derive(Debug, Clone)]
 pub struct GeneratedSong {
     pub pcm_stereo: Vec<f32>, pub sample_rate: u32, pub channels: usize, pub frames: usize,
     pub music_tokens: Vec<usize>, pub latents: Vec<f32>, pub timings: StageTimings, pub resolved_language: String,
+    pub lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline>,
 }
 
 /// Conservative per-slot memory estimates reported by [`AceMusicPipeline::memory_footprint`]
@@ -784,6 +787,7 @@ impl AceMusicPipeline {
         Ok(GeneratedSong {
             pcm_stereo, sample_rate: info.sample_rate, channels: info.channels, frames: info.frames,
             music_tokens: info.music_tokens, latents: info.latents, timings: info.timings, resolved_language: info.resolved_language,
+            lyric_alignment: info.lyric_alignment,
         })
     }
 }

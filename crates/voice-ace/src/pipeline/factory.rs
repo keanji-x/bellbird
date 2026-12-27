@@ -29,6 +29,7 @@ pub struct AceStreamHooks<'a> {
     pub resolve_reference: Option<DeferredRefFn<'a>>,
     pub on_npu_released: Option<LatentsCallback<'a>>,
     pub on_decoder_mode_256: Option<&'a mut dyn FnMut(bool)>,
+    pub on_lyric_alignment: Option<&'a mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline)>,
 }
 
 impl<'a> AceStreamHooks<'a> {
@@ -42,6 +43,7 @@ impl<'a> AceStreamHooks<'a> {
             resolve_reference: None,
             on_npu_released: None,
             on_decoder_mode_256: None,
+            on_lyric_alignment: None,
         }
     }
 
@@ -60,6 +62,14 @@ impl<'a> AceStreamHooks<'a> {
 
     pub fn with_decoder_mode_256(mut self, on_decoder_mode_256: &'a mut dyn FnMut(bool)) -> Self {
         self.on_decoder_mode_256 = Some(on_decoder_mode_256);
+        self
+    }
+
+    pub fn with_lyric_alignment(
+        mut self,
+        on_lyric_alignment: &'a mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline),
+    ) -> Self {
+        self.on_lyric_alignment = Some(on_lyric_alignment);
         self
     }
 }
