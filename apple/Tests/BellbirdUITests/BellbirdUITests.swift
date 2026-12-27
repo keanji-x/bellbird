@@ -5,9 +5,15 @@ import XCTest
 
 private final class SilentAudioPort: AudioOutputPortProtocol, @unchecked Sendable {
     private let q = DispatchQueue(label: "test.silent.audio")
+    private let lock = NSLock()
+    private var delayMs = 15
+    var completionDelayMs: Int {
+        get { lock.withLock { delayMs } }
+        set { lock.withLock { delayMs = newValue } }
+    }
     func startIfNeeded() throws {}
     func schedulePcm16(_ pcm: Data, callbackMode: AudioScheduleCallbackMode, completion: (@Sendable () -> Void)?) throws {
-        q.asyncAfter(deadline: .now() + .milliseconds(15)) { completion?() }
+        q.asyncAfter(deadline: .now() + .milliseconds(completionDelayMs)) { completion?() }
     }
     func pause() {}
     func resume() throws {}
@@ -288,7 +294,8 @@ final class BellbirdUITests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
         let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
-        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.5), demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+        let audioPort = SilentAudioPort()
+        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.5), demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
 
         // Preview palette & draft stay isolated from active station and playback
         let baseStationId = vm.currentStation.id
@@ -327,6 +334,8 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertNil(vm.pendingUnfavorite)
 
         // applyComposerTune cancels pending selectStation debounce without spawning a second track
+        audioPort.completionDelayMs = 800
+        vm.playCachedTrack(vm.recentTracks[0])
         let sessionBefore = vm.currentTrackSessionKey
         vm.selectStation(vm.stations[2])
         vm.applyComposerTune(station: vm.stations[4], bpm: 116, caption: "bright synth", renderMode: .balanced, playNow: false, popToRoot: true)
