@@ -250,7 +250,7 @@ void main() {
           ),
           AppStrings.en,
         ),
-        AppStrings.en.modelCapMusicGen,
+        'ACE Music V1 Flash',
       );
       expect(
         safeModelDisplayLabel(
@@ -261,7 +261,7 @@ void main() {
           ),
           AppStrings.zh,
         ),
-        AppStrings.zh.modelCapMusicGen,
+        'ACE Music V1 Flash',
       );
       // Capability-based localization works even with a completely different ID.
       ModelCatalog.updateActive(

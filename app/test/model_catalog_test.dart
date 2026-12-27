@@ -91,10 +91,21 @@ void main() {
 
     final music = catalog.models[2];
     expect(music.id, 'music_gen');
-    expect(music.status, ModelCatalogStatus.comingSoon);
+    expect(music.name, 'ACE Music V1 Flash');
+    expect(music.sizeBytes, greaterThan(0));
+    expect(music.status, ModelCatalogStatus.available);
     expect(music.capabilities, [ModelCapability.musicGeneration]);
     expect(music.languages, isEmpty);
-    expect(music.targets, isEmpty);
+    expect(music.targets.keys, containsAll(['v79', 'v81', 'v85']));
+    expect(music.targets['v79']!.fileName, 'bellbird-ace-v79.bbpack');
+    expect(music.targets['v79']!.sizeBytes, greaterThan(0));
+    expect(music.targets['v79']!.minAppVersionCode, 50099);
+    expect(music.targets['v79']!.cnPath, isNotEmpty);
+    expect(
+      music.targets['v79']!.intlUrl,
+      startsWith('https://huggingface.co/xiejiann/bellbird/'),
+    );
+    expect(music.targets['v79']!.sha256, matches(RegExp(r'^[0-9a-f]{64}$')));
   });
 
   test('validates optional model languages field strictly', () {

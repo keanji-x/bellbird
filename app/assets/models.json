@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-26",
+  "updatedAt": "2026-12-27",
   "models": [
     {
       "id": "voxcpm2",
@@ -9,6 +9,38 @@
       "capabilities": [
         "tts",
         "voice_clone"
+      ],
+      "languages": [
+        "zh",
+        "en",
+        "th",
+        "es",
+        "ja",
+        "ko",
+        "de",
+        "fr",
+        "vi",
+        "id",
+        "ar",
+        "ru",
+        "pt",
+        "it",
+        "tr",
+        "pl",
+        "nl",
+        "hi",
+        "ms",
+        "tl",
+        "sv",
+        "da",
+        "fi",
+        "no",
+        "el",
+        "he",
+        "sw",
+        "my",
+        "km",
+        "lo"
       ],
       "status": "available",
       "targets": {
@@ -65,6 +97,15 @@
       "sizeBytes": 2170096503,
       "capabilities": [
         "tts"
+      ],
+      "languages": [
+        "zh",
+        "en",
+        "de",
+        "es",
+        "fr",
+        "ko",
+        "ja"
       ],
       "status": "available",
       "targets": {
