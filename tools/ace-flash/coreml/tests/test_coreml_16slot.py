@@ -600,6 +600,23 @@ def test_export_reuse_align_attn_and_prefill_guards(tmp_path: Path, monkeypatch:
             gguf_path=gguf_dummy, out_dir=tmp_path / "bad_src_pf8", model_fp=fp_new, reuse_coreml_dir=src_pf8
         )
 
+    # 4. Malformed reused align_attn (missing shard, extra key, explicit null) rejected fail-fast.
+    for bad_align in (
+        {"prefix_cap": 512},
+        {"shard": "music4", "prefix_cap": 512, "extra": 1},
+        {"shard": "music4", "prefix_cap": 512, "lookahead_ms": None},
+    ):
+        src_bad = tmp_path / f"src_bad_{len(bad_align)}_{'extra' in bad_align}"
+        _build_fake_16slot_bundle(src_bad, fp_old)
+        man_p = src_bad / "accel_bundle_manifest.json"
+        doc = json.loads(man_p.read_text())
+        doc["ace_bundle"]["align_attn"] = bad_align
+        man_p.write_text(json.dumps(doc))
+        with pytest.raises(ValueError):
+            exp16.assemble_16slot_bundle(
+                gguf_path=gguf_dummy, out_dir=tmp_path / f"out_bad_{src_bad.name}", model_fp=fp_new, reuse_coreml_dir=src_bad
+            )
+
 
 # ---------------------------------------------------------------------------
 # 4. compat_gate.py + export CLI tests

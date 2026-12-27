@@ -526,12 +526,18 @@ def assemble_16slot_bundle(
             prefill=prefill,
         )
         if src_align is not None:
-            eff_align_cap = src_align.get("prefix_cap")
-            if eff_align_cap is None:
-                raise ValueError("--reuse-coreml-dir manifest align_attn missing required 'prefix_cap'")
-            eff_align_shard = src_align.get("shard", DEFAULT_ALIGN_SHARD)
-            eff_align_lookahead = src_align.get("lookahead_ms", DEFAULT_ALIGN_LOOKAHEAD_MS)
-            eff_align_blank = src_align.get("blank_prob", DEFAULT_ALIGN_BLANK_PROB)
+            allowed_keys = {"shard", "prefix_cap", "lookahead_ms", "blank_prob"}
+            extra = set(src_align) - allowed_keys
+            if extra or "shard" not in src_align or "prefix_cap" not in src_align or src_align["prefix_cap"] is None:
+                raise ValueError(f"--reuse-coreml-dir manifest align_attn has invalid keys/cap: {src_align!r}")
+            eff_align_cap = src_align["prefix_cap"]
+            eff_align_shard = src_align["shard"]
+            eff_align_lookahead = (
+                src_align["lookahead_ms"] if "lookahead_ms" in src_align else DEFAULT_ALIGN_LOOKAHEAD_MS
+            )
+            eff_align_blank = (
+                src_align["blank_prob"] if "blank_prob" in src_align else DEFAULT_ALIGN_BLANK_PROB
+            )
 
     out_resolved = out_dir.resolve()
     _assert_safe_output_dir(out_resolved, overwrite_nonempty=overwrite_nonempty)
