@@ -501,4 +501,75 @@ final class BellbirdUITests: XCTestCase {
         let activatedF2 = await waitUntil(4.0) { vm.currentTrackSessionKey == "f2_track" && vm.playbackState == .playing }
         XCTAssertTrue(activatedF2)
     }
+
+    @MainActor
+    func testDraftLifecycleComposerIsolationAndFullBpmRange() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.5), demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+
+        // 1. Per-station edits persist while composer stays in stack and clear when popped
+        vm.navigate(to: .composer)
+        vm.previewPaletteIndex = vm.stations[1].paletteIndex
+        vm.composerStationEdits[vm.stations[0].id] = StationEditDraft(bpm: 50, caption: "slow piano")
+        vm.composerStationEdits[vm.stations[1].id] = StationEditDraft(bpm: 180, caption: "fast jazz")
+        vm.composerDraft = ComposerDraft(station: vm.stations[1], bpm: 180, caption: "fast jazz", renderMode: .studio)
+        XCTAssertEqual(vm.composerStationEdits[vm.stations[0].id]?.bpm, 50)
+        XCTAssertEqual(vm.composerStationEdits[vm.stations[1].id]?.bpm, 180)
+        vm.popRoute()
+        XCTAssertNil(vm.composerDraft)
+        XCTAssertNil(vm.previewPaletteIndex)
+        XCTAssertTrue(vm.composerStationEdits.isEmpty)
+
+        // 2. Onboarding keeps previewPaletteIndex until popped
+        vm.navigate(to: .onboarding)
+        vm.previewPaletteIndex = 5
+        XCTAssertEqual(vm.previewPaletteIndex, 5)
+        vm.popRoute()
+        XCTAssertNil(vm.previewPaletteIndex)
+
+        // 3. saveAndSingLyric from library does not commit a stale composerDraft when .composer is not in routeStack
+        let baseStation = vm.currentStation
+        vm.composerDraft = ComposerDraft(station: vm.stations[3], bpm: 132, caption: "stale draft", renderMode: .studio)
+        vm.navigate(to: .library(.lyrics))
+        vm.navigate(to: .lyrics(nil))
+        XCTAssertTrue(vm.saveAndSingLyric(id: nil, title: "库内新词", rawLyrics: "[verse]\n夜色安静下来"))
+        XCTAssertEqual(vm.currentStation.id, baseStation.id)
+        XCTAssertNil(vm.customBpmOverride)
+        XCTAssertNil(vm.customCaptionOverride)
+        XCTAssertNil(vm.composerDraft)
+
+        // 4. Lifted lyric and station editor drafts survive while route stays active and clear on pop
+        let lyricKey = ChassisRoute.lyrics(nil).id
+        vm.navigate(to: .lyrics(nil))
+        vm.lyricEditorDraft = LyricEditorDraft(routeKey: lyricKey, title: "未存草稿", blocks: [LyricBlock(kind: .verse, text: "保留这一句")])
+        vm.navigate(to: .modelSetup)
+        XCTAssertEqual(vm.lyricEditorDraft?.title, "未存草稿")
+        vm.popRoute()
+        XCTAssertEqual(vm.lyricEditorDraft?.blocks.first?.text, "保留这一句")
+        vm.popRoute()
+        XCTAssertNil(vm.lyricEditorDraft)
+
+        let editorKey = ChassisRoute.stationEditor(nil).id
+        vm.navigate(to: .stationEditor(nil))
+        vm.stationEditorDraft = StationEditorDraft(routeKey: editorKey, name: "慢速磁带", caption: "warm tape", freq: 101.4, bpm: 50, paletteIndex: 6)
+        vm.navigate(to: .modelSetup)
+        XCTAssertEqual(vm.stationEditorDraft?.bpm, 50)
+        vm.popRoute()
+        XCTAssertEqual(vm.stationEditorDraft?.name, "慢速磁带")
+        vm.popRoute()
+        XCTAssertNil(vm.stationEditorDraft)
+
+        // 5. Custom 50 BPM and 180 BPM stations save & tune without clamping
+        let slowStation = FmStation(id: "custom_slow50", name: "慢板", frequencyMhz: 102.2, caption: "slow felt", bpm: 50, keyscale: "C minor")
+        let fastStation = FmStation(id: "custom_fast180", name: "疾走", frequencyMhz: 102.6, caption: "fast break", bpm: 180, keyscale: "D minor")
+        XCTAssertTrue(vm.saveCustomStation(slowStation))
+        XCTAssertTrue(vm.saveCustomStation(fastStation))
+        vm.applyComposerTune(station: slowStation, bpm: 50, caption: "slow felt", renderMode: .fast, playNow: false)
+        XCTAssertEqual(vm.customBpmOverride, 50)
+        vm.applyComposerTune(station: fastStation, bpm: 180, caption: "fast break", renderMode: .balanced, playNow: false)
+        XCTAssertEqual(vm.customBpmOverride, 180)
+    }
 }

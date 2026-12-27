@@ -13,9 +13,21 @@ public struct LyricStationeryView: View {
     public init(viewModel: RadioViewModel, editingDraft: LyricDraft? = nil) {
         self.viewModel = viewModel
         self.editingDraft = editingDraft
-        _title = State(initialValue: editingDraft?.title ?? "")
-        let parsed = editingDraft.map { parseLyricsToBlocks($0.text) } ?? []
-        _blocks = State(initialValue: parsed.isEmpty ? [LyricBlock(kind: .verse), LyricBlock(kind: .chorus)] : parsed)
+        let routeKey = ChassisRoute.lyrics(editingDraft).id
+        if let saved = viewModel.lyricEditorDraft, saved.routeKey == routeKey {
+            _title = State(initialValue: saved.title)
+            _blocks = State(initialValue: saved.blocks)
+        } else {
+            _title = State(initialValue: editingDraft?.title ?? "")
+            let parsed = editingDraft.map { parseLyricsToBlocks($0.text) } ?? []
+            _blocks = State(initialValue: parsed.isEmpty ? [LyricBlock(kind: .verse), LyricBlock(kind: .chorus)] : parsed)
+        }
+    }
+
+    private var routeKey: String { ChassisRoute.lyrics(editingDraft).id }
+
+    private func syncDraft() {
+        viewModel.lyricEditorDraft = LyricEditorDraft(routeKey: routeKey, title: title, blocks: blocks)
     }
 
     private var compiledText: String { compileBlocksToLyrics(blocks) }
@@ -108,6 +120,9 @@ public struct LyricStationeryView: View {
             .padding(.bottom, 16)
             .padding(.top, 6)
         }
+        .onAppear { syncDraft() }
+        .onChange(of: title) { _, _ in syncDraft() }
+        .onChange(of: blocks) { _, _ in syncDraft() }
     }
 
     private func blockRow(index: Int, block: Binding<LyricBlock>) -> some View {

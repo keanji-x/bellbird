@@ -13,16 +13,17 @@ public struct StationComposerView: View {
     @State private var renderMode: MusicRenderMode
     @State private var isPromptExpanded: Bool
 
-    private static let minBpm = 60
-    private static let maxBpm = 160
+    private static let minBpm = 40
+    private static let maxBpm = 240
     private static let bpmValues = Array(minBpm...maxBpm)
 
     public init(viewModel: RadioViewModel) {
         self.viewModel = viewModel
         let draft = viewModel.composerDraft
         let cur = draft?.station ?? viewModel.currentStation
-        let initialCaption = draft?.caption ?? viewModel.customCaptionOverride ?? cur.caption
-        let rawBpm = draft?.bpm ?? viewModel.customBpmOverride ?? cur.bpm
+        let savedEdit = viewModel.composerStationEdits[cur.id]
+        let initialCaption = draft?.caption ?? savedEdit?.caption ?? viewModel.customCaptionOverride ?? cur.caption
+        let rawBpm = draft?.bpm ?? savedEdit?.bpm ?? viewModel.customBpmOverride ?? cur.bpm
         _selectedStation = State(initialValue: cur)
         _bpm = State(initialValue: min(Self.maxBpm, max(Self.minBpm, rawBpm)))
         _caption = State(initialValue: initialCaption)
@@ -32,6 +33,14 @@ public struct StationComposerView: View {
 
     private func clampBpm(_ value: Int) -> Int {
         min(Self.maxBpm, max(Self.minBpm, value))
+    }
+
+    private func syncStationEdit() {
+        if bpm == clampBpm(selectedStation.bpm) && caption == selectedStation.caption {
+            viewModel.composerStationEdits.removeValue(forKey: selectedStation.id)
+        } else {
+            viewModel.composerStationEdits[selectedStation.id] = StationEditDraft(bpm: bpm, caption: caption)
+        }
     }
 
     private func stageDraft() {
@@ -46,9 +55,15 @@ public struct StationComposerView: View {
     private func previewStation(_ st: FmStation) {
         guard st.id != selectedStation.id else { return }
         selectedStation = st
-        bpm = clampBpm(st.bpm)
-        caption = st.caption
-        isPromptExpanded = !st.isBuiltIn
+        if let savedEdit = viewModel.composerStationEdits[st.id] {
+            bpm = clampBpm(savedEdit.bpm)
+            caption = savedEdit.caption
+            isPromptExpanded = !st.isBuiltIn || savedEdit.caption != st.caption
+        } else {
+            bpm = clampBpm(st.bpm)
+            caption = st.caption
+            isPromptExpanded = !st.isBuiltIn
+        }
         viewModel.previewPaletteIndex = st.paletteIndex
         stageDraft()
     }
@@ -67,6 +82,7 @@ public struct StationComposerView: View {
                 let clamped = clampBpm(next)
                 guard clamped != bpm else { return }
                 bpm = clamped
+                syncStationEdit()
                 stageDraft()
             }
         )
@@ -128,18 +144,8 @@ public struct StationComposerView: View {
         .onAppear {
             viewModel.previewPaletteIndex = selectedStation.paletteIndex
         }
-        .onDisappear {
-            let keepingDraft = viewModel.routeStack.contains { route in
-                switch route {
-                case .composer, .lyrics, .stationEditor, .modelSetup: true
-                default: false
-                }
-            }
-            if !keepingDraft {
-                (viewModel.previewPaletteIndex, viewModel.composerDraft) = (nil, nil)
-            }
-        }
         .onChange(of: caption) { _, _ in
+            syncStationEdit()
             stageDraft()
         }
         .onChange(of: renderMode) { _, _ in
@@ -164,6 +170,7 @@ public struct StationComposerView: View {
         .onChange(of: viewModel.stations) { _, list in
             if let fresh = list.first(where: { $0.id == selectedStation.id }) {
                 if fresh != selectedStation {
+                    viewModel.composerStationEdits.removeValue(forKey: fresh.id)
                     selectedStation = fresh
                     bpm = clampBpm(fresh.bpm)
                     caption = fresh.caption
@@ -171,6 +178,7 @@ public struct StationComposerView: View {
                     viewModel.previewPaletteIndex = fresh.paletteIndex
                 }
             } else {
+                viewModel.composerStationEdits.removeValue(forKey: selectedStation.id)
                 let fallback = viewModel.currentStation
                 selectedStation = fallback
                 bpm = clampBpm(fallback.bpm)
@@ -207,6 +215,8 @@ public struct StationComposerView: View {
                         if isCaptionModified {
                             caption = selectedStation.caption
                             isPromptExpanded = !selectedStation.isBuiltIn
+                            syncStationEdit()
+                            stageDraft()
                         } else {
                             withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = false }
                         }
@@ -276,6 +286,7 @@ public struct StationComposerView: View {
                             trailingTitle: bpmChanged ? "还原" : nil,
                             onTrailingAction: bpmChanged ? {
                                 bpm = clampBpm(selectedStation.bpm)
+                                syncStationEdit()
                                 stageDraft()
                             } : nil
                         )
@@ -384,12 +395,34 @@ public struct StationEditorView: View {
     public init(viewModel: RadioViewModel, editingStation: FmStation? = nil) {
         self.viewModel = viewModel
         self.editingStation = editingStation
-        let occupied = viewModel.stations.map(\.frequencyMhz)
-        _name = State(initialValue: editingStation?.name ?? "")
-        _caption = State(initialValue: editingStation?.caption ?? "")
-        _freq = State(initialValue: editingStation?.frequencyMhz ?? BraunFmRulerMath.pickAvailableFrequency(near: 99.6, occupied: occupied))
-        _bpm = State(initialValue: editingStation?.bpm ?? 92)
-        _paletteIndex = State(initialValue: editingStation?.paletteIndex ?? 1)
+        let routeKey = ChassisRoute.stationEditor(editingStation).id
+        if let saved = viewModel.stationEditorDraft, saved.routeKey == routeKey {
+            _name = State(initialValue: saved.name)
+            _caption = State(initialValue: saved.caption)
+            _freq = State(initialValue: saved.freq)
+            _bpm = State(initialValue: saved.bpm)
+            _paletteIndex = State(initialValue: saved.paletteIndex)
+        } else {
+            let occupied = viewModel.stations.map(\.frequencyMhz)
+            _name = State(initialValue: editingStation?.name ?? "")
+            _caption = State(initialValue: editingStation?.caption ?? "")
+            _freq = State(initialValue: editingStation?.frequencyMhz ?? BraunFmRulerMath.pickAvailableFrequency(near: 99.6, occupied: occupied))
+            _bpm = State(initialValue: editingStation?.bpm ?? 92)
+            _paletteIndex = State(initialValue: editingStation?.paletteIndex ?? 1)
+        }
+    }
+
+    private var routeKey: String { ChassisRoute.stationEditor(editingStation).id }
+
+    private func syncDraft() {
+        viewModel.stationEditorDraft = StationEditorDraft(
+            routeKey: routeKey,
+            name: name,
+            caption: caption,
+            freq: freq,
+            bpm: bpm,
+            paletteIndex: paletteIndex
+        )
     }
 
     public var body: some View {
@@ -420,14 +453,14 @@ public struct StationEditorView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         BraunSectionHeader("速度", trailingTitle: "\(bpm) BPM")
                         BraunLinearScale(
-                            value: min(1, max(0, Double(bpm - 60) / 100.0)),
+                            value: min(1, max(0, Double(bpm - 40) / 200.0)),
                             divisions: 40,
                             height: 32,
-                            onChanged: { bpm = Int((60 + $0 * 100).rounded()) },
+                            onChanged: { bpm = Int((40 + $0 * 200).rounded()) },
                             semanticLabel: "速度",
                             accessibilityValueText: "\(bpm) BPM",
-                            onIncrement: { bpm = min(160, bpm + 2) },
-                            onDecrement: { bpm = max(60, bpm - 2) }
+                            onIncrement: { bpm = min(240, bpm + 2) },
+                            onDecrement: { bpm = max(40, bpm - 2) }
                         )
                     }
                     VStack(alignment: .leading, spacing: 8) {
@@ -474,6 +507,7 @@ public struct StationEditorView: View {
                         stationRevision: editingStation?.stationRevision ?? 1
                     )
                     if viewModel.saveCustomStation(saved) {
+                        viewModel.composerStationEdits.removeValue(forKey: saved.id)
                         viewModel.composerDraft = ComposerDraft(station: saved, bpm: saved.bpm, caption: saved.caption, renderMode: viewModel.composerDraft?.renderMode ?? viewModel.renderMode)
                         viewModel.previewPaletteIndex = saved.paletteIndex
                         viewModel.popRoute()
@@ -490,6 +524,7 @@ public struct StationEditorView: View {
                     .confirmationDialog("删除电台「\(editingStation.name)」？", isPresented: $confirmDelete, titleVisibility: .visible) {
                         Button("删除", role: .destructive) {
                             if viewModel.deleteCustomStation(id: editingStation.id) {
+                                viewModel.composerStationEdits.removeValue(forKey: editingStation.id)
                                 let fallback = viewModel.currentStation
                                 viewModel.composerDraft = ComposerDraft(station: fallback, bpm: fallback.bpm, caption: fallback.caption, renderMode: viewModel.composerDraft?.renderMode ?? viewModel.renderMode)
                                 viewModel.previewPaletteIndex = fallback.paletteIndex
@@ -505,5 +540,11 @@ public struct StationEditorView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
+        .onAppear { syncDraft() }
+        .onChange(of: name) { _, _ in syncDraft() }
+        .onChange(of: caption) { _, _ in syncDraft() }
+        .onChange(of: freq) { _, _ in syncDraft() }
+        .onChange(of: bpm) { _, _ in syncDraft() }
+        .onChange(of: paletteIndex) { _, _ in syncDraft() }
     }
 }

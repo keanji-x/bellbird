@@ -16,22 +16,33 @@ public struct RadioStageView: View {
 
     public var body: some View {
         let isGenerating = viewModel.playbackState == .generating
-        VStack(spacing: 0) {
-            topHeader
-                .padding(.horizontal, 24)
-            Spacer(minLength: 20)
-            heroStage(isGenerating: isGenerating)
-            Spacer(minLength: 16)
-            if !isGenerating {
-                playbackTelemetry
+        let showBanner = viewModel.isDemoMode || viewModel.installedPacks.isEmpty
+        GeometryReader { geo in
+            let isTight = geo.size.height < 420
+            let heroHeight: CGFloat = isTight
+                ? max(112, min(184, geo.size.height - (showBanner ? 176 : 152)))
+                : 184
+            let scriptMaxHeight: CGFloat = isTight
+                ? max(96, geo.size.height - (showBanner ? 210 : 188))
+                : 310
+            VStack(spacing: 0) {
+                topHeader
                     .padding(.horizontal, 24)
-                    .padding(.bottom, 18)
+                Spacer(minLength: isTight ? 6 : 20)
+                heroStage(isGenerating: isGenerating, choreographyHeight: heroHeight, scriptMaxHeight: scriptMaxHeight, isTight: isTight)
+                Spacer(minLength: isTight ? 4 : 16)
+                if !isGenerating {
+                    playbackTelemetry(isTight: isTight)
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, isTight ? 8 : 18)
+                }
+                bottomTransportDeck(isTight: isTight)
+                    .padding(.horizontal, 24)
             }
-            bottomTransportDeck
-                .padding(.horizontal, 24)
+            .padding(.top, isTight ? 4 : 10)
+            .padding(.bottom, isTight ? 8 : 18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.top, 10)
-        .padding(.bottom, 18)
     }
 
     private var topHeader: some View {
@@ -78,7 +89,7 @@ public struct RadioStageView: View {
     }
 
     @ViewBuilder
-    private func heroStage(isGenerating: Bool) -> some View {
+    private func heroStage(isGenerating: Bool, choreographyHeight: CGFloat, scriptMaxHeight: CGFloat, isTight: Bool) -> some View {
         let lines = RadioViewModel.visibleVocalLines(from: viewModel.currentLyrics)
         if isGenerating {
             let frac = viewModel.generationProgressFraction
@@ -88,7 +99,7 @@ public struct RadioStageView: View {
                 sessionKey: viewModel.currentTrackSessionKey,
                 active: true,
                 isVisible: isStageVisible,
-                height: 184,
+                height: choreographyHeight,
                 generationProgress: frac,
                 showPercentage: viewModel.hasKnownGenerationProgress,
                 statusLabel: viewModel.generationStageLabel,
@@ -115,10 +126,10 @@ public struct RadioStageView: View {
                 nextLines: clamped + 1 < lines.count ? Array(lines[(clamped + 1)..<min(lines.count, clamped + 4)]) : [],
                 activeScrollToken: clamped
             )
-            .frame(maxWidth: .infinity, maxHeight: 310)
+            .frame(maxWidth: .infinity, maxHeight: scriptMaxHeight)
         } else {
             let display = viewModel.currentDisplayTitle
-            VStack(spacing: 14) {
+            VStack(spacing: isTight ? 6 : 14) {
                 DotMatrixWaveView(
                     seedKey: viewModel.currentTrackSessionKey,
                     elapsedMs: viewModel.elapsedMs,
@@ -138,7 +149,7 @@ public struct RadioStageView: View {
         }
     }
 
-    private var playbackTelemetry: some View {
+    private func playbackTelemetry(isTight: Bool) -> some View {
         let canSeek = (viewModel.playbackState == .playing || viewModel.playbackState == .paused) && viewModel.durationMs > 0
         let progress = viewModel.durationMs > 0 ? Double(viewModel.elapsedMs) / Double(viewModel.durationMs) : 0
         let showCrystalBar = !(viewModel.playbackState == .idle && viewModel.durationMs <= 0)
@@ -150,7 +161,7 @@ public struct RadioStageView: View {
             case .idle, .generating: ([.idle, .idle, .idle], "点播放开始", nil)
             }
         }()
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: isTight ? 6 : 10) {
             if showCrystalBar {
                 BraunCrystalProgressBar(
                     progress: progress,
@@ -168,24 +179,25 @@ public struct RadioStageView: View {
         }
     }
 
-    private var bottomTransportDeck: some View {
+    private func bottomTransportDeck(isTight: Bool) -> some View {
         let sec = pal.ink.opacity(0.84)
+        let targetH: CGFloat = isTight ? 44 : BraunMetrics.controlTargetHeight
         let playSymbol: BraunSymbol = viewModel.playbackState == .playing ? .pause : (viewModel.playbackState == .generating ? .stop : .play)
         let playLabel = viewModel.playbackState == .playing ? "暂停" : (viewModel.playbackState == .generating ? "停止生成" : "播放")
         return HStack(spacing: 0) {
-            deckButton(.sliders, "创作台", sec) { viewModel.navigate(to: .composer) }
-            deckButton(.skipPrevious, "上一首", sec) { viewModel.previousTrack() }
+            deckButton(.sliders, "创作台", sec, targetH) { viewModel.navigate(to: .composer) }
+            deckButton(.skipPrevious, "上一首", sec, targetH) { viewModel.previousTrack() }
             BraunTransportPlayButton(symbol: playSymbol, label: playLabel, color: pal.ink) { viewModel.togglePlayPause() }
-                .frame(maxWidth: .infinity, minHeight: BraunMetrics.controlTargetHeight)
-            deckButton(.skipNext, "下一首", sec) { viewModel.nextTrack() }
-            deckButton(.musicList, "电台库", sec) { viewModel.navigate(to: .library(.playlist)) }
+                .frame(maxWidth: .infinity, minHeight: targetH)
+            deckButton(.skipNext, "下一首", sec, targetH) { viewModel.nextTrack() }
+            deckButton(.musicList, "电台库", sec, targetH) { viewModel.navigate(to: .library(.playlist)) }
         }
     }
 
-    private func deckButton(_ symbol: BraunSymbol, _ label: String, _ color: Color, action: @escaping () -> Void) -> some View {
+    private func deckButton(_ symbol: BraunSymbol, _ label: String, _ color: Color, _ targetH: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             BraunIcon(symbol, size: 22, color: color)
-                .frame(maxWidth: .infinity, minHeight: BraunMetrics.controlTargetHeight)
+                .frame(maxWidth: .infinity, minHeight: targetH)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -19,18 +19,13 @@ public struct RadioPlatformActions: Sendable {
 private final class DrawerDragController {
     var offset: CGFloat = 0
 
-    func changed(_ dy: CGFloat) {
+    func update(translationY dy: CGFloat) {
         offset = dy >= 0 ? dy : dy * 0.18
     }
 
-    func ended(_ dy: CGFloat, predictedDy: CGFloat, reduceMotion: Bool, onDismiss: (() -> Void)?) {
-        if dy > 85 || predictedDy > 140 {
-            offset = 0
-            onDismiss?()
-        } else {
-            let anim: Animation = reduceMotion ? .linear(duration: 0.1) : .spring(duration: 0.3, bounce: 0.14)
-            withAnimation(anim) { offset = 0 }
-        }
+    func reset(reduceMotion: Bool) {
+        let anim: Animation = reduceMotion ? .linear(duration: 0.1) : .spring(duration: 0.3, bounce: 0.14)
+        withAnimation(anim) { offset = 0 }
     }
 }
 
@@ -56,6 +51,7 @@ struct ChassisHeaderBar<Trailing: View>: View {
     @Environment(\.braunClosePanel) private var closePanel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.drawerDragController) private var drawerDrag
+    @GestureState private var headerDragDy: CGFloat = 0
 
     init(_ title: String, onBack: @escaping () -> Void, @ViewBuilder trailing: () -> Trailing) {
         (self.title, self.onBack, self.trailing) = (title, onBack, trailing())
@@ -98,14 +94,25 @@ struct ChassisHeaderBar<Trailing: View>: View {
         .contentShape(Rectangle())
         .simultaneousGesture(
             DragGesture(minimumDistance: 8, coordinateSpace: .global)
-                .onChanged { value in
-                    drawerDrag?.changed(value.translation.height)
+                .updating($headerDragDy) { value, state, _ in
+                    state = value.translation.height
                 }
                 .onEnded { value in
-                    drawerDrag?.ended(value.translation.height, predictedDy: value.predictedEndTranslation.height, reduceMotion: reduceMotion, onDismiss: closePanel)
+                    if value.translation.height > 85 || value.predictedEndTranslation.height > 140 {
+                        drawerDrag?.offset = 0
+                        closePanel?()
+                    }
                 },
             isEnabled: drawerDrag != nil
         )
+        .onChange(of: headerDragDy) { _, dy in
+            guard let drawerDrag else { return }
+            if dy == 0 {
+                drawerDrag.reset(reduceMotion: reduceMotion)
+            } else {
+                drawerDrag.update(translationY: dy)
+            }
+        }
     }
 }
 
@@ -117,12 +124,14 @@ extension ChassisHeaderBar where Trailing == EmptyView {
 
 /// Elastic bottom Liquid Glass drawer used in `.compact` vertical chassis mode.
 private struct ChassisGlassDrawer<Content: View>: View {
+    static let grabberHeight: CGFloat = 24
     let onDismiss: () -> Void
     private let content: Content
     @Environment(\.braunPalette) private var pal
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var drag = DrawerDragController()
+    @GestureState private var handleDragOffset: CGFloat = 0
+    @State private var headerDrag = DrawerDragController()
 
     init(onDismiss: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.onDismiss = onDismiss
@@ -141,23 +150,32 @@ private struct ChassisGlassDrawer<Content: View>: View {
 
     private var dismissGesture: some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
-            .onChanged { drag.changed($0.translation.height) }
-            .onEnded { drag.ended($0.translation.height, predictedDy: $0.predictedEndTranslation.height, reduceMotion: reduceMotion, onDismiss: onDismiss) }
+            .updating($handleDragOffset) { value, state, _ in
+                let dy = value.translation.height
+                state = dy >= 0 ? dy : dy * 0.18
+            }
+            .onEnded { value in
+                if value.translation.height > 85 || value.predictedEndTranslation.height > 140 {
+                    headerDrag.offset = 0
+                    onDismiss()
+                }
+            }
     }
 
     var body: some View {
+        let returnAnim: Animation = reduceMotion ? .linear(duration: 0.1) : .spring(duration: 0.3, bounce: 0.14)
         VStack(spacing: 0) {
             Capsule()
                 .fill(pal.ink.opacity(pal.isLight ? 0.22 : 0.28))
                 .frame(width: 36, height: 4)
                 .frame(maxWidth: .infinity)
-                .frame(height: 24)
+                .frame(height: Self.grabberHeight)
                 .contentShape(Rectangle())
                 .highPriorityGesture(dismissGesture)
                 .accessibilityLabel("下拉关闭")
 
             content
-                .environment(\.drawerDragController, drag)
+                .environment(\.drawerDragController, headerDrag)
         }
         .background {
             drawerShape.fill(
@@ -180,8 +198,9 @@ private struct ChassisGlassDrawer<Content: View>: View {
         }
         .clipShape(drawerShape)
         .modifier(BraunGlassSurface(shape: drawerShape, interactive: false))
-        .offset(y: drag.offset)
-        .onDisappear { drag.offset = 0 }
+        .offset(y: handleDragOffset + headerDrag.offset)
+        .animation(handleDragOffset == 0 ? returnAnim : nil, value: handleDragOffset)
+        .onDisappear { headerDrag.offset = 0 }
     }
 }
 
@@ -193,6 +212,7 @@ public struct RadioRootView: View {
     public let topSafeInset: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @State private var isMiniLayout = false
 
     public init(viewModel: RadioViewModel, actions: RadioPlatformActions = RadioPlatformActions(), topSafeInset: CGFloat = 0) {
         self.viewModel = viewModel
@@ -257,13 +277,16 @@ public struct RadioRootView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: layout, initial: true) { _, next in
+                isMiniLayout = next == .mini
+            }
         }
         .environment(\.braunPalette, pal)
         .preferredColorScheme(pal.preferredColorScheme)
         .focusable()
         .focusEffectDisabled()
         .onKeyPress(.escape) {
-            guard !viewModel.routeStack.isEmpty, !viewModel.isBootstrappingModel else { return .ignored }
+            guard !isMiniLayout, !viewModel.routeStack.isEmpty, !viewModel.isBootstrappingModel else { return .ignored }
             viewModel.popRoute()
             return .handled
         }
@@ -288,7 +311,8 @@ public struct RadioRootView: View {
     private func compactBody(size: CGSize, pal: MorandiPalette, showDrawer: Bool) -> some View {
         let isStageTop = viewModel.routeStack.isEmpty && !viewModel.isBootstrappingModel
         let showFullPages = !showDrawer && !viewModel.routeStack.isEmpty
-        let maxDrawerHeight = max(320, size.height - max(48, topSafeInset + 36))
+        let maxDrawerHeight = max(200, size.height - topSafeInset - 20)
+        let maxDrawerContentHeight = max(176, maxDrawerHeight - ChassisGlassDrawer<AnyView>.grabberHeight)
         let isLibraryTop: Bool = {
             if case .library = viewModel.routeStack.last { return true }
             return false
@@ -311,31 +335,31 @@ public struct RadioRootView: View {
                 ChassisGlassDrawer(onDismiss: { viewModel.popToRoot() }) {
                     drawerRouteStack
                         .frame(
-                            height: isLibraryTop ? min(max(360, size.height * 0.70), maxDrawerHeight) : nil
+                            height: isLibraryTop ? min(max(220, size.height * 0.66), maxDrawerContentHeight) : nil
                         )
-                        .frame(maxHeight: maxDrawerHeight)
+                        .frame(maxHeight: maxDrawerContentHeight)
                         .environment(\.braunPanelStyle, .drawer)
                         .environment(\.braunPanelIsRoot, viewModel.routeStack.count == 1)
                         .environment(\.braunClosePanel, { viewModel.popToRoot() })
                 }
+                .frame(maxHeight: maxDrawerHeight)
                 .transition(drawerTransition)
             }
 
-            if showFullPages {
-                ForEach(Array(viewModel.routeStack.enumerated()), id: \.element.id) { idx, route in
-                    let isTop = idx == viewModel.routeStack.count - 1 && !viewModel.isBootstrappingModel
-                    ZStack {
-                        pal.backgroundGradient.ignoresSafeArea()
-                        routeView(for: route).padding(.top, topSafeInset)
-                    }
-                    .environment(\.braunPanelStyle, .fullPage)
-                    .environment(\.braunPanelIsRoot, true)
-                    .environment(\.braunClosePanel, nil)
-                    .disabled(!isTop)
-                    .allowsHitTesting(isTop)
-                    .accessibilityHidden(!isTop)
-                    .transition(activeTransition)
+            if showFullPages, let topRoute = viewModel.routeStack.last {
+                ZStack {
+                    pal.backgroundGradient.ignoresSafeArea()
+                    routeView(for: topRoute)
+                        .id(topRoute.id)
+                        .padding(.top, topSafeInset)
                 }
+                .environment(\.braunPanelStyle, .fullPage)
+                .environment(\.braunPanelIsRoot, true)
+                .environment(\.braunClosePanel, nil)
+                .disabled(viewModel.isBootstrappingModel)
+                .allowsHitTesting(!viewModel.isBootstrappingModel)
+                .accessibilityHidden(viewModel.isBootstrappingModel)
+                .transition(activeTransition)
             }
 
             if viewModel.isBootstrappingModel {
@@ -372,12 +396,9 @@ public struct RadioRootView: View {
                         .padding(.top, topSafeInset)
 
                     ZStack {
-                        ForEach(Array(viewModel.routeStack.enumerated()), id: \.element.id) { idx, route in
-                            let isTop = idx == viewModel.routeStack.count - 1
-                            routeView(for: route)
-                                .disabled(!isTop)
-                                .allowsHitTesting(isTop)
-                                .accessibilityHidden(!isTop)
+                        if let topRoute = viewModel.routeStack.last {
+                            routeView(for: topRoute)
+                                .id(topRoute.id)
                                 .transition(activeTransition)
                         }
                     }
