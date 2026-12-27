@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""One-click exporter for the Apple Silicon 16-slot CoreML ANE + `cpu_stages.qtts` bundle.
+
+Exports ONLY the 16 steady-state core ANE `.mlmodelc` artifacts:
+  - `music0..5.mlmodelc` (`LUT6_g32`, multi-fn `decode_1`/`verify_8`/`prefill_16`)
+  - `dspark_draft.mlmodelc` (`LUT6_g32`, 5L bidirectional block `n=8`)
+  - `dspark_append.mlmodelc` (`FP16`, multi-fn `n1`/`n4`/`n16`)
+  - `head_raw.mlmodelc` (`W8`, multi-fn `n1`/`n8`)
+  - `dit0_a/b.mlmodelc`, `dit1_a/b.mlmodelc`, `dit2_a/b.mlmodelc` (`INT8_ch`, 6x4L)
+  - `vocoder_256.mlmodelc` (`FP16`, ANE sequential)
+Plus mandatory lazy fallback `head.mlmodelc` (`W8`), `dspark_markov.bin`, pure-Rust
+`cpu_stages.qtts`, all 20 `<id>.audit.json` files, and `accel_bundle_manifest.json`.
+
+Strictly NEVER emits `vocoder_128.mlmodelc` or any of the 8 CPU-hosted `.mlmodelc` models.
+
+All assembly happens inside an exclusive empty staging directory under `out_dir.parent`,
+validated by `compat_gate.validate_16slot_bundle_static` before backup-and-replace
+publishing into `out_dir` (eliminating same-path self-deletion, symlinks, and stale
+artifact residue).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "ace-flash" / "npu")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from coreml.compat_gate import (  # noqa: E402
+    REQUIRED_MLMODELC_SUBGRAPHS,
+    validate_16slot_bundle_static,
+    validate_mlmodelc_tree,
+)
+from coreml.manifest_gen import (  # noqa: E402
+    DEFAULT_APPEND_SEQS,
+    DEFAULT_CAPACITY,
+    DEFAULT_FRAMES,
+    DEFAULT_LYRICS_MAX,
+    DEFAULT_PREFILL,
+    DEFAULT_PROMPT_MAX,
+    DEFAULT_TEXT_BUDGET,
+    validate_bundle_dims,
+    write_coreml_manifest_and_audits,
+)
+from coreml.pack_cpu_stages import (  # noqa: E402
+    CPU_STAGES_FILENAME,
+    VALID_TEXT_QUANTS,
+    pack_cpu_stages_from_gguf,
+    validate_model_fp_hex,
+    validate_parent_qtts,
+)
+from coreml.quant_rules import (  # noqa: E402
+    SLOT16_CORE_ANE_SUBGRAPHS,
+    SLOT16_FORBIDDEN_SUBGRAPHS,
+    quant_recipe_for,
+)
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    ra = a.resolve()
+    rb = b.resolve()
+    return ra == rb or ra in rb.parents or rb in ra.parents
+
+
+def _assert_disjoint_output(out_dir: Path, inputs: list[tuple[str, Path | None]]) -> None:
+    if out_dir.is_symlink():
+        raise ValueError(f"out_dir must not be a symlink: {out_dir}")
+    out_resolved = out_dir.resolve()
+    for label, inp in inputs:
+        if inp is None:
+            continue
+        if _paths_overlap(out_resolved, inp):
+            raise ValueError(
+                f"out_dir ({out_resolved}) overlaps input {label} ({inp.resolve()}); refusing to destroy source"
+            )
+
+
+def _copy_mlc_dir_safe(src: Path, dst: Path) -> None:
+    """Validate `src` has no symlinks/empty dirs/zero-byte files, then copy without following symlinks."""
+    errs = validate_mlmodelc_tree(src)
+    if errs:
+        raise ValueError(f"Invalid source CoreML model {src}: {errs}")
+    if dst.exists() or dst.is_symlink():
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+    shutil.copytree(src, dst, symlinks=False)
+
+
+def _validate_reuse_manifest(
+    reuse_dir: Path,
+    *,
+    capacity: int,
+    frames: int,
+    prompt_max: int,
+    lyrics_max: int,
+    text_budget: int,
+    dit_seq: int,
+) -> None:
+    """Verify source `reuse_dir/accel_bundle_manifest.json` core dims match target params.
+
+    Note: `model_fp` is intentionally allowed to differ so slim `--omit-vk-blob` parent `.qtts`
+    containers can re-bind unchanged `.mlmodelc` graphs to a new `cpu_stages.qtts` + manifest.
+    """
+    man_path = reuse_dir / "accel_bundle_manifest.json"
+    if man_path.is_symlink() or not man_path.is_file():
+        raise FileNotFoundError(
+            f"--reuse-coreml-dir missing required regular accel_bundle_manifest.json: {man_path}"
+        )
+    try:
+        doc = json.loads(man_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"Malformed manifest in --reuse-coreml-dir: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("Manifest root in --reuse-coreml-dir must be a JSON object")
+    ace = doc.get("ace_bundle")
+    if not isinstance(ace, dict):
+        raise ValueError("Manifest in --reuse-coreml-dir missing `ace_bundle` object")
+    if ace.get("varlen") is not True:
+        raise ValueError("Manifest in --reuse-coreml-dir must have ace_bundle.varlen=true")
+
+    expected = {
+        "capacity": capacity,
+        "frames": frames,
+        "prompt_max": prompt_max,
+        "lyrics_max": lyrics_max,
+        "text_budget": text_budget,
+        "dit_seq": dit_seq,
+    }
+    for key, want in expected.items():
+        got = ace.get(key)
+        if type(got) is not int or got != want:
+            raise ValueError(
+                f"--reuse-coreml-dir manifest ace_bundle[{key!r}]={got!r} disagrees with requested {key}={want!r}"
+            )
+
+
+def _stage_reused_coreml_models(reuse_dir: Path, stage_dir: Path) -> None:
+    """Copy all 16 core ANE `.mlmodelc` dirs + mandatory `head.mlmodelc` (+ `dspark_markov.bin`)."""
+    if reuse_dir.is_symlink() or not reuse_dir.is_dir():
+        raise FileNotFoundError(f"Invalid --reuse-coreml-dir: {reuse_dir}")
+
+    for name in REQUIRED_MLMODELC_SUBGRAPHS:
+        src = reuse_dir / f"{name}.mlmodelc"
+        if src.is_symlink() or not src.is_dir():
+            raise FileNotFoundError(f"Reuse dir missing required CoreML model: {src}")
+        _copy_mlc_dir_safe(src, stage_dir / f"{name}.mlmodelc")
+
+    markov_src = reuse_dir / "dspark_markov.bin"
+    if markov_src.is_symlink():
+        raise ValueError(f"Symlink rejected for dspark_markov.bin: {markov_src}")
+    if markov_src.is_file():
+        shutil.copy2(markov_src, stage_dir / "dspark_markov.bin")
+
+    # Guardrail: never allow forbidden artifacts into the staged output.
+    for bad in SLOT16_FORBIDDEN_SUBGRAPHS:
+        bad_path = stage_dir / f"{bad}.mlmodelc"
+        if bad_path.exists() or bad_path.is_symlink():
+            raise ValueError(f"Forbidden artifact found in 16-slot staging dir: {bad_path.name}")
+
+
+def _export_fresh_coreml_models(
+    *,
+    gguf_path: Path,
+    drafter_path: Path | None,
+    markov_path: Path | None,
+    vocoder_256_path: Path | None,
+    stage_dir: Path,
+    work_dir: Path,
+    capacity: int,
+    frames: int,
+    dit_seq: int,
+    compile_bin: Path | None,
+) -> None:
+    """Export all 16 core ANE `.mlmodelc` models + mandatory `head.mlmodelc`."""
+    import coremltools as ct
+    import numpy as np
+    import torch
+    from safetensors.torch import load_file as load_st_torch
+
+    from coreml import ane_layers as al
+    from extract import WeightsOnly
+
+    if drafter_path is None or drafter_path.is_symlink() or not drafter_path.is_file():
+        raise FileNotFoundError("Fresh export requires regular --drafter <drafter_model.safetensors>")
+    if vocoder_256_path is None or vocoder_256_path.is_symlink() or not vocoder_256_path.is_dir():
+        raise FileNotFoundError("Fresh export requires regular --vocoder-256 <vocoder_256.mlmodelc>")
+    if markov_path is None or markov_path.is_symlink() or not markov_path.is_file():
+        raise FileNotFoundError("Fresh export requires regular --dspark-markov <dspark_markov.bin>")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    reader = WeightsOnly(gguf_path)
+    weights = dict(zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True))
+
+    # 1. DiT 6x4L (INT8_ch, safe envelope <= 4L per shard)
+    for idx in range(3):
+        for suf, start, end in (("a", idx * 8, idx * 8 + 4), ("b", idx * 8 + 4, idx * 8 + 8)):
+            name = f"dit{idx}_{suf}"
+            mod = al.build_dit_shard_module(weights, start, end, dit_seq=dit_seq, frames=frames)
+            ex = (torch.randn(1, 2048, 1, dit_seq), torch.ones(1, 1, 1, dit_seq))
+            ins = [
+                ct.TensorType("x", ex[0].shape, np.float16),
+                ct.TensorType("valid_mask", ex[1].shape, np.float16),
+            ]
+            al.save_single_mlc(
+                mod,
+                ex,
+                ins,
+                [ct.TensorType("y", dtype=np.float16)],
+                name=name,
+                out_dir=stage_dir,
+                work_dir=work_dir,
+                recipe=quant_recipe_for(name),
+                num_layers=4,
+                has_cross_attn=(end > 18),
+                compile_bin=compile_bin,
+            )
+
+    # 2. Music LM 6x4L multi-function (LUT6_g32)
+    for s_idx in range(6):
+        name = f"music{s_idx}"
+        fns = []
+        for fn_name, n, ev in (("decode_1", 1, False), ("verify_8", 8, True), ("prefill_16", 16, False)):
+            mod = al.build_lm_shard_module(weights, s_idx, n, capacity=capacity, emit_verify=ev)
+            ex = (
+                torch.randn(1, 2048, 1, n),
+                torch.ones(1, n, 32),
+                torch.zeros(1, n, 32),
+                torch.zeros(1, n, capacity + n),
+                torch.zeros(1, 6144, 1, 3),
+                torch.zeros(1, 6144, 1, 3),
+                torch.zeros(1, 6144, 1, 3),
+                torch.zeros(16, 128, 128),
+                torch.zeros(16, 128, 128),
+                torch.zeros(16, 128, 128),
+                torch.zeros(2, capacity, 256),
+                torch.zeros(2, capacity, 256),
+            )
+            ins = [
+                ct.TensorType("hidden_in", ex[0].shape, np.float16),
+                ct.TensorType("rope_cos", ex[1].shape, np.float16),
+                ct.TensorType("rope_sin", ex[2].shape, np.float16),
+                ct.TensorType("attn_mask", ex[3].shape, np.float16),
+                ct.TensorType("c0", ex[4].shape, np.float16),
+                ct.TensorType("c1", ex[5].shape, np.float16),
+                ct.TensorType("c2", ex[6].shape, np.float16),
+                ct.TensorType("g0", ex[7].shape, np.float16),
+                ct.TensorType("g1", ex[8].shape, np.float16),
+                ct.TensorType("g2", ex[9].shape, np.float16),
+                ct.TensorType("k_in", ex[10].shape, np.float16),
+                ct.TensorType("v_in", ex[11].shape, np.float16),
+            ]
+            outs = [
+                ct.TensorType("hidden_out", dtype=np.float16),
+                ct.TensorType("co0", dtype=np.float16),
+                ct.TensorType("co1", dtype=np.float16),
+                ct.TensorType("co2", dtype=np.float16),
+                ct.TensorType("go0", dtype=np.float16),
+                ct.TensorType("go1", dtype=np.float16),
+                ct.TensorType("go2", dtype=np.float16),
+                ct.TensorType("k_new", dtype=np.float16),
+                ct.TensorType("v_new", dtype=np.float16),
+            ]
+            if ev:
+                outs.append(ct.TensorType("gdn_trace", dtype=np.float16))
+                if al.DSPARK_SHARD_TAP_LAYER[s_idx] is not None:
+                    outs.append(ct.TensorType("tap_out", dtype=np.float16))
+            fns.append((fn_name, mod, ex, ins, outs))
+        al.save_multifn_mlc(
+            fns,
+            name=name,
+            out_dir=stage_dir,
+            work_dir=work_dir,
+            recipe=quant_recipe_for(name),
+            num_layers=4,
+            compile_bin=compile_bin,
+        )
+
+    # 3. head_raw (W8 multi-fn n1/n8) + mandatory lazy fallback head (W8)
+    head_raw_mod = al.build_head_module(weights, with_norm=False)
+    al.save_multifn_mlc(
+        [
+            (
+                f"n{n}",
+                head_raw_mod,
+                (torch.randn(1, 2048, 1, n),),
+                [ct.TensorType("x", (1, 2048, 1, n), np.float16)],
+                [ct.TensorType("y", dtype=np.float16)],
+            )
+            for n in (1, 8)
+        ],
+        name="head_raw",
+        out_dir=stage_dir,
+        work_dir=work_dir,
+        recipe=quant_recipe_for("head_raw"),
+        num_layers=0,
+        compile_bin=compile_bin,
+    )
+    head_mod = al.build_head_module(weights, with_norm=True)
+    al.save_single_mlc(
+        head_mod,
+        (torch.randn(1, 2048, 1, 1),),
+        [ct.TensorType("x", (1, 2048, 1, 1), np.float16)],
+        [ct.TensorType("y", dtype=np.float16)],
+        name="head",
+        out_dir=stage_dir,
+        work_dir=work_dir,
+        recipe=quant_recipe_for("head"),
+        num_layers=0,
+        compile_bin=compile_bin,
+    )
+
+    # 4. DSpark draft (LUT6_g32) + append (FP16 multi-fn n1/n4/n16) + markov
+    st_t = load_st_torch(str(drafter_path))
+    npz = {k: v.float().numpy() for k, v in st_t.items()}
+    draft_mod = al.build_dspark_draft_module(npz)
+    ex_d = (
+        torch.randn(1, 2048, 1, 8),
+        torch.ones(1, 8, 128),
+        torch.zeros(1, 8, 128),
+        torch.zeros(1, 8, capacity + 8),
+        torch.zeros(5, 2, capacity, 256),
+        torch.zeros(5, 2, capacity, 256),
+    )
+    ins_d = [
+        ct.TensorType("hidden_in", ex_d[0].shape, np.float16),
+        ct.TensorType("rope_cos", ex_d[1].shape, np.float16),
+        ct.TensorType("rope_sin", ex_d[2].shape, np.float16),
+        ct.TensorType("attn_mask", ex_d[3].shape, np.float16),
+        ct.TensorType("k_in", ex_d[4].shape, np.float16),
+        ct.TensorType("v_in", ex_d[5].shape, np.float16),
+    ]
+    al.save_single_mlc(
+        draft_mod,
+        ex_d,
+        ins_d,
+        [ct.TensorType("hidden_out", dtype=np.float16)],
+        name="dspark_draft",
+        out_dir=stage_dir,
+        work_dir=work_dir,
+        recipe=quant_recipe_for("dspark_draft"),
+        num_layers=5,
+        compile_bin=compile_bin,
+    )
+    al.save_multifn_mlc(
+        [
+            (
+                f"n{n}",
+                al.build_dspark_append_module(npz, n),
+                (torch.randn(1, 10240, 1, n), torch.ones(1, n, 128), torch.zeros(1, n, 128)),
+                [
+                    ct.TensorType("taps_in", (1, 10240, 1, n), np.float16),
+                    ct.TensorType("rope_cos", (1, n, 128), np.float16),
+                    ct.TensorType("rope_sin", (1, n, 128), np.float16),
+                ],
+                [
+                    ct.TensorType("k_new", dtype=np.float16),
+                    ct.TensorType("v_new", dtype=np.float16),
+                ],
+            )
+            for n in DEFAULT_APPEND_SEQS
+        ],
+        name="dspark_append",
+        out_dir=stage_dir,
+        work_dir=work_dir,
+        recipe=quant_recipe_for("dspark_append"),
+        num_layers=5,
+        compile_bin=compile_bin,
+    )
+    shutil.copy2(markov_path, stage_dir / "dspark_markov.bin")
+
+    # 5. ANE sequential vocoder_256 (never vocoder_128!)
+    _copy_mlc_dir_safe(vocoder_256_path, stage_dir / "vocoder_256.mlmodelc")
+
+
+def _is_managed_coreml_bundle_dir(out_resolved: Path) -> bool:
+    manifest = out_resolved / "accel_bundle_manifest.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        return False
+    try:
+        doc = json.loads(manifest.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    return (
+        isinstance(doc, dict)
+        and doc.get("backend_id") == "coreml"
+        and doc.get("target_tag") == "coreml:ane"
+    )
+
+
+def _assert_safe_output_dir(out_resolved: Path, *, overwrite_nonempty: bool) -> None:
+    """Refuse overwriting a non-empty directory unless it is a managed CoreML bundle or opted in."""
+    if not out_resolved.exists():
+        return
+    if not out_resolved.is_dir():
+        raise ValueError(f"out_dir exists and is not a directory: {out_resolved}")
+    if any(out_resolved.iterdir()):
+        if not _is_managed_coreml_bundle_dir(out_resolved) and not overwrite_nonempty:
+            raise ValueError(
+                f"out_dir ({out_resolved}) is non-empty and is not a managed coreml:ane bundle "
+                "(missing or non-coreml accel_bundle_manifest.json); pass --overwrite-nonempty to replace it"
+            )
+
+
+def _backup_replace_dir(staging: Path, target: Path) -> None:
+    """Publish `staging` into `target` via backup-and-replace (two `os.replace` steps).
+
+    Not a single-syscall atomic directory swap; restores the previous `target` backup if
+    the second `os.replace` fails, and removes the backup only after replacement succeeds.
+    """
+    backup: Path | None = None
+    if target.exists():
+        backup = Path(tempfile.mkdtemp(prefix=f".{target.name}.old-", dir=target.parent))
+        # Remove empty dir created by mkdtemp so os.replace can move `target` there.
+        backup.rmdir()
+        os.replace(target, backup)
+    try:
+        os.replace(staging, target)
+    except BaseException:
+        if backup is not None and backup.exists():
+            os.replace(backup, target)
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def assemble_16slot_bundle(
+    *,
+    gguf_path: Path,
+    out_dir: Path,
+    model_fp: str,
+    text_quant: str = "q4_0_g32",
+    qtts_path: Path | None = None,
+    reuse_coreml_dir: Path | None = None,
+    drafter_path: Path | None = None,
+    markov_path: Path | None = None,
+    vocoder_256_path: Path | None = None,
+    work_dir: Path | None = None,
+    compile_bin: Path | None = None,
+    overwrite_nonempty: bool = False,
+    capacity: int = DEFAULT_CAPACITY,
+    frames: int = DEFAULT_FRAMES,
+    prompt_max: int = DEFAULT_PROMPT_MAX,
+    lyrics_max: int = DEFAULT_LYRICS_MAX,
+    text_budget: int = DEFAULT_TEXT_BUDGET,
+    prefill: int = DEFAULT_PREFILL,
+) -> Path:
+    """Export or reuse 16 core ANE models + `head`, pack `cpu_stages.qtts`, validate, and publish."""
+    validate_model_fp_hex(model_fp)
+    dit_seq, _ = validate_bundle_dims(
+        capacity=capacity,
+        frames=frames,
+        prefill=prefill,
+        prompt_max=prompt_max,
+        lyrics_max=lyrics_max,
+        text_budget=text_budget,
+    )
+    _assert_disjoint_output(
+        out_dir,
+        [
+            ("qtts", qtts_path),
+            ("reuse_coreml_dir", reuse_coreml_dir),
+            ("vocoder_256", vocoder_256_path),
+            ("gguf", gguf_path),
+            ("drafter", drafter_path),
+            ("dspark_markov", markov_path),
+            ("compile_bin", compile_bin),
+        ],
+    )
+
+    if reuse_coreml_dir is not None:
+        _validate_reuse_manifest(
+            reuse_coreml_dir,
+            capacity=capacity,
+            frames=frames,
+            prompt_max=prompt_max,
+            lyrics_max=lyrics_max,
+            text_budget=text_budget,
+            dit_seq=dit_seq,
+        )
+
+    out_resolved = out_dir.resolve()
+    _assert_safe_output_dir(out_resolved, overwrite_nonempty=overwrite_nonempty)
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(
+        tempfile.mkdtemp(prefix=f".{out_resolved.name}.staging-{os.getpid()}-", dir=out_resolved.parent)
+    )
+    owned_work_dir: Path | None = None
+    try:
+        if reuse_coreml_dir is not None:
+            _stage_reused_coreml_models(reuse_coreml_dir, stage_dir)
+            if markov_path is not None and not (stage_dir / "dspark_markov.bin").exists():
+                if markov_path.is_symlink() or not markov_path.is_file():
+                    raise FileNotFoundError(f"Invalid --dspark-markov: {markov_path}")
+                shutil.copy2(markov_path, stage_dir / "dspark_markov.bin")
+        else:
+            owned_work_dir = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{out_resolved.name}.pkgs-{os.getpid()}-",
+                    dir=(work_dir.resolve() if work_dir is not None else out_resolved.parent),
+                )
+            )
+            _export_fresh_coreml_models(
+                gguf_path=gguf_path,
+                drafter_path=drafter_path,
+                markov_path=markov_path,
+                vocoder_256_path=vocoder_256_path,
+                stage_dir=stage_dir,
+                work_dir=owned_work_dir,
+                capacity=capacity,
+                frames=frames,
+                dit_seq=dit_seq,
+                compile_bin=compile_bin,
+            )
+
+        if not (stage_dir / "dspark_markov.bin").is_file() or (stage_dir / "dspark_markov.bin").is_symlink():
+            raise FileNotFoundError(
+                "Missing dspark_markov.bin in staged bundle (pass --dspark-markov or include in --reuse-coreml-dir)"
+            )
+
+        pack_cpu_stages_from_gguf(
+            gguf_path,
+            stage_dir / CPU_STAGES_FILENAME,
+            model_fp_hex=model_fp,
+            text_quant=text_quant,
+        )
+        write_coreml_manifest_and_audits(
+            stage_dir,
+            model_fp=model_fp,
+            capacity=capacity,
+            frames=frames,
+            prompt_max=prompt_max,
+            lyrics_max=lyrics_max,
+            text_budget=text_budget,
+            dit_seq=dit_seq,
+            prefill=prefill,
+            quant_label=f"p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_{text_quant}",
+        )
+
+        # Gate staged output BEFORE touching `out_dir`.
+        static_errs = validate_16slot_bundle_static(stage_dir)
+        if static_errs:
+            raise ValueError(f"Staged 16-slot bundle failed static gate: {static_errs}")
+
+        _backup_replace_dir(stage_dir, out_resolved)
+        return out_resolved
+    finally:
+        if owned_work_dir is not None and owned_work_dir.exists():
+            shutil.rmtree(owned_work_dir, ignore_errors=True)
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("gguf", type=Path, help="Source ACE Flash GGUF model")
+    p.add_argument("out_dir", type=Path, help="Destination 16-slot CoreML bundle directory")
+    p.add_argument("--model-fp", default=None, help="32-char lowercase hex model_fp from parent ace_flash.qtts")
+    p.add_argument("--qtts", type=Path, default=None, help="Parent ace_flash.qtts to verify dims, Markov blob & read model_fp")
+    p.add_argument("--text-quant", choices=list(VALID_TEXT_QUANTS), default="q4_0_g32")
+    p.add_argument(
+        "--reuse-coreml-dir",
+        type=Path,
+        default=None,
+        help="Reuse already compiled 16 core ANE .mlmodelc models + head.mlmodelc from an existing clean bundle",
+    )
+    p.add_argument("--drafter", type=Path, default=None, help="DSpark drafter_model.safetensors (fresh export)")
+    p.add_argument("--dspark-markov", type=Path, default=None, help="ACMK0001 dspark_markov.bin")
+    p.add_argument("--vocoder-256", type=Path, default=None, help="Compiled vocoder_256.mlmodelc (fresh export)")
+    p.add_argument("--work-dir", type=Path, default=None, help="Parent directory for exclusive intermediate .mlpackage scratch dir")
+    p.add_argument("--compile-bin", type=Path, default=None, help="Optional custom MLModel.compileModel binary")
+    p.add_argument(
+        "--overwrite-nonempty",
+        action="store_true",
+        help="Allow replacing an existing non-empty out_dir that lacks accel_bundle_manifest.json",
+    )
+    p.add_argument("--capacity", type=int, default=DEFAULT_CAPACITY)
+    p.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
+    p.add_argument("--prompt-max", type=int, default=DEFAULT_PROMPT_MAX)
+    p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
+    p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
+    p.add_argument("--prefill", type=int, default=DEFAULT_PREFILL)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.model_fp is None and args.qtts is None:
+        parser.error("Provide --model-fp <32-hex> or --qtts <ace_flash.qtts>")
+    fp_hex = args.model_fp
+    if args.qtts is not None:
+        qtts_fp = validate_parent_qtts(
+            args.qtts,
+            capacity=args.capacity,
+            frames=args.frames,
+            prompt_max=args.prompt_max,
+            lyrics_max=args.lyrics_max,
+            text_budget=args.text_budget,
+            require_dspark_markov=True,
+        )
+        if fp_hex is not None and fp_hex != qtts_fp:
+            parser.error(f"--model-fp ({fp_hex}) disagrees with --qtts fingerprint ({qtts_fp})")
+        fp_hex = qtts_fp
+    assert fp_hex is not None
+
+    out = assemble_16slot_bundle(
+        gguf_path=args.gguf,
+        out_dir=args.out_dir,
+        model_fp=fp_hex,
+        text_quant=args.text_quant,
+        qtts_path=args.qtts,
+        reuse_coreml_dir=args.reuse_coreml_dir,
+        drafter_path=args.drafter,
+        markov_path=args.dspark_markov,
+        vocoder_256_path=args.vocoder_256,
+        work_dir=args.work_dir,
+        compile_bin=args.compile_bin,
+        overwrite_nonempty=args.overwrite_nonempty,
+        capacity=args.capacity,
+        frames=args.frames,
+        prompt_max=args.prompt_max,
+        lyrics_max=args.lyrics_max,
+        text_budget=args.text_budget,
+        prefill=args.prefill,
+    )
+    print(f"Assembled 16-slot CoreML bundle at {out} (model_fp={fp_hex})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

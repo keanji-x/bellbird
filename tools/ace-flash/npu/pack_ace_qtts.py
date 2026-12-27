@@ -320,7 +320,7 @@ def build_ace_qtts(
     dit_time_emb: np.ndarray,
     dit_null_token: np.ndarray,
     dit_silence_latents: np.ndarray,
-    vk_blob: bytes,
+    vk_blob: bytes | None,
     tokenizer_bytes: bytes,
     dspark_markov_blob: bytes | None = None,
     embed_quant: str = "q8",
@@ -329,10 +329,12 @@ def build_ace_qtts(
     prompt_max: int = DEFAULT_PROMPT_MAX,
     lyrics_max: int = DEFAULT_LYRICS_MAX,
     text_budget: int = DEFAULT_TEXT_BUDGET,
+    omit_vk_blob: bool = False,
 ) -> tuple[bytes, int]:
     """Serialize validated ACE Flash CPU/Vulkan tensors + tokenizer into a `.qtts` container."""
-    if not vk_blob or len(vk_blob) % 256 != 0:
-        raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
+    if not omit_vk_blob and (not vk_blob or len(vk_blob) % 256 != 0):
+        got = 0 if vk_blob is None else len(vk_blob)
+        raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {got} bytes")
     if frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
         raise ValueError("frames, prompt_max, lyrics_max, and text_budget must all be > 0")
     if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity <= frames:
@@ -359,8 +361,12 @@ def build_ace_qtts(
         _typed_blob("ace.dit.time_embed", dit_time_emb, TensorModule.CODE_PREDICTOR, QuantDType.F16),
         _typed_blob("ace.dit.null_token", dit_null_token, TensorModule.CODE_PREDICTOR, QuantDType.F32),
         _typed_blob("ace.dit.silence_latents", dit_silence_latents, TensorModule.CODE_PREDICTOR, QuantDType.F32),
-        TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob),
     ]
+    if not omit_vk_blob:
+        assert vk_blob is not None
+        blobs.append(
+            TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob)
+        )
     if dspark_markov_blob is not None:
         markov_vocab, _ = validate_dspark_markov_blob(dspark_markov_blob)
         expected_vocab = int(lm_music_emb.shape[0])
@@ -409,6 +415,7 @@ def pack_ace_gguf_to_qtts(
     lyrics_max: int = DEFAULT_LYRICS_MAX,
     text_budget: int = DEFAULT_TEXT_BUDGET,
     dspark_markov_path: Path | None = None,
+    omit_vk_blob: bool = False,
 ) -> tuple[bytes, int]:
     """Extract, strictly validate shapes, stream-quantize embeddings, and write ACE `.qtts`."""
     if embed_quant != "q8":
@@ -453,13 +460,14 @@ def pack_ace_gguf_to_qtts(
         _typed_blob("ace.dit.null_token", _assert_shape(_dequant_f32(weights, "dit/model.vocal_ref_encoder.null_token"), (2048,), "ace.dit.null_token"), TensorModule.CODE_PREDICTOR, QuantDType.F32),
         _typed_blob("ace.dit.silence_latents", _assert_shape(_dequant_f32(weights, "dit/silence_latents"), (10000, 128), "ace.dit.silence_latents"), TensorModule.CODE_PREDICTOR, QuantDType.F32),
     ]
-    dec_weights = {k.removeprefix("decoder/"): _dequant_f32(weights, k) for k in weights if k.startswith("decoder/")}
-    vk_blob = pack_weights_dict(dec_weights)
-    del dec_weights
-    gc.collect()
-    if not vk_blob or len(vk_blob) % 256 != 0:
-        raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
-    blobs.append(TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob))
+    if not omit_vk_blob:
+        dec_weights = {k.removeprefix("decoder/"): _dequant_f32(weights, k) for k in weights if k.startswith("decoder/")}
+        vk_blob = pack_weights_dict(dec_weights)
+        del dec_weights
+        gc.collect()
+        if not vk_blob or len(vk_blob) % 256 != 0:
+            raise ValueError(f"ace.decoder.vk_blob must be non-empty and 256B-aligned, got {len(vk_blob)} bytes")
+        blobs.append(TensorBlob("ace.decoder.vk_blob", TensorModule.CODE2WAV, QuantDType.F16, 0, (len(vk_blob) // 2,), vk_blob))
     if dspark_markov_path is not None:
         markov_blob = dspark_markov_path.read_bytes()
         markov_vocab, _ = validate_dspark_markov_blob(markov_blob)
@@ -499,11 +507,17 @@ def main() -> None:
     p.add_argument("--lyrics-max", type=int, default=DEFAULT_LYRICS_MAX)
     p.add_argument("--text-budget", type=int, default=DEFAULT_TEXT_BUDGET)
     p.add_argument("--dspark-markov", type=Path, default=None, help="Optional ACMK0001 FP16 Markov head blob")
+    p.add_argument(
+        "--omit-vk-blob",
+        action="store_true",
+        help="Omit Android Vulkan ace.decoder.vk_blob (~345 MiB savings for Apple CoreML bundles)",
+    )
     a = p.parse_args()
     fp, nbytes = pack_ace_gguf_to_qtts(
         a.gguf, a.output, embed_quant=a.embed_quant, capacity=a.capacity,
         frames=a.frames, prompt_max=a.prompt_max, lyrics_max=a.lyrics_max,
         text_budget=a.text_budget, dspark_markov_path=a.dspark_markov,
+        omit_vk_blob=a.omit_vk_blob,
     )
     print(f"Packed {a.output} ({nbytes} bytes, {nbytes / 1e9:.3f} GB) model_fp={fp.hex()}")
 
