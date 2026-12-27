@@ -6,7 +6,7 @@ The software licenses in this repository (`LICENSE` and `app/LICENSE`) do **not*
 
 ## Reserved Marks & Assets / 保留权利的名称与资产
 
-- The names **Bellbird**, **Bellbird FM**, **Bellbird Infinity FM**, and **Bellbird Detect**
+- The names **Bellbird**, **Bellbird FM**, **Bellbird Infinity FM**, **Bellbird Music**, **Bellbird Book**, and **Bellbird Detect**
 - Official application icons, logos, and visual brand artwork included in this repository
 
 ## Permitted & Prohibited Uses / 允许与禁止范围

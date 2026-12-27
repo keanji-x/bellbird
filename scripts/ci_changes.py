@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-LANES = ("full", "rust_cpp", "python_heavy", "flutter", "android", "apple")
+LANES = ("full", "rust_cpp", "python_heavy", "flutter", "android")
 
 _FULL_EXACT = {
     ".github/workflows/ci.yml",
@@ -131,11 +131,6 @@ def classify_paths(paths: list[str]) -> dict[str, bool]:
 
         if p.startswith(("crates/voice-service/include/", "crates/voice-contract/")):
             result["android"] = True
-            result["apple"] = True
-            matched = True
-
-        if p.startswith(("apple/", "crates/voice-ios/", "crates/voice-apple-coreml/")) or p == "scripts/build-ios-xcframework.sh":
-            result["apple"] = True
             matched = True
 
         if p.startswith(("tools/", "scripts/", "build/")):
