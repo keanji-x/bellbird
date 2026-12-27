@@ -36,12 +36,19 @@ public struct RadioStageView: View {
 
     private var topHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(viewModel.isDemoMode ? "FM \(viewModel.currentStation.formattedFrequency) · 演示" : "FM \(viewModel.currentStation.formattedFrequency)")
-                .font(.system(size: 11.5, weight: .semibold))
-                .monospacedDigit()
-                .tracking(0.3)
-                .foregroundStyle(viewModel.isDemoMode ? pal.warning : pal.inkSecondary)
-                .contentTransition(.numericText())
+            if viewModel.isDemoMode || viewModel.installedPacks.isEmpty {
+                Button { viewModel.navigate(to: .modelSetup) } label: {
+                    HStack(spacing: 4) {
+                        Text(viewModel.installedPacks.isEmpty ? "演示模式 · 导入模型" : "演示模式")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(pal.warning)
+                        BraunIcon(.chevronRight, size: 10, color: pal.warning)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("导入模型或切换引擎")
+            }
 
             HStack(spacing: 12) {
                 Button { viewModel.navigate(to: .composer) } label: {
@@ -66,14 +73,6 @@ public struct RadioStageView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(viewModel.currentTrackIsFavorite ? "取消收藏" : "收藏当前曲目")
-
-                Button { viewModel.navigate(to: .modelSetup) } label: {
-                    BraunIcon(.settings, size: 20, color: pal.iconMuted)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("设置与模型管理")
             }
         }
     }
