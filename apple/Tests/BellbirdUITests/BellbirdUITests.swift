@@ -919,7 +919,7 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertTrue(vm.currentLyrics.contains("Soft light falls"))
 
         // Structured startup mount error & status notices hot-switch across languages
-        vm.reportModelError(ModelStoreError.signatureInvalid, action: .mount)
+        vm.reportModelError(ModelStoreError.signatureInvalid("bad"), action: .mount)
         XCTAssertTrue(vm.errorMessage?.contains("Signature") == true)
         vm.languagePreference = .chinese
         XCTAssertTrue(vm.errorMessage?.contains("签名校验") == true)
