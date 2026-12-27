@@ -731,10 +731,13 @@ fn parses_and_validates_align_attn_metadata() {
     assert_eq!(aa.lookahead_ms, 700);
     assert_eq!(aa.blank_prob, 0.20);
 
-    let legacy_ok = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan","align_attn":{"shard":"music4","prefix_cap":256,"lookahead_ms":650,"blank_prob":0.25}}"#;
-    let legacy_aa = AceConfig::from_manifest_json(legacy_ok).unwrap().align_attn.unwrap();
-    assert_eq!((legacy_aa.shard.as_str(), legacy_aa.prefix_cap, legacy_aa.lookahead_ms), ("music4", 256, 650));
-    assert_eq!(legacy_aa.blank_prob, 0.25);
+    let explicit_ok = accel_defaults.replace(
+        r#""prefix_cap":512"#,
+        r#""prefix_cap":256,"lookahead_ms":650,"blank_prob":0.25"#,
+    );
+    let explicit_aa = AceConfig::from_manifest_json(&explicit_ok).unwrap().align_attn.unwrap();
+    assert_eq!((explicit_aa.shard.as_str(), explicit_aa.prefix_cap, explicit_aa.lookahead_ms), ("music4", 256, 650));
+    assert_eq!(explicit_aa.blank_prob, 0.25);
 
     let subnormal_ok = accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":1e-45"#);
     let sub_aa = AceConfig::from_manifest_json(&subnormal_ok).unwrap().align_attn.unwrap();
