@@ -35,8 +35,8 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
 
     @Environment(\.braunSelectionHaptic) private var selectionHaptic
     @State private var scrolledSlot: WheelSlot<Item>?
-    @State private var lastScrollEmitted: Item?
-    @State private var reanchorTask: Task<Void, Never>?
+    @State private var scrollPhase: ScrollPhase = .idle
+    @State private var hapticCount = 0
 
     private static var cycleCount: Int { 5 }
     private static var centerCycle: Int { 2 }
@@ -82,6 +82,11 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
         WheelSlot(cycle: anchorCycle, item: item)
     }
 
+    private func emitUserSelectionHaptic() {
+        hapticCount &+= 1
+        selectionHaptic?()
+    }
+
     private var totalHeight: CGFloat {
         rowHeight * CGFloat(visibleRows)
     }
@@ -105,9 +110,11 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
                         let isSelected = scrolledSlot.map { $0 == slot } ?? (slot.cycle == anchorCycle && slot.item == selection)
                         Button {
                             guard !isSelected else { return }
+                            emitUserSelectionHaptic()
                             withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
                                 scrolledSlot = slot
                             }
+                            selection = slot.item
                         } label: {
                             row(slot.item, isSelected)
                                 .opacity(isSelected ? 1.0 : 0.62)
@@ -125,6 +132,20 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
             .contentMargins(.vertical, isWrapping ? 0 : verticalInset, for: .scrollContent)
             .scrollTargetBehavior(.viewAligned)
             .scrollPosition(id: $scrolledSlot, anchor: .center)
+            .onScrollPhaseChange { _, newPhase in
+                scrollPhase = newPhase
+                if newPhase == .idle,
+                   isWrapping,
+                   let slot = scrolledSlot,
+                   slot.cycle != Self.centerCycle,
+                   slot.item == selection {
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        scrolledSlot = WheelSlot(cycle: Self.centerCycle, item: slot.item)
+                    }
+                }
+            }
             .mask {
                 LinearGradient(
                     stops: [
@@ -139,50 +160,24 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
             }
         }
         .frame(height: totalHeight)
-        .sensoryFeedback(.selection, trigger: selection)
+        .sensoryFeedback(.selection, trigger: hapticCount)
         .onAppear {
             scrolledSlot = anchorSlot(for: selection)
         }
-        .onDisappear {
-            reanchorTask?.cancel()
-            reanchorTask = nil
-        }
         .onChange(of: scrolledSlot) { _, newValue in
-            guard let slot = newValue else { return }
-            if slot.item != selection {
-                lastScrollEmitted = slot.item
-                selection = slot.item
-            }
-            reanchorTask?.cancel()
-            reanchorTask = nil
-            if isWrapping && slot.cycle != Self.centerCycle {
-                reanchorTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(320))
-                    guard !Task.isCancelled else { return }
-                    guard let current = scrolledSlot, current.cycle != Self.centerCycle else { return }
-                    var transaction = Transaction()
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        scrolledSlot = WheelSlot(cycle: Self.centerCycle, item: current.item)
-                    }
-                }
-            }
+            guard let slot = newValue, slot.item != selection else { return }
+            emitUserSelectionHaptic()
+            selection = slot.item
         }
         .onChange(of: selection) { _, newValue in
-            selectionHaptic?()
-            let fromScroll = (newValue == lastScrollEmitted)
-            lastScrollEmitted = nil
-            if fromScroll { return }
-            guard scrolledSlot?.item != newValue else { return }
-            reanchorTask?.cancel()
-            reanchorTask = nil
+            guard scrollPhase == .idle, scrolledSlot?.item != newValue else { return }
             withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
                 scrolledSlot = anchorSlot(for: newValue)
             }
         }
         .onChange(of: items) { _, _ in
             if let current = scrolledSlot, !slots.contains(current) {
-                var transaction = Transaction()
+                var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     scrolledSlot = anchorSlot(for: selection)
@@ -199,6 +194,7 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
                 ? BraunTumblerMath.wrappedIndex(current: current, delta: delta, count: items.count)
                 : BraunTumblerMath.steppedIndex(current: current, delta: delta, count: items.count)
             guard next != current, items.indices.contains(next) else { return }
+            emitUserSelectionHaptic()
             selection = items[next]
         }
     }

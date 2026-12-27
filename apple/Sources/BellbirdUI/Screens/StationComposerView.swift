@@ -60,6 +60,11 @@ public struct StationComposerView: View {
         palettePreviewTask = nil
     }
 
+    private func flushPreviewPalette() {
+        cancelPalettePreview()
+        viewModel.previewPaletteIndex = selectedStation.paletteIndex
+    }
+
     private func schedulePalettePreview(_ index: Int) {
         palettePreviewTask?.cancel()
         palettePreviewTask = Task { @MainActor in
@@ -140,7 +145,7 @@ public struct StationComposerView: View {
                 .buttonStyle(BraunPrimaryButtonStyle())
 
                 Button(s.writeLyrics) {
-                    cancelPalettePreview()
+                    flushPreviewPalette()
                     stageDraft()
                     viewModel.navigate(to: .lyrics(nil))
                 }
@@ -289,7 +294,7 @@ public struct StationComposerView: View {
                             HStack(spacing: 2) {
                                 if !selectedStation.isBuiltIn {
                                     Button {
-                                        cancelPalettePreview()
+                                        flushPreviewPalette()
                                         stageDraft()
                                         viewModel.navigate(to: .stationEditor(selectedStation))
                                     } label: {
@@ -302,7 +307,7 @@ public struct StationComposerView: View {
                                     .accessibilityLabel(s.editStationTitle)
                                 }
                                 Button {
-                                    cancelPalettePreview()
+                                    flushPreviewPalette()
                                     stageDraft()
                                     viewModel.navigate(to: .stationEditor(nil))
                                 } label: {
