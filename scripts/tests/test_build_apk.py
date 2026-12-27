@@ -90,6 +90,8 @@ def test_published_models_catalog_has_aligned_build_profiles():
                 prof_id, exp_tag, exp_graph = f"ming-npu-{target}", f"qnn:{target}", f"target/ming-htp/{target}"
             elif model_id == "ming_dense" and target == "litert_npu":
                 prof_id, exp_tag, exp_graph = "ming-litert-npu", "litert:npu", None
+            elif model_id == "music_gen" and re.fullmatch(r"v\d+", target):
+                prof_id, exp_tag, exp_graph = f"ace-npu-{target}", f"qnn:{target}", f"target/ace-htp/{target}"
             else:
                 raise AssertionError(f"Unmapped published target: {model_id}/{target}")
             assert prof_id in by_id and "error" not in by_id[prof_id]
@@ -98,7 +100,8 @@ def test_published_models_catalog_has_aligned_build_profiles():
                 accel = raw_by_id[prof_id]["accel"]
                 assert accel["hexagon_arch"] == target
                 assert accel["graph_dirs"] == [exp_graph]
-                assert accel["runtime_libs_dir"] == f"target/qnn-runtime/{target}"
+                if raw_by_id[prof_id].get("profile", {}).get("default_mode") != "bbpack":
+                    assert accel["runtime_libs_dir"] == f"target/qnn-runtime/{target}"
 
 
 def test_inspect_qtts_header_reads_fp_and_encoder_flag(tmp_path: Path):
@@ -1057,6 +1060,8 @@ def test_all_five_real_profiles_resolve_from_templates_and_soc_registry():
     assert "_ace_qnn" not in ids
     assert set(ids) == {
         "ace-npu-v79",
+        "ace-npu-v81",
+        "ace-npu-v85",
         "ming-litert-npu",
         "ming-npu-v73",
         "ming-npu-v75",
