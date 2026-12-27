@@ -36,7 +36,7 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
     @Environment(\.braunSelectionHaptic) private var selectionHaptic
     @State private var scrolledSlot: WheelSlot<Item>?
     @State private var scrollPhase: ScrollPhase = .idle
-    @State private var programmaticTarget: Item?
+    @State private var isProgrammaticScroll = false
     @State private var hapticCount = 0
 
     private static var cycleCount: Int { 5 }
@@ -123,7 +123,7 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
                         let isSelected = scrolledSlot.map { $0 == slot } ?? (slot.cycle == anchorCycle && slot.item == selection)
                         Button {
                             guard !isSelected else { return }
-                            programmaticTarget = slot.item
+                            isProgrammaticScroll = true
                             selection = slot.item
                             emitUserSelectionHaptic()
                             withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
@@ -149,9 +149,9 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
             .onScrollPhaseChange { _, newPhase in
                 scrollPhase = newPhase
                 if newPhase == .interacting {
-                    programmaticTarget = nil
+                    isProgrammaticScroll = false
                 } else if newPhase == .idle {
-                    programmaticTarget = nil
+                    isProgrammaticScroll = false
                     if scrolledSlot?.item != selection {
                         snapSilently(to: anchorSlot(for: selection))
                     } else if isWrapping,
@@ -181,20 +181,14 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
             scrolledSlot = anchorSlot(for: selection)
         }
         .onChange(of: scrolledSlot) { _, newValue in
-            guard let slot = newValue else { return }
-            if let target = programmaticTarget {
-                if slot.item == target {
-                    programmaticTarget = nil
-                }
-                return
-            }
-            guard slot.item != selection else { return }
+            guard !isProgrammaticScroll, scrollPhase != .animating else { return }
+            guard let slot = newValue, slot.item != selection else { return }
             emitUserSelectionHaptic()
             selection = slot.item
         }
         .onChange(of: selection) { _, newValue in
             guard !isUserScrolling, scrolledSlot?.item != newValue else { return }
-            programmaticTarget = newValue
+            isProgrammaticScroll = true
             withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
                 scrolledSlot = anchorSlot(for: newValue)
             }
