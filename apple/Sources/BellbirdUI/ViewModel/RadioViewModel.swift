@@ -128,7 +128,7 @@ public final class RadioViewModel {
     public var previewPaletteIndex: Int?
     public var composerDraft: ComposerDraft?
     public var composerStationEdits: [String: StationEditDraft] = [:]
-    public var lyricEditorDraft: LyricEditorDraft?
+    public var lyricEditorDrafts: [String: LyricEditorDraft] = [:]
     public var stationEditorDraft: StationEditorDraft?
     public var pendingUnfavorite: PendingUnfavorite?
     public var palette: MorandiPalette { MorandiPalette.byIndex(previewPaletteIndex ?? currentStation.paletteIndex) }
@@ -330,13 +330,8 @@ public final class RadioViewModel {
         if !hasComposer && !hasOnboarding {
             previewPaletteIndex = nil
         }
-        if let lyricDraft = lyricEditorDraft {
-            let stillOpen = routeStack.contains { route in
-                if case .lyrics = route { return route.id == lyricDraft.routeKey }
-                return false
-            }
-            if !stillOpen { lyricEditorDraft = nil }
-        }
+        let activeIds = Set(routeStack.map(\.id))
+        lyricEditorDrafts = lyricEditorDrafts.filter { activeIds.contains($0.key) }
         if let stationDraft = stationEditorDraft {
             let stillOpen = routeStack.contains { route in
                 if case .stationEditor = route { return route.id == stationDraft.routeKey }
@@ -404,6 +399,14 @@ public final class RadioViewModel {
         }
     }
 
+    public func resolvedComposerDraft(for station: FmStation, renderMode: MusicRenderMode? = nil) -> ComposerDraft {
+        let edit = composerStationEdits[station.id]
+        let isCurrent = station.id == currentStation.id
+        let bpm = edit?.bpm ?? (isCurrent ? (customBpmOverride ?? station.bpm) : station.bpm)
+        let caption = edit?.caption ?? (isCurrent ? (customCaptionOverride ?? station.caption) : station.caption)
+        return ComposerDraft(station: station, bpm: bpm, caption: caption, renderMode: renderMode ?? composerDraft?.renderMode ?? self.renderMode)
+    }
+
     public func applyComposerTune(station: FmStation, bpm: Int?, caption: String?, renderMode: MusicRenderMode, playNow: Bool, popToRoot: Bool = true) {
         stationSwitchTask?.cancel()
         audioHost?.clearStagedNext()
@@ -429,7 +432,8 @@ public final class RadioViewModel {
         let hasCjk = body.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         let draft = LyricDraft(id: targetId, title: cleanTitle.isEmpty ? "未命名词稿" : cleanTitle, text: body, languageTag: hasCjk ? "zh-CN" : "en-US", isBuiltIn: false, inRadioPool: existing?.inRadioPool ?? true, updatedAtMs: Self.nowMs())
         guard saveLyricDraft(draft) else { return false }
-        if routeStack.contains(.composer), let pending = composerDraft {
+        let fromComposer = routeStack.count >= 2 && routeStack[routeStack.count - 2] == .composer
+        if fromComposer, let pending = composerDraft {
             applyComposerTune(station: pending.station, bpm: pending.bpm, caption: pending.caption, renderMode: pending.renderMode, playNow: false, popToRoot: false)
         } else {
             stationSwitchTask?.cancel()

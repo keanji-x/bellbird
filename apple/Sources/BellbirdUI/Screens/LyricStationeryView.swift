@@ -14,7 +14,7 @@ public struct LyricStationeryView: View {
         self.viewModel = viewModel
         self.editingDraft = editingDraft
         let routeKey = ChassisRoute.lyrics(editingDraft).id
-        if let saved = viewModel.lyricEditorDraft, saved.routeKey == routeKey {
+        if let saved = viewModel.lyricEditorDrafts[routeKey] {
             _title = State(initialValue: saved.title)
             _blocks = State(initialValue: saved.blocks)
         } else {
@@ -27,7 +27,7 @@ public struct LyricStationeryView: View {
     private var routeKey: String { ChassisRoute.lyrics(editingDraft).id }
 
     private func syncDraft() {
-        viewModel.lyricEditorDraft = LyricEditorDraft(routeKey: routeKey, title: title, blocks: blocks)
+        viewModel.lyricEditorDrafts[routeKey] = LyricEditorDraft(routeKey: routeKey, title: title, blocks: blocks)
     }
 
     private var compiledText: String { compileBlocksToLyrics(blocks) }

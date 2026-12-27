@@ -20,7 +20,7 @@ private final class DrawerDragController {
     var offset: CGFloat = 0
 
     func update(translationY dy: CGFloat) {
-        offset = dy >= 0 ? dy : dy * 0.18
+        offset = dy >= 0 ? dy : max(-16, dy * 0.18)
     }
 
     func reset(reduceMotion: Bool) {
@@ -152,7 +152,7 @@ private struct ChassisGlassDrawer<Content: View>: View {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .updating($handleDragOffset) { value, state, _ in
                 let dy = value.translation.height
-                state = dy >= 0 ? dy : dy * 0.18
+                state = dy >= 0 ? dy : max(-16, dy * 0.18)
             }
             .onEnded { value in
                 if value.translation.height > 85 || value.predictedEndTranslation.height > 140 {
@@ -198,7 +198,7 @@ private struct ChassisGlassDrawer<Content: View>: View {
         }
         .clipShape(drawerShape)
         .modifier(BraunGlassSurface(shape: drawerShape, interactive: false))
-        .offset(y: handleDragOffset + headerDrag.offset)
+        .offset(y: max(-16, handleDragOffset + headerDrag.offset))
         .animation(handleDragOffset == 0 ? returnAnim : nil, value: handleDragOffset)
         .onDisappear { headerDrag.offset = 0 }
     }

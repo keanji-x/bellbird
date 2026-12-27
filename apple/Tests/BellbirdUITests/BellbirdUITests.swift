@@ -530,27 +530,43 @@ final class BellbirdUITests: XCTestCase {
         vm.popRoute()
         XCTAssertNil(vm.previewPaletteIndex)
 
-        // 3. saveAndSingLyric from library does not commit a stale composerDraft when .composer is not in routeStack
+        // 3. Mixed stack with .composer buried under library does NOT commit composerDraft,
+        //    whereas direct [.composer, .lyrics(nil)] DOES commit it.
         let baseStation = vm.currentStation
+        vm.navigate(to: .composer)
         vm.composerDraft = ComposerDraft(station: vm.stations[3], bpm: 132, caption: "stale draft", renderMode: .studio)
+        vm.navigate(to: .library(.playlist))
         vm.navigate(to: .library(.lyrics))
         vm.navigate(to: .lyrics(nil))
-        XCTAssertTrue(vm.saveAndSingLyric(id: nil, title: "库内新词", rawLyrics: "[verse]\n夜色安静下来"))
+        XCTAssertTrue(vm.saveAndSingLyric(id: nil, title: "混合栈新词", rawLyrics: "[verse]\n夜色安静下来"))
         XCTAssertEqual(vm.currentStation.id, baseStation.id)
         XCTAssertNil(vm.customBpmOverride)
         XCTAssertNil(vm.customCaptionOverride)
         XCTAssertNil(vm.composerDraft)
 
-        // 4. Lifted lyric and station editor drafts survive while route stays active and clear on pop
-        let lyricKey = ChassisRoute.lyrics(nil).id
+        vm.navigate(to: .composer)
+        vm.composerDraft = ComposerDraft(station: vm.stations[3], bpm: 132, caption: "direct draft", renderMode: .studio)
         vm.navigate(to: .lyrics(nil))
-        vm.lyricEditorDraft = LyricEditorDraft(routeKey: lyricKey, title: "未存草稿", blocks: [LyricBlock(kind: .verse, text: "保留这一句")])
-        vm.navigate(to: .modelSetup)
-        XCTAssertEqual(vm.lyricEditorDraft?.title, "未存草稿")
+        XCTAssertTrue(vm.saveAndSingLyric(id: nil, title: "直达新词", rawLyrics: "[verse]\n微风轻轻吹"))
+        XCTAssertEqual(vm.currentStation.id, vm.stations[3].id)
+        XCTAssertEqual(vm.customBpmOverride, 132)
+        XCTAssertEqual(vm.customCaptionOverride, "direct draft")
+
+        // 4. Keyed lyric drafts survive nested dual-draft editing and pop independently
+        let draftA = LyricDraft(id: "draft_a", title: "词稿A", text: "[verse]\n旧句A", updatedAtMs: 1)
+        let draftB = LyricDraft(id: "draft_b", title: "词稿B", text: "[verse]\n旧句B", updatedAtMs: 2)
+        let keyA = ChassisRoute.lyrics(draftA).id
+        let keyB = ChassisRoute.lyrics(draftB).id
+        vm.navigate(to: .lyrics(draftA))
+        vm.lyricEditorDrafts[keyA] = LyricEditorDraft(routeKey: keyA, title: "未存A", blocks: [LyricBlock(kind: .verse, text: "保留A")])
+        vm.navigate(to: .lyrics(draftB))
+        vm.lyricEditorDrafts[keyB] = LyricEditorDraft(routeKey: keyB, title: "未存B", blocks: [LyricBlock(kind: .verse, text: "保留B")])
         vm.popRoute()
-        XCTAssertEqual(vm.lyricEditorDraft?.blocks.first?.text, "保留这一句")
+        XCTAssertNil(vm.lyricEditorDrafts[keyB])
+        XCTAssertEqual(vm.lyricEditorDrafts[keyA]?.title, "未存A")
+        XCTAssertEqual(vm.lyricEditorDrafts[keyA]?.blocks.first?.text, "保留A")
         vm.popRoute()
-        XCTAssertNil(vm.lyricEditorDraft)
+        XCTAssertTrue(vm.lyricEditorDrafts.isEmpty)
 
         let editorKey = ChassisRoute.stationEditor(nil).id
         vm.navigate(to: .stationEditor(nil))
@@ -562,7 +578,7 @@ final class BellbirdUITests: XCTestCase {
         vm.popRoute()
         XCTAssertNil(vm.stationEditorDraft)
 
-        // 5. Custom 50 BPM and 180 BPM stations save & tune without clamping
+        // 5. Custom 50 BPM and 180 BPM stations save, tune without clamping, and restore via resolvedComposerDraft
         let slowStation = FmStation(id: "custom_slow50", name: "慢板", frequencyMhz: 102.2, caption: "slow felt", bpm: 50, keyscale: "C minor")
         let fastStation = FmStation(id: "custom_fast180", name: "疾走", frequencyMhz: 102.6, caption: "fast break", bpm: 180, keyscale: "D minor")
         XCTAssertTrue(vm.saveCustomStation(slowStation))
@@ -571,5 +587,11 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertEqual(vm.customBpmOverride, 50)
         vm.applyComposerTune(station: fastStation, bpm: 180, caption: "fast break", renderMode: .balanced, playNow: false)
         XCTAssertEqual(vm.customBpmOverride, 180)
+        vm.navigate(to: .composer)
+        XCTAssertEqual(vm.resolvedComposerDraft(for: fastStation).bpm, 180)
+        vm.composerStationEdits[fastStation.id] = StationEditDraft(bpm: 180, caption: "fast break")
+        vm.composerDraft = ComposerDraft(station: slowStation, bpm: 50, caption: "slow felt", renderMode: .balanced)
+        XCTAssertEqual(vm.resolvedComposerDraft(for: fastStation).bpm, 180)
+        vm.popRoute()
     }
 }

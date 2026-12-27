@@ -54,6 +54,7 @@ public struct StationComposerView: View {
 
     private func previewStation(_ st: FmStation) {
         guard st.id != selectedStation.id else { return }
+        syncStationEdit()
         selectedStation = st
         if let savedEdit = viewModel.composerStationEdits[st.id] {
             bpm = clampBpm(savedEdit.bpm)
@@ -180,10 +181,11 @@ public struct StationComposerView: View {
             } else {
                 viewModel.composerStationEdits.removeValue(forKey: selectedStation.id)
                 let fallback = viewModel.currentStation
+                let restored = viewModel.resolvedComposerDraft(for: fallback, renderMode: renderMode)
                 selectedStation = fallback
-                bpm = clampBpm(fallback.bpm)
-                caption = fallback.caption
-                isPromptExpanded = !fallback.isBuiltIn
+                bpm = clampBpm(restored.bpm)
+                caption = restored.caption
+                isPromptExpanded = !fallback.isBuiltIn || restored.caption != fallback.caption
                 viewModel.previewPaletteIndex = fallback.paletteIndex
                 stageDraft()
             }
@@ -526,7 +528,7 @@ public struct StationEditorView: View {
                             if viewModel.deleteCustomStation(id: editingStation.id) {
                                 viewModel.composerStationEdits.removeValue(forKey: editingStation.id)
                                 let fallback = viewModel.currentStation
-                                viewModel.composerDraft = ComposerDraft(station: fallback, bpm: fallback.bpm, caption: fallback.caption, renderMode: viewModel.composerDraft?.renderMode ?? viewModel.renderMode)
+                                viewModel.composerDraft = viewModel.resolvedComposerDraft(for: fallback)
                                 viewModel.previewPaletteIndex = fallback.paletteIndex
                                 viewModel.popRoute()
                             }
