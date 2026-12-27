@@ -22,7 +22,8 @@ public struct LibraryView: View {
     }
 
     private var playlistHub: some View {
-        VStack(spacing: 0) {
+        let stationTracks = viewModel.recentTracks.filter { $0.stationId == viewModel.currentStation.id }
+        return VStack(spacing: 0) {
             ChassisHeaderBar("电台库") { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -30,12 +31,12 @@ public struct LibraryView: View {
                         glassTile(.heart, "我的收藏", viewModel.favorites.count) { viewModel.navigate(to: .library(.favorites)) }
                         glassTile(.music, "词稿", viewModel.lyricDrafts.count) { viewModel.navigate(to: .library(.lyrics)) }
                     }
-                    BraunSectionHeader("本台播放列表", trailingTitle: "\(viewModel.recentTracks.count) 首")
-                    if viewModel.recentTracks.isEmpty {
+                    BraunSectionHeader("本台播放列表", trailingTitle: "\(stationTracks.count) 首")
+                    if stationTracks.isEmpty {
                         emptyHint("暂无已缓存曲目，播放后将自动归档至此。")
                     } else {
                         VStack(spacing: 0) {
-                            ForEach(viewModel.recentTracks) { trk in
+                            ForEach(stationTracks) { trk in
                                 let isPlaying = trk.id == viewModel.currentTrackSessionKey
                                 Button {
                                     viewModel.playCachedTrack(trk)

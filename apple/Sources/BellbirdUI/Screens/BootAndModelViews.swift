@@ -10,9 +10,11 @@ struct StationChipButton: View {
     @Environment(\.braunPalette) private var pal
 
     var body: some View {
+        let targetPal = MorandiPalette.byIndex(station.paletteIndex)
+        let dotColor = (targetPal.isLight && !pal.isLight) ? targetPal.surfaceTop : targetPal.accent
         Button(action: onTap) {
             HStack(spacing: 7) {
-                Circle().fill(MorandiPalette.byIndex(station.paletteIndex).accent).frame(width: 7, height: 7)
+                Circle().fill(dotColor).frame(width: 7, height: 7)
                 Text(station.localizedDisplayName)
                     .font(.system(size: height >= 42 ? 13.5 : 13, weight: isActive ? .semibold : .medium))
                     .foregroundStyle(pal.ink)
@@ -183,11 +185,14 @@ public struct StationOnboardingView: View {
             Text("\(st.bpm) BPM · \(st.keyscale)")
                 .font(.system(size: 12.5, weight: .medium)).monospacedDigit().foregroundStyle(pal.iconMuted).padding(.top, 6)
             Spacer(minLength: 28)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                ForEach(viewModel.stations) { item in
-                    StationChipButton(station: item, isActive: item.id == st.id, height: 44) { viewModel.selectStation(item) }
+            ScrollView(showsIndicators: false) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                    ForEach(viewModel.stations) { item in
+                        StationChipButton(station: item, isActive: item.id == st.id, height: 44) { viewModel.selectStation(item) }
+                    }
                 }
             }
+            .frame(maxHeight: 280)
             Spacer(minLength: 28)
             Button("加载频段") { viewModel.popToRoot() }.buttonStyle(BraunPrimaryButtonStyle())
         }

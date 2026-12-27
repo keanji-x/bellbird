@@ -79,18 +79,31 @@ public struct RadioRootView: View {
                 .ignoresSafeArea()
                 .animation(.easeInOut(duration: 0.45), value: pal.paletteIndex)
 
-            Group {
+            ZStack {
+                RadioStageView(viewModel: viewModel)
+                    .padding(.top, topSafeInset)
+                    .allowsHitTesting(viewModel.routeStack.isEmpty && !viewModel.isBootstrappingModel)
+                    .accessibilityHidden(!viewModel.routeStack.isEmpty || viewModel.isBootstrappingModel)
+                ForEach(Array(viewModel.routeStack.enumerated()), id: \.element.id) { idx, route in
+                    let isTop = idx == viewModel.routeStack.count - 1 && !viewModel.isBootstrappingModel
+                    ZStack {
+                        pal.backgroundGradient.ignoresSafeArea()
+                        routeView(for: route).padding(.top, topSafeInset)
+                    }
+                    .allowsHitTesting(isTop)
+                    .accessibilityHidden(!isTop)
+                    .transition(activeTransition)
+                }
                 if viewModel.isBootstrappingModel {
-                    TerminalBootView(viewModel: viewModel)
-                        .transition(.opacity)
-                } else {
-                    routeView(for: viewModel.currentRoute)
-                        .transition(activeTransition)
+                    ZStack {
+                        pal.backgroundGradient.ignoresSafeArea()
+                        TerminalBootView(viewModel: viewModel).padding(.top, topSafeInset)
+                    }
+                    .transition(.opacity)
                 }
             }
-            .padding(.top, topSafeInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(.spring(duration: 0.34, bounce: 0.06), value: viewModel.currentRoute)
+            .animation(.spring(duration: 0.34, bounce: 0.06), value: viewModel.routeStack)
             .animation(.easeInOut(duration: 0.24), value: viewModel.isBootstrappingModel)
 
             if let message = viewModel.errorMessage ?? viewModel.statusMessage {

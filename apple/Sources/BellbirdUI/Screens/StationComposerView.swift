@@ -80,13 +80,27 @@ public struct StationComposerView: View {
                 .padding(.horizontal, 20).padding(.bottom, 18)
             }
             HStack(spacing: 10) {
-                Button("写一首歌") { viewModel.navigate(to: .lyrics(nil)) }.buttonStyle(BraunPrimaryButtonStyle())
+                Button("写一首歌") {
+                    viewModel.applyComposerTune(station: selectedStation, bpm: bpm, caption: caption, renderMode: renderMode, playNow: false, popToRoot: false)
+                    viewModel.navigate(to: .lyrics(nil))
+                }.buttonStyle(BraunPrimaryButtonStyle())
                 Button("应用并播放") {
                     viewModel.applyComposerTune(station: selectedStation, bpm: bpm, caption: caption, renderMode: renderMode, playNow: true)
                 }
                 .buttonStyle(BraunGlassButtonStyle())
             }
             .padding(.horizontal, 20).padding(.vertical, 14)
+        }
+        .onChange(of: viewModel.currentStation) { _, updated in
+            if selectedStation != updated { (selectedStation, bpm, caption) = (updated, viewModel.customBpmOverride ?? updated.bpm, viewModel.customCaptionOverride ?? updated.caption) }
+        }
+        .onChange(of: viewModel.stations) { _, list in
+            if let fresh = list.first(where: { $0.id == selectedStation.id }) {
+                if fresh != selectedStation { (selectedStation, bpm, caption) = (fresh, fresh.bpm, fresh.caption) }
+            } else {
+                let fallback = viewModel.currentStation
+                (selectedStation, bpm, caption) = (fallback, fallback.bpm, fallback.caption)
+            }
         }
     }
 
@@ -164,15 +178,15 @@ public struct StationEditorView: View {
             VStack(spacing: 10) {
                 Button("保存电台") {
                     let saved = FmStation(id: editingStation?.id ?? "custom_\(Int(Date().timeIntervalSince1970))", name: name.trimmingCharacters(in: .whitespaces), frequencyMhz: freq, caption: caption.trimmingCharacters(in: .whitespaces), bpm: bpm, keyscale: editingStation?.keyscale ?? "C minor", paletteIndex: paletteIndex)
-                    viewModel.saveCustomStation(saved)
-                    viewModel.selectStation(saved)
-                    viewModel.popRoute()
+                    if viewModel.saveCustomStation(saved) {
+                        viewModel.selectStation(saved)
+                        viewModel.popRoute()
+                    }
                 }
                 .buttonStyle(BraunPrimaryButtonStyle()).disabled(!canSave)
                 if let editingStation, !editingStation.isBuiltIn {
                     Button("删除此电台") {
-                        viewModel.deleteCustomStation(id: editingStation.id)
-                        viewModel.popRoute()
+                        if viewModel.deleteCustomStation(id: editingStation.id) { viewModel.popRoute() }
                     }
                     .buttonStyle(BraunGlassButtonStyle())
                 }

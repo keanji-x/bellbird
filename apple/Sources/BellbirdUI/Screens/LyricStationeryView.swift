@@ -94,7 +94,7 @@ public struct LyricStationeryView: View {
                 .padding(.vertical, 2)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Button { cycleKind(at: index) } label: {
+                    Button { cycleKind(id: block.id) } label: {
                         Text(String(format: "%02d · %@", index + 1, block.kind.displayName))
                             .font(.system(size: 12, weight: .semibold))
                             .monospacedDigit()
@@ -105,7 +105,9 @@ public struct LyricStationeryView: View {
                     .accessibilityLabel("切换段落类型")
                     Spacer()
                     if blocks.count > 1 {
-                        Button { blocks.remove(at: index) } label: {
+                        Button {
+                            if let idx = blocks.firstIndex(where: { $0.id == block.id }) { blocks.remove(at: idx) }
+                        } label: {
                             BraunIcon(.trash, size: 14, color: pal.iconMuted)
                                 .frame(width: 28, height: 24)
                                 .contentShape(Rectangle())
@@ -120,7 +122,7 @@ public struct LyricStationeryView: View {
                         .foregroundStyle(pal.iconMuted.opacity(0.8))
                         .padding(.vertical, 6)
                 } else {
-                    TextField("在此书写歌词…", text: $blocks[index].text, axis: .vertical)
+                    TextField("在此书写歌词…", text: blockTextBinding(id: block.id), axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: 15))
                         .lineSpacing(6)
@@ -135,9 +137,17 @@ public struct LyricStationeryView: View {
         .overlay(alignment: .bottom) { BraunHairlineDivider(color: pal.hairline) }
     }
 
-    private func cycleKind(at index: Int) {
+    private func blockTextBinding(id: UUID) -> Binding<String> {
+        Binding(
+            get: { blocks.first(where: { $0.id == id })?.text ?? "" },
+            set: { value in if let idx = blocks.firstIndex(where: { $0.id == id }) { blocks[idx].text = value } }
+        )
+    }
+
+    private func cycleKind(id: UUID) {
         let all = LyricSectionKind.allCases
-        guard let cur = all.firstIndex(of: blocks[index].kind) else { return }
-        blocks[index].kind = all[(cur + 1) % all.count]
+        guard let idx = blocks.firstIndex(where: { $0.id == id }),
+              let cur = all.firstIndex(of: blocks[idx].kind) else { return }
+        blocks[idx].kind = all[(cur + 1) % all.count]
     }
 }

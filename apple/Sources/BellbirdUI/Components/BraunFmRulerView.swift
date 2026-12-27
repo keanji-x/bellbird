@@ -78,6 +78,31 @@ public struct BraunFmRulerView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("调频刻度尺")
         .accessibilityValue(String(format: "%.1f MHz", frequencyMhz))
+        .accessibilityAdjustableAction { direction in
+            let step: Int
+            switch direction {
+            case .increment: step = 1
+            case .decrement: step = -1
+            @unknown default: return
+            }
+            if let occupied = occupiedFrequencies, let onPickFrequency {
+                let taken: (Double) -> Bool = { f in occupied.contains { abs($0 - f) < 0.15 } }
+                for d in 1...100 {
+                    let raw = frequencyMhz + Double(step * d) * 0.2
+                    guard raw >= BraunFmRulerMath.minFrequencyMhz - 0.01 && raw <= BraunFmRulerMath.maxFrequencyMhz + 0.01 else { break }
+                    let cand = BraunFmRulerMath.snapFrequency(raw)
+                    if abs(cand - frequencyMhz) >= 0.05 && !taken(cand) {
+                        onPickFrequency(cand)
+                        break
+                    }
+                }
+            } else if let onSelectStation, !stations.isEmpty {
+                let sorted = stations.sorted { $0.frequencyMhz < $1.frequencyMhz }
+                let curIdx = sorted.firstIndex { $0.id == activeStationId } ?? 0
+                let nextIdx = min(sorted.count - 1, max(0, curIdx + step))
+                if sorted[nextIdx].id != activeStationId { onSelectStation(sorted[nextIdx]) }
+            }
+        }
     }
 
     private func drawRuler(in ctx: inout GraphicsContext, size: CGSize) {

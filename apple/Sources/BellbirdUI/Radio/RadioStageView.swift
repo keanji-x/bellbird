@@ -164,6 +164,7 @@ public struct RadioStageView: View {
                 } : nil
             )
             BraunSignalTriad(states: triad.0, label: triad.1, emphasizeLabel: viewModel.playbackState == .error, colorOverride: triad.2)
+                .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 

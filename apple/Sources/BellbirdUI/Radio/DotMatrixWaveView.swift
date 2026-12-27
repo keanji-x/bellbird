@@ -10,9 +10,6 @@ public struct DotMatrixWaveView: View {
     public let onSeekMs: (Int) -> Void
 
     @Environment(\.braunPalette) private var pal
-    @State private var scrubRatio: Double?
-    private static let cols = 48
-    private static let rows = 9
 
     public init(
         seedKey: String,
@@ -26,16 +23,44 @@ public struct DotMatrixWaveView: View {
         (self.canSeek, self.seekSessionKey, self.onSeekMs) = (canSeek, seekSessionKey, onSeekMs)
     }
 
+    public var body: some View {
+        DotMatrixTrackSurface(
+            seedKey: seedKey, elapsedMs: elapsedMs, durationMs: durationMs,
+            canSeek: canSeek, onSeekMs: onSeekMs
+        )
+        .id(seekSessionKey)
+        .frame(height: 116)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("器乐声波点阵")
+        .accessibilityValue(Self.formatTime(elapsedMs))
+    }
+
+    public static func formatTime(_ ms: Int) -> String {
+        let secs = max(0, ms / 1_000)
+        return String(format: "%02d:%02d", secs / 60, secs % 60)
+    }
+}
+
+private struct DotMatrixTrackSurface: View {
+    let seedKey: String
+    let elapsedMs, durationMs: Int
+    let canSeek: Bool
+    let onSeekMs: (Int) -> Void
+
+    @Environment(\.braunPalette) private var pal
+    @State private var scrubRatio: Double?
+    private static let cols = 48
+    private static let rows = 9
+
     private var activeRatio: Double {
         if let scrubRatio { return scrubRatio }
         return durationMs > 0 ? min(1, max(0, Double(elapsedMs) / Double(durationMs))) : 0
     }
 
-    public var body: some View {
+    var body: some View {
         GeometryReader { proxy in
             let width = max(1, proxy.size.width)
             Canvas { ctx, size in drawMatrix(in: &ctx, size: size) }
-                .id(seekSessionKey)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -54,10 +79,6 @@ public struct DotMatrixWaveView: View {
                         }
                 )
         }
-        .frame(height: 116)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("器乐声波点阵")
-        .accessibilityValue(Self.formatTime(elapsedMs))
     }
 
     private func drawMatrix(in ctx: inout GraphicsContext, size: CGSize) {
@@ -88,10 +109,5 @@ public struct DotMatrixWaveView: View {
             ctx.stroke(line, with: .color(pal.accent.opacity(0.24)), style: StrokeStyle(lineWidth: 3.6, lineCap: .round))
             ctx.stroke(line, with: .color(pal.accent), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
         }
-    }
-
-    public static func formatTime(_ ms: Int) -> String {
-        let secs = max(0, ms / 1_000)
-        return String(format: "%02d:%02d", secs / 60, secs % 60)
     }
 }
