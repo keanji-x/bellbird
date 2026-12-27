@@ -316,6 +316,7 @@ public struct RadioRootView: View {
             if case .library = viewModel.routeStack.last { return true }
             return false
         }()
+        let libraryDrawerCap = min(maxDrawerContentHeight, max(240, size.height * 0.62))
 
         return ZStack(alignment: .bottom) {
             RadioStageView(viewModel: viewModel, isStageVisible: isStageTop, isDrawerPresented: showDrawer)
@@ -351,7 +352,7 @@ public struct RadioRootView: View {
                         .environment(\.braunPanelStyle, .drawer)
                         .environment(\.braunPanelIsRoot, viewModel.routeStack.count == 1)
                         .environment(\.braunClosePanel, { viewModel.popToRoot() })
-                        .environment(\.braunMaxDrawerHeight, maxDrawerContentHeight)
+                        .environment(\.braunMaxDrawerHeight, isLibraryTop ? libraryDrawerCap : maxDrawerContentHeight)
                     }
                 }
                 .ignoresSafeArea(edges: .bottom)

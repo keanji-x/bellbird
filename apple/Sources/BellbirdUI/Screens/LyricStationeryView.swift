@@ -108,11 +108,20 @@ public struct LyricStationeryView: View {
                 .padding(.horizontal, 20)
             }
             .braunSoftScrollEdge(.horizontal)
+            .compositingGroup()
             .mask {
                 HStack(spacing: 0) {
                     Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: 24)
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black.opacity(0.35), location: 0.55),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 22)
                 }
             }
             .padding(.vertical, 8)

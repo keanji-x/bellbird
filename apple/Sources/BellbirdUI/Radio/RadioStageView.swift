@@ -35,18 +35,18 @@ public struct RadioStageView: View {
                     .padding(.horizontal, 24)
                 Spacer(minLength: isTight ? 6 : 20)
                 heroStage(isGenerating: isGenerating, choreographyHeight: heroHeight, scriptMaxHeight: scriptMaxHeight, isTight: isTight)
-                    .opacity(isDrawerPresented ? 0.14 : 1.0)
+                    .opacity(isDrawerPresented ? 0 : 1.0)
                     .blur(radius: isDrawerPresented && !reduceMotion ? 4 : 0)
                 Spacer(minLength: isTight ? 4 : 16)
                 if !isGenerating {
                     playbackTelemetry(isTight: isTight)
                         .padding(.horizontal, 24)
                         .padding(.bottom, isTight ? 8 : 18)
-                        .opacity(isDrawerPresented ? 0.08 : 1.0)
+                        .opacity(isDrawerPresented ? 0 : 1.0)
                 }
                 bottomTransportDeck(isTight: isTight)
                     .padding(.horizontal, 24)
-                    .opacity(isDrawerPresented ? 0.05 : 1.0)
+                    .opacity(isDrawerPresented ? 0 : 1.0)
             }
             .padding(.top, isTight ? 4 : 10)
             .padding(.bottom, isTight ? 8 : 18)

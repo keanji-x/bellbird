@@ -498,13 +498,18 @@ public struct StationEditorView: View {
                     .groupBoxStyle(.braun(padding: 10))
 
                     GroupBox(s.soundDescription) {
-                        TextField(s.soundEditorPlaceholder, text: $caption, axis: .vertical)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 14))
-                            .lineSpacing(5)
-                            .foregroundStyle(pal.ink)
-                            .tint(pal.accent)
-                            .lineLimit(3...6)
+                        TextField(
+                            s.soundEditorPlaceholder,
+                            text: $caption,
+                            prompt: Text(s.soundEditorPlaceholder).foregroundStyle(pal.iconMuted.opacity(0.85)),
+                            axis: .vertical
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .lineSpacing(5)
+                        .foregroundStyle(pal.ink)
+                        .tint(pal.accent)
+                        .lineLimit(3...6)
                     }
                     .groupBoxStyle(.braun(padding: 12))
 
@@ -529,33 +534,34 @@ public struct StationEditorView: View {
                     .groupBoxStyle(.braun(padding: 10))
 
                     GroupBox {
-                        HStack(spacing: 12) {
+                        HStack(spacing: 0) {
                             ForEach(MorandiPalette.allPalettes, id: \.paletteIndex) { item in
                                 let selected = item.paletteIndex == paletteIndex
                                 Button { paletteIndex = item.paletteIndex } label: {
                                     Circle()
                                         .fill(item.surfaceMid)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 26, height: 26)
                                         .overlay {
                                             if selected {
-                                                BraunIcon(.check, size: 11, color: item.ink, strokeWidth: 2.2)
+                                                BraunIcon(.check, size: 11.5, color: item.ink, strokeWidth: 2.2)
                                             } else {
                                                 Circle().strokeBorder(pal.ink.opacity(0.14), lineWidth: 0.5)
                                             }
                                         }
-                                        .padding(3)
+                                        .padding(2)
                                         .overlay {
                                             if selected {
                                                 Circle().strokeBorder(pal.accent, lineWidth: 1.5)
                                             }
                                         }
+                                        .frame(width: 30, height: 30)
+                                        .frame(maxWidth: .infinity)
                                         .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(item.displayName(in: lang))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                             }
-                            Spacer(minLength: 0)
                         }
                     } label: {
                         LabeledContent(s.chassisColor) {

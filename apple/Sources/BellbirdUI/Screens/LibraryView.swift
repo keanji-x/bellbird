@@ -13,7 +13,6 @@ public struct LibraryView: View {
     @Environment(\.braunPanelStyle) private var panelStyle
     @Environment(\.braunMaxDrawerHeight) private var maxDrawerHeight
     @State private var pendingDeleteDraft: LyricDraft?
-    @State private var measuredContentHeight: CGFloat?
 
     public init(viewModel: RadioViewModel, section: LibrarySection, onRevealFile: ((URL) -> Void)? = nil) {
         self.viewModel = viewModel
@@ -36,28 +35,23 @@ public struct LibraryView: View {
         return (targetPal.isLight && !pal.isLight) ? targetPal.surfaceTop : targetPal.accent
     }
 
+    @ViewBuilder
     private func adaptiveScroll<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        let maxScroll: CGFloat? = (panelStyle == .drawer)
-            ? maxDrawerHeight.map { max(96, $0 - 44) }
-            : nil
-        let resolvedHeight: CGFloat? = {
-            guard let maxScroll, let measured = measuredContentHeight else { return nil }
-            return min(maxScroll, max(64, measured))
-        }()
-
-        return ScrollView(showsIndicators: false) {
-            content()
-                .padding(.horizontal, 20)
-                .padding(.bottom, 20)
+        let body = content()
+            .padding(.horizontal, 20)
+            .padding(.bottom, 20)
+        if panelStyle == .drawer, let maxDrawerHeight {
+            let cap = max(96, maxDrawerHeight - 44)
+            ViewThatFits(in: .vertical) {
+                body.fixedSize(horizontal: false, vertical: true)
+                ScrollView(showsIndicators: false) { body }
+                    .braunSoftScrollEdge(.vertical)
+                    .frame(height: cap)
+            }
+        } else {
+            ScrollView(showsIndicators: false) { body }
+                .braunSoftScrollEdge(.vertical)
         }
-        .braunSoftScrollEdge(.vertical)
-        .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentSize.height }) { _, newHeight in
-            guard panelStyle == .drawer, newHeight > 0 else { return }
-            if let current = measuredContentHeight, abs(current - newHeight) < 0.5 { return }
-            measuredContentHeight = newHeight
-        }
-        .frame(height: resolvedHeight)
-        .frame(maxHeight: maxScroll)
     }
 
     private var playlistHub: some View {
@@ -76,7 +70,7 @@ public struct LibraryView: View {
                     if stationTracks.isEmpty {
                         emptyHint(s.recentEmpty)
                     } else {
-                        LazyVStack(spacing: 0) {
+                        VStack(spacing: 0) {
                             ForEach(Array(stationTracks.enumerated()), id: \.element.id) { index, trk in
                                 let isPlaying = trk.id == viewModel.currentTrackSessionKey
                                 let isLast = index == stationTracks.count - 1
@@ -123,7 +117,7 @@ public struct LibraryView: View {
         VStack(spacing: 0) {
             ChassisHeaderBar(s.favorites) { viewModel.popRoute() }
             adaptiveScroll {
-                LazyVStack(spacing: 0) {
+                VStack(spacing: 0) {
                     if viewModel.favorites.isEmpty {
                         emptyHint(s.favoritesEmpty)
                     }
@@ -206,7 +200,7 @@ public struct LibraryView: View {
                 .accessibilityLabel(s.writeSongTitle)
             }
             adaptiveScroll {
-                LazyVStack(spacing: 0) {
+                VStack(spacing: 0) {
                     if viewModel.lyricDrafts.isEmpty {
                         emptyHint(s.lyricsEmpty)
                     }

@@ -6,6 +6,49 @@ private func friendlyModelName(for pack: InstalledModelPack, strings s: Bellbird
     return s.localMusicEngine
 }
 
+private func modelRowSubtitle(for pack: InstalledModelPack, index: Int, showQualifier: Bool, strings s: BellbirdStrings) -> String {
+    let status = pack.warmedUp ? s.modelReady : s.modelPending
+    guard showQualifier else { return status }
+    let leaf = pack.directoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawDetail: String
+    if !leaf.isEmpty {
+        rawDetail = leaf.count > 16 ? String(leaf.prefix(15)) + "…" : leaf
+    } else if !pack.packVersion.isEmpty {
+        rawDetail = "v\(pack.packVersion)"
+    } else {
+        rawDetail = "#\(index + 1)"
+    }
+    return "\(status) · \(rawDetail)"
+}
+
+private struct ModelTonalButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ModelTonalButtonBody(label: configuration.label, isPressed: configuration.isPressed)
+    }
+}
+
+private struct ModelTonalButtonBody<Content: View>: View {
+    let label: Content
+    let isPressed: Bool
+    @Environment(\.braunPalette) private var pal
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        label
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(enabled ? pal.ink : pal.iconMuted.opacity(0.55))
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .padding(.horizontal, 16)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(pal.ink.opacity(pal.isLight ? 0.08 : 0.11))
+            )
+            .scaleEffect(isPressed && enabled ? 0.985 : 1.0)
+            .animation(.spring(duration: 0.2, bounce: 0.12), value: isPressed)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
 /// RT 20 sculptural calibration stage shown during initial model load.
 public struct TerminalBootView: View {
     public let viewModel: RadioViewModel
@@ -149,19 +192,23 @@ public struct ModelDeckView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.vertical, 6)
                         } else {
+                            let multiPack = viewModel.installedPacks.count > 1
                             VStack(spacing: 0) {
                                 ForEach(Array(viewModel.installedPacks.enumerated()), id: \.element.id) { index, pack in
                                     let isActive = viewModel.activePack?.id == pack.id
                                     let isLast = index == viewModel.installedPacks.count - 1
+                                    let title = friendlyModelName(for: pack, strings: s)
+                                    let subtitle = modelRowSubtitle(for: pack, index: index, showQualifier: multiPack, strings: s)
                                     BraunEtchedRow(
-                                        title: friendlyModelName(for: pack, strings: s),
-                                        subtitle: pack.warmedUp ? s.modelReady : s.modelPending,
+                                        title: title,
+                                        subtitle: subtitle,
                                         leadingDotColor: isActive ? pal.accent : (pack.warmedUp ? pal.success : pal.iconMuted.opacity(0.45)),
                                         trailingText: isActive ? s.activeLabel : s.activateLabel,
                                         isActiveState: isActive,
                                         showBottomBorder: !isLast,
                                         onTap: { if !isActive && !viewModel.isModelBusy { viewModel.activateModelPack(id: pack.id) } }
                                     )
+                                    .accessibilityLabel("\(title), \(subtitle)")
                                 }
                             }
                             .padding(.horizontal, 10)
@@ -172,7 +219,7 @@ public struct ModelDeckView: View {
                     if let onPickBbpack {
                         if hasPacks {
                             Button(s.importModelPack, action: onPickBbpack)
-                                .buttonStyle(BraunGlassButtonStyle())
+                                .buttonStyle(ModelTonalButtonStyle())
                                 .disabled(viewModel.isModelBusy)
                         } else {
                             Button(s.importModelPack, action: onPickBbpack)
@@ -314,44 +361,48 @@ public struct StationOnboardingView: View {
     public var body: some View {
         let sortedStations = viewModel.stations.sorted { $0.frequencyMhz < $1.frequencyMhz }
         let mood = previewStation.moodSummary(in: lang)
-        VStack(spacing: 0) {
-            Spacer(minLength: 36)
-            Text(previewStation.displayName(in: lang))
-                .font(.system(size: 34, weight: .semibold))
-                .tracking(-0.5)
-                .foregroundStyle(pal.ink)
-                .lineLimit(1)
-            if let mood {
-                Text(mood)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(pal.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-                    .padding(.top, 8)
-                    .padding(.horizontal, 12)
+        GeometryReader { geo in
+            let isShort = geo.size.height < 460
+            VStack(spacing: 0) {
+                Spacer(minLength: isShort ? 8 : 36)
+                Text(previewStation.displayName(in: lang))
+                    .font(.system(size: isShort ? 28 : 34, weight: .semibold))
+                    .tracking(-0.5)
+                    .foregroundStyle(pal.ink)
+                    .lineLimit(1)
+                if let mood {
+                    Text(mood)
+                        .font(.system(size: isShort ? 12.5 : 13.5))
+                        .foregroundStyle(pal.inkSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(isShort ? 1 : 2)
+                        .padding(.top, isShort ? 4 : 8)
+                        .padding(.horizontal, 12)
+                }
+                Spacer(minLength: isShort ? 8 : 28)
+                BraunTumblerWheel(
+                    items: sortedStations,
+                    selection: stationBinding,
+                    rowHeight: isShort ? 36 : 44,
+                    visibleRows: isShort ? 3 : 5,
+                    wrapAround: true,
+                    semanticLabel: s.stationFrequency,
+                    valueLabel: { $0.displayName(in: lang) }
+                ) { st, isSelected in
+                    onboardingWheelRow(st, isSelected: isSelected)
+                }
+                Spacer(minLength: isShort ? 8 : 36)
+                Button(s.selectStationCta) {
+                    viewModel.previewPaletteIndex = nil
+                    viewModel.selectStation(previewStation)
+                    viewModel.popToRoot()
+                }
+                .buttonStyle(BraunPrimaryButtonStyle())
             }
-            Spacer(minLength: 28)
-            BraunTumblerWheel(
-                items: sortedStations,
-                selection: stationBinding,
-                rowHeight: 44,
-                visibleRows: 5,
-                wrapAround: true,
-                semanticLabel: s.stationFrequency,
-                valueLabel: { $0.displayName(in: lang) }
-            ) { st, isSelected in
-                onboardingWheelRow(st, isSelected: isSelected)
-            }
-            Spacer(minLength: 36)
-            Button(s.selectStationCta) {
-                viewModel.previewPaletteIndex = nil
-                viewModel.selectStation(previewStation)
-                viewModel.popToRoot()
-            }
-            .buttonStyle(BraunPrimaryButtonStyle())
+            .padding(.horizontal, 24)
+            .padding(.bottom, isShort ? 14 : 26)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(.horizontal, 24)
-        .padding(.bottom, 26)
         .onAppear {
             viewModel.previewPaletteIndex = previewStation.paletteIndex
         }
