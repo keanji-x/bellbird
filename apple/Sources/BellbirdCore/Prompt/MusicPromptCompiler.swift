@@ -128,11 +128,13 @@ public enum MusicPromptCompiler {
         let cleanLyricId = (isVocal ? lyricId?.trimmingCharacters(in: .whitespacesAndNewlines) : nil).flatMap { $0.isEmpty ? nil : $0 }
         let plan = MusicTrackPlan(
             planId: "\(station.id):r\(station.stationRevision):\(cleanLyricId ?? "inst"):s\(seed)",
-            stationId: station.id, stationRevision: station.stationRevision,
+            stationId: station.id,
             compiledCaption: compileCaption(baseCaption: station.caption, isVocal: isVocal),
-            compiledLyrics: compiledLyrics, durationSecs: durationSecs, maxDurationSecs: maxDurationSecs,
-            bpm: bpm, keyscale: station.keyscale.isEmpty ? "C minor" : station.keyscale,
+            compiledLyrics: compiledLyrics,
+            keyscale: station.keyscale.isEmpty ? "C minor" : station.keyscale,
             timesignature: station.timesignature.isEmpty ? "4" : station.timesignature,
+            stationRevision: station.stationRevision, bpm: bpm,
+            durationSecs: durationSecs, maxDurationSecs: maxDurationSecs,
             seed: seed, renderMode: renderMode, lyricId: cleanLyricId, isVocal: isVocal
         )
         _ = try plan.toRequestJson()
