@@ -3,14 +3,20 @@ import SwiftUI
 
 /// Zero-bracket structured lyric stationery editor compiling back to wire tags on save.
 public struct LyricStationeryView: View {
+    private enum FocusField: Hashable {
+        case title
+        case block(UUID)
+    }
+
     public let viewModel: RadioViewModel
     public let editingDraft: LyricDraft?
     @Environment(\.braunPalette) private var pal
     @Environment(\.braunStrings) private var s
     @Environment(\.braunLanguage) private var lang
-    @FocusState private var titleFocused: Bool
+    @FocusState private var focusField: FocusField?
     @State private var title: String
     @State private var blocks: [LyricBlock]
+    @State private var pendingRevealBlockId: UUID?
 
     public init(viewModel: RadioViewModel, editingDraft: LyricDraft? = nil) {
         self.viewModel = viewModel
@@ -73,58 +79,77 @@ public struct LyricStationeryView: View {
                     .disabled(compiledText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 18) {
-                    TextField(s.songTitlePlaceholder, text: $title)
-                        .braunEtchedField(isFocused: titleFocused, font: .system(size: 22, weight: .medium))
-                        .focused($titleFocused)
-                    ForEach($blocks) { $block in
-                        let idx = blocks.firstIndex(where: { $0.id == block.id }) ?? 0
-                        blockRow(index: idx, block: $block)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 4)
-                .padding(.bottom, 20)
-            }
-            .braunSoftScrollEdge(.vertical)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(LyricSectionKind.allCases, id: \.self) { kind in
-                        Button {
-                            blocks.append(LyricBlock(kind: kind))
-                        } label: {
-                            Text("+ \(kind.localizedName(in: lang))")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(pal.inkSecondary)
-                                .padding(.horizontal, 12)
-                                .frame(height: 32)
-                                .braunGlassCapsule(interactive: true)
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        TextField(s.songTitlePlaceholder, text: $title)
+                            .braunEtchedField(isFocused: focusField == .title, font: .system(size: 22, weight: .medium))
+                            .focused($focusField, equals: .title)
+                        ForEach($blocks) { $block in
+                            let idx = blocks.firstIndex(where: { $0.id == block.id }) ?? 0
+                            blockRow(index: idx, block: $block)
+                                .id(block.id)
+                                .onAppear {
+                                    let mountedId = block.id
+                                    guard pendingRevealBlockId == mountedId else { return }
+                                    pendingRevealBlockId = nil
+                                    if block.kind != .instrumental {
+                                        focusField = .block(mountedId)
+                                    }
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        proxy.scrollTo(mountedId, anchor: .bottom)
+                                    }
+                                }
                         }
-                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 4)
+                    .padding(.bottom, 20)
+                }
+                .braunSoftScrollEdge(.vertical)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(LyricSectionKind.allCases, id: \.self) { kind in
+                            Button {
+                                let newBlock = LyricBlock(kind: kind)
+                                blocks.append(newBlock)
+                                pendingRevealBlockId = newBlock.id
+                                if kind == .instrumental {
+                                    focusField = nil
+                                }
+                            } label: {
+                                Text("+ \(kind.localizedName(in: lang))")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(pal.inkSecondary)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 32)
+                                    .braunGlassCapsule(interactive: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+                .braunSoftScrollEdge(.horizontal)
+                .compositingGroup()
+                .mask {
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0),
+                                .init(color: .black.opacity(0.35), location: 0.55),
+                                .init(color: .clear, location: 1),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 22)
                     }
                 }
-                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
             }
-            .braunSoftScrollEdge(.horizontal)
-            .compositingGroup()
-            .mask {
-                HStack(spacing: 0) {
-                    Color.black
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black.opacity(0.35), location: 0.55),
-                            .init(color: .clear, location: 1),
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .frame(width: 22)
-                }
-            }
-            .padding(.vertical, 8)
 
             if viewModel.isDemoMode {
                 Text(s.demoVocalNote)
@@ -151,10 +176,10 @@ public struct LyricStationeryView: View {
     private func blockRow(index: Int, block: Binding<LyricBlock>) -> some View {
         let currentKind = block.wrappedValue.kind
         let blockId = block.wrappedValue.id
-        let isEmphasis = currentKind == .chorus || currentKind == .preChorus
+        let isFocused = currentKind != .instrumental && focusField == .block(blockId)
         return HStack(alignment: .top, spacing: 12) {
             RoundedRectangle(cornerRadius: 1.5)
-                .fill(isEmphasis ? pal.accent : pal.ink.opacity(0.28))
+                .fill(isFocused ? pal.accent : pal.ink.opacity(0.28))
                 .frame(width: 2)
                 .padding(.vertical, 2)
             VStack(alignment: .leading, spacing: 6) {
@@ -163,6 +188,9 @@ public struct LyricStationeryView: View {
                         ForEach(LyricSectionKind.allCases, id: \.self) { kind in
                             Button {
                                 block.wrappedValue.kind = kind
+                                if kind == .instrumental && focusField == .block(blockId) {
+                                    focusField = nil
+                                }
                             } label: {
                                 if kind == currentKind {
                                     Label(kind.localizedName(in: lang), systemImage: "checkmark")
@@ -177,8 +205,8 @@ public struct LyricStationeryView: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .monospacedDigit()
                                 .tracking(0.3)
-                                .foregroundStyle(isEmphasis ? pal.accent : pal.iconMuted)
-                            BraunIcon(.chevronDown, size: 10, color: isEmphasis ? pal.accent : pal.iconMuted)
+                                .foregroundStyle(isFocused ? pal.accent : pal.iconMuted)
+                            BraunIcon(.chevronDown, size: 10, color: isFocused ? pal.accent : pal.iconMuted)
                         }
                     }
                     .braunPlainMenu()
@@ -189,6 +217,9 @@ public struct LyricStationeryView: View {
 
                     if blocks.count > 1 {
                         SectionDeleteButton(label: s.deleteSectionLabel) {
+                            if focusField == .block(blockId) {
+                                focusField = nil
+                            }
                             if let idx = blocks.firstIndex(where: { $0.id == blockId }) {
                                 blocks.remove(at: idx)
                             }
@@ -209,10 +240,13 @@ public struct LyricStationeryView: View {
                         .tint(pal.accent)
                         .lineLimit(2...10)
                         .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .focused($focusField, equals: .block(blockId))
                 }
             }
         }
         .padding(.vertical, 4)
+        .animation(.easeInOut(duration: 0.18), value: isFocused)
     }
 }
 
