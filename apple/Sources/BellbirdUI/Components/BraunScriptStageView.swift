@@ -107,6 +107,64 @@ public struct BraunScriptStageView: View {
         (self.prevStanzaBreaks, self.nextStanzaBreaks, self.activeScrollToken) = (prevStanzaBreaks, nextStanzaBreaks, activeScrollToken)
     }
 
+    /// Balances space-separated lyric lines onto two even rows to eliminate orphan trailing words.
+    public nonisolated static func balancedLines(for text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\n") else { return trimmed }
+        let words = trimmed.split(whereSeparator: { $0.isWhitespace })
+        guard words.count >= 3 else { return trimmed }
+        var bestSplit = 1
+        var bestDiff = Int.max
+        for split in 1..<words.count {
+            let left = words[..<split].reduce(0) { $0 + $1.count } + max(0, split - 1)
+            let right = words[split...].reduce(0) { $0 + $1.count } + max(0, words.count - split - 1)
+            let diff = abs(left - right)
+            if diff < bestDiff || (diff == bestDiff && left >= right) {
+                bestDiff = diff
+                bestSplit = split
+            }
+        }
+        return words[..<bestSplit].joined(separator: " ") + "\n" + words[bestSplit...].joined(separator: " ")
+    }
+
+    @ViewBuilder
+    private func heroLineView(_ line: String, isPrimary: Bool) -> some View {
+        let baseSize: CGFloat = isPrimary ? 26 : 22
+        let weight: Font.Weight = isPrimary ? .bold : .semibold
+        let tracking: CGFloat = isPrimary ? -0.3 : -0.15
+        let color = isPrimary ? pal.ink : pal.ink.opacity(0.88)
+        if isPrimary && line.contains(where: { $0.isWhitespace }) {
+            ViewThatFits(in: .horizontal) {
+                Text(line)
+                    .font(.system(size: 26, weight: weight))
+                    .tracking(tracking)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(line)
+                    .font(.system(size: 24, weight: weight))
+                    .tracking(tracking)
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(Self.balancedLines(for: line))
+                    .font(.system(size: 24, weight: weight))
+                    .tracking(tracking)
+                    .lineSpacing(7)
+                    .foregroundStyle(color)
+                    .multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(line)
+                .font(.system(size: baseSize, weight: weight))
+                .tracking(tracking)
+                .lineSpacing(isPrimary ? 8 : 7)
+                .foregroundStyle(color)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     public var body: some View {
         let cleanTitle = stripOuterGuillemets(title ?? "")
         ScrollViewReader { proxy in
@@ -117,10 +175,7 @@ public struct BraunScriptStageView: View {
                     if !prevLines.isEmpty { Spacer().frame(height: 12) }
                     ForEach(Array(heroLines.enumerated()), id: \.offset) { i, line in
                         if i > 0 { Spacer().frame(height: 6) }
-                        Text(line).font(.system(size: i == 0 ? 26 : 22, weight: i == 0 ? .bold : .semibold))
-                            .tracking(i == 0 ? -0.3 : -0.15).lineSpacing(i == 0 ? 8 : 7)
-                            .foregroundStyle(i == 0 ? pal.ink : pal.ink.opacity(0.88))
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        heroLineView(line, isPrimary: i == 0)
                             .id(i == 0 ? "activeHero" : "hero-\(i)")
                     }
                     if !nextLines.isEmpty { Spacer().frame(height: 14) }
@@ -129,6 +184,7 @@ public struct BraunScriptStageView: View {
                 .padding(.horizontal, 24)
                 .padding(.vertical, 16)
             }
+            .braunSoftScrollEdge(.vertical)
             .simultaneousGesture(DragGesture(minimumDistance: 6).onChanged { _ in
                 userHoldingScroll = true
                 resumeTask?.cancel()

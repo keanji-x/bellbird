@@ -7,13 +7,16 @@ import SwiftUI
 public struct RadioStageView: View {
     public let viewModel: RadioViewModel
     public let isStageVisible: Bool
+    public let isDrawerPresented: Bool
     @Environment(\.braunPalette) private var pal
     @Environment(\.braunStrings) private var s
     @Environment(\.braunLanguage) private var lang
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    public init(viewModel: RadioViewModel, isStageVisible: Bool = true) {
+    public init(viewModel: RadioViewModel, isStageVisible: Bool = true, isDrawerPresented: Bool = false) {
         self.viewModel = viewModel
         self.isStageVisible = isStageVisible
+        self.isDrawerPresented = isDrawerPresented
     }
 
     public var body: some View {
@@ -32,18 +35,23 @@ public struct RadioStageView: View {
                     .padding(.horizontal, 24)
                 Spacer(minLength: isTight ? 6 : 20)
                 heroStage(isGenerating: isGenerating, choreographyHeight: heroHeight, scriptMaxHeight: scriptMaxHeight, isTight: isTight)
+                    .opacity(isDrawerPresented ? 0 : 1.0)
+                    .blur(radius: isDrawerPresented && !reduceMotion ? 4 : 0)
                 Spacer(minLength: isTight ? 4 : 16)
                 if !isGenerating {
                     playbackTelemetry(isTight: isTight)
                         .padding(.horizontal, 24)
                         .padding(.bottom, isTight ? 8 : 18)
+                        .opacity(isDrawerPresented ? 0 : 1.0)
                 }
                 bottomTransportDeck(isTight: isTight)
                     .padding(.horizontal, 24)
+                    .opacity(isDrawerPresented ? 0 : 1.0)
             }
             .padding(.top, isTight ? 4 : 10)
             .padding(.bottom, isTight ? 8 : 18)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.easeOut(duration: 0.24), value: isDrawerPresented)
         }
     }
 
@@ -81,8 +89,7 @@ public struct RadioStageView: View {
 
                 Button { viewModel.requestToggleFavoriteCurrent() } label: {
                     BraunIcon(viewModel.currentTrackIsFavorite ? .heartFilled : .heart, size: 20, color: viewModel.currentTrackIsFavorite ? pal.accent : pal.iconMuted)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                        .braunBareIconHover(size: 36)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(viewModel.currentTrackIsFavorite ? s.unfavorite : s.favorite)
@@ -106,13 +113,9 @@ public struct RadioStageView: View {
                     Button(s.modelsAndEngine) { viewModel.navigate(to: .modelSetup) }
                 } label: {
                     BraunIcon(.more, size: 19, color: pal.iconMuted)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                        .braunBareIconHover(size: 36)
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
+                .braunPlainMenu()
                 .fixedSize()
                 .accessibilityLabel(s.more)
             }
@@ -269,33 +272,31 @@ public struct MiniRadioBarView: View {
         let progress = viewModel.durationMs > 0
             ? min(1, max(0, Double(viewModel.elapsedMs) / Double(viewModel.durationMs)))
             : 0
-        let triad: ([TriadLedState], String, Color?) = {
+        let stationName = viewModel.currentStation.displayName(in: lang)
+        let hasVocal = !RadioViewModel.visibleVocalLines(from: viewModel.currentLyrics).isEmpty
+        let trackTitle = viewModel.currentDisplayTitle
+        let primaryTitle = (hasVocal && !trackTitle.isEmpty) ? trackTitle : stationName
+        let secondaryStation = (hasVocal && !trackTitle.isEmpty && trackTitle != stationName) ? stationName : nil
+
+        let transientAlert: ([TriadLedState], String, Color?)? = {
             if isBooting {
                 return (triadStatesForProgress(viewModel.bootProgress), s.bootStepValue(viewModel.bootStepIndex), nil)
             }
-            switch viewModel.playbackState {
-            case .generating:
+            if isGenerating {
                 let pct = viewModel.hasKnownGenerationProgress ? " · \(Int((viewModel.generationProgressFraction * 100).rounded()))%" : ""
                 return (triadStatesForProgress(viewModel.generationProgressFraction, allReady: viewModel.progress.stage == .done), "\(viewModel.generationStageLabel)\(pct)", nil)
-            case .playing:
-                return ([.done, .done, .done], s.playing, nil)
-            case .paused:
-                return ([.done, .done, .idle], s.paused, nil)
-            case .error:
-                return ([.active, .idle, .idle], s.signalLost, pal.danger)
-            case .idle:
-                return ([.idle, .idle, .idle], s.stepReady, nil)
             }
+            if viewModel.playbackState == .error {
+                return ([.active, .idle, .idle], s.signalLost, pal.danger)
+            }
+            return nil
         }()
 
         let statusDotColor: Color = {
-            if isBooting || isGenerating { return pal.accent }
-            switch viewModel.playbackState {
-            case .playing, .generating: return pal.accent
-            case .paused: return pal.iconMuted
-            case .error: return pal.danger
-            case .idle: return pal.ink.opacity(0.24)
-            }
+            if isBooting || isGenerating || viewModel.playbackState == .playing { return pal.accent }
+            if viewModel.playbackState == .error { return pal.danger }
+            if viewModel.playbackState == .paused { return pal.iconMuted }
+            return pal.ink.opacity(0.24)
         }()
 
         let playSymbol: BraunSymbol = viewModel.playbackState == .playing ? .pause : ((isGenerating || isBooting) ? .stop : .play)
@@ -306,60 +307,55 @@ public struct MiniRadioBarView: View {
                 Circle()
                     .fill(statusDotColor)
                     .frame(width: 6, height: 6)
-                Text(viewModel.currentStation.displayName(in: lang))
+                Text(primaryTitle)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(pal.ink)
                     .lineLimit(1)
-                if !isGenerating && !isBooting {
-                    Text(triad.1)
+                if let secondaryStation {
+                    Text(secondaryStation)
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(triad.2 ?? pal.iconMuted)
+                        .foregroundStyle(pal.iconMuted)
+                        .lineLimit(1)
+                } else if viewModel.playbackState == .error {
+                    Text(s.signalLost)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(pal.danger)
                         .lineLimit(1)
                 }
                 Spacer(minLength: 6)
                 Button { viewModel.requestToggleFavoriteCurrent() } label: {
                     BraunIcon(viewModel.currentTrackIsFavorite ? .heartFilled : .heart, size: 17, color: viewModel.currentTrackIsFavorite ? pal.accent : pal.iconMuted)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
+                        .braunBareIconHover(size: 30)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(viewModel.currentTrackIsFavorite ? s.unfavorite : s.favorite)
             }
 
-            if isBooting || isGenerating {
-                BraunSignalTriad(states: triad.0, label: triad.1, emphasizeLabel: false, colorOverride: triad.2)
+            if isBooting || isGenerating, let alert = transientAlert {
+                BraunSignalTriad(states: alert.0, label: alert.1, emphasizeLabel: false, colorOverride: alert.2)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 20)
+                    .frame(height: 18)
             } else {
                 HStack(spacing: 8) {
                     Text(DotMatrixWaveView.formatTime(viewModel.elapsedMs))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
-                        .foregroundStyle(pal.iconMuted)
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(pal.ink.opacity(pal.isLight ? 0.14 : 0.16))
-                            Capsule()
-                                .fill(pal.accent)
-                                .frame(width: max(0, geo.size.width * progress))
-                        }
-                    }
-                    .frame(height: 3)
+                        .foregroundStyle(pal.inkSecondary)
+                    MiniTickProgressBar(progress: progress)
+                        .frame(height: 14)
                     Text(DotMatrixWaveView.formatTime(viewModel.durationMs))
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(pal.iconMuted)
                 }
-                .frame(height: 20)
-                .opacity(viewModel.durationMs > 0 ? 1 : 0.45)
+                .frame(height: 18)
+                .opacity(viewModel.durationMs > 0 ? 1 : 0.42)
             }
 
             HStack(spacing: 28) {
                 Button { viewModel.previousTrack() } label: {
-                    BraunIcon(.skipPrevious, size: 19, color: pal.ink.opacity(0.84))
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
+                    BraunIcon(.skipPrevious, size: 15, color: pal.ink.opacity(0.76))
+                        .braunBareIconHover(size: 30)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(s.prevTrack)
@@ -367,17 +363,15 @@ public struct MiniRadioBarView: View {
                 Button {
                     if isBooting { viewModel.cancelBootstrap() } else { viewModel.togglePlayPause() }
                 } label: {
-                    BraunIcon(playSymbol, size: 24, color: pal.ink)
-                        .frame(width: 38, height: 38)
-                        .contentShape(Rectangle())
+                    BraunIcon(playSymbol, size: 22, color: pal.ink)
+                        .braunBareIconHover(size: 36)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(playLabel)
 
                 Button { viewModel.nextTrack() } label: {
-                    BraunIcon(.skipNext, size: 19, color: pal.ink.opacity(0.84))
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
+                    BraunIcon(.skipNext, size: 15, color: pal.ink.opacity(0.76))
+                        .braunBareIconHover(size: 30)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(s.nextTrack)
@@ -386,5 +380,36 @@ public struct MiniRadioBarView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+}
+
+private struct MiniTickProgressBar: View {
+    let progress: Double
+    @Environment(\.braunPalette) private var pal
+
+    var body: some View {
+        let clamped = BraunCrystalProgressBar.clampedProgress(progress)
+        Canvas { ctx, size in
+            let inset: CGFloat = 2
+            let span = size.width - inset * 2
+            guard span > 0, size.height > 0 else { return }
+            let ticks = 24
+            let midY = size.height * 0.5
+            let needleX = inset + span * CGFloat(clamped)
+            for i in 0...ticks {
+                let t = Double(i) / Double(ticks)
+                let x = inset + span * CGFloat(t)
+                let major = i % 6 == 0
+                let hh: CGFloat = major ? 5.0 : 2.6
+                var p = Path()
+                p.addLines([CGPoint(x: x, y: midY - hh), CGPoint(x: x, y: midY + hh)])
+                let passed = t <= clamped + 0.0001
+                let col = passed ? pal.accent.opacity(major ? 0.95 : 0.65) : pal.ink.opacity(major ? 0.30 : 0.16)
+                ctx.stroke(p, with: .color(col), style: StrokeStyle(lineWidth: major ? 1.1 : 0.8, lineCap: .round))
+            }
+            var needle = Path()
+            needle.addLines([CGPoint(x: needleX, y: 1), CGPoint(x: needleX, y: size.height - 1)])
+            ctx.stroke(needle, with: .color(pal.accent), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+        }
     }
 }

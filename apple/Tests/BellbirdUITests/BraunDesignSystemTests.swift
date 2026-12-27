@@ -1,3 +1,4 @@
+import BellbirdCore
 import SwiftUI
 import XCTest
 @testable import BellbirdUI
@@ -163,5 +164,72 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(MorandiPalette.dustyRose.displayName(in: .english), "Dusty Rose")
         XCTAssertEqual(MorandiPalette.oatKhaki.displayName(in: .english), "Oat Khaki")
         XCTAssertEqual(MorandiPalette.celadonPorcelain.displayName(in: .chinese), "陶瓷青白")
+    }
+
+    func testBalancedLinesEliminatesOrphanTrailingWord() {
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: ""), "")
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: "Midnight"), "Midnight")
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: "Quiet rain"), "Quiet rain")
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: "灯影落在窗台静静摇晃"), "灯影落在窗台静静摇晃")
+        let multiline = "First line\nSecond line"
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: multiline), multiline)
+
+        let balanced = BraunScriptStageView.balancedLines(for: "Someone left the light on by the door")
+        let rows = balanced.components(separatedBy: "\n")
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.joined(separator: " "), "Someone left the light on by the door")
+        XCTAssertGreaterThan(rows[1].split(separator: " ").count, 1)
+    }
+
+    func testModelRowSubtitlesDisambiguateMultiplePacks() {
+        let s = BellbirdStrings.forLanguage(.english)
+
+        let single = InstalledModelPack(
+            id: "fake_model_123456", modelId: "ace_flash", packVersion: "1.0.0",
+            modelFile: "model.qtts", modelFp: "abc", directoryName: "",
+            totalBytes: 10, installedAtMs: 1, warmedUp: true
+        )
+        let singleSubs = ModelDeckView.rowSubtitles(for: [single], strings: s)
+        XCTAssertEqual(singleSubs, [s.modelReady])
+        XCTAssertFalse(singleSubs[0].contains("fake_model"))
+
+        let localA = InstalledModelPack(
+            id: "local_mount_aaa111", modelId: "local", packVersion: "local",
+            modelFile: "model.qtts", modelFp: "f1", directoryName: "",
+            totalBytes: 10, installedAtMs: 1, warmedUp: true
+        )
+        let localB = InstalledModelPack(
+            id: "local_mount_bbb222", modelId: "local", packVersion: "local",
+            modelFile: "model.qtts", modelFp: "f2", directoryName: "",
+            totalBytes: 10, installedAtMs: 2, warmedUp: true
+        )
+        let localSubs = ModelDeckView.rowSubtitles(for: [localA, localB], strings: s)
+        XCTAssertEqual(localSubs.count, 2)
+        XCTAssertEqual(Set(localSubs).count, 2)
+        XCTAssertFalse(localSubs.contains { $0.contains("vlocal") })
+
+        let packV1 = InstalledModelPack(
+            id: "ace_flash_16slot_ane_v1", modelId: "ace_flash", packVersion: "1.0.0",
+            modelFile: "model.qtts", modelFp: "f1", directoryName: "ace_flash_16slot_ane_v1",
+            totalBytes: 10, installedAtMs: 1, warmedUp: false
+        )
+        let packV2 = InstalledModelPack(
+            id: "ace_flash_16slot_ane_v2", modelId: "ace_flash", packVersion: "1.0.0",
+            modelFile: "model.qtts", modelFp: "f2", directoryName: "ace_flash_16slot_ane_v2",
+            totalBytes: 10, installedAtMs: 2, warmedUp: false
+        )
+        let packSubs = ModelDeckView.rowSubtitles(for: [packV1, packV2], strings: s)
+        XCTAssertEqual(packSubs.count, 2)
+        XCTAssertEqual(Set(packSubs).count, 2)
+        XCTAssertTrue(packSubs[0].contains("_ane_v1"))
+        XCTAssertTrue(packSubs[1].contains("_ane_v2"))
+
+        // Even identical IDs/fields fall back to #1 / #2 ordinals
+        let dupA = localA
+        let dupB = localA
+        let dupSubs = ModelDeckView.rowSubtitles(for: [dupA, dupB], strings: s)
+        XCTAssertEqual(Set(dupSubs).count, 2)
+        XCTAssertTrue(dupSubs[0].contains("#1"))
+        XCTAssertTrue(dupSubs[1].contains("#2"))
     }
 }

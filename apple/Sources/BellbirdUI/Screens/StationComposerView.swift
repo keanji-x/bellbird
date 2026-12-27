@@ -129,6 +129,11 @@ public struct StationComposerView: View {
                 ScrollView(showsIndicators: false) {
                     composerBody(sortedStations: sortedStations)
                 }
+                .braunSoftScrollEdge(.vertical)
+            }
+
+            if panelStyle == .sideInspector {
+                Spacer(minLength: 0)
             }
 
             HStack(spacing: 10) {
@@ -218,53 +223,62 @@ public struct StationComposerView: View {
         return VStack(alignment: .leading, spacing: 18) {
             dualTumblerSection(sortedStations: sortedStations)
 
-            VStack(alignment: .leading, spacing: 8) {
+            GroupBox {
                 if showSummary {
-                    compactSectionHeader(s.soundDescription) {
-                        Button {
-                            withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = true }
-                        } label: {
-                            BraunIcon(.edit, size: 14, color: pal.accent)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.trailing, -7)
-                        .help(s.editPrompt)
-                        .accessibilityLabel(s.editPrompt)
-                    }
                     Text(moodText ?? "")
                         .font(.system(size: 13))
                         .foregroundStyle(pal.inkSecondary)
                         .lineLimit(2)
-                        .padding(.vertical, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    let trailing: String? = isCaptionModified
-                        ? s.reset
-                        : (selectedStation.isBuiltIn && moodText != nil ? s.collapse : nil)
-                    compactSectionHeader(s.soundDescription, trailingTitle: trailing, onTrailingAction: trailing == nil ? nil : {
-                        if isCaptionModified {
-                            caption = selectedStation.caption
-                            isPromptExpanded = !selectedStation.isBuiltIn
-                            syncStationEdit()
-                            stageDraft()
-                        } else {
-                            withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = false }
-                        }
-                    })
                     TextField(s.promptPlaceholder, text: $caption, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13.5))
                         .foregroundStyle(pal.ink)
                         .tint(pal.accent)
-                        .lineLimit(2...4)
-                        .padding(10)
-                        .braunGlassSurface(cornerRadius: 12, interactive: false)
+                        .lineLimit(3...6)
                 }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(s.soundDescription)
+                    if showSummary {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = true }
+                        } label: {
+                            BraunIcon(.edit, size: 13, color: pal.accent)
+                                .braunBareIconHover(size: 24)
+                        }
+                        .buttonStyle(.plain)
+                        .help(s.editPrompt)
+                        .accessibilityLabel(s.editPrompt)
+                    }
+                    Spacer(minLength: 4)
+                    if !showSummary {
+                        let trailing: String? = isCaptionModified
+                            ? s.reset
+                            : (selectedStation.isBuiltIn && moodText != nil ? s.collapse : nil)
+                        if let trailing {
+                            Button(trailing) {
+                                if isCaptionModified {
+                                    caption = selectedStation.caption
+                                    isPromptExpanded = !selectedStation.isBuiltIn
+                                    syncStationEdit()
+                                    stageDraft()
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = false }
+                                }
+                            }
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(pal.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .frame(height: 20)
             }
+            .groupBoxStyle(.braun(padding: 12))
 
-            VStack(alignment: .leading, spacing: 8) {
-                compactSectionHeader(s.quality)
+            GroupBox(s.quality) {
                 BraunDetentBar(
                     options: [
                         BraunDetentOption(value: MusicRenderMode.fast, label: s.qualityFast),
@@ -275,6 +289,7 @@ public struct StationComposerView: View {
                     borderless: true
                 )
             }
+            .groupBoxStyle(.braun(padding: 4))
         }
         .padding(.horizontal, 20)
         .padding(.top, 4)
@@ -289,38 +304,7 @@ public struct StationComposerView: View {
             let rightWidth = max(80, geo.size.width - gap - leftWidth)
             BraunGlassContainer(spacing: gap) {
                 HStack(alignment: .top, spacing: gap) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        compactSectionHeader(s.stationFrequency) {
-                            HStack(spacing: 2) {
-                                if !selectedStation.isBuiltIn {
-                                    Button {
-                                        flushPreviewPalette()
-                                        stageDraft()
-                                        viewModel.navigate(to: .stationEditor(selectedStation))
-                                    } label: {
-                                        BraunIcon(.edit, size: 13, color: pal.accent)
-                                            .frame(width: 28, height: 28)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help(s.editStationTitle)
-                                    .accessibilityLabel(s.editStationTitle)
-                                }
-                                Button {
-                                    flushPreviewPalette()
-                                    stageDraft()
-                                    viewModel.navigate(to: .stationEditor(nil))
-                                } label: {
-                                    BraunIcon(.plus, size: 13.5, color: pal.accent)
-                                        .frame(width: 28, height: 28)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help(s.newStationFull)
-                                .accessibilityLabel(s.newStationFull)
-                            }
-                            .padding(.trailing, -7)
-                        }
+                    GroupBox {
                         BraunTumblerWheel(
                             items: sortedStations,
                             selection: stationBinding,
@@ -332,19 +316,41 @@ public struct StationComposerView: View {
                         ) { st, isSelected in
                             stationWheelRow(st, isSelected: isSelected)
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(s.stationFrequency)
+                            Button {
+                                flushPreviewPalette()
+                                stageDraft()
+                                viewModel.navigate(to: .stationEditor(nil))
+                            } label: {
+                                BraunIcon(.plus, size: 13, color: pal.accent)
+                                    .braunBareIconHover(size: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .help(s.newStationFull)
+                            .accessibilityLabel(s.newStationFull)
+                            if !selectedStation.isBuiltIn {
+                                Button {
+                                    flushPreviewPalette()
+                                    stageDraft()
+                                    viewModel.navigate(to: .stationEditor(selectedStation))
+                                } label: {
+                                    BraunIcon(.edit, size: 12.5, color: pal.accent)
+                                        .braunBareIconHover(size: 24)
+                                }
+                                .buttonStyle(.plain)
+                                .help(s.editStationTitle)
+                                .accessibilityLabel(s.editStationTitle)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .frame(height: 20)
                     }
+                    .groupBoxStyle(.braun(padding: 6))
                     .frame(width: leftWidth)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        compactSectionHeader(
-                            s.tempo,
-                            trailingTitle: bpmChanged ? s.reset : nil,
-                            onTrailingAction: bpmChanged ? {
-                                bpm = clampBpm(selectedStation.bpm)
-                                syncStationEdit()
-                                stageDraft()
-                            } : nil
-                        )
+                    GroupBox {
                         BraunTumblerWheel(
                             items: Self.bpmValues,
                             selection: bpmBinding,
@@ -355,12 +361,29 @@ public struct StationComposerView: View {
                         ) { value, isSelected in
                             bpmWheelRow(value, isSelected: isSelected)
                         }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(s.tempo)
+                            Spacer(minLength: 4)
+                            if bpmChanged {
+                                Button(s.reset) {
+                                    bpm = clampBpm(selectedStation.bpm)
+                                    syncStationEdit()
+                                    stageDraft()
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(pal.accent)
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .frame(height: 20)
                     }
+                    .groupBoxStyle(.braun(padding: 6))
                     .frame(width: rightWidth)
                 }
             }
         }
-        .frame(height: 140)
+        .frame(height: 154)
     }
 
     private func stationWheelRow(_ st: FmStation, isSelected: Bool) -> some View {
@@ -401,41 +424,6 @@ public struct StationComposerView: View {
                 .font(.system(size: 14))
                 .monospacedDigit()
                 .foregroundStyle(pal.iconMuted)
-        }
-    }
-
-    private func compactSectionHeader<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .tracking(0.3)
-                .foregroundStyle(pal.iconMuted)
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            trailing()
-        }
-        .frame(height: 18)
-    }
-
-    private func compactSectionHeader(_ title: String, trailingTitle: String? = nil, onTrailingAction: (() -> Void)? = nil) -> some View {
-        compactSectionHeader(title) {
-            if let trailingTitle, !trailingTitle.isEmpty {
-                if let onTrailingAction {
-                    Button(action: onTrailingAction) {
-                        Text(trailingTitle)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(pal.accent)
-                            .lineLimit(1)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Text(trailingTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(pal.iconMuted)
-                        .lineLimit(1)
-                }
-            }
         }
     }
 }
@@ -494,27 +482,38 @@ public struct StationEditorView: View {
         VStack(spacing: 0) {
             ChassisHeaderBar(editingStation == nil ? s.newStationFull : s.editStationTitle) { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 20) {
                     TextField(s.stationNamePlaceholder, text: $name)
-                        .braunEtchedField(isFocused: nameFocused)
+                        .braunEtchedField(isFocused: nameFocused, font: .system(size: 20, weight: .medium))
                         .focused($nameFocused)
-                    VStack(alignment: .leading, spacing: 6) {
-                        BraunSectionHeader(s.frequencyHeader(String(format: "%.1f", freq)))
+
+                    GroupBox {
                         BraunFmRulerView(frequencyMhz: freq, occupiedFrequencies: occupied, height: 48, onPickFrequency: { freq = $0 })
+                    } label: {
+                        LabeledContent(s.frequencyLabel) {
+                            Text(String(format: "%.1f MHz", freq))
+                        }
+                        .labeledContentStyle(.braun)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        BraunSectionHeader(s.soundDescription)
-                        TextField(s.soundEditorPlaceholder, text: $caption, axis: .vertical)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(pal.ink)
-                            .tint(pal.accent)
-                            .lineLimit(2...4)
-                            .padding(12)
-                            .braunGlassSurface(cornerRadius: 12, interactive: false)
+                    .groupBoxStyle(.braun(padding: 10))
+
+                    GroupBox(s.soundDescription) {
+                        TextField(
+                            s.soundEditorPlaceholder,
+                            text: $caption,
+                            prompt: Text(s.soundEditorPlaceholder).foregroundStyle(pal.iconMuted.opacity(0.85)),
+                            axis: .vertical
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 14))
+                        .lineSpacing(5)
+                        .foregroundStyle(pal.ink)
+                        .tint(pal.accent)
+                        .lineLimit(3...6)
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        BraunSectionHeader(s.tempo, trailingTitle: "\(bpm) BPM")
+                    .groupBoxStyle(.braun(padding: 12))
+
+                    GroupBox {
                         BraunLinearScale(
                             value: min(1, max(0, Double(bpm - 40) / 200.0)),
                             divisions: 40,
@@ -525,33 +524,58 @@ public struct StationEditorView: View {
                             onIncrement: { bpm = min(240, bpm + 2) },
                             onDecrement: { bpm = max(40, bpm - 2) }
                         )
+                        .padding(.horizontal, 6)
+                    } label: {
+                        LabeledContent(s.tempo) {
+                            Text("\(bpm) BPM")
+                        }
+                        .labeledContentStyle(.braun)
                     }
-                    VStack(alignment: .leading, spacing: 8) {
-                        BraunSectionHeader(s.chassisColor, trailingTitle: MorandiPalette.byIndex(paletteIndex).displayName(in: lang))
-                        HStack(spacing: 10) {
+                    .groupBoxStyle(.braun(padding: 10))
+
+                    GroupBox {
+                        HStack(spacing: 0) {
                             ForEach(MorandiPalette.allPalettes, id: \.paletteIndex) { item in
                                 let selected = item.paletteIndex == paletteIndex
                                 Button { paletteIndex = item.paletteIndex } label: {
                                     Circle()
                                         .fill(item.surfaceMid)
                                         .frame(width: 26, height: 26)
-                                        .overlay(Circle().strokeBorder(item.accent, lineWidth: 2))
                                         .overlay {
                                             if selected {
-                                                BraunIcon(.check, size: 12, color: item.ink, strokeWidth: 2.2)
+                                                BraunIcon(.check, size: 11.5, color: item.ink, strokeWidth: 2.2)
+                                            } else {
+                                                Circle().strokeBorder(pal.ink.opacity(0.14), lineWidth: 0.5)
                                             }
                                         }
+                                        .padding(2)
+                                        .overlay {
+                                            if selected {
+                                                Circle().strokeBorder(pal.accent, lineWidth: 1.5)
+                                            }
+                                        }
+                                        .frame(width: 30, height: 30)
+                                        .frame(maxWidth: .infinity)
+                                        .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(item.displayName(in: lang))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                             }
                         }
+                    } label: {
+                        LabeledContent(s.chassisColor) {
+                            Text(MorandiPalette.byIndex(paletteIndex).displayName(in: lang))
+                        }
+                        .labeledContentStyle(.braun)
                     }
+                    .groupBoxStyle(.braun(padding: 12))
                 }
                 .padding(.horizontal, 20)
+                .padding(.top, 4)
                 .padding(.bottom, 18)
             }
+            .braunSoftScrollEdge(.vertical)
             VStack(spacing: 10) {
                 Button(s.saveStation) {
                     let saved = FmStation(

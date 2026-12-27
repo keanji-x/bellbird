@@ -26,6 +26,7 @@ public extension EnvironmentValues {
     @Entry var braunPanelIsRoot: Bool = true
     @Entry var braunClosePanel: (@MainActor @Sendable () -> Void)? = nil
     @Entry var braunSelectionHaptic: (@MainActor @Sendable () -> Void)? = nil
+    @Entry var braunMaxDrawerHeight: CGFloat? = nil
 }
 
 private struct BraunPrimaryStyleBody<Content: View>: View {
@@ -37,10 +38,10 @@ private struct BraunPrimaryStyleBody<Content: View>: View {
     var body: some View {
         label
             .font(.system(size: 15.5, weight: .semibold))
-            .foregroundStyle(enabled ? pal.ctaInk : pal.ctaInk.opacity(0.92))
+            .foregroundStyle(enabled ? pal.ctaInk : pal.iconMuted.opacity(0.55))
             .frame(maxWidth: .infinity, minHeight: 48)
             .padding(.horizontal, 16)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(enabled ? pal.ctaFill : pal.ctaFill.opacity(0.62)))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(enabled ? pal.ctaFill : pal.ink.opacity(pal.isLight ? 0.08 : 0.10)))
             .scaleEffect(isPressed && enabled ? 0.985 : 1.0)
             .animation(.spring(duration: 0.2, bounce: 0.12), value: isPressed)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -91,31 +92,201 @@ public struct BraunGlassButtonStyle: ButtonStyle {
 
 public struct BraunEtchedFieldModifier: ViewModifier {
     public let isFocused: Bool
+    public let font: Font
     @Environment(\.braunPalette) private var pal
 
-    public init(isFocused: Bool = false) {
+    public init(isFocused: Bool = false, font: Font = .system(size: 15.5)) {
         self.isFocused = isFocused
+        self.font = font
     }
 
     public func body(content: Content) -> some View {
         content
             .textFieldStyle(.plain)
-            .font(.system(size: 15.5))
+            .font(font)
             .foregroundStyle(pal.ink)
             .tint(pal.accent)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
             .overlay(alignment: .bottom) {
                 Rectangle()
-                    .fill(isFocused ? pal.accent : pal.hairline)
-                    .frame(height: isFocused ? 1.5 : BraunMetrics.hairlineWidth)
+                    .fill(isFocused ? pal.accent : .clear)
+                    .frame(height: 1)
                     .animation(.easeOut(duration: 0.16), value: isFocused)
             }
     }
 }
 
+private struct BraunGroupBoxBody: View {
+    let configuration: GroupBoxStyleConfiguration
+    let padding: CGFloat
+    @Environment(\.braunPalette) private var pal
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            configuration.label
+                .font(.system(size: 12, weight: .semibold))
+                .tracking(0.3)
+                .foregroundStyle(pal.iconMuted)
+
+            well
+        }
+    }
+
+    @ViewBuilder
+    private var well: some View {
+        configuration.content
+            .padding(padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .braunTonalWell()
+    }
+}
+
+public struct BraunGroupBoxStyle: GroupBoxStyle {
+    public let padding: CGFloat
+
+    public init(padding: CGFloat = 12) {
+        self.padding = padding
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        BraunGroupBoxBody(configuration: configuration, padding: padding)
+    }
+}
+
+public extension GroupBoxStyle where Self == BraunGroupBoxStyle {
+    static var braun: BraunGroupBoxStyle { BraunGroupBoxStyle() }
+    static func braun(padding: CGFloat) -> BraunGroupBoxStyle { BraunGroupBoxStyle(padding: padding) }
+}
+
+private struct BraunLabeledContentBody: View {
+    let configuration: LabeledContentStyleConfiguration
+    @Environment(\.braunPalette) private var pal
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            configuration.label
+                .font(.system(size: 12, weight: .semibold))
+                .tracking(0.3)
+                .foregroundStyle(pal.iconMuted)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            configuration.content
+                .font(.system(size: 12.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(pal.inkSecondary)
+                .lineLimit(1)
+        }
+    }
+}
+
+public struct BraunLabeledContentStyle: LabeledContentStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        BraunLabeledContentBody(configuration: configuration)
+    }
+}
+
+public extension LabeledContentStyle where Self == BraunLabeledContentStyle {
+    static var braun: BraunLabeledContentStyle { BraunLabeledContentStyle() }
+}
+
+private struct BraunSoftScrollEdgeModifier: ViewModifier {
+    let edges: Edge.Set
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: edges)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct BraunConcentricContainerModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            content.containerShape(.rect(cornerRadius: cornerRadius))
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct BraunBareIconHoverModifier: ViewModifier {
+    let size: CGFloat
+    @Environment(\.braunPalette) private var pal
+    @State private var isHovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(width: size, height: size)
+            .background {
+                Circle().fill(isHovered ? pal.ink.opacity(0.06) : .clear)
+            }
+            .contentShape(Circle())
+            .onHover { isHovered = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHovered)
+    }
+}
+
+private struct BraunTonalWellModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.braunPalette) private var pal
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let base = content.background(pal.ink.opacity(pal.isLight ? 0.042 : 0.055))
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            base.clipShape(.rect(corners: .concentric(minimum: 12), isUniform: true))
+        } else {
+            base.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        #else
+        base.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        #endif
+    }
+}
+
 public extension View {
-    func braunEtchedField(isFocused: Bool = false) -> some View {
-        modifier(BraunEtchedFieldModifier(isFocused: isFocused))
+    func braunTonalWell(cornerRadius: CGFloat = 14) -> some View {
+        modifier(BraunTonalWellModifier(cornerRadius: cornerRadius))
+    }
+
+    func braunEtchedField(isFocused: Bool = false, font: Font = .system(size: 15.5)) -> some View {
+        modifier(BraunEtchedFieldModifier(isFocused: isFocused, font: font))
+    }
+
+    func braunSoftScrollEdge(_ edges: Edge.Set = .vertical) -> some View {
+        modifier(BraunSoftScrollEdgeModifier(edges: edges))
+    }
+
+    func braunConcentricContainer(cornerRadius: CGFloat) -> some View {
+        modifier(BraunConcentricContainerModifier(cornerRadius: cornerRadius))
+    }
+
+    func braunPlainMenu() -> some View {
+        self
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+    }
+
+    func braunBareIconHover(size: CGFloat = 32) -> some View {
+        modifier(BraunBareIconHoverModifier(size: size))
     }
 }
 
