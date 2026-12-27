@@ -177,6 +177,7 @@ jobs:
             tools/qnn-locdit-export/test_export_common.py \
             scripts/tests \
             tools/ming-export/test_ming_export.py \
+            tools/ming-export/coreml/tests/test_ming_coreml.py \
             tools/litert-export/test_export_ming_litert.py \
             tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
             tools/ace-flash/npu/tests/test_vk_decoder.py \
