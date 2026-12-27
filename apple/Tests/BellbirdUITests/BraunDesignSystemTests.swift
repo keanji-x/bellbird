@@ -1,0 +1,105 @@
+import SwiftUI
+import XCTest
+@testable import BellbirdUI
+
+final class BraunDesignSystemTests: XCTestCase {
+    func testMonotonicProgressLatchAndTriadStates() {
+        var latch = MonotonicProgressLatch()
+        XCTAssertEqual(latch.value, 0)
+        XCTAssertEqual(latch.update(0.42), 0.42, accuracy: 1e-9)
+        XCTAssertEqual(latch.update(0.18), 0.42, accuracy: 1e-9)
+        XCTAssertEqual(latch.update(.nan), 0.42, accuracy: 1e-9)
+        XCTAssertEqual(latch.update(.infinity), 0.42, accuracy: 1e-9)
+        XCTAssertEqual(latch.update(1.8), 1.0, accuracy: 1e-9)
+        latch.reset()
+        XCTAssertEqual(latch.value, 0)
+
+        XCTAssertEqual(triadStatesForProgress(0.0), [.active, .idle, .idle])
+        XCTAssertEqual(triadStatesForProgress(0.29), [.active, .idle, .idle])
+        XCTAssertEqual(triadStatesForProgress(0.30), [.done, .active, .idle])
+        XCTAssertEqual(triadStatesForProgress(0.75), [.done, .done, .active])
+        XCTAssertEqual(triadStatesForProgress(0.99), [.done, .done, .done])
+        XCTAssertEqual(triadStatesForProgress(0.1, allReady: true), [.done, .done, .done])
+        XCTAssertEqual(triadStatesForProgress(.nan), [.active, .idle, .idle])
+    }
+
+    func testTuneChoreographyTimelineAndContinuity() {
+        XCTAssertEqual(TuneChoreographyTimeline.cycleDurationSeconds, 18.0)
+        XCTAssertEqual(TuneChoreographyTimeline.breathePeriodSeconds, 3.6)
+        XCTAssertEqual(TuneChoreographyTimeline.smoothstep(0.2, 0.8, 0.1), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(TuneChoreographyTimeline.smoothstep(0.2, 0.8, 0.9), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(TuneChoreographyTimeline.smoothstep(0.2, 0.8, 0.5), 0.5, accuracy: 1e-9)
+
+        XCTAssertEqual(TuneChoreographyTimeline.dampedLock(0.0), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(TuneChoreographyTimeline.dampedLock(1.0), 1.0, accuracy: 1e-9)
+        XCTAssertGreaterThan(TuneChoreographyTimeline.dampedLock(0.45), 1.0)
+
+        let f0 = TuneChoreographyTimeline.frame(elapsedSeconds: 0.0)
+        XCTAssertEqual(f0.introProgress, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(f0.breathePhase, 0.0, accuracy: 1e-9)
+
+        let fMid = TuneChoreographyTimeline.frame(elapsedSeconds: 9.0)
+        XCTAssertEqual(fMid.introProgress, 0.5, accuracy: 1e-9)
+
+        let fEnd = TuneChoreographyTimeline.frame(elapsedSeconds: 25.0)
+        XCTAssertEqual(fEnd.introProgress, 1.0, accuracy: 1e-9)
+
+        let fBreath = TuneChoreographyTimeline.frame(elapsedSeconds: 1.8, startInBreathing: true)
+        XCTAssertEqual(fBreath.introProgress, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(fBreath.breathePhase, .pi, accuracy: 1e-9)
+
+        // Verify strict 2π continuity across carrier waveform samples.
+        for i in 0...TuneChoreographyTimeline.carrierSamples {
+            let u = Double(i) / Double(TuneChoreographyTimeline.carrierSamples)
+            let y0 = TuneChoreographyTimeline.carrierY(u: u, cy: 80, t: 0.5, breathePhase: 0, staticAmount: 0.4)
+            let y2Pi = TuneChoreographyTimeline.carrierY(u: u, cy: 80, t: 0.5, breathePhase: .pi * 2.0, staticAmount: 0.4)
+            XCTAssertEqual(y0, y2Pi, accuracy: 1e-9)
+        }
+    }
+
+    func testLyricParserRoundTripAndGuillemets() {
+        XCTAssertEqual(stripOuterGuillemets("《末班车》"), "末班车")
+        XCTAssertEqual(stripOuterGuillemets(" 《《海边来信》》 "), "海边来信")
+        XCTAssertEqual(stripOuterGuillemets("Twilight Hum"), "Twilight Hum")
+
+        let raw = "[intro]\n\n[verse]\nLine A\nLine B [pre_chorus] Rising line\n\n[chorus]\nBright sky\n\n[instrumental]\n\n[bridge]\n   \n\n[outro]\nQuiet fade"
+        let blocks = parseLyricsToBlocks(raw)
+        XCTAssertEqual(blocks.map(\.kind), [.intro, .verse, .preChorus, .chorus, .instrumental, .outro])
+        XCTAssertEqual(blocks[1].text, "Line A\nLine B")
+        XCTAssertEqual(blocks[2].text, "Rising line")
+        XCTAssertTrue(blocks.allSatisfy { !$0.text.contains("[") && !$0.text.contains("]") })
+
+        let compiled = compileBlocksToLyrics(blocks)
+        XCTAssertEqual(compiled, "[intro]\n\n[verse]\nLine A\nLine B\n\n[pre-chorus]\nRising line\n\n[chorus]\nBright sky\n\n[instrumental]\n\n[outro]\nQuiet fade")
+        XCTAssertEqual(parseLyricsToBlocks(compiled).map(\.kind), blocks.map(\.kind))
+        XCTAssertEqual(parseLyricsToBlocks("   \n  "), [])
+    }
+
+    func testBraunSymbolPathsAndRulerHelpers() {
+        XCTAssertEqual(BraunSymbol.allCases.count, 24)
+        let box = CGRect(x: 0, y: 0, width: 24, height: 24)
+        for symbol in BraunSymbol.allCases {
+            let path = BraunSymbolShape(symbol: symbol).path(in: box)
+            XCTAssertFalse(path.isEmpty, "Path for \(symbol) must not be empty")
+            let bounds = path.boundingRect
+            XCTAssertTrue(bounds.width > 0 && bounds.height > 0, "Bounds for \(symbol) must be positive")
+        }
+        XCTAssertTrue(BraunSymbol.npuBolt.isFilled)
+        XCTAssertTrue(BraunSymbol.heartFilled.isFilled)
+        XCTAssertFalse(BraunSymbol.heart.isFilled)
+        XCTAssertFalse(BraunSymbol.music.isFilled)
+
+        XCTAssertEqual(BraunCrystalProgressBar.clampedProgress(-0.5), 0)
+        XCTAssertEqual(BraunCrystalProgressBar.clampedProgress(1.5), 1)
+        XCTAssertEqual(BraunCrystalProgressBar.clampedProgress(.nan), 0)
+        XCTAssertEqual(BraunCrystalProgressBar.clampedProgress(0.37), 0.37, accuracy: 1e-9)
+
+        XCTAssertEqual(BraunFmRulerMath.normalize(88.0), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(BraunFmRulerMath.normalize(98.0), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(BraunFmRulerMath.normalize(108.0), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(BraunFmRulerMath.snapFrequency(91.73), 91.8, accuracy: 1e-9)
+        XCTAssertEqual(BraunFmRulerMath.snapFrequency(120.0), 108.0, accuracy: 1e-9)
+        XCTAssertEqual(BraunFmRulerMath.pickAvailableFrequency(near: 95.2, occupied: [95.2]), 95.4, accuracy: 1e-9)
+        XCTAssertEqual(BraunFmRulerMath.pickAvailableFrequency(near: 108.0, occupied: [108.0]), 107.8, accuracy: 1e-9)
+    }
+}
