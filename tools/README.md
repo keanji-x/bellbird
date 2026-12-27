@@ -8,6 +8,7 @@ This directory holds host-side export pipelines, container packers, shared Pytho
 | :--- | :--- |
 | [`qnn-locdit-export/`](qnn-locdit-export/) | **VoxCPM2** ONNX/QDQ export **and** the shared Qualcomm Hexagon HTP offline compiler (`compile_htp_offline.py`, `htp_manifest.py`, `htp_runner.py`, `htp_ops.py`, `qnn_targets.py`). |
 | [`ming-export/`](ming-export/) | **Ming 3.0 TTS 0.5B** ONNX/QDQ export (backbone, AudioVAE, prefill, decode). |
+| [`ming-export/coreml/`](ming-export/coreml/) | **Ming 3.0 TTS 0.5B (Apple Silicon / ANE)** LiteRT `.tflite` weight extraction, 4D FP16 `INT8_ch` CoreML MultiFunction export, MIL gate, cross-generation `compat_gate.py`, and pure-Linux tests (`tests/test_ming_coreml.py`). |
 | [`litert-export/`](litert-export/) | **LiteRT (`.tflite`)** conversion pipeline for Ming 3.0 (`export_ming_litert.py`, builtin-only TFLite v3 verification, ABI v3 bundle manifest). |
 | [`ace-flash/npu/`](ace-flash/npu/) | **ACE Music Flash** varlen HTP export, DSpark draft export, `.qtts` packer, bundle builder, unit tests (`tests/`), and the standalone Vulkan 1.2 decoder (`vk_decoder/`). |
 | [`ace-flash/coreml/`](ace-flash/coreml/) | **ACE Music Flash (Apple Silicon / ANE)** 16-slot CoreML ANE export pipeline, `cpu_stages.qtts` packer, 8-rule MIL lint, cross-generation `compat_gate.py`, and pure-host tests (`tests/test_coreml_16slot.py`). |
@@ -47,6 +48,9 @@ PYTHONPATH=tools/qtts-packer pytest -q \
   tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
   tools/ace-flash/npu/tests/test_vk_decoder.py \
   tools/ace-flash/coreml/tests/test_coreml_16slot.py
+
+# Ming 3.0 TTS Apple Silicon CoreML pure-Linux tests (zero torch/coremltools/ai_edge_litert)
+PYTHONPATH=tools/qtts-packer pytest -q tools/ming-export/coreml/tests/test_ming_coreml.py
 
 # Script & docs link checks
 PYTHONPATH=tools/qtts-packer pytest -q scripts/tests
