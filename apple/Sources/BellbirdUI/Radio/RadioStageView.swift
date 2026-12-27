@@ -109,10 +109,10 @@ public struct RadioStageView: View {
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
-                #if os(macOS)
-                .menuStyle(.borderlessButton)
-                #endif
+                .menuStyle(.button)
+                .buttonStyle(.plain)
                 .menuIndicator(.hidden)
+                .fixedSize()
                 .fixedSize()
                 .accessibilityLabel(s.more)
             }
