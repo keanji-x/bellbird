@@ -875,4 +875,65 @@ final class BellbirdUITests: XCTestCase {
         // 5. Persisted preference is readable via AppLanguagePreference.loadFromDefaults
         XCTAssertEqual(AppLanguagePreference.loadFromDefaults(defaults, key: "lang.r3"), .english)
     }
+
+    @MainActor
+    func testR4PrebufferInvalidationAndStructuredNotices() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "bellbird.l10n.r4.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let demo = CountingDemoEngine(durationSecs: 2.0), audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(250)
+
+        // Seed 0 -> 0 % 3 == 0 and (0 / 3) % 3 == 0:
+        // Chinese pool picks built-in "lyric_builtin_last_train" (末班车)
+        // English pool drops built-in Chinese drafts and picks "lyric_builtin_twilight_hum"
+        let vm = RadioViewModel(
+            realEngine: demo, demoEngine: demo,
+            trackStore: trackStore, modelStore: modelStore,
+            outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort(),
+            localeIdentifier: "zh-Hans-CN", defaults: defaults, languagePreferenceKey: "lang.r4",
+            seedGenerator: { 0 }
+        )
+        vm.togglePlayPause()
+        let prebufferedZh = await waitUntil(4.0) { vm.playbackState == .playing && demo.opens() >= 2 }
+        XCTAssertTrue(prebufferedZh)
+        let playingKey = vm.currentTrackSessionKey
+        XCTAssertTrue(vm.currentLyrics.contains("末班车"))
+
+        // Switching to English while playing invalidates the staged built-in Chinese stream
+        // without interrupting active playback, and immediately re-stages an English stream
+        vm.languagePreference = .english
+        XCTAssertEqual(vm.currentTrackSessionKey, playingKey)
+        XCTAssertEqual(vm.playbackState, .playing)
+        let restagedEn = await waitUntil(4.0) { demo.opens() >= 3 }
+        XCTAssertTrue(restagedEn)
+
+        vm.nextTrack()
+        let skippedToEn = await waitUntil(4.0) { vm.currentTrackSessionKey != playingKey && vm.playbackState == .playing }
+        XCTAssertTrue(skippedToEn)
+        XCTAssertFalse(vm.currentLyrics.contains("末班车"))
+        XCTAssertTrue(vm.currentLyrics.contains("Soft light falls"))
+
+        // Structured startup mount error & status notices hot-switch across languages
+        vm.reportModelError(ModelStoreError.signatureInvalid, action: .mount)
+        XCTAssertTrue(vm.errorMessage?.contains("Signature") == true)
+        vm.languagePreference = .chinese
+        XCTAssertTrue(vm.errorMessage?.contains("签名校验") == true)
+
+        vm.reportStatusNotice(.invalidPublicKey)
+        XCTAssertTrue(vm.statusMessage?.contains("公钥") == true)
+        vm.languagePreference = .english
+        XCTAssertTrue(vm.statusMessage?.contains("key format") == true)
+
+        vm.reportStatusNotice(.invalidDroppedModel)
+        XCTAssertTrue(vm.statusMessage?.contains(".bbpack") == true)
+        vm.reportStatusNotice(.missingAudioFile)
+        XCTAssertEqual(vm.statusMessage, BellbirdStrings.english.audioFileMissing)
+        vm.languagePreference = .chinese
+        XCTAssertEqual(vm.statusMessage, BellbirdStrings.chinese.audioFileMissing)
+    }
 }

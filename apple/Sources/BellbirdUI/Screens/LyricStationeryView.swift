@@ -20,7 +20,9 @@ public struct LyricStationeryView: View {
             _title = State(initialValue: saved.title)
             _blocks = State(initialValue: saved.blocks)
         } else {
-            _title = State(initialValue: editingDraft?.title ?? "")
+            let rawTitle = editingDraft?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let initialTitle = (rawTitle == "Untitled" || rawTitle == "未命名词稿") ? "" : (editingDraft?.title ?? "")
+            _title = State(initialValue: initialTitle)
             let parsed = editingDraft.map { parseLyricsToBlocks($0.text) } ?? []
             _blocks = State(initialValue: parsed.isEmpty ? [LyricBlock(kind: .verse), LyricBlock(kind: .chorus)] : parsed)
         }

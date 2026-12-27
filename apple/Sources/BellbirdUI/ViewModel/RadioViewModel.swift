@@ -79,7 +79,7 @@ private struct PendingInitLaunch: Sendable {
 private struct SilentModelLoadRequest: Sendable {
     let modelKey, qtts, accel: String
 }
-private enum ModelFailAction: Equatable, Sendable {
+public enum ModelFailAction: Equatable, Sendable {
     case mount, activate, delete, importPack, prepare, load
     func fallback(in s: BellbirdStrings) -> String {
         switch self {
@@ -91,6 +91,9 @@ private enum ModelFailAction: Equatable, Sendable {
         case .load: s.failLoadModel
         }
     }
+}
+public enum RadioStatusNotice: Equatable, Sendable {
+    case invalidPublicKey, invalidDroppedModel, missingAudioFile
 }
 private enum TrackFailAction: Equatable, Sendable {
     case favorite, unfavorite, saveStation, deleteStation, saveDraft, deleteDraft, updateDraft
@@ -110,6 +113,7 @@ private enum LocalizedNotice: Equatable, Sendable {
     case archiveBeforeFavorite, favorited, unfavorited, savedStation(String), draftSaved
     case waitForModelOp, modelMounted, modelSwitched, modelImported, modelReady
     case switchedToDemo, switchedToLocal, importPackFirst, preparingMusic
+    case invalidPublicKey, invalidDroppedModel, missingAudioFile
     case compileFailed, generationFailed, noInstalledModel
     case modelError(ModelFailAction, String)
     case trackError(TrackFailAction, String)
@@ -130,6 +134,9 @@ private enum LocalizedNotice: Equatable, Sendable {
         case .switchedToLocal: s.switchedToLocalToast
         case .importPackFirst: s.importPackFirstToast
         case .preparingMusic: s.preparingMusic
+        case .invalidPublicKey: s.invalidPublicKey
+        case .invalidDroppedModel: s.invalidDroppedModel
+        case .missingAudioFile: s.audioFileMissing
         case .compileFailed: s.compileFailed
         case .generationFailed: s.generationFailed
         case .noInstalledModel: s.noInstalledModel
@@ -286,6 +293,7 @@ public final class RadioViewModel {
     @ObservationIgnored private let systemLocaleIdentifier: String
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let languagePreferenceKey: String
+    @ObservationIgnored private let seedGenerator: @Sendable () -> UInt64
     @ObservationIgnored private let outputPort: (any AudioOutputPortProtocol)?
     @ObservationIgnored private let nowPlayingPort: (any NowPlayingPortProtocol)?
     @ObservationIgnored private var audioHost: AppleAudioHost?
@@ -293,6 +301,8 @@ public final class RadioViewModel {
     @ObservationIgnored private var activeMeta: ActiveTrackMeta?
     @ObservationIgnored private var stagedMeta: ActiveTrackMeta?
     @ObservationIgnored private var stagedToken: UInt64?
+    @ObservationIgnored private var stagedHostGeneration: UInt64?
+    @ObservationIgnored private var needsPrebufferOnResume = false
     @ObservationIgnored private var trackMetas: [String: ActiveTrackMeta] = [:]
     @ObservationIgnored private var loadedModelKey: String?
     @ObservationIgnored private var lastCompletedSegId: String?
@@ -315,11 +325,13 @@ public final class RadioViewModel {
         nowPlayingPort: (any NowPlayingPortProtocol)? = nil,
         localeIdentifier: String = Locale.current.identifier,
         defaults: UserDefaults = .standard,
-        languagePreferenceKey: String = AppLanguagePreference.defaultStorageKey
+        languagePreferenceKey: String = AppLanguagePreference.defaultStorageKey,
+        seedGenerator: (@Sendable () -> UInt64)? = nil
     ) {
         (self.realEngine, self.demoEngine, self.trackStore, self.modelStore) = (realEngine, demoEngine, trackStore, modelStore)
         (self.scheduler, self.outputPort, self.nowPlayingPort, self.systemLocaleIdentifier) = (scheduler, outputPort, nowPlayingPort, localeIdentifier)
         (self.defaults, self.languagePreferenceKey) = (defaults, languagePreferenceKey)
+        self.seedGenerator = seedGenerator ?? { UInt64.random(in: 1...UInt64(UInt32.max)) }
         let active = modelStore.activePack()
         (installedPacks, activePack, isDemoMode) = (modelStore.installedPacks(), active, active == nil)
         if let savedRaw = defaults.string(forKey: languagePreferenceKey), let saved = AppLanguagePreference(rawValue: savedRaw) {
@@ -460,6 +472,18 @@ public final class RadioViewModel {
         formatNotice(fallback: fallback, detailKey: trackErrorKey(error), isChinese: language == .chinese)
     }
 
+    public func reportModelError(_ error: Error, action: ModelFailAction = .mount) {
+        setError(.modelError(action, Self.modelErrorKey(error)))
+    }
+
+    public func reportStatusNotice(_ notice: RadioStatusNotice) {
+        switch notice {
+        case .invalidPublicKey: setStatus(.invalidPublicKey)
+        case .invalidDroppedModel: setStatus(.invalidDroppedModel)
+        case .missingAudioFile: setStatus(.missingAudioFile)
+        }
+    }
+
     private func setStatus(_ notice: LocalizedNotice?) {
         rawStatusOverride = nil
         statusNotice = notice
@@ -472,12 +496,18 @@ public final class RadioViewModel {
 
     private func handleResolvedLanguageChanged() {
         guard let staged = stagedMeta, let lid = staged.lyricId else { return }
+        guard let draft = lyricDrafts.first(where: { $0.id == lid }), draft.isBuiltIn else { return }
         if isLyricLocked && staged.lyrics == currentLyrics { return }
         let allowedIds = Set(MusicPromptCompiler.filterRadioPoolDrafts(lyricDrafts, localeIdentifier: effectiveLocaleIdentifier).map(\.id))
         guard !allowedIds.contains(lid) else { return }
-        audioHost?.clearStagedNext()
-        (stagedMeta, stagedToken) = (nil, nil)
-        scheduleBackgroundPrebufferIfEligible()
+        guard let host = audioHost, let stagedGen = stagedHostGeneration, host.currentGeneration == stagedGen else { return }
+        host.clearStagedNext()
+        (stagedMeta, stagedToken, stagedHostGeneration) = (nil, nil, nil)
+        if playbackState == .playing {
+            scheduleBackgroundPrebufferIfEligible()
+        } else if playbackState == .paused {
+            needsPrebufferOnResume = true
+        }
     }
 
     public func station(forId id: String) -> FmStation {
@@ -562,7 +592,7 @@ public final class RadioViewModel {
         (currentStation, errorMessage) = (station, nil)
         stationSwitchTask?.cancel()
         audioHost?.clearStagedNext()
-        (stagedMeta, stagedToken) = (nil, nil)
+        (stagedMeta, stagedToken, stagedHostGeneration, needsPrebufferOnResume) = (nil, nil, nil, false)
         guard playbackState == .playing || playbackState == .generating else { return }
         stationSwitchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
@@ -582,7 +612,7 @@ public final class RadioViewModel {
     public func applyComposerTune(station: FmStation, bpm: Int?, caption: String?, renderMode: MusicRenderMode, playNow: Bool, popToRoot: Bool = true) {
         stationSwitchTask?.cancel()
         audioHost?.clearStagedNext()
-        (stagedMeta, stagedToken) = (nil, nil)
+        (stagedMeta, stagedToken, stagedHostGeneration, needsPrebufferOnResume) = (nil, nil, nil, false)
         (previewPaletteIndex, composerDraft) = (nil, nil)
         composerStationEdits.removeAll()
         if station.id != currentStation.id { previousStationFrequencyMhz = currentStation.frequencyMhz }
@@ -884,6 +914,7 @@ public final class RadioViewModel {
         hostEpoch &+= 1
         let expected = hostEpoch
         (desiredLaunch, pendingSilentModelLoad, activeMeta, stagedMeta, stagedToken, lastCompletedSegId, userStopped) = (nil, nil, nil, nil, nil, nil, true)
+        (stagedHostGeneration, needsPrebufferOnResume) = (nil, false)
         (playbackState, elapsedMs, lastElapsedReportedMs, durationMs, currentTrackIsFavorite) = (.idle, 0, 0, 0, false)
         (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (false, 0, 0, "")
         audioHost = AppleAudioHost(
@@ -913,7 +944,7 @@ public final class RadioViewModel {
     }
 
     private func prepareFreshTrackSpec(for station: FmStation, overrideLyrics: String?, overrideLyricId: String?) -> FreshTrackSpec? {
-        let seed = UInt64.random(in: 1...UInt64(UInt32.max))
+        let seed = seedGenerator()
         var (lyrics, lyricId) = (overrideLyrics ?? station.defaultLyrics, overrideLyricId)
         if overrideLyrics == nil && isLyricLocked && !currentLyrics.isEmpty {
             (lyrics, lyricId) = (currentLyrics, activeMeta?.lyricId)
@@ -958,6 +989,7 @@ public final class RadioViewModel {
 
     private func startFreshTrack(for station: FmStation, overrideLyrics: String?, overrideLyricId: String?, forceFresh: Bool) {
         (userStopped, stagedMeta, stagedToken, desiredLaunch, lastCompletedSegId) = (false, nil, nil, nil, nil)
+        (stagedHostGeneration, needsPrebufferOnResume) = (nil, false)
         if let prev = activeMeta { historyStack.append(prev) }
         let lockActive = isLyricLocked && !currentLyrics.isEmpty
         if !forceFresh && !isDemoMode && !lockActive, let next = pickScheduledLocalMeta(stationId: station.id, excludeId: nil) {
@@ -993,14 +1025,14 @@ public final class RadioViewModel {
                 isInstrumentalAutoTitle: next.lyrics.isEmpty && next.lyricId == nil
             )
             let subtitle = station.displayName(in: resolvedLanguage)
-            (stagedMeta, stagedToken) = (next, tok)
+            (stagedMeta, stagedToken, stagedHostGeneration) = (next, tok, expectedGen)
             cacheTrackMeta(next)
             Task.detached(priority: .utility) { [weak self] in
                 let ok = (try? host.stageNextWav(url: url, segmentId: next.id, transitionStyle: .albumBreathingGap, title: title, subtitle: subtitle, expectedGeneration: expectedGen, expectedStageToken: tok)) ?? false
                 await MainActor.run { [weak self] in
                     guard let self, self.hostEpoch == expEpoch, self.stagedToken == tok else { return }
                     if !ok || self.currentStation.id != expStationId || self.activeMeta?.id != expSegId {
-                        (self.stagedMeta, self.stagedToken) = (nil, nil)
+                        (self.stagedMeta, self.stagedToken, self.stagedHostGeneration) = (nil, nil, nil)
                     }
                 }
             }
@@ -1011,7 +1043,7 @@ public final class RadioViewModel {
             return
         }
         guard let spec = prepareFreshTrackSpec(for: station, overrideLyrics: nil, overrideLyricId: nil) else { return }
-        (stagedMeta, stagedToken) = (spec.meta, nil)
+        (stagedMeta, stagedToken, stagedHostGeneration) = (spec.meta, nil, audioHost?.currentGeneration)
         cacheTrackMeta(spec.meta)
         audioHost?.stageNextStream(requestJson: spec.requestJson, segmentId: spec.meta.id, saveWavPath: spec.saveWavPath, transitionStyle: .albumBreathingGap, title: spec.meta.title, subtitle: station.displayName(in: resolvedLanguage))
     }
@@ -1126,6 +1158,7 @@ public final class RadioViewModel {
         stationSwitchTask?.cancel()
         switchStationForTrack(meta.stationId)
         (userStopped, stagedMeta, stagedToken, desiredLaunch, activeMeta, lastCompletedSegId) = (false, nil, nil, nil, meta, nil)
+        (stagedHostGeneration, needsPrebufferOnResume) = (nil, false)
         (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (false, 0, 0, "")
         (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (meta.title, meta.lyrics, nil, trackStore.isFavorite(id: meta.id))
         (elapsedMs, lastElapsedReportedMs, durationMs) = (0, 0, meta.durationMs)
@@ -1149,15 +1182,20 @@ public final class RadioViewModel {
         case .stateChanged(let next, let segId):
             if next == .idle {
                 if !userStopped, let curId = activeMeta?.id, lastCompletedSegId == curId {
-                    (stagedMeta, stagedToken) = (nil, nil)
+                    (stagedMeta, stagedToken, stagedHostGeneration, needsPrebufferOnResume) = (nil, nil, nil, false)
                     startFreshTrack(for: currentStation, overrideLyrics: nil, overrideLyricId: nil, forceFresh: false)
                     return
                 }
+                needsPrebufferOnResume = false
                 playbackState = .idle
                 return
             }
             if let segId, let cur = activeMeta?.id, segId != cur && stagedMeta?.id != segId { return }
             playbackState = next
+            if next == .playing && needsPrebufferOnResume {
+                needsPrebufferOnResume = false
+                scheduleBackgroundPrebufferIfEligible()
+            }
         case .progress(_, let snap): progress = snap
         case .position(_, let elapsed, let duration):
             let delta = max(0, elapsed - lastElapsedReportedMs)
@@ -1203,18 +1241,18 @@ public final class RadioViewModel {
 
     private func handleStagedActivation(segId: String, isStream: Bool) -> Bool {
         if isLyricLocked && !currentLyrics.isEmpty && stagedMeta?.lyrics != currentLyrics {
-            (stagedMeta, stagedToken) = (nil, nil)
+            (stagedMeta, stagedToken, stagedHostGeneration, needsPrebufferOnResume) = (nil, nil, nil, false)
             audioHost?.stop()
             startFreshTrack(for: currentStation, overrideLyrics: currentLyrics, overrideLyricId: activeMeta?.lyricId, forceFresh: true)
             return false
         }
         guard let next = stagedMeta, next.id == segId else { return false }
         if next.stationId != currentStation.id {
-            (stagedMeta, stagedToken) = (nil, nil)
+            (stagedMeta, stagedToken, stagedHostGeneration) = (nil, nil, nil)
             return false
         }
         if let prev = activeMeta { historyStack.append(prev) }
-        (activeMeta, stagedMeta, stagedToken, lastCompletedSegId) = (next, nil, nil, nil)
+        (activeMeta, stagedMeta, stagedToken, stagedHostGeneration, lastCompletedSegId) = (next, nil, nil, nil, nil)
         (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (next.title, next.lyrics, nil, trackStore.isFavorite(id: next.id))
         (elapsedMs, lastElapsedReportedMs, durationMs) = (0, 0, next.durationMs)
         if isStream {

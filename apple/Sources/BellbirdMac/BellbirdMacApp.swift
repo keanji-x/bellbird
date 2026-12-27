@@ -99,19 +99,17 @@ struct BellbirdMacApp: App {
         do {
             let trackStore = try AppleTrackStore(rootDirectory: dataDir.appendingPathComponent("tracks", isDirectory: true))
             let modelStore = try AppleModelStore(modelsRoot: dataDir.appendingPathComponent("models", isDirectory: true))
-            let sysLang = Self.startupLanguage()
-            let zh = sysLang == .chinese
-            var modelError: String?
+            var mountError: Error?
             if modelStore.activePack() == nil, let modelDir = MacPlatformServices.envValue("BELLBIRD_MODEL_DIR") {
                 do {
                     try modelStore.registerLocalDirectory(at: URL(fileURLWithPath: (modelDir as NSString).expandingTildeInPath, isDirectory: true))
                 } catch {
-                    modelError = RadioViewModel.friendlyModelError(error, fallback: zh ? "挂载模型目录失败" : "Couldn’t mount model directory", language: sysLang)
+                    mountError = error
                 }
             }
             let vm = RadioViewModel(realEngine: client, trackStore: trackStore, modelStore: modelStore)
             if !isNativeBridgeLinked && !vm.isDemoMode { vm.toggleDemoMode() }
-            vm.errorMessage = modelError
+            if let mountError { vm.reportModelError(mountError, action: .mount) }
             let level = AppleThermalLevel(processInfoState: ProcessInfo.processInfo.thermalState)
             vm.thermalLevel = level
             client.notifyThermalStatus(level)

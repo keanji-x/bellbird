@@ -66,7 +66,7 @@ enum MacPlatformServices {
     static func importBbpackWithPrompt(at url: URL, into viewModel: RadioViewModel) {
         let zh = viewModel.resolvedLanguage == .chinese
         guard let pubHex = promptTrustedPublicKeyHex(isChinese: zh) else {
-            viewModel.statusMessage = zh ? "已取消或公钥格式无效（需 64 位小写十六进制）" : "Cancelled or invalid key format (64 lowercase hex chars required)"
+            viewModel.reportStatusNotice(.invalidPublicKey)
             return
         }
         viewModel.importBbpack(at: url, trustedPublicKeyHex: pubHex)
@@ -112,8 +112,7 @@ enum MacPlatformServices {
             }
         }
         if !handled {
-            let zh = viewModel.resolvedLanguage == .chinese
-            viewModel.statusMessage = zh ? "请拖放本地模型目录或 .bbpack 文件" : "Drop a local model directory or .bbpack file"
+            viewModel.reportStatusNotice(.invalidDroppedModel)
         }
     }
 

@@ -101,6 +101,7 @@ public struct BellbirdStrings: Equatable, Sendable {
     public let progressLabel, importProgressLabel, modelPrepProgressLabel: String
 
     // Toasts & Status
+    public let invalidPublicKey, invalidDroppedModel: String
     public let archiveBeforeFavorite, favoritedToast, unfavoritedToast: String
     public let draftSavedToast, waitForModelOp, modelMountedToast, modelSwitchedToast: String
     public let modelImportedToast, modelReadyToast, switchedToDemoToast, switchedToLocalToast: String
@@ -202,6 +203,8 @@ public struct BellbirdStrings: Equatable, Sendable {
         unlinkMessage: "Removes the link only. Local files remain untouched.",
         deletePackMessage: "Removes the imported model files from app storage.",
         selectStationCta: "Select Station", progressLabel: "Preparation progress", importProgressLabel: "Import progress", modelPrepProgressLabel: "Model preparation progress",
+        invalidPublicKey: "Cancelled or invalid key format (64 lowercase hex chars required)",
+        invalidDroppedModel: "Drop a local model directory or .bbpack file",
         archiveBeforeFavorite: "Available to favorite once archived", favoritedToast: "Added to Favorites", unfavoritedToast: "Removed from Favorites",
         draftSavedToast: "Draft saved", waitForModelOp: "Wait for the current model operation to finish",
         modelMountedToast: "Local model mounted", modelSwitchedToast: "Model switched", modelImportedToast: "Model imported", modelReadyToast: "Model ready",
@@ -255,6 +258,8 @@ public struct BellbirdStrings: Equatable, Sendable {
         unlinkMessage: "仅解除目录关联，不会删除硬盘上的原始文件。",
         deletePackMessage: "将从应用目录中永久删除该模型包文件。",
         selectStationCta: "选定电台", progressLabel: "准备进度", importProgressLabel: "导入进度", modelPrepProgressLabel: "模型准备进度",
+        invalidPublicKey: "已取消或公钥格式无效（需 64 位小写十六进制）",
+        invalidDroppedModel: "请拖放本地模型目录或 .bbpack 文件",
         archiveBeforeFavorite: "音频归档后可收藏", favoritedToast: "已收藏", unfavoritedToast: "已取消收藏",
         draftSavedToast: "已保存词稿", waitForModelOp: "请等待当前模型操作完成",
         modelMountedToast: "已挂载本地模型", modelSwitchedToast: "已切换模型", modelImportedToast: "模型已导入", modelReadyToast: "模型已就绪",

@@ -124,7 +124,7 @@ public struct LibraryView: View {
                                         if let url = viewModel.favoriteWavUrl(id: fav.id) {
                                             onRevealFile(url)
                                         } else {
-                                            viewModel.statusMessage = s.audioFileMissing
+                                            viewModel.reportStatusNotice(.missingAudioFile)
                                         }
                                     }
                                 }
