@@ -42,30 +42,33 @@ public struct BraunGlassButtonStyle: ButtonStyle {
     }
 }
 
-public struct BraunEtchedTextFieldStyle: TextFieldStyle {
-    public var isFocused: Bool
-    public init(isFocused: Bool = false) { self.isFocused = isFocused }
-    public func _body(configuration: TextField<Self._Label>) -> some View {
-        BodyView(configuration: configuration, isFocused: isFocused)
+public struct BraunEtchedFieldModifier: ViewModifier {
+    public let isFocused: Bool
+    @Environment(\.braunPalette) private var pal
+
+    public init(isFocused: Bool = false) {
+        self.isFocused = isFocused
     }
-    private struct BodyView<Content: View>: View {
-        let configuration: Content
-        let isFocused: Bool
-        @Environment(\.braunPalette) private var pal
-        var body: some View {
-            configuration
-                .textFieldStyle(.plain)
-                .font(.system(size: 15.5))
-                .foregroundStyle(pal.ink)
-                .tint(pal.accent)
-                .padding(.vertical, 10)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(isFocused ? pal.accent : pal.hairline)
-                        .frame(height: isFocused ? 1.5 : BraunMetrics.hairlineWidth)
-                        .animation(.easeOut(duration: 0.16), value: isFocused)
-                }
-        }
+
+    public func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .font(.system(size: 15.5))
+            .foregroundStyle(pal.ink)
+            .tint(pal.accent)
+            .padding(.vertical, 10)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(isFocused ? pal.accent : pal.hairline)
+                    .frame(height: isFocused ? 1.5 : BraunMetrics.hairlineWidth)
+                    .animation(.easeOut(duration: 0.16), value: isFocused)
+            }
+    }
+}
+
+public extension View {
+    func braunEtchedField(isFocused: Bool = false) -> some View {
+        modifier(BraunEtchedFieldModifier(isFocused: isFocused))
     }
 }
 

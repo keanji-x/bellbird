@@ -8,10 +8,6 @@ public struct BraunCrystalProgressBar: View {
     public let onSeekStart, onSeekChanged, onSeekEnd: ((Double) -> Void)?
 
     @Environment(\.braunPalette) private var pal
-    @State private var isDragging = false
-    @State private var dragSessionId: AnyHashable?
-    @State private var lastDragProgress: Double?
-    private static let trackInset: CGFloat = 10
 
     public init(
         progress: Double, currentLabel: String, endLabel: String, divisions: Int = 32,
@@ -24,11 +20,6 @@ public struct BraunCrystalProgressBar: View {
 
     public static func clampedProgress(_ raw: Double) -> Double { raw.isFinite ? min(1, max(0, raw)) : 0 }
 
-    private func dxToProgress(_ x: CGFloat, width: CGFloat) -> Double {
-        let span = width - Self.trackInset * 2
-        return span > 0 ? Self.clampedProgress(Double((x - Self.trackInset) / span)) : 0
-    }
-
     public var body: some View {
         let clamped = Self.clampedProgress(progress)
         let seekEnabled = onSeekStart != nil || onSeekChanged != nil || onSeekEnd != nil
@@ -40,37 +31,61 @@ public struct BraunCrystalProgressBar: View {
             }
             .font(.system(size: 11.5, weight: .medium)).monospacedDigit().tracking(0.4).foregroundStyle(pal.inkSecondary)
 
-            GeometryReader { proxy in
-                let width = max(0, proxy.size.width)
-                Canvas { ctx, size in drawCrystal(in: &ctx, size: size, progress: clamped) }
-                    .frame(height: 28)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            guard seekEnabled else { return }
-                            let next = dxToProgress(value.location.x, width: width)
-                            if !isDragging {
-                                (isDragging, dragSessionId) = (true, seekSessionKey)
-                                onSeekStart?(next)
-                            } else if dragSessionId != seekSessionKey { return }
-                            lastDragProgress = next
-                            onSeekChanged?(next)
-                        }
-                        .onEnded { value in
-                            guard seekEnabled, isDragging else { return }
-                            let matches = dragSessionId == seekSessionKey
-                            let finalVal = lastDragProgress ?? dxToProgress(value.location.x, width: width)
-                            (isDragging, dragSessionId, lastDragProgress) = (false, nil, nil)
-                            if matches { onSeekEnd?(finalVal) }
-                        })
-            }
+            CrystalTrackSurface(
+                progress: clamped, divisions: divisions, seekEnabled: seekEnabled,
+                onSeekStart: onSeekStart, onSeekChanged: onSeekChanged, onSeekEnd: onSeekEnd
+            )
+            .id(seekSessionKey)
             .frame(height: 44)
-            .onChange(of: seekSessionKey) { (isDragging, dragSessionId, lastDragProgress) = (false, nil, nil) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(currentLabel) / \(endLabel)")
+    }
+}
+
+private struct CrystalTrackSurface: View {
+    let progress: Double
+    let divisions: Int
+    let seekEnabled: Bool
+    let onSeekStart, onSeekChanged, onSeekEnd: ((Double) -> Void)?
+
+    @Environment(\.braunPalette) private var pal
+    @State private var isDragging = false
+    @State private var lastDragProgress: Double?
+    private static let trackInset: CGFloat = 10
+
+    private func dxToProgress(_ x: CGFloat, width: CGFloat) -> Double {
+        let span = width - Self.trackInset * 2
+        return span > 0 ? BraunCrystalProgressBar.clampedProgress(Double((x - Self.trackInset) / span)) : 0
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(0, proxy.size.width)
+            let activeProgress = lastDragProgress ?? progress
+            Canvas { ctx, size in drawCrystal(in: &ctx, size: size, progress: activeProgress) }
+                .frame(height: 28)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard seekEnabled else { return }
+                        let next = dxToProgress(value.location.x, width: width)
+                        if !isDragging {
+                            isDragging = true
+                            onSeekStart?(next)
+                        }
+                        lastDragProgress = next
+                        onSeekChanged?(next)
+                    }
+                    .onEnded { value in
+                        guard seekEnabled, isDragging else { return }
+                        let finalVal = lastDragProgress ?? dxToProgress(value.location.x, width: width)
+                        (isDragging, lastDragProgress) = (false, nil)
+                        onSeekEnd?(finalVal)
+                    })
+        }
     }
 
     private func strokeLine(_ ctx: inout GraphicsContext, _ a: CGPoint, _ b: CGPoint, _ color: Color, _ width: CGFloat) {
