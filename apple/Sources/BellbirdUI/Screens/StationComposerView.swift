@@ -14,6 +14,7 @@ public struct StationComposerView: View {
     @State private var caption: String
     @State private var renderMode: MusicRenderMode
     @State private var isPromptExpanded: Bool
+    @State private var palettePreviewTask: Task<Void, Never>?
 
     private static let minBpm = 40
     private static let maxBpm = 240
@@ -54,6 +55,27 @@ public struct StationComposerView: View {
         )
     }
 
+    private func cancelPalettePreview() {
+        palettePreviewTask?.cancel()
+        palettePreviewTask = nil
+    }
+
+    private func flushPreviewPalette() {
+        cancelPalettePreview()
+        viewModel.previewPaletteIndex = selectedStation.paletteIndex
+    }
+
+    private func schedulePalettePreview(_ index: Int) {
+        palettePreviewTask?.cancel()
+        palettePreviewTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                viewModel.previewPaletteIndex = index
+            }
+        }
+    }
+
     private func previewStation(_ st: FmStation) {
         guard st.id != selectedStation.id else { return }
         syncStationEdit()
@@ -67,7 +89,7 @@ public struct StationComposerView: View {
             caption = st.caption
             isPromptExpanded = !st.isBuiltIn
         }
-        viewModel.previewPaletteIndex = st.paletteIndex
+        schedulePalettePreview(st.paletteIndex)
         stageDraft()
     }
 
@@ -94,27 +116,13 @@ public struct StationComposerView: View {
     public var body: some View {
         let sortedStations = viewModel.stations.sorted { $0.frequencyMhz < $1.frequencyMhz }
         let headerTitle = panelStyle == .fullPage ? s.composerFullTitle : s.composerCompactTitle
-        let createTitle = panelStyle == .fullPage ? s.newStationFull : s.newStationCompact
 
         VStack(spacing: 0) {
             ChassisHeaderBar(headerTitle, onBack: {
+                cancelPalettePreview()
                 (viewModel.previewPaletteIndex, viewModel.composerDraft) = (nil, nil)
                 viewModel.popRoute()
-            }) {
-                Button {
-                    stageDraft()
-                    viewModel.navigate(to: .stationEditor(nil))
-                } label: {
-                    HStack(spacing: 4) {
-                        BraunIcon(.plus, size: 13, color: pal.accent)
-                        Text(createTitle)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(pal.accent)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
+            })
 
             ViewThatFits(in: .vertical) {
                 composerBody(sortedStations: sortedStations)
@@ -125,6 +133,7 @@ public struct StationComposerView: View {
 
             HStack(spacing: 10) {
                 Button(s.generateAndPlay) {
+                    cancelPalettePreview()
                     viewModel.applyComposerTune(
                         station: selectedStation,
                         bpm: bpm,
@@ -136,16 +145,21 @@ public struct StationComposerView: View {
                 .buttonStyle(BraunPrimaryButtonStyle())
 
                 Button(s.writeLyrics) {
+                    flushPreviewPalette()
                     stageDraft()
                     viewModel.navigate(to: .lyrics(nil))
                 }
                 .buttonStyle(BraunGlassButtonStyle())
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 14)
         }
         .onAppear {
             viewModel.previewPaletteIndex = selectedStation.paletteIndex
+        }
+        .onDisappear {
+            cancelPalettePreview()
         }
         .onChange(of: caption) { _, _ in
             syncStationEdit()
@@ -156,6 +170,7 @@ public struct StationComposerView: View {
         }
         .onChange(of: viewModel.composerDraft) { _, draft in
             guard let draft, draft != ComposerDraft(station: selectedStation, bpm: bpm, caption: caption, renderMode: renderMode) else { return }
+            cancelPalettePreview()
             selectedStation = draft.station
             bpm = clampBpm(draft.bpm)
             caption = draft.caption
@@ -171,6 +186,7 @@ public struct StationComposerView: View {
             isPromptExpanded = !updated.isBuiltIn || caption != updated.caption
         }
         .onChange(of: viewModel.stations) { _, list in
+            cancelPalettePreview()
             if let fresh = list.first(where: { $0.id == selectedStation.id }) {
                 if fresh != selectedStation {
                     viewModel.composerStationEdits.removeValue(forKey: fresh.id)
@@ -199,13 +215,23 @@ public struct StationComposerView: View {
         let moodText = selectedStation.moodSummary(in: lang)
         let showSummary = selectedStation.isBuiltIn && !isCaptionModified && !isPromptExpanded && moodText != nil
 
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 18) {
             dualTumblerSection(sortedStations: sortedStations)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
                 if showSummary {
-                    compactSectionHeader(s.soundDescription, trailingTitle: s.editPrompt) {
-                        withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = true }
+                    compactSectionHeader(s.soundDescription) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) { isPromptExpanded = true }
+                        } label: {
+                            BraunIcon(.edit, size: 14, color: pal.accent)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, -7)
+                        .help(s.editPrompt)
+                        .accessibilityLabel(s.editPrompt)
                     }
                     Text(moodText ?? "")
                         .font(.system(size: 13))
@@ -237,7 +263,7 @@ public struct StationComposerView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 compactSectionHeader(s.quality)
                 BraunDetentBar(
                     options: [
@@ -263,20 +289,44 @@ public struct StationComposerView: View {
             let rightWidth = max(80, geo.size.width - gap - leftWidth)
             BraunGlassContainer(spacing: gap) {
                 HStack(alignment: .top, spacing: gap) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        compactSectionHeader(
-                            s.stationFrequency,
-                            trailingTitle: selectedStation.isBuiltIn ? nil : s.edit,
-                            onTrailingAction: selectedStation.isBuiltIn ? nil : {
-                                stageDraft()
-                                viewModel.navigate(to: .stationEditor(selectedStation))
+                    VStack(alignment: .leading, spacing: 8) {
+                        compactSectionHeader(s.stationFrequency) {
+                            HStack(spacing: 2) {
+                                if !selectedStation.isBuiltIn {
+                                    Button {
+                                        flushPreviewPalette()
+                                        stageDraft()
+                                        viewModel.navigate(to: .stationEditor(selectedStation))
+                                    } label: {
+                                        BraunIcon(.edit, size: 13, color: pal.accent)
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(s.editStationTitle)
+                                    .accessibilityLabel(s.editStationTitle)
+                                }
+                                Button {
+                                    flushPreviewPalette()
+                                    stageDraft()
+                                    viewModel.navigate(to: .stationEditor(nil))
+                                } label: {
+                                    BraunIcon(.plus, size: 13.5, color: pal.accent)
+                                        .frame(width: 28, height: 28)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help(s.newStationFull)
+                                .accessibilityLabel(s.newStationFull)
                             }
-                        )
+                            .padding(.trailing, -7)
+                        }
                         BraunTumblerWheel(
                             items: sortedStations,
                             selection: stationBinding,
-                            rowHeight: 44,
+                            rowHeight: 38,
                             visibleRows: 3,
+                            wrapAround: true,
                             semanticLabel: s.stationFrequency,
                             valueLabel: { "\($0.displayName(in: lang)) \($0.formattedFrequency) MHz" }
                         ) { st, isSelected in
@@ -285,7 +335,7 @@ public struct StationComposerView: View {
                     }
                     .frame(width: leftWidth)
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         compactSectionHeader(
                             s.tempo,
                             trailingTitle: bpmChanged ? s.reset : nil,
@@ -298,7 +348,7 @@ public struct StationComposerView: View {
                         BraunTumblerWheel(
                             items: Self.bpmValues,
                             selection: bpmBinding,
-                            rowHeight: 44,
+                            rowHeight: 38,
                             visibleRows: 3,
                             semanticLabel: s.tempo,
                             valueLabel: { "\($0) BPM" }
@@ -310,7 +360,7 @@ public struct StationComposerView: View {
                 }
             }
         }
-        .frame(height: 156)
+        .frame(height: 140)
     }
 
     private func stationWheelRow(_ st: FmStation, isSelected: Bool) -> some View {
@@ -354,7 +404,7 @@ public struct StationComposerView: View {
         }
     }
 
-    private func compactSectionHeader(_ title: String, trailingTitle: String? = nil, onTrailingAction: (() -> Void)? = nil) -> some View {
+    private func compactSectionHeader<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
@@ -362,6 +412,13 @@ public struct StationComposerView: View {
                 .foregroundStyle(pal.iconMuted)
                 .lineLimit(1)
             Spacer(minLength: 4)
+            trailing()
+        }
+        .frame(height: 18)
+    }
+
+    private func compactSectionHeader(_ title: String, trailingTitle: String? = nil, onTrailingAction: (() -> Void)? = nil) -> some View {
+        compactSectionHeader(title) {
             if let trailingTitle, !trailingTitle.isEmpty {
                 if let onTrailingAction {
                     Button(action: onTrailingAction) {
@@ -380,7 +437,6 @@ public struct StationComposerView: View {
                 }
             }
         }
-        .frame(height: 18)
     }
 }
 

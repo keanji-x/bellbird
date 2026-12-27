@@ -5,12 +5,17 @@ public struct RadioPlatformActions: Sendable {
     public let onPickLocalModelDirectory: (@MainActor @Sendable () -> Void)?
     public let onPickBbpackFile: (@MainActor @Sendable () -> Void)?
     public let onRevealWavFile: (@MainActor @Sendable (URL) -> Void)?
+    public let onSelectionHaptic: (@MainActor @Sendable () -> Void)?
     public init(
         onPickLocalModelDirectory: (@MainActor @Sendable () -> Void)? = nil,
         onPickBbpackFile: (@MainActor @Sendable () -> Void)? = nil,
-        onRevealWavFile: (@MainActor @Sendable (URL) -> Void)? = nil
+        onRevealWavFile: (@MainActor @Sendable (URL) -> Void)? = nil,
+        onSelectionHaptic: (@MainActor @Sendable () -> Void)? = nil
     ) {
-        (self.onPickLocalModelDirectory, self.onPickBbpackFile, self.onRevealWavFile) = (onPickLocalModelDirectory, onPickBbpackFile, onRevealWavFile)
+        self.onPickLocalModelDirectory = onPickLocalModelDirectory
+        self.onPickBbpackFile = onPickBbpackFile
+        self.onRevealWavFile = onRevealWavFile
+        self.onSelectionHaptic = onSelectionHaptic
     }
 }
 
@@ -82,9 +87,13 @@ struct ChassisHeaderBar<Trailing: View>: View {
 
             if panelStyle != .fullPage, let closePanel {
                 Button(action: closePanel) {
-                    BraunIcon(.close, size: 15, color: pal.iconMuted)
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
+                    Circle()
+                        .fill(pal.ink.opacity(pal.isLight ? 0.08 : 0.12))
+                        .frame(width: 28, height: 28)
+                        .overlay {
+                            BraunIcon(.close, size: 11.5, color: pal.inkSecondary)
+                        }
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(s.close)
@@ -130,7 +139,6 @@ private struct ChassisGlassDrawer<Content: View>: View {
     private let content: Content
     @Environment(\.braunPalette) private var pal
     @Environment(\.braunStrings) private var s
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @GestureState private var handleDragOffset: CGFloat = 0
     @State private var headerDrag = DrawerDragController()
@@ -179,27 +187,12 @@ private struct ChassisGlassDrawer<Content: View>: View {
             content
                 .environment(\.drawerDragController, headerDrag)
         }
-        .background {
-            drawerShape.fill(
-                reduceTransparency
-                    ? pal.sheetBackground
-                    : pal.sheetBackground.opacity(pal.isLight ? 0.72 : 0.68)
-            )
-        }
-        .overlay(alignment: .top) {
-            drawerShape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [pal.seamLight.opacity(pal.isLight ? 0.92 : 0.70), .clear],
-                        startPoint: .top,
-                        endPoint: .center
-                    ),
-                    lineWidth: BraunMetrics.hairlineWidth
-                )
-                .allowsHitTesting(false)
-        }
         .clipShape(drawerShape)
-        .modifier(BraunGlassSurface(shape: drawerShape, interactive: false))
+        .modifier(BraunGlassSurface(
+            shape: drawerShape,
+            interactive: false,
+            tint: pal.sheetBackground.opacity(pal.isLight ? 0.24 : 0.28)
+        ))
         .offset(y: max(-16, handleDragOffset + headerDrag.offset))
         .animation(handleDragOffset == 0 ? returnAnim : nil, value: handleDragOffset)
         .onDisappear { headerDrag.offset = 0 }
@@ -213,7 +206,6 @@ public struct RadioRootView: View {
     public let actions: RadioPlatformActions
     public let topSafeInset: CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isMiniLayout = false
 
     public init(viewModel: RadioViewModel, actions: RadioPlatformActions = RadioPlatformActions(), topSafeInset: CGFloat = 0) {
@@ -288,6 +280,7 @@ public struct RadioRootView: View {
         .environment(\.braunPalette, pal)
         .environment(\.braunStrings, s)
         .environment(\.braunLanguage, lang)
+        .environment(\.braunSelectionHaptic, actions.onSelectionHaptic)
         .environment(\.locale, lang.locale)
         .preferredColorScheme(pal.preferredColorScheme)
         .focusable()
@@ -425,15 +418,12 @@ public struct RadioRootView: View {
                     .environment(\.braunPanelStyle, .sideInspector)
                     .environment(\.braunPanelIsRoot, viewModel.routeStack.count == 1)
                     .environment(\.braunClosePanel, { viewModel.popToRoot() })
-                    .background(
-                        panelShape.fill(
-                            reduceTransparency
-                                ? pal.sheetBackground
-                                : pal.sheetBackground.opacity(pal.isLight ? 0.68 : 0.62)
-                        )
-                    )
                     .clipShape(panelShape)
-                    .modifier(BraunGlassSurface(shape: panelShape, interactive: false))
+                    .modifier(BraunGlassSurface(
+                        shape: panelShape,
+                        interactive: false,
+                        tint: pal.sheetBackground.opacity(pal.isLight ? 0.24 : 0.28)
+                    ))
                     .frame(minWidth: 340, maxWidth: 460)
                     .padding(.top, topSafeInset + 12)
                     .padding(.bottom, 18)

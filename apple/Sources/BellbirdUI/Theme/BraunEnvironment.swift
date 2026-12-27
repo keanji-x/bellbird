@@ -25,6 +25,7 @@ public extension EnvironmentValues {
     @Entry var braunPanelStyle: BraunPanelStyle = .fullPage
     @Entry var braunPanelIsRoot: Bool = true
     @Entry var braunClosePanel: (@MainActor @Sendable () -> Void)? = nil
+    @Entry var braunSelectionHaptic: (@MainActor @Sendable () -> Void)? = nil
 }
 
 private struct BraunPrimaryStyleBody<Content: View>: View {
@@ -137,12 +138,13 @@ public struct BraunGlassContainer<Content: View>: View {
 public struct BraunGlassSurface<S: InsettableShape>: ViewModifier {
     public let shape: S
     public let interactive: Bool
+    public let tint: Color?
     @Environment(\.braunPalette) private var pal
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.displayScale) private var displayScale
-    public init(shape: S, interactive: Bool = false) {
+    public init(shape: S, interactive: Bool = false, tint: Color? = nil) {
         self.shape = shape
         self.interactive = interactive
+        self.tint = tint
     }
     @ViewBuilder
     public func body(content: Content) -> some View {
@@ -150,15 +152,29 @@ public struct BraunGlassSurface<S: InsettableShape>: ViewModifier {
             content.background(shape.fill(pal.sheetBackground)).overlay(shape.strokeBorder(pal.hairline, lineWidth: BraunMetrics.hairlineWidth))
         } else {
             #if compiler(>=6.2)
-            if #available(macOS 26.0, iOS 26.0, *) { content.glassEffect(.regular.interactive(interactive), in: shape) } else { fallbackGlass(content) }
+            if #available(macOS 26.0, iOS 26.0, *) {
+                if let tint {
+                    content.glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+                } else {
+                    content.glassEffect(.regular.interactive(interactive), in: shape)
+                }
+            } else {
+                fallbackGlass(content)
+            }
             #else
             fallbackGlass(content)
             #endif
         }
     }
     private func fallbackGlass(_ content: Content) -> some View {
-        let rim = LinearGradient(colors: [pal.seamLight.opacity(pal.isLight ? 0.90 : 0.68), pal.seamDark.opacity(pal.isLight ? 0.30 : 0.58)], startPoint: .top, endPoint: .bottom)
-        return content.background(.ultraThinMaterial, in: shape).overlay(shape.strokeBorder(rim, lineWidth: 1.0 / max(1.0, displayScale)))
+        content.background {
+            ZStack {
+                shape.fill(.ultraThinMaterial)
+                if let tint {
+                    shape.fill(tint)
+                }
+            }
+        }
     }
 }
 
@@ -176,11 +192,11 @@ private struct BraunGlassSelectionIDModifier<ID: Hashable & Sendable>: ViewModif
 }
 
 public extension View {
-    func braunGlassSurface(cornerRadius: CGFloat = 12, interactive: Bool = false) -> some View {
-        modifier(BraunGlassSurface(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: interactive))
+    func braunGlassSurface(cornerRadius: CGFloat = 12, interactive: Bool = false, tint: Color? = nil) -> some View {
+        modifier(BraunGlassSurface(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: interactive, tint: tint))
     }
-    func braunGlassCapsule(interactive: Bool = false) -> some View {
-        modifier(BraunGlassSurface(shape: Capsule(), interactive: interactive))
+    func braunGlassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
+        modifier(BraunGlassSurface(shape: Capsule(), interactive: interactive, tint: tint))
     }
     func braunGlassSelectionID(_ id: some Hashable & Sendable, in namespace: Namespace.ID) -> some View {
         modifier(BraunGlassSelectionIDModifier(id: id, namespace: namespace))

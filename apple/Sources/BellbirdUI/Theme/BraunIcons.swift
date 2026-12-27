@@ -3,7 +3,7 @@ import SwiftUI
 public enum BraunSymbol: CaseIterable, Sendable {
     case music, npuBolt, cpu, sliders, skipPrevious, skipNext
     case heart, heartFilled, musicList, settings, lock, lockOpen
-    case back, plus, trash, waveform, folder, check
+    case back, plus, trash, waveform, folder, check, edit
     case close, chevronDown, chevronRight, play, pause, stop, more
 
     public var isFilled: Bool {
@@ -140,6 +140,14 @@ public struct BraunSymbolShape: Shape {
             q(3.4, 17, 3.4, 19)
             p.closeSubpath()
         case .check: p.addLines([pt(5.4, 12.6), pt(10, 17.2), pt(18.8, 7.4)])
+        case .edit:
+            p.move(to: pt(4.3, 19.7))
+            p.addLine(to: pt(5.4, 15.3))
+            p.addLine(to: pt(15.9, 4.8))
+            q(19.2, 8.1, 19.75, 4.25)
+            p.addLine(to: pt(8.7, 18.6))
+            p.closeSubpath()
+            ln(14.1, 6.6, 17.4, 9.9)
         case .close:
             ln(6.5, 6.5, 17.5, 17.5)
             ln(17.5, 6.5, 6.5, 17.5)
