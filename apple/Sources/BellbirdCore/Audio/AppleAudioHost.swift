@@ -1,716 +1,845 @@
 import Dispatch
 import Foundation
-#if canImport(Darwin)
-import Darwin
-#elseif canImport(Glibc)
-import Glibc
-#endif
 
-/// Validation and I/O errors thrown by `AppleAudioHost`.
 public enum AudioHostError: Error, Equatable, Sendable {
     case invalidWavPath(String), symlinkNotAllowed(String)
     case fileTooLarge(bytes: Int, limit: Int), invalidWavFormat(String), ioFailure(String)
 }
 
-/// Ordered events emitted by `AppleAudioHost` on its serial event queue.
 public enum AudioHostEvent: Equatable, Sendable {
-    case stateChanged(MusicPlaybackState, segmentId: String?), progress(segmentId: String, MusicProgressSnapshot)
-    case position(segmentId: String, elapsedMs: Int, durationMs: Int), streamArchived(segmentId: String, path: String, durationMs: Int)
-    case stagedTrackActivated(segmentId: String, url: URL, transitionStyle: RadioTransitionStyle), trackCompleted(segmentId: String)
-    case renderedToWav(outUrl: URL, outcome: MusicRenderOutcome), failed(segmentId: String?, message: String)
+    case stateChanged(MusicPlaybackState, segmentId: String?)
+    case progress(segmentId: String, MusicProgressSnapshot)
+    case position(segmentId: String, elapsedMs: Int, durationMs: Int)
+    case streamArchived(segmentId: String, path: String, durationMs: Int)
+    case stagedTrackActivated(segmentId: String, url: URL, transitionStyle: RadioTransitionStyle)
+    case trackCompleted(segmentId: String)
+    case renderedToWav(outUrl: URL, outcome: MusicRenderOutcome)
+    case failed(segmentId: String?, message: String)
 }
 
-/// Monotonically sequenced envelope wrapping every `AudioHostEvent`.
 public struct AudioHostEventEnvelope: Equatable, Sendable {
-    public let seq: UInt64; public let event: AudioHostEvent
-    public init(seq: UInt64, event: AudioHostEvent) { self.seq = seq; self.event = event }
+    public let seq: UInt64
+    public let event: AudioHostEvent
+    public init(seq: UInt64, event: AudioHostEvent) {
+        self.seq = seq
+        self.event = event
+    }
 }
 
-/// Dumb 5-primitive audio speaker (no station presets, lyrics, or scheduler rules).
-/// Invariant (A7): `stateLock` guards only metadata swaps; zero locks span FFI, disk I/O, port calls, or heavy ARC drops.
+/// Minimal 5-primitive audio speaker (no presets, lyrics, or scheduler rules; A7 lock-free I/O).
 public final class AppleAudioHost: @unchecked Sendable {
     public static let sampleRate: UInt32 = 48_000, channels: UInt16 = 2, bitsPerSample: UInt16 = 16
     public static let frameBytes = 4, streamChunkBytes = 38_400, streamTailHoldBytes = 76_800
     public static let maxWavFileBytes = 24 * 1024 * 1024, maxStreamArchiveBytes = 48 * 1024 * 1024
-    public static let minArchivePlayedFrames = 480_000
-    public static let harmonicCrossfadeFrames = 72_000, albumTailFadeFrames = 57_600
-    public static let albumGapFrames = 28_800, albumHeadFadeFrames = 7_200, harmonicHeadFadeFrames = 1_920
+    public static let minArchivePlayedFrames = 480_000, harmonicCrossfadeFrames = 72_000
+    public static let albumTailFadeFrames = 57_600, albumGapFrames = 28_800
+    public static let albumHeadFadeFrames = 7_200, harmonicHeadFadeFrames = 1_920
     public static let tailRetentionBytes = harmonicCrossfadeFrames * frameBytes
     private static let outputQueueKey = DispatchSpecificKey<Bool>()
 
+    private struct TrackMeta: Sendable {
+        var segId: String?
+        var title = ""
+        var subtitle: String?
+        var durationMs = 0
+        var elapsedMs = 0
+    }
     private struct StagedTrack: Sendable {
-        let version: UInt64; let segmentId: String; let url: URL; let pcm: Data
-        let transitionStyle: RadioTransitionStyle; let title: String; let subtitle: String?
+        let version: UInt64
+        let segId: String
+        let url: URL
+        let pcm: Data
+        let style: RadioTransitionStyle
+        let title: String
+        let subtitle: String?
     }
-    private struct PrecommittedTrack: Sendable {
-        let track: StagedTrack; let gen: UInt64; let epoch: UInt64; let totalFrames: Int; let tailPcm: Data?; let hasTail: Bool
-        var inFlightChunks: Int; var earlyBodyConsumedFrames = 0; var earlyBodyDone = false; var earlyPlayedFrames = 0
+    private struct ArchiveState: Sendable {
+        let segId: String, path: String, hostGen: UInt64, archiveEpoch: UInt64, token: BellbirdCancelToken
+        var engineGen: UInt64?, pcm = Data(), eof = false, busy = false, totalFrames = 0, playedFrames = 0
     }
-    private struct TransitionPlan: Sendable { let leadOutA: Data; let silenceGapFrames: Int; let trackBPcm: Data }
-    private struct TrackMetadata: Sendable { var segmentId: String?; var title = ""; var subtitle: String?; var durationMs = 0; var elapsedMs = 0 }
-    private struct StreamArchiveState: Sendable {
-        let segmentId: String; let saveWavPath: String; let hostGeneration: UInt64; let cancelToken: BellbirdCancelToken
-        var engineGeneration: UInt64? = nil; var pcm = Data(); var eofReached = false; var finalizing = false; var finalized = false
-        var totalFrames = 0; var playedFrames = 0
-    }
-    private struct ArchiveCandidate: Sendable {
-        let segmentId: String; let saveWavPath: String; let pcm: Data; let hostGeneration: UInt64; let engineGeneration: UInt64
-        let cancelToken: BellbirdCancelToken; let durationMs: Int
-    }
-    private struct InvalidatedResources: Sendable {
-        let token: BellbirdCancelToken?; let pcm: Data?; let tail: Data?; let archive: StreamArchiveState?; let staged: StagedTrack?; let precommitted: PrecommittedTrack?
-    }
-    private struct SplitPcm: Sendable { let body: Data; let tail: Data?; let hasTail: Bool }
     private struct OutputSlice: Sendable {
-        let data: Data; let hostGen: UInt64; let epoch: UInt64; let segmentId: String
-        let isStreamChunk: Bool; var lastUsesConsumed = false; var countsTowardProgress = true; var allowPrecommitted = false; var singleChunk = false
+        let data: Data, hostGen: UInt64, epoch: UInt64, segId: String, isStream: Bool
+        var lastConsumed = false, counts = true, single = false
     }
     private enum TrackPhase: Sendable { case streaming, wavBody, wavTail, done }
 
-    private let engine: any BellbirdEngineProtocol, outputPort: any AudioOutputPortProtocol, nowPlayingPort: any NowPlayingPortProtocol
-    private let onRemoteNext: (@Sendable () -> Void)?, onEvent: (@Sendable (AudioHostEventEnvelope) -> Void)?
+    private let engine: any BellbirdEngineProtocol
+    private let outputPort: any AudioOutputPortProtocol
+    private let nowPlayingPort: any NowPlayingPortProtocol
+    private let onRemoteNext: (@Sendable () -> Void)?
+    private let onEvent: (@Sendable (AudioHostEventEnvelope) -> Void)?
     private let stateLock = NSLock()
     private let outputQueue = DispatchQueue(label: "io.bellbird.apple.audio.output", qos: .userInitiated)
     private let controlQueue = DispatchQueue(label: "io.bellbird.apple.audio.control", qos: .userInitiated)
     private let streamQueue = DispatchQueue(label: "io.bellbird.apple.audio.stream", qos: .userInitiated)
-    private let archivePrepQueue = DispatchQueue(label: "io.bellbird.apple.audio.archive.prep", qos: .utility)
+    private let archiveQueue = DispatchQueue(label: "io.bellbird.apple.audio.archive", qos: .utility)
     private let renderQueue = DispatchQueue(label: "io.bellbird.apple.audio.render", qos: .utility)
     private let eventQueue = DispatchQueue(label: "io.bellbird.apple.audio.events", qos: .userInitiated)
 
-    private var eventSeq: UInt64 = 0, nextGeneration: UInt64 = 0, nextEpoch: UInt64 = 0, nextStageVersion: UInt64 = 0
-    private var hostGeneration: UInt64 = 0, playbackEpoch: UInt64 = 0, completedEpoch: UInt64 = 0
-    private var state: MusicPlaybackState = .idle, phase: TrackPhase = .done, track = TrackMetadata()
-    private var isPausedByUserOrInterruption = false, pausedByInterruption = false, isStreamTrack = false
-    private var producerFinished = false, schedulingTail = false, hasEmittedPlaying = false, pendingRelay = false, pendingPrecommittedActivation = false
-    private var activeCancelToken: BellbirdCancelToken?, activeArchive: StreamArchiveState?, activeResetGroups: [DispatchGroup] = []
-    private var activeSeekablePcm: Data?, reservedTailPcm: Data?, pausedSeekOffsetBytes: Int?
-    private var stagedNext: StagedTrack?, precommittedNext: PrecommittedTrack?
-    private var inFlightChunks = 0, elapsedBaseFrames = 0, playedEpochFrames = 0, pendingAudibleBodyFrames = 0, totalStreamFrames = 0
-    private var _testBeforeArchiveCommit: (@Sendable () -> Void)?, _testDuringArchiveCommit: (@Sendable () -> Void)?
-    private var _testDuringRelayDsp: (@Sendable () -> Void)?, _testBeforeScheduleTail: (@Sendable () -> Void)?
+    private var eventSeq: UInt64 = 0, hostGeneration: UInt64 = 0, playbackEpoch: UInt64 = 0, stageVer: UInt64 = 0, archiveEpoch: UInt64 = 0
+    private var state: MusicPlaybackState = .idle, phase: TrackPhase = .done, meta = TrackMeta()
+    private var pausedByInterruption = false, isStreamTrack = false, producerFinished = false, pendingRelay = false
+    private var activeToken: BellbirdCancelToken?, activeArchive: ArchiveState?, seekablePcm: Data?, tailPcm: Data?, pausedSeekOff: Int?, stagedNext: StagedTrack?
+    private var inFlight = 0, playedFrames = 0, pendingBodyFrames = 0
 
-    var testBeforeArchiveCommit: (@Sendable () -> Void)? { get { withStateLock { _testBeforeArchiveCommit } } set { withStateLock { _testBeforeArchiveCommit = newValue } } }
-    var testDuringArchiveCommit: (@Sendable () -> Void)? { get { withStateLock { _testDuringArchiveCommit } } set { withStateLock { _testDuringArchiveCommit = newValue } } }
-    var testDuringRelayDsp: (@Sendable () -> Void)? { get { withStateLock { _testDuringRelayDsp } } set { withStateLock { _testDuringRelayDsp = newValue } } }
-    var testBeforeScheduleTail: (@Sendable () -> Void)? { get { withStateLock { _testBeforeScheduleTail } } set { withStateLock { _testBeforeScheduleTail = newValue } } }
-
-    public init(
-        engine: any BellbirdEngineProtocol = BellbirdEngineClient(), outputPort: any AudioOutputPortProtocol = AVAudioEngineOutputPort(),
-        nowPlayingPort: any NowPlayingPortProtocol = SystemNowPlayingPort(),
-        onRemoteNext: (@Sendable () -> Void)? = nil, onEvent: (@Sendable (AudioHostEventEnvelope) -> Void)? = nil
-    ) {
-        self.engine = engine; self.outputPort = outputPort; self.nowPlayingPort = nowPlayingPort
-        self.onRemoteNext = onRemoteNext; self.onEvent = onEvent
+    public init(engine: any BellbirdEngineProtocol = BellbirdEngineClient(), outputPort: any AudioOutputPortProtocol = AVAudioEngineOutputPort(), nowPlayingPort: any NowPlayingPortProtocol = SystemNowPlayingPort(), onRemoteNext: (@Sendable () -> Void)? = nil, onEvent: (@Sendable (AudioHostEventEnvelope) -> Void)? = nil) {
+        self.engine = engine
+        self.outputPort = outputPort
+        self.nowPlayingPort = nowPlayingPort
+        self.onRemoteNext = onRemoteNext
+        self.onEvent = onEvent
         outputQueue.setSpecific(key: Self.outputQueueKey, value: true)
         outputPort.setInterruptionHandler { [weak self] in self?.handleInterruption($0) }
-        nowPlayingPort.configureRemoteCommands(
-            onPlay: { [weak self] in self?.resume() }, onPause: { [weak self] in self?.pause() },
-            onNext: { [weak self] in self?.onRemoteNext?() }, onSeekMs: { [weak self] in self?.seek(ms: $0) }
-        )
+        nowPlayingPort.configureRemoteCommands(onPlay: { [weak self] in self?.resume() }, onPause: { [weak self] in self?.pause() }, onNext: { [weak self] in self?.onRemoteNext?() }, onSeekMs: { [weak self] in self?.seek(ms: $0) })
     }
 
     deinit {
-        activeCancelToken?.cancel(); outputPort.setInterruptionHandler(nil)
+        activeToken?.cancel()
+        outputPort.setInterruptionHandler(nil)
         nowPlayingPort.configureRemoteCommands(onPlay: nil, onPause: nil, onNext: nil, onSeekMs: nil)
     }
 
-    public var currentState: MusicPlaybackState { withStateLock { state } }
-    public var currentGeneration: UInt64 { withStateLock { hostGeneration } }
-    public var hasStagedNext: Bool { withStateLock { stagedNext != nil } }
-    func archiveQueuesForTesting() -> (prep: DispatchQueue, commit: DispatchQueue) { (archivePrepQueue, BellbirdLifecycleCoordinator.commitQueue) }
+    public var currentState: MusicPlaybackState { withLock { state } }
+    public var currentGeneration: UInt64 { withLock { hostGeneration } }
+    public var hasStagedNext: Bool { withLock { stagedNext != nil } }
+
     func flushQueuesForTesting() {
-        for _ in 0..<2 { streamQueue.sync {}; outputQueue.sync {}; controlQueue.sync {}; archivePrepQueue.sync {}; BellbirdLifecycleCoordinator.queueForTesting.sync {}; renderQueue.sync {} }
+        for _ in 0..<2 {
+            streamQueue.sync {}
+            outputQueue.sync {}
+            controlQueue.sync {}
+            archiveQueue.sync {}
+            renderQueue.sync {}
+        }
         eventQueue.sync {}
     }
 
-    @inline(__always) private func withStateLock<T>(_ body: () -> T) -> T { stateLock.lock(); defer { stateLock.unlock() }; return body() }
-    private func allocGen() -> UInt64 { nextGeneration &+= 1; return nextGeneration }
-    private func allocEpoch() -> UInt64 { nextEpoch &+= 1; return nextEpoch }
-    private func updateNowPlaying(_ m: TrackMetadata, isPlaying: Bool) { nowPlayingPort.updateNowPlaying(title: m.title, subtitle: m.subtitle, durationMs: m.durationMs, elapsedMs: m.elapsedMs, isPlaying: isPlaying) }
-    private func stopPortIfCurrent(_ gen: UInt64) { onOutputQueue { if withStateLock({ hostGeneration == gen }) { outputPort.stop() } } }
-    private func canPrecommitLateLocked() -> Bool { producerFinished && !schedulingTail && inFlightChunks > 0 && precommittedNext == nil && phase != .wavBody && !isPausedByUserOrInterruption && state == .playing }
-    private func finishTailScheduling(hostGen: UInt64, epoch: UInt64) {
-        let late = withStateLock { () -> StagedTrack? in guard hostGeneration == hostGen, playbackEpoch == epoch else { return nil }; schedulingTail = false; return canPrecommitLateLocked() ? stagedNext : nil }
-        if let late { precommitLateStagedB(hostGen: hostGen, epoch: epoch, candidate: late) }
-    }
-
-    // MARK: - Primitive 1: playStream
     @discardableResult
     public func playStream(requestJson: String, segmentId: String, saveWavPath: String? = nil, title: String? = nil, subtitle: String? = nil, transitionStyle: RadioTransitionStyle = .albumBreathingGap) -> UInt64 {
-        let token = BellbirdCancelToken(), meta = TrackMetadata(segmentId: segmentId, title: title ?? segmentId, subtitle: subtitle)
-        let (old, gen, epoch) = BellbirdLifecycleCoordinator.sync {
-            withStateLock { () -> (InvalidatedResources, UInt64, UInt64) in
-                let old = captureAndClearLocked(keepStaged: false), g = allocGen(), e = allocEpoch()
-                hostGeneration = g; playbackEpoch = e; activeCancelToken = token
-                activeArchive = saveWavPath.flatMap { $0.isEmpty ? nil : StreamArchiveState(segmentId: segmentId, saveWavPath: $0, hostGeneration: g, cancelToken: token) }
-                state = .generating; phase = .streaming; isStreamTrack = true; isPausedByUserOrInterruption = false; pausedByInterruption = false; track = meta; return (old, g, e)
-            }
-        }
-        old.token?.cancel(); stopPortIfCurrent(gen); Self.dropOutsideLock(old)
-        if withStateLock({ hostGeneration == gen }) { updateNowPlaying(meta, isPlaying: false); emit(.stateChanged(.generating, segmentId: segmentId)) }
-        let fadeFrames = Self.headFadeFrames(for: transitionStyle)
-        streamQueue.async { [weak self] in self?.runStreamLoop(requestJson: requestJson, segmentId: segmentId, meta: meta, headFadeFrames: fadeFrames, hostGen: gen, epoch: epoch, cancelToken: token) }
+        let token = BellbirdCancelToken(), display = title ?? segmentId
+        let (gen, epoch) = beginTrack(.generating, meta: TrackMeta(segId: segmentId, title: display, subtitle: subtitle), isStream: true, token: token, savePath: saveWavPath)
+        let fade = Self.headFade(transitionStyle)
+        streamQueue.async { [weak self] in self?.runStream(requestJson, seg: segmentId, fade: fade, gen: gen, epoch: epoch, token: token) }
         return gen
     }
 
-    private func runStreamLoop(requestJson: String, segmentId: String, meta: TrackMetadata, headFadeFrames: UInt32, hostGen: UInt64, epoch: UInt64, cancelToken: BellbirdCancelToken) {
-        while true {
-            guard isStreamActive(hostGen: hostGen, token: cancelToken) else { return }
-            let pendingResets = withStateLock { activeResetGroups }
-            if pendingResets.isEmpty { break }
-            for g in pendingResets { g.wait() }
-        }
-        guard isStreamActive(hostGen: hostGen, token: cancelToken) else { return }
-        let stream: any BellbirdMusicStreamProtocol
-        do { stream = try engine.openMusicStream(requestJson: requestJson, cancelToken: cancelToken) } catch { handleStreamFailure(error, segmentId: segmentId, hostGen: hostGen, token: cancelToken); return }
-        defer { stream.close() }
-        let openedEngineGen = BellbirdLifecycleCoordinator.sync { engine.currentGeneration() }
-        guard withStateLock({ () -> Bool in
-            guard hostGeneration == hostGen, !cancelToken.isCancelled else { return false }
-            if var arch = activeArchive, arch.hostGeneration == hostGen { arch.engineGeneration = openedEngineGen; activeArchive = arch }; return true
-        }) else { handleExternalCancelIfStillCurrent(hostGen: hostGen, token: cancelToken); return }
-        var fadeCursor: UInt32 = 0, localPcm = Data(), pendingTail = Data(), overflowed = false
-        while isStreamActive(hostGen: hostGen, token: cancelToken) {
-            let chunk: MusicPcmChunk
-            do { chunk = try stream.readPcm(maxBytes: Self.streamChunkBytes) } catch { handleStreamFailure(error, segmentId: segmentId, hostGen: hostGen, token: cancelToken); return }
-            let prog = isStreamActive(hostGen: hostGen, token: cancelToken) ? (try? stream.progress()) : nil
-            guard isStreamActive(hostGen: hostGen, token: cancelToken) else { handleExternalCancelIfStillCurrent(hostGen: hostGen, token: cancelToken); return }
-            if let prog { emit(.progress(segmentId: segmentId, prog), guardHostGen: hostGen) }
-            let aligned = chunk.data.count & ~(Self.frameBytes - 1), rawChunk = aligned == chunk.data.count ? chunk.data : Data(chunk.data.prefix(aligned)), frames = rawChunk.count / Self.frameBytes
-            if !rawChunk.isEmpty {
-                pendingTail.append(rawChunk)
-                if !overflowed { if localPcm.count + rawChunk.count <= Self.maxStreamArchiveBytes { localPcm.append(rawChunk) } else { overflowed = true; localPcm = Data() } }
-            }
-            var playChunk = Data(), tailSplit: SplitPcm?
-            if !chunk.isFinal {
-                if pendingTail.count > Self.streamTailHoldBytes {
-                    let emitBytes = (pendingTail.count - Self.streamTailHoldBytes) & ~(Self.frameBytes - 1)
-                    if emitBytes > 0 { playChunk = Data(pendingTail.prefix(emitBytes)); pendingTail = Data(pendingTail.dropFirst(emitBytes)) }
-                }
-            } else if !pendingTail.isEmpty {
-                if fadeCursor < headFadeFrames { prepareFadeIn(&pendingTail, startFrame: fadeCursor, totalFadeFrames: headFadeFrames); fadeCursor = fadeCursor &+ UInt32(pendingTail.count / Self.frameBytes) }
-                tailSplit = Self.splitBodyAndTail(pcm: pendingTail)
-            }
-            let eofPayload = (chunk.isFinal && !overflowed && !localPcm.isEmpty) ? localPcm : nil
-            var emitPlaying = false, streamDurMs = 0, pausedNow = false, relayAtEof = false, eofSingleBody: Data?
-            let stillValid = withStateLock { () -> Bool in
-                guard hostGeneration == hostGen, playbackEpoch == epoch else { return false }
-                totalStreamFrames += frames; pausedNow = isPausedByUserOrInterruption || state == .paused
-                if (!playChunk.isEmpty || (chunk.isFinal && !pendingTail.isEmpty)) && !hasEmittedPlaying && !pausedNow { hasEmittedPlaying = true; if state == .generating { state = .playing; emitPlaying = true } }
-                if chunk.isFinal {
-                    streamDurMs = Self.framesToMs(totalStreamFrames); track.durationMs = streamDurMs; if let eofPayload { activeSeekablePcm = eofPayload }
-                    if var arch = activeArchive, arch.hostGeneration == hostGen { arch.eofReached = true; arch.totalFrames = totalStreamFrames; if let eofPayload { arch.pcm = eofPayload }; activeArchive = arch }
-                    if stagedNext != nil { reservedTailPcm = pendingTail; phase = .wavBody; producerFinished = true; relayAtEof = true }
-                    else if let split = tailSplit {
-                        reservedTailPcm = split.tail; phase = split.hasTail ? .wavBody : .wavTail; producerFinished = !split.hasTail
-                        if !split.hasTail && !split.body.isEmpty { schedulingTail = true }
-                        pendingAudibleBodyFrames = 0; pendingRelay = false; inFlightChunks += Self.chunkCount(forByteLength: split.body.count); eofSingleBody = split.body
-                    } else { producerFinished = true }
-                } else if !playChunk.isEmpty { inFlightChunks += 1 }
-                return true
-            }
-            guard stillValid else { return }
-            if emitPlaying { updateNowPlaying(meta, isPlaying: true); emit(.stateChanged(.playing, segmentId: segmentId)) }
-            if !chunk.isFinal && !playChunk.isEmpty {
-                if fadeCursor < headFadeFrames { prepareFadeIn(&playChunk, startFrame: fadeCursor, totalFadeFrames: headFadeFrames); fadeCursor = fadeCursor &+ UInt32(playChunk.count / Self.frameBytes) }
-                if !scheduleSlicesOnOutputQueue([OutputSlice(data: playChunk, hostGen: hostGen, epoch: epoch, segmentId: segmentId, isStreamChunk: true, singleChunk: true)], pauseBeforeFirst: pausedNow) { return }
-            }
-            if chunk.isFinal {
-                if let body = eofSingleBody, !body.isEmpty {
-                    let markTail = !(tailSplit?.hasTail ?? false); if markTail { testBeforeScheduleTail?() }
-                    if !scheduleSlicesOnOutputQueue([OutputSlice(data: body, hostGen: hostGen, epoch: epoch, segmentId: segmentId, isStreamChunk: true, lastUsesConsumed: tailSplit?.hasTail ?? false)], pauseBeforeFirst: pausedNow) { return }
-                    if markTail { finishTailScheduling(hostGen: hostGen, epoch: epoch) }
-                }
-                pendingTail = Data(); var finalMeta = meta; finalMeta.durationMs = streamDurMs; updateNowPlaying(finalMeta, isPlaying: !pausedNow)
-                let (canArch, idleNow) = withStateLock { (eofPayload != nil && activeArchive?.hostGeneration == hostGen && activeArchive?.engineGeneration == openedEngineGen, !relayAtEof && eofSingleBody == nil && inFlightChunks == 0 && hostGeneration == hostGen && playbackEpoch == epoch) }
-                if canArch { evaluateArchiveNow(hostGen: hostGen, expectedEngineGen: openedEngineGen) }
-                if relayAtEof { driveRelay(hostGen: hostGen, epoch: epoch) } else if idleNow { finishTrackIfStillActive(hostGen: hostGen, epoch: epoch, segmentId: segmentId) }
-                return
-            }
-        }
-        handleExternalCancelIfStillCurrent(hostGen: hostGen, token: cancelToken)
-    }
-
-    // MARK: - Primitive 2–5: WAV, Staging, Transport & Render
     @discardableResult
     public func playWavFile(url: URL, segmentId: String, transitionStyle: RadioTransitionStyle = .albumBreathingGap, title: String? = nil, subtitle: String? = nil) throws -> UInt64 {
-        let rawPcm = try Self.loadAndValidateWav(url: url), durMs = Self.framesToMs(rawPcm.count / Self.frameBytes)
-        let meta = TrackMetadata(segmentId: segmentId, title: title ?? url.deletingPathExtension().lastPathComponent, subtitle: subtitle, durationMs: durMs)
-        let (old, gen, epoch) = BellbirdLifecycleCoordinator.sync {
-            withStateLock { () -> (InvalidatedResources, UInt64, UInt64) in
-                let old = captureAndClearLocked(keepStaged: false), g = allocGen(), e = allocEpoch()
-                hostGeneration = g; playbackEpoch = e; activeSeekablePcm = rawPcm; isPausedByUserOrInterruption = false; pausedByInterruption = false; totalStreamFrames = rawPcm.count / Self.frameBytes; state = .playing; track = meta; return (old, g, e)
-            }
-        }
-        old.token?.cancel(); stopPortIfCurrent(gen); Self.dropOutsideLock(old)
-        var headPcm = rawPcm; prepareFadeIn(&headPcm, startFrame: 0, totalFadeFrames: Self.headFadeFrames(for: transitionStyle))
-        if withStateLock({ hostGeneration == gen }) { updateNowPlaying(meta, isPlaying: true); emit(.stateChanged(.playing, segmentId: segmentId)) }
-        scheduleWavWithReservedTail(pcm: headPcm, startOffset: 0, hostGen: gen, epoch: epoch, segmentId: segmentId); return gen
+        let raw = try Self.loadAndValidateWav(url: url), dur = Self.framesToMs(raw.count / Self.frameBytes)
+        let (gen, epoch) = beginTrack(.playing, meta: TrackMeta(segId: segmentId, title: title ?? url.deletingPathExtension().lastPathComponent, subtitle: subtitle, durationMs: dur), isStream: false, pcm: raw)
+        var head = raw
+        prepareFadeIn(&head, start: 0, total: Self.headFade(transitionStyle))
+        scheduleSplit(head, offset: 0, gen: gen, epoch: epoch, seg: segmentId)
+        return gen
     }
+
     public func stageNextWav(url: URL, segmentId: String, transitionStyle: RadioTransitionStyle = .albumBreathingGap, title: String? = nil, subtitle: String? = nil) throws {
         let entryGen = currentGeneration, pcm = try Self.loadAndValidateWav(url: url)
-        let result = withStateLock { () -> (StagedTrack?, StagedTrack?, UInt64?) in
-            guard hostGeneration == entryGen else { return (nil, nil, nil) }
-            nextStageVersion &+= 1; let s = StagedTrack(version: nextStageVersion, segmentId: segmentId, url: url, pcm: pcm, transitionStyle: transitionStyle, title: title ?? url.deletingPathExtension().lastPathComponent, subtitle: subtitle)
-            let old = stagedNext; stagedNext = s; return (s, old, canPrecommitLateLocked() ? playbackEpoch : nil)
+        withLock {
+            guard hostGeneration == entryGen else { return }
+            stageVer &+= 1
+            stagedNext = StagedTrack(version: stageVer, segId: segmentId, url: url, pcm: pcm, style: transitionStyle, title: title ?? url.deletingPathExtension().lastPathComponent, subtitle: subtitle)
         }
-        guard let staged = result.0 else { Self.dropOutsideLock(pcm); return }
-        Self.dropOutsideLock(result.1); if let preEpoch = result.2 { precommitLateStagedB(hostGen: entryGen, epoch: preEpoch, candidate: staged) }
     }
-    public func pause() {
-        let meta = withStateLock { () -> TrackMetadata? in guard state == .playing || state == .generating else { return nil }; state = .paused; isPausedByUserOrInterruption = true; pausedByInterruption = false; return track }
-        guard let meta else { return }; onOutputQueue { outputPort.pause() }; updateNowPlaying(meta, isPlaying: false); emit(.stateChanged(.paused, segmentId: meta.segmentId))
-    }
+
+    public func pause() { applyPause(byInterruption: false) }
+
     public func resume() {
-        let snap = withStateLock { () -> (TrackMetadata, Int?, Data?, UInt64, UInt64, Bool, PrecommittedTrack?, StagedTrack?, Int, Bool)? in
-            guard state == .paused else { return nil }; state = .playing; isPausedByUserOrInterruption = false; pausedByInterruption = false
-            let off = pausedSeekOffsetBytes; pausedSeekOffsetBytes = nil
-            if off != nil {
-                let e = allocEpoch(); playbackEpoch = e; inFlightChunks = 0; producerFinished = false; schedulingTail = false; pendingRelay = false; pendingPrecommittedActivation = false; pendingAudibleBodyFrames = 0
-                return (track, off, activeSeekablePcm, hostGeneration, e, false, nil, nil, 0, false)
+        let snap = withLock { () -> (TrackMeta, Int?, Data?, UInt64, UInt64, Bool, Bool)? in
+            guard state == .paused else { return nil }
+            state = .playing
+            pausedByInterruption = false
+            if let off = pausedSeekOff {
+                pausedSeekOff = nil
+                playbackEpoch &+= 1
+                inFlight = 0
+                let atEnd = off >= (seekablePcm?.count ?? 0)
+                producerFinished = atEnd
+                phase = atEnd ? .wavTail : .wavBody
+                pendingRelay = false
+                pendingBodyFrames = 0
+                return (meta, off, seekablePcm, hostGeneration, playbackEpoch, false, false)
             }
-            if pendingPrecommittedActivation, let pre = precommittedNext { pendingPrecommittedActivation = false; return (track, nil, nil, hostGeneration, playbackEpoch, false, pre, nil, 0, false) }
-            let drive = pendingRelay; pendingRelay = false; let isBody = (phase == .wavBody)
-            let late = (precommittedNext == nil && producerFinished && !schedulingTail && !isBody) ? stagedNext : nil
-            return (track, nil, nil, hostGeneration, playbackEpoch, drive && late == nil, nil, late, inFlightChunks, isBody)
+            let drive = pendingRelay
+            pendingRelay = false
+            let tailRelay = producerFinished && inFlight == 0 && phase != .wavBody && stagedNext != nil
+            return (meta, nil, nil, hostGeneration, playbackEpoch, drive || tailRelay, tailRelay || phase != .wavBody)
         }
-        guard let (meta, off, pcm, gen, epoch, shouldDrive, preToActivate, lateStaged, lateInFlight, isWavBody) = snap else { return }
-        if let off, let pcm, let seg = meta.segmentId {
-            onOutputQueue { outputPort.stop() }
-            if off >= pcm.count { withStateLock { if hostGeneration == gen && playbackEpoch == epoch { phase = .done; producerFinished = true } }; finishTrackIfStillActive(hostGen: gen, epoch: epoch, segmentId: seg); return }
-            updateNowPlaying(meta, isPlaying: true); emit(.stateChanged(.playing, segmentId: seg)); scheduleWavWithReservedTail(pcm: pcm, startOffset: off, hostGen: gen, epoch: epoch, segmentId: seg); return
+        guard let (m, off, pcm, gen, epoch, shouldDrive, tailEnded) = snap else { return }
+        if let off, let pcm, let seg = m.segId {
+            startFromOffset(pcm, offset: off, gen: gen, epoch: epoch, seg: seg, meta: m, emitPlaying: true)
+            return
         }
-        do { try onOutputQueue { try outputPort.resume() } } catch { failOrCancel(hostGen: gen, epoch: epoch, expectedGenOnly: false, segmentId: meta.segmentId, isCancel: false, message: String(describing: error)); return }
-        if let pre = preToActivate { activatePrecommitted(pre, fromHostGen: gen, fromEpoch: epoch); return }
-        if lateStaged != nil && lateInFlight == 0 { driveRelay(hostGen: gen, epoch: epoch, tailEnded: true); return }
-        updateNowPlaying(meta, isPlaying: true); emit(.stateChanged(.playing, segmentId: meta.segmentId))
-        if let late = lateStaged { precommitLateStagedB(hostGen: gen, epoch: epoch, candidate: late) } else if shouldDrive { driveRelay(hostGen: gen, epoch: epoch, tailEnded: !isWavBody) }
+        do { try onOutputQueue { try outputPort.resume() } }
+        catch {
+            resetState(to: .error, seg: m.segId, error: String(describing: error), gen: gen, epoch: epoch)
+            return
+        }
+        syncNowPlaying(m, isPlaying: true)
+        emit(.stateChanged(.playing, segmentId: m.segId))
+        if shouldDrive { driveRelay(gen: gen, epoch: epoch, tailEnded: tailEnded) }
     }
+
     public func seek(ms: Int) {
-        let snap = withStateLock { () -> (Data, TrackMetadata, UInt64, UInt64, Int, Bool, Data?, PrecommittedTrack?)? in
-            guard let seekable = activeSeekablePcm, state == .playing || state == .paused else { return nil }
-            let durMs = Self.framesToMs(seekable.count / Self.frameBytes), clamped = min(max(0, ms), durMs)
-            let off = min(seekable.count, Int((Int64(clamped) * Int64(Self.sampleRate)) / 1000) * Self.frameBytes) & ~(Self.frameBytes - 1)
-            let e = allocEpoch(); playbackEpoch = e; let oldTail = reservedTailPcm, oldPre = precommittedNext; reservedTailPcm = nil; precommittedNext = nil
-            schedulingTail = false; pendingRelay = false; pendingPrecommittedActivation = false; pendingAudibleBodyFrames = 0; elapsedBaseFrames = off / Self.frameBytes; playedEpochFrames = 0; inFlightChunks = 0
-            track.elapsedMs = Self.framesToMs(elapsedBaseFrames); track.durationMs = durMs
-            let paused = (state == .paused || isPausedByUserOrInterruption); pausedSeekOffsetBytes = paused ? off : nil; producerFinished = (off >= seekable.count)
-            return (seekable, track, hostGeneration, e, off, paused, oldTail, oldPre)
+        let snap = withLock { () -> (Data, String, TrackMeta, UInt64, UInt64, Int, Bool)? in
+            guard let pcm = seekablePcm, let seg = meta.segId, state == .playing || state == .paused else { return nil }
+            let dur = Self.framesToMs(pcm.count / Self.frameBytes), clamped = min(max(0, ms), dur)
+            let off = min(pcm.count, Int((Int64(clamped) * Int64(Self.sampleRate)) / 1000) * Self.frameBytes) & ~(Self.frameBytes - 1)
+            playbackEpoch &+= 1
+            tailPcm = nil
+            pendingRelay = false
+            pendingBodyFrames = 0
+            playedFrames = off / Self.frameBytes
+            inFlight = 0
+            meta.elapsedMs = Self.framesToMs(playedFrames)
+            meta.durationMs = dur
+            let paused = state == .paused
+            pausedSeekOff = paused ? off : nil
+            producerFinished = off >= pcm.count
+            return (pcm, seg, meta, hostGeneration, playbackEpoch, off, paused)
         }
-        guard let (pcm, meta, gen, epoch, off, paused, oldTail, oldPre) = snap, let seg = meta.segmentId else { return }
-        Self.dropOutsideLock((oldTail, oldPre)); onOutputQueue { outputPort.stop() }
-        updateNowPlaying(meta, isPlaying: !paused); emit(.position(segmentId: seg, elapsedMs: meta.elapsedMs, durationMs: meta.durationMs)); if paused { return }
-        if off >= pcm.count { withStateLock { if hostGeneration == gen && playbackEpoch == epoch { phase = .done } }; finishTrackIfStillActive(hostGen: gen, epoch: epoch, segmentId: seg); return }
-        scheduleWavWithReservedTail(pcm: pcm, startOffset: off, hostGen: gen, epoch: epoch, segmentId: seg)
+        guard let (pcm, seg, m, gen, epoch, off, paused) = snap else { return }
+        emit(.position(segmentId: seg, elapsedMs: m.elapsedMs, durationMs: m.durationMs))
+        if paused {
+            onOutputQueue { outputPort.stop() }
+            syncNowPlaying(m, isPlaying: false)
+            return
+        }
+        startFromOffset(pcm, offset: off, gen: gen, epoch: epoch, seg: seg, meta: m)
     }
-    private func invalidateToIdle(resetEngine: Bool) throws {
-        let resetGroup: DispatchGroup? = resetEngine ? DispatchGroup() : nil
-        resetGroup?.enter()
-        let (old, gen) = BellbirdLifecycleCoordinator.sync {
-            withStateLock { () -> (InvalidatedResources, UInt64) in
-                completedEpoch = playbackEpoch; let c = captureAndClearLocked(keepStaged: false), g = allocGen()
-                hostGeneration = g; playbackEpoch = allocEpoch(); isPausedByUserOrInterruption = false; pausedByInterruption = false; state = .idle; track = TrackMetadata()
-                if let resetGroup { activeResetGroups.append(resetGroup) }
-                return (c, g)
-            }
-        }
-        defer {
-            if let resetGroup {
-                withStateLock { activeResetGroups.removeAll { $0 === resetGroup } }
-                resetGroup.leave()
-            }
-        }
-        old.token?.cancel(); stopPortIfCurrent(gen)
-        if withStateLock({ hostGeneration == gen }) { nowPlayingPort.clearNowPlaying(); emit(.stateChanged(.idle, segmentId: nil)) }
-        Self.dropOutsideLock(old); if resetEngine { try engine.resetEngine() }
+
+    public func stop() { resetState(to: .idle) }
+    public func resetEngine() throws {
+        resetState(to: .idle)
+        try engine.resetEngine()
     }
-    public func stop() { try? invalidateToIdle(resetEngine: false) }
-    public func resetEngine() throws { try invalidateToIdle(resetEngine: true) }
+
     @discardableResult
     public func renderToWav(requestJson: String, outUrl: URL, cancelToken: BellbirdCancelToken? = nil, onProgress: (@Sendable (MusicProgressSnapshot) -> Void)? = nil) throws -> MusicRenderOutcome {
-        let outcome = try engine.renderToWav(requestJson: requestJson, outWavPath: outUrl.path, cancelToken: cancelToken, onProgress: onProgress); emit(.renderedToWav(outUrl: outUrl, outcome: outcome)); return outcome
+        let out = try engine.renderToWav(requestJson: requestJson, outWavPath: outUrl.path, cancelToken: cancelToken, onProgress: onProgress)
+        emit(.renderedToWav(outUrl: outUrl, outcome: out))
+        return out
     }
+
     public func renderToWavAsync(requestJson: String, outUrl: URL, cancelToken: BellbirdCancelToken? = nil, onProgress: (@Sendable (MusicProgressSnapshot) -> Void)? = nil, completion: (@Sendable (Result<MusicRenderOutcome, Error>) -> Void)? = nil) {
         renderQueue.async { [weak self] in
             guard let self else { return }
             let result = Result { try self.renderToWav(requestJson: requestJson, outUrl: outUrl, cancelToken: cancelToken, onProgress: onProgress) }
-            if case .failure(let error) = result { self.emit(.failed(segmentId: nil, message: String(describing: error))) }; completion?(result)
+            if case .failure(let err) = result { self.emit(.failed(segmentId: nil, message: String(describing: err))) }
+            completion?(result)
         }
     }
 
-    // MARK: - Unified Invalidation, Scheduling & Relay
-    private func captureAndClearLocked(keepStaged: Bool) -> InvalidatedResources {
-        let old = InvalidatedResources(token: activeCancelToken, pcm: activeSeekablePcm, tail: reservedTailPcm, archive: activeArchive, staged: keepStaged ? nil : stagedNext, precommitted: precommittedNext)
-        activeCancelToken = nil; activeSeekablePcm = nil; reservedTailPcm = nil; pausedSeekOffsetBytes = nil; activeArchive = nil; precommittedNext = nil; if !keepStaged { stagedNext = nil }
-        schedulingTail = false; pendingRelay = false; pendingPrecommittedActivation = false; pendingAudibleBodyFrames = 0; isStreamTrack = false; producerFinished = false; hasEmittedPlaying = false; phase = .done; inFlightChunks = 0; elapsedBaseFrames = 0; playedEpochFrames = 0; totalStreamFrames = 0; return old
-    }
-    private func failOrCancel(hostGen: UInt64, epoch: UInt64, expectedGenOnly: Bool, segmentId: String?, isCancel: Bool, message: String) {
-        let res = BellbirdLifecycleCoordinator.sync {
-            withStateLock { () -> (InvalidatedResources, UInt64)? in
-                guard expectedGenOnly ? (hostGeneration == hostGen) : (hostGeneration == hostGen && playbackEpoch == epoch) else { return nil }
-                completedEpoch = playbackEpoch; let c = captureAndClearLocked(keepStaged: false), g = allocGen()
-                hostGeneration = g; playbackEpoch = allocEpoch(); isPausedByUserOrInterruption = false; pausedByInterruption = false
-                state = isCancel ? .idle : .error; if isCancel { track = TrackMetadata() }; return (c, g)
+    private func beginTrack(_ target: MusicPlaybackState, meta m: TrackMeta, isStream: Bool, token: BellbirdCancelToken? = nil, savePath: String? = nil, pcm: Data? = nil) -> (UInt64, UInt64) {
+        let (oldTok, gen, epoch) = withLock { () -> (BellbirdCancelToken?, UInt64, UInt64) in
+            let prev = clearLocked()
+            hostGeneration &+= 1
+            playbackEpoch &+= 1
+            archiveEpoch &+= 1
+            activeToken = token
+            if let savePath, !savePath.isEmpty, let token, let seg = m.segId {
+                activeArchive = ArchiveState(segId: seg, path: savePath, hostGen: hostGeneration, archiveEpoch: archiveEpoch, token: token)
             }
+            seekablePcm = pcm
+            isStreamTrack = isStream
+            phase = isStream ? .streaming : .done
+            state = target
+            pausedByInterruption = false
+            meta = m
+            return (prev, hostGeneration, playbackEpoch)
         }
-        guard let (old, gen) = res else { return }
-        old.token?.cancel(); stopPortIfCurrent(gen)
-        if withStateLock({ hostGeneration == gen }) {
-            nowPlayingPort.clearNowPlaying()
-            if isCancel { emit(.stateChanged(.idle, segmentId: nil)) } else { emit(.stateChanged(.error, segmentId: segmentId)); emit(.failed(segmentId: segmentId, message: message)) }
+        oldTok?.cancel()
+        stopPortIfCurrent(gen)
+        if withLock({ hostGeneration == gen }) {
+            syncNowPlaying(m, isPlaying: target == .playing)
+            emit(.stateChanged(target, segmentId: m.segId))
         }
-        Self.dropOutsideLock(old)
+        return (gen, epoch)
     }
-    private func handleExternalCancelIfStillCurrent(hostGen: UInt64, token: BellbirdCancelToken) { if token.isCancelled { failOrCancel(hostGen: hostGen, epoch: 0, expectedGenOnly: true, segmentId: nil, isCancel: true, message: "") } }
-    private func handleStreamFailure(_ error: Error, segmentId: String, hostGen: UInt64, token: BellbirdCancelToken) {
-        let isCancel: Bool = { if case BellbirdEngineError.cancelled = error { return true }; return token.isCancelled }()
-        failOrCancel(hostGen: hostGen, epoch: 0, expectedGenOnly: true, segmentId: isCancel ? nil : segmentId, isCancel: isCancel, message: isCancel ? "" : String(describing: error))
+
+    private func startFromOffset(_ pcm: Data, offset: Int, gen: UInt64, epoch: UInt64, seg: String, meta m: TrackMeta, emitPlaying: Bool = false) {
+        onOutputQueue { outputPort.stop() }
+        if offset >= pcm.count {
+            finishTrack(gen: gen, epoch: epoch, seg: seg)
+            return
+        }
+        syncNowPlaying(m, isPlaying: true)
+        if emitPlaying { emit(.stateChanged(.playing, segmentId: seg)) }
+        scheduleSplit(pcm, offset: offset, gen: gen, epoch: epoch, seg: seg)
     }
-    private func onOutputQueue<T>(_ body: () throws -> T) rethrows -> T { DispatchQueue.getSpecific(key: Self.outputQueueKey) == true ? try body() : try outputQueue.sync(execute: body) }
+
+    private func runStream(_ requestJson: String, seg: String, fade: UInt32, gen: UInt64, epoch: UInt64, token: BellbirdCancelToken) {
+        guard isStreamActive(gen: gen, token: token) else { return }
+        let stream: any BellbirdMusicStreamProtocol
+        do { stream = try engine.openMusicStream(requestJson: requestJson, cancelToken: token) }
+        catch {
+            handleStreamError(error, seg: seg, gen: gen, token: token)
+            return
+        }
+        defer { stream.close() }
+        let engGen = engine.currentGeneration()
+        let bound = withLock { () -> Bool in
+            guard hostGeneration == gen, !token.isCancelled else { return false }
+            if var a = activeArchive, a.hostGen == gen {
+                a.engineGen = engGen
+                activeArchive = a
+            }
+            return true
+        }
+        guard bound else {
+            if token.isCancelled { resetState(to: .idle, gen: gen) }
+            return
+        }
+        var fadeCursor: UInt32 = 0, totalFrames = 0, full = Data(), hold = Data(), overflow = false
+        while isStreamActive(gen: gen, token: token) {
+            let chunk: MusicPcmChunk
+            do { chunk = try stream.readPcm(maxBytes: Self.streamChunkBytes) }
+            catch {
+                handleStreamError(error, seg: seg, gen: gen, token: token)
+                return
+            }
+            if let prog = isStreamActive(gen: gen, token: token) ? (try? stream.progress()) : nil { emit(.progress(segmentId: seg, prog), guardGen: gen) }
+            guard isStreamActive(gen: gen, token: token) else {
+                if token.isCancelled { resetState(to: .idle, gen: gen) }
+                return
+            }
+            let raw = Data(chunk.data.prefix(chunk.data.count & ~(Self.frameBytes - 1)))
+            totalFrames += raw.count / Self.frameBytes
+            if !raw.isEmpty {
+                hold.append(raw)
+                if !overflow {
+                    if full.count + raw.count <= Self.maxStreamArchiveBytes { full.append(raw) }
+                    else {
+                        overflow = true
+                        full = Data()
+                    }
+                }
+            }
+            if !chunk.isFinal {
+                guard hold.count > Self.streamTailHoldBytes else { continue }
+                let n = (hold.count - Self.streamTailHoldBytes) & ~(Self.frameBytes - 1)
+                guard n > 0 else { continue }
+                var play = Data(hold.prefix(n))
+                hold = Data(hold.dropFirst(n))
+                if fadeCursor < fade {
+                    prepareFadeIn(&play, start: fadeCursor, total: fade)
+                    fadeCursor &+= UInt32(play.count / Self.frameBytes)
+                }
+                let step = withLock { () -> (Bool, Bool, Bool, TrackMeta) in
+                    guard hostGeneration == gen, playbackEpoch == epoch else { return (false, false, false, meta) }
+                    inFlight += 1
+                    let shouldPlay = state == .generating
+                    if shouldPlay { state = .playing }
+                    return (true, shouldPlay, state == .paused, meta)
+                }
+                guard step.0 else { return }
+                if step.1 {
+                    syncNowPlaying(step.3, isPlaying: true)
+                    emit(.stateChanged(.playing, segmentId: seg))
+                }
+                if !scheduleSlices([OutputSlice(data: play, hostGen: gen, epoch: epoch, segId: seg, isStream: true, single: true)], pauseFirst: step.2) { return }
+                continue
+            }
+            if !hold.isEmpty, fadeCursor < fade { prepareFadeIn(&hold, start: fadeCursor, total: fade) }
+            let split = hold.isEmpty ? nil : Self.splitPcm(hold)
+            let eofPcm = (!overflow && !full.isEmpty) ? full : nil
+            let dur = Self.framesToMs(totalFrames)
+            let fin = withLock { () -> (Bool, Bool, Bool, Bool, Bool, Data?, TrackMeta)? in
+                guard hostGeneration == gen, playbackEpoch == epoch else { return nil }
+                meta.durationMs = dur
+                if let eofPcm { seekablePcm = eofPcm }
+                if var a = activeArchive, a.hostGen == gen {
+                    a.eof = true
+                    a.totalFrames = totalFrames
+                    if let eofPcm { a.pcm = eofPcm }
+                    activeArchive = a
+                }
+                let emitPlay = !hold.isEmpty && state == .generating
+                if emitPlay { state = .playing }
+                if stagedNext != nil {
+                    tailPcm = hold
+                    phase = .wavBody
+                    producerFinished = true
+                    return (emitPlay, state == .paused, inFlight == 0, inFlight > 0, eofPcm != nil && activeArchive?.hostGen == gen, nil, meta)
+                }
+                if let s = split {
+                    tailPcm = s.tail
+                    phase = s.hasTail ? .wavBody : .wavTail
+                    producerFinished = !s.hasTail
+                    pendingBodyFrames = 0
+                    pendingRelay = false
+                    inFlight += Self.chunks(s.body.count)
+                    return (emitPlay, state == .paused, false, false, eofPcm != nil && activeArchive?.hostGen == gen, s.body, meta)
+                }
+                producerFinished = true
+                return (emitPlay, state == .paused, false, false, eofPcm != nil && activeArchive?.hostGen == gen, nil, meta)
+            }
+            guard let (emitPlay, pausedNow, relayAtEof, deferRelay, archNow, eofBody, finalMeta) = fin else { return }
+            if emitPlay { emit(.stateChanged(.playing, segmentId: seg)) }
+            if let body = eofBody, !body.isEmpty,
+               !scheduleSlices([OutputSlice(data: body, hostGen: gen, epoch: epoch, segId: seg, isStream: true, lastConsumed: split?.hasTail ?? false)], pauseFirst: pausedNow) { return }
+            syncNowPlaying(finalMeta, isPlaying: !pausedNow)
+            if archNow { evaluateArchive(gen: gen, engGen: engGen) }
+            if relayAtEof { driveRelay(gen: gen, epoch: epoch) }
+            else if !deferRelay && eofBody == nil && withLock({ inFlight == 0 && hostGeneration == gen && playbackEpoch == epoch }) { finishTrack(gen: gen, epoch: epoch, seg: seg) }
+            return
+        }
+        if token.isCancelled { resetState(to: .idle, gen: gen) }
+    }
+
+    private func scheduleSplit(_ pcm: Data, offset: Int, gen: UInt64, epoch: UInt64, seg: String) {
+        guard offset < pcm.count else { return }
+        let s = Self.splitPcm(offset == 0 ? pcm : Data(pcm[offset..<pcm.count]))
+        let isStream = withLock { () -> Bool? in
+            guard hostGeneration == gen, playbackEpoch == epoch else { return nil }
+            tailPcm = s.tail
+            phase = s.hasTail ? .wavBody : .wavTail
+            producerFinished = !s.hasTail
+            pendingBodyFrames = 0
+            pendingRelay = false
+            inFlight = Self.chunks(s.body.count)
+            return isStreamTrack
+        }
+        if let isStream { scheduleSlices([OutputSlice(data: s.body, hostGen: gen, epoch: epoch, segId: seg, isStream: isStream, lastConsumed: s.hasTail)]) }
+    }
 
     @discardableResult
-    private func scheduleSlicesOnOutputQueue(_ slices: [OutputSlice], pauseBeforeFirst: Bool = false) -> Bool {
-        guard !slices.isEmpty else { return true }; let ctrlQ = controlQueue
-        var failure: (err: any Error, hGen: UInt64, ep: UInt64, segId: String)?
+    private func scheduleSlices(_ slices: [OutputSlice], pauseFirst: Bool = false) -> Bool {
+        let ctrlQ = controlQueue
+        var failure: (err: any Error, gen: UInt64, ep: UInt64, seg: String)?
         onOutputQueue {
             var didPause = false
             for slice in slices where !slice.data.isEmpty {
-                guard withStateLock({ (hostGeneration == slice.hostGen && playbackEpoch == slice.epoch) || (slice.allowPrecommitted && precommittedNext?.gen == slice.hostGen && precommittedNext?.epoch == slice.epoch) }) else { return }
-                if pauseBeforeFirst && !didPause { outputPort.pause(); didPause = true }
-                var offset = 0
-                while offset < slice.data.count {
-                    let end = slice.singleChunk ? slice.data.count : min(offset + Self.streamChunkBytes, slice.data.count)
-                    let chunk = (offset == 0 && end == slice.data.count) ? slice.data : Data(slice.data[offset..<end])
-                    let useConsumed = (end == slice.data.count) && slice.lastUsesConsumed, frames = (useConsumed || slice.countsTowardProgress) ? (chunk.count / Self.frameBytes) : 0
-                    let hGen = slice.hostGen, ep = slice.epoch, isSt = slice.isStreamChunk; offset = end
+                guard withLock({ hostGeneration == slice.hostGen && playbackEpoch == slice.epoch }) else { return }
+                if pauseFirst && !didPause {
+                    outputPort.pause()
+                    didPause = true
+                }
+                var off = 0
+                while off < slice.data.count {
+                    let end = slice.single ? slice.data.count : min(off + Self.streamChunkBytes, slice.data.count)
+                    let chunk = (off == 0 && end == slice.data.count) ? slice.data : Data(slice.data[off..<end])
+                    let consumed = end == slice.data.count && slice.lastConsumed
+                    let frames = (consumed || slice.counts) ? (chunk.count / Self.frameBytes) : 0
+                    let g = slice.hostGen, ep = slice.epoch, isSt = slice.isStream
+                    off = end
                     let cb: @Sendable () -> Void
-                    if useConsumed { cb = { [weak self] in self?.handleBodyLastChunkConsumed(hostGen: hGen, epoch: ep, frameCount: frames) } }
-                    else { cb = { [weak self] in self?.handleChunkPlayedBack(hostGen: hGen, epoch: ep, frameCount: frames, isStreamChunk: isSt) } }
-                    do { try outputPort.schedulePcm16(chunk, callbackMode: useConsumed ? .consumed : .playedBack) { ctrlQ.async { cb() } } }
-                    catch { failure = (error, hGen, ep, slice.segmentId); return }
-                }
-            }
-        }
-        guard let fail = failure else { return true }
-        let target = withStateLock { (precommittedNext?.gen == fail.hGen && precommittedNext?.epoch == fail.ep) ? (hostGeneration, playbackEpoch) : (fail.hGen, fail.ep) }
-        failOrCancel(hostGen: target.0, epoch: target.1, expectedGenOnly: false, segmentId: fail.segId, isCancel: false, message: String(describing: fail.err)); return false
-    }
-    private static func splitBodyAndTail(pcm: Data) -> SplitPcm {
-        let len = pcm.count, tailBytes = len < 2 * frameBytes ? 0 : len > tailRetentionBytes ? tailRetentionBytes
-            : len > streamChunkBytes ? min(tailRetentionBytes, len - streamChunkBytes) & ~(frameBytes - 1) : ((len / frameBytes) / 2) * frameBytes
-        return tailBytes > 0 ? SplitPcm(body: Data(pcm.prefix(len - tailBytes)), tail: Data(pcm[(len - tailBytes)..<len]), hasTail: true) : SplitPcm(body: pcm, tail: nil, hasTail: false)
-    }
-    private static func chunkCount(forByteLength n: Int) -> Int { n > 0 ? (n + streamChunkBytes - 1) / streamChunkBytes : 0 }
-    private func scheduleWavWithReservedTail(pcm: Data, startOffset: Int, hostGen: UInt64, epoch: UInt64, segmentId: String) {
-        guard startOffset < pcm.count else { return }
-        let split = Self.splitBodyAndTail(pcm: startOffset == 0 ? pcm : Data(pcm[startOffset..<pcm.count]))
-        let isStreamCopy = withStateLock { () -> Bool? in
-            guard hostGeneration == hostGen, playbackEpoch == epoch else { return nil }
-            reservedTailPcm = split.tail; phase = split.hasTail ? .wavBody : .wavTail; producerFinished = !split.hasTail
-            pendingAudibleBodyFrames = 0; pendingRelay = false; inFlightChunks = Self.chunkCount(forByteLength: split.body.count); return isStreamTrack
-        }
-        if let isStreamCopy { scheduleSlicesOnOutputQueue([OutputSlice(data: split.body, hostGen: hostGen, epoch: epoch, segmentId: segmentId, isStreamChunk: isStreamCopy, lastUsesConsumed: split.hasTail)]) }
-    }
-    private func handleBodyLastChunkConsumed(hostGen: UInt64, epoch: UInt64, frameCount: Int) {
-        let shouldDrive = withStateLock { () -> Bool in
-            if var pre = precommittedNext, pre.gen == hostGen, pre.epoch == epoch {
-                if pre.inFlightChunks > 0 { pre.inFlightChunks -= 1 }
-                pre.earlyBodyConsumedFrames += frameCount; pre.earlyBodyDone = true; precommittedNext = pre; return false
-            }
-            guard hostGeneration == hostGen, playbackEpoch == epoch else { return false }
-            if inFlightChunks > 0 { inFlightChunks -= 1 }
-            pendingAudibleBodyFrames += frameCount // .consumed never advances playedEpochFrames / elapsedMs / archive.
-            guard inFlightChunks == 0, phase == .wavBody else { return false }
-            if isPausedByUserOrInterruption || state == .paused { pendingRelay = true; return false }; return true
-        }
-        if shouldDrive { driveRelay(hostGen: hostGen, epoch: epoch) }
-    }
-    private func handleChunkPlayedBack(hostGen: UInt64, epoch: UInt64, frameCount: Int, isStreamChunk: Bool) {
-        var posEvent: (String, Int, Int)?, archiveEngineGen: UInt64?, shouldDrive = false, tailEndedDrive = false, finishedSeg: String?, preToActivate: PrecommittedTrack?
-        withStateLock {
-            if var pre = precommittedNext, pre.gen == hostGen, pre.epoch == epoch {
-                if pre.inFlightChunks > 0 { pre.inFlightChunks -= 1 }; pre.earlyPlayedFrames += frameCount; precommittedNext = pre; return
-            }
-            guard hostGeneration == hostGen, playbackEpoch == epoch else { return }
-            if inFlightChunks > 0 { inFlightChunks -= 1 }
-            var audible = frameCount; if phase == .wavTail && frameCount > 0 && pendingAudibleBodyFrames > 0 { audible += pendingAudibleBodyFrames; pendingAudibleBodyFrames = 0 }
-            if audible > 0 {
-                playedEpochFrames += audible; let elMs = Self.framesToMs(elapsedBaseFrames + playedEpochFrames); track.elapsedMs = elMs
-                if isStreamChunk, var arch = activeArchive, arch.hostGeneration == hostGen {
-                    arch.playedFrames += audible; activeArchive = arch
-                    if arch.eofReached && !arch.finalized && !arch.finalizing, let eg = arch.engineGeneration { archiveEngineGen = eg }
-                }
-                if let seg = track.segmentId { posEvent = (seg, elMs, track.durationMs) }
-            }
-            if inFlightChunks == 0 {
-                let pausedNow = isPausedByUserOrInterruption || state == .paused
-                if phase == .wavBody { if pausedNow { pendingRelay = true } else { shouldDrive = true } }
-                else if producerFinished {
-                    if let pre = precommittedNext { if pausedNow { pendingPrecommittedActivation = true } else { preToActivate = pre } }
-                    else if stagedNext != nil { if pausedNow { pendingRelay = true } else { shouldDrive = true; tailEndedDrive = true } }
-                    else { finishedSeg = track.segmentId }
-                }
-            }
-        }
-        if let p = posEvent { emit(.position(segmentId: p.0, elapsedMs: p.1, durationMs: p.2)) }
-        if let eg = archiveEngineGen { evaluateArchiveNow(hostGen: hostGen, expectedEngineGen: eg) }
-        if shouldDrive { driveRelay(hostGen: hostGen, epoch: epoch, tailEnded: tailEndedDrive) }
-        else if let pre = preToActivate { activatePrecommitted(pre, fromHostGen: hostGen, fromEpoch: epoch) }
-        else if let seg = finishedSeg { finishTrackIfStillActive(hostGen: hostGen, epoch: epoch, segmentId: seg) }
-    }
-    private func makeRelaySlices(leadOutA: Data = Data(), gapFrames: Int, hostGenA: UInt64, epochA: UInt64, segA: String, isStreamA: Bool, bSplit: SplitPcm, cand: StagedTrack, gB: UInt64, eB: UInt64, allowPrecommitted: Bool) -> [OutputSlice] {
-        var s: [OutputSlice] = []
-        if !leadOutA.isEmpty { s.append(OutputSlice(data: leadOutA, hostGen: hostGenA, epoch: epochA, segmentId: segA, isStreamChunk: isStreamA)) }
-        if gapFrames > 0 { s.append(OutputSlice(data: Data(count: gapFrames * Self.frameBytes), hostGen: hostGenA, epoch: epochA, segmentId: segA, isStreamChunk: isStreamA, countsTowardProgress: false)) }
-        s.append(OutputSlice(data: bSplit.body, hostGen: gB, epoch: eB, segmentId: cand.segmentId, isStreamChunk: false, lastUsesConsumed: bSplit.hasTail, allowPrecommitted: allowPrecommitted)); return s
-    }
-    private func driveRelay(hostGen: UInt64, epoch: UInt64, tailEnded: Bool = false) {
-        enum Step { case stop, finish(String), flushTail(Data, Bool, String), relay(Data, StagedTrack, Bool, String) }
-        enum Action { case stop, retry, precommit(Data, StagedTrack, UInt64, UInt64, Bool, String), immediate(InvalidatedResources, Data, StagedTrack, UInt64, UInt64, String) }
-        func phaseOk() -> Bool { tailEnded ? (phase != .wavBody && producerFinished && inFlightChunks == 0) : (phase == .wavBody) }
-        while true {
-            let step: Step = withStateLock {
-                guard hostGeneration == hostGen, playbackEpoch == epoch, phaseOk(), precommittedNext == nil else { return .stop }
-                if isPausedByUserOrInterruption || state == .paused { pendingRelay = true; return .stop }
-                let seg = track.segmentId ?? "", isStream = isStreamTrack
-                guard let cand = stagedNext else {
-                    if tailEnded { return .finish(seg) }
-                    let tail = reservedTailPcm ?? Data(); reservedTailPcm = nil; pendingRelay = false; phase = .wavTail; producerFinished = true
-                    if !tail.isEmpty { schedulingTail = true; inFlightChunks += Self.chunkCount(forByteLength: tail.count) }
-                    return .flushTail(tail, isStream, seg)
-                }
-                return .relay(tailEnded ? Data() : (reservedTailPcm ?? Data()), cand, isStream, seg)
-            }
-            let (tail, cand, isStreamCopy, segId): (Data, StagedTrack, Bool, String)
-            switch step {
-            case .stop: return
-            case .finish(let s): finishTrackIfStillActive(hostGen: hostGen, epoch: epoch, segmentId: s); return
-            case .flushTail(let t, let isSt, let s):
-                if t.isEmpty { finishTrackIfStillActive(hostGen: hostGen, epoch: epoch, segmentId: s); return }
-                testBeforeScheduleTail?()
-                if scheduleSlicesOnOutputQueue([OutputSlice(data: t, hostGen: hostGen, epoch: epoch, segmentId: s, isStreamChunk: isSt)]) { finishTailScheduling(hostGen: hostGen, epoch: epoch) }; return
-            case .relay(let t, let c, let isSt, let s): (tail, cand, isStreamCopy, segId) = (t, c, isSt, s)
-            }
-            testDuringRelayDsp?()
-            let plan = buildTransitionPlan(tailA: tail, pcmB: cand.pcm, style: cand.transitionStyle), bSplit = Self.splitBodyAndTail(pcm: plan.trackBPcm)
-            let action: Action = BellbirdLifecycleCoordinator.sync {
-                withStateLock {
-                    guard hostGeneration == hostGen, playbackEpoch == epoch, phaseOk(), precommittedNext == nil else { return .stop }
-                    if isPausedByUserOrInterruption || state == .paused { pendingRelay = true; return .stop }
-                    guard stagedNext?.version == cand.version else { return .retry }
-                    let leadChunks = Self.chunkCount(forByteLength: plan.leadOutA.count), gapChunks = Self.chunkCount(forByteLength: plan.silenceGapFrames * Self.frameBytes)
-                    if !tailEnded && (leadChunks > 0 || gapChunks > 0 || inFlightChunks > 0) {
-                        reservedTailPcm = nil; pendingRelay = false; stagedNext = nil; phase = .wavTail; producerFinished = true; inFlightChunks += leadChunks + gapChunks
-                        let gB = allocGen(), eB = allocEpoch()
-                        precommittedNext = PrecommittedTrack(track: cand, gen: gB, epoch: eB, totalFrames: plan.trackBPcm.count / Self.frameBytes, tailPcm: bSplit.tail, hasTail: bSplit.hasTail, inFlightChunks: Self.chunkCount(forByteLength: bSplit.body.count))
-                        return .precommit(tail, cand, gB, eB, isStreamCopy, segId)
+                    if consumed { cb = { [weak self] in self?.onConsumed(gen: g, epoch: ep, frames: frames) } }
+                    else { cb = { [weak self] in self?.onPlayed(gen: g, epoch: ep, frames: frames, isStream: isSt) } }
+                    do { try outputPort.schedulePcm16(chunk, callbackMode: consumed ? .consumed : .playedBack) { ctrlQ.async { cb() } } }
+                    catch {
+                        failure = (error, g, ep, slice.segId)
+                        return
                     }
-                    let old = captureAndClearLocked(keepStaged: false), gB = allocGen(), eB = allocEpoch()
-                    hostGeneration = gB; playbackEpoch = eB; installTrackBMetadataLocked(cand, totalFrames: plan.trackBPcm.count / Self.frameBytes)
-                    reservedTailPcm = bSplit.tail; phase = bSplit.hasTail ? .wavBody : .wavTail; producerFinished = !bSplit.hasTail
-                    inFlightChunks = gapChunks + Self.chunkCount(forByteLength: bSplit.body.count); return .immediate(old, tail, cand, gB, eB, segId)
                 }
             }
-            switch action {
-            case .stop: Self.dropOutsideLock((plan, tail)); return
-            case .retry: Self.dropOutsideLock(plan); continue
-            case .precommit(let t, let c, let gB, let eB, let isSt, let sA):
-                scheduleSlicesOnOutputQueue(makeRelaySlices(leadOutA: plan.leadOutA, gapFrames: plan.silenceGapFrames, hostGenA: hostGen, epochA: epoch, segA: sA, isStreamA: isSt, bSplit: bSplit, cand: c, gB: gB, eB: eB, allowPrecommitted: true))
-                Self.dropOutsideLock(t); return
-            case .immediate(let old, let t, let c, let gB, let eB, let sA):
-                old.token?.cancel(); Self.dropOutsideLock((old, t)); if !sA.isEmpty { emit(.trackCompleted(segmentId: sA)) }; emitTrackBActivated(c)
-                scheduleSlicesOnOutputQueue(makeRelaySlices(gapFrames: plan.silenceGapFrames, hostGenA: gB, epochA: eB, segA: c.segmentId, isStreamA: false, bSplit: bSplit, cand: c, gB: gB, eB: eB, allowPrecommitted: false)); return
+        }
+        if let f = failure {
+            resetState(to: .error, seg: f.seg, error: String(describing: f.err), gen: f.gen, epoch: f.ep)
+            return false
+        }
+        return true
+    }
+
+    private func onConsumed(gen: UInt64, epoch: UInt64, frames: Int) {
+        let drive = withLock { () -> Bool in
+            guard hostGeneration == gen, playbackEpoch == epoch else { return false }
+            if inFlight > 0 { inFlight -= 1 }
+            pendingBodyFrames += frames
+            guard inFlight == 0, phase == .wavBody else { return false }
+            if state == .paused {
+                pendingRelay = true
+                return false
+            }
+            return true
+        }
+        if drive { driveRelay(gen: gen, epoch: epoch) }
+    }
+
+    private func onPlayed(gen: UInt64, epoch: UInt64, frames: Int, isStream: Bool) {
+        var pos: (String, Int, Int)?, archEg: UInt64?, drive = false, tailEnd = false, doneSeg: String?
+        withLock {
+            guard hostGeneration == gen, playbackEpoch == epoch else { return }
+            if inFlight > 0 { inFlight -= 1 }
+            var audible = frames
+            if phase == .wavTail && frames > 0 && pendingBodyFrames > 0 {
+                audible += pendingBodyFrames
+                pendingBodyFrames = 0
+            }
+            if audible > 0 {
+                playedFrames += audible
+                meta.elapsedMs = Self.framesToMs(playedFrames)
+                if isStream, var a = activeArchive, a.hostGen == gen {
+                    a.playedFrames += audible
+                    activeArchive = a
+                    if a.eof && !a.busy, let eg = a.engineGen { archEg = eg }
+                }
+                if let seg = meta.segId { pos = (seg, meta.elapsedMs, meta.durationMs) }
+            }
+            if inFlight == 0 {
+                if phase == .wavBody { if state == .paused { pendingRelay = true } else { drive = true } }
+                else if producerFinished {
+                    if stagedNext != nil {
+                        if state == .paused {
+                            pendingRelay = true
+                        } else {
+                            drive = true
+                            tailEnd = true
+                        }
+                    }
+                    else { doneSeg = meta.segId }
+                }
+            }
+        }
+        if let p = pos { emit(.position(segmentId: p.0, elapsedMs: p.1, durationMs: p.2)) }
+        if let eg = archEg { evaluateArchive(gen: gen, engGen: eg) }
+        if drive { driveRelay(gen: gen, epoch: epoch, tailEnded: tailEnd) } else if let s = doneSeg { finishTrack(gen: gen, epoch: epoch, seg: s) }
+    }
+
+    private func relayPhaseOk(_ tailEnded: Bool) -> Bool {
+        tailEnded ? (phase != .wavBody && producerFinished && inFlight == 0) : (phase == .wavBody)
+    }
+
+    private func driveRelay(gen: UInt64, epoch: UInt64, tailEnded: Bool = false) {
+        while true {
+            let next = withLock { () -> (Data, StagedTrack?, String, Bool) in
+                guard hostGeneration == gen, playbackEpoch == epoch, relayPhaseOk(tailEnded) else { return (Data(), nil, "", false) }
+                if state == .paused {
+                    pendingRelay = true
+                    return (Data(), nil, "", false)
+                }
+                let seg = meta.segId ?? ""
+                guard let c = stagedNext else {
+                    if tailEnded { return (Data(), nil, seg, true) }
+                    let t = tailPcm ?? Data()
+                    tailPcm = nil
+                    pendingRelay = false
+                    phase = .wavTail
+                    producerFinished = true
+                    if !t.isEmpty { inFlight += Self.chunks(t.count) }
+                    return (t, nil, seg, true)
+                }
+                return (tailEnded ? Data() : (tailPcm ?? Data()), c, seg, true)
+            }
+            guard next.3 else { return }
+            guard let cand = next.1 else {
+                if next.0.isEmpty {
+                    finishTrack(gen: gen, epoch: epoch, seg: next.2)
+                    return
+                }
+                scheduleSlices([OutputSlice(data: next.0, hostGen: gen, epoch: epoch, segId: next.2, isStream: withLock { isStreamTrack })])
+                return
+            }
+            let plan = buildTransition(tailA: next.0, pcmB: cand.pcm, style: cand.style)
+            let bSplit = Self.splitPcm(plan.trackB)
+            let res = withLock { () -> (Int, BellbirdCancelToken?, UInt64, UInt64) in
+                guard hostGeneration == gen, playbackEpoch == epoch, relayPhaseOk(tailEnded) else { return (0, nil, 0, 0) }
+                if state == .paused {
+                    pendingRelay = true
+                    return (0, nil, 0, 0)
+                }
+                guard stagedNext?.version == cand.version else { return (1, nil, 0, 0) }
+                let keepArchiving = activeArchive?.busy == true
+                let oldTok = clearLocked()
+                hostGeneration &+= 1
+                playbackEpoch &+= 1
+                seekablePcm = cand.pcm
+                isStreamTrack = false
+                state = .playing
+                meta = TrackMeta(segId: cand.segId, title: cand.title, subtitle: cand.subtitle, durationMs: Self.framesToMs(plan.trackB.count / Self.frameBytes))
+                tailPcm = bSplit.tail
+                phase = bSplit.hasTail ? .wavBody : .wavTail
+                producerFinished = !bSplit.hasTail
+                inFlight = Self.chunks(plan.leadOut.count) + Self.chunks(plan.gapFrames * Self.frameBytes) + Self.chunks(bSplit.body.count)
+                return (2, keepArchiving ? nil : oldTok, hostGeneration, playbackEpoch)
+            }
+            if res.0 == 0 { return }
+            if res.0 == 1 { continue }
+            res.1?.cancel()
+            if !next.2.isEmpty { emit(.trackCompleted(segmentId: next.2)) }
+            syncNowPlaying(TrackMeta(segId: cand.segId, title: cand.title, subtitle: cand.subtitle, durationMs: Self.framesToMs(cand.pcm.count / Self.frameBytes)), isPlaying: true)
+            emit(.stagedTrackActivated(segmentId: cand.segId, url: cand.url, transitionStyle: cand.style))
+            emit(.stateChanged(.playing, segmentId: cand.segId))
+            var slices: [OutputSlice] = []
+            if !plan.leadOut.isEmpty { slices.append(OutputSlice(data: plan.leadOut, hostGen: res.2, epoch: res.3, segId: cand.segId, isStream: false, counts: false)) }
+            if plan.gapFrames > 0 { slices.append(OutputSlice(data: Data(count: plan.gapFrames * Self.frameBytes), hostGen: res.2, epoch: res.3, segId: cand.segId, isStream: false, counts: false)) }
+            slices.append(OutputSlice(data: bSplit.body, hostGen: res.2, epoch: res.3, segId: cand.segId, isStream: false, lastConsumed: bSplit.hasTail))
+            scheduleSlices(slices)
+            return
+        }
+    }
+
+    private func evaluateArchive(gen: UInt64, engGen: UInt64) {
+        let arch = withLock { () -> ArchiveState? in
+            guard var a = activeArchive, a.hostGen == gen, a.engineGen == engGen, a.eof, !a.busy, !a.pcm.isEmpty, !a.token.isCancelled,
+                  a.playedFrames >= Self.minArchivePlayedFrames || (a.totalFrames > 0 && a.playedFrames * 2 >= a.totalFrames) else { return nil }
+            a.busy = true
+            activeArchive = a
+            return a
+        }
+        guard let a = arch else { return }
+        let eng = engine
+        archiveQueue.async { [weak self] in
+            guard let self else { return }
+            let valid: () -> Bool = { self.withLock { self.archiveEpoch == a.archiveEpoch } && !a.token.isCancelled && eng.currentGeneration() == engGen }
+            let dstUrl = URL(fileURLWithPath: a.path, isDirectory: false)
+            let isLink = { (try? dstUrl.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true }
+            guard valid(), let h = try? eng.checkPcmHealth(a.pcm), h.isHealthy, valid(), !isLink() else {
+                self.withLock { if self.activeArchive?.hostGen == a.hostGen { self.activeArchive = nil } }
+                return
+            }
+            let tmpUrl = dstUrl.deletingLastPathComponent().appendingPathComponent(".bellbird_arch_\(UUID().uuidString).tmp")
+            var published = false
+            defer {
+                if !published { try? FileManager.default.removeItem(at: tmpUrl) }
+                self.withLock { if self.activeArchive?.hostGen == a.hostGen { self.activeArchive = nil } }
+            }
+            do { try eng.writeWavAtomic(path: tmpUrl.path, pcm: a.pcm, sampleRate: Self.sampleRate) }
+            catch {
+                self.emit(.failed(segmentId: a.segId, message: String(describing: error)))
+                return
+            }
+            guard valid(), !isLink() else { return }
+            do {
+                if FileManager.default.fileExists(atPath: dstUrl.path) { _ = try FileManager.default.replaceItemAt(dstUrl, withItemAt: tmpUrl) }
+                else { try FileManager.default.moveItem(at: tmpUrl, to: dstUrl) }
+                published = true
+                if valid() { self.emit(.streamArchived(segmentId: a.segId, path: a.path, durationMs: Self.framesToMs(a.totalFrames))) }
+            } catch {
+                self.emit(.failed(segmentId: a.segId, message: String(describing: error)))
             }
         }
     }
-    private func precommitLateStagedB(hostGen: UInt64, epoch: UInt64, candidate: StagedTrack) {
-        let plan = buildTransitionPlan(tailA: Data(), pcmB: candidate.pcm, style: candidate.transitionStyle), bSplit = Self.splitBodyAndTail(pcm: plan.trackBPcm)
-        let reserved = withStateLock { () -> (UInt64, UInt64, String)? in
-            guard hostGeneration == hostGen, playbackEpoch == epoch, canPrecommitLateLocked(), stagedNext?.version == candidate.version else { return nil }
-            stagedNext = nil; inFlightChunks += Self.chunkCount(forByteLength: plan.silenceGapFrames * Self.frameBytes); let gB = allocGen(), eB = allocEpoch()
-            precommittedNext = PrecommittedTrack(track: candidate, gen: gB, epoch: eB, totalFrames: plan.trackBPcm.count / Self.frameBytes, tailPcm: bSplit.tail, hasTail: bSplit.hasTail, inFlightChunks: Self.chunkCount(forByteLength: bSplit.body.count))
-            return (gB, eB, track.segmentId ?? "")
+
+    private func applyPause(byInterruption: Bool) {
+        let m = withLock { () -> TrackMeta? in
+            guard state == .playing || state == .generating else { return nil }
+            state = .paused
+            pausedByInterruption = byInterruption
+            return meta
         }
-        guard let (gB, eB, segA) = reserved else { Self.dropOutsideLock(plan); return }
-        scheduleSlicesOnOutputQueue(makeRelaySlices(gapFrames: plan.silenceGapFrames, hostGenA: hostGen, epochA: epoch, segA: segA, isStreamA: false, bSplit: bSplit, cand: candidate, gB: gB, eB: eB, allowPrecommitted: true))
-    }
-    private func activatePrecommitted(_ pre: PrecommittedTrack, fromHostGen: UInt64, fromEpoch: UInt64) {
-        let snap: (InvalidatedResources, String?, PrecommittedTrack, Bool, Bool)? = BellbirdLifecycleCoordinator.sync {
-            withStateLock {
-                guard hostGeneration == fromHostGen, playbackEpoch == fromEpoch, let latest = precommittedNext, latest.gen == pre.gen else { return nil }
-                if isPausedByUserOrInterruption || state == .paused { pendingPrecommittedActivation = true; return nil }
-                let fromSeg = track.segmentId, old = captureAndClearLocked(keepStaged: stagedNext != nil && stagedNext?.version != latest.track.version)
-                hostGeneration = latest.gen; playbackEpoch = latest.epoch; installTrackBMetadataLocked(latest.track, totalFrames: latest.totalFrames)
-                reservedTailPcm = latest.tailPcm; phase = latest.hasTail ? .wavBody : .wavTail; producerFinished = !latest.hasTail
-                inFlightChunks = latest.inFlightChunks; pendingAudibleBodyFrames = latest.earlyBodyConsumedFrames
-                playedEpochFrames = latest.earlyPlayedFrames; track.elapsedMs = Self.framesToMs(playedEpochFrames)
-                return (old, fromSeg, latest, latest.hasTail && inFlightChunks == 0 && (latest.earlyBodyDone || latest.earlyPlayedFrames > 0), !latest.hasTail && inFlightChunks == 0)
-            }
-        }
-        guard let (old, fromSeg, latest, driveB, doneNow) = snap else { return }
-        old.token?.cancel(); Self.dropOutsideLock(old); if let fromSeg { emit(.trackCompleted(segmentId: fromSeg)) }; emitTrackBActivated(latest.track)
-        if latest.earlyPlayedFrames > 0 { emit(.position(segmentId: latest.track.segmentId, elapsedMs: Self.framesToMs(latest.earlyPlayedFrames), durationMs: Self.framesToMs(latest.totalFrames))) }
-        if driveB { driveRelay(hostGen: latest.gen, epoch: latest.epoch) } else if doneNow { finishTrackIfStillActive(hostGen: latest.gen, epoch: latest.epoch, segmentId: latest.track.segmentId) }
-    }
-    private func installTrackBMetadataLocked(_ s: StagedTrack, totalFrames: Int) {
-        activeSeekablePcm = s.pcm; isStreamTrack = false; elapsedBaseFrames = 0; playedEpochFrames = 0; totalStreamFrames = totalFrames
-        state = .playing; track = TrackMetadata(segmentId: s.segmentId, title: s.title, subtitle: s.subtitle, durationMs: Self.framesToMs(totalFrames))
-    }
-    private func emitTrackBActivated(_ s: StagedTrack) {
-        updateNowPlaying(TrackMetadata(segmentId: s.segmentId, title: s.title, subtitle: s.subtitle, durationMs: Self.framesToMs(s.pcm.count / Self.frameBytes)), isPlaying: true)
-        emit(.stagedTrackActivated(segmentId: s.segmentId, url: s.url, transitionStyle: s.transitionStyle)); emit(.stateChanged(.playing, segmentId: s.segmentId))
-    }
-    private func finishTrackIfStillActive(hostGen: UInt64, epoch: UInt64, segmentId: String) {
-        let done = withStateLock { () -> Bool in guard hostGeneration == hostGen, playbackEpoch == epoch, completedEpoch != epoch, producerFinished, inFlightChunks == 0 else { return false }; completedEpoch = epoch; phase = .done; state = .idle; track.elapsedMs = track.durationMs; isStreamTrack = false; return true }
-        if done { nowPlayingPort.clearNowPlaying(); emit(.trackCompleted(segmentId: segmentId)); emit(.stateChanged(.idle, segmentId: nil)) }
+        guard let m else { return }
+        onOutputQueue { outputPort.pause() }
+        syncNowPlaying(m, isPlaying: false)
+        emit(.stateChanged(.paused, segmentId: m.segId))
     }
 
-    // MARK: - Lock-Free Two-Queue Archive Commit
-    private func evaluateArchiveNow(hostGen: UInt64, expectedEngineGen: UInt64) {
-        let candidate = withStateLock { () -> ArchiveCandidate? in
-            guard var arch = activeArchive, arch.hostGeneration == hostGen, let archEngineGen = arch.engineGeneration, archEngineGen == expectedEngineGen,
-                  arch.eofReached, !arch.finalized, !arch.finalizing, !arch.pcm.isEmpty, !arch.cancelToken.isCancelled,
-                  arch.playedFrames >= Self.minArchivePlayedFrames || (arch.totalFrames > 0 && arch.playedFrames * 2 >= arch.totalFrames) else { return nil }
-            arch.finalizing = true; activeArchive = arch
-            return ArchiveCandidate(segmentId: arch.segmentId, saveWavPath: arch.saveWavPath, pcm: arch.pcm, hostGeneration: arch.hostGeneration, engineGeneration: archEngineGen, cancelToken: arch.cancelToken, durationMs: Self.framesToMs(arch.totalFrames))
+    private func resetState(to target: MusicPlaybackState, seg: String? = nil, error: String? = nil, gen expectedGen: UInt64? = nil, epoch expectedEp: UInt64? = nil) {
+        let res = withLock { () -> (BellbirdCancelToken?, UInt64)? in
+            if let eg = expectedGen, hostGeneration != eg { return nil }
+            if let ee = expectedEp, playbackEpoch != ee { return nil }
+            let tok = clearLocked()
+            hostGeneration &+= 1
+            playbackEpoch &+= 1
+            archiveEpoch &+= 1
+            pausedByInterruption = false
+            state = target
+            if target == .idle { meta.segId = nil }
+            return (tok, hostGeneration)
         }
-        if let candidate {
-            let eng = engine, beforeCommit = testBeforeArchiveCommit, hostRef: @Sendable () -> AppleAudioHost? = { [weak self] in self }
-            let onError: @Sendable (String) -> Void = { [weak self] msg in self?.emit(.failed(segmentId: candidate.segmentId, message: msg)) }
-            archivePrepQueue.async { Self.prepareArchiveOnQueue(candidate, hostRef: hostRef, engine: eng, commitQueue: BellbirdLifecycleCoordinator.commitQueue, beforeCommit: beforeCommit, onError: onError) }
+        guard let (oldTok, g) = res else { return }
+        oldTok?.cancel()
+        stopPortIfCurrent(g)
+        if withLock({ hostGeneration == g }) {
+            nowPlayingPort.clearNowPlaying()
+            emit(.stateChanged(target, segmentId: target == .idle ? nil : seg))
+            if let error { emit(.failed(segmentId: seg, message: error)) }
         }
     }
-    private static func isHostArchiveValid(_ hostRef: @Sendable () -> AppleAudioHost?, _ c: ArchiveCandidate) -> Bool { hostRef()?.isArchiveStillValid(c) ?? false }
-    private static func prepareArchiveOnQueue(_ c: ArchiveCandidate, hostRef: @escaping @Sendable () -> AppleAudioHost?, engine: any BellbirdEngineProtocol, commitQueue: DispatchQueue, beforeCommit: (@Sendable () -> Void)?, onError: @escaping @Sendable (String) -> Void) {
-        let stagedPath = URL(fileURLWithPath: c.saveWavPath).deletingLastPathComponent().appendingPathComponent(".bellbird_archive_\(UUID().uuidString).tmp").path
-        var handedOff = false; defer { if !handedOff { _ = stagedPath.withCString { unlink($0) }; hostRef()?.clearArchiveIfMatches(hostGen: c.hostGeneration) } }
-        guard isHostArchiveValid(hostRef, c), let health = try? engine.checkPcmHealth(c.pcm), health.isHealthy, isHostArchiveValid(hostRef, c) else { return }
-        do { try engine.writeWavAtomic(path: stagedPath, pcm: c.pcm, sampleRate: sampleRate) } catch { onError(String(describing: error)); return }
-        syncFile(path: stagedPath); beforeCommit?(); handedOff = true
-        commitQueue.async { var keep = false; defer { if !keep { _ = stagedPath.withCString { unlink($0) } } }; if let host = hostRef() { keep = host.commitArchiveOnQueue(c, stagedPath: stagedPath) } }
-    }
-    private func commitArchiveOnQueue(_ c: ArchiveCandidate, stagedPath: String) -> Bool {
-        testDuringArchiveCommit?(); let genOk = withStateLock { hostGeneration == c.hostGeneration && activeArchive?.hostGeneration == c.hostGeneration && activeArchive?.finalized == false }
-        var rc: Int32 = -1
-        if genOk && !c.cancelToken.isCancelled && engine.currentGeneration() == c.engineGeneration && !Self.isSymlink(path: c.saveWavPath) { rc = stagedPath.withCString { src in c.saveWavPath.withCString { dst in rename(src, dst) } } }
-        let (shouldEmit, dropped) = withStateLock { () -> (Bool, StreamArchiveState?) in
-            guard var arch = activeArchive, arch.hostGeneration == c.hostGeneration else { return (false, nil) }
-            activeArchive = nil; if rc == 0 { arch.finalized = true; return (hostGeneration == c.hostGeneration, arch) }; return (false, arch)
-        }
-        Self.dropOutsideLock(dropped); if shouldEmit { emit(.streamArchived(segmentId: c.segmentId, path: c.saveWavPath, durationMs: c.durationMs)) }; return rc == 0
-    }
-    private func clearArchiveIfMatches(hostGen: UInt64) { Self.dropOutsideLock(withStateLock { () -> StreamArchiveState? in guard activeArchive?.hostGeneration == hostGen else { return nil }; defer { activeArchive = nil }; return activeArchive }) }
-    private func isArchiveStillValid(_ c: ArchiveCandidate) -> Bool { withStateLock { hostGeneration == c.hostGeneration } && !c.cancelToken.isCancelled && engine.currentGeneration() == c.engineGeneration }
 
-    // MARK: - Interruptions, Events, DSP & WAV Utilities
+    private func clearLocked() -> BellbirdCancelToken? {
+        let tok = activeToken
+        activeToken = nil
+        seekablePcm = nil
+        tailPcm = nil
+        pausedSeekOff = nil
+        activeArchive = nil
+        stagedNext = nil
+        pendingRelay = false
+        pendingBodyFrames = 0
+        isStreamTrack = false
+        producerFinished = false
+        phase = .done
+        inFlight = 0
+        playedFrames = 0
+        return tok
+    }
+
+    private func finishTrack(gen: UInt64, epoch: UInt64, seg: String) {
+        let done = withLock { () -> Bool in
+            guard hostGeneration == gen, playbackEpoch == epoch, phase != .done, producerFinished, inFlight == 0 else { return false }
+            phase = .done
+            state = .idle
+            meta.elapsedMs = meta.durationMs
+            isStreamTrack = false
+            return true
+        }
+        if done {
+            nowPlayingPort.clearNowPlaying()
+            emit(.trackCompleted(segmentId: seg))
+            emit(.stateChanged(.idle, segmentId: nil))
+        }
+    }
+
+    private func handleStreamError(_ err: Error, seg: String, gen: UInt64, token: BellbirdCancelToken) {
+        let cancel: Bool = {
+            if case BellbirdEngineError.cancelled = err { return true }
+            return token.isCancelled
+        }()
+        resetState(to: cancel ? .idle : .error, seg: cancel ? nil : seg, error: cancel ? nil : String(describing: err), gen: gen)
+    }
+
     private func handleInterruption(_ event: AudioInterruptionEvent) {
         switch event {
-        case .began, .routeUnavailable:
-            let meta = withStateLock { () -> TrackMetadata? in guard state == .playing || state == .generating else { return nil }; state = .paused; isPausedByUserOrInterruption = true; pausedByInterruption = (event == .began); return track }
-            if let meta { onOutputQueue { outputPort.pause() }; updateNowPlaying(meta, isPlaying: false); emit(.stateChanged(.paused, segmentId: meta.segmentId)) }
-        case .ended(let shouldResume): if shouldResume && withStateLock({ let a = pausedByInterruption && state == .paused; pausedByInterruption = false; return a }) { resume() }
+        case .began: applyPause(byInterruption: true)
+        case .routeUnavailable: applyPause(byInterruption: false)
+        case .ended(let shouldResume):
+            let should = withLock { () -> Bool in
+                let ok = shouldResume && pausedByInterruption && state == .paused
+                pausedByInterruption = false
+                return ok
+            }
+            if should { resume() }
         }
     }
-    private func isStreamActive(hostGen: UInt64, token: BellbirdCancelToken) -> Bool { withStateLock { hostGeneration == hostGen } && !token.isCancelled }
-    private func emit(_ event: AudioHostEvent, guardHostGen: UInt64? = nil) {
-        guard let handler = withStateLock({ onEvent }) else { return }
-        eventQueue.async { [weak self] in
-            guard let self else { return }
-            let seq = self.withStateLock { () -> UInt64? in if let g = guardHostGen, self.hostGeneration != g { return nil }; self.eventSeq &+= 1; return self.eventSeq }
-            if let seq { handler(AudioHostEventEnvelope(seq: seq, event: event)) }
-        }
-    }
-    private func buildTransitionPlan(tailA: Data, pcmB: Data, style: RadioTransitionStyle) -> TransitionPlan {
+
+    private func buildTransition(tailA: Data, pcmB: Data, style: RadioTransitionStyle) -> (leadOut: Data, gapFrames: Int, trackB: Data) {
         if style == .albumBreathingGap {
-            var head = pcmB; prepareFadeIn(&head, startFrame: 0, totalFadeFrames: UInt32(Self.albumHeadFadeFrames))
-            guard !tailA.isEmpty else { return TransitionPlan(leadOutA: Data(), silenceGapFrames: Self.albumGapFrames, trackBPcm: head) }
-            var faded = tailA; prepareFadeOut(&faded, fadeFrames: UInt32(min(faded.count / Self.frameBytes, Self.albumTailFadeFrames)))
-            return TransitionPlan(leadOutA: faded, silenceGapFrames: Self.albumGapFrames, trackBPcm: head)
+            var head = pcmB
+            prepareFadeIn(&head, start: 0, total: UInt32(Self.albumHeadFadeFrames))
+            guard !tailA.isEmpty else { return (Data(), Self.albumGapFrames, head) }
+            var faded = tailA
+            prepareFadeOut(&faded, frames: UInt32(min(faded.count / Self.frameBytes, Self.albumTailFadeFrames)))
+            return (faded, Self.albumGapFrames, head)
         }
         let framesA = tailA.count / Self.frameBytes, blend = min(framesA, pcmB.count / Self.frameBytes, Self.harmonicCrossfadeFrames)
-        guard blend > 0 else { var head = pcmB; prepareFadeIn(&head, startFrame: 0, totalFadeFrames: Self.headFadeFrames(for: style)); return TransitionPlan(leadOutA: Data(), silenceGapFrames: 0, trackBPcm: head) }
-        let prefixBytes = (framesA - blend) * Self.frameBytes, blendBytes = blend * Self.frameBytes
-        let mixed = prepareCrossfade(tailA: Data(tailA.suffix(blendBytes)), headB: Data(pcmB.prefix(blendBytes)), maxFrames: UInt32(blend))
-        return TransitionPlan(leadOutA: prefixBytes > 0 ? Data(tailA.prefix(prefixBytes)) : Data(), silenceGapFrames: 0, trackBPcm: mixed + pcmB.dropFirst(blendBytes))
-    }
-    private static func headFadeFrames(for style: RadioTransitionStyle) -> UInt32 { UInt32(style == .albumBreathingGap ? albumHeadFadeFrames : harmonicHeadFadeFrames) }
-    private func prepareCrossfade(tailA: Data, headB: Data, maxFrames: UInt32) -> Data {
-        do { return try engine.crossfadePcm16(tailA: tailA, headB: headB, maxFrames: maxFrames) }
-        catch BellbirdEngineError.nativeBridgeUnavailable { return Self.swiftCrossfadePcm16(tailA: tailA, headB: headB, maxFrames: Int(maxFrames)) } catch { return Data(headB.prefix(Int(maxFrames) * Self.frameBytes)) }
-    }
-    private func prepareFadeIn(_ pcm: inout Data, startFrame: UInt32, totalFadeFrames: UInt32) {
-        do { try engine.fadeInPcm16(&pcm, startFrame: startFrame, totalFadeFrames: totalFadeFrames) }
-        catch BellbirdEngineError.nativeBridgeUnavailable { Self.swiftFadeInPcm16(&pcm, startFrame: Int(startFrame), totalFadeFrames: Int(totalFadeFrames)) } catch {}
-    }
-    private func prepareFadeOut(_ pcm: inout Data, fadeFrames: UInt32) {
-        do { try engine.fadeOutPcm16(&pcm, fadeFrames: fadeFrames) }
-        catch BellbirdEngineError.nativeBridgeUnavailable { Self.swiftFadeOutPcm16(&pcm, fadeFrames: Int(fadeFrames)) } catch {}
-    }
-    private static func syncFile(path: String) { let fd = path.withCString { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }; if fd >= 0 { defer { _ = close(fd) }; _ = fsync(fd) } }
-    private static func isSymlink(path: String) -> Bool { var st = stat(); return path.withCString { lstat($0, &st) } == 0 && (st.st_mode & S_IFMT) == S_IFLNK }
-    private static func loadAndValidateWav(url: URL) throws -> Data {
-        guard url.isFileURL else { throw AudioHostError.invalidWavPath(url.absoluteString) }; let path = url.path; var lst = stat()
-        guard let lstRc = url.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &lst) } }) else { throw AudioHostError.invalidWavPath(path) }
-        guard lstRc == 0 else { throw AudioHostError.ioFailure("lstat failed for \(path) (errno \(errno))") }
-        let lmode = lst.st_mode & S_IFMT; if lmode == S_IFLNK { throw AudioHostError.symlinkNotAllowed(path) }; guard lmode == S_IFREG else { throw AudioHostError.invalidWavPath(path) }
-        guard let fd = url.withUnsafeFileSystemRepresentation({ $0.map { open($0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) } }) else { throw AudioHostError.invalidWavPath(path) }
-        if fd < 0 { if errno == ELOOP { throw AudioHostError.symlinkNotAllowed(path) }; throw AudioHostError.ioFailure("open failed for \(path) (errno \(errno))") }; defer { _ = close(fd) }
-        var st = stat(); guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { throw AudioHostError.invalidWavPath(path) }
-        guard st.st_size >= 44 else { throw AudioHostError.invalidWavFormat("file smaller than 44-byte WAV header") }
-        guard st.st_size <= Int64(maxWavFileBytes) else { throw AudioHostError.fileTooLarge(bytes: Int(st.st_size), limit: maxWavFileBytes) }
-        let expected = Int(st.st_size); var data = Data(count: expected), totalRead = 0
-        let ok = data.withUnsafeMutableBytes { buf -> Bool in
-            guard let base = buf.baseAddress else { return false }
-            while totalRead < expected { let n = read(fd, base.advanced(by: totalRead), expected - totalRead); if n > 0 { totalRead += n } else if n == 0 { break } else if errno != EINTR { return false } }; return true
+        guard blend > 0 else {
+            var head = pcmB
+            prepareFadeIn(&head, start: 0, total: Self.headFade(style))
+            return (Data(), 0, head)
         }
-        guard ok, totalRead == expected else { throw AudioHostError.ioFailure("incomplete read for \(path)") }; return try parseStereoPcm16Wav(data)
+        let prefix = (framesA - blend) * Self.frameBytes, n = blend * Self.frameBytes, tail = Data(tailA.suffix(n)), head = Data(pcmB.prefix(n))
+        let mixed: Data
+        do { mixed = try engine.crossfadePcm16(tailA: tail, headB: head, maxFrames: UInt32(blend)) }
+        catch BellbirdEngineError.nativeBridgeUnavailable { mixed = Self.swiftCrossfade(tail, head, frames: blend) }
+        catch { mixed = head }
+        return (prefix > 0 ? Data(tailA.prefix(prefix)) : Data(), 0, mixed + pcmB.dropFirst(n))
     }
+
+    private func prepareFadeIn(_ pcm: inout Data, start: UInt32, total: UInt32) {
+        do { try engine.fadeInPcm16(&pcm, startFrame: start, totalFadeFrames: total) }
+        catch BellbirdEngineError.nativeBridgeUnavailable { Self.applyGain(&pcm, startFrame: Int(start), total: Int(total), fadeOut: false) }
+        catch {}
+    }
+
+    private func prepareFadeOut(_ pcm: inout Data, frames: UInt32) {
+        do { try engine.fadeOutPcm16(&pcm, fadeFrames: frames) }
+        catch BellbirdEngineError.nativeBridgeUnavailable { Self.applyGain(&pcm, startFrame: 0, total: Int(frames), fadeOut: true) }
+        catch {}
+    }
+
+    private static func loadAndValidateWav(url: URL) throws -> Data {
+        guard url.isFileURL else { throw AudioHostError.invalidWavPath(url.absoluteString) }
+        let check = URL(fileURLWithPath: url.path, isDirectory: false)
+        guard let v = try? check.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]) else { throw AudioHostError.ioFailure("cannot stat \(url.path)") }
+        if v.isSymbolicLink == true { throw AudioHostError.symlinkNotAllowed(url.path) }
+        guard v.isRegularFile == true else { throw AudioHostError.invalidWavPath(url.path) }
+        let size = v.fileSize ?? 0
+        guard size >= 44 else { throw AudioHostError.invalidWavFormat("file smaller than 44-byte WAV header") }
+        guard size <= maxWavFileBytes else { throw AudioHostError.fileTooLarge(bytes: size, limit: maxWavFileBytes) }
+        return try parseStereoPcm16Wav(try Data(contentsOf: check, options: [.mappedIfSafe]))
+    }
+
     static func parseStereoPcm16Wav(_ raw: Data) throws -> Data {
-        guard raw.count >= 44, raw.asciiEquals(at: 0, "RIFF"), raw.asciiEquals(at: 8, "WAVE") else { throw AudioHostError.invalidWavFormat("missing RIFF/WAVE header") }
-        var offset = 12, fmtValid = false
-        while offset + 8 <= raw.count {
-            let chunkSize = Int(raw.readU32LE(at: offset + 4)), start = offset + 8; guard chunkSize >= 0, chunkSize <= raw.count - start else { throw AudioHostError.invalidWavFormat("chunk exceeds file bounds") }
-            if raw.asciiEquals(at: offset, "fmt ") {
-                guard chunkSize >= 16, raw.readU16LE(at: start) == 1, raw.readU16LE(at: start + 2) == channels, raw.readU32LE(at: start + 4) == sampleRate,
-                      raw.readU16LE(at: start + 12) == UInt16(frameBytes), raw.readU16LE(at: start + 14) == bitsPerSample else { throw AudioHostError.invalidWavFormat("expected 48kHz stereo PCM16 LE") }
-                fmtValid = true
-            } else if raw.asciiEquals(at: offset, "data") {
-                guard fmtValid, chunkSize > 0, chunkSize % frameBytes == 0 else { throw AudioHostError.invalidWavFormat("invalid or empty data chunk") }; return Data(raw[start..<(start + chunkSize)])
+        guard raw.count >= 44, raw.asciiEq(0, "RIFF"), raw.asciiEq(8, "WAVE") else { throw AudioHostError.invalidWavFormat("missing RIFF/WAVE header") }
+        var off = 12, fmtOk = false
+        while off + 8 <= raw.count {
+            let size = Int(raw.u32(off + 4)), start = off + 8
+            guard size >= 0, size <= raw.count - start else { throw AudioHostError.invalidWavFormat("chunk exceeds bounds") }
+            if raw.asciiEq(off, "fmt ") {
+                guard size >= 16, raw.u16(start) == 1, raw.u16(start + 2) == channels, raw.u32(start + 4) == sampleRate,
+                      raw.u16(start + 12) == UInt16(frameBytes), raw.u16(start + 14) == bitsPerSample else { throw AudioHostError.invalidWavFormat("expected 48kHz stereo PCM16 LE") }
+                fmtOk = true
+            } else if raw.asciiEq(off, "data") {
+                guard fmtOk, size > 0, size % frameBytes == 0 else { throw AudioHostError.invalidWavFormat("invalid data chunk") }
+                return Data(raw[start..<(start + size)])
             }
-            offset = start + chunkSize + (chunkSize & 1)
+            off = start + size + (size & 1)
         }
         throw AudioHostError.invalidWavFormat("missing data chunk")
     }
-    @inline(__always) private static func dropOutsideLock<T>(_ value: T) { withExtendedLifetime(value) {} }
-    private static func framesToMs(_ frames: Int) -> Int { Int((Int64(max(0, frames)) * 1000) / Int64(sampleRate)) }
+
+    private static func splitPcm(_ pcm: Data) -> (body: Data, tail: Data?, hasTail: Bool) {
+        let len = pcm.count
+        let tail = len < 2 * frameBytes ? 0 : (len > tailRetentionBytes ? tailRetentionBytes : (len > streamChunkBytes ? min(tailRetentionBytes, len - streamChunkBytes) & ~(frameBytes - 1) : ((len / frameBytes) / 2) * frameBytes))
+        return tail > 0 ? (Data(pcm.prefix(len - tail)), Data(pcm[(len - tail)..<len]), true) : (pcm, nil, false)
+    }
+
+    private func emit(_ event: AudioHostEvent, guardGen: UInt64? = nil) {
+        guard let handler = withLock({ onEvent }) else { return }
+        eventQueue.async { [weak self] in
+            guard let self else { return }
+            let seq = self.withLock { () -> UInt64? in
+                if let g = guardGen, self.hostGeneration != g { return nil }
+                self.eventSeq &+= 1
+                return self.eventSeq
+            }
+            if let seq { handler(AudioHostEventEnvelope(seq: seq, event: event)) }
+        }
+    }
+
+    private func syncNowPlaying(_ m: TrackMeta, isPlaying: Bool) { nowPlayingPort.updateNowPlaying(title: m.title, subtitle: m.subtitle, durationMs: m.durationMs, elapsedMs: m.elapsedMs, isPlaying: isPlaying) }
+    private func onOutputQueue<T>(_ body: () throws -> T) rethrows -> T { DispatchQueue.getSpecific(key: Self.outputQueueKey) == true ? try body() : try outputQueue.sync(execute: body) }
+    private func isStreamActive(gen: UInt64, token: BellbirdCancelToken) -> Bool { withLock { hostGeneration == gen } && !token.isCancelled }
+    private func stopPortIfCurrent(_ gen: UInt64) { onOutputQueue { if withLock({ hostGeneration == gen }) { outputPort.stop() } } }
+    private func withLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+    private static func chunks(_ n: Int) -> Int { n > 0 ? (n + streamChunkBytes - 1) / streamChunkBytes : 0 }
+    private static func headFade(_ style: RadioTransitionStyle) -> UInt32 { UInt32(style == .albumBreathingGap ? albumHeadFadeFrames : harmonicHeadFadeFrames) }
+    private static func framesToMs(_ f: Int) -> Int { Int((Int64(max(0, f)) * 1000) / Int64(sampleRate)) }
     private static func clampI16(_ v: Double) -> Int16 { v.isFinite ? Int16(max(Double(Int16.min), min(Double(Int16.max), v.rounded()))) : 0 }
-    private static func swiftCrossfadePcm16(tailA: Data, headB: Data, maxFrames: Int) -> Data {
-        let frames = min(tailA.count / frameBytes, headB.count / frameBytes, maxFrames); guard frames > 0 else { return Data() }
-        var out = Data(count: frames * frameBytes); let sA = (tailA.count / frameBytes - frames) * frameBytes, d = frames > 1 ? Double(frames - 1) : 1.0
-        for i in 0..<frames {
-            let a = (frames > 1 ? Double(i) / d : 0.5) * (.pi / 2.0), gA = cos(a), gB = sin(a), off = i * frameBytes
-            for ch in 0..<2 { let s = off + ch * 2; out.writeI16LE(clampI16(Double(tailA.readI16LE(at: sA + s)) * gA + Double(headB.readI16LE(at: s)) * gB), at: s) }
-        }; return out
+
+    private static func swiftCrossfade(_ tailA: Data, _ headB: Data, frames: Int) -> Data {
+        let n = min(tailA.count / frameBytes, headB.count / frameBytes, frames)
+        guard n > 0 else { return Data() }
+        var out = Data(count: n * frameBytes)
+        let sA = (tailA.count / frameBytes - n) * frameBytes, d = n > 1 ? Double(n - 1) : 1.0
+        for i in 0..<n {
+            let a = (n > 1 ? Double(i) / d : 0.5) * (.pi / 2.0)
+            for ch in 0..<2 {
+                let s = i * frameBytes + ch * 2
+                out.writeI16(clampI16(Double(tailA.i16(sA + s)) * cos(a) + Double(headB.i16(s)) * sin(a)), at: s)
+            }
+        }
+        return out
     }
-    private static func swiftFadeInPcm16(_ pcm: inout Data, startFrame: Int, totalFadeFrames: Int) {
-        let n = pcm.count / frameBytes; guard n > 0, totalFadeFrames > 0, startFrame < totalFadeFrames else { return }; let d = totalFadeFrames > 1 ? Double(totalFadeFrames - 1) : 1.0
-        for i in 0..<n { let g = startFrame + i; if g >= totalFadeFrames { break }; let k = sin((totalFadeFrames > 1 ? Double(g) / d : 0.0) * (.pi / 2.0)), o = i * frameBytes
-            pcm.writeI16LE(clampI16(Double(pcm.readI16LE(at: o)) * k), at: o); pcm.writeI16LE(clampI16(Double(pcm.readI16LE(at: o + 2)) * k), at: o + 2) }
-    }
-    private static func swiftFadeOutPcm16(_ pcm: inout Data, fadeFrames: Int) {
-        let t = pcm.count / frameBytes, a = min(fadeFrames, t); guard a > 0 else { return }; let s = t - a, d = a > 1 ? Double(a - 1) : 1.0
-        for i in 0..<a { let k = cos((a > 1 ? Double(i) / d : 1.0) * (.pi / 2.0)), o = (s + i) * frameBytes
-            pcm.writeI16LE(clampI16(Double(pcm.readI16LE(at: o)) * k), at: o); pcm.writeI16LE(clampI16(Double(pcm.readI16LE(at: o + 2)) * k), at: o + 2) }
+
+    private static func applyGain(_ pcm: inout Data, startFrame: Int, total: Int, fadeOut: Bool) {
+        let n = pcm.count / frameBytes, span = fadeOut ? min(total, n) : total
+        guard n > 0, span > 0, fadeOut || startFrame < span else { return }
+        let startIdx = fadeOut ? n - span : 0, d = span > 1 ? Double(span - 1) : 1.0
+        for i in 0..<(fadeOut ? span : n) where fadeOut || startFrame + i < span {
+            let t = fadeOut ? (span > 1 ? Double(i) / d : 1.0) : (span > 1 ? Double(startFrame + i) / d : 0.0)
+            let k = fadeOut ? cos(t * .pi / 2.0) : sin(t * .pi / 2.0), o = (startIdx + i) * frameBytes
+            pcm.writeI16(clampI16(Double(pcm.i16(o)) * k), at: o)
+            pcm.writeI16(clampI16(Double(pcm.i16(o + 2)) * k), at: o + 2)
+        }
     }
 }
 
 private extension Data {
-    func asciiEquals(at offset: Int, _ expected: StaticString) -> Bool {
-        let len = expected.utf8CodeUnitCount; guard offset >= 0, offset + len <= count else { return false }
-        return expected.withUTF8Buffer { ptr in (0..<len).allSatisfy { self[startIndex + offset + $0] == ptr[$0] } }
+    func asciiEq(_ off: Int, _ s: StaticString) -> Bool {
+        off >= 0 && off + s.utf8CodeUnitCount <= count && s.withUTF8Buffer { p in (0..<s.utf8CodeUnitCount).allSatisfy { self[startIndex + off + $0] == p[$0] } }
     }
-    func readU16LE(at offset: Int) -> UInt16 { let i = startIndex + offset; return UInt16(self[i]) | (UInt16(self[i + 1]) << 8) }
-    func readI16LE(at offset: Int) -> Int16 { Int16(bitPattern: readU16LE(at: offset)) }
-    func readU32LE(at offset: Int) -> UInt32 { let i = startIndex + offset; return UInt32(self[i]) | (UInt32(self[i + 1]) << 8) | (UInt32(self[i + 2]) << 16) | (UInt32(self[i + 3]) << 24) }
-    mutating func writeI16LE(_ value: Int16, at offset: Int) { let b = UInt16(bitPattern: value), i = startIndex + offset; self[i] = UInt8(truncatingIfNeeded: b); self[i + 1] = UInt8(truncatingIfNeeded: b >> 8) }
+    func u16(_ off: Int) -> UInt16 { UInt16(self[startIndex + off]) | (UInt16(self[startIndex + off + 1]) << 8) }
+    func i16(_ off: Int) -> Int16 { Int16(bitPattern: u16(off)) }
+    func u32(_ off: Int) -> UInt32 { UInt32(u16(off)) | (UInt32(u16(off + 2)) << 16) }
+    mutating func writeI16(_ v: Int16, at off: Int) {
+        let b = UInt16(bitPattern: v)
+        self[startIndex + off] = UInt8(truncatingIfNeeded: b)
+        self[startIndex + off + 1] = UInt8(truncatingIfNeeded: b >> 8)
+    }
 }
