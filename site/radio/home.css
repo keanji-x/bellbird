@@ -184,42 +184,39 @@ section input {
 #systems :is(button, a):hover {
   color: var(--accent);
 }
-/* Without WebGL, expose conventional controls in normal flow. */
-body:not(.ready) section {
-  display: none;
-}
-body:not(.ready).explore section {
-  display: block;
-}
-body:not(.ready).explore article {
-  display: none;
-}
-body:not(.ready) #key {
-  background: var(--accent);
-  color: white;
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-}
-body:not(.ready) #cues div {
-  font-size: 16px;
-}
-body:not(.ready) #systems {
-  margin-top: 20px;
+/* Physical panel coordinates, in units shared by the keycaps and their labels. */
+body {
+  --unit: min(12.195vw, 18.018dvh);
+  --origin: calc(8.4vw + 0.257 * var(--unit));
+  --axis: 74.7dvh;
+  --radius: min(21.7vw, 37dvh);
+  --controlWidth: calc(2.59 * var(--unit));
+  --caption: calc(var(--axis) + var(--unit) * 0.42);
+  --dial: calc(var(--origin) + 1.89 * var(--unit));
+  background: linear-gradient(142deg, #f9f8f2, #efeee7 47%, #e2e0d9);
+  min-height: 100dvh;
 }
 .ready main,
 .ready aside,
-.ready #rig,
-.ready canvas {
+.ready #rig {
   display: block;
   position: absolute;
   inset: 0;
   margin: 0;
-  width: 100%;
-  height: 100dvh;
 }
 .ready canvas {
-  touch-action: none;
+  display: block;
+  position: absolute;
+  width: calc(2 * var(--radius));
+  height: calc(2 * var(--radius));
+  top: 50%;
+  right: 8.4vw;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.ready #sample {
+  left: calc(91.6vw - var(--radius) * 0.06);
+  top: calc(50dvh + 0.9 * var(--radius));
 }
 .ready article,
 .ready section {
@@ -231,29 +228,147 @@ body:not(.ready) #systems {
 .ready article {
   pointer-events: none;
 }
-.ready section {
-  width: var(--controlWidth);
-}
 .ready #rig button,
 .ready #download,
 .ready #systems,
 .ready .stamp {
   position: absolute;
+  transform: translate(-50%, -50%);
 }
-.ready #download,
-.ready #key {
-  color: transparent;
+#download,
+#key,
+#dial {
+  display: grid;
+  place-items: center;
+  top: var(--axis);
+  aspect-ratio: 1;
   border-radius: 50%;
+  background-size: 100% 100%;
+  box-shadow:
+    0 0.4vmin 1.05vmin #3b332829,
+    0 1vmin 2vmin #382f2017;
+  transition:
+    scale 0.12s,
+    box-shadow 0.12s;
 }
-.ready #download svg {
-  display: none;
+#download {
+  left: var(--origin);
+  width: max(44px, calc(0.514 * var(--unit)));
+  background-image: url(download.webp);
+  color: #504f49;
 }
-.ready .mode {
-  color: #636158;
-  letter-spacing: 0.03em;
+#download svg {
+  width: 40%;
 }
-.ready .mode[aria-pressed="true"] {
+#key {
+  left: calc(var(--origin) + 0.864 * var(--unit));
+  width: max(44px, calc(0.546 * var(--unit)));
+  background-image: url(play.webp);
+  font:
+    600 calc(0.145 * var(--unit))/1 Arial,
+    sans-serif;
+  color: #f4f6f8;
+}
+#rig :is(#download, #key):active {
+  box-shadow: 0 2px 3px #3929162c;
+  transform: translate(-50%, -48%) scale(0.97);
+}
+#dial {
+  left: var(--dial);
+  width: calc(0.88 * var(--unit));
+  background-image: url(dial.webp);
+  touch-action: none;
+  cursor: grab;
+  --angle: -35deg;
+}
+#dial[data-station="1"] {
+  --angle: 35deg;
+}
+#dial span,
+#dial:before,
+#dial:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transform: rotate(var(--angle));
+}
+#dial span {
+  background: linear-gradient(var(--accent) 0 0) center 13% / 3% 14% no-repeat;
+  transition: transform 0.32s ease-in-out;
+}
+#dial.dragging span {
+  transition: none;
+}
+#dial.dragging {
+  cursor: grabbing;
+}
+#dial:before,
+#dial:after {
+  background: linear-gradient(currentColor 0 0) center top/2% 7% no-repeat;
+  inset: -11%;
+  transform: rotate(-35deg);
+}
+#dial:after {
+  transform: rotate(35deg);
+}
+#dial[data-station="0"]:before,
+#dial[data-station="1"]:after {
   color: var(--accent);
+}
+.ready #rig .mode {
+  --arc: max(58px, calc(0.64 * var(--unit)));
+  --angle: -35deg;
+  left: var(--dial);
+  top: var(--axis);
+  width: clamp(48px, calc(0.54 * var(--unit)), 86px);
+  height: auto;
+  transform: translate(-50%, -50%) rotate(var(--angle))
+    translateY(calc(-1 * var(--arc)));
+  color: #636158;
+}
+.ready #rig #tts {
+  --angle: 35deg;
+}
+.mode svg {
+  display: block;
+  width: 100%;
+  overflow: visible;
+  font-size: 13px;
+  letter-spacing: 0.035em;
+}
+.ready #rig .mode[aria-pressed="true"] {
+  color: var(--accent);
+}
+#systems,
+#pc {
+  top: var(--caption);
+}
+#pc {
+  left: calc(var(--origin) + 0.864 * var(--unit));
+}
+#systems {
+  left: var(--origin);
+  --space: clamp(25px, calc(0.24 * var(--unit)), 33px);
+}
+@media (max-aspect-ratio: 106/100) {
+  body {
+    --unit: min(30.96vw, 18.018dvh);
+    --origin: calc(
+      max(7.8vw, 50vw - 1.365 * var(--unit)) + 0.257 * var(--unit)
+    );
+    --axis: min(83dvh, 100dvh - 0.42 * var(--unit) - 55px);
+    --radius: min(42.2vw, 18.2dvh);
+  }
+  .ready canvas {
+    top: 49%;
+    right: 50%;
+    transform: translate(50%, -50%);
+  }
+  .ready #sample {
+    left: 92.2vw;
+    top: calc(49dvh + 0.895 * var(--radius));
+  }
 }
 .ready #systems,
 .ready .stamp {

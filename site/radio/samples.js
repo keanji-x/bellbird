@@ -55,18 +55,30 @@ const englishCues = [
 export const stations = [
   {
     model: "ACE Music V1 Flash",
-    zh: { title: "末班车", src: "audio/last-train-zh.mp3", lines: cues[0] },
+    zh: {
+      title: "末班车",
+      seconds: 31,
+      src: "audio/last-train-zh.mp3",
+      lines: cues[0],
+    },
     en: {
       title: "Last Train Home",
+      seconds: 30,
       src: "audio/last-train-en.mp3",
       lines: englishCues[0],
     },
   },
   {
     model: "VoxCPM2",
-    zh: { title: "秋风旧信", src: "audio/autumn_letter.mp3", lines: cues[1] },
+    zh: {
+      title: "秋风旧信",
+      seconds: 39,
+      src: "audio/autumn_letter.mp3",
+      lines: cues[1],
+    },
     en: {
       title: "Harbor Dawn",
+      seconds: 30,
       src: "audio/en-harbor.mp3",
       lines: englishCues[1],
     },
