@@ -59,16 +59,19 @@ enum BellbirdMacEntry {
 }
 
 final class BellbirdAppDelegate: NSObject, NSApplicationDelegate {
-    var onSpacebar: (@MainActor @Sendable () -> Void)?
+    var onSpacebar: (@MainActor @Sendable () -> Bool)?
     private var spaceMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
-        spaceMonitor = MacPlatformServices.installSpacebarMonitor { [weak self] in self?.onSpacebar?() }
+        spaceMonitor = MacPlatformServices.installSpacebarMonitor { [weak self] in
+            self?.onSpacebar?() ?? false
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        onSpacebar = nil
         if let spaceMonitor { NSEvent.removeMonitor(spaceMonitor) }
         spaceMonitor = nil
     }
@@ -94,7 +97,7 @@ struct BellbirdMacApp: App {
                 do {
                     try modelStore.registerLocalDirectory(at: URL(fileURLWithPath: (modelDir as NSString).expandingTildeInPath, isDirectory: true))
                 } catch {
-                    modelError = "挂载模型目录失败：\(error)"
+                    modelError = RadioViewModel.friendlyModelError(error, fallback: "挂载模型目录失败")
                 }
             }
             let vm = RadioViewModel(realEngine: client, trackStore: trackStore, modelStore: modelStore)
@@ -107,32 +110,14 @@ struct BellbirdMacApp: App {
             self.startupError = nil
         } catch {
             self.viewModel = nil
-            self.startupError = "启动失败：\(error)"
+            self.startupError = "启动失败，请检查本地存储权限后重试"
         }
     }
 
     var body: some Scene {
         WindowGroup("Bellbird · Infinity FM") {
             if let viewModel {
-                let actions = RadioPlatformActions(
-                    onPickLocalModelDirectory: {
-                        if let url = MacPlatformServices.pickLocalModelDirectory() { viewModel.importLocalModelDirectory(at: url) }
-                    },
-                    onPickBbpackFile: {
-                        if let url = MacPlatformServices.pickBbpackFile() { MacPlatformServices.importBbpackWithPrompt(at: url, into: viewModel) }
-                    },
-                    onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) }
-                )
-                RadioRootView(viewModel: viewModel, actions: actions, topSafeInset: 28)
-                    .frame(minWidth: 380, minHeight: 620)
-                    .onDrop(of: [.fileURL], isTargeted: nil) { MacPlatformServices.handleDropProviders($0, into: viewModel) }
-                    .onAppear {
-                        appDelegate.onSpacebar = { viewModel.togglePlayPause() }
-                        syncThermalState(for: viewModel)
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: DispatchQueue.main)) { _ in
-                        syncThermalState(for: viewModel)
-                    }
+                BellbirdMacWindowContent(viewModel: viewModel, engine: engine, appDelegate: appDelegate)
             } else {
                 Text(startupError ?? "初始化失败").font(.system(size: 13)).padding(24).frame(minWidth: 380, minHeight: 240)
             }
@@ -141,8 +126,49 @@ struct BellbirdMacApp: App {
         .defaultSize(width: 440, height: 760)
         .commands { BellbirdCommands(viewModel: viewModel) }
     }
+}
 
-    private func syncThermalState(for viewModel: RadioViewModel) {
+private struct BellbirdMacWindowContent: View {
+    let viewModel: RadioViewModel
+    let engine: BellbirdEngineClient
+    let appDelegate: BellbirdAppDelegate
+    @State private var isDropTargeted = false
+
+    var body: some View {
+        let actions = RadioPlatformActions(
+            onPickLocalModelDirectory: {
+                if let url = MacPlatformServices.pickLocalModelDirectory() { viewModel.importLocalModelDirectory(at: url) }
+            },
+            onPickBbpackFile: {
+                if let url = MacPlatformServices.pickBbpackFile() { MacPlatformServices.importBbpackWithPrompt(at: url, into: viewModel) }
+            },
+            onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) }
+        )
+        RadioRootView(viewModel: viewModel, actions: actions, topSafeInset: 28)
+            .frame(minWidth: 380, minHeight: 620)
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(viewModel.palette.accent.opacity(0.75), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4]))
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { MacPlatformServices.handleDropProviders($0, into: viewModel) }
+            .onAppear {
+                appDelegate.onSpacebar = { [weak viewModel] in
+                    guard let viewModel, viewModel.routeStack.isEmpty, !viewModel.isBootstrappingModel else { return false }
+                    viewModel.togglePlayPause()
+                    return true
+                }
+                syncThermalState()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).receive(on: DispatchQueue.main)) { _ in
+                syncThermalState()
+            }
+    }
+
+    private func syncThermalState() {
         let level = AppleThermalLevel(processInfoState: ProcessInfo.processInfo.thermalState)
         viewModel.thermalLevel = level
         engine.notifyThermalStatus(level)
@@ -160,7 +186,7 @@ private struct BellbirdCommands: Commands {
             Button("导入 .bbpack 模型包…") {
                 if let vm = viewModel, let url = MacPlatformServices.pickBbpackFile() { MacPlatformServices.importBbpackWithPrompt(at: url, into: vm) }
             }.keyboardShortcut("o", modifiers: [.command, .shift]).disabled(viewModel == nil)
-            Button("模型与 ANE 设置…") { viewModel?.navigate(to: .modelSetup) }
+            Button("模型设置…") { viewModel?.navigate(to: .modelSetup) }
                 .keyboardShortcut(",", modifiers: .command).disabled(viewModel == nil)
         }
         CommandMenu("播放") {
@@ -168,10 +194,11 @@ private struct BellbirdCommands: Commands {
             Button("上一首") { viewModel?.previousTrack() }.keyboardShortcut(.leftArrow, modifiers: .command).disabled(viewModel == nil)
             Button("下一首") { viewModel?.nextTrack() }.keyboardShortcut(.rightArrow, modifiers: .command).disabled(viewModel == nil)
             Divider()
-            Button("上一频点") { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(viewModel == nil)
-            Button("下一频点") { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(viewModel == nil)
+            let onStage = viewModel?.routeStack.isEmpty == true && viewModel?.isBootstrappingModel == false
+            Button("上一频点") { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(!onStage)
+            Button("下一频点") { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(!onStage)
             Divider()
-            Button("收藏 / 取消收藏") { viewModel?.toggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
+            Button("收藏 / 取消收藏") { viewModel?.requestToggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
         }
     }
 }

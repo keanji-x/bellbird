@@ -5,13 +5,21 @@ import XCTest
 
 private final class SilentAudioPort: AudioOutputPortProtocol, @unchecked Sendable {
     private let q = DispatchQueue(label: "test.silent.audio")
+    private let lock = NSLock()
+    private var delayMs = 15
+    private var epoch = 0
+    func setCompletionDelayMs(_ ms: Int) { lock.withLock { delayMs = ms } }
     func startIfNeeded() throws {}
     func schedulePcm16(_ pcm: Data, callbackMode: AudioScheduleCallbackMode, completion: (@Sendable () -> Void)?) throws {
-        q.asyncAfter(deadline: .now() + .milliseconds(15)) { completion?() }
+        let (expected, delay) = lock.withLock { (epoch, delayMs) }
+        q.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+            guard let self, self.lock.withLock({ self.epoch }) == expected else { return }
+            completion?()
+        }
     }
     func pause() {}
     func resume() throws {}
-    func stop() {}
+    func stop() { lock.withLock { epoch &+= 1 } }
     func setInterruptionHandler(_ handler: (@Sendable (AudioInterruptionEvent) -> Void)?) {}
 }
 
@@ -265,5 +273,78 @@ final class BellbirdUITests: XCTestCase {
         vm.togglePlayPause()
         vm.playCachedTrack(cached)
         XCTAssertFalse(vm.isBootstrappingModel)
+    }
+
+    func testDisplayTitleStripsLegacySeedSuffixAndPreservesCustomTitles() {
+        let piano = FmStation.defaultStations[0]
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "深夜钢琴 · #2048", station: piano, seed: 2048), "深夜钢琴")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "深夜钢琴 · #2048", station: piano, seed: 999), "深夜钢琴 · #2048")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano · #42", station: piano), "深夜钢琴")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Rainy Jazz · #7", station: piano), "雨夜爵士")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano", station: piano), "Lo-Fi Piano")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "雨夜来信 · #12", station: piano), "雨夜来信 · #12")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "   ", station: piano), "")
+        let custom = FmStation(id: "custom_tape", name: "晚间磁带", frequencyMhz: 100.2, caption: "tape", bpm: 84, keyscale: "C minor")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "晚间磁带 · #991", station: custom), "晚间磁带")
+        let err = RadioViewModel.friendlyModelError(ModelStoreError.invalidPath("/secret/stage.mlmodelc"), fallback: "加载失败")
+        XCTAssertFalse(err.contains("mlmodelc") || err.contains("/secret"))
+    }
+
+    @MainActor
+    func testComposerDraftUnfavoriteConfirmationAndDebounceRegression() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let audioPort = SilentAudioPort()
+        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.5), demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
+
+        // Preview palette & draft stay isolated from active station and playback
+        let baseStationId = vm.currentStation.id
+        vm.composerDraft = ComposerDraft(station: vm.stations[3], bpm: 96, caption: "soft glass", renderMode: .studio)
+        vm.previewPaletteIndex = vm.stations[3].paletteIndex
+        XCTAssertEqual(vm.palette.paletteIndex, vm.stations[3].paletteIndex)
+        XCTAssertEqual(vm.currentStation.id, baseStationId)
+        let custom = FmStation(id: "custom_no_hijack", name: "夜晚电台", frequencyMhz: 100.6, caption: "warm tape", bpm: 88, keyscale: "C minor")
+        XCTAssertTrue(vm.saveCustomStation(custom))
+        XCTAssertEqual(vm.currentStation.id, baseStationId)
+        vm.composerDraft = nil
+        vm.previewPaletteIndex = nil
+        XCTAssertEqual(vm.currentStation.id, baseStationId)
+        XCTAssertNil(vm.customBpmOverride)
+
+        // Lyric validation rejects pure punctuation/instrumental and preserves inRadioPool on edit
+        XCTAssertFalse(vm.saveAndSingLyric(id: nil, title: "间奏", rawLyrics: "[instrumental]"))
+        XCTAssertFalse(vm.saveAndSingLyric(id: nil, title: "标点", rawLyrics: "[verse]\n……？！"))
+        let manual = LyricDraft(id: "draft_manual", title: "手动词", text: "[verse]\n原句", inRadioPool: false, updatedAtMs: 100)
+        XCTAssertTrue(vm.saveLyricDraft(manual))
+        XCTAssertTrue(vm.saveAndSingLyric(id: "draft_manual", title: "手动词", rawLyrics: "[verse]\n灯塔照亮海面"))
+        XCTAssertEqual(vm.lyricDrafts.first { $0.id == "draft_manual" }?.inRadioPool, false)
+        XCTAssertEqual(vm.currentTitle, "手动词")
+
+        // Unified unfavorite confirmation protects against bypass deletion
+        let archived = await waitUntil { !vm.recentTracks.isEmpty }
+        XCTAssertTrue(archived)
+        vm.playCachedTrack(vm.recentTracks[0])
+        vm.requestToggleFavoriteCurrent()
+        XCTAssertEqual(vm.favorites.count, 1)
+        vm.requestToggleFavoriteCurrent()
+        XCTAssertNotNil(vm.pendingUnfavorite)
+        XCTAssertEqual(vm.favorites.count, 1)
+        vm.confirmRemoveFavorite()
+        XCTAssertTrue(vm.favorites.isEmpty)
+        XCTAssertNil(vm.pendingUnfavorite)
+
+        // applyComposerTune cancels pending selectStation debounce without spawning a second track
+        audioPort.setCompletionDelayMs(800)
+        vm.playCachedTrack(vm.recentTracks[0])
+        let playing = await waitUntil { vm.playbackState == .playing }
+        XCTAssertTrue(playing)
+        let sessionBefore = vm.currentTrackSessionKey
+        vm.selectStation(vm.stations[2])
+        vm.applyComposerTune(station: vm.stations[4], bpm: 116, caption: "bright synth", renderMode: .balanced, playNow: false, popToRoot: true)
+        try? await Task.sleep(for: .milliseconds(320))
+        XCTAssertEqual(vm.currentStation.id, vm.stations[4].id)
+        XCTAssertEqual(vm.currentTrackSessionKey, sessionBefore)
     }
 }

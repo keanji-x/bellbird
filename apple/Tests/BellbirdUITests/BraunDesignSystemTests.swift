@@ -102,4 +102,12 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(BraunFmRulerMath.pickAvailableFrequency(near: 95.2, occupied: [95.2]), 95.4, accuracy: 1e-9)
         XCTAssertEqual(BraunFmRulerMath.pickAvailableFrequency(near: 108.0, occupied: [108.0]), 107.8, accuracy: 1e-9)
     }
+
+    func testMorandiPaletteByIndexHandlesIntMinWithoutOverflow() {
+        let pMin = MorandiPalette.byIndex(Int.min)
+        XCTAssertTrue((0..<MorandiPalette.allPalettes.count).contains(pMin.paletteIndex))
+        let pNeg = MorandiPalette.byIndex(-3)
+        XCTAssertEqual(pNeg.paletteIndex, 3)
+        XCTAssertEqual(MorandiPalette.byIndex(Int.max).paletteIndex, Int(Int.max.magnitude % UInt(MorandiPalette.allPalettes.count)))
+    }
 }

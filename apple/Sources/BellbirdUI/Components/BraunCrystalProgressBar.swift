@@ -18,7 +18,7 @@ public struct BraunCrystalProgressBar: View {
         (self.seekSessionKey, self.onSeekStart, self.onSeekChanged, self.onSeekEnd) = (seekSessionKey, onSeekStart, onSeekChanged, onSeekEnd)
     }
 
-    public static func clampedProgress(_ raw: Double) -> Double { raw.isFinite ? min(1, max(0, raw)) : 0 }
+    public nonisolated static func clampedProgress(_ raw: Double) -> Double { raw.isFinite ? min(1, max(0, raw)) : 0 }
 
     public var body: some View {
         let clamped = Self.clampedProgress(progress)
