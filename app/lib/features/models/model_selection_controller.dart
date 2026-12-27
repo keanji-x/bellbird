@@ -157,6 +157,7 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   bool get downloading => _store.downloading;
+  bool get switching => _store.switching;
   bool get cancelling => _store.cancelling;
   bool get manageShowAcquire => _manageShowAcquire;
   double get downloadProgress {
@@ -599,7 +600,7 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   Future<void> selectInstalledModel(String fileName) async {
-    if (_store.hasActiveTransfer) return;
+    if (_store.hasActiveTransfer || _store.switching) return;
     final currentStore = _store;
     final currentBridge = _store.bridge;
     final storeGen = _storeGen;
@@ -621,7 +622,7 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   Future<void> deleteInstalledModel(InstalledLocalModel item) async {
-    if (_store.hasActiveTransfer || _disposed) return;
+    if (_store.hasActiveTransfer || _store.switching || _disposed) return;
     final currentStore = _store;
     final currentBridge = _store.bridge;
     final storeGen = _storeGen;
@@ -645,7 +646,7 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   Future<void> handlePrimaryAction() async {
-    if (_store.hasActiveTransfer) return;
+    if (_store.hasActiveTransfer || _store.switching) return;
     if (_source == ModelSource.local) {
       await importFromFile();
       return;

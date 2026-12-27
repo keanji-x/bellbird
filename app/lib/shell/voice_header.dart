@@ -17,6 +17,7 @@ class VoiceHeader extends StatelessWidget {
     required this.amplitude,
     required this.onSelect,
     required this.onSettings,
+    this.settingsEnabled = true,
     this.onCreate,
     this.onShare,
     this.onFavorite,
@@ -40,6 +41,7 @@ class VoiceHeader extends StatelessWidget {
   final double amplitude;
   final VoidCallback? onSelect;
   final VoidCallback? onSettings;
+  final bool settingsEnabled;
   final VoidCallback? onCreate;
   final VoidCallback? onShare;
   final VoidCallback? onFavorite;
@@ -188,7 +190,7 @@ class VoiceHeader extends StatelessWidget {
                       IconButton(
                         key: const Key('system_settings_btn'),
                         tooltip: s.systemSettingsTooltip,
-                        onPressed: onSettings,
+                        onPressed: settingsEnabled ? onSettings : null,
                         padding: EdgeInsets.zero,
                         constraints: const BoxConstraints.tightFor(
                           width: actionWidth,
@@ -197,7 +199,9 @@ class VoiceHeader extends StatelessWidget {
                         icon: PlayerIcon(
                           PlayerSymbol.settings,
                           size: 22,
-                          color: palette.ink.withValues(alpha: 0.84),
+                          color: palette.ink.withValues(
+                            alpha: settingsEnabled ? 0.84 : 0.30,
+                          ),
                         ),
                       ),
                   ],
