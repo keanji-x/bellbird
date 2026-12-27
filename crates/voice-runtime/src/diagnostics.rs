@@ -151,6 +151,39 @@ mod android {
     }
 }
 
+struct PlatformSink {
+    enabled: fn() -> bool,
+    write: fn(&str),
+}
+
+static PLATFORM_SINK: OnceLock<PlatformSink> = OnceLock::new();
+
+/// Register an optional platform-specific `BellbirdPerf v2` log sink (e.g. OS unified logging).
+///
+/// First registration wins via `OnceLock::set`; returns `true` if installed or `false` if a
+/// sink was already registered.
+pub fn register_platform_sink(enabled: fn() -> bool, write: fn(&str)) -> bool {
+    PLATFORM_SINK.set(PlatformSink { enabled, write }).is_ok()
+}
+
+#[inline]
+fn platform_sink_enabled() -> bool {
+    PLATFORM_SINK.get().is_some_and(|sink| (sink.enabled)())
+}
+
+#[cfg(test)]
+#[inline]
+fn dispatch_platform_sink(sink: Option<&PlatformSink>, line: &str) -> bool {
+    let Some(s) = sink else {
+        return false;
+    };
+    if !(s.enabled)() || !validate_kv_line(line) {
+        return false;
+    }
+    (s.write)(line);
+    true
+}
+
 fn env_profile_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -217,7 +250,7 @@ fn is_forbidden_pii_key(key: &str) -> bool {
 
 #[inline]
 fn is_hex_mac_window(b: &[u8]) -> bool {
-    if b.len() != 17 || (b[2] != b'-' && b[2] != b':') {
+    if b.len() != 17 || !matches!(b[2], b'-' | b':' | b'_') {
         return false;
     }
     let sep = b[2];
@@ -239,7 +272,14 @@ fn is_dotted_mac_window(b: &[u8]) -> bool {
 #[inline]
 fn is_hex_mac_like(raw: &str) -> bool {
     let b = raw.as_bytes();
-    b.windows(17).any(is_hex_mac_window) || b.windows(14).any(is_dotted_mac_window)
+    b.windows(17).any(is_hex_mac_window)
+        || b.windows(14).any(is_dotted_mac_window)
+        || raw.split([':', '-', '_', '.']).any(|seg| {
+            seg.len() >= 12
+                && seg.bytes().all(|c| c.is_ascii_hexdigit())
+                && seg.bytes().any(|c| c.is_ascii_digit())
+                && seg.bytes().any(|c| c.is_ascii_alphabetic())
+        })
 }
 
 #[inline]
@@ -249,7 +289,7 @@ fn has_blocked_file_ext(raw: &str) -> bool {
             seg.to_ascii_lowercase().as_str(),
             "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "mp4" | "txt" | "md" | "pdf"
                 | "doc" | "docx" | "json" | "log" | "csv" | "zip" | "apk" | "jpg" | "png"
-                | "onnx" | "qtts" | "so"
+                | "onnx" | "qtts" | "so" | "mlmodelc" | "mlpackage" | "tflite"
         )
     })
 }
@@ -292,11 +332,14 @@ fn is_valid_target(raw: &str) -> bool {
 
 #[inline]
 fn is_valid_value(key: &str, val: &str) -> bool {
-    if val.is_empty() || val.len() > MAX_VAL_BYTES || is_hex_mac_like(val) {
+    if val.is_empty() || val.len() > MAX_VAL_BYTES {
         return false;
     }
     if is_valid_number(val) {
         return true;
+    }
+    if is_hex_mac_like(val) {
+        return false;
     }
     if key == "target" && val.contains(':') {
         return is_valid_target(val);
@@ -337,12 +380,16 @@ pub fn validate_kv_line(line: &str) -> bool {
     let mut tokens = line.split(' ');
     let Some(first) = tokens.next() else { return false };
     let Some(("ev", ev)) = first.split_once('=') else { return false };
-    if !is_ident(ev, 2, MAX_KEY_BYTES) {
+    if !is_ident(ev, 2, MAX_KEY_BYTES) || is_hex_mac_like(ev) {
         return false;
     }
     for token in tokens {
         let Some((key, val)) = token.split_once('=') else { return false };
-        if key == "ev" || !is_ident(key, 1, MAX_KEY_BYTES) || is_forbidden_pii_key(key) {
+        if key == "ev"
+            || !is_ident(key, 1, MAX_KEY_BYTES)
+            || is_forbidden_pii_key(key)
+            || is_hex_mac_like(key)
+        {
             return false;
         }
         if !is_valid_value(key, val) {
@@ -375,6 +422,12 @@ pub fn capture_active() -> bool {
     CAPTURE_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Monotonic generation identifier of the current (or most recent) capture session.
+#[inline]
+pub fn capture_session_gen() -> u64 {
+    CAPTURE_GEN.load(Ordering::Acquire)
+}
+
 /// Drain and return captured lines (head + optional `ev=trace_truncated` + tail, `<= 32 KiB`).
 pub fn drain_capture_lines() -> Vec<String> {
     let mut ring = capture_ring().lock().unwrap_or_else(|e| e.into_inner());
@@ -388,10 +441,10 @@ fn push_capture_line(line: &str, expected_gen: u64) {
     }
 }
 
-/// Returns `true` if any `BellbirdPerf v2` sink is enabled (capture ring, env, or Android DEBUG).
+/// Returns `true` if any `BellbirdPerf v2` sink is enabled (capture ring, env, platform, or Android DEBUG).
 #[inline]
 pub fn enabled() -> bool {
-    let local = capture_active() || env_profile_enabled();
+    let local = capture_active() || env_profile_enabled() || platform_sink_enabled();
     #[cfg(target_os = "android")]
     { local || android::enabled() }
     #[cfg(not(target_os = "android"))]
@@ -400,11 +453,12 @@ pub fn enabled() -> bool {
 
 fn emit_kv_str_with_gen(line: &str, cap_gen: u64, cap_on: bool) -> bool {
     let env_on = env_profile_enabled();
+    let plat_on = platform_sink_enabled();
     #[cfg(target_os = "android")]
     let android_on = android::enabled();
     #[cfg(not(target_os = "android"))]
     let android_on = false;
-    if !(cap_on || env_on || android_on) || !validate_kv_line(line) {
+    if !(cap_on || env_on || plat_on || android_on) || !validate_kv_line(line) {
         return false;
     }
     if cap_on {
@@ -412,6 +466,11 @@ fn emit_kv_str_with_gen(line: &str, cap_gen: u64, cap_on: bool) -> bool {
     }
     if env_on {
         write_stderr_fallible(&format!("BellbirdPerf: {line}"));
+    }
+    if plat_on {
+        if let Some(sink) = PLATFORM_SINK.get() {
+            (sink.write)(line);
+        }
     }
     #[cfg(target_os = "android")]
     if android_on {
@@ -429,7 +488,7 @@ pub fn emit_kv_str(line: &str) -> bool {
 pub fn emit_kv(make: impl FnOnce() -> String) {
     let cap_gen = CAPTURE_GEN.load(Ordering::Acquire);
     let cap_on = capture_active();
-    let any_on = cap_on || env_profile_enabled() || {
+    let any_on = cap_on || env_profile_enabled() || platform_sink_enabled() || {
         #[cfg(target_os = "android")]
         { android::enabled() }
         #[cfg(not(target_os = "android"))]
@@ -438,6 +497,41 @@ pub fn emit_kv(make: impl FnOnce() -> String) {
     if any_on {
         let line = make();
         let _ = emit_kv_str_with_gen(&line, cap_gen, cap_on);
+    }
+}
+
+/// Emit a `BellbirdPerf v2` line into the capture ring only if `expected_gen` still matches
+/// the active capture session. Non-capture sinks still receive the validated line if enabled.
+#[inline]
+pub fn emit_kv_for_gen(expected_gen: u64, make: impl FnOnce() -> String) {
+    let cur_gen = CAPTURE_GEN.load(Ordering::Acquire);
+    let cap_on = capture_active() && cur_gen == expected_gen;
+    let any_on = cap_on || env_profile_enabled() || platform_sink_enabled() || {
+        #[cfg(target_os = "android")]
+        { android::enabled() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    };
+    if any_on {
+        let line = make();
+        let _ = emit_kv_str_with_gen(&line, expected_gen, cap_on);
+    }
+}
+
+/// Emit a `BellbirdPerf v2` line strictly to non-capture sinks (`VOICE_PROFILE`, platform
+/// sink, Android DEBUG), NEVER pushing into `CaptureRing` even if a capture session starts
+/// concurrently.
+#[inline]
+pub fn emit_kv_non_capture(make: impl FnOnce() -> String) {
+    let any_non_cap = env_profile_enabled() || platform_sink_enabled() || {
+        #[cfg(target_os = "android")]
+        { android::enabled() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    };
+    if any_non_cap {
+        let line = make();
+        let _ = emit_kv_str_with_gen(&line, 0, false);
     }
 }
 
@@ -616,6 +710,7 @@ mod tests {
         assert!(validate_kv_line("ev=qnn_open t_ms=10 sg=voxcpm2.locdit target=qnn:v79 htp_shared=ok vtcm_mb=8 open_ms=42.5"));
         assert!(validate_kv_line("ev=future_model_step t_ms=99 custom_metric=-18.4 mode=eco"));
         assert!(validate_kv_line("ev=trace_truncated dropped=42"));
+        assert!(validate_kv_line("ev=stage t_ms=1700000000000 calls=1 total_us=1234567890123"));
 
         // Zero-PII boundaries strictly enforced.
         for bad in [
@@ -632,8 +727,17 @@ mod tests {
             "ev=stage reason=a\\b",
             "ev=stage backend=aa:bb:cc:dd:ee:ff",
             "ev=stage backend=aa-bb-cc-dd-ee-ff",
+            "ev=stage backend=foo_aa_bb_cc_dd_ee_ff",
+            "ev=stage backend=deadbeef01234567",
+            "ev=coreml_open sg=foo_aa_bb_cc_dd_ee_ff",
+            "ev=coreml_open sg=deadbeef01234567",
+            "ev=coreml_open sg=foo_deadbeef01234567",
+            "ev=coreml_open target=coreml:deadbeef01234567",
             "ev=qnn_stat sg=song.mp3",
             "ev=qnn_stat sg=model.onnx",
+            "ev=coreml_open sg=dit0.mlmodelc",
+            "ev=coreml_open sg=dit0.mlpackage",
+            "ev=litert_stat sg=model.tflite",
             "ev=stage sg=..escape",
             "ev=stage sg=.hidden",
             "ev=stage sg=trail.",
@@ -661,7 +765,7 @@ mod tests {
 
         // Emit an early open event followed by enough lines to overflow 32 KiB.
         assert!(emit_kv_str("ev=qnn_open t_ms=10 sg=dit0 target=qnn:v79 open_ms=42.5"));
-        let pad = "a".repeat(32);
+        let pad = "z".repeat(32);
         let mut emitted = 1usize;
         for i in 0..400 {
             let line = format!(
@@ -719,7 +823,7 @@ mod tests {
         let rt = Fault { kind: FaultKind::PluginRuntime, op: None, rc_abs: 4, vendor_code: 8003 };
         emit_accel_fault("run", "qnn:v73", "voxcpm2.base_lm", &ssr);
         emit_accel_fault("invalid_op", "qnn:aa-bb-cc-dd-ee-ff", "/data/local/tmp/evil.so", &rt);
-        emit_accel_fault("open", "qnn:v79", &"a".repeat(40), &ssr);
+        emit_accel_fault("open", "qnn:v79", &"z".repeat(40), &ssr);
         emit_accel_fault("open", "qnn:v79", "aabb.ccdd.eeff", &ssr);
         emit_accel_fault("open", "qnn:v79", "clip.wav.bak", &ssr);
         emit_pcm_anomaly("ming", "non_finite", FaultKind::NonFinite);
@@ -730,7 +834,7 @@ mod tests {
         assert!(lines.iter().all(|l| validate_kv_line(l)));
         assert!(lines[0].ends_with("op=run target=qnn:v73 sg=voxcpm2.base_lm kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[1].ends_with("op=other target=unknown sg=unknown kind=plugin_runtime fault=1 rc=4 vendor=8003"));
-        assert!(lines[2].ends_with(&format!("op=open target=qnn:v79 sg={} kind=npu_ssr fault=8 rc=4 vendor=1007", "a".repeat(32))));
+        assert!(lines[2].ends_with(&format!("op=open target=qnn:v79 sg={} kind=npu_ssr fault=8 rc=4 vendor=1007", "z".repeat(32))));
         assert!(lines[3].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[4].ends_with("op=open target=qnn:v79 sg=unknown kind=npu_ssr fault=8 rc=4 vendor=1007"));
         assert!(lines[5].ends_with("model=ming reason=non_finite kind=non_finite fault=5"));
@@ -748,5 +852,71 @@ mod tests {
         ] {
             assert!(!validate_kv_line(bad), "expected reject for {bad:?}");
         }
+    }
+
+    #[test]
+    fn platform_sink_dispatch_enforces_enabled_and_zero_pii() {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static SINK_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            static SINK_LINES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        fn mock_enabled() -> bool {
+            SINK_ENABLED.with(|c| c.get())
+        }
+        fn mock_write(line: &str) {
+            SINK_LINES.with(|v| v.borrow_mut().push(line.to_owned()));
+        }
+
+        let sink = PlatformSink { enabled: mock_enabled, write: mock_write };
+
+        // Disabled sink receives nothing even for valid lines.
+        SINK_ENABLED.with(|c| c.set(false));
+        assert!(!dispatch_platform_sink(Some(&sink), "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.50"));
+        assert!(!dispatch_platform_sink(None, "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.50"));
+        SINK_LINES.with(|v| assert!(v.borrow().is_empty()));
+
+        // Enabled sink rejects invalid / PII lines and forwards valid KV lines.
+        SINK_ENABLED.with(|c| c.set(true));
+        for bad in [
+            "ev=coreml_open path=/Users/alice/model.mlmodelc",
+            "ev=coreml_stat sg=aa:bb:cc:dd:ee:ff calls=1",
+            "ev=coreml_open text=secret",
+            "not_kv",
+        ] {
+            assert!(!dispatch_platform_sink(Some(&sink), bad), "expected reject for {bad:?}");
+        }
+        assert!(dispatch_platform_sink(
+            Some(&sink),
+            "ev=coreml_open t_ms=10 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.50"
+        ));
+        SINK_LINES.with(|v| {
+            let lines = v.borrow();
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].starts_with("ev=coreml_open "));
+        });
+    }
+
+    #[test]
+    fn register_platform_sink_is_first_wins() {
+        fn disabled() -> bool {
+            false
+        }
+        fn noop(_line: &str) {}
+        // First registration in this process succeeds; subsequent calls return false.
+        let _first = register_platform_sink(disabled, noop);
+        assert!(!register_platform_sink(disabled, noop));
+        assert!(!platform_sink_enabled());
+    }
+
+    #[test]
+    fn emit_kv_non_capture_never_enters_capture_ring() {
+        let _serial = test_capture_lock();
+        let _guard = CaptureGuard::start();
+        emit_kv_non_capture(|| "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=1.00".to_owned());
+        assert!(drain_capture_lines().is_empty());
+        assert!(!validate_kv_line("ev=deadbeef01234567 t_ms=1"));
+        assert!(!validate_kv_line("ev=stage foo_aa_bb_cc_dd_ee_ff=1"));
     }
 }

@@ -79,15 +79,33 @@ impl CoreMlBackendConfig {
 pub(crate) struct LazyCoreMlFn {
     mlc_path: PathBuf,
     function_name: Option<String>,
+    tag: Option<(String, &'static str)>,
     model: OnceLock<CoreMlModel>,
     open_mu: Mutex<()>,
 }
 
 impl LazyCoreMlFn {
+    #[allow(dead_code)]
     pub(crate) fn new(mlc_path: PathBuf, function_name: Option<&str>) -> Self {
         Self {
             mlc_path,
             function_name: function_name.map(str::to_string),
+            tag: None,
+            model: OnceLock::new(),
+            open_mu: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn new_tagged(
+        mlc_path: PathBuf,
+        function_name: Option<&str>,
+        sg: &str,
+        role: &'static str,
+    ) -> Self {
+        Self {
+            mlc_path,
+            function_name: function_name.map(str::to_string),
+            tag: Some((sg.to_owned(), role)),
             model: OnceLock::new(),
             open_mu: Mutex::new(()),
         }
@@ -97,16 +115,34 @@ impl LazyCoreMlFn {
         if let Some(m) = self.model.get() {
             return Ok(m);
         }
-        let _guard = self
-            .open_mu
-            .lock()
-            .map_err(|_| "lazy CoreML open lock poisoned".to_string())?;
-        if let Some(m) = self.model.get() {
-            return Ok(m);
-        }
-        let opened = CoreMlModel::open(&self.mlc_path, self.function_name.as_deref(), ANE_UNITS)
+        let open_ev = {
+            let _guard = self
+                .open_mu
+                .lock()
+                .map_err(|_| "lazy CoreML open lock poisoned".to_string())?;
+            if let Some(m) = self.model.get() {
+                return Ok(m);
+            }
+            let (opened, ev) = match self.tag {
+                Some((ref sg, role)) => CoreMlModel::open_tagged_deferred(
+                    &self.mlc_path,
+                    self.function_name.as_deref(),
+                    ANE_UNITS,
+                    sg,
+                    role,
+                ),
+                None => {
+                    CoreMlModel::open(&self.mlc_path, self.function_name.as_deref(), ANE_UNITS)
+                        .map(|m| (m, None))
+                }
+            }
             .map_err(|e| e.to_string())?;
-        let _ = self.model.set(opened);
+            let _ = self.model.set(opened);
+            ev
+        };
+        if let Some(ev) = open_ev {
+            ev.emit();
+        }
         Ok(self.model.get().expect("just initialized"))
     }
 }
@@ -322,7 +358,7 @@ fn open_chained_models(
     let paths = resolve_subgraph_model_paths(graph_dir, subgraph_id, cfg.max_chain_shards)?;
     let mut models = Vec::with_capacity(paths.len());
     for p in paths {
-        models.push(CoreMlModel::open(&p, None, ANE_UNITS)?);
+        models.push(CoreMlModel::open_tagged(&p, None, ANE_UNITS, subgraph_id, "pri")?);
     }
     Ok(models)
 }
@@ -451,7 +487,7 @@ impl CoreMlAccelBackend {
             "head" => {
                 let mlc = open_single_model_path(graph_dir, "head")?;
                 SubgraphKind::LazySingle4D {
-                    model: LazyCoreMlFn::new(mlc, None),
+                    model: LazyCoreMlFn::new_tagged(mlc, None, "head", "pri"),
                 }
             }
             "dit0" | "dit1" | "dit2" => {
@@ -471,28 +507,28 @@ impl CoreMlAccelBackend {
             "front_cond" => {
                 let mlc = open_single_model_path(graph_dir, "front_cond")?;
                 SubgraphKind::FrontCond {
-                    model: CoreMlModel::open(&mlc, None, ANE_UNITS)?,
+                    model: CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "front_cond", "pri")?,
                     frames: self.cfg.frames,
                 }
             }
             "front_step" => {
                 let mlc = open_single_model_path(graph_dir, "front_step")?;
                 SubgraphKind::FrontStep {
-                    model: CoreMlModel::open(&mlc, None, ANE_UNITS)?,
+                    model: CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "front_step", "pri")?,
                     frames: self.cfg.frames,
                 }
             }
             "write" | "head_raw" => {
                 let mlc = open_single_model_path(graph_dir, subgraph_id)?;
                 SubgraphKind::FixedBatch4D {
-                    model: LazyCoreMlFn::new(mlc, Some("n8")),
+                    model: LazyCoreMlFn::new_tagged(mlc, Some("n8"), subgraph_id, "pri"),
                     batch_n: 8,
                 }
             }
             "music0" | "music1" | "music2" | "music3" | "music4" | "music5" => {
                 let mlc = open_single_model_path(graph_dir, subgraph_id)?;
-                let decode_1 = LazyCoreMlFn::new(mlc.clone(), Some("decode_1"));
-                let verify_8 = LazyCoreMlFn::new(mlc, Some("verify_8"));
+                let decode_1 = LazyCoreMlFn::new_tagged(mlc.clone(), Some("decode_1"), subgraph_id, "pri");
+                let verify_8 = LazyCoreMlFn::new_tagged(mlc, Some("verify_8"), subgraph_id, "pri");
                 let has_tap = matches!(subgraph_id, "music0" | "music1" | "music4" | "music5");
                 let cap = self.cfg.capacity;
                 let slots = Box::new(Mutex::new([const { None }; RECURRENT_MAX_SLOTS as usize]));
@@ -507,8 +543,8 @@ impl CoreMlAccelBackend {
             "dspark_draft" => {
                 let mlc = open_single_model_path(graph_dir, "dspark_draft")?;
                 let app_mlc = open_single_model_path(graph_dir, "dspark_append")?;
-                let draft = CoreMlModel::open(&mlc, None, ANE_UNITS)?;
-                let append_n4 = LazyCoreMlFn::new(app_mlc, Some("n4"));
+                let draft = CoreMlModel::open_tagged(&mlc, None, ANE_UNITS, "dspark_draft", "pri")?;
+                let append_n4 = LazyCoreMlFn::new_tagged(app_mlc, Some("n4"), "dspark_append", "pri");
                 let cap = self.cfg.capacity;
                 let slots = Box::new(Mutex::new([const { None }; RECURRENT_MAX_SLOTS as usize]));
                 SubgraphKind::DsparkKvPair {
@@ -1395,7 +1431,7 @@ impl CoreMlCompiledSubgraph {
             .lock()
             .map_err(|_| "LM slot lock poisoned".to_string())?;
         let cap_u = capacity as u32;
-        Self::run_recurrent_lm_tx(
+        let res = Self::run_recurrent_lm_tx(
             &mut guard[slot_idx],
             capacity,
             pos,
@@ -1508,7 +1544,7 @@ impl CoreMlCompiledSubgraph {
                 match (is_verify, with_tap) {
                     (false, _) => {
                         let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn];
-                        model.predict(&c_ins, &mut c_outs)?;
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
                     }
                     (true, false) => {
                         let o_tr = CoreMlOutput::f16(
@@ -1519,7 +1555,7 @@ impl CoreMlCompiledSubgraph {
                         let mut c_outs = [
                             o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr,
                         ];
-                        model.predict(&c_ins, &mut c_outs)?;
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
                     }
                     (true, true) => {
                         let o_tr = CoreMlOutput::f16(
@@ -1536,12 +1572,15 @@ impl CoreMlCompiledSubgraph {
                             o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr,
                             o_tap,
                         ];
-                        model.predict(&c_ins, &mut c_outs)?;
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
                     }
                 }
                 Ok(())
             },
-        )
+        );
+        drop(guard);
+        model.flush_perf_if_due();
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1587,7 +1626,7 @@ impl CoreMlCompiledSubgraph {
             let mut guard = slots
                 .lock()
                 .map_err(|_| "DSpark slot lock poisoned".to_string())?;
-            return Self::run_dspark_append_tx(
+            let res = Self::run_dspark_append_tx(
                 &mut guard[slot_idx],
                 capacity,
                 pos,
@@ -1609,10 +1648,13 @@ impl CoreMlCompiledSubgraph {
                         CoreMlOutput::f16(c"k_new", &[5, 2, c_u, DSPARK_HEAD_DIM as u32], k_new)?,
                         CoreMlOutput::f16(c"v_new", &[5, 2, c_u, DSPARK_HEAD_DIM as u32], v_new)?,
                     ];
-                    model.predict(&c_ins, &mut c_outs)?;
+                    model.predict_no_flush(&c_ins, &mut c_outs)?;
                     Ok(())
                 },
             );
+            drop(guard);
+            model.flush_perf_if_due();
+            return res;
         }
 
         let h_in = find_in(inputs, "hidden_in")?;
@@ -1668,10 +1710,12 @@ impl CoreMlCompiledSubgraph {
             &[1, LM_WIDTH as u32, 1, n_u],
             &mut st.draft_ho_f16,
         )?];
-        draft.predict(&c_ins, &mut c_outs)?;
+        draft.predict_no_flush(&c_ins, &mut c_outs)?;
         check_f16_slice_finite("dspark_draft.hidden_out", &st.draft_ho_f16)
             .map_err(|e| e.to_string())?;
         unpack_4d_f16_to_2d_f32(&st.draft_ho_f16, n, LM_WIDTH, outputs[0].data)?;
+        drop(guard);
+        draft.flush_perf_if_due();
         Ok(())
     }
 }

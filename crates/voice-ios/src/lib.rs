@@ -16,6 +16,7 @@ pub use voice_engine::ffi::*;
 /// On Apple targets this is also invoked automatically by `+[BellbirdAppleBackendLoader load]`
 /// when the host app links with `-ObjC` or `-force_load`.
 pub fn register_apple_backends() {
+    voice_apple_coreml::perf::register_apple_os_log_sink();
     voice_engine::register_ace_model_factory(Arc::new(AppleAceModelFactory));
 }
 

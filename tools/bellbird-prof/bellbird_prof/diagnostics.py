@@ -341,7 +341,8 @@ def _rule_silent_cpu_fallback(
     hits: List[str] = []
     first_t: Optional[float] = None
     has_accel_events = any(
-        ev.ev in ("qnn_open", "qnn_stat", "litert_stat", "vk_open", "vk_blk") for ev in events
+        ev.ev in ("qnn_open", "qnn_stat", "coreml_open", "coreml_stat", "litert_stat", "vk_open", "vk_blk")
+        for ev in events
     )
     active_backend = str(device_meta.get("active_backend", "")).lower()
     htp_active = device_meta.get("htp_active")
@@ -737,9 +738,20 @@ def _rule_thermal_throttle_inflection(
         _ev_al(ev, alignment)
         for ev in events
         if ev.t_ms is not None
-        and ev.ev in ("seg_start", "seg_end", "lm_prefill", "lm_win", "dit_win", "npu_dec_push", "qnn_stat", "tts_req", "stage", "span")
+        and ev.ev in (
+            "seg_start", "seg_end", "lm_prefill", "lm_win", "dit_win", "npu_dec_push",
+            "qnn_stat", "tts_req", "stage", "span",
+        )
     ]
     active_ts_f = [t for t in active_ts if t is not None]
+    if not active_ts_f:
+        active_ts_f = [
+            t
+            for ev in events
+            if ev.t_ms is not None
+            and ev.ev in ("coreml_open", "coreml_stat")
+            and (t := _ev_al(ev, alignment)) is not None
+        ]
     if active_ts_f and (alignment is None or getattr(alignment, "precise_attribution", True)):
         a_start, a_end = min(active_ts_f), max(active_ts_f)
         active_pts = [p for p in power_points if a_start <= p.aligned_t_ms <= a_end]

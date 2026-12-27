@@ -328,6 +328,96 @@ def _build_qnn_and_vulkan_tables(
     return qnn_table, vk_rows
 
 
+def _build_coreml_table(events: Sequence[Any]) -> List[Dict[str, Any]]:
+    """Aggregate CoreML ANE subgraphs strictly by `(sg, role)`."""
+    open_info: Dict[str, Dict[str, Any]] = {}
+    agg: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    for ev in events:
+        f = ev.fields
+        if ev.ev == "coreml_open":
+            sg = str(f.get("sg", "?"))
+            info = open_info.setdefault(sg, {"fns": [], "open_ms": None})
+            for k in ("target", "cu"):
+                if k in f:
+                    info[k] = f[k]
+            fn = f.get("fn")
+            if fn is not None:
+                fn_s = str(fn)
+                if fn_s and fn_s not in info["fns"]:
+                    info["fns"].append(fn_s)
+            open_ms = safe_float(f.get("open_ms"))
+            if open_ms is not None and open_ms >= 0.0:
+                info["open_ms"] = (info["open_ms"] or 0.0) + open_ms
+        elif ev.ev == "coreml_stat":
+            calls = safe_int(f.get("calls")) or 0
+            if calls <= 0:
+                continue
+            sg = str(f.get("sg", "?"))
+            role = str(f.get("role", "-"))
+            key = (sg, role)
+            st = agg.setdefault(
+                key,
+                {
+                    "sg": sg,
+                    "role": role,
+                    "cu": f.get("cu"),
+                    "calls": 0,
+                    "run_ms": 0.0,
+                    "setup_ms": 0.0,
+                    "copy_ms": 0.0,
+                },
+            )
+            if f.get("cu") is not None:
+                st["cu"] = f.get("cu")
+            st["calls"] += calls
+            st["run_ms"] += safe_float(f.get("run_ms")) or 0.0
+            st["setup_ms"] += safe_float(f.get("setup_ms")) or 0.0
+            st["copy_ms"] += safe_float(f.get("copy_ms")) or 0.0
+
+    table: List[Dict[str, Any]] = []
+    seen_sgs = {sg for sg, _ in agg}
+    all_keys = list(agg.keys()) + [(sg, "-") for sg in sorted(open_info) if sg not in seen_sgs]
+    for sg, role in sorted(all_keys):
+        st = agg.get(
+            (sg, role),
+            {
+                "sg": sg,
+                "role": role,
+                "cu": None,
+                "calls": 0,
+                "run_ms": 0.0,
+                "setup_ms": 0.0,
+                "copy_ms": 0.0,
+            },
+        )
+        oi = open_info.get(sg, {})
+        fns = oi.get("fns") or []
+        fn_str = ",".join(fns) if fns else None
+        open_ms_val = oi.get("open_ms")
+        run_ms = st["run_ms"] if math.isfinite(st["run_ms"]) else 0.0
+        setup_ms = st["setup_ms"] if math.isfinite(st["setup_ms"]) else 0.0
+        copy_ms = st["copy_ms"] if math.isfinite(st["copy_ms"]) else 0.0
+        avg_ms = (run_ms / st["calls"]) if (st["calls"] > 0 and math.isfinite(run_ms)) else 0.0
+        table.append(
+            {
+                "sg": sg,
+                "role": role,
+                "cu": st["cu"] or oi.get("cu"),
+                "fn": fn_str,
+                "calls": st["calls"],
+                "run_ms": round(run_ms, 2),
+                "setup_ms": round(setup_ms, 2),
+                "copy_ms": round(copy_ms, 2),
+                "avg_ms_per_call": round(avg_ms, 3),
+                "open_ms": round(open_ms_val, 2) if open_ms_val is not None else None,
+                "target": oi.get("target"),
+            }
+        )
+    table.sort(key=lambda r: (-float(r["run_ms"]), r["sg"], r["role"]))
+    return table
+
+
 def _first_play_state_after(
     events: Sequence[Any], start_t_ms: float, state: str, seg_id: Optional[int] = 1
 ) -> Optional[Any]:
@@ -471,6 +561,13 @@ def _compute_kpis(
     if dv2_ur is not None and dv2_ur > underruns:
         underruns = dv2_ur
 
+    mem_vals = [
+        p.mem_mb
+        for p in power_points
+        if getattr(p, "mem_mb", None) is not None and math.isfinite(p.mem_mb) and p.mem_mb >= 0.0
+    ]
+    mem_mb_peak = round(max(mem_vals), 1) if mem_vals else None
+
     kpis = {
         "ttfa_ms": round(ttfa_ms, 1) if ttfa_ms is not None else None,
         "first_chunk_ms": round(first_chunk_ms, 1) if first_chunk_ms is not None else None,
@@ -485,6 +582,7 @@ def _compute_kpis(
         "net_j": net_j,
         "skin_c_max": skin_c_max,
         "bat_c_max": bat_c_max,
+        "mem_mb_peak": mem_mb_peak,
         "gaps": gaps,
         "underruns": underruns,
     }
@@ -499,6 +597,7 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
     findings = summary["findings"]
     segments = summary["segments"]
     qnn_table = summary["qnn_subgraphs"]
+    coreml_table = summary.get("coreml_subgraphs") or []
     vk_table = summary["vulkan_layers"]
 
     def _f(v: Any, suffix: str = "", prec: int = 2) -> str:
@@ -534,6 +633,11 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
         f"| Net ΔW | {_f(kpis['avg_net_w'], ' W', 2)} |",
         f"| Total / Net Energy | {_f(kpis['total_j'], ' J', 1)} / {_f(kpis['net_j'], ' J', 1)} |",
         f"| Peak Skin / Battery °C | {_f(kpis['skin_c_max'], ' °C', 1)} / {_f(kpis['bat_c_max'], ' °C', 1)} |",
+        *(
+            [f"| Peak Footprint (MiB) | {_f(kpis['mem_mb_peak'], ' MiB', 1)} |"]
+            if kpis.get("mem_mb_peak") is not None
+            else []
+        ),
         f"| Gaps / Underruns | {kpis.get('gaps', 0)} / {kpis['underruns']} |",
         "",
         f"## 2. Automated Diagnostic Findings ({len(findings)})",
@@ -582,6 +686,23 @@ def _render_markdown_report(summary: Dict[str, Any]) -> str:
                 f"| `{r['sg']}` | {r['role']} | {r['init_perf']}→{r['perf']} | {r['calls']} | {r['ovr']} | "
                 f"{r['run_ms']:.1f} | {r['bnd_ms']:.1f} | {r['bnd_pct']:.1f}% | {r['avg_ms_per_call']:.2f} | "
                 f"{_f(r['vtcm_mb'])} | {_f(r['htp_shared'])} |"
+            )
+
+    if coreml_table:
+        lines.extend(
+            [
+                "",
+                "## CoreML ANE Subgraphs",
+                "",
+                "| Subgraph | Role | CU | Fn | Calls | Run ms | Setup ms | Copy ms | Avg ms | Open ms |",
+                "| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in coreml_table:
+            lines.append(
+                f"| `{r['sg']}` | {r['role']} | {_f(r['cu'])} | {_f(r['fn'])} | {r['calls']} | "
+                f"{r['run_ms']:.2f} | {r['setup_ms']:.2f} | {r['copy_ms']:.2f} | "
+                f"{r['avg_ms_per_call']:.3f} | {_f(r['open_ms'], '', 2)} |"
             )
 
     if vk_table:
@@ -636,8 +757,17 @@ def analyze_run(
         float(alignment.event_to_aligned_ms(ev.t_ms))
         for ev in events
         if ev.t_ms is not None
-        and ev.ev in ("seg_start", "seg_end", "lm_prefill", "lm_win", "dit_win", "npu_dec_push", "tts_req", "stage", "span")
+        and ev.ev in (
+            "seg_start", "seg_end", "lm_prefill", "lm_win", "dit_win", "npu_dec_push",
+            "tts_req", "stage", "span",
+        )
     ]
+    if not active_ts:
+        active_ts = [
+            float(alignment.event_to_aligned_ms(ev.t_ms))
+            for ev in events
+            if ev.t_ms is not None and ev.ev in ("coreml_open", "coreml_stat")
+        ]
     first_active_ms = min(active_ts) if active_ts else None
     last_active_ms = max(active_ts) if active_ts else None
     workload_window = (
@@ -658,6 +788,7 @@ def analyze_run(
         events, alignment, power_points, power_cal.power_valid, has_baseline
     )
     qnn_table, vk_table = _build_qnn_and_vulkan_tables(events)
+    coreml_table = _build_coreml_table(events)
     kpis, full_capture_energy = _compute_kpis(
         run,
         events,
@@ -704,6 +835,7 @@ def analyze_run(
         "segments": segments,
         "stages": stages_out,
         "qnn_subgraphs": qnn_table,
+        "coreml_subgraphs": coreml_table,
         "vulkan_layers": vk_table,
     }
     if full_capture_energy is not None:

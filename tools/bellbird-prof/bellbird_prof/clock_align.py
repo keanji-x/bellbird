@@ -208,6 +208,28 @@ def align_clocks(
             note=f"Aligned via sample/logcat epoch anchor median (offset={offset_ms:.0f} ms).",
         )
 
+    # 1b. In-stream `ev=hw_sample` samples share the exact `diagnostics::mono_ms()` clock as events.
+    hw_event_pairs = {
+        (float(ev.t_ms), getattr(ev, "epoch_ms", None))
+        for ev in events
+        if getattr(ev, "ev", None) == "hw_sample" and getattr(ev, "t_ms", None) is not None
+    }
+    valid_samples = [sp for sp in samples if getattr(sp, "t_up_ms", None) is not None]
+    if hw_event_pairs and all(
+        (float(sp.t_up_ms), getattr(sp, "t_epoch_ms", None)) in hw_event_pairs
+        for sp in valid_samples
+    ):
+        return ClockAlignment(
+            mode="boottime_native",
+            offset_ms=0.0,
+            origin_ms=min(ev_min, sp_min),
+            confidence="high",
+            anchor_count=len(sp_times),
+            precise_attribution=True,
+            discontinuities=discontinuities,
+            note="In-stream ev=hw_sample timeline (shared diagnostics::mono_ms() clock; zero offset).",
+        )
+
     # 2. Legacy captures lacking per-sample t_epoch_ms:
     # 2a. ALWAYS check reliable file mtime + logcat epoch anchor FIRST before any median shortcut!
     if sys_samples_mtime_ms is not None:
@@ -243,8 +265,16 @@ def align_clocks(
 
     # 2b. Single-stream / in-app CLOCK_BOOTTIME (no external epoch mismatch):
     # Only allow zero-offset shortcut when medians are close AND neither stream shows an unanchored shift.
+    # Exclude Drop-flushed CoreML stat events from the median so a late batch cannot skew alignment,
+    # while keeping periodic Android qnn_stat / litert_stat events intact for legacy long captures.
     has_logcat_epoch = any(getattr(ev, "epoch_ms", None) is not None for ev in events)
-    median_diff = abs(statistics.median(sp_times) - statistics.median(ev_times))
+    ev_median_times = [
+        float(ev.t_ms)
+        for ev in events
+        if getattr(ev, "t_ms", None) is not None
+        and getattr(ev, "ev", None) != "coreml_stat"
+    ] or ev_times
+    median_diff = abs(statistics.median(sp_times) - statistics.median(ev_median_times))
     if not has_logcat_epoch and median_diff <= LEGACY_BOOTTIME_MEDIAN_TOL_MS:
         origin = min(ev_min, sp_min)
         return ClockAlignment(

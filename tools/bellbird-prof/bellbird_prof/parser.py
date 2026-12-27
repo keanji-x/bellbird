@@ -38,7 +38,12 @@ _FORBIDDEN_META_KEYS = frozenset(
         "host_path",
     }
 )
-_MAC_RE = re.compile(r"\b[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}\b")
+_MAC_RE = re.compile(
+    r"(?:[0-9a-fA-F]{2}(?:[:_-][0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})"
+)
+_HEX_DEVICE_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?=[0-9a-fA-F]{12,}(?![A-Za-z0-9]))(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{12,}"
+)
 _HOME_PATH_RE = re.compile(
     r"(?:/home/[^/\s]+|/Users/[^/\s]+|/data/user/\d+/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)"
 )
@@ -121,6 +126,7 @@ _BAD_SG_EXTS = frozenset(
     {
         "mp3", "wav", "flac", "ogg", "m4a", "aac", "mp4", "txt", "md", "pdf",
         "doc", "docx", "json", "log", "csv", "zip", "apk", "jpg", "png",
+        "onnx", "qtts", "so", "bin", "mlmodelc", "mlpackage", "tflite",
     }
 )
 
@@ -132,9 +138,13 @@ ALLOWED_EVENTS = frozenset(
         "fallback",
         "qnn_open",
         "qnn_stat",
+        "coreml_open",
+        "coreml_stat",
         "vk_open",
         "vk_blk",
         "litert_stat",
+        "accel_err",
+        "pcm_anomaly",
         "hw_sample",
         "trace_truncated",
         "seg_start",
@@ -157,18 +167,36 @@ ALLOWED_EVENTS = frozenset(
     }
 )
 
-_OPEN_LABEL_KEYS = frozenset({"stage", "name", "backend"})
+_OPEN_LABEL_KEYS = frozenset({"stage", "name", "backend", "fn"})
 
 _ENUM_ALLOWLIST: Dict[str, frozenset] = {
     "cat": frozenset({"npu", "gpu", "cpu", "io", "sched"}),
     "lm_backend": frozenset({"npu", "gpu", "cpu"}),
-    "dec_backend": frozenset({"npu", "gpu", "cpu"}),
-    "role": frozenset({"fg", "bg", "buf", "tts", "pri", "pf16", "aux"}),
+    "dec_backend": frozenset({"npu", "gpu", "cpu", "sync_ext"}),
+    "role": frozenset({"fg", "bg", "buf", "tts", "pri", "pf16", "voc", "aux"}),
+    "cu": frozenset({"ane", "gpu", "cpu"}),
     "delegate": frozenset({"npu", "gpu", "cpu"}),
     "htp_shared": frozenset({"ok", "off", "part", "fallback"}),
     "component": frozenset({"prefill", "decode", "lm", "dit", "vocoder", "audio"}),
     "anomaly": frozenset({"silent_output", "waveform_explosion", "none"}),
-    "kind": frozenset({"silent_output", "waveform_explosion", "none"}),
+    "op": frozenset({"open", "run", "other"}),
+    "kind": frozenset(
+        {
+            "none",
+            "plugin_runtime",
+            "plugin_io",
+            "plugin_unsup",
+            "plugin_invalid",
+            "non_finite",
+            "backend_poisoned",
+            "recovery_exhausted",
+            "npu_ssr",
+            "open_failed",
+            "internal",
+            "silent_output",
+            "waveform_explosion",
+        }
+    ),
     "decode_hint": frozenset(
         {"Burst", "Sustained", "Balanced", "Eco", "burst", "sustained", "balanced", "eco"}
     ),
@@ -176,10 +204,23 @@ _ENUM_ALLOWLIST: Dict[str, frozenset] = {
         {"start", "first_chunk", "gate_open", "promote", "eof", "gap", "underrun", "cancel"}
     ),
     "reason": frozenset(
-        {"ok", "stopped", "error", "thermal_critical", "cooldown", "none", "timeout", "busy"}
+        {
+            "ok",
+            "stopped",
+            "error",
+            "thermal_critical",
+            "cooldown",
+            "none",
+            "timeout",
+            "busy",
+            "non_finite",
+            "silent_output",
+            "waveform_explosion",
+            "unknown",
+        }
     ),
     "outcome": frozenset({"done", "ok", "cancel", "rejected", "incomplete", "error"}),
-    "model": frozenset({"ace", "voxcpm", "ming", "tts", "music"}),
+    "model": frozenset({"ace", "voxcpm", "voxcpm2", "ming", "tts", "music", "unknown"}),
     "action": frozenset({"acquire", "early_release", "release", "retry_cpu_only"}),
     "eff": frozenset(
         {"normal", "warm", "hot", "critical", "burst", "sustained", "balanced", "eco", "0", "1", "2", "3"}
@@ -189,7 +230,7 @@ _ENUM_ALLOWLIST: Dict[str, frozenset] = {
 _INT_KEYS = frozenset(
     {
         "run", "win", "blk", "push", "final", "avail", "calls", "ovr", "init_perf", "perf",
-        "rpc_lat_ok", "share_ctx", "vtcm_mb", "fault", "pos", "piece", "frames", "eos",
+        "rpc_lat_ok", "share_ctx", "vtcm_mb", "fault", "rc", "vendor", "pos", "piece", "frames", "eos",
         "peak_abs", "hard_jumps", "fallback", "fallback_triggered", "early_wave", "lm_cpu",
         "bg", "thermal", "lm_perf", "dit_perf", "dec_perf", "cached", "tokens", "rounds",
         "shards", "pre_n", "front_n", "tail_n", "pcm_samples", "mode", "ts_ok", "ts_period_ns",
@@ -200,7 +241,7 @@ _INT_KEYS = frozenset(
 
 _FLOAT_KEYS = frozenset(
     {
-        "t_ms", "dur_us", "wall_ms", "total_us", "max_us", "run_ms", "bnd_ms", "open_ms",
+        "t_ms", "dur_us", "wall_ms", "total_us", "max_us", "run_ms", "bnd_ms", "setup_ms", "copy_ms", "open_ms",
         "ttfa_ms", "audio_ms", "rtf", "rms_dbfs", "avg_commit", "draft_ms", "markov_ms",
         "verify_npu_ms", "verify_cpu_ms", "accept_ms", "rollback_ms", "append_ms",
         "wait_rb_ms", "cond_ms", "dit0_ms", "dit1_ms", "dit2_ms", "tail_ms", "cpu_ms",
@@ -212,6 +253,7 @@ _FLOAT_KEYS = frozenset(
         "b4_ms", "b5_ms", "b6_ms", "b7_ms", "out7_ms", "i_ua", "v_mv", "bat_c", "therm_hr",
         "gap_ms", "buf_ms", "hr", "open_us", "read1_us", "accepted1_us", "callback_us",
         "max_callback_us", "wait_ms", "elapsed_ms",
+        "mem_mb", "soc_w", "ane_w", "cpu_w", "gpu_w",
     }
 )
 
@@ -282,11 +324,15 @@ def sanitize_comm(comm: str) -> str:
 def _is_valid_subgraph(raw: str) -> bool:
     if not raw or len(raw) > 32 or raw.startswith(".") or raw.endswith(".") or ".." in raw:
         return False
-    if _MAC_RE.search(raw) or _HOME_PATH_RE.search(raw) or not _SG_RE.fullmatch(raw):
+    if (
+        _MAC_RE.search(raw)
+        or _HEX_DEVICE_ID_RE.search(raw)
+        or _HOME_PATH_RE.search(raw)
+        or not _SG_RE.fullmatch(raw)
+    ):
         return False
     if "." in raw:
-        ext = raw.rsplit(".", 1)[1].lower()
-        if ext in _BAD_SG_EXTS:
+        if any(seg.lower() in _BAD_SG_EXTS for seg in raw.split(".")[1:]):
             return False
     return True
 
@@ -296,6 +342,7 @@ def _is_valid_target(raw: str) -> bool:
         raw
         and len(raw) <= 32
         and not _MAC_RE.search(raw)
+        and not _HEX_DEVICE_ID_RE.search(raw)
         and not _HOME_PATH_RE.search(raw)
         and _TARGET_RE.fullmatch(raw)
     )
@@ -305,6 +352,7 @@ def _is_valid_label(raw: str) -> bool:
     return bool(
         raw
         and not _MAC_RE.search(raw)
+        and not _HEX_DEVICE_ID_RE.search(raw)
         and not _HOME_PATH_RE.search(raw)
         and _LABEL_RE.fullmatch(raw)
     )
@@ -421,6 +469,11 @@ class HwSample:
     gpu_busy_pct: Optional[float] = None
     app_pid: Optional[int] = None
     threads: List[ThreadSample] = field(default_factory=list)
+    soc_w: Optional[float] = None
+    mem_mb: Optional[float] = None
+    ane_w: Optional[float] = None
+    cpu_w: Optional[float] = None
+    gpu_w: Optional[float] = None
 
 
 @dataclass
@@ -458,6 +511,7 @@ def _sanitize_scalar(v: Any) -> Any:
         return v if (math.isfinite(v) and abs(v) <= _MAX_FINITE_MAGNITUDE) else None
     if isinstance(v, str):
         val = _MAC_RE.sub("<mac>", v)
+        val = _HEX_DEVICE_ID_RE.sub("<id>", val)
         val = _HOME_PATH_RE.sub("<path>", val)
         val = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", val).strip()
         return val[:128]
@@ -585,6 +639,13 @@ def _parse_perf_payload(
     )
 
 
+def _nonneg_float(val: Any) -> Optional[float]:
+    fv = safe_float(val)
+    if fv is None or fv < 0.0:
+        return None
+    return fv
+
+
 def _hw_sample_from_event(ev: PerfEvent) -> Optional[HwSample]:
     if ev.t_ms is None:
         return None
@@ -606,6 +667,11 @@ def _hw_sample_from_event(ev: PerfEvent) -> Optional[HwSample]:
         bat_c=safe_float(f.get("bat_c")),
         therm_os=safe_int(f.get("therm_os")),
         therm_hr=safe_float(f.get("therm_hr")),
+        soc_w=_nonneg_float(f.get("soc_w")),
+        mem_mb=_nonneg_float(f.get("mem_mb")),
+        ane_w=_nonneg_float(f.get("ane_w")),
+        cpu_w=_nonneg_float(f.get("cpu_w")),
+        gpu_w=_nonneg_float(f.get("gpu_w")),
     )
 
 
@@ -1190,6 +1256,9 @@ def parse_diagnostics_v2_text(text: str, label: str = "diagnostics_v2.txt") -> P
         }
     )
 
+    clean_header_kv = {k: _sanitize_scalar(v) for k, v in header_kv.items()}
+    clean_self_check_kv = {k: _sanitize_scalar(v) for k, v in self_check_kv.items()}
+
     return ParsedRun(
         input_mode="diagnostics_v2",
         input_label=label,
@@ -1198,9 +1267,9 @@ def parse_diagnostics_v2_text(text: str, label: str = "diagnostics_v2.txt") -> P
         samples=samples,
         alerts=alerts,
         diagnostics_v2={
-            "header": header_kv,
-            "self_check": self_check_kv,
-            "verdict": self_check_kv.get("verdict"),
+            "header": clean_header_kv,
+            "self_check": clean_self_check_kv,
+            "verdict": clean_self_check_kv.get("verdict"),
             "first_pcm_ms": safe_float(self_check_kv.get("first_pcm_ms")),
             "total_ms": safe_float(self_check_kv.get("total_ms")),
             "audio_ms": safe_float(self_check_kv.get("audio_ms")),

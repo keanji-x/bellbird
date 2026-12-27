@@ -82,6 +82,10 @@ int32_t bb_coreml_compute_plan_audit(
 
 int32_t bb_apple_thermal_state(void);
 
+int32_t bb_apple_phys_footprint_kb(uint64_t* out_kb);
+
+void bb_apple_os_log(const char* msg);
+
 int32_t bb_coreml_ane_available(void);
 
 #ifdef __cplusplus

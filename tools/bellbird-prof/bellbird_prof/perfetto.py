@@ -14,6 +14,7 @@ PID_L2_PIPELINE = 2
 PID_L1_QNN = 3
 PID_L1_VULKAN = 4
 PID_L0_HW = 5
+PID_L1_COREML = 6
 
 _SAFE_ARG_STR_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
 
@@ -85,9 +86,12 @@ def build_perfetto_trace(
             }
         )
 
+    has_coreml = any(ev.ev in ("coreml_open", "coreml_stat") for ev in events)
     _add_proc(PID_L3_ANDROID, "L3: Android Playback", 1)
     _add_proc(PID_L2_PIPELINE, "L2: Pipeline", 2)
     _add_proc(PID_L1_QNN, "L1: QNN Subgraphs", 3)
+    if has_coreml:
+        _add_proc(PID_L1_COREML, "L1: CoreML ANE Subgraphs", 35)
     _add_proc(PID_L1_VULKAN, "L1: Vulkan Layers", 4)
     _add_proc(PID_L0_HW, "L0: Hardware Telemetry", 5)
 
@@ -260,6 +264,66 @@ def build_perfetto_trace(
                         "args": safe_args,
                     }
                 )
+        elif ev_name in ("coreml_open", "coreml_stat"):
+            lane_pid = PID_L1_COREML
+            sg = str(safe_args.get("sg", ev_name))
+            role = str(safe_args.get("role", ""))
+            track_name = f"{sg} ({role})" if role else sg
+            t_id = _tid(lane_pid, track_name)
+            if ev_name == "coreml_stat":
+                calls = safe_int(f.get("calls"))
+                run_ms = safe_float(f.get("run_ms")) or 0.0
+                setup_ms = safe_float(f.get("setup_ms")) or 0.0
+                copy_ms = safe_float(f.get("copy_ms")) or 0.0
+                stat_key = (f"coreml:{sg}", role)
+                prev_end = prev_stat_end_ms.get(stat_key)
+                prev_stat_end_ms[stat_key] = t_end_ms
+
+                raw_span = max(0.0, run_ms + setup_ms + copy_ms)
+                if prev_end is not None and t_end_ms > prev_end:
+                    raw_span = min(raw_span, t_end_ms - prev_end)
+                st, c_dur = _clamp_span_ms(t_end_ms, raw_span)
+                stat_args = _whitelist_args(f, {"aggregate": 1})
+
+                if (calls is not None and calls == 0) or c_dur <= 0.0:
+                    trace_events.append(
+                        {
+                            "ph": "i",
+                            "s": "t",
+                            "pid": lane_pid,
+                            "tid": t_id,
+                            "name": track_name,
+                            "cat": "coreml",
+                            "ts": _us(max(0.0, t_end_ms)),
+                            "args": stat_args,
+                        }
+                    )
+                else:
+                    trace_events.append(
+                        {
+                            "ph": "X",
+                            "pid": lane_pid,
+                            "tid": t_id,
+                            "name": track_name,
+                            "cat": "coreml",
+                            "ts": _us(st),
+                            "dur": _us(c_dur),
+                            "args": stat_args,
+                        }
+                    )
+            else:
+                trace_events.append(
+                    {
+                        "ph": "i",
+                        "s": "t",
+                        "pid": lane_pid,
+                        "tid": t_id,
+                        "name": f"open:{sg}",
+                        "cat": "coreml",
+                        "ts": _us(max(0.0, t_end_ms)),
+                        "args": safe_args,
+                    }
+                )
         elif ev_name in ("vk_open", "vk_blk"):
             lane_pid = PID_L1_VULKAN
             t_id = _tid(lane_pid, "vk_decoder")
@@ -397,6 +461,16 @@ def build_perfetto_trace(
                     "name": "ADPF_Headroom",
                     "ts": ts,
                     "args": {"ADPF_Headroom": round(p.therm_hr, 3)},
+                }
+            )
+        if getattr(p, "mem_mb", None) is not None and math.isfinite(p.mem_mb):
+            trace_events.append(
+                {
+                    "ph": "C",
+                    "pid": PID_L0_HW,
+                    "name": "phys_footprint_mb",
+                    "ts": ts,
+                    "args": {"phys_footprint_mb": round(p.mem_mb, 1)},
                 }
             )
         if p.gpu_mhz is not None and math.isfinite(p.gpu_mhz):

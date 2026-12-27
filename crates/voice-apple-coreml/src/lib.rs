@@ -10,6 +10,7 @@ pub mod cpu_stages;
 pub mod factory;
 pub mod ffi;
 pub mod layout;
+pub mod perf;
 pub mod vocoder;
 
 pub use backend::{CoreMlAccelBackend, CoreMlBackendConfig};
@@ -30,5 +31,10 @@ pub use ffi::{
     is_apple_ane_available, map_apple_thermal_state, query_apple_thermal_level,
     CoreMlComputeUnits, CoreMlInput, CoreMlModel, CoreMlOutput, CoreMlPlanSummary,
     CoreMlPredictTiming,
+};
+pub use perf::{
+    apple_os_log_enabled, emit_apple_hw_sample, emit_coreml_open, format_apple_hw_sample_line,
+    format_coreml_open_line, format_coreml_stat_line, query_apple_phys_footprint_mb,
+    register_apple_os_log_sink, write_apple_os_log, CoreMlModelPerf,
 };
 pub use vocoder::{decode_128_via_256, CoreMlLatentDecoder, CoreMlVocoderConfig};

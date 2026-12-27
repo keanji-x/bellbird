@@ -139,6 +139,8 @@ class PowerPoint:
     gpu_mhz: Optional[float]
     gpu_busy_pct: Optional[float]
     charging: bool
+    mem_mb: Optional[float] = None
+    direct_watt: bool = False
 
 
 @dataclass
@@ -154,12 +156,13 @@ class EnergyStats:
     power_valid: bool = True
     skin_c_max: Optional[float] = None
     bat_c_max: Optional[float] = None
+    mem_mb_peak: Optional[float] = None
 
     def to_dict(self) -> Dict[str, object]:
         def _r(v: Optional[float], n: int) -> Optional[float]:
             return round(v, n) if (v is not None and math.isfinite(v)) else None
 
-        return {
+        out: Dict[str, object] = {
             "duration_s": round(self.duration_s, 3),
             "coverage": round(self.coverage, 3),
             "power_valid": self.power_valid,
@@ -172,6 +175,9 @@ class EnergyStats:
             "skin_c_max": _r(self.skin_c_max, 1),
             "bat_c_max": _r(self.bat_c_max, 1),
         }
+        if self.mem_mb_peak is not None:
+            out["mem_mb_peak"] = _r(self.mem_mb_peak, 1)
+        return out
 
 
 def _is_charging_sample(sp: object) -> bool:
@@ -229,13 +235,56 @@ def _calibrate_source_group(
     return (unit, scale, polarity)
 
 
+def _opt_nonneg_float(val: object) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if (math.isfinite(f) and f >= 0.0) else None
+
+
+def _select_idle_baseline(
+    raw_points: Sequence[PowerPoint],
+    power_valid: bool,
+    first_active_aligned_ms: Optional[float],
+    manual_idle_w: Optional[float],
+) -> Tuple[float, int, str]:
+    if manual_idle_w is not None and math.isfinite(manual_idle_w) and manual_idle_w >= 0.0:
+        return float(manual_idle_w), 0, "manual"
+    if not power_valid:
+        return 0.0, 0, "none"
+    pre_idle = [
+        p.watts
+        for p in raw_points
+        if p.watts is not None
+        and first_active_aligned_ms is not None
+        and p.aligned_t_ms < (first_active_aligned_ms - 500.0)
+        and p.watts > 0.0
+    ]
+    if len(pre_idle) >= 3:
+        return float(statistics.median(pre_idle)), len(pre_idle), "pre_play"
+    pos_w = sorted(p.watts for p in raw_points if p.watts is not None and p.watts > 0.05)
+    # Require validated quiescent cluster: at least k>=3 samples ALL < 2.5 W and
+    # meaningfully below overall active median (never subtract flat workload as idle).
+    k = max(3, len(pos_w) // 10)
+    if (
+        len(pos_w) >= 10
+        and pos_w[k - 1] < 2.5
+        and statistics.median(pos_w[:k]) < 0.7 * statistics.median(pos_w)
+    ):
+        return float(statistics.median(pos_w[:k])), k, "tail_quiescent"
+    return 0.0, 0, "none"
+
+
 def calibrate_and_build_power_series(
     samples: Sequence[object],
     alignment: object,
     first_active_aligned_ms: Optional[float] = None,
     manual_idle_w: Optional[float] = None,
 ) -> Tuple[List[PowerPoint], PowerCalibration]:
-    """Detect current unit/polarity, check charging guard, estimate idle baseline, build series."""
+    """Detect current unit/polarity (or direct `soc_w` rail watts), check charging guard, estimate idle baseline."""
     total_n = len(samples)
     if total_n == 0:
         return [], PowerCalibration(
@@ -259,6 +308,11 @@ def calibrate_and_build_power_series(
         for sp in samples
         if getattr(sp, "current_raw", None) is not None and math.isfinite(float(sp.current_raw))
     ]
+    raw_soc_watts = [
+        w
+        for sp in samples
+        if (w := _opt_nonneg_float(getattr(sp, "soc_w", None))) is not None
+    ]
     voltage_vals = [
         float(sp.voltage_mv)
         for sp in samples
@@ -266,6 +320,58 @@ def calibrate_and_build_power_series(
         and math.isfinite(float(sp.voltage_mv))
         and float(sp.voltage_mv) > 1000.0
     ]
+
+    # Direct-watt PMU telemetry (e.g. AppleSMC `soc_w` rail power): unaffected by AC/charging state.
+    if not raw_currents and raw_soc_watts:
+        raw_points: List[PowerPoint] = []
+        for sp in samples:
+            t_aligned = alignment.sample_to_aligned_ms(sp.t_up_ms)
+            v_mv = (
+                float(sp.voltage_mv)
+                if sp.voltage_mv and math.isfinite(float(sp.voltage_mv)) and sp.voltage_mv > 1000.0
+                else NOMINAL_BATTERY_VOLTAGE_MV
+            )
+            w = _opt_nonneg_float(getattr(sp, "soc_w", None))
+            raw_points.append(
+                PowerPoint(
+                    aligned_t_ms=t_aligned,
+                    watts=w,
+                    delta_w=None,
+                    current_a=None,
+                    voltage_mv=v_mv,
+                    bat_c=sp.bat_c,
+                    skin_c=sp.skin_c,
+                    therm_os=sp.therm_os,
+                    therm_hr=sp.therm_hr,
+                    cpu_mhz={k: v / 1000.0 for k, v in sp.cpufreq_khz.items()},
+                    gpu_mhz=sp.gpu_mhz,
+                    gpu_busy_pct=sp.gpu_busy_pct,
+                    charging=_is_charging_sample(sp),
+                    mem_mb=_opt_nonneg_float(getattr(sp, "mem_mb", None)),
+                    direct_watt=True,
+                )
+            )
+        raw_points.sort(key=lambda p: p.aligned_t_ms)
+        idle_w, idle_n, baseline_source = _select_idle_baseline(
+            raw_points, True, first_active_aligned_ms, manual_idle_w
+        )
+        has_baseline = baseline_source != "none"
+        for p in raw_points:
+            p.delta_w = max(0.0, p.watts - idle_w) if (has_baseline and p.watts is not None) else None
+        cal = PowerCalibration(
+            power_valid=True,
+            invalid_reason="",
+            unit="W",
+            polarity=1,
+            voltage_assumed=False,
+            idle_w=idle_w,
+            idle_n=idle_n,
+            baseline_source=baseline_source,
+            charging_samples=charging_n,
+            discharging_samples=discharging_n,
+            total_samples=total_n,
+        )
+        return raw_points, cal
 
     if not raw_currents:
         points = [
@@ -285,6 +391,7 @@ def calibrate_and_build_power_series(
                 gpu_mhz=sp.gpu_mhz,
                 gpu_busy_pct=sp.gpu_busy_pct,
                 charging=_is_charging_sample(sp),
+                mem_mb=_opt_nonneg_float(getattr(sp, "mem_mb", None)),
             )
             for sp in samples
         ]
@@ -324,7 +431,7 @@ def calibrate_and_build_power_series(
     power_valid = not is_charging_invalid
     voltage_assumed = not bool(voltage_vals)
 
-    raw_points: List[PowerPoint] = []
+    raw_points = []
     for sp in samples:
         t_aligned = alignment.sample_to_aligned_ms(sp.t_up_ms)
         v_mv = (
@@ -363,50 +470,14 @@ def calibrate_and_build_power_series(
                 gpu_mhz=sp.gpu_mhz,
                 gpu_busy_pct=sp.gpu_busy_pct,
                 charging=_is_charging_sample(sp),
+                mem_mb=_opt_nonneg_float(getattr(sp, "mem_mb", None)),
             )
         )
     raw_points.sort(key=lambda p: p.aligned_t_ms)
 
-    # Idle baseline selection.
-    if manual_idle_w is not None and math.isfinite(manual_idle_w) and manual_idle_w >= 0.0:
-        idle_w = float(manual_idle_w)
-        idle_n = 0
-        baseline_source = "manual"
-    elif power_valid:
-        pre_idle = [
-            p.watts
-            for p in raw_points
-            if p.watts is not None
-            and first_active_aligned_ms is not None
-            and p.aligned_t_ms < (first_active_aligned_ms - 500.0)
-            and p.watts > 0.0
-        ]
-        if len(pre_idle) >= 3:
-            idle_w = float(statistics.median(pre_idle))
-            idle_n = len(pre_idle)
-            baseline_source = "pre_play"
-        else:
-            pos_w = sorted(p.watts for p in raw_points if p.watts is not None and p.watts > 0.05)
-            # Require validated quiescent cluster: at least k>=3 samples ALL < 2.5 W and
-            # meaningfully below overall active median (never subtract flat workload as idle).
-            k = max(3, len(pos_w) // 10)
-            if (
-                len(pos_w) >= 10
-                and pos_w[k - 1] < 2.5
-                and statistics.median(pos_w[:k]) < 0.7 * statistics.median(pos_w)
-            ):
-                idle_w = float(statistics.median(pos_w[:k]))
-                idle_n = k
-                baseline_source = "tail_quiescent"
-            else:
-                idle_w = 0.0
-                idle_n = 0
-                baseline_source = "none"
-    else:
-        idle_w = 0.0
-        idle_n = 0
-        baseline_source = "none"
-
+    idle_w, idle_n, baseline_source = _select_idle_baseline(
+        raw_points, power_valid, first_active_aligned_ms, manual_idle_w
+    )
     has_baseline = baseline_source != "none"
     for p in raw_points:
         if power_valid and has_baseline and p.watts is not None:
@@ -472,10 +543,16 @@ def integrate_energy(
     all_inside = [p for p in points if t_start_ms <= p.aligned_t_ms <= t_end_ms]
     skin_vals = [p.skin_c for p in all_inside if p.skin_c is not None]
     bat_vals = [p.bat_c for p in all_inside if p.bat_c is not None]
+    mem_vals = [
+        p.mem_mb
+        for p in all_inside
+        if p.mem_mb is not None and math.isfinite(p.mem_mb) and p.mem_mb >= 0.0
+    ]
     skin_max = max(skin_vals) if skin_vals else None
     bat_max = max(bat_vals) if bat_vals else None
+    mem_peak = max(mem_vals) if mem_vals else None
 
-    if not power_valid or any(p.charging for p in all_inside):
+    if not power_valid or any(p.charging and not p.direct_watt for p in all_inside):
         return EnergyStats(
             duration_s=target_s,
             avg_w=None,
@@ -488,6 +565,7 @@ def integrate_energy(
             power_valid=False,
             skin_c_max=skin_max,
             bat_c_max=bat_max,
+            mem_mb_peak=mem_peak,
         )
 
     # Filter strictly to points with valid power readings.
@@ -555,6 +633,7 @@ def integrate_energy(
             power_valid=False,
             skin_c_max=skin_max,
             bat_c_max=bat_max,
+            mem_mb_peak=mem_peak,
         )
 
     total_j = 0.0
@@ -588,6 +667,7 @@ def integrate_energy(
             power_valid=False,
             skin_c_max=skin_max,
             bat_c_max=bat_max,
+            mem_mb_peak=mem_peak,
         )
 
     avg_w = total_j / covered_s
@@ -610,4 +690,5 @@ def integrate_energy(
         power_valid=True,
         skin_c_max=skin_max,
         bat_c_max=bat_max,
+        mem_mb_peak=mem_peak,
     )
