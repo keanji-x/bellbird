@@ -43,6 +43,32 @@ private final class InitRecorder: @unchecked Sendable {
     func snapshot() -> [(String, String)] { lock.withLock { calls } }
 }
 
+private final class CountingDemoEngine: BellbirdEngineProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private let base: DemoBellbirdEngine
+    private var openCount = 0
+    init(durationSecs: Double = 2.0) { self.base = DemoBellbirdEngine(durationSecs: durationSecs) }
+    func opens() -> Int { lock.withLock { openCount } }
+    func initModel(path: String, cacheDir: String) throws { try base.initModel(path: path, cacheDir: cacheDir) }
+    func resetEngine() throws { try base.resetEngine() }
+    func modelModality() -> UInt8 { base.modelModality() }
+    func musicCapabilitiesJson() throws -> String? { try base.musicCapabilitiesJson() }
+    func recommendedDurationMs() -> UInt32 { base.recommendedDurationMs() }
+    func resolveDurationMs(requestJson: String) -> UInt32 { base.resolveDurationMs(requestJson: requestJson) }
+    func notifyThermalStatus(_ level: AppleThermalLevel) { base.notifyThermalStatus(level) }
+    func currentGeneration() -> UInt64 { base.currentGeneration() }
+    func crossfadePcm16(tailA: Data, headB: Data, maxFrames: UInt32) throws -> Data { try base.crossfadePcm16(tailA: tailA, headB: headB, maxFrames: maxFrames) }
+    func fadeInPcm16(_ pcm: inout Data, startFrame: UInt32, totalFadeFrames: UInt32) throws { try base.fadeInPcm16(&pcm, startFrame: startFrame, totalFadeFrames: totalFadeFrames) }
+    func fadeOutPcm16(_ pcm: inout Data, fadeFrames: UInt32) throws { try base.fadeOutPcm16(&pcm, fadeFrames: fadeFrames) }
+    func renderToWav(requestJson: String, outWavPath: String, cancelToken: BellbirdCancelToken?, onProgress: (@Sendable (MusicProgressSnapshot) -> Void)?) throws -> MusicRenderOutcome { try base.renderToWav(requestJson: requestJson, outWavPath: outWavPath, cancelToken: cancelToken, onProgress: onProgress) }
+    func checkPcmHealth(_ pcm: Data) throws -> PcmHealthSnapshot { try base.checkPcmHealth(pcm) }
+    func writeWavAtomic(path: String, pcm: Data, sampleRate: UInt32) throws { try base.writeWavAtomic(path: path, pcm: pcm, sampleRate: sampleRate) }
+    func openMusicStream(requestJson: String, cancelToken: BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol {
+        lock.withLock { openCount += 1 }
+        return try base.openMusicStream(requestJson: requestJson, cancelToken: cancelToken)
+    }
+}
+
 final class BellbirdUITests: XCTestCase {
     private func makeTempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bellbird_ui_test_\(UUID().uuidString)", isDirectory: true)
@@ -346,5 +372,133 @@ final class BellbirdUITests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(320))
         XCTAssertEqual(vm.currentStation.id, vm.stations[4].id)
         XCTAssertEqual(vm.currentTrackSessionKey, sessionBefore)
+    }
+
+    @MainActor
+    func testBackgroundPrebufferAndInstantSkipToStagedStream() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let demo = CountingDemoEngine(durationSecs: 2.0), audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(250)
+        let vm = RadioViewModel(realEngine: demo, demoEngine: demo, trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
+
+        vm.togglePlayPause()
+        let firstPrebuffered = await waitUntil(4.0) { vm.playbackState == .playing && demo.opens() >= 2 }
+        XCTAssertTrue(firstPrebuffered)
+        let firstKey = vm.currentTrackSessionKey
+
+        // Instant skip switches to prebuffered track and triggers the next prebuffer
+        vm.nextTrack()
+        let skipped = await waitUntil(4.0) { vm.currentTrackSessionKey != firstKey && vm.playbackState == .playing && demo.opens() >= 3 }
+        XCTAssertTrue(skipped)
+
+        // Local WAV playback also triggers background prebuffer
+        let archived = await waitUntil(4.0) { !vm.recentTracks.isEmpty }
+        XCTAssertTrue(archived)
+        let cached = try XCTUnwrap(vm.recentTracks.first)
+        let opensBeforeLocal = demo.opens()
+        vm.playCachedTrack(cached)
+        let localPrebuffered = await waitUntil(4.0) { demo.opens() > opensBeforeLocal }
+        XCTAssertTrue(localPrebuffered)
+    }
+
+    @MainActor
+    func testPauseAndSwitchStationClearsStagedPrebuffer() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let demo = CountingDemoEngine(durationSecs: 2.0), audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(120)
+        let vm = RadioViewModel(realEngine: demo, demoEngine: demo, trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
+
+        vm.togglePlayPause()
+        let prebuffered = await waitUntil(4.0) { vm.playbackState == .playing && demo.opens() >= 2 }
+        XCTAssertTrue(prebuffered)
+        let sessionA = vm.currentTrackSessionKey
+
+        // Pause on station A, switch to station B, then resume: after A finishes, B's new track must play instead of A's prebuffer
+        vm.togglePlayPause()
+        let paused = await waitUntil(2.0) { vm.playbackState == .paused }
+        XCTAssertTrue(paused)
+        let stationB = vm.stations[1]
+        vm.selectStation(stationB)
+        XCTAssertEqual(vm.currentStation.id, stationB.id)
+        vm.togglePlayPause()
+        let switchedToB = await waitUntil(4.0) { vm.currentTrackSessionKey != sessionA && vm.currentTrackSessionKey.hasPrefix("trk_\(stationB.id)_") }
+        XCTAssertTrue(switchedToB)
+    }
+
+    @MainActor
+    func testReserveStageTokenRejectsStaleTokenAcrossClearAndRebuild() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let wav = root.appendingPathComponent("slot.wav")
+        let pcm2s = Data(count: 48_000 * 2 * 4)
+        try DemoBellbirdEngine().writeWavAtomic(path: wav.path, pcm: pcm2s, sampleRate: 48_000)
+
+        let host1 = AppleAudioHost(engine: DemoBellbirdEngine(), outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+        let staleTok = host1.reserveStageToken()
+        host1.clearStagedNext()
+        let freshTok = host1.reserveStageToken()
+        XCTAssertNotEqual(staleTok, freshTok)
+        XCTAssertFalse(try host1.stageNextWav(url: wav, segmentId: "stale", expectedGeneration: host1.currentGeneration, expectedStageToken: staleTok))
+        XCTAssertFalse(host1.hasStagedNext)
+        XCTAssertTrue(try host1.stageNextWav(url: wav, segmentId: "fresh", expectedGeneration: host1.currentGeneration, expectedStageToken: freshTok))
+        XCTAssertTrue(host1.hasStagedNext)
+
+        // End-to-end RadioViewModel check: stale detached stageNextWav rollback from an old Host
+        // must never wipe the same-numbered token slot reserved on a rebuilt Host.
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let localModel = root.appendingPathComponent("local_rebuild")
+        try FileManager.default.createDirectory(at: localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc"), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        let pack = try modelStore.registerLocalDirectory(at: localModel)
+
+        let wav1 = root.appendingPathComponent("c1.wav"), wav2 = root.appendingPathComponent("c2.wav")
+        try DemoBellbirdEngine().writeWavAtomic(path: wav1.path, pcm: pcm2s, sampleRate: 48_000)
+        try DemoBellbirdEngine().writeWavAtomic(path: wav2.path, pcm: pcm2s, sampleRate: 48_000)
+        let c1 = CachedTrack(id: "c1_track", title: "Track 1", prompt: "piano", bpm: 84, keyscale: "C minor", durationMs: 2_000, seed: 11, stationId: "lofi_piano", createdAtMs: 100)
+        let f2 = FavoriteTrack(id: "f2_track", title: "Track 2", prompt: "piano", bpm: 84, keyscale: "C minor", durationMs: 2_000, seed: 22, stationId: "lofi_piano", createdAtMs: 200)
+        _ = try trackStore.registerCachedTrack(c1, wavSourceUrl: wav1, moveSource: false)
+        _ = try trackStore.saveFavorite(f2, wavSourceUrl: wav2)
+
+        let audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(80)
+        final class AlternatingRoll: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flip = false
+            func next() -> Double {
+                lock.lock()
+                defer { lock.unlock() }
+                flip.toggle()
+                return flip ? 0.99 : 0.0
+            }
+        }
+        let roll = AlternatingRoll()
+        let vm = RadioViewModel(
+            realEngine: DemoBellbirdEngine(durationSecs: 2.0),
+            demoEngine: DemoBellbirdEngine(durationSecs: 2.0),
+            trackStore: trackStore,
+            modelStore: modelStore,
+            scheduler: EndlessRadioScheduler(nextRandom01: { roll.next() }),
+            outputPort: audioPort,
+            nowPlayingPort: SilentNowPlayingPort()
+        )
+        XCTAssertFalse(vm.isDemoMode)
+        let storedC1 = try XCTUnwrap(vm.recentTracks.first { $0.id == "c1_track" })
+
+        // Kick off detached stageNextWav (tok=1) on host1, immediately rebuild host2 (also tok=1) and play c1
+        vm.playCachedTrack(storedC1)
+        vm.activateModelPack(id: pack.id)
+        vm.playCachedTrack(storedC1)
+
+        // When c1 finishes on host2, f2 must still seamlessly activate via host2's intact stagedMeta/stagedToken
+        let activatedF2 = await waitUntil(4.0) { vm.currentTrackSessionKey == "f2_track" && vm.playbackState == .playing }
+        XCTAssertTrue(activatedF2)
     }
 }

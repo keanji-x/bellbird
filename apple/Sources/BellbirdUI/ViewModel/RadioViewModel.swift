@@ -179,6 +179,7 @@ public final class RadioViewModel {
     @ObservationIgnored private var hostEpoch: UInt64 = 0
     @ObservationIgnored private var activeMeta: ActiveTrackMeta?
     @ObservationIgnored private var stagedMeta: ActiveTrackMeta?
+    @ObservationIgnored private var stagedToken: UInt64?
     @ObservationIgnored private var trackMetas: [String: ActiveTrackMeta] = [:]
     @ObservationIgnored private var loadedModelKey: String?
     @ObservationIgnored private var lastCompletedSegId: String?
@@ -335,6 +336,8 @@ public final class RadioViewModel {
         }
         (currentStation, errorMessage) = (station, nil)
         stationSwitchTask?.cancel()
+        audioHost?.clearStagedNext()
+        (stagedMeta, stagedToken) = (nil, nil)
         guard playbackState == .playing || playbackState == .generating else { return }
         stationSwitchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(220))
@@ -345,6 +348,8 @@ public final class RadioViewModel {
 
     public func applyComposerTune(station: FmStation, bpm: Int?, caption: String?, renderMode: MusicRenderMode, playNow: Bool, popToRoot: Bool = true) {
         stationSwitchTask?.cancel()
+        audioHost?.clearStagedNext()
+        (stagedMeta, stagedToken) = (nil, nil)
         (previewPaletteIndex, composerDraft) = (nil, nil)
         if station.id != currentStation.id { previousStationFrequencyMhz = currentStation.frequencyMhz }
         let trimmed = caption?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -401,6 +406,8 @@ public final class RadioViewModel {
             let skip = durationMs > 0 && elapsedMs < min(10_000, durationMs / 3) ? 1 : 0
             try? trackStore.recordFeedback(id: cur.id, source: cur.source, earlySkipDelta: skip, nowMs: Self.nowMs())
         }
+        let lockConflict = isLyricLocked && !currentLyrics.isEmpty && stagedMeta?.lyrics != currentLyrics
+        if stagedMeta?.stationId == currentStation.id && !lockConflict && audioHost?.skipToStagedNext() == true { return }
         startFreshTrack(for: currentStation, overrideLyrics: nil, overrideLyricId: nil, forceFresh: true)
     }
     public func previousTrack() {
@@ -612,7 +619,7 @@ public final class RadioViewModel {
         audioHost?.stop()
         hostEpoch &+= 1
         let expected = hostEpoch
-        (desiredLaunch, activeMeta, stagedMeta, lastCompletedSegId, userStopped) = (nil, nil, nil, nil, true)
+        (desiredLaunch, activeMeta, stagedMeta, stagedToken, lastCompletedSegId, userStopped) = (nil, nil, nil, nil, nil, true)
         (playbackState, elapsedMs, lastElapsedReportedMs, durationMs, currentTrackIsFavorite) = (.idle, 0, 0, 0, false)
         (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (false, 0, 0, "")
         audioHost = AppleAudioHost(
@@ -631,14 +638,17 @@ public final class RadioViewModel {
         )
     }
 
-    private func startFreshTrack(for station: FmStation, overrideLyrics: String?, overrideLyricId: String?, forceFresh: Bool) {
-        (userStopped, stagedMeta, desiredLaunch, lastCompletedSegId) = (false, nil, nil, nil)
-        if let prev = activeMeta { historyStack.append(prev) }
-        let lockActive = isLyricLocked && !currentLyrics.isEmpty
-        if !forceFresh && !isDemoMode && !lockActive, let next = pickScheduledLocalMeta(stationId: station.id, excludeId: nil) {
-            playMeta(next)
-            return
-        }
+    private struct FreshTrackSpec {
+        let meta: ActiveTrackMeta
+        let requestJson, saveWavPath, canonicalId: String
+    }
+
+    private func currentPathsKey() -> String? {
+        guard let paths = modelStore.modelPaths() else { return nil }
+        return "\(paths.modelQttsUrl.path)|\(paths.accelBundleDirUrl.path)"
+    }
+
+    private func prepareFreshTrackSpec(for station: FmStation, overrideLyrics: String?, overrideLyricId: String?) -> FreshTrackSpec? {
         let seed = UInt64.random(in: 1...UInt64(UInt32.max))
         var (lyrics, lyricId) = (overrideLyrics ?? station.defaultLyrics, overrideLyricId)
         if overrideLyrics == nil && isLyricLocked && !currentLyrics.isEmpty {
@@ -650,7 +660,8 @@ public final class RadioViewModel {
                 (lyrics, lyricId) = (d.text, d.id)
             }
         }
-        let effectiveStation = (customBpmOverride == nil && customCaptionOverride == nil) ? station : FmStation(
+        let applyOverrides = station.id == currentStation.id && (customBpmOverride != nil || customCaptionOverride != nil)
+        let effectiveStation = !applyOverrides ? station : FmStation(
             id: station.id, name: station.name, frequencyMhz: station.frequencyMhz,
             caption: customCaptionOverride ?? station.caption, bpm: customBpmOverride ?? station.bpm,
             keyscale: station.keyscale, timesignature: station.timesignature, defaultLyrics: station.defaultLyrics,
@@ -658,23 +669,78 @@ public final class RadioViewModel {
             allowsRandomVocals: station.allowsRandomVocals, stationRevision: station.stationRevision
         )
         guard let plan = try? MusicPromptCompiler.compile(station: effectiveStation, seed: seed, renderMode: renderMode, lyrics: lyrics, lyricId: lyricId, explicitlySelectedLyric: overrideLyrics != nil, localeIdentifier: localeIdentifier),
-              let reqJson = try? plan.toRequestJson() else {
-            errorMessage = "无法编译曲目参数"
-            return
-        }
+              let reqJson = try? plan.toRequestJson() else { return nil }
         let tag = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
         let segId = "trk_\(station.id)_\(tag)"
         let draftTitle = plan.lyricId.flatMap { id in lyricDrafts.first(where: { $0.id == id })?.title }?.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (draftTitle?.isEmpty == false) ? draftTitle! : station.localizedDisplayName
         let tmpWav = FileManager.default.temporaryDirectory.appendingPathComponent("bellbird_arch_\(segId).wav")
         let meta = ActiveTrackMeta(id: segId, title: title, prompt: plan.compiledCaption, lyrics: plan.compiledLyrics, keyscale: plan.keyscale, stationId: station.id, bpm: plan.bpm, durationMs: Int(plan.durationSecs * 1_000), seed: seed, renderMode: renderMode, lyricId: plan.lyricId, source: .fresh, wavUrl: nil)
-        (activeMeta, trackMetas[segId]) = (meta, meta)
-        if trackMetas.count > 24, let drop = trackMetas.keys.first(where: { $0 != segId && $0 != stagedMeta?.id }) { trackMetas.removeValue(forKey: drop) }
-        recentCanonicalIds.append(computeCanonicalTrackId(presetId: station.id, seed: seed, lyricId: plan.lyricId))
+        let canonical = computeCanonicalTrackId(presetId: station.id, seed: seed, lyricId: plan.lyricId)
+        return FreshTrackSpec(meta: meta, requestJson: reqJson, saveWavPath: tmpWav.path, canonicalId: canonical)
+    }
+
+    private func recordCanonical(_ id: String) {
+        recentCanonicalIds.append(id)
         if recentCanonicalIds.count > 12 { recentCanonicalIds.removeFirst(recentCanonicalIds.count - 12) }
-        (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (title, plan.compiledLyrics, nil, false)
-        (elapsedMs, lastElapsedReportedMs, durationMs, progress) = (0, 0, meta.durationMs, MusicProgressSnapshot())
-        launchStream(requestJson: reqJson, segId: segId, saveWavPath: tmpWav.path, title: title, subtitle: station.localizedDisplayName)
+    }
+
+    private func cacheTrackMeta(_ meta: ActiveTrackMeta) {
+        trackMetas[meta.id] = meta
+        if trackMetas.count > 24, let drop = trackMetas.keys.first(where: { $0 != activeMeta?.id && $0 != stagedMeta?.id }) {
+            trackMetas.removeValue(forKey: drop)
+        }
+    }
+
+    private func startFreshTrack(for station: FmStation, overrideLyrics: String?, overrideLyricId: String?, forceFresh: Bool) {
+        (userStopped, stagedMeta, stagedToken, desiredLaunch, lastCompletedSegId) = (false, nil, nil, nil, nil)
+        if let prev = activeMeta { historyStack.append(prev) }
+        let lockActive = isLyricLocked && !currentLyrics.isEmpty
+        if !forceFresh && !isDemoMode && !lockActive, let next = pickScheduledLocalMeta(stationId: station.id, excludeId: nil) {
+            playMeta(next)
+            return
+        }
+        guard let spec = prepareFreshTrackSpec(for: station, overrideLyrics: overrideLyrics, overrideLyricId: overrideLyricId) else {
+            errorMessage = "无法编译曲目参数"
+            return
+        }
+        activeMeta = spec.meta
+        cacheTrackMeta(spec.meta)
+        recordCanonical(spec.canonicalId)
+        (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (spec.meta.title, spec.meta.lyrics, nil, false)
+        (elapsedMs, lastElapsedReportedMs, durationMs, progress) = (0, 0, spec.meta.durationMs, MusicProgressSnapshot())
+        launchStream(requestJson: spec.requestJson, segId: spec.meta.id, saveWavPath: spec.saveWavPath, title: spec.meta.title, subtitle: station.localizedDisplayName)
+    }
+
+    private func scheduleBackgroundPrebufferIfEligible() {
+        guard !userStopped, stagedMeta == nil, audioHost?.currentState == .playing, audioHost?.hasStagedNext == false,
+              thermalLevel.allowsAutoPrebuffer, !isBootstrappingModel, !initConsumerRunning else { return }
+        let station = currentStation
+        if !isDemoMode && !(isLyricLocked && !currentLyrics.isEmpty),
+           let next = pickScheduledLocalMeta(stationId: station.id, excludeId: activeMeta?.id),
+           let url = next.wavUrl, let host = audioHost {
+            let expectedGen = host.currentGeneration, expEpoch = hostEpoch, expSegId = activeMeta?.id, expStationId = station.id
+            let tok = host.reserveStageToken()
+            let title = Self.displayTitle(for: next.title, station: station, seed: next.seed)
+            let subtitle = station.localizedDisplayName
+            (stagedMeta, stagedToken) = (next, tok)
+            cacheTrackMeta(next)
+            Task.detached(priority: .utility) { [weak self] in
+                let ok = (try? host.stageNextWav(url: url, segmentId: next.id, transitionStyle: .albumBreathingGap, title: title, subtitle: subtitle, expectedGeneration: expectedGen, expectedStageToken: tok)) ?? false
+                await MainActor.run { [weak self] in
+                    guard let self, self.hostEpoch == expEpoch, self.stagedToken == tok else { return }
+                    if !ok || self.currentStation.id != expStationId || self.activeMeta?.id != expSegId {
+                        (self.stagedMeta, self.stagedToken) = (nil, nil)
+                    }
+                }
+            }
+            return
+        }
+        guard isDemoMode || (currentPathsKey().map { loadedModelKey == $0 } == true),
+              let spec = prepareFreshTrackSpec(for: station, overrideLyrics: nil, overrideLyricId: nil) else { return }
+        (stagedMeta, stagedToken) = (spec.meta, nil)
+        cacheTrackMeta(spec.meta)
+        audioHost?.stageNextStream(requestJson: spec.requestJson, segmentId: spec.meta.id, saveWavPath: spec.saveWavPath, transitionStyle: .albumBreathingGap, title: spec.meta.title, subtitle: station.localizedDisplayName)
     }
 
     private func launchStream(requestJson: String, segId: String, saveWavPath: String, title: String, subtitle: String) {
@@ -747,12 +813,15 @@ public final class RadioViewModel {
     private func playMeta(_ meta: ActiveTrackMeta) {
         stationSwitchTask?.cancel()
         switchStationForTrack(meta.stationId)
-        (userStopped, stagedMeta, desiredLaunch, activeMeta, lastCompletedSegId) = (false, nil, nil, meta, nil)
+        (userStopped, stagedMeta, stagedToken, desiredLaunch, activeMeta, lastCompletedSegId) = (false, nil, nil, nil, meta, nil)
         (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (false, 0, 0, "")
         (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (meta.title, meta.lyrics, nil, trackStore.isFavorite(id: meta.id))
         (elapsedMs, lastElapsedReportedMs, durationMs) = (0, 0, meta.durationMs)
         let shownTitle = Self.displayTitle(for: meta.title, station: currentStation, seed: meta.seed)
-        if let wavUrl = meta.wavUrl, (try? audioHost?.playWavFile(url: wavUrl, segmentId: meta.id, title: shownTitle, subtitle: currentStation.localizedDisplayName)) != nil { return }
+        if let wavUrl = meta.wavUrl, (try? audioHost?.playWavFile(url: wavUrl, segmentId: meta.id, title: shownTitle, subtitle: currentStation.localizedDisplayName)) != nil {
+            scheduleBackgroundPrebufferIfEligible()
+            return
+        }
         startFreshTrack(for: currentStation, overrideLyrics: meta.lyrics.isEmpty ? nil : meta.lyrics, overrideLyricId: meta.lyricId, forceFresh: true)
     }
 
@@ -761,7 +830,7 @@ public final class RadioViewModel {
         case .stateChanged(let next, let segId):
             if next == .idle {
                 if !userStopped, let curId = activeMeta?.id, lastCompletedSegId == curId {
-                    stagedMeta = nil
+                    (stagedMeta, stagedToken) = (nil, nil)
                     startFreshTrack(for: currentStation, overrideLyrics: nil, overrideLyricId: nil, forceFresh: false)
                     return
                 }
@@ -777,30 +846,27 @@ public final class RadioViewModel {
             (lastElapsedReportedMs, elapsedMs) = (elapsed, elapsed)
             if duration > 0 { durationMs = duration }
         case .streamArchived(let segId, let path, let dur):
-            guard var meta = (activeMeta?.id == segId ? activeMeta : trackMetas[segId]) else { return }
+            guard let meta = (activeMeta?.id == segId ? activeMeta : trackMetas[segId]) else { return }
             let cached = CachedTrack(id: meta.id, title: meta.title, prompt: meta.prompt, lyrics: meta.lyrics, bpm: meta.bpm, keyscale: meta.keyscale, durationMs: dur, seed: meta.seed, renderMode: meta.renderMode, stationId: meta.stationId, lyricId: meta.lyricId, createdAtMs: Self.nowMs())
-            if (try? trackStore.registerCachedTrack(cached, wavSourceUrl: URL(fileURLWithPath: path), moveSource: true)) != nil {
-                (meta.wavUrl, meta.durationMs) = (trackStore.cachedWavUrl(id: segId), dur)
-                trackMetas[segId] = meta
-                if activeMeta?.id == segId { activeMeta = meta }
-                recentTracks = trackStore.listCachedTracks()
-                if !userStopped, stagedMeta == nil, !(isLyricLocked && !currentLyrics.isEmpty), audioHost?.currentState == .playing, audioHost?.hasStagedNext == false, thermalLevel.allowsAutoPrebuffer,
-                   let next = pickScheduledLocalMeta(stationId: currentStation.id, excludeId: activeMeta?.id), let url = next.wavUrl,
-                   (try? audioHost?.stageNextWav(url: url, segmentId: next.id, transitionStyle: .albumBreathingGap, title: Self.displayTitle(for: next.title, station: currentStation, seed: next.seed), subtitle: currentStation.localizedDisplayName)) != nil {
-                    stagedMeta = next
+            let store = trackStore, expEpoch = hostEpoch
+            Task.detached(priority: .utility) { [weak self] in
+                guard (try? store.registerCachedTrack(cached, wavSourceUrl: URL(fileURLWithPath: path), moveSource: true)) != nil else { return }
+                let wavUrl = store.cachedWavUrl(id: segId)
+                await MainActor.run { [weak self] in
+                    guard let self, self.hostEpoch == expEpoch else { return }
+                    var updated = self.trackMetas[segId] ?? meta
+                    (updated.wavUrl, updated.durationMs) = (wavUrl, dur)
+                    self.trackMetas[segId] = updated
+                    if self.activeMeta?.id == segId { self.activeMeta = updated }
+                    self.recentTracks = store.listCachedTracks()
                 }
             }
+        case .streamProducerFinished(let segId):
+            if segId == activeMeta?.id { scheduleBackgroundPrebufferIfEligible() }
         case .stagedTrackActivated(let segId, _, _):
-            if isLyricLocked && !currentLyrics.isEmpty {
-                stagedMeta = nil
-                audioHost?.stop()
-                startFreshTrack(for: currentStation, overrideLyrics: currentLyrics, overrideLyricId: activeMeta?.lyricId, forceFresh: true)
-            } else if let next = stagedMeta, next.id == segId {
-                if let prev = activeMeta { historyStack.append(prev) }
-                (activeMeta, stagedMeta, lastCompletedSegId) = (next, nil, nil)
-                (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (next.title, next.lyrics, nil, trackStore.isFavorite(id: next.id))
-                (elapsedMs, lastElapsedReportedMs, durationMs) = (0, 0, next.durationMs)
-            }
+            if handleStagedActivation(segId: segId, isStream: false) { scheduleBackgroundPrebufferIfEligible() }
+        case .stagedStreamActivated(let segId, _):
+            _ = handleStagedActivation(segId: segId, isStream: true)
         case .trackCompleted(let segId):
             lastCompletedSegId = segId
             if let meta = (activeMeta?.id == segId ? activeMeta : trackMetas[segId]) {
@@ -809,6 +875,29 @@ public final class RadioViewModel {
         case .failed: (playbackState, errorMessage) = (.error, "生成遇到问题，请重试")
         case .renderedToWav: break
         }
+    }
+
+    private func handleStagedActivation(segId: String, isStream: Bool) -> Bool {
+        if isLyricLocked && !currentLyrics.isEmpty && stagedMeta?.lyrics != currentLyrics {
+            (stagedMeta, stagedToken) = (nil, nil)
+            audioHost?.stop()
+            startFreshTrack(for: currentStation, overrideLyrics: currentLyrics, overrideLyricId: activeMeta?.lyricId, forceFresh: true)
+            return false
+        }
+        guard let next = stagedMeta, next.id == segId else { return false }
+        if next.stationId != currentStation.id {
+            (stagedMeta, stagedToken) = (nil, nil)
+            return false
+        }
+        if let prev = activeMeta { historyStack.append(prev) }
+        (activeMeta, stagedMeta, stagedToken, lastCompletedSegId) = (next, nil, nil, nil)
+        (currentTitle, currentLyrics, currentLyricTimings, currentTrackIsFavorite) = (next.title, next.lyrics, nil, trackStore.isFavorite(id: next.id))
+        (elapsedMs, lastElapsedReportedMs, durationMs) = (0, 0, next.durationMs)
+        if isStream {
+            progress = MusicProgressSnapshot()
+            recordCanonical(computeCanonicalTrackId(presetId: next.stationId, seed: next.seed, lyricId: next.lyricId))
+        }
+        return true
     }
 
     private static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
