@@ -74,9 +74,9 @@ public struct LyricStationeryView: View {
             }
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 18) {
                     TextField(s.songTitlePlaceholder, text: $title)
-                        .braunEtchedField(isFocused: titleFocused)
+                        .braunEtchedField(isFocused: titleFocused, font: .system(size: 22, weight: .medium))
                         .focused($titleFocused)
                     ForEach($blocks) { $block in
                         let idx = blocks.firstIndex(where: { $0.id == block.id }) ?? 0
@@ -84,8 +84,10 @@ public struct LyricStationeryView: View {
                     }
                 }
                 .padding(.horizontal, 20)
-                .padding(.bottom, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 20)
             }
+            .braunSoftScrollEdge(.vertical)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -104,6 +106,14 @@ public struct LyricStationeryView: View {
                     }
                 }
                 .padding(.horizontal, 20)
+            }
+            .braunSoftScrollEdge(.horizontal)
+            .mask {
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 24)
+                }
             }
             .padding(.vertical, 8)
 
@@ -162,27 +172,18 @@ public struct LyricStationeryView: View {
                             BraunIcon(.chevronDown, size: 10, color: isEmphasis ? pal.accent : pal.iconMuted)
                         }
                     }
-                    #if os(macOS)
-                    .menuStyle(.borderlessButton)
-                    #endif
-                    .menuIndicator(.hidden)
+                    .braunPlainMenu()
                     .fixedSize()
                     .accessibilityLabel(s.selectSectionKindLabel)
 
                     Spacer()
 
                     if blocks.count > 1 {
-                        Button {
+                        SectionDeleteButton(label: s.deleteSectionLabel) {
                             if let idx = blocks.firstIndex(where: { $0.id == blockId }) {
                                 blocks.remove(at: idx)
                             }
-                        } label: {
-                            BraunIcon(.trash, size: 14, color: pal.iconMuted)
-                                .frame(width: 28, height: 24)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(s.deleteSectionLabel)
                     }
                 }
                 if currentKind == .instrumental {
@@ -202,7 +203,23 @@ public struct LyricStationeryView: View {
                 }
             }
         }
-        .padding(.vertical, 6)
-        .overlay(alignment: .bottom) { BraunHairlineDivider(color: pal.hairline) }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct SectionDeleteButton: View {
+    let label: String
+    let action: () -> Void
+    @Environment(\.braunPalette) private var pal
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            BraunIcon(.trash, size: 14, color: isHovered ? pal.danger : pal.iconMuted.opacity(0.26))
+                .braunBareIconHover(size: 26)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(label)
     }
 }

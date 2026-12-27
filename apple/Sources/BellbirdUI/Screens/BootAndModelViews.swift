@@ -2,12 +2,8 @@ import BellbirdCore
 import SwiftUI
 
 private func friendlyModelName(for pack: InstalledModelPack, strings s: BellbirdStrings) -> String {
-    let lower = pack.id.lowercased()
-    let modelLower = pack.modelId.lowercased()
-    if lower.hasPrefix("ace_flash") || lower.hasPrefix("ace-flash") || modelLower.hasPrefix("ace_flash") || modelLower.hasPrefix("ace-flash") {
-        return s.localMusicEngine
-    }
-    return pack.id
+    _ = pack
+    return s.localMusicEngine
 }
 
 /// RT 20 sculptural calibration stage shown during initial model load.
@@ -19,42 +15,45 @@ public struct TerminalBootView: View {
     public init(viewModel: RadioViewModel) { self.viewModel = viewModel }
 
     public var body: some View {
+        let clampedStep = min(2, max(0, viewModel.bootStepIndex))
         let stepCaption: String = {
             guard !viewModel.bootStageCaption.isEmpty else { return "" }
-            switch viewModel.bootStepIndex {
+            switch clampedStep {
             case 0: return s.checkingModelEllipsis
             case 1: return s.loadingEngineEllipsis
             default: return s.modelReady
             }
         }()
         VStack(spacing: 0) {
-            Spacer(minLength: 40)
-            BraunIcon(.music, size: 44, color: pal.ink)
+            Spacer(minLength: 48)
+            BraunIcon(.music, size: 42, color: pal.ink)
                 .padding(.bottom, 18)
             Text(s.preparingMusic)
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 21, weight: .semibold))
                 .foregroundStyle(pal.ink)
                 .lineLimit(1)
-                .padding(.bottom, 26)
+                .padding(.bottom, 8)
+            if !stepCaption.isEmpty {
+                Text(stepCaption)
+                    .font(.system(size: 13))
+                    .foregroundStyle(pal.accent)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.bottom, 28)
+            } else {
+                Spacer().frame(height: 24)
+            }
             BraunLinearScale(
                 value: viewModel.bootProgress,
                 divisions: 40,
                 labels: [s.stepCheck, s.stepLoad, s.stepReady],
-                activeLabelIndex: min(2, max(0, viewModel.bootStepIndex)),
-                height: 42,
+                activeLabelIndex: clampedStep,
+                height: 40,
                 semanticLabel: s.progressLabel,
-                accessibilityValueText: s.bootStepValue(viewModel.bootStepIndex)
+                accessibilityValueText: s.bootStepValue(clampedStep)
             )
-            .padding(.horizontal, 8)
-            if !stepCaption.isEmpty {
-                Text(stepCaption)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(pal.iconMuted)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 14)
-            }
-            Spacer(minLength: 40)
+            .padding(.horizontal, 12)
+            Spacer(minLength: 48)
             Button {
                 viewModel.cancelBootstrap()
                 viewModel.navigate(to: .modelSetup)
@@ -95,135 +94,176 @@ public struct ModelDeckView: View {
     }
 
     public var body: some View {
+        let hasPacks = !viewModel.installedPacks.isEmpty
         VStack(spacing: 0) {
             ChassisHeaderBar(s.modelsTitle) { viewModel.popRoute() }
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 18) {
                     if viewModel.isImportingModel {
-                        VStack(alignment: .leading, spacing: 8) {
-                            BraunLinearScale(
-                                value: viewModel.importProgress,
-                                divisions: 40,
-                                height: 32,
-                                semanticLabel: s.importProgressLabel
-                            )
-                            Text(viewModel.importStatusLabel.isEmpty ? s.importingModelEllipsis : viewModel.importStatusLabel)
-                                .font(.system(size: 12))
-                                .monospacedDigit()
-                                .foregroundStyle(pal.iconMuted)
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 8) {
+                                BraunLinearScale(
+                                    value: viewModel.importProgress,
+                                    divisions: 40,
+                                    height: 30,
+                                    semanticLabel: s.importProgressLabel
+                                )
+                                Text(viewModel.importStatusLabel.isEmpty ? s.importingModelEllipsis : viewModel.importStatusLabel)
+                                    .font(.system(size: 12))
+                                    .monospacedDigit()
+                                    .foregroundStyle(pal.iconMuted)
+                            }
+                        } label: {
+                            Text(s.importingModelEllipsis)
                         }
-                        .padding(.top, 4)
+                        .groupBoxStyle(.braun(padding: 12))
                     }
 
                     if viewModel.isWarmingUp {
-                        VStack(alignment: .leading, spacing: 8) {
-                            BraunLinearScale(
-                                value: viewModel.warmupProgress,
-                                divisions: 40,
-                                labels: [s.stepCheck, s.stepPrepare, s.stepReady],
-                                activeLabelIndex: viewModel.warmupProgress < 0.35 ? 0 : (viewModel.warmupProgress < 0.99 ? 1 : 2),
-                                height: 36,
-                                semanticLabel: s.modelPrepProgressLabel
-                            )
-                            Text(viewModel.warmupLabel)
-                                .font(.system(size: 12))
-                                .monospacedDigit()
-                                .foregroundStyle(pal.iconMuted)
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 8) {
+                                BraunLinearScale(
+                                    value: viewModel.warmupProgress,
+                                    divisions: 40,
+                                    labels: [s.stepCheck, s.stepPrepare, s.stepReady],
+                                    activeLabelIndex: viewModel.warmupProgress < 0.35 ? 0 : (viewModel.warmupProgress < 0.99 ? 1 : 2),
+                                    height: 34,
+                                    semanticLabel: s.modelPrepProgressLabel
+                                )
+                                Text(viewModel.warmupLabel)
+                                    .font(.system(size: 12))
+                                    .monospacedDigit()
+                                    .foregroundStyle(pal.iconMuted)
+                            }
+                        } label: {
+                            Text(s.preparingMusic)
                         }
-                        .padding(.top, 4)
+                        .groupBoxStyle(.braun(padding: 12))
                     }
 
-                    BraunSectionHeader(s.installedModels)
-                    if viewModel.installedPacks.isEmpty {
-                        Text(s.noModelInstalled)
-                            .font(.system(size: 13))
-                            .foregroundStyle(pal.iconMuted)
-                            .padding(.vertical, 8)
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(viewModel.installedPacks) { pack in
-                                let isActive = viewModel.activePack?.id == pack.id
-                                BraunEtchedRow(
-                                    title: friendlyModelName(for: pack, strings: s),
-                                    subtitle: pack.warmedUp ? s.modelReady : s.modelPending,
-                                    leadingDotColor: isActive ? pal.accent : (pack.warmedUp ? pal.success : pal.iconMuted.opacity(0.45)),
-                                    trailingText: isActive ? s.activeLabel : s.activateLabel,
-                                    isActiveState: isActive,
-                                    onTap: { if !isActive && !viewModel.isModelBusy { viewModel.activateModelPack(id: pack.id) } }
-                                )
+                    GroupBox(s.installedModels) {
+                        if viewModel.installedPacks.isEmpty {
+                            Text(s.noModelInstalled)
+                                .font(.system(size: 13))
+                                .foregroundStyle(pal.iconMuted)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 6)
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(Array(viewModel.installedPacks.enumerated()), id: \.element.id) { index, pack in
+                                    let isActive = viewModel.activePack?.id == pack.id
+                                    let isLast = index == viewModel.installedPacks.count - 1
+                                    BraunEtchedRow(
+                                        title: friendlyModelName(for: pack, strings: s),
+                                        subtitle: pack.warmedUp ? s.modelReady : s.modelPending,
+                                        leadingDotColor: isActive ? pal.accent : (pack.warmedUp ? pal.success : pal.iconMuted.opacity(0.45)),
+                                        trailingText: isActive ? s.activeLabel : s.activateLabel,
+                                        isActiveState: isActive,
+                                        showBottomBorder: !isLast,
+                                        onTap: { if !isActive && !viewModel.isModelBusy { viewModel.activateModelPack(id: pack.id) } }
+                                    )
+                                }
                             }
+                            .padding(.horizontal, 10)
                         }
                     }
+                    .groupBoxStyle(.braun(padding: hasPacks ? 4 : 14))
 
                     if let onPickBbpack {
-                        Button(s.importModelPack, action: onPickBbpack)
-                            .buttonStyle(BraunPrimaryButtonStyle())
-                            .disabled(viewModel.isModelBusy)
-                            .padding(.top, 6)
+                        if hasPacks {
+                            Button(s.importModelPack, action: onPickBbpack)
+                                .buttonStyle(BraunGlassButtonStyle())
+                                .disabled(viewModel.isModelBusy)
+                        } else {
+                            Button(s.importModelPack, action: onPickBbpack)
+                                .buttonStyle(BraunPrimaryButtonStyle())
+                                .disabled(viewModel.isModelBusy)
+                        }
                     }
 
-                    DisclosureGroup(s.advancedOptions, isExpanded: $showAdvanced) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            BraunDetentBar(
-                                options: [
-                                    BraunDetentOption(value: false, label: s.localEngineMode),
-                                    BraunDetentOption(value: true, label: s.demoSynthMode),
-                                ],
-                                selection: modeBinding,
-                                borderless: true
-                            )
-
-                            if let onPickLocalDirectory {
-                                Button(s.mountLocalDir, action: onPickLocalDirectory)
-                                    .buttonStyle(BraunGlassButtonStyle())
-                                    .disabled(viewModel.isModelBusy)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) { showAdvanced.toggle() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                BraunIcon(.chevronRight, size: 11.5, color: pal.iconMuted)
+                                    .rotationEffect(.degrees(showAdvanced ? 90 : 0))
+                                Text(s.advancedOptions)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(pal.inkSecondary)
+                                Spacer()
                             }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
 
-                            if let active = viewModel.activePack {
-                                HStack(spacing: 10) {
-                                    Button(s.prepareEngineAgain) { viewModel.warmupActiveModel() }
+                        if showAdvanced {
+                            VStack(alignment: .leading, spacing: 14) {
+                                BraunDetentBar(
+                                    options: [
+                                        BraunDetentOption(value: false, label: s.localEngineMode),
+                                        BraunDetentOption(value: true, label: s.demoSynthMode),
+                                    ],
+                                    selection: modeBinding,
+                                    borderless: true
+                                )
+
+                                if let onPickLocalDirectory {
+                                    Button(s.mountLocalDir, action: onPickLocalDirectory)
                                         .buttonStyle(BraunGlassButtonStyle())
                                         .disabled(viewModel.isModelBusy)
-                                    Button { pendingDeletePack = active } label: {
-                                        BraunIcon(.trash, size: 18, color: pal.danger)
-                                            .frame(width: 48, height: 48)
-                                            .braunGlassSurface(cornerRadius: 12, interactive: true)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(viewModel.isModelBusy)
-                                    .accessibilityLabel(active.directoryName.isEmpty ? s.unlinkAction : s.deletePackAction)
                                 }
 
-                                VStack(alignment: .leading, spacing: 4) {
-                                    detailLine(s.packIdLabel, active.id)
-                                    detailLine(s.versionLabel, active.packVersion)
-                                    if !active.modelFp.isEmpty {
-                                        detailLine(s.fingerprintLabel, active.modelFp.uppercased())
+                                if let active = viewModel.activePack {
+                                    HStack(spacing: 10) {
+                                        Button(s.prepareEngineAgain) { viewModel.warmupActiveModel() }
+                                            .buttonStyle(BraunGlassButtonStyle())
+                                            .disabled(viewModel.isModelBusy)
+                                        Button { pendingDeletePack = active } label: {
+                                            BraunIcon(.trash, size: 18, color: pal.danger)
+                                                .frame(width: 48, height: 48)
+                                                .braunGlassSurface(cornerRadius: 12, interactive: true)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(viewModel.isModelBusy)
+                                        .accessibilityLabel(active.directoryName.isEmpty ? s.unlinkAction : s.deletePackAction)
                                     }
+
+                                    GroupBox {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            LabeledContent(s.packIdLabel, value: active.id)
+                                            LabeledContent(s.versionLabel, value: active.packVersion)
+                                            if !active.modelFp.isEmpty {
+                                                LabeledContent(s.fingerprintLabel, value: active.modelFp.uppercased())
+                                            }
+                                        }
+                                        .labeledContentStyle(.braun)
+                                    }
+                                    .groupBoxStyle(.braun(padding: 12))
                                 }
-                                .padding(.top, 2)
-                            }
-                            Button { viewModel.navigate(to: .onboarding) } label: {
-                                HStack {
-                                    Text(s.chooseDefaultStation).font(.system(size: 13))
-                                    Spacer()
-                                    BraunIcon(.chevronRight, size: 12, color: pal.iconMuted)
+
+                                Button { viewModel.navigate(to: .onboarding) } label: {
+                                    HStack {
+                                        Text(s.chooseDefaultStation).font(.system(size: 13))
+                                        Spacer()
+                                        BraunIcon(.chevronRight, size: 12, color: pal.iconMuted)
+                                    }
+                                    .foregroundStyle(pal.inkSecondary)
+                                    .padding(.vertical, 4)
                                 }
-                                .foregroundStyle(pal.inkSecondary)
-                                .padding(.vertical, 4)
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
-                        .padding(.top, 12)
                     }
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(pal.inkSecondary)
-                    .tint(pal.accent)
-                    .padding(.top, 10)
+                    .padding(.top, 4)
                 }
                 .padding(.horizontal, 20)
+                .padding(.top, 4)
                 .padding(.bottom, 28)
             }
+            .braunSoftScrollEdge(.vertical)
         }
         .confirmationDialog(
             pendingDeletePack.map { $0.directoryName.isEmpty ? s.unlinkLocalModel : s.deleteModelPackTitle } ?? "",
@@ -243,23 +283,9 @@ public struct ModelDeckView: View {
             }
         }
     }
-
-    private func detailLine(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 11.5))
-                .foregroundStyle(pal.iconMuted)
-                .frame(width: 68, alignment: .leading)
-            Text(value)
-                .font(.system(size: 11.5))
-                .monospaced()
-                .foregroundStyle(pal.inkSecondary)
-                .lineLimit(1)
-        }
-    }
 }
 
-/// First-run sculptural FM picker using the shared `StationGlassRail`.
+/// First-run sculptural station picker built on the wrap-around `BraunTumblerWheel`.
 public struct StationOnboardingView: View {
     public let viewModel: RadioViewModel
     @Environment(\.braunPalette) private var pal
@@ -272,30 +298,51 @@ public struct StationOnboardingView: View {
         _previewStation = State(initialValue: viewModel.currentStation)
     }
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 48)
-            Text("FM \(previewStation.formattedFrequency)")
-                .font(.system(size: 52, weight: .bold))
-                .monospacedDigit()
-                .tracking(-1.2)
-                .foregroundStyle(pal.ink)
-                .contentTransition(.numericText())
-            Text(previewStation.displayName(in: lang))
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(pal.ink.opacity(0.92))
-                .padding(.top, 8)
-            Spacer(minLength: 40)
-            StationGlassRail(
-                stations: viewModel.stations,
-                selectedStationId: previewStation.id,
-                showFrequency: false,
-                onSelect: { st in
-                    previewStation = st
-                    viewModel.previewPaletteIndex = st.paletteIndex
+    private var stationBinding: Binding<FmStation> {
+        Binding(
+            get: { previewStation },
+            set: { next in
+                guard next.id != previewStation.id else { return }
+                previewStation = next
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    viewModel.previewPaletteIndex = next.paletteIndex
                 }
-            )
-            Spacer(minLength: 40)
+            }
+        )
+    }
+
+    public var body: some View {
+        let sortedStations = viewModel.stations.sorted { $0.frequencyMhz < $1.frequencyMhz }
+        let mood = previewStation.moodSummary(in: lang)
+        VStack(spacing: 0) {
+            Spacer(minLength: 36)
+            Text(previewStation.displayName(in: lang))
+                .font(.system(size: 34, weight: .semibold))
+                .tracking(-0.5)
+                .foregroundStyle(pal.ink)
+                .lineLimit(1)
+            if let mood {
+                Text(mood)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(pal.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .padding(.top, 8)
+                    .padding(.horizontal, 12)
+            }
+            Spacer(minLength: 28)
+            BraunTumblerWheel(
+                items: sortedStations,
+                selection: stationBinding,
+                rowHeight: 44,
+                visibleRows: 5,
+                wrapAround: true,
+                semanticLabel: s.stationFrequency,
+                valueLabel: { $0.displayName(in: lang) }
+            ) { st, isSelected in
+                onboardingWheelRow(st, isSelected: isSelected)
+            }
+            Spacer(minLength: 36)
             Button(s.selectStationCta) {
                 viewModel.previewPaletteIndex = nil
                 viewModel.selectStation(previewStation)
@@ -311,5 +358,20 @@ public struct StationOnboardingView: View {
         .onDisappear {
             viewModel.previewPaletteIndex = nil
         }
+    }
+
+    private func onboardingWheelRow(_ st: FmStation, isSelected: Bool) -> some View {
+        let targetPal = MorandiPalette.byIndex(st.paletteIndex)
+        let dotColor = (targetPal.isLight && !pal.isLight) ? targetPal.surfaceTop : targetPal.accent
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(dotColor.opacity(isSelected ? 1.0 : 0.65))
+                .frame(width: isSelected ? 8 : 6, height: isSelected ? 8 : 6)
+            Text(st.displayName(in: lang))
+                .font(.system(size: isSelected ? 16 : 14.5, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? pal.ink : pal.iconMuted)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
     }
 }

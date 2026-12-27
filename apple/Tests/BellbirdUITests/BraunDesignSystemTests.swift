@@ -164,4 +164,19 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(MorandiPalette.oatKhaki.displayName(in: .english), "Oat Khaki")
         XCTAssertEqual(MorandiPalette.celadonPorcelain.displayName(in: .chinese), "陶瓷青白")
     }
+
+    func testBalancedLinesEliminatesOrphanTrailingWord() {
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: ""), "")
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: "Midnight"), "Midnight")
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: "Quiet rain"), "Quiet rain")
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: "灯影落在窗台静静摇晃"), "灯影落在窗台静静摇晃")
+        let multiline = "First line\nSecond line"
+        XCTAssertEqual(BraunScriptStageView.balancedLines(for: multiline), multiline)
+
+        let balanced = BraunScriptStageView.balancedLines(for: "Someone left the light on by the door")
+        let rows = balanced.components(separatedBy: "\n")
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.joined(separator: " "), "Someone left the light on by the door")
+        XCTAssertGreaterThan(rows[1].split(separator: " ").count, 1)
+    }
 }

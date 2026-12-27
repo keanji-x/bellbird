@@ -65,19 +65,20 @@ struct ChassisHeaderBar<Trailing: View>: View {
 
     var body: some View {
         let showBack = panelStyle == .fullPage || !isPanelRoot
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             if showBack {
                 Button(action: onBack) {
                     BraunIcon(.back, size: 17, color: pal.ink)
-                        .frame(width: 28, height: 36, alignment: .leading)
-                        .contentShape(Rectangle())
+                        .braunBareIconHover(size: 32)
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, -7)
+                .padding(.trailing, 10)
                 .accessibilityLabel(s.back)
             }
 
             Text(title)
-                .font(.system(size: panelStyle == .fullPage ? 18 : 16.5, weight: .semibold))
+                .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(pal.ink)
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
@@ -87,15 +88,12 @@ struct ChassisHeaderBar<Trailing: View>: View {
 
             if panelStyle != .fullPage, let closePanel {
                 Button(action: closePanel) {
-                    Circle()
-                        .fill(pal.ink.opacity(pal.isLight ? 0.08 : 0.12))
-                        .frame(width: 28, height: 28)
-                        .overlay {
-                            BraunIcon(.close, size: 11.5, color: pal.inkSecondary)
-                        }
-                        .contentShape(Circle())
+                    BraunIcon(.close, size: 13.5, color: pal.inkSecondary)
+                        .braunBareIconHover(size: 32)
                 }
                 .buttonStyle(.plain)
+                .padding(.leading, Trailing.self == EmptyView.self ? 0 : 14)
+                .padding(.trailing, -8)
                 .accessibilityLabel(s.close)
             }
         }
@@ -176,7 +174,7 @@ private struct ChassisGlassDrawer<Content: View>: View {
         let returnAnim: Animation = reduceMotion ? .linear(duration: 0.1) : .spring(duration: 0.3, bounce: 0.14)
         VStack(spacing: 0) {
             Capsule()
-                .fill(pal.ink.opacity(pal.isLight ? 0.22 : 0.28))
+                .fill(pal.ink.opacity(pal.isLight ? 0.20 : 0.24))
                 .frame(width: 36, height: 4)
                 .frame(maxWidth: .infinity)
                 .frame(height: Self.grabberHeight)
@@ -187,11 +185,12 @@ private struct ChassisGlassDrawer<Content: View>: View {
             content
                 .environment(\.drawerDragController, headerDrag)
         }
+        .braunConcentricContainer(cornerRadius: 24)
         .clipShape(drawerShape)
         .modifier(BraunGlassSurface(
             shape: drawerShape,
             interactive: false,
-            tint: pal.sheetBackground.opacity(pal.isLight ? 0.24 : 0.28)
+            tint: pal.isLight ? pal.sheetBackground.opacity(0.20) : pal.surfaceMid.opacity(0.18)
         ))
         .offset(y: max(-16, handleDragOffset + headerDrag.offset))
         .animation(handleDragOffset == 0 ? returnAnim : nil, value: handleDragOffset)
@@ -319,7 +318,7 @@ public struct RadioRootView: View {
         }()
 
         return ZStack(alignment: .bottom) {
-            RadioStageView(viewModel: viewModel, isStageVisible: isStageTop)
+            RadioStageView(viewModel: viewModel, isStageVisible: isStageTop, isDrawerPresented: showDrawer)
                 .padding(.top, topSafeInset)
                 .scaleEffect(showDrawer && !reduceMotion ? 0.965 : 1.0)
                 .disabled(!isStageTop)
@@ -327,7 +326,7 @@ public struct RadioRootView: View {
                 .accessibilityHidden(!isStageTop)
 
             if showDrawer {
-                Color.black.opacity(pal.isLight ? 0.14 : 0.30)
+                Color.black.opacity(pal.isLight ? 0.10 : 0.14)
                     .ignoresSafeArea()
                     .onTapGesture { viewModel.popToRoot() }
                     .transition(.opacity)
@@ -340,7 +339,6 @@ public struct RadioRootView: View {
                         Group {
                             if isLibraryTop {
                                 drawerRouteStack
-                                    .frame(height: min(max(220, size.height * 0.62), maxDrawerContentHeight))
                             } else {
                                 ViewThatFits(in: .vertical) {
                                     drawerRouteStack
@@ -353,6 +351,7 @@ public struct RadioRootView: View {
                         .environment(\.braunPanelStyle, .drawer)
                         .environment(\.braunPanelIsRoot, viewModel.routeStack.count == 1)
                         .environment(\.braunClosePanel, { viewModel.popToRoot() })
+                        .environment(\.braunMaxDrawerHeight, maxDrawerContentHeight)
                     }
                 }
                 .ignoresSafeArea(edges: .bottom)
@@ -415,14 +414,16 @@ public struct RadioRootView: View {
                                 .transition(activeTransition)
                         }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     .environment(\.braunPanelStyle, .sideInspector)
                     .environment(\.braunPanelIsRoot, viewModel.routeStack.count == 1)
                     .environment(\.braunClosePanel, { viewModel.popToRoot() })
+                    .braunConcentricContainer(cornerRadius: 20)
                     .clipShape(panelShape)
                     .modifier(BraunGlassSurface(
                         shape: panelShape,
                         interactive: false,
-                        tint: pal.sheetBackground.opacity(pal.isLight ? 0.24 : 0.28)
+                        tint: pal.isLight ? pal.sheetBackground.opacity(0.20) : pal.surfaceMid.opacity(0.18)
                     ))
                     .frame(minWidth: 340, maxWidth: 460)
                     .padding(.top, topSafeInset + 12)

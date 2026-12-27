@@ -116,6 +116,10 @@ public struct BellbirdStrings: Equatable, Sendable {
     public let menuMountModelDir, menuImportBbpack, menuModelSettings: String
     public let menuPlayback, menuPlayPause, menuPrevStation, menuNextStation, menuToggleFavorite: String
 
+    public nonisolated var frequencyLabel: String {
+        isChinese ? "频点" : "Frequency"
+    }
+
     public nonisolated func frequencyHeader(_ formatted: String) -> String {
         isChinese ? "频点 \(formatted) MHz" : "Frequency \(formatted) MHz"
     }
