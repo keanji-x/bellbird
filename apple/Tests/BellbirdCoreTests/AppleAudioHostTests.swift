@@ -56,6 +56,7 @@ private final class FakePort: AudioOutputPortProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var queue: [(AudioScheduleCallbackMode, (@Sendable () -> Void)?)] = []
     private var onInterrupt: (@Sendable (AudioInterruptionEvent) -> Void)?
+    var onSchedule: (@Sendable (Data) -> Void)?
     var scheduledBytes = 0, chunks: [Data] = [], autoComplete = false, failNextResume = false
     func startIfNeeded() throws {}
     func pause() {}
@@ -64,12 +65,13 @@ private final class FakePort: AudioOutputPortProtocol, @unchecked Sendable {
     func interrupt(_ event: AudioInterruptionEvent) { withLock { onInterrupt }?(event) }
     func recorded() -> [Data] { withLock { chunks } }
     func schedulePcm16(_ pcm: Data, callbackMode: AudioScheduleCallbackMode, completion: (@Sendable () -> Void)?) throws {
-        let imm = withLock { () -> Bool in
+        let (imm, hook) = withLock { () -> (Bool, (@Sendable (Data) -> Void)?) in
             scheduledBytes += pcm.count
             chunks.append(pcm)
             if !autoComplete { queue.append((callbackMode, completion)) }
-            return autoComplete
+            return (autoComplete, onSchedule)
         }
+        hook?(pcm)
         if imm { completion?() }
     }
     func resume() throws {
@@ -120,9 +122,13 @@ private final class FakeStream: BellbirdMusicStreamProtocol, @unchecked Sendable
     private let lock = NSLock()
     private var chunks: [MusicPcmChunk], idx = 0
     private let onIdx: (@Sendable (Int) -> Void)?
-    init(_ chunks: [MusicPcmChunk], onIdx: (@Sendable (Int) -> Void)? = nil) {
+    private let progProvider: (@Sendable () -> MusicProgressSnapshot)?
+    private let onClose: (@Sendable () -> Void)?
+    init(_ chunks: [MusicPcmChunk], onIdx: (@Sendable (Int) -> Void)? = nil, progProvider: (@Sendable () -> MusicProgressSnapshot)? = nil, onClose: (@Sendable () -> Void)? = nil) {
         self.chunks = chunks
         self.onIdx = onIdx
+        self.progProvider = progProvider
+        self.onClose = onClose
     }
     func readPcm(maxBytes: Int) throws -> MusicPcmChunk {
         lock.lock()
@@ -133,8 +139,8 @@ private final class FakeStream: BellbirdMusicStreamProtocol, @unchecked Sendable
         onIdx?(n)
         return c
     }
-    func progress() throws -> MusicProgressSnapshot { MusicProgressSnapshot(stage: .decodingAudio, current: 1, total: 1, emittedSamples: 48_000) }
-    func close() {}
+    func progress() throws -> MusicProgressSnapshot { progProvider?() ?? MusicProgressSnapshot(stage: .decodingAudio, current: 1, total: 1, emittedSamples: 48_000) }
+    func close() { onClose?() }
 }
 
 private final class FakeEngine: BellbirdEngineProtocol, @unchecked Sendable {
@@ -142,6 +148,7 @@ private final class FakeEngine: BellbirdEngineProtocol, @unchecked Sendable {
     var gen: UInt64 = 0, opens = 0, crossfades = 0, wavWrites: [String] = [], lastXf: (Data, Data)?
     var health = PcmHealthSnapshot(frameCount: 48_000, clipCount: 0, hardJumpCount: 0, rmsDb: -12, peakAbs: 12_000, isSilent: false, isClipped: false, isHealthy: true)
     var chunks: [MusicPcmChunk] = [], openErr: Error?, onIdx: (@Sendable (Int) -> Void)?
+    var streamFactory: (@Sendable (String, BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol)?
     func currentGeneration() -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
@@ -161,8 +168,9 @@ private final class FakeEngine: BellbirdEngineProtocol, @unchecked Sendable {
     func openMusicStream(requestJson: String, cancelToken: BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol {
         lock.lock()
         opens += 1
-        let oe = openErr, c = chunks, cb = onIdx
+        let oe = openErr, c = chunks, cb = onIdx, sf = streamFactory
         lock.unlock()
+        if let sf { return try sf(requestJson, cancelToken) }
         if let oe { throw oe }
         return FakeStream(c, onIdx: cb)
     }
@@ -209,6 +217,10 @@ private final class Recorder: @unchecked Sendable {
     func maxPos(_ seg: String) -> Int { all().compactMap { if case .position(seg, let ms, _) = $0.event { return ms } else { return nil } }.max() ?? 0 }
     func hasArchived(_ seg: String) -> Bool { all().contains { if case .streamArchived(seg, _, _) = $0.event { return true } else { return false } } }
     func hasActivated(_ seg: String) -> Bool { all().contains { if case .stagedTrackActivated(seg, _, _) = $0.event { return true } else { return false } } }
+    func hasStreamActivated(_ seg: String) -> Bool { all().contains { if case .stagedStreamActivated(seg, _) = $0.event { return true } else { return false } } }
+    func hasProducerFinished(_ seg: String) -> Bool { all().contains { if case .streamProducerFinished(seg) = $0.event { return true } else { return false } } }
+    func hasCompleted(_ seg: String) -> Bool { all().contains { if case .trackCompleted(seg) = $0.event { return true } else { return false } } }
+    func progresses(_ seg: String) -> [MusicProgressSnapshot] { all().compactMap { if case .progress(seg, let p) = $0.event { return p } else { return nil } } }
 }
 
 final class AppleAudioHostTests: XCTestCase {
@@ -358,6 +370,254 @@ final class AppleAudioHostTests: XCTestCase {
         h.renderToWavAsync(requestJson: "{}", outUrl: out)
         h.flushQueuesForTesting()
         XCTAssertTrue(r.all().contains { if case .renderedToWav(let u, _) = $0.event { return u == out } else { return false } })
+    }
+
+    func testLiveProgressPollingDuringBlockingReadPcm() throws {
+        let (e, p, r, h) = makeHost(), entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        e.streamFactory = { _, _ in
+            FakeStream([MusicPcmChunk(data: makeSine(48_000), isFinal: true)], onIdx: { _ in
+                entered.signal()
+                _ = release.wait(timeout: .now() + 2.0)
+            }, progProvider: { MusicProgressSnapshot(stage: .composingLm, current: 1, total: 4, emittedSamples: 0) })
+        }
+        h.playStream(requestJson: "{}", segmentId: "lp")
+        XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline && !r.progresses("lp").contains(where: { $0.stage == .composingLm }) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertTrue(r.progresses("lp").contains(where: { $0.stage == .composingLm }))
+        release.signal()
+        drain(h, p)
+        XCTAssertTrue(r.hasProducerFinished("lp"))
+    }
+
+    func testStageNextStreamZeroGapPromotionAndArchive() throws {
+        let dir = try makeDir(), wavA = dir.appendingPathComponent("wa.wav"), outB = dir.appendingPathComponent("pb.wav").path
+        try makeWav(makeSine(48_000)).write(to: wavA)
+        let (e, p, r, h) = makeHost(), w1Ready = DispatchSemaphore(value: 0), gateW2 = DispatchSemaphore(value: 0)
+        e.streamFactory = { _, _ in
+            FakeStream([MusicPcmChunk(data: makeSine(48_000 * 3), isFinal: false), MusicPcmChunk(data: makeSine(48_000 * 3), isFinal: true)], onIdx: { n in
+                if n == 1 {
+                    w1Ready.signal()
+                    _ = gateW2.wait(timeout: .now() + 2.0)
+                }
+            })
+        }
+        try h.playWavFile(url: wavA, segmentId: "wa")
+        h.stageNextStream(requestJson: "{}", segmentId: "pb", saveWavPath: outB)
+        XCTAssertEqual(w1Ready.wait(timeout: .now() + 2.0), .success)
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && !r.hasStreamActivated("pb") {
+            _ = p.drain()
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertTrue(r.hasStreamActivated("pb"))
+        XCTAssertEqual(h.currentState, .playing)
+        XCTAssertFalse(r.hasProducerFinished("pb"))
+        gateW2.signal()
+        drain(h, p)
+        XCTAssertTrue(r.hasProducerFinished("pb"))
+        XCTAssertTrue(r.hasArchived("pb"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outB))
+    }
+
+    func testStageNextStreamAlreadyEofAndSkipToStaged() throws {
+        let dir = try makeDir(), wavA = dir.appendingPathComponent("wa2.wav")
+        try makeWav(makeSine(48_000 * 2)).write(to: wavA)
+        let (e, p, r, h) = makeHost(), closed = DispatchSemaphore(value: 0)
+        e.streamFactory = { _, _ in
+            FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2), isFinal: false), MusicPcmChunk(data: makeSine(48_000), isFinal: true)], onClose: { closed.signal() })
+        }
+        try h.playWavFile(url: wavA, segmentId: "wa2")
+        h.stageNextStream(requestJson: "{}", segmentId: "pa")
+        XCTAssertEqual(closed.wait(timeout: .now() + 2.0), .success)
+        XCTAssertTrue(h.skipToStagedNext())
+        drain(h, p)
+        XCTAssertTrue(r.hasStreamActivated("pa"))
+        XCTAssertTrue(r.hasProducerFinished("pa"))
+        XCTAssertFalse(r.hasCompleted("wa2"))
+    }
+
+    func testStageNextStreamSlowWindow1PromotesGenerating() throws {
+        let dir = try makeDir(), wavA = dir.appendingPathComponent("wa3.wav")
+        try makeWav(makeSine(48_000)).write(to: wavA)
+        let (e, p, r, h) = makeHost(), entered = DispatchSemaphore(value: 0), gateW1 = DispatchSemaphore(value: 0)
+        e.streamFactory = { _, _ in
+            FakeStream([MusicPcmChunk(data: makeSine(48_000 * 3), isFinal: true)], onIdx: { _ in
+                entered.signal()
+                _ = gateW1.wait(timeout: .now() + 2.0)
+            })
+        }
+        try h.playWavFile(url: wavA, segmentId: "wa3")
+        h.stageNextStream(requestJson: "{}", segmentId: "pc")
+        XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertTrue(h.skipToStagedNext())
+        XCTAssertEqual(h.currentState, .generating)
+        XCTAssertEqual(e.opens, 1)
+        gateW1.signal()
+        drain(h, p)
+        XCTAssertTrue(r.hasStreamActivated("pc"))
+        XCTAssertTrue(r.hasProducerFinished("pc"))
+    }
+
+    func testBranchBHandoffWindowOrdersWindow1BeforeWindow2() throws {
+        final class OneShotFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var fired = false
+            func tryFire() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if fired { return false }
+                fired = true
+                return true
+            }
+        }
+        let dir = try makeDir(), wavA = dir.appendingPathComponent("ba.wav")
+        try makeWav(makeSine(48_000, freq: 220)).write(to: wavA)
+        let w1 = makeSine(48_000 * 3, freq: 440), w2 = makeSine(48_000 * 2, freq: 660), w3 = makeSine(48_000 * 2, freq: 880)
+        let (e, p, r, h) = makeHost()
+        let w1Ready = DispatchSemaphore(value: 0), releaseW23 = DispatchSemaphore(value: 0), streamClosed = DispatchSemaphore(value: 0)
+        let inStage2 = DispatchSemaphore(value: 0), releaseStage2 = DispatchSemaphore(value: 0), skipDone = DispatchSemaphore(value: 0)
+        let once = OneShotFlag(), skipOk = OneShotFlag()
+        e.streamFactory = { _, _ in
+            FakeStream([MusicPcmChunk(data: w1, isFinal: false), MusicPcmChunk(data: w2, isFinal: false), MusicPcmChunk(data: w3, isFinal: true)], onIdx: { n in
+                if n == 1 {
+                    w1Ready.signal()
+                    _ = releaseW23.wait(timeout: .now() + 2.0)
+                }
+            }, onClose: { streamClosed.signal() })
+        }
+        p.onSchedule = { data in
+            if data.count == w1.count - AppleAudioHost.streamTailHoldBytes, once.tryFire() {
+                inStage2.signal()
+                _ = releaseStage2.wait(timeout: .now() + 2.0)
+            }
+        }
+        try h.playWavFile(url: wavA, segmentId: "ba")
+        h.stageNextStream(requestJson: "{}", segmentId: "bb")
+        XCTAssertEqual(w1Ready.wait(timeout: .now() + 2.0), .success)
+        DispatchQueue.global().async {
+            if h.skipToStagedNext() { _ = skipOk.tryFire() }
+            skipDone.signal()
+        }
+        XCTAssertEqual(inStage2.wait(timeout: .now() + 2.0), .success)
+        releaseW23.signal()
+        XCTAssertEqual(streamClosed.wait(timeout: .now() + 2.0), .success)
+        releaseStage2.signal()
+        XCTAssertEqual(skipDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertFalse(skipOk.tryFire())
+        drain(h, p)
+        let all = p.recorded().reduce(into: Data()) { $0.append($1) }
+        let idx1 = try XCTUnwrap(all.range(of: w1.prefix(1024))?.lowerBound)
+        let idx2 = try XCTUnwrap(all.range(of: w2.prefix(1024))?.lowerBound)
+        let idx3 = try XCTUnwrap(all.range(of: w3.prefix(1024))?.lowerBound)
+        XCTAssertLessThan(idx1, idx2)
+        XCTAssertLessThan(idx2, idx3)
+        XCTAssertTrue(r.hasStreamActivated("bb"))
+        XCTAssertTrue(r.hasProducerFinished("bb"))
+        let evs = r.all().map(\.event)
+        let actIdx = try XCTUnwrap(evs.firstIndex { if case .stagedStreamActivated("bb", _) = $0 { return true } else { return false } })
+        let finIdx = try XCTUnwrap(evs.firstIndex { if case .streamProducerFinished("bb") = $0 { return true } else { return false } })
+        XCTAssertLessThan(actIdx, finIdx)
+    }
+
+    func testHarmonicSoftBlendArchivesRetiringOnlyAfterPlayedBack() throws {
+        let dir = try makeDir(), out1 = dir.appendingPathComponent("h1.wav").path, out2 = dir.appendingPathComponent("h2.wav").path
+        let (e1, p1, r1, h1) = makeHost(), closed1 = DispatchSemaphore(value: 0), closed2 = DispatchSemaphore(value: 0)
+        e1.streamFactory = { req, _ in
+            if req.contains("h1") {
+                return FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 330), isFinal: true)], onClose: { closed1.signal() })
+            }
+            return FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 440), isFinal: true)], onClose: { closed2.signal() })
+        }
+        h1.playStream(requestJson: "h1", segmentId: "h1", saveWavPath: out1)
+        XCTAssertEqual(closed1.wait(timeout: .now() + 2.0), .success)
+        h1.flushQueuesForTesting()
+        h1.stageNextStream(requestJson: "h2", segmentId: "h2", saveWavPath: out2, transitionStyle: .harmonicSoftBlend)
+        XCTAssertEqual(closed2.wait(timeout: .now() + 2.0), .success)
+        drain(h1, p1)
+        XCTAssertTrue(r1.hasStreamActivated("h2"))
+        XCTAssertTrue(r1.hasArchived("h1"))
+        XCTAssertTrue(r1.hasArchived("h2"))
+
+        let out3 = dir.appendingPathComponent("h3.wav").path, out4 = dir.appendingPathComponent("h4.wav").path
+        let (e2, p2, r2, h2) = makeHost(), closed3 = DispatchSemaphore(value: 0), closed4 = DispatchSemaphore(value: 0)
+        e2.streamFactory = { req, _ in
+            if req.contains("h3") {
+                return FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 330), isFinal: true)], onClose: { closed3.signal() })
+            }
+            return FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 440), isFinal: true)], onClose: { closed4.signal() })
+        }
+        h2.playStream(requestJson: "h3", segmentId: "h3", saveWavPath: out3)
+        XCTAssertEqual(closed3.wait(timeout: .now() + 2.0), .success)
+        h2.flushQueuesForTesting()
+        h2.stageNextStream(requestJson: "h4", segmentId: "h4", saveWavPath: out4, transitionStyle: .harmonicSoftBlend)
+        XCTAssertEqual(closed4.wait(timeout: .now() + 2.0), .success)
+        h2.flushQueuesForTesting()
+        while p2.complete(.playedBack) {}
+        XCTAssertTrue(p2.complete(.consumed))
+        h2.flushQueuesForTesting()
+        XCTAssertTrue(r2.hasStreamActivated("h4"))
+        h2.stop()
+        h2.flushQueuesForTesting()
+        XCTAssertFalse(r2.hasArchived("h3"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: out3))
+
+        // Unequal length 2.0s -> 1.6s (76,800 frames): retiring blend slice stays intact in body for stream EOF and stageNextWav
+        let wav16 = dir.appendingPathComponent("short16.wav")
+        try makeWav(makeSine(76_800, freq: 523.25)).write(to: wav16)
+        for useWav in [false, true] {
+            for earlyStop in [false, true] {
+                let tag = "\(useWav ? "w" : "s")_\(earlyStop ? "e" : "f")", outA = dir.appendingPathComponent("u_\(tag)_a.wav").path, outB = dir.appendingPathComponent("u_\(tag)_b.wav").path
+                let (e, p, r, h) = makeHost(), cA = DispatchSemaphore(value: 0), cB = DispatchSemaphore(value: 0)
+                e.streamFactory = { req, _ in req.contains("a") ? FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 330), isFinal: true)], onClose: { cA.signal() }) : FakeStream([MusicPcmChunk(data: makeSine(76_800, freq: 440), isFinal: true)], onClose: { cB.signal() }) }
+                h.playStream(requestJson: "a", segmentId: "ua_\(tag)", saveWavPath: outA)
+                XCTAssertEqual(cA.wait(timeout: .now() + 2.0), .success)
+                h.flushQueuesForTesting()
+                if useWav { try h.stageNextWav(url: wav16, segmentId: "ub_\(tag)", transitionStyle: .harmonicSoftBlend) }
+                else {
+                    h.stageNextStream(requestJson: "b", segmentId: "ub_\(tag)", saveWavPath: outB, transitionStyle: .harmonicSoftBlend)
+                    XCTAssertEqual(cB.wait(timeout: .now() + 2.0), .success)
+                }
+                if earlyStop {
+                    h.flushQueuesForTesting()
+                    while p.complete(.playedBack) {}
+                    XCTAssertTrue(p.complete(.consumed))
+                    h.flushQueuesForTesting()
+                    h.stop()
+                    h.flushQueuesForTesting()
+                    XCTAssertFalse(r.hasArchived("ua_\(tag)"))
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: outA))
+                } else {
+                    drain(h, p)
+                    XCTAssertTrue(r.hasArchived("ua_\(tag)"))
+                    if !useWav { XCTAssertTrue(r.hasArchived("ub_\(tag)")) }
+                }
+            }
+        }
+    }
+
+    func testShortStreamNaturalRelayArchivesBothTracks() throws {
+        let dir = try makeDir(), out1 = dir.appendingPathComponent("t1.wav").path, out2 = dir.appendingPathComponent("t2.wav").path
+        let (e, p, r, h) = makeHost(), closed1 = DispatchSemaphore(value: 0), closed2 = DispatchSemaphore(value: 0)
+        e.streamFactory = { req, _ in
+            if req.contains("t1") {
+                return FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 330), isFinal: true)], onClose: { closed1.signal() })
+            }
+            return FakeStream([MusicPcmChunk(data: makeSine(48_000 * 2, freq: 440), isFinal: true)], onClose: { closed2.signal() })
+        }
+        h.playStream(requestJson: "t1", segmentId: "t1", saveWavPath: out1)
+        XCTAssertEqual(closed1.wait(timeout: .now() + 2.0), .success)
+        h.flushQueuesForTesting()
+        h.stageNextStream(requestJson: "t2", segmentId: "t2", saveWavPath: out2)
+        XCTAssertEqual(closed2.wait(timeout: .now() + 2.0), .success)
+        drain(h, p)
+        XCTAssertTrue(r.hasStreamActivated("t2"))
+        XCTAssertTrue(r.hasArchived("t1"))
+        XCTAssertTrue(r.hasArchived("t2"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out1))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out2))
     }
 
     #if canImport(BellbirdEngine)
