@@ -31,6 +31,7 @@ use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgr
 use crate::bundle::{
     resolve_subgraph_model_paths, supports_physical_subshard_chain, DEFAULT_MAX_CHAIN_SHARDS,
 };
+use crate::common::{LazyCoreMlFn, ANE_UNITS};
 use crate::cpu_stages::{
     is_cpu_hosted_subgraph, is_regular_cpu_stages_file, CpuStagesStore, CPU_STAGES_FILENAME,
 };
@@ -43,8 +44,6 @@ use crate::layout::{
     LM_CONV_ELEMS, LM_CONV_TAPS, LM_CONV_WIDTH, LM_GDN_LAYERS, LM_GDN_SHARD_ELEMS,
     LM_GDN_STATE_ELEMS,
 };
-
-const ANE_UNITS: CoreMlComputeUnits = CoreMlComputeUnits::CpuAndNeuralEngine;
 
 /// Typed configuration for [`CoreMlAccelBackend`].
 ///
@@ -71,68 +70,6 @@ impl CoreMlBackendConfig {
 
     pub const fn compute_units(&self) -> CoreMlComputeUnits {
         ANE_UNITS
-    }
-}
-
-/// Lazily opened CoreML function handle so uncalled multi-function variants never compile into
-/// Apple's per-app E5RT bundle cache.
-pub(crate) struct LazyCoreMlFn {
-    mlc_path: PathBuf,
-    function_name: Option<String>,
-    tag: Option<(String, &'static str)>,
-    model: OnceLock<CoreMlModel>,
-    open_mu: Mutex<()>,
-}
-
-impl LazyCoreMlFn {
-    pub(crate) fn new_tagged(
-        mlc_path: PathBuf,
-        function_name: Option<&str>,
-        sg: &str,
-        role: &'static str,
-    ) -> Self {
-        Self {
-            mlc_path,
-            function_name: function_name.map(str::to_string),
-            tag: Some((sg.to_owned(), role)),
-            model: OnceLock::new(),
-            open_mu: Mutex::new(()),
-        }
-    }
-
-    pub(crate) fn get(&self) -> Result<&CoreMlModel, String> {
-        if let Some(m) = self.model.get() {
-            return Ok(m);
-        }
-        let open_ev = {
-            let _guard = self
-                .open_mu
-                .lock()
-                .map_err(|_| "lazy CoreML open lock poisoned".to_string())?;
-            if let Some(m) = self.model.get() {
-                return Ok(m);
-            }
-            let (opened, ev) = match self.tag {
-                Some((ref sg, role)) => CoreMlModel::open_tagged_deferred(
-                    &self.mlc_path,
-                    self.function_name.as_deref(),
-                    ANE_UNITS,
-                    sg,
-                    role,
-                ),
-                None => {
-                    CoreMlModel::open(&self.mlc_path, self.function_name.as_deref(), ANE_UNITS)
-                        .map(|m| (m, None))
-                }
-            }
-            .map_err(|e| e.to_string())?;
-            let _ = self.model.set(opened);
-            ev
-        };
-        if let Some(ev) = open_ev {
-            ev.emit();
-        }
-        Ok(self.model.get().expect("just initialized"))
     }
 }
 

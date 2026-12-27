@@ -17,12 +17,16 @@ use voice_runtime::accel::{
 };
 use voice_runtime::observation::Catalog;
 
+use crate::common::{
+    is_real_non_symlink_dir, is_safe_filename, is_safe_id, validate_non_empty_regular_file,
+};
+pub use crate::common::{
+    validate_mlmodelc_dir, MlModelcStats, MAX_MLMODELC_DEPTH, MAX_MLMODELC_ENTRIES,
+};
 use crate::cpu_stages::{
     is_cpu_hosted_subgraph, is_regular_cpu_stages_file, CpuStagesStore, CPU_STAGES_FILENAME,
 };
 
-pub const MAX_MLMODELC_DEPTH: usize = 8;
-pub const MAX_MLMODELC_ENTRIES: usize = 2048;
 pub const MAX_AUDIT_JSON_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_MAX_CHAIN_SHARDS: usize = 2;
 
@@ -84,65 +88,8 @@ pub struct ValidatedCoreMlBundle {
     pub cpu_stages: Option<Arc<CpuStagesStore>>,
 }
 
-/// Statistics collected while walking a `.mlmodelc` directory tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct MlModelcStats {
-    pub entries: usize,
-    pub files: usize,
-    pub total_bytes: u64,
-}
-
 fn invalid(msg: impl Into<String>) -> TtsError {
     TtsError::InvalidModel(msg.into())
-}
-
-fn is_safe_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with('.')
-        && !id.contains("..")
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn is_safe_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 160
-        && !name.starts_with('.')
-        && !name.contains("..")
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn is_real_non_symlink_dir(path: &Path) -> Result<bool, TtsError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(invalid(format!("symlink rejected: {}", path.display())))
-        }
-        Ok(meta) => Ok(meta.file_type().is_dir()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(invalid(format!("stat {}: {e}", path.display()))),
-    }
-}
-
-fn validate_non_empty_regular_file(path: &Path, label: &str) -> Result<(), TtsError> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| invalid(format!("missing {label} {}: {e}", path.display())))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(invalid(format!(
-            "{label} must be a regular non-symlink file: {}",
-            path.display()
-        )));
-    }
-    if meta.len() == 0 {
-        return Err(invalid(format!(
-            "{label} must be non-empty: {}",
-            path.display()
-        )));
-    }
-    Ok(())
 }
 
 /// Compute the complete set of logical subgraphs required by `cfg` on the CoreML backend.
@@ -158,87 +105,6 @@ pub fn required_logical_subgraphs(cfg: &AceConfig) -> Result<Vec<&'static str>, 
         ids.push("head_raw");
     }
     Ok(ids)
-}
-
-/// Validate a compiled `.mlmodelc` directory tree strictly read-only.
-///
-/// Rejects symlinks (at root or nested), non-directories, depth > [`MAX_MLMODELC_DEPTH`],
-/// entry count > [`MAX_MLMODELC_ENTRIES`], empty directory trees, and zero-byte regular files.
-pub fn validate_mlmodelc_dir(path: &Path) -> Result<MlModelcStats, TtsError> {
-    let root_meta = std::fs::symlink_metadata(path)
-        .map_err(|e| invalid(format!("missing CoreML model {}: {e}", path.display())))?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
-        return Err(invalid(format!(
-            "CoreML model must be a real directory (no symlink): {}",
-            path.display()
-        )));
-    }
-
-    let mut stats = MlModelcStats::default();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_MLMODELC_DEPTH {
-            return Err(invalid(format!(
-                "CoreML model exceeds max depth {MAX_MLMODELC_DEPTH}: {}",
-                dir.display()
-            )));
-        }
-        let read = std::fs::read_dir(&dir)
-            .map_err(|e| invalid(format!("read_dir {}: {e}", dir.display())))?;
-        for entry_res in read {
-            let entry =
-                entry_res.map_err(|e| invalid(format!("dir entry {}: {e}", dir.display())))?;
-            let child = entry.path();
-            stats.entries += 1;
-            if stats.entries > MAX_MLMODELC_ENTRIES {
-                return Err(invalid(format!(
-                    "CoreML model exceeds max entry count {MAX_MLMODELC_ENTRIES}: {}",
-                    path.display()
-                )));
-            }
-            let meta = std::fs::symlink_metadata(&child)
-                .map_err(|e| invalid(format!("stat {}: {e}", child.display())))?;
-            let ftype = meta.file_type();
-            if ftype.is_symlink() {
-                return Err(invalid(format!(
-                    "symlink rejected inside CoreML model: {}",
-                    child.display()
-                )));
-            }
-            if ftype.is_dir() {
-                if depth + 1 > MAX_MLMODELC_DEPTH {
-                    return Err(invalid(format!(
-                        "CoreML model exceeds max depth {MAX_MLMODELC_DEPTH}: {}",
-                        child.display()
-                    )));
-                }
-                stack.push((child, depth + 1));
-            } else if ftype.is_file() {
-                let len = meta.len();
-                if len == 0 {
-                    return Err(invalid(format!(
-                        "zero-byte file rejected inside CoreML model: {}",
-                        child.display()
-                    )));
-                }
-                stats.files += 1;
-                stats.total_bytes = stats.total_bytes.saturating_add(len);
-            } else {
-                return Err(invalid(format!(
-                    "unsupported special file inside CoreML model: {}",
-                    child.display()
-                )));
-            }
-        }
-    }
-
-    if stats.files == 0 || stats.total_bytes == 0 {
-        return Err(invalid(format!(
-            "empty CoreML model directory: {}",
-            path.display()
-        )));
-    }
-    Ok(stats)
 }
 
 /// Resolve and validate either a single `<id>.mlmodelc` directory or, ONLY for subgraphs

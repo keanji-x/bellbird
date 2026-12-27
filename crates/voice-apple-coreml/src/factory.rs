@@ -4,96 +4,20 @@
 //! contract: HAL stays vendor-agnostic, while this adapter respects `AccelPolicy::CpuOnly`,
 //! self-probes physical ANE presence, and validates the complete bundle before pipeline creation.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use voice_ace::assets::{AceAssets, ACE_ARCH};
 use voice_ace::pipeline::{AceLoadedModel, AceMusicPipeline};
 use voice_contract::TtsError;
-use voice_hal::{AccelAuthPolicy, NpuCapability};
-use voice_runtime::accel::BundleRequirements;
-use voice_runtime::package::QttsContainer;
-use voice_runtime::{
-    AccelBackend, AccelPolicy, LoadedModel, ModelFactory, ModelLoadRequest, NpuPolicy,
-};
+use voice_runtime::{AccelBackend, LoadedModel, ModelFactory, ModelLoadRequest, NpuPolicy};
 
 use crate::backend::CoreMlAccelBackend;
 use crate::bundle::validate_coreml_bundle;
+use crate::common::{
+    check_accel_policy, check_ane_policy, check_bundle_requirements, resolve_bundle_dir,
+};
 use crate::ffi::is_apple_ane_available;
 use crate::vocoder::CoreMlLatentDecoder;
-
-/// Verify HAL policy and CoreML self-probe, upgrading `AllowSelfProbe("apple")` to the
-/// authoritative [`NpuCapability::apple_ane()`] token.
-pub(crate) fn check_ane_policy(
-    npu: &NpuCapability,
-    ane_available: bool,
-) -> Result<NpuCapability, TtsError> {
-    match npu.auth_policy {
-        AccelAuthPolicy::Denied { reason } => Err(TtsError::InvalidModel(format!(
-            "Apple ANE denied by HAL policy: {reason}"
-        ))),
-        AccelAuthPolicy::AllowSelfProbe { vendor } => {
-            if vendor != "apple" {
-                return Err(TtsError::InvalidModel(format!(
-                    "CoreML backend requires apple self-probe policy, got vendor={vendor:?}"
-                )));
-            }
-            if !ane_available {
-                return Err(TtsError::InvalidModel(
-                    "CoreML ANE runtime is unavailable on this device".into(),
-                ));
-            }
-            Ok(NpuCapability::apple_ane())
-        }
-        AccelAuthPolicy::Authoritative {
-            backend_id,
-            target_tag,
-            ..
-        } => {
-            if backend_id != "coreml" || target_tag != "coreml:ane" {
-                return Err(TtsError::InvalidModel(format!(
-                    "CoreML backend unauthorized for backend={backend_id:?} target={target_tag:?}"
-                )));
-            }
-            if !ane_available {
-                return Err(TtsError::InvalidModel(
-                    "CoreML ANE runtime is unavailable on this device".into(),
-                ));
-            }
-            Ok(NpuCapability::apple_ane())
-        }
-    }
-}
-
-pub(crate) fn check_bundle_requirements(
-    requirements: &BundleRequirements,
-    authorized_npu: &NpuCapability,
-) -> Result<(), TtsError> {
-    requirements
-        .check_device(authorized_npu)
-        .map_err(|reason| {
-            TtsError::InvalidModel(format!("CoreML bundle requirements not met: {reason}"))
-        })
-}
-
-pub(crate) fn check_accel_policy(policy: AccelPolicy) -> Result<(), TtsError> {
-    if policy == AccelPolicy::CpuOnly {
-        return Err(TtsError::InvalidArgument(
-            "model requires an accelerator".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn resolve_bundle_dir(req: &ModelLoadRequest<'_>) -> PathBuf {
-    req.config
-        .accel
-        .graph_dir
-        .as_deref()
-        .or(req.config.accel.plugin_dir.as_deref())
-        .unwrap_or(req.cache_dir)
-        .to_path_buf()
-}
 
 /// [`ModelFactory`] implementation for ACE Music Flash on Apple Silicon (CoreML ANE).
 #[derive(Debug, Default, Clone, Copy)]
@@ -123,7 +47,7 @@ impl ModelFactory for AppleAceModelFactory {
         }
         let pkg = match &req.package {
             Some(existing) => Arc::clone(existing),
-            None => Arc::new(QttsContainer::open(req.source)?),
+            None => Arc::new(voice_runtime::package::QttsContainer::open(req.source)?),
         };
         let model_id = pkg.metadata.model_id.clone();
         let assets = Arc::new(AceAssets::from_container(pkg)?);
@@ -159,6 +83,9 @@ impl ModelFactory for AppleAceModelFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use voice_hal::NpuCapability;
+    use voice_runtime::accel::BundleRequirements;
+    use voice_runtime::AccelPolicy;
 
     #[test]
     fn factory_declares_ace_music_exclusive_npu_and_rejects_cpu_only() {
