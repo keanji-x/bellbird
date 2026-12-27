@@ -380,12 +380,16 @@ pub fn validate_kv_line(line: &str) -> bool {
     let mut tokens = line.split(' ');
     let Some(first) = tokens.next() else { return false };
     let Some(("ev", ev)) = first.split_once('=') else { return false };
-    if !is_ident(ev, 2, MAX_KEY_BYTES) {
+    if !is_ident(ev, 2, MAX_KEY_BYTES) || is_hex_mac_like(ev) {
         return false;
     }
     for token in tokens {
         let Some((key, val)) = token.split_once('=') else { return false };
-        if key == "ev" || !is_ident(key, 1, MAX_KEY_BYTES) || is_forbidden_pii_key(key) {
+        if key == "ev"
+            || !is_ident(key, 1, MAX_KEY_BYTES)
+            || is_forbidden_pii_key(key)
+            || is_hex_mac_like(key)
+        {
             return false;
         }
         if !is_valid_value(key, val) {
@@ -912,5 +916,7 @@ mod tests {
         let _guard = CaptureGuard::start();
         emit_kv_non_capture(|| "ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=1.00".to_owned());
         assert!(drain_capture_lines().is_empty());
+        assert!(!validate_kv_line("ev=deadbeef01234567 t_ms=1"));
+        assert!(!validate_kv_line("ev=stage foo_aa_bb_cc_dd_ee_ff=1"));
     }
 }

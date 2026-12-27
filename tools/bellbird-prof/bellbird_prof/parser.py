@@ -42,7 +42,7 @@ _MAC_RE = re.compile(
     r"(?:[0-9a-fA-F]{2}(?:[:_-][0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})"
 )
 _HEX_DEVICE_ID_RE = re.compile(
-    r"(?:^|[:_.-])(?=[0-9a-fA-F]{12,}(?:$|[:_.-]))(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{12,}(?:$|[:_.-])"
+    r"(?<![A-Za-z0-9])(?=[0-9a-fA-F]{12,}(?![A-Za-z0-9]))(?=[0-9]*[a-fA-F])(?=[a-fA-F]*[0-9])[0-9a-fA-F]{12,}"
 )
 _HOME_PATH_RE = re.compile(
     r"(?:/home/[^/\s]+|/Users/[^/\s]+|/data/user/\d+/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)"
@@ -511,6 +511,7 @@ def _sanitize_scalar(v: Any) -> Any:
         return v if (math.isfinite(v) and abs(v) <= _MAX_FINITE_MAGNITUDE) else None
     if isinstance(v, str):
         val = _MAC_RE.sub("<mac>", v)
+        val = _HEX_DEVICE_ID_RE.sub("<id>", val)
         val = _HOME_PATH_RE.sub("<path>", val)
         val = re.sub(r"[\r\n\t\x00-\x1f\x7f]+", " ", val).strip()
         return val[:128]
@@ -1255,6 +1256,9 @@ def parse_diagnostics_v2_text(text: str, label: str = "diagnostics_v2.txt") -> P
         }
     )
 
+    clean_header_kv = {k: _sanitize_scalar(v) for k, v in header_kv.items()}
+    clean_self_check_kv = {k: _sanitize_scalar(v) for k, v in self_check_kv.items()}
+
     return ParsedRun(
         input_mode="diagnostics_v2",
         input_label=label,
@@ -1263,9 +1267,9 @@ def parse_diagnostics_v2_text(text: str, label: str = "diagnostics_v2.txt") -> P
         samples=samples,
         alerts=alerts,
         diagnostics_v2={
-            "header": header_kv,
-            "self_check": self_check_kv,
-            "verdict": self_check_kv.get("verdict"),
+            "header": clean_header_kv,
+            "self_check": clean_self_check_kv,
+            "verdict": clean_self_check_kv.get("verdict"),
             "first_pcm_ms": safe_float(self_check_kv.get("first_pcm_ms")),
             "total_ms": safe_float(self_check_kv.get("total_ms")),
             "audio_ms": safe_float(self_check_kv.get("audio_ms")),

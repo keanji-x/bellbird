@@ -393,3 +393,39 @@ ev=pcm_anomaly t_ms=110 model=ming reason=non_finite kind=non_finite fault=5
     assert pa.fields["reason"] == "non_finite"
     assert pa.fields["kind"] == "non_finite"
     assert pa.fields["fault"] == 5
+
+
+def test_diagnostics_v2_metadata_and_verdict_scrub_hex_ids_and_underscore_mac(
+    tmp_path: Path,
+) -> None:
+    inp = tmp_path / "pii_meta.txt"
+    inp.write_text(
+        """## Bellbird diagnostics v2
+```text
+soc=deadbeef01234567 soc_vendor=apple soc_match=self_probe
+[SELF_CHECK]
+protocol=1 outcome=ok verdict=foo_aa_bb_cc_dd_ee_ff
+[PERF_TRACE]
+ev=coreml_open t_ms=100 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=12.0
+```""",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    analyze_run(str(inp), out_dir=str(out_dir), write_outputs=True)
+    for fname in ("summary.json", "profile_report.md", "trace.json"):
+        body = (out_dir / fname).read_text(encoding="utf-8")
+        assert "deadbeef01234567" not in body, f"hex device ID leaked into {fname}"
+        assert "aa_bb_cc_dd_ee_ff" not in body, f"underscore MAC leaked into {fname}"
+
+
+def test_legacy_android_periodic_qnn_stat_180s_alignment_no_regression() -> None:
+    from bellbird_prof.clock_align import align_clocks
+    from bellbird_prof.parser import PerfEvent
+
+    events = [PerfEvent("seg_start", 0.0, {}, {})] + [
+        PerfEvent("qnn_stat", float(t * 1000), {}, {}) for t in range(1, 181)
+    ]
+    samples = [HwSample(t_up_ms=float(t * 1000), current_raw=-500_000.0) for t in range(0, 181)]
+    al = align_clocks(events, samples)
+    assert al.mode == "boottime_native"
+    assert al.precise_attribution is True

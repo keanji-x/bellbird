@@ -265,13 +265,14 @@ def align_clocks(
 
     # 2b. Single-stream / in-app CLOCK_BOOTTIME (no external epoch mismatch):
     # Only allow zero-offset shortcut when medians are close AND neither stream shows an unanchored shift.
-    # Exclude Drop-flushed stat events from the median so a late batch cannot skew alignment.
+    # Exclude Drop-flushed CoreML stat events from the median so a late batch cannot skew alignment,
+    # while keeping periodic Android qnn_stat / litert_stat events intact for legacy long captures.
     has_logcat_epoch = any(getattr(ev, "epoch_ms", None) is not None for ev in events)
     ev_median_times = [
         float(ev.t_ms)
         for ev in events
         if getattr(ev, "t_ms", None) is not None
-        and getattr(ev, "ev", None) not in ("coreml_stat", "qnn_stat", "litert_stat")
+        and getattr(ev, "ev", None) != "coreml_stat"
     ] or ev_times
     median_diff = abs(statistics.median(sp_times) - statistics.median(ev_median_times))
     if not has_logcat_epoch and median_diff <= LEGACY_BOOTTIME_MEDIAN_TOL_MS:
