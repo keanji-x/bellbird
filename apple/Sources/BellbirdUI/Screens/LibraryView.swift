@@ -45,7 +45,13 @@ public struct LibraryView: View {
                         LazyVStack(spacing: 0) {
                             ForEach(stationTracks) { trk in
                                 let isPlaying = trk.id == viewModel.currentTrackSessionKey
-                                let display = RadioViewModel.displayTitle(for: trk.title, station: viewModel.station(forId: trk.stationId), seed: trk.seed, language: lang)
+                                let display = RadioViewModel.displayTitle(
+                                    for: trk.title,
+                                    station: viewModel.station(forId: trk.stationId),
+                                    seed: trk.seed,
+                                    language: lang,
+                                    isInstrumentalAutoTitle: trk.lyrics.isEmpty && trk.lyricId == nil
+                                )
                                 Button {
                                     viewModel.playCachedTrack(trk)
                                     viewModel.popToRoot()
@@ -89,7 +95,13 @@ public struct LibraryView: View {
                         emptyHint(s.favoritesEmpty)
                     }
                     ForEach(viewModel.favorites) { fav in
-                        let display = RadioViewModel.displayTitle(for: fav.title, station: viewModel.station(forId: fav.stationId), seed: fav.seed, language: lang)
+                        let display = RadioViewModel.displayTitle(
+                            for: fav.title,
+                            station: viewModel.station(forId: fav.stationId),
+                            seed: fav.seed,
+                            language: lang,
+                            isInstrumentalAutoTitle: fav.lyrics.isEmpty && fav.lyricId == nil
+                        )
                         let hasLyrics = !fav.lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         HStack(spacing: 10) {
                             Button {
@@ -167,7 +179,7 @@ public struct LibraryView: View {
                         HStack(alignment: .top, spacing: 10) {
                             Button { viewModel.navigate(to: .lyrics(draft)) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(draft.title)
+                                    Text(s.draftTitle(for: draft.title))
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(pal.ink)
                                     Text(preview.isEmpty ? s.blankDraft : preview)
@@ -209,7 +221,7 @@ public struct LibraryView: View {
             }
         }
         .confirmationDialog(
-            s.confirmDeleteDraftTitle(pendingDeleteDraft?.title ?? ""),
+            s.confirmDeleteDraftTitle(pendingDeleteDraft.map { s.draftTitle(for: $0.title) } ?? ""),
             isPresented: Binding(get: { pendingDeleteDraft != nil }, set: { if !$0 { pendingDeleteDraft = nil } }),
             titleVisibility: .visible
         ) {

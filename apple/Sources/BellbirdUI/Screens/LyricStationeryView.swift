@@ -49,7 +49,7 @@ public struct LyricStationeryView: View {
         let hasCjk = body.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         let draft = LyricDraft(
             id: targetId,
-            title: cleanTitle.isEmpty ? s.untitledLyric : cleanTitle,
+            title: cleanTitle,
             text: body,
             languageTag: hasCjk ? "zh-CN" : "en-US",
             isBuiltIn: false,

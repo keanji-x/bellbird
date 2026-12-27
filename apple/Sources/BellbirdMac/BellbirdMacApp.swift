@@ -85,6 +85,13 @@ struct BellbirdMacApp: App {
     private let viewModel: RadioViewModel?
     private let startupError: String?
 
+    private static func startupLanguage() -> ResolvedAppLanguage {
+        AppLanguagePreference.resolve(
+            preference: AppLanguagePreference.loadFromDefaults(),
+            systemLocaleIdentifier: Locale.current.identifier
+        )
+    }
+
     init() {
         let client = BellbirdEngineClient()
         self.engine = client
@@ -92,7 +99,7 @@ struct BellbirdMacApp: App {
         do {
             let trackStore = try AppleTrackStore(rootDirectory: dataDir.appendingPathComponent("tracks", isDirectory: true))
             let modelStore = try AppleModelStore(modelsRoot: dataDir.appendingPathComponent("models", isDirectory: true))
-            let sysLang = AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: Locale.current.identifier)
+            let sysLang = Self.startupLanguage()
             let zh = sysLang == .chinese
             var modelError: String?
             if modelStore.activePack() == nil, let modelDir = MacPlatformServices.envValue("BELLBIRD_MODEL_DIR") {
@@ -111,14 +118,14 @@ struct BellbirdMacApp: App {
             self.viewModel = vm
             self.startupError = nil
         } catch {
-            let zh = AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: Locale.current.identifier) == .chinese
+            let zh = Self.startupLanguage() == .chinese
             self.viewModel = nil
             self.startupError = zh ? "启动失败，请检查本地存储权限后重试" : "Startup failed. Check local storage permissions and try again."
         }
     }
 
     var body: some Scene {
-        let sysZh = AppLanguagePreference.resolve(preference: .auto, systemLocaleIdentifier: Locale.current.identifier) == .chinese
+        let sysZh = Self.startupLanguage() == .chinese
         WindowGroup("Bellbird · Infinity FM") {
             if let viewModel {
                 BellbirdMacWindowContent(viewModel: viewModel, engine: engine, appDelegate: appDelegate)
@@ -183,7 +190,11 @@ private struct BellbirdCommands: Commands {
     let viewModel: RadioViewModel?
 
     var body: some Commands {
-        let s = viewModel?.strings ?? .english
+        let fallbackLang = AppLanguagePreference.resolve(
+            preference: AppLanguagePreference.loadFromDefaults(),
+            systemLocaleIdentifier: Locale.current.identifier
+        )
+        let s = viewModel?.strings ?? .forLanguage(fallbackLang)
         CommandGroup(replacing: .newItem) {
             Button(s.menuMountModelDir) {
                 if let vm = viewModel, let url = MacPlatformServices.pickLocalModelDirectory(isChinese: vm.resolvedLanguage == .chinese) { vm.importLocalModelDirectory(at: url) }

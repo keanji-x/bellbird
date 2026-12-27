@@ -2,9 +2,18 @@ import BellbirdCore
 import Foundation
 
 public enum AppLanguagePreference: String, CaseIterable, Codable, Hashable, Sendable {
+    public static let defaultStorageKey = "bellbird.app.language"
+
     case auto
     case english
     case chinese
+
+    public nonisolated static func loadFromDefaults(
+        _ defaults: UserDefaults = .standard,
+        key: String = defaultStorageKey
+    ) -> AppLanguagePreference {
+        defaults.string(forKey: key).flatMap(AppLanguagePreference.init(rawValue:)) ?? .auto
+    }
 
     public nonisolated static func resolve(
         preference: AppLanguagePreference,
@@ -140,6 +149,14 @@ public struct BellbirdStrings: Equatable, Sendable {
         case 1: isChinese ? "加载引擎" : "Loading engine"
         default: isChinese ? "准备就绪" : "Ready"
         }
+    }
+
+    public nonisolated func draftTitle(for raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "Untitled" || trimmed == "未命名词稿" {
+            return untitledLyric
+        }
+        return raw
     }
 
     public nonisolated static func forLanguage(_ language: ResolvedAppLanguage) -> BellbirdStrings {

@@ -795,4 +795,84 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertEqual(RadioViewModel.displayTitle(for: "深夜钢琴 · #2048", station: piano, seed: 2048, language: .english), "Lo-Fi Piano")
         XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano · #2048", station: piano, seed: 2048, language: .chinese), "深夜钢琴")
     }
+
+    @MainActor
+    func testR3HotSwitchTitlesPrebufferPoolBiasAndDynamicNotices() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let suiteName = "bellbird.l10n.r3.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(200)
+        let piano = FmStation.defaultStations[0]
+
+        // 1. Bare instrumental auto-titles hot-switch with language while user vocal titles stay intact
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "深夜钢琴", station: piano, language: .english, isInstrumentalAutoTitle: true), "Lo-Fi Piano")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano", station: piano, language: .chinese, isInstrumentalAutoTitle: true), "深夜钢琴")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Lo-Fi Piano", station: piano, language: .chinese, isInstrumentalAutoTitle: false), "Lo-Fi Piano")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Untitled", station: piano, language: .english), "Untitled Lyric")
+        XCTAssertEqual(RadioViewModel.displayTitle(for: "Untitled", station: piano, language: .chinese), "未命名词稿")
+
+        // 2. Radio pool index selection uses (seed / 3) % count to cover all 3 built-in drafts evenly
+        let pickedIndices = Set([0, 3, 6].map { RadioViewModel.pickRadioPoolIndex(seed: UInt64($0), count: 3) })
+        XCTAssertEqual(pickedIndices, [0, 1, 2])
+
+        // 3. Language switch invalidates ineligible built-in Chinese vocal prebuffer without interrupting playback
+        let localModel = root.appendingPathComponent("local_r3")
+        try FileManager.default.createDirectory(at: localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc"), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        _ = try modelStore.registerLocalDirectory(at: localModel)
+
+        let pcm2s = Data(count: 48_000 * 2 * 4)
+        let wavPlay = root.appendingPathComponent("play.wav"), wavZh = root.appendingPathComponent("zh.wav")
+        try DemoBellbirdEngine().writeWavAtomic(path: wavPlay.path, pcm: pcm2s, sampleRate: 48_000)
+        try DemoBellbirdEngine().writeWavAtomic(path: wavZh.path, pcm: pcm2s, sampleRate: 48_000)
+        let zhDraft = try XCTUnwrap(LyricDraft.builtInSamples.first { $0.id == "lyric_builtin_last_train" })
+        let cPlay = CachedTrack(id: "c_play", title: "深夜钢琴", prompt: "piano", bpm: 84, keyscale: "C minor", durationMs: 2_000, seed: 11, stationId: "lofi_piano", createdAtMs: 100)
+        let cZh = CachedTrack(id: "c_zh", title: zhDraft.title, prompt: "piano", lyrics: zhDraft.text, bpm: 84, keyscale: "C minor", durationMs: 2_000, seed: 22, stationId: "lofi_piano", lyricId: zhDraft.id, createdAtMs: 200)
+        _ = try trackStore.registerCachedTrack(cPlay, wavSourceUrl: wavPlay, moveSource: false)
+        _ = try trackStore.registerCachedTrack(cZh, wavSourceUrl: wavZh, moveSource: false)
+
+        let vm = RadioViewModel(
+            realEngine: DemoBellbirdEngine(durationSecs: 2.0),
+            demoEngine: DemoBellbirdEngine(durationSecs: 2.0),
+            trackStore: trackStore, modelStore: modelStore,
+            scheduler: EndlessRadioScheduler(nextRandom01: { 0.99 }),
+            outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort(),
+            localeIdentifier: "zh-Hans-CN", defaults: defaults, languagePreferenceKey: "lang.r3"
+        )
+        let storedPlay = try XCTUnwrap(vm.recentTracks.first { $0.id == "c_play" })
+        vm.playCachedTrack(storedPlay)
+        let started = await waitUntil(2.0) { vm.playbackState == .playing }
+        XCTAssertTrue(started)
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(vm.currentDisplayTitle, "深夜钢琴")
+        vm.languagePreference = .english
+        XCTAssertEqual(vm.currentTrackSessionKey, "c_play")
+        XCTAssertEqual(vm.currentDisplayTitle, "Lo-Fi Piano")
+        XCTAssertEqual(vm.playbackState, .playing)
+
+        // 4. Existing errors and untitled lyric drafts hot-switch dynamically with language
+        XCTAssertFalse(vm.deleteCustomStation(id: vm.stations[0].id))
+        let enErr = try XCTUnwrap(vm.errorMessage)
+        XCTAssertTrue(enErr.contains("Built-in"))
+        XCTAssertFalse(enErr.contains("内置"))
+        vm.languagePreference = .chinese
+        let zhErr = try XCTUnwrap(vm.errorMessage)
+        XCTAssertTrue(zhErr.contains("内置"))
+
+        XCTAssertTrue(vm.saveLyricDraft(LyricDraft(id: "draft_untitled_r3", title: "", text: "[verse]\nHello world", updatedAtMs: 300)))
+        let storedDraft = try XCTUnwrap(vm.lyricDrafts.first { $0.id == "draft_untitled_r3" })
+        XCTAssertEqual(storedDraft.title, "Untitled")
+        XCTAssertEqual(vm.strings.draftTitle(for: storedDraft.title), "未命名词稿")
+        vm.languagePreference = .english
+        XCTAssertEqual(vm.strings.draftTitle(for: storedDraft.title), "Untitled Lyric")
+
+        // 5. Persisted preference is readable via AppLanguagePreference.loadFromDefaults
+        XCTAssertEqual(AppLanguagePreference.loadFromDefaults(defaults, key: "lang.r3"), .english)
+    }
 }
