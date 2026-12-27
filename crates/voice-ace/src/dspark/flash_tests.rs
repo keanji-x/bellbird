@@ -143,7 +143,7 @@ fn flash_dspark_backend_handles_depth1_depth2_taps_partial_prefix_and_head_raw()
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             flat_layout: true, model_fp: Some(fp),
             dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-            short_dit: None, npu_decoder: None,
+            short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
         };
@@ -200,7 +200,7 @@ fn verify_block_into_reuses_buffers_across_rounds() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None,
+        short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };
@@ -291,7 +291,7 @@ fn flash_dspark_prevalidated_flag_still_rejects_nan_in_run_guarded() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None,
+        short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };
@@ -575,7 +575,7 @@ fn prefix_prefill_cache_matches_cold_bit_for_bit_across_depths_and_lengths() {
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             flat_layout: true, model_fp: Some(fp),
             dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-            short_dit: None, npu_decoder: None,
+            short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
         };
@@ -751,7 +751,7 @@ fn prefix_prefill_cache_rejects_different_flash_instance() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None,
+        short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };

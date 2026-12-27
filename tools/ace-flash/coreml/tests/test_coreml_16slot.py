@@ -482,6 +482,125 @@ def test_manifest_gen_matches_rust_contracts(tmp_path: Path):
         mg.build_coreml_manifest(model_fp=fp_hex, dit_seq=999)
 
 
+def test_manifest_gen_optional_align_attn():
+    fp_hex = "a" * 32
+    man_off = mg.build_coreml_manifest(model_fp=fp_hex)
+    aud_off = mg.build_coreml_audits()
+    assert "align_attn" not in man_off["ace_bundle"]
+    for i in range(6):
+        assert "align_attn" not in aud_off[f"music{i}"]["outputs"]
+        assert "align_attn" not in aud_off[f"music{i}"]["pf_outputs"]
+        assert "align_attn" not in aud_off[f"music{i}"]["v8_outputs"]
+
+    man_on = mg.build_coreml_manifest(model_fp=fp_hex, align_prefix_cap=512)
+    aud_on = mg.build_coreml_audits(align_prefix_cap=512)
+    assert man_on["ace_bundle"]["align_attn"] == {
+        "shard": "music4",
+        "prefix_cap": 512,
+        "lookahead_ms": 700,
+        "blank_prob": 0.20,
+    }
+    for i in range(6):
+        a = aud_on[f"music{i}"]
+        if i == 4:
+            assert a["outputs"]["align_attn"] == [1, 512]
+            assert a["pf_outputs"]["align_attn"] == [16, 512]
+            assert a["v8_outputs"]["align_attn"] == [8, 512]
+        else:
+            assert "align_attn" not in a["outputs"]
+            assert "align_attn" not in a["pf_outputs"]
+            assert "align_attn" not in a["v8_outputs"]
+
+    # Positive f32 subnormal stays strictly > 0.0 and < 1.0 in f32.
+    assert mg.build_coreml_manifest(model_fp=fp_hex, align_prefix_cap=256, align_blank_prob=1e-45)[
+        "ace_bundle"
+    ]["align_attn"]["blank_prob"] == 1e-45
+
+    for kwargs, match in (
+        ({"align_prefix_cap": 0}, "align_prefix_cap"),
+        ({"align_prefix_cap": mg.DEFAULT_CAPACITY + 1}, "align_prefix_cap"),
+        ({"align_prefix_cap": 256, "align_shard": "dit0"}, "align_shard"),
+        ({"align_prefix_cap": 256, "align_lookahead_ms": 5001}, "align_lookahead_ms"),
+        ({"align_prefix_cap": 256, "align_blank_prob": 0.0}, "align_blank_prob"),
+        ({"align_prefix_cap": 256, "align_blank_prob": -0.0}, "align_blank_prob"),
+        ({"align_prefix_cap": 256, "align_blank_prob": 1e-46}, "align_blank_prob"),
+        ({"align_prefix_cap": 256, "align_blank_prob": 0.99999999}, "align_blank_prob"),
+        ({"align_prefix_cap": 256, "align_blank_prob": 1.0}, "align_blank_prob"),
+        ({"align_prefix_cap": 256, "align_blank_prob": -0.1}, "align_blank_prob"),
+        ({"align_prefix_cap": 256, "align_blank_prob": float("nan")}, "align_blank_prob"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            mg.build_coreml_manifest(model_fp=fp_hex, **kwargs)
+        with pytest.raises(ValueError, match=match):
+            mg.build_coreml_audits(**kwargs)
+
+
+def test_export_reuse_align_attn_and_prefill_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fp_old, fp_new = "1" * 32, "2" * 32
+    gguf_dummy = tmp_path / "dummy.gguf"
+    gguf_dummy.write_bytes(b"GGUF")
+
+    def _fake_pack(_gguf: Path, out_qtts: Path, *, model_fp_hex: str, text_quant: str):
+        pcs.pack_cpu_stages_from_weights(
+            _make_synthetic_cpu_weights(),
+            out_qtts,
+            model_fp_hex=model_fp_hex,
+            text_quant="f16",
+            text_dims=COMPACT_TEXT_DIMS,
+        )
+        return bytes.fromhex(model_fp_hex), out_qtts.stat().st_size
+
+    monkeypatch.setattr(exp16, "pack_cpu_stages_from_gguf", _fake_pack)
+
+    src_off = tmp_path / "src_off"
+    _build_fake_16slot_bundle(src_off, fp_old)
+
+    # 1. Combining --reuse-coreml-dir with --align-prefix-cap is mutually exclusive -> fail-fast.
+    with pytest.raises(ValueError, match="cannot be combined"):
+        exp16.assemble_16slot_bundle(
+            gguf_path=gguf_dummy,
+            out_dir=tmp_path / "out_conflict",
+            model_fp=fp_new,
+            reuse_coreml_dir=src_off,
+            align_prefix_cap=512,
+        )
+
+    # 2. Reuse inherits align_attn absence or presence directly from source manifest.
+    out_off = tmp_path / "out_off"
+    exp16.assemble_16slot_bundle(
+        gguf_path=gguf_dummy, out_dir=out_off, model_fp=fp_new, reuse_coreml_dir=src_off
+    )
+    assert "align_attn" not in json.loads((out_off / "accel_bundle_manifest.json").read_text())["ace_bundle"]
+
+    src_on = tmp_path / "src_on"
+    _build_fake_16slot_bundle(src_on, fp_old)
+    mg.write_coreml_manifest_and_audits(src_on, model_fp=fp_old, align_prefix_cap=512)
+    out_on = tmp_path / "out_on"
+    exp16.assemble_16slot_bundle(
+        gguf_path=gguf_dummy, out_dir=out_on, model_fp=fp_new, reuse_coreml_dir=src_on
+    )
+    assert json.loads((out_on / "accel_bundle_manifest.json").read_text())["ace_bundle"]["align_attn"] == {
+        "shard": "music4",
+        "prefix_cap": 512,
+        "lookahead_ms": 700,
+        "blank_prob": 0.20,
+    }
+    assert json.loads((out_on / "music4.audit.json").read_text())["outputs"]["align_attn"] == [1, 512]
+
+    # 3. Fixed prefill=16 enforced on both requested prefill and reused source manifest.
+    with pytest.raises(ValueError, match="prefill=16"):
+        exp16.assemble_16slot_bundle(
+            gguf_path=gguf_dummy, out_dir=tmp_path / "out_pf8", model_fp=fp_new, reuse_coreml_dir=src_off, prefill=8
+        )
+    src_pf8 = tmp_path / "src_pf8"
+    _build_fake_16slot_bundle(src_pf8, fp_old)
+    mg.write_coreml_manifest_and_audits(src_pf8, model_fp=fp_old, prefill=8)
+    with pytest.raises(ValueError, match="prefill"):
+        exp16.assemble_16slot_bundle(
+            gguf_path=gguf_dummy, out_dir=tmp_path / "bad_src_pf8", model_fp=fp_new, reuse_coreml_dir=src_pf8
+        )
+
+
 # ---------------------------------------------------------------------------
 # 4. compat_gate.py + export CLI tests
 # ---------------------------------------------------------------------------

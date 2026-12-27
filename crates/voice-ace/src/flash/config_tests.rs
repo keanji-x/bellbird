@@ -123,7 +123,7 @@ fn parses_flat_varlen_manifest_and_dir_discovery() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
         dit_seq: 30, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24,
-        flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None, npu_decoder: None,
+        flat_layout: true, model_fp: Some([0xAB; 16]), dspark: None, short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: RenderProfiles::default(), solver_override: None,
     };
     assert!(bind.verify_against_assets(&assets).is_ok());
@@ -712,4 +712,47 @@ fn parses_non_qnn_accel_bundle_generically_and_preserves_qnn_strict_gates() {
     ));
     assert!(crate::Flash::open_with_dirs_perf(&tmp.0, &tmp.0, &[], &litert_v79_cfg, &assets, voice_runtime::PerfHint::Balanced).is_err());
     assert!(crate::pipeline::AceMusicPipeline::open_with_backend(assets, None, tmp.0.clone(), litert_v79_cfg, 0, None).is_err());
+}
+
+#[test]
+fn parses_and_validates_align_attn_metadata() {
+    let fp = "0123456789abcdef0123456789abcdef";
+    let accel_none = format!(
+        r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16}}}}"#
+    );
+    assert!(AceConfig::from_manifest_json(&accel_none).unwrap().align_attn.is_none());
+
+    let accel_defaults = format!(
+        r#"{{"model_fp":"{fp}","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"align_attn":{{"shard":"music4","prefix_cap":512}}}}}}"#
+    );
+    let aa = AceConfig::from_manifest_json(&accel_defaults).unwrap().align_attn.unwrap();
+    assert_eq!(aa.shard, "music4");
+    assert_eq!(aa.prefix_cap, 512);
+    assert_eq!(aa.lookahead_ms, 700);
+    assert_eq!(aa.blank_prob, 0.20);
+
+    let legacy_ok = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan","align_attn":{"shard":"music4","prefix_cap":256,"lookahead_ms":650,"blank_prob":0.25}}"#;
+    let legacy_aa = AceConfig::from_manifest_json(legacy_ok).unwrap().align_attn.unwrap();
+    assert_eq!((legacy_aa.shard.as_str(), legacy_aa.prefix_cap, legacy_aa.lookahead_ms), ("music4", 256, 650));
+    assert_eq!(legacy_aa.blank_prob, 0.25);
+
+    let subnormal_ok = accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":1e-45"#);
+    let sub_aa = AceConfig::from_manifest_json(&subnormal_ok).unwrap().align_attn.unwrap();
+    assert!(sub_aa.blank_prob > 0.0 && sub_aa.blank_prob < 1.0);
+
+    for bad in [
+        accel_defaults.replace(r#""music4""#, r#""music6""#),
+        accel_defaults.replace(r#""music4""#, r#""dit0""#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":0"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":1153"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"lookahead_ms":5001"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":0.0"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":-0.0"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":0.99999999"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":1.0"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"blank_prob":-0.1"#),
+        accel_defaults.replace(r#""prefix_cap":512"#, r#""prefix_cap":512,"extra":1"#),
+    ] {
+        assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
+    }
 }

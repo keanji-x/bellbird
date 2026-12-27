@@ -92,7 +92,7 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
@@ -203,7 +203,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -296,7 +296,7 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let opened = Arc::new(Mutex::new(Vec::new()));
@@ -345,7 +345,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -472,7 +472,7 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 4, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
-        dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -565,7 +565,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
             dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps, dit_cache,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             flat_layout: true, model_fp: Some(fp),
-            dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+            dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
         };
         write_audits(&tmp.0, &cfg);
         let counts = Arc::new(Mutex::new(HashMap::new()));
@@ -604,7 +604,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -645,7 +645,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None,
-        short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq, text_budget: None }), npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: Some(crate::config::ShortDitMeta { frames: sd_frames, dit_seq: sd_seq, text_budget: None }), npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_flow_audits(&tmp.0, sd_frames, sd_seq, &format!("_s{sd_frames}"));
@@ -713,7 +713,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         dit_seq: budget + 2 + fb_frames,
         tokens: fb_frames,
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None,
+        short_dit: None, npu_decoder: None, align_attn: None,
         ..cfg
     };
     write_audits(&fb_dir, &fb_cfg);
@@ -761,7 +761,7 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -937,7 +937,7 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -1019,7 +1019,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -1125,7 +1125,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
         }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (cw, dcw) = (cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
@@ -1315,7 +1315,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None,
-        short_dit: Some(crate::config::ShortDitMeta { frames, dit_seq: short_seq, text_budget: Some(short_tb) }), npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: Some(crate::config::ShortDitMeta { frames, dit_seq: short_seq, text_budget: Some(short_tb) }), npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     // Only write dit0..2_s72 and tail_s72 (NO front_cond_s72 / front_step_s72) to verify shared front reuse!
@@ -1449,7 +1449,7 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let live_a = Arc::new(AtomicUsize::new(0));
@@ -1540,7 +1540,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |c: &str| MusicRequest {
@@ -1612,7 +1612,7 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -1687,7 +1687,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -1893,7 +1893,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -2042,7 +2042,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -2100,7 +2100,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
 
@@ -2238,7 +2238,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -2411,7 +2411,7 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let req = MusicRequest {
@@ -2556,7 +2556,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let mk_req = |caption: &str| MusicRequest {
@@ -3240,7 +3240,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
         }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (cw, dcw) = (cfg.ctrl_width().unwrap(), cfg.dspark_ctrl_width().unwrap());
@@ -3356,7 +3356,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         flat_layout: true,
         model_fp: Some(fp),
         dspark: None,
-        short_dit: None, npu_decoder: None,
+        short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles {
             fast: RenderProfile {
                 loop_depth: 1,
@@ -3657,7 +3657,7 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };
@@ -3859,7 +3859,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
-        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        npu_decoder: Some(meta.clone()), align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     // Write real ace-v5 metrics-only audit files for dec_pre/dec_front/dec_tail.
@@ -4075,7 +4075,7 @@ fn triple_residency_fallback_avoids_thrash_and_park_resets_flags() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
-        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        npu_decoder: Some(meta.clone()), align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     for id in meta.subgraph_ids() {
@@ -4149,7 +4149,7 @@ fn ace_loaded_model_reports_live_residency_and_footprint() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
-        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        npu_decoder: Some(meta.clone()), align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     for id in meta.subgraph_ids() {
@@ -4212,7 +4212,7 @@ fn park_resident_npu_fails_busy_while_gpu_gate_held() {
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
-        npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let pipe = AceMusicPipeline::with_backend_and_decoder(
@@ -4257,7 +4257,7 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
-        npu_decoder: Some(meta.clone()), render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        npu_decoder: Some(meta.clone()), align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     for id in meta.subgraph_ids() {
@@ -4365,7 +4365,7 @@ fn recommended_segment_duration_ms_aligns_npu_vs_vulkan() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     let meta = synth_test_npu_decoder_meta();
@@ -4411,7 +4411,7 @@ fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     let meta = synth_test_npu_decoder_meta();
@@ -4534,7 +4534,7 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
         dspark: Some(crate::config::DsparkMeta { block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256, width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -4628,7 +4628,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
             markov_asset: None,
         }),
         short_dit,
-        npu_decoder: None,
+        npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(),
         solver_override: None,
     };
@@ -4909,7 +4909,7 @@ fn stateful_lm_early_eos_emits_final_reconciled_progress() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let prompt = SongPrompt { caption: "early eos".into(), lyrics: "".into(), duration_secs: 2.0, max_duration_secs: None, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None };
@@ -5033,7 +5033,7 @@ fn sync_external_decoder_holds_lease_trims_skip_samples_and_cancels_cleanly() {
             block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
             width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
         }),
-        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+        short_dit: None, npu_decoder: None, align_attn: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     write_dspark_test_audits(&tmp.0, &cfg);
@@ -5200,7 +5200,7 @@ fn sync_external_decoder_monolithic_fallback_and_error_paths() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     let dspark_cfg = AceConfig {
@@ -5354,7 +5354,7 @@ fn pipeline_rejects_mismatched_backend_before_opening_subgraphs() {
         backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
-        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, align_attn: None,
         render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     let coreml_cfg = AceConfig { backend_id: "coreml".into(), target: "ane".into(), ..qnn_cfg.clone() };

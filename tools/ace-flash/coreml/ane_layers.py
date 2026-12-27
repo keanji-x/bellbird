@@ -32,6 +32,9 @@ from .quant_rules import DEAD_ZERO_ROW_EPS, fix_dead_zero_rows, validate_mil_pro
 LM_MUSIC_FIRST = 248077
 LM_VOCAB = 32768
 DSPARK_SHARD_TAP_LAYER: dict[int, int | None] = {0: 1, 1: 6, 2: None, 3: None, 4: 18, 5: 21}
+DEFAULT_ALIGN_ATTN_SHARD = 4
+DEFAULT_ALIGN_ATTN_HEAD = 4
+DEFAULT_ALIGN_PREFIX_CAP = 512
 
 
 def _require_torch():
@@ -357,15 +360,32 @@ def build_dit_shard_module(weights: Mapping[str, Any], start: int, end: int, *, 
 
 
 def build_lm_shard_module(
-    weights: Mapping[str, Any], shard_idx: int, n: int, *, capacity: int, emit_verify: bool
+    weights: Mapping[str, Any],
+    shard_idx: int,
+    n: int,
+    *,
+    capacity: int,
+    emit_verify: bool,
+    emit_align_attn_head: int | None = None,
+    align_prefix_cap: int | None = None,
 ):
     """Build a clean 4L Music LM shard (`music0..5`) with uniform FP16 4D I/O."""
+    if (emit_align_attn_head is None) != (align_prefix_cap is None):
+        raise ValueError("emit_align_attn_head and align_prefix_cap must both be set or both be None")
+    if emit_align_attn_head is not None:
+        if not (0 <= emit_align_attn_head < 8):
+            raise ValueError(f"emit_align_attn_head={emit_align_attn_head} out of range 0..8")
+        assert align_prefix_cap is not None
+        if not (0 < align_prefix_cap <= capacity):
+            raise ValueError(f"align_prefix_cap={align_prefix_cap} out of range 1..={capacity}")
     torch, nn, _ = _require_torch()
 
     class _LmShard4(nn.Module):
         def __init__(self):
             super().__init__()
             self.shard_idx, self.n, self.cap, self.emit_verify = shard_idx, n, capacity, emit_verify
+            self.emit_align_attn_head = emit_align_attn_head
+            self.align_prefix_cap = align_prefix_cap
             self.tap_global_layer = DSPARK_SHARD_TAP_LAYER[shard_idx] if emit_verify else None
             self.start = shard_idx * 4
             if n > 1:
@@ -409,6 +429,7 @@ def build_lm_shard_module(
             nc, ng, trs = [], [], []
             gi = 0
             k_new = v_new = None
+            align_out = None
             tap_out = x
             for blk in self.blocks:
                 y = rms_norm_ane(x, blk.in_norm, dim=1)
@@ -479,7 +500,11 @@ def build_lm_shard_module(
                     ka = torch.cat([k_in, k], dim=1).repeat_interleave(4, dim=0)
                     va = torch.cat([v_in, v], dim=1).repeat_interleave(4, dim=0)
                     logits = torch.matmul(q, ka.transpose(1, 2)) * (256.0**-0.5) + attn_mask
-                    gated = torch.matmul(torch.softmax(logits, dim=-1), va) * sigmoid_fast(gate)
+                    probs = torch.softmax(logits, dim=-1)
+                    if self.emit_align_attn_head is not None:
+                        h = self.emit_align_attn_head
+                        align_out = probs[h : h + 1, :, : self.align_prefix_cap].unsqueeze(0)
+                    gated = torch.matmul(probs, va) * sigmoid_fast(gate)
                     x = x + blk.o_proj(gated.permute(0, 2, 1).reshape(1, 2048, 1, seq_n))
                     k_new, v_new = k, v
                 y2 = rms_norm_ane(x, blk.post_norm, dim=1)
@@ -491,6 +516,8 @@ def build_lm_shard_module(
                 outs.append(torch.cat(trs, dim=0))
                 if self.tap_global_layer is not None:
                     outs.append(tap_out)
+            if self.emit_align_attn_head is not None:
+                outs.append(align_out)
             return tuple(outs)
 
     return _LmShard4().eval()

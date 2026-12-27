@@ -294,5 +294,8 @@ impl ItemAlignmentCollector {
     }
 }
 
+#[forbid(unsafe_code)]
+pub mod lyric_align;
+
 #[cfg(test)]
 mod tests;
