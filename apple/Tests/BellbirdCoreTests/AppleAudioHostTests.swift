@@ -487,19 +487,23 @@ final class AppleAudioHostTests: XCTestCase {
         try makeWav(makeSine(48_000, freq: 220)).write(to: wavA)
         let w1 = makeSine(48_000 * 3, freq: 440), w2 = makeSine(48_000 * 2, freq: 660), w3 = makeSine(48_000 * 2, freq: 880)
         let (e, p, r, h) = makeHost()
-        let w1Ready = DispatchSemaphore(value: 0), releaseW23 = DispatchSemaphore(value: 0), streamClosed = DispatchSemaphore(value: 0)
+        let w1Ready = DispatchSemaphore(value: 0), releaseW2 = DispatchSemaphore(value: 0), w2Buffered = DispatchSemaphore(value: 0)
+        let releaseW3 = DispatchSemaphore(value: 0), streamClosed = DispatchSemaphore(value: 0)
         let inStage2 = DispatchSemaphore(value: 0), releaseStage2 = DispatchSemaphore(value: 0), skipDone = DispatchSemaphore(value: 0)
         let once = OneShotFlag(), skipOk = OneShotFlag()
         e.streamFactory = { _, _ in
             FakeStream([MusicPcmChunk(data: w1, isFinal: false), MusicPcmChunk(data: w2, isFinal: false), MusicPcmChunk(data: w3, isFinal: true)], onIdx: { n in
                 if n == 1 {
                     w1Ready.signal()
-                    _ = releaseW23.wait(timeout: .now() + 2.0)
+                    _ = releaseW2.wait(timeout: .now() + 2.0)
+                } else if n == 2 {
+                    w2Buffered.signal()
+                    _ = releaseW3.wait(timeout: .now() + 2.0)
                 }
             }, onClose: { streamClosed.signal() })
         }
         p.onSchedule = { data in
-            if data.count == w1.count - AppleAudioHost.streamTailHoldBytes, once.tryFire() {
+            if data.count == AppleAudioHost.streamChunkBytes, data.prefix(1024) == w1.prefix(1024), once.tryFire() {
                 inStage2.signal()
                 _ = releaseStage2.wait(timeout: .now() + 2.0)
             }
@@ -512,12 +516,21 @@ final class AppleAudioHostTests: XCTestCase {
             skipDone.signal()
         }
         XCTAssertEqual(inStage2.wait(timeout: .now() + 2.0), .success)
-        releaseW23.signal()
-        XCTAssertEqual(streamClosed.wait(timeout: .now() + 2.0), .success)
+        releaseW2.signal()
+        XCTAssertEqual(w2Buffered.wait(timeout: .now() + 2.0), .success)
         releaseStage2.signal()
         XCTAssertEqual(skipDone.wait(timeout: .now() + 2.0), .success)
+        releaseW3.signal()
+        XCTAssertEqual(streamClosed.wait(timeout: .now() + 2.0), .success)
         XCTAssertFalse(skipOk.tryFire())
         drain(h, p)
+        // Branch B & non-EOF handoff must slice multi-second windows into <= streamChunkBytes buffers for smooth 0.2s progress ticks
+        XCTAssertTrue(p.recorded().allSatisfy { $0.count <= AppleAudioHost.streamChunkBytes })
+        let posTicks = r.all().compactMap { if case .position("bb", let ms, _) = $0.event { return ms } else { return nil } }
+        XCTAssertEqual(posTicks.first, 200)
+        XCTAssertGreaterThan(posTicks.count, 20)
+        // Each 0.2s slice advances by 200ms (with at most 400ms at the single EOF body->tail pendingBodyFrames flush)
+        XCTAssertTrue(zip(posTicks, posTicks.dropFirst()).allSatisfy { $1 - $0 > 0 && $1 - $0 <= 450 })
         let all = p.recorded().reduce(into: Data()) { $0.append($1) }
         let idx1 = try XCTUnwrap(all.range(of: w1.prefix(1024))?.lowerBound)
         let idx2 = try XCTUnwrap(all.range(of: w2.prefix(1024))?.lowerBound)

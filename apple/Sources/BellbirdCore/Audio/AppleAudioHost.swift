@@ -723,7 +723,7 @@ public final class AppleAudioHost: @unchecked Sendable {
             pre.bufferedPcm = Data(pre.bufferedPcm.dropFirst(n))
             let fc = pre.fadeCursor
             pre.fadeCursor &+= UInt32(play.count / Self.frameBytes)
-            inFlight += 1
+            inFlight += Self.chunks(play.count)
             let emitPlay = state == .generating
             if emitPlay { state = .playing }
             return .playChunk(play, fadeCursor: fc, gen: pGen, epoch: pEpoch, emitPlay: emitPlay, pauseFirst: state == .paused, meta: meta)
@@ -773,7 +773,7 @@ public final class AppleAudioHost: @unchecked Sendable {
                 syncNowPlaying(m, isPlaying: true)
                 emit(.stateChanged(.playing, segmentId: pre.segId), generation: pGen)
             }
-            _ = scheduleSlices([OutputSlice(data: play, hostGen: pGen, epoch: pEpoch, segId: pre.segId, isStream: true, single: true)], pauseFirst: pauseFirst)
+            _ = scheduleSlices([OutputSlice(data: play, hostGen: pGen, epoch: pEpoch, segId: pre.segId, isStream: true, single: false)], pauseFirst: pauseFirst)
             return nil
         case .eof(_, let fc, let pGen, let pEpoch, let eGen, let emitPlay, let pauseFirst, let relayAtEof, let deferRelay, let archNow, var body, let hasTail, let finalMeta):
             if emitPlay { emit(.stateChanged(.playing, segmentId: pre.segId), generation: pGen) }
@@ -1080,7 +1080,7 @@ public final class AppleAudioHost: @unchecked Sendable {
             var slices: [OutputSlice] = []
             let valid = withLock { () -> Bool in
                 guard hostGeneration == newGen, playbackEpoch == newEpoch else { return false }
-                Self.appendTransitionSlices(to: &slices, plan: plan, body: plan.trackB, hostGen: newGen, epoch: newEpoch, segId: pre.segId, isStream: true, lastConsumed: false, singleBody: true, retiringGen: retGen)
+                Self.appendTransitionSlices(to: &slices, plan: plan, body: plan.trackB, hostGen: newGen, epoch: newEpoch, segId: pre.segId, isStream: true, lastConsumed: false, singleBody: false, retiringGen: retGen)
                 inFlight += Self.sliceChunks(slices)
                 return true
             }
