@@ -15,17 +15,23 @@ static int jni_clear_if_exception(JNIEnv* env) {
     return 0;
 }
 
-static void write_status(JNIEnv* env, jintArray j_out_status, VoiceStatus st) {
-    if (!j_out_status || jni_clear_if_exception(env)) {
-        return;
+static int write_status(JNIEnv* env, jintArray j_out_status, VoiceStatus st) {
+    if (jni_clear_if_exception(env)) {
+        return 0;
+    }
+    if (!j_out_status) {
+        return 1;
     }
     jsize len = (*env)->GetArrayLength(env, j_out_status);
     if (jni_clear_if_exception(env) || len < 1) {
-        return;
+        return 0;
     }
     jint v = (jint)st;
     (*env)->SetIntArrayRegion(env, j_out_status, 0, 1, &v);
-    jni_clear_if_exception(env);
+    if (jni_clear_if_exception(env)) {
+        return 0;
+    }
+    return 1;
 }
 
 static int is_buffer_readonly(JNIEnv* env, jobject buf);
@@ -879,8 +885,7 @@ Java_io_bellbird_tts_EngineBridge_nativeExportAnchorWav(
     );
     free(voice_id);
 
-    write_status(env, j_out_status, status);
-    if (jni_clear_if_exception(env)) {
+    if (!write_status(env, j_out_status, status)) {
         free(tmp);
         return NULL;
     }
