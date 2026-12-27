@@ -59,14 +59,15 @@ public struct StationGlassRail: View {
                     Text("全部").font(.system(size: 12.5, weight: .medium)).foregroundStyle(pal.ink)
                     BraunIcon(.chevronDown, size: 11, color: pal.iconMuted)
                 }
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+                .contentShape(Capsule())
             }
             #if os(macOS)
             .menuStyle(.borderlessButton)
             #endif
             .menuIndicator(.hidden)
             .fixedSize()
-            .padding(.horizontal, 10)
-            .frame(height: 36)
             .braunGlassCapsule(interactive: true)
             .accessibilityLabel("全部电台")
         }
