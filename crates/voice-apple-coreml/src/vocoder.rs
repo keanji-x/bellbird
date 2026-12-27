@@ -18,11 +18,10 @@ use voice_ace::audio::{
 use voice_ace::config::LATENT_DIM;
 use voice_contract::TtsError;
 
-use crate::backend::LazyCoreMlFn;
 use crate::bundle::resolve_vocoder_paths;
-use crate::ffi::{CoreMlComputeUnits, CoreMlInput, CoreMlModel, CoreMlOutput};
+use crate::common::{LazyCoreMlFn, ANE_UNITS};
+use crate::ffi::{CoreMlInput, CoreMlModel, CoreMlOutput};
 
-const ANE_UNITS: CoreMlComputeUnits = CoreMlComputeUnits::CpuAndNeuralEngine;
 const STFT_PLANES: usize = ACE_CHANNELS * 2;
 
 /// Typed configuration for [`CoreMlLatentDecoder`].

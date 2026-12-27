@@ -9,10 +9,15 @@ description = "App Store compliant static library entry point for Bellbird on Ap
 name = "voice_ios"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = ["ace", "ming"]
+ace = ["voice-apple-coreml/ace", "voice-service/ace"]
+ming = ["voice-apple-coreml/ming", "voice-service/ming"]
+
 [dependencies]
-voice-apple-coreml = { path = "../voice-apple-coreml" }
+voice-apple-coreml = { path = "../voice-apple-coreml", default-features = false }
 voice-contract = { path = "../voice-contract" }
-voice-service = { path = "../voice-service", default-features = false, features = ["ace"] }
+voice-service = { path = "../voice-service", default-features = false }
 
 [dev-dependencies]
 voice-hal = { path = "../voice-hal" }

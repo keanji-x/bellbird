@@ -34,6 +34,7 @@ fn check_2d_lengths(label: &str, src_len: usize, dst_len: usize, n: usize, c: us
 
 /// Reject IEEE-754 FP16 `±Inf` and `NaN` values (`(bits & 0x7C00) == 0x7C00`) before committing
 /// model outputs into persistent recurrent state or KV caches.
+#[cfg_attr(not(any(feature = "ace", feature = "ming")), allow(dead_code))]
 pub(crate) fn check_f16_slice_finite(label: &str, slice: &[u16]) -> Result<(), TtsError> {
     if let Some((idx, &bits)) = slice
         .iter()
@@ -49,6 +50,7 @@ pub(crate) fn check_f16_slice_finite(label: &str, slice: &[u16]) -> Result<(), T
 
 /// Verify only the valid prefix rows `0..take` in each of the `5 * 2 = 10` `[batch_n, 256]`
 /// DSpark KV planes, ignoring unused padding rows `take..batch_n`.
+#[cfg(any(feature = "ace", test))]
 pub(crate) fn check_dspark_kv_valid_rows_finite(
     label: &str,
     kv_new: &[u16],
