@@ -408,6 +408,7 @@ fn ace_runner_adapter_maps_stages_and_audio() {
                 latents: vec![],
                 timings: voice_ace::StageTimings::default(),
                 resolved_language: "en".into(),
+                lyric_alignment: None,
             })
         }
     }
@@ -704,6 +705,7 @@ fn ace_runner_adapter_clamps_ref_frames_and_returns_tail() {
                 latents: vec![0.5f32; 80 * ROLLING_LATENT_DIM],
                 timings: voice_ace::StageTimings::default(),
                 resolved_language: "en".into(),
+                lyric_alignment: None,
             })
         }
     }

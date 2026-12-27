@@ -551,11 +551,20 @@ impl AceMusicPipeline {
         seed: u64,
         sample_params: crate::music::SampleParams,
         seg_id: u64,
+        align_collector: Option<super::align::AlignAttnCollector>,
         cancel: &CancelToken,
     ) -> Result<(dspark_flash::FlashDsparkBackend<'a>, crate::dspark::DsparkSession), TtsError> {
-        let prefill_key = dspark_flash::PrefixPrefillKey::from_run(cfg, &self.assets, lm_prefix_ids);
+        let align_target = align_collector
+            .as_ref()
+            .map(|c| (music::shard_ids()[c.shard_idx], c.prefix_cap));
+        let prefill_key = dspark_flash::PrefixPrefillKey::from_run_with_align(
+            cfg,
+            &self.assets,
+            lm_prefix_ids,
+            align_target,
+        );
         let mut cache_slot = self.take_lm_prefix_cache(lm_flash, &prefill_key);
-        let start_res = dspark_flash::start_dspark_flash_session_with_cache_seg(
+        let start_res = dspark_flash::start_dspark_flash_session_with_cache_and_align(
             lm_flash,
             &self.assets,
             cfg,
@@ -566,6 +575,7 @@ impl AceMusicPipeline {
             sample_params,
             &mut cache_slot,
             seg_id,
+            align_collector,
             cancel,
         );
         match start_res {
@@ -608,6 +618,12 @@ impl AceMusicPipeline {
             match hooks.on_decoder_mode_256.as_deref_mut() {
                 Some(f) => f,
                 None => &mut noop_mode,
+            };
+        let mut noop_align = |_: &voice_align::lyric_align::LyricAlignmentTimeline| {};
+        let on_lyric_alignment: &mut dyn FnMut(&voice_align::lyric_align::LyricAlignmentTimeline) =
+            match hooks.on_lyric_alignment.as_deref_mut() {
+                Some(f) => f,
+                None => &mut noop_align,
             };
         let _reentrant = PipelineReentrantGuard::enter(self)?;
         let mut npu_guard = Some(self.npu_gate.acquire(cancel)?);
@@ -731,6 +747,7 @@ impl AceMusicPipeline {
                     lm_ms: f64,
                     flow_ms: f64,
                     decode_ms: f64,
+                    lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline>,
                 }
                 let stream_res = std::thread::scope(|scope| -> Result<IntraStreamOut, TtsError> {
                     enum StreamOut<'scope, 'a> {
@@ -861,9 +878,20 @@ impl AceMusicPipeline {
                     }
 
                     let t_prefill = Instant::now();
+                    let align_col = match super::align::AlignAttnCollector::try_new(
+                        &cfg,
+                        &lm_flash,
+                        prepared.lyric_align.as_ref(),
+                    ) {
+                        Ok(c) => c,
+                        Err(err) => {
+                            stream_out.abort(&mut npu_guard);
+                            return Err(err);
+                        }
+                    };
                     let start_res = self.start_dspark_session_cached(
                         &lm_flash, &cfg, markov, &prepared.lm_prefix_ids,
-                        prepared.target_frames, req.seed, req.sample_params, seg_id, cancel,
+                        prepared.target_frames, req.seed, req.sample_params, seg_id, align_col, cancel,
                     );
                     let (mut lm_backend, mut lm_session) = match start_res {
                         Ok(pair) => pair,
@@ -949,6 +977,30 @@ impl AceMusicPipeline {
                     let mut initial_skip_sent = false;
                     let mut first_window = true;
                     let mut lm_done = lm_session.is_finished();
+                    let mut lyric_alignment: Option<voice_align::lyric_align::LyricAlignmentTimeline> = None;
+                    let mut emit_align_if_done = |sess: &mut crate::dspark::DsparkSession,
+                                                    eff_skip: usize|
+                     -> Result<(), TtsError> {
+                        if lyric_alignment.is_none() {
+                            if let (Some(col), Some(la), Some(meta)) = (
+                                sess.take_align_collector(),
+                                prepared.lyric_align.as_ref(),
+                                cfg.align_attn.as_ref(),
+                            ) {
+                                if cancel.is_cancelled() {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                lyric_alignment = col.finish_with_skip(la, meta, eff_skip);
+                                if cancel.is_cancelled() {
+                                    return Err(TtsError::Cancelled);
+                                }
+                                if let Some(ref tl) = lyric_alignment {
+                                    on_lyric_alignment(tl);
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
                     let mut loop_err: Option<TtsError> = None;
 
                     loop {
@@ -1007,17 +1059,17 @@ impl AceMusicPipeline {
                             loop_err = Some(TtsError::Cancelled);
                             break;
                         }
-                        let lm_tokens = lm_session.tokens();
+                        let lm_len = lm_session.tokens().len();
                         if first_window {
-                            if lm_tokens.len() < 2 {
+                            if lm_len < 2 {
                                 loop_err = Some(invalid("music LM emitted fewer than 2 tokens"));
                                 break;
                             }
-                            // P2 #1: Bound actual rolling ref against lm_tokens.len() (NOT target_frames)
+                            // P2 #1: Bound actual rolling ref against lm_len (NOT target_frames)
                             // so keep_frames <= final_tokens / 2 even on oversized ref + early EOS.
                             if let Some((ref_slice, ref_frames)) = resolve_effective_reference(
                                 resolved_reference.as_deref(),
-                                lm_tokens.len(),
+                                lm_len,
                                 flow_frames,
                                 redo_cap,
                             ) {
@@ -1026,18 +1078,26 @@ impl AceMusicPipeline {
                                 skip_frames = ref_frames;
                             }
                             initial_skip_samples = skip_frames.saturating_mul(samples_per_latent_f32);
-                            let est_total = if lm_done { lm_tokens.len() } else { prepared.target_frames };
+                            let est_total = if lm_done { lm_len } else { prepared.target_frames };
                             target_samples_cell.set(est_total.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
                             if lm_done {
-                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_tokens.len()) * nfe_per_window;
+                                if let Err(err) = emit_align_if_done(&mut lm_session, skip_frames) {
+                                    loop_err = Some(err);
+                                    break;
+                                }
+                                ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
                             } else if rendered != tentative_ref {
                                 ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, prepared.target_frames) * nfe_per_window;
                             }
                             on_progress(MusicProgress { stage: MusicStage::RenderingFlow, current: 0, total: ctx.total_nfe_steps });
                         } else if lm_done {
-                            target_samples_cell.set(lm_tokens.len().saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
+                            if let Err(err) = emit_align_if_done(&mut lm_session, skip_frames) {
+                                loop_err = Some(err);
+                                break;
+                            }
+                            target_samples_cell.set(lm_len.saturating_sub(skip_frames).saturating_mul(samples_per_latent_f32));
                             // P2 #2: EOS at exact window boundary (0 new tokens) -> skip redundant DiT render.
-                            if lm_tokens.len() <= rendered {
+                            if lm_len <= rendered {
                                 ctx.total_nfe_steps = done_nfe_steps.max(1);
                                 on_progress(MusicProgress {
                                     stage: MusicStage::RenderingFlow,
@@ -1056,7 +1116,7 @@ impl AceMusicPipeline {
                                     cur_th as u8,
                                 );
                                 if let Err(err) = stream_out.push_window(
-                                    &retained[..lm_tokens.len() * LATENT_DIM],
+                                    &retained[..lm_len * LATENT_DIM],
                                     true,
                                     skip_opt,
                                     target_samples_cell.get(),
@@ -1070,8 +1130,9 @@ impl AceMusicPipeline {
                                 }
                                 break;
                             }
-                            ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_tokens.len()) * nfe_per_window;
+                            ctx.total_nfe_steps = done_nfe_steps + count_remaining_windows(rendered, lm_len) * nfe_per_window;
                         }
+                        let lm_tokens = lm_session.tokens();
 
                         // Exact same window geometry as flow.rs for BOTH Window 1 and subsequent windows.
                         let overlap = rendered.min(max_overlap);
@@ -1206,6 +1267,7 @@ impl AceMusicPipeline {
                         lm_ms: lm_ms_acc,
                         flow_ms: flow_ms_acc,
                         decode_ms: worker_decode_ms,
+                        lyric_alignment,
                     })
                 })?;
 
@@ -1232,6 +1294,7 @@ impl AceMusicPipeline {
                     sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: stream_res.music_tokens.len(),
                     total_samples: stream_res.emitted_samples, music_tokens: stream_res.music_tokens,
                     latents: stream_res.latents, timings, resolved_language: prepared.resolved_language,
+                    lyric_alignment: stream_res.lyric_alignment,
                 });
             }
             // Dual/triple residency fell back to single-group: run monolithic LM-then-DiT.
@@ -1241,14 +1304,19 @@ impl AceMusicPipeline {
         let t_lm = Instant::now();
         let (lm_perf, _) = select_stage_perf_hints(req.is_background, self.current_thermal());
         let mut prefill_ms = 0.0f64;
-        let music_tokens = if use_dspark {
+        let (music_tokens, raw_align_col) = if use_dspark {
             let markov = markov_opt.expect("markov checked when dspark is enabled");
-            self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, lm_perf, cancel, |m| {
+            let (res, col) = self.with_resident_slot_arc(&cfg, NpuGroupSlot::Lm, &dspark_flash::DSPARK_SHARD_IDS, lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
+                let align_col = super::align::AlignAttnCollector::try_new(
+                    &cfg,
+                    m,
+                    prepared.lyric_align.as_ref(),
+                )?;
                 let t_pf = crate::perf::enabled().then(Instant::now);
                 let (mut backend, mut session) = self.start_dspark_session_cached(
                     m, &cfg, markov, &prepared.lm_prefix_ids,
-                    prepared.target_frames, req.seed, req.sample_params, seg_id, cancel,
+                    prepared.target_frames, req.seed, req.sample_params, seg_id, align_col, cancel,
                 )?;
                 prefill_ms = t_pf.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
                 let mut lm_perf_buf = crate::perf::LmWinPerf::default();
@@ -1266,13 +1334,24 @@ impl AceMusicPipeline {
                 if lm_prof {
                     lm_perf_buf.emit_win(seg_id, 0);
                 }
-                Ok(session.into_result())
-            })?.tokens
+                let col = session.take_align_collector();
+                Ok((session.into_result(), col))
+            })?;
+            (res.tokens, col)
         } else {
             self.clear_lm_prefix_cache();
             self.with_resident_slot(&cfg, NpuGroupSlot::Lm, music::shard_ids(), lm_perf, cancel, |m| {
                 let mut lm_prog = |cur, tot| on_progress(MusicProgress { stage: MusicStage::ComposingLm, current: cur, total: tot });
-                music::generate_stateful_in_memory(m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames, req.seed, req.sample_params, Some(&mut lm_prog), cancel)
+                let mut align_col = super::align::AlignAttnCollector::try_new(
+                    &cfg,
+                    m,
+                    prepared.lyric_align.as_ref(),
+                )?;
+                let toks = music::generate_stateful_in_memory_with_align(
+                    m, &self.assets, &cfg, &prepared.lm_prefix_ids, prepared.target_frames,
+                    req.seed, req.sample_params, Some(&mut lm_prog), align_col.as_mut(), cancel,
+                )?;
+                Ok((toks, align_col))
             })?
         };
         let lm_ms = t_lm.elapsed().as_secs_f64() * 1000.0;
@@ -1292,6 +1371,18 @@ impl AceMusicPipeline {
         ) {
             Some((slice, frames)) => (Some(slice), frames),
             None => (None, 0),
+        };
+        let lyric_alignment = match (raw_align_col, prepared.lyric_align.as_ref(), cfg.align_attn.as_ref()) {
+            (Some(col), Some(la), Some(meta)) => {
+                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                let tl = col.finish_with_skip(la, meta, skip_frames);
+                if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
+                if let Some(ref timeline) = tl {
+                    on_lyric_alignment(timeline);
+                }
+                tl
+            }
+            _ => None,
         };
         let initial_skip_samples = skip_frames
             .checked_mul(samples_per_latent_f32)
@@ -1544,6 +1635,7 @@ impl AceMusicPipeline {
         Ok(GeneratedSongInfo {
             sample_rate: ACE_SAMPLE_RATE, channels: ACE_CHANNELS, frames: music_tokens.len(),
             total_samples: emitted_samples, music_tokens, latents, timings, resolved_language: prepared.resolved_language,
+            lyric_alignment,
         })
     }
 }

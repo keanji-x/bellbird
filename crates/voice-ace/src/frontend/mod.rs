@@ -1,8 +1,16 @@
 //! On-device prompt/lyrics formatting and safe BPE tokenization for ACE Music Flash.
 
+use voice_align::lyric_align::{LyricLineSpec, LyricWordSpec};
 use voice_contract::TtsError;
 use voice_tokenizer::ByteLevelBpeTokenizer;
 use crate::{assets::AceSpecialTokens, config::AceConfig, invalid};
+
+/// Single-source-of-truth mapping from vocal lyric lines/words to `lm_prefix_ids` token indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedLyricsAlignment {
+    pub prefix_token_indices: Vec<usize>,
+    pub lines: Vec<LyricLineSpec>,
+}
 
 /// User-facing song prompt matching upstream ACE Music Flash `session.cpp`.
 #[derive(Debug, Clone)]
@@ -18,6 +26,7 @@ pub struct SongPrompt {
 pub struct PreparedSong {
     pub lm_prefix_ids: Vec<u32>, pub prompt_ids: Vec<u32>, pub lyrics_ids: Vec<u32>,
     pub target_frames: usize, pub resolved_language: String, pub caption: String, pub lyrics: String,
+    pub lyric_align: Option<PreparedLyricsAlignment>,
 }
 
 /// Heuristic Unicode-script language detector (`zh`, `ja`, `ko`, `en`, `unknown`).
@@ -73,6 +82,196 @@ fn encode_truncated_with_trailing(
     Ok(body)
 }
 
+#[inline]
+fn is_cjk_like(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xAC00..=0xD7AF
+            | 0x1100..=0x11FF
+            | 0x3130..=0x318F
+    )
+}
+
+#[inline]
+fn is_ws_in_nfc(user_nfc: &str, tok_start: usize, tok_end: usize) -> bool {
+    let mut s = tok_start.min(user_nfc.len());
+    while s > 0 && !user_nfc.is_char_boundary(s) { s -= 1; }
+    let mut e = tok_end.min(user_nfc.len());
+    while e < user_nfc.len() && !user_nfc.is_char_boundary(e) { e += 1; }
+    user_nfc.get(s..e).is_some_and(|sub| sub.chars().all(char::is_whitespace))
+}
+
+/// Partition an NFC-normalized line `[line_start..line_start + line.len())` into non-whitespace
+/// script runs `(byte_start, byte_end, is_cjk)` using `char::is_whitespace()`.
+fn script_word_runs(line: &str, line_start: usize) -> Vec<(usize, usize, bool)> {
+    let mut runs = Vec::new();
+    let mut cur: Option<(usize, usize, bool)> = None;
+    for (off, ch) in line.char_indices() {
+        let abs_s = line_start + off;
+        let abs_e = abs_s + ch.len_utf8();
+        if ch.is_whitespace() {
+            if let Some(r) = cur.take() {
+                runs.push(r);
+            }
+            continue;
+        }
+        let cjk = is_cjk_like(ch);
+        match cur {
+            Some((s, _, prev_cjk)) if prev_cjk == cjk => cur = Some((s, abs_e, cjk)),
+            Some(r) => {
+                runs.push(r);
+                cur = Some((abs_s, abs_e, cjk));
+            }
+            None => cur = Some((abs_s, abs_e, cjk)),
+        }
+    }
+    if let Some(r) = cur {
+        runs.push(r);
+    }
+    runs
+}
+
+/// Project NFC script runs onto non-whitespace line tokens with zero duplicate/dropped tokens.
+fn build_line_words_from_utf8(
+    user_nfc: &str,
+    line_byte_span: (usize, usize),
+    tok_spans: &[(usize, usize)],
+    token_base: usize,
+) -> Vec<LyricWordSpec> {
+    let (line_s, line_e) = line_byte_span;
+    let runs = script_word_runs(&user_nfc[line_s..line_e], line_s);
+    if runs.is_empty() || tok_spans.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::with_capacity(runs.len());
+    let mut tok_cur = 0usize;
+    let mut run_i = 0usize;
+    while run_i < runs.len() && tok_cur < tok_spans.len() {
+        let (seg_s, mut seg_e, mut is_cjk) = runs[run_i];
+        while tok_cur < tok_spans.len() && tok_spans[tok_cur].1 <= seg_s {
+            tok_cur += 1;
+        }
+        if tok_cur >= tok_spans.len() || tok_spans[tok_cur].0 >= seg_e {
+            run_i += 1;
+            continue;
+        }
+        let w_tok_start = tok_cur;
+        while tok_cur < tok_spans.len() && tok_spans[tok_cur].0 < seg_e {
+            let tok_end = tok_spans[tok_cur].1;
+            tok_cur += 1;
+            // If a single BPE token straddles into the next adjacent run, merge cleanly without duplicating.
+            while run_i + 1 < runs.len() && tok_end > runs[run_i + 1].0 {
+                run_i += 1;
+                seg_e = runs[run_i].1;
+                is_cjk = false;
+            }
+        }
+        let w_tok_end = tok_cur;
+        if is_cjk {
+            // Split CJK/Kana/Hangul run at valid UTF-8 BPE token boundaries.
+            let mut acc_start = w_tok_start;
+            let mut acc_bytes_s = tok_spans[w_tok_start].0;
+            for (idx, &(_, tok_be)) in tok_spans.iter().enumerate().take(w_tok_end).skip(w_tok_start) {
+                let s_b = acc_bytes_s.max(seg_s);
+                let e_b = tok_be.min(seg_e);
+                if let Some(sub) = user_nfc.get(s_b..e_b) {
+                    let trimmed = sub.trim();
+                    if !trimmed.is_empty() {
+                        words.push(LyricWordSpec {
+                            text: trimmed.to_string(),
+                            token_start: token_base + acc_start,
+                            token_end: token_base + idx + 1,
+                        });
+                    }
+                    acc_start = idx + 1;
+                    acc_bytes_s = tok_be;
+                }
+            }
+        } else {
+            let text = user_nfc[seg_s..seg_e].trim();
+            if !text.is_empty() {
+                words.push(LyricWordSpec {
+                    text: text.to_string(),
+                    token_start: token_base + w_tok_start,
+                    token_end: token_base + w_tok_end,
+                });
+            }
+        }
+        run_i += 1;
+    }
+    words
+}
+
+fn build_lyrics_alignment(
+    header_prefix: &str,
+    lyrics: &str,
+    user_seg_start_prefix_idx: usize,
+    seg_bytes: &[Vec<u8>],
+) -> Option<PreparedLyricsAlignment> {
+    let user_nfc_bytes: Vec<u8> = seg_bytes.iter().flat_map(|b| b.iter().copied()).collect();
+    let user_nfc = String::from_utf8(user_nfc_bytes).ok()?;
+    let lyrics_start = voice_tokenizer::nfc_string(header_prefix).len();
+    let lyrics_end = lyrics_start.checked_add(voice_tokenizer::nfc_string(lyrics).len())?;
+    let lyrics_nfc = user_nfc.get(lyrics_start..lyrics_end)?;
+
+    let mut line_specs: Vec<(usize, usize, String)> = Vec::new();
+    let mut off = lyrics_start;
+    for raw_line in lyrics_nfc.split('\n') {
+        let raw_len = raw_line.len();
+        let trimmed = raw_line.trim();
+        let is_tag = trimmed.starts_with('[') && trimmed.ends_with(']');
+        if !trimmed.is_empty() && !is_tag {
+            let lead_ws = raw_line.len() - raw_line.trim_start().len();
+            line_specs.push((off + lead_ws, off + lead_ws + trimmed.len(), trimmed.to_string()));
+        }
+        off += raw_len + 1;
+    }
+    if line_specs.is_empty() {
+        return None;
+    }
+
+    let mut per_line: Vec<Vec<(usize, (usize, usize))>> = vec![Vec::new(); line_specs.len()];
+    let mut cursor = 0usize;
+    let mut line_cursor = 0usize;
+    for (tok_i, bytes) in seg_bytes.iter().enumerate() {
+        let tok_start = cursor;
+        let tok_end = cursor + bytes.len();
+        cursor = tok_end;
+        if is_ws_in_nfc(&user_nfc, tok_start, tok_end) {
+            continue;
+        }
+        while line_cursor < line_specs.len() && line_specs[line_cursor].1 <= tok_start {
+            line_cursor += 1;
+        }
+        if let Some(&(ls, le, _)) = line_specs.get(line_cursor) {
+            if tok_start < le && tok_end > ls {
+                per_line[line_cursor].push((user_seg_start_prefix_idx + tok_i, (tok_start, tok_end)));
+            }
+        }
+    }
+
+    let mut prefix_token_indices = Vec::new();
+    let mut lines = Vec::new();
+    for ((ls, le, text), toks) in line_specs.into_iter().zip(per_line) {
+        if toks.is_empty() {
+            continue;
+        }
+        let token_start = prefix_token_indices.len();
+        let spans: Vec<(usize, usize)> = toks.iter().map(|&(_, sp)| sp).collect();
+        let words = build_line_words_from_utf8(&user_nfc, (ls, le), &spans, token_start);
+        prefix_token_indices.extend(toks.iter().map(|&(idx, _)| idx));
+        let token_end = prefix_token_indices.len();
+        let line_index = lines.len();
+        lines.push(LyricLineSpec { line_index, text, token_start, token_end, words });
+    }
+    (!lines.is_empty()).then_some(PreparedLyricsAlignment { prefix_token_indices, lines })
+}
+
 /// Build deterministic `<think>...</think>\n\n` chat prompt and varlen encoder token sequences.
 /// Special tokens are inserted programmatically by ID; user text uses `encode_plain_text` only.
 pub fn prepare_song(
@@ -105,19 +304,32 @@ pub fn prepare_song(
     let user_body = format!("# Caption\n{caption}\n\n# Lyric\n{lyrics}\n");
     if user_body.chars().count() > 4096 { return Err(invalid("caption and lyrics exceed 4096-character limit")); }
     let think_body = format!("\nbpm: {bpm_s}\ncaption: {caption}\nduration: {dur_text}\nkeyscale: {key_s}\nlanguage: {lang}\ntimesignature: {ts_s}\n");
+    let user_segment = format!("user\n{user_body}\n\n# Reference\nnone\nuse_abc: false");
+    let prefix_before_lyrics = format!("user\n# Caption\n{caption}\n\n# Lyric\n");
 
     let mut lm_prefix_ids = Vec::with_capacity(256);
-    for (tok, text) in [
+    let mut lyric_align = None;
+    for (seg_idx, (tok, text)) in [
         (sp.im_start, "system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:"),
         (sp.im_end, "\n"),
-        (sp.im_start, &format!("user\n{user_body}\n\n# Reference\nnone\nuse_abc: false")),
+        (sp.im_start, user_segment.as_str()),
         (sp.im_end, "\n"),
         (sp.im_start, "assistant\n"),
         (sp.think_start, &think_body),
         (sp.think_end, "\n\n"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         lm_prefix_ids.push(tok);
-        lm_prefix_ids.extend(tokenizer.encode_plain_text(text));
+        if seg_idx == 2 {
+            let start_idx = lm_prefix_ids.len();
+            let (seg_ids, seg_bytes) = tokenizer.encode_plain_text_with_tokens(text);
+            lyric_align = build_lyrics_alignment(&prefix_before_lyrics, lyrics, start_idx, &seg_bytes);
+            lm_prefix_ids.extend(seg_ids);
+        } else {
+            lm_prefix_ids.extend(tokenizer.encode_plain_text(text));
+        }
     }
     let min_target_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4).floor().clamp(2.0, max_frames as f64) as usize;
     if lm_prefix_ids.len().checked_add(min_target_frames).is_none_or(|t| t > cfg.capacity) {
@@ -141,7 +353,7 @@ pub fn prepare_song(
     let prompt_ids = encode_truncated_with_trailing(&prompt_text, tokenizer, &trailing, p_max.min(budget - min_side))?;
     let lyrics_ids = encode_truncated_with_trailing(&lyrics_text, tokenizer, &trailing, l_max.min(budget - prompt_ids.len()))?;
     debug_assert!(prompt_ids.ends_with(&trailing) && lyrics_ids.ends_with(&trailing) && prompt_ids.len() + lyrics_ids.len() <= budget);
-    Ok(PreparedSong { lm_prefix_ids, prompt_ids, lyrics_ids, target_frames, resolved_language: lang, caption: caption.to_string(), lyrics: lyrics.to_string() })
+    Ok(PreparedSong { lm_prefix_ids, prompt_ids, lyrics_ids, target_frames, resolved_language: lang, caption: caption.to_string(), lyrics: lyrics.to_string(), lyric_align })
 }
 
 #[cfg(test)]
@@ -224,5 +436,83 @@ mod tests {
                 "expected error for max_duration_secs={bad}"
             );
         }
+    }
+
+    #[test]
+    fn prepares_lyric_alignment_across_scripts_sections_and_multibyte_utf8() {
+        let tok = ByteLevelBpeTokenizer::from_tokenizer_json_bytes(&mini_tokenizer_json()).unwrap();
+        let sp = AceSpecialTokens { eos: 248_044, im_start: 248_045, im_end: 248_046, think_start: 248_068, think_end: 248_069, music_first: 248_077, music_count: 32_768 };
+        let cfg = varlen_cfg(2048, 256, 384, 510);
+        let mk_prompt = |caption: &str, lyrics: &str| SongPrompt {
+            caption: caption.into(), lyrics: lyrics.into(), duration_secs: 4.0, max_duration_secs: None,
+            bpm: Some(118), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None,
+        };
+
+        // Instrumental & tag-only lyrics produce None.
+        for inst in ["", "   ", "[Instrumental]", "[Intro]\n\n[Outro]"] {
+            assert!(prepare_song(&mk_prompt("piano", inst), &tok, sp, &cfg, 768).unwrap().lyric_align.is_none());
+        }
+
+        // English pop with section headers, contraction, and exact prefix token preservation.
+        let en = mk_prompt("pop # Lyric\nfake", "[Intro]\n\n[Verse]\nGolden sun, don't stop\n\n[Chorus]\nTurn the radio up");
+        let en_prep = prepare_song(&en, &tok, sp, &cfg, 768).unwrap();
+        let en_al = en_prep.lyric_align.as_ref().unwrap();
+        assert_eq!(en_al.lines.len(), 2);
+        assert_eq!((en_al.lines[0].line_index, en_al.lines[0].text.as_str()), (0, "Golden sun, don't stop"));
+        assert_eq!((en_al.lines[1].line_index, en_al.lines[1].text.as_str()), (1, "Turn the radio up"));
+        assert_eq!(en_al.lines[0].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), vec!["Golden", "sun,", "don't", "stop"]);
+        assert_eq!(en_al.lines[1].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), vec!["Turn", "the", "radio", "up"]);
+        // Verify lm_prefix_ids is byte-identical to plain encoding without alignment.
+        let mut expected_prefix = Vec::new();
+        let user_body = format!("# Caption\n{}\n\n# Lyric\n{}\n", en.caption.trim(), en.lyrics);
+        let think_body = "\nbpm: 118\ncaption: pop # Lyric\nfake\nduration: 4\nkeyscale: C major\nlanguage: en\ntimesignature: 4/4\n";
+        for (s, t) in [
+            (sp.im_start, "system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:"),
+            (sp.im_end, "\n"),
+            (sp.im_start, &format!("user\n{user_body}\n\n# Reference\nnone\nuse_abc: false")),
+            (sp.im_end, "\n"),
+            (sp.im_start, "assistant\n"),
+            (sp.think_start, think_body),
+            (sp.think_end, "\n\n"),
+        ] {
+            expected_prefix.push(s);
+            expected_prefix.extend(tok.encode_plain_text(t));
+        }
+        assert_eq!(en_prep.lm_prefix_ids, expected_prefix);
+
+        // Chinese & Japanese multi-byte UTF-8 chars merge incomplete byte fragments cleanly.
+        for (lyrics, exp_l0, exp_words) in [
+            ("[Verse]\n雨点敲打\n末班车", "雨点敲打", vec!["雨", "点", "敲", "打"]),
+            ("[Chorus]\n夜空の星", "夜空の星", vec!["夜", "空", "の", "星"]),
+        ] {
+            let prep = prepare_song(&mk_prompt("ballad", lyrics), &tok, sp, &cfg, 768).unwrap();
+            let al = prep.lyric_align.unwrap();
+            assert_eq!(al.lines.len(), if lyrics.contains("末班车") { 2 } else { 1 });
+            assert_eq!(al.lines[0].text, exp_l0);
+            assert_eq!(al.lines[0].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), exp_words);
+            let mut prev_line_end = 0;
+            for line in &al.lines {
+                assert!(line.token_start >= prev_line_end && line.token_start < line.token_end);
+                assert!(line.token_end <= al.prefix_token_indices.len());
+                let mut prev_w = line.token_start;
+                for w in &line.words {
+                    assert!(w.token_start >= prev_w && w.token_start < w.token_end && w.token_end <= line.token_end);
+                    assert!(std::str::from_utf8(w.text.as_bytes()).is_ok() && !w.text.is_empty());
+                    prev_w = w.token_end;
+                }
+                prev_line_end = line.token_end;
+            }
+            assert!(al.prefix_token_indices.iter().all(|&i| i < prep.lm_prefix_ids.len()));
+        }
+
+        // Unicode NBSP splitting, mixed CJK+Latin script runs, and no standalone whitespace tokens.
+        let nbsp = prepare_song(&mk_prompt("pop # Lyric\n# Lyric", "one\u{00a0}two\n我don't stop"), &tok, sp, &cfg, 768).unwrap();
+        let nbsp_al = nbsp.lyric_align.as_ref().unwrap();
+        assert_eq!(nbsp_al.lines.len(), 2);
+        assert_eq!(nbsp_al.lines[0].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), vec!["one", "two"]);
+        assert_eq!(nbsp_al.lines[1].words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), vec!["我", "don't", "stop"]);
+        let nbsp_ids: Vec<u32> = nbsp_al.prefix_token_indices.iter().map(|&i| nbsp.lm_prefix_ids[i]).collect();
+        assert!(!nbsp_ids.contains(&(b' ' as u32)) && !nbsp_ids.contains(&(b'\n' as u32)));
+        assert!(!nbsp_ids.windows(2).any(|w| w == [0xC2, 0xA0]));
     }
 }

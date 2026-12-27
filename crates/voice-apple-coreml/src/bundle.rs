@@ -221,9 +221,7 @@ pub fn resolve_subgraph_model_paths(
     )))
 }
 
-/// Validate a single `<id>.audit.json` file strictly read-only (no symlink, bounded <= 64 KiB,
-/// non-empty, valid JSON object).
-pub fn validate_audit_json(bundle_dir: &Path, subgraph_id: &str) -> Result<(), TtsError> {
+fn read_audit_json_object(bundle_dir: &Path, subgraph_id: &str) -> Result<serde_json::Value, TtsError> {
     if !is_safe_id(subgraph_id) {
         return Err(invalid(format!("unsafe subgraph id: {subgraph_id:?}")));
     }
@@ -260,7 +258,62 @@ pub fn validate_audit_json(bundle_dir: &Path, subgraph_id: &str) -> Result<(), T
             path.display()
         )));
     }
+    Ok(parsed)
+}
+
+/// Validate a single `<id>.audit.json` file strictly read-only (no symlink, bounded <= 64 KiB,
+/// non-empty, valid JSON object).
+pub fn validate_audit_json(bundle_dir: &Path, subgraph_id: &str) -> Result<(), TtsError> {
+    let _ = read_audit_json_object(bundle_dir, subgraph_id)?;
     Ok(())
+}
+
+/// Read optional `outputs.align_attn == [1, cap]` from `<subgraph_id>.audit.json`.
+/// Returns `Ok(None)` when the audit file is absent (unit test fixtures) or omits `align_attn`.
+pub(crate) fn read_lm_align_attn_cap(
+    bundle_dir: &Path,
+    subgraph_id: &str,
+    max_cap: usize,
+) -> Result<Option<usize>, TtsError> {
+    if !is_safe_id(subgraph_id) {
+        return Err(invalid(format!("unsafe subgraph id: {subgraph_id:?}")));
+    }
+    let path = bundle_dir.join(format!("{subgraph_id}.audit.json"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(invalid(format!("stat audit JSON {}: {e}", path.display()))),
+    }
+    let obj = read_audit_json_object(bundle_dir, subgraph_id)?;
+    let parse_cap = |field: &str, expected_n: u64| -> Result<Option<usize>, TtsError> {
+        let Some(raw) = obj.get(field).and_then(|m| m.get("align_attn")) else {
+            return Ok(None);
+        };
+        let arr = raw.as_array().ok_or_else(|| {
+            invalid(format!("{subgraph_id}.audit.json {field}.align_attn must be [n, cap]"))
+        })?;
+        if arr.len() != 2 {
+            return Err(invalid(format!("{subgraph_id}.audit.json {field}.align_attn must have rank 2")));
+        }
+        let n = arr[0].as_u64().ok_or_else(|| invalid("invalid align_attn dim[0]"))?;
+        let cap = arr[1].as_u64().ok_or_else(|| invalid("invalid align_attn dim[1]"))? as usize;
+        if n != expected_n || cap == 0 || cap > max_cap {
+            return Err(invalid(format!(
+                "{subgraph_id}.audit.json {field}.align_attn=[{n}, {cap}] invalid (expected n={expected_n}, max_cap={max_cap})"
+            )));
+        }
+        Ok(Some(cap))
+    };
+    let base_cap = parse_cap("outputs", 1)?;
+    if obj.get("v8_outputs").is_some() {
+        let v8_cap = parse_cap("v8_outputs", voice_ace::dspark::DSPARK_BLOCK_SIZE as u64)?;
+        if v8_cap != base_cap {
+            return Err(invalid(format!(
+                "{subgraph_id}.audit.json align_attn mismatch: outputs={base_cap:?} v8_outputs={v8_cap:?}"
+            )));
+        }
+    }
+    Ok(base_cap)
 }
 
 /// Resolve and validate available CoreML vocoder `.mlmodelc` directories in `bundle_dir`.

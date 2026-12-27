@@ -481,9 +481,9 @@ fn rollback_gdn_states_overlapped<R, E>(
 }
 
 #[derive(Debug, Clone)]
-pub struct VerifyOutput { pub logits: Vec<f32>, pub eos_logits: Vec<(f32, f32)>, pub taps: Vec<f32>, pub gdn_outs: Vec<Vec<f32>>, pub gdn_traces: Vec<Vec<f32>> }
+pub struct VerifyOutput { pub logits: Vec<f32>, pub eos_logits: Vec<(f32, f32)>, pub taps: Vec<f32>, pub gdn_outs: Vec<Vec<f32>>, pub gdn_traces: Vec<Vec<f32>>, pub align_attn: Option<Vec<f32>> }
 #[derive(Debug, Clone)]
-pub struct VerifySingleOutput { pub logits: Vec<f32>, pub eos_logit: (f32, f32), pub gdn_outs: Vec<Vec<f32>> }
+pub struct VerifySingleOutput { pub logits: Vec<f32>, pub eos_logit: (f32, f32), pub gdn_outs: Vec<Vec<f32>>, pub align_attn: Option<Vec<f32>> }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DsparkStats { pub rounds: usize, pub drafted: usize, pub accepted: usize, pub rollbacks: usize, pub tail_steps: usize }
 #[derive(Debug, Clone)]
@@ -678,6 +678,7 @@ pub struct DsparkSession {
     order_scratch: Vec<usize>,
     block_toks: Vec<usize>,
     draft_hist: Vec<usize>,
+    align_collector: Option<crate::pipeline::align::AlignAttnCollector>,
     pool: OverlappedWorkerPool,
 }
 
@@ -736,7 +737,7 @@ impl DsparkSession {
             poisoned: false,
             initial_progress_emitted: false,
             gdn_scratch: vec![vec![0.0f32; exp_gdn]; n_visits],
-            verify: VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new() },
+            verify: VerifyOutput { logits: Vec::new(), eos_logits: Vec::new(), taps: Vec::new(), gdn_outs: Vec::new(), gdn_traces: Vec::new(), align_attn: None },
             draft_row: vec![0.0f32; v],
             draft_probs: vec![vec![0.0f32; v]; b - 1],
             target_row: vec![0.0f32; v + 2],
@@ -744,8 +745,23 @@ impl DsparkSession {
             order_scratch: Vec::with_capacity(v + 2),
             block_toks: Vec::with_capacity(b),
             draft_hist: Vec::with_capacity(max_tokens + b),
+            align_collector: None,
             pool: OverlappedWorkerPool::new("dspark-cpu", 3),
         })
+    }
+
+    pub(crate) fn attach_align_collector(
+        &mut self,
+        mut collector: crate::pipeline::align::AlignAttnCollector,
+        first_align_row: &[f32],
+    ) -> Result<(), TtsError> {
+        collector.push_row(first_align_row)?;
+        self.align_collector = Some(collector);
+        Ok(())
+    }
+
+    pub(crate) fn take_align_collector(&mut self) -> Option<crate::pipeline::align::AlignAttnCollector> {
+        self.align_collector.take()
     }
 
     pub fn tokens(&self) -> &[usize] { &self.history }
@@ -883,6 +899,10 @@ impl DsparkSession {
                     }
                     break;
                 }
+                if let Some(col) = self.align_collector.as_mut() {
+                    let row = single.align_attn.as_deref().ok_or_else(|| invalid("verify_single missing align_attn"))?;
+                    col.push_row(row)?;
+                }
                 self.history.push(next);
                 if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
                 if self.history.len() >= self.max_tokens {
@@ -937,6 +957,14 @@ impl DsparkSession {
             if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_vcpu) {
                 p.verify_cpu_us += crate::perf::elapsed_us(t0);
             }
+            if let Some(col) = self.align_collector.as_ref() {
+                let cap = col.prefix_cap;
+                let a = self.verify.align_attn.as_deref().ok_or_else(|| invalid("verify_block missing align_attn"))?;
+                if a.len() != b * cap {
+                    return Err(invalid(format!("verify_block align_attn len {} != {}", a.len(), b * cap)));
+                }
+                ensure_finite("verify align_attn", a)?;
+            }
             let taps_dim = self.verify.taps.len() / b;
             self.stats.rounds += 1;
             self.stats.drafted += b - 1;
@@ -960,6 +988,11 @@ impl DsparkSession {
                     m = slot + 1;
                     if accept {
                         self.history.push(d_tok);
+                        if let Some(col) = self.align_collector.as_mut() {
+                            let cap = col.prefix_cap;
+                            let row = &self.verify.align_attn.as_deref().unwrap()[slot * cap..(slot + 1) * cap];
+                            col.push_row(row)?;
+                        }
                         self.stats.accepted += 1;
                         if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
                         continue;
@@ -973,6 +1006,11 @@ impl DsparkSession {
                         stopped = true;
                     } else {
                         self.history.push(repl);
+                        if let Some(col) = self.align_collector.as_mut() {
+                            let cap = col.prefix_cap;
+                            let row = &self.verify.align_attn.as_deref().unwrap()[slot * cap..(slot + 1) * cap];
+                            col.push_row(row)?;
+                        }
                         if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
                     }
                     break;
@@ -983,6 +1021,11 @@ impl DsparkSession {
                     stopped = true;
                 } else {
                     self.history.push(bonus);
+                    if let Some(col) = self.align_collector.as_mut() {
+                        let cap = col.prefix_cap;
+                        let row = &self.verify.align_attn.as_deref().unwrap()[slot * cap..(slot + 1) * cap];
+                        col.push_row(row)?;
+                    }
                     if let Some(cb) = on_progress.as_deref_mut() { cb(self.history.len(), self.max_tokens); }
                 }
             }
@@ -1052,6 +1095,9 @@ impl DsparkSession {
                     if let Some(cb) = on_progress.as_deref_mut() {
                         cb(self.history.len(), self.history.len());
                     }
+                }
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
                 }
                 break;
             }

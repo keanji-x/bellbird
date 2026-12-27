@@ -29,7 +29,8 @@ use voice_hal::plugin_abi::{
 use voice_runtime::{AccelBackend, AccelBackendHealth, AccelTarget, CompiledSubgraph, PerfHint};
 
 use crate::bundle::{
-    resolve_subgraph_model_paths, supports_physical_subshard_chain, DEFAULT_MAX_CHAIN_SHARDS,
+    read_lm_align_attn_cap, resolve_subgraph_model_paths, supports_physical_subshard_chain,
+    DEFAULT_MAX_CHAIN_SHARDS,
 };
 use crate::common::{LazyCoreMlFn, ANE_UNITS};
 use crate::cpu_stages::{
@@ -456,6 +457,7 @@ impl CoreMlAccelBackend {
                 let decode_1 = LazyCoreMlFn::new_tagged(mlc.clone(), Some("decode_1"), subgraph_id, "pri");
                 let verify_8 = LazyCoreMlFn::new_tagged(mlc, Some("verify_8"), subgraph_id, "pri");
                 let has_tap = matches!(subgraph_id, "music0" | "music1" | "music4" | "music5");
+                let align_attn_cap = read_lm_align_attn_cap(graph_dir, subgraph_id, self.cfg.capacity)?;
                 let cap = self.cfg.capacity;
                 let slots = Box::new(Mutex::new([const { None }; RECURRENT_MAX_SLOTS as usize]));
                 SubgraphKind::RecurrentLm {
@@ -463,6 +465,7 @@ impl CoreMlAccelBackend {
                     verify_8,
                     capacity: cap,
                     has_tap,
+                    align_attn_cap,
                     slots,
                 }
             }
@@ -521,10 +524,11 @@ struct LmSlotState {
     v_new: Vec<u16>,
     trace_f16: Vec<u16>,
     tap_f16: Vec<u16>,
+    align_f16: Vec<u16>,
 }
 
 impl LmSlotState {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, align_attn_cap: Option<usize>) -> Self {
         Self {
             c: std::array::from_fn(|_| vec![0u16; LM_CONV_ELEMS]),
             g: std::array::from_fn(|_| vec![0u16; LM_GDN_STATE_ELEMS]),
@@ -541,6 +545,7 @@ impl LmSlotState {
             v_new: vec![0u16; 2 * 16 * 256],
             trace_f16: vec![0u16; DSPARK_TRACE_ROWS_PER_SHARD * 128],
             tap_f16: vec![0u16; 8 * LM_WIDTH],
+            align_f16: vec![0u16; align_attn_cap.map_or(0, |cap| 8 * cap)],
         }
     }
 
@@ -627,6 +632,7 @@ enum SubgraphKind {
         verify_8: LazyCoreMlFn,
         capacity: usize,
         has_tap: bool,
+        align_attn_cap: Option<usize>,
         slots: Box<Mutex<[Option<Box<LmSlotState>>; RECURRENT_MAX_SLOTS as usize]>>,
     },
     DsparkKvPair {
@@ -995,9 +1001,10 @@ impl CompiledSubgraph for CoreMlCompiledSubgraph {
                 verify_8,
                 capacity,
                 has_tap,
+                align_attn_cap,
                 slots,
             } => self.run_recurrent_lm(
-                decode_1, verify_8, *capacity, *has_tap, slots, inputs, outputs, params,
+                decode_1, verify_8, *capacity, *has_tap, *align_attn_cap, slots, inputs, outputs, params,
             ),
 
             SubgraphKind::DsparkKvPair {
@@ -1016,6 +1023,7 @@ impl CoreMlCompiledSubgraph {
         step: usize,
         check_trace: bool,
         check_tap: bool,
+        check_align_cap: Option<usize>,
     ) -> Result<(), String> {
         check_f16_slice_finite("lm.hidden_out", &st.ho_f16[..step * LM_WIDTH])
             .map_err(|e| e.to_string())?;
@@ -1034,6 +1042,10 @@ impl CoreMlCompiledSubgraph {
             check_f16_slice_finite("lm.tap_out", &st.tap_f16[..step * LM_WIDTH])
                 .map_err(|e| e.to_string())?;
         }
+        if let Some(cap) = check_align_cap {
+            check_f16_slice_finite("lm.align_attn", &st.align_f16[..step * cap])
+                .map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -1046,15 +1058,17 @@ impl CoreMlCompiledSubgraph {
         step: usize,
         is_verify: bool,
         has_tap: bool,
+        align_attn_cap: Option<usize>,
         h_data: &[f32],
         c_data: &[f32],
         ctrl_w: usize,
         gdn_ov: Option<&[f32]>,
         outputs: &mut [TensorOut],
-        mut predict_step: impl FnMut(&mut LmSlotState, usize, bool, Option<&([Vec<u16>; LM_GDN_LAYERS], [Vec<u16>; LM_GDN_LAYERS])>, bool) -> Result<(), String>,
+        mut predict_step: impl FnMut(&mut LmSlotState, usize, bool, Option<&([Vec<u16>; LM_GDN_LAYERS], [Vec<u16>; LM_GDN_LAYERS])>, bool, bool) -> Result<(), String>,
     ) -> Result<(), String> {
         let wants_trace = outputs.iter().any(|o| o.name.to_str().ok() == Some("gdn_trace"));
         let wants_tap = outputs.iter().any(|o| o.name.to_str().ok() == Some("tap_out"));
+        let wants_align = outputs.iter().any(|o| o.name.to_str().ok() == Some("align_attn"));
         let ov_bufs = match gdn_ov {
             Some(ov) => {
                 let mut ov_c = std::array::from_fn(|_| vec![0u16; LM_CONV_ELEMS]);
@@ -1066,7 +1080,7 @@ impl CoreMlCompiledSubgraph {
         };
 
         let had_existing = slot_opt.is_some();
-        let st = slot_opt.get_or_insert_with(|| Box::new(LmSlotState::new(capacity)));
+        let st = slot_opt.get_or_insert_with(|| Box::new(LmSlotState::new(capacity, align_attn_cap)));
         let mask_w = capacity + step;
         let mut committed_any = false;
         let mut off = 0usize;
@@ -1103,12 +1117,13 @@ impl CoreMlCompiledSubgraph {
                 }
                 let use_zero_state = off == 0 && pos == 0 && had_existing;
                 let step_ov = if off == 0 { ov_bufs.as_ref() } else { None };
-                predict_step(st, step, use_zero_state, step_ov, is_verify && has_tap)?;
+                predict_step(st, step, use_zero_state, step_ov, is_verify && has_tap, wants_align)?;
                 Self::check_lm_step_outputs_finite(
                     st,
                     step,
                     is_verify && wants_trace,
                     is_verify && has_tap && wants_tap,
+                    wants_align.then_some(align_attn_cap).flatten(),
                 )?;
                 Ok(())
             })() {
@@ -1154,6 +1169,14 @@ impl CoreMlCompiledSubgraph {
                             &mut out.data[off * LM_WIDTH..(off + step) * LM_WIDTH],
                         )?;
                     }
+                    Some("align_attn") => {
+                        let cap = align_attn_cap
+                            .ok_or_else(|| "align_attn unavailable".to_string())?;
+                        checked_f16_to_f32(
+                            &st.align_f16[..step * cap],
+                            &mut out.data[off * cap..(off + step) * cap],
+                        )?;
+                    }
                     _ => {}
                 }
             }
@@ -1162,7 +1185,7 @@ impl CoreMlCompiledSubgraph {
 
         for out in outputs.iter_mut() {
             match out.name.to_str().ok() {
-                Some("hidden_out") | Some("tap_out") => {}
+                Some("hidden_out") | Some("tap_out") | Some("align_attn") => {}
                 Some("gdn_out") => pack_ane_f16_to_gdn_out(&st.c, &st.g, out.data)?,
                 Some("gdn_trace") => checked_f16_to_f32(&st.trace_f16, out.data)?,
                 other => return Err(format!("unexpected LM output {other:?}")),
@@ -1293,6 +1316,7 @@ impl CoreMlCompiledSubgraph {
         verify_8: &LazyCoreMlFn,
         capacity: usize,
         has_tap: bool,
+        align_attn_cap: Option<usize>,
         slots: &Mutex<[Option<Box<LmSlotState>>; RECURRENT_MAX_SLOTS as usize]>,
         inputs: &[TensorIn],
         outputs: &mut [TensorOut],
@@ -1346,6 +1370,14 @@ impl CoreMlCompiledSubgraph {
                         return Err(format!("{}: gdn_trace shape mismatch", self.subgraph_id));
                     }
                 }
+                Some("align_attn") => {
+                    let cap = align_attn_cap
+                        .ok_or_else(|| format!("{}: align_attn unavailable", self.subgraph_id))?;
+                    let (on, oc) = validate_2d("align_attn", out.rank, out.dims, out.data.len())?;
+                    if on != n || oc != cap {
+                        return Err(format!("{}: align_attn shape mismatch", self.subgraph_id));
+                    }
+                }
                 other => {
                     return Err(format!("{}: unexpected output {other:?}", self.subgraph_id));
                 }
@@ -1365,12 +1397,13 @@ impl CoreMlCompiledSubgraph {
             step,
             is_verify,
             has_tap,
+            align_attn_cap,
             h_in.data,
             c_in.data,
             ctrl_w,
             gdn_ov.map(|ov| ov.data),
             outputs,
-            |st, step, use_zero_state, step_ov, with_tap| {
+            |st, step, use_zero_state, step_ov, with_tap, wants_align| {
                 let step_u = step as u32;
                 let mask_w = capacity + step;
                 let zero_c;
@@ -1467,23 +1500,45 @@ impl CoreMlCompiledSubgraph {
                 let o_vn =
                     CoreMlOutput::f16(c"v_new", &[2, step_u, 256], &mut st.v_new[..2 * step * 256])?;
 
-                match (is_verify, with_tap) {
-                    (false, _) => {
+                let with_align = align_attn_cap.filter(|_| wants_align);
+                match (is_verify, with_tap, with_align) {
+                    (false, _, None) => {
                         let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn];
                         model.predict_no_flush(&c_ins, &mut c_outs)?;
                     }
-                    (true, false) => {
+                    (false, _, Some(cap)) => {
+                        let o_al = CoreMlOutput::f16(
+                            c"align_attn",
+                            &[1, 1, step_u, cap as u32],
+                            &mut st.align_f16[..step * cap],
+                        )?;
+                        let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_al];
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
+                    }
+                    (true, false, None) => {
                         let o_tr = CoreMlOutput::f16(
                             c"gdn_trace",
                             &[DSPARK_TRACE_ROWS_PER_SHARD as u32, 128],
                             &mut st.trace_f16,
                         )?;
-                        let mut c_outs = [
-                            o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr,
-                        ];
+                        let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr];
                         model.predict_no_flush(&c_ins, &mut c_outs)?;
                     }
-                    (true, true) => {
+                    (true, false, Some(cap)) => {
+                        let o_tr = CoreMlOutput::f16(
+                            c"gdn_trace",
+                            &[DSPARK_TRACE_ROWS_PER_SHARD as u32, 128],
+                            &mut st.trace_f16,
+                        )?;
+                        let o_al = CoreMlOutput::f16(
+                            c"align_attn",
+                            &[1, 1, step_u, cap as u32],
+                            &mut st.align_f16[..step * cap],
+                        )?;
+                        let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr, o_al];
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
+                    }
+                    (true, true, None) => {
                         let o_tr = CoreMlOutput::f16(
                             c"gdn_trace",
                             &[DSPARK_TRACE_ROWS_PER_SHARD as u32, 128],
@@ -1494,10 +1549,26 @@ impl CoreMlCompiledSubgraph {
                             &[1, LM_WIDTH as u32, 1, step_u],
                             &mut st.tap_f16[..step * LM_WIDTH],
                         )?;
-                        let mut c_outs = [
-                            o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr,
-                            o_tap,
-                        ];
+                        let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr, o_tap];
+                        model.predict_no_flush(&c_ins, &mut c_outs)?;
+                    }
+                    (true, true, Some(cap)) => {
+                        let o_tr = CoreMlOutput::f16(
+                            c"gdn_trace",
+                            &[DSPARK_TRACE_ROWS_PER_SHARD as u32, 128],
+                            &mut st.trace_f16,
+                        )?;
+                        let o_tap = CoreMlOutput::f16(
+                            c"tap_out",
+                            &[1, LM_WIDTH as u32, 1, step_u],
+                            &mut st.tap_f16[..step * LM_WIDTH],
+                        )?;
+                        let o_al = CoreMlOutput::f16(
+                            c"align_attn",
+                            &[1, 1, step_u, cap as u32],
+                            &mut st.align_f16[..step * cap],
+                        )?;
+                        let mut c_outs = [o_hidden, o_co0, o_co1, o_co2, o_go0, o_go1, o_go2, o_kn, o_vn, o_tr, o_tap, o_al];
                         model.predict_no_flush(&c_ins, &mut c_outs)?;
                     }
                 }
@@ -1770,7 +1841,7 @@ mod tests {
         let c_in = vec![0.0f32; 16 * ctrl_w];
         let gdn_ov = vec![0.5f32; LM_GDN_SHARD_ELEMS];
 
-        let mut slot = Some(Box::new(LmSlotState::new(cap)));
+        let mut slot = Some(Box::new(LmSlotState::new(cap, None)));
         slot.as_mut().unwrap().c[0].fill(0x3800);
         slot.as_mut().unwrap().g[0].fill(0x3400);
         slot.as_mut().unwrap().k.fill(0x3200);
@@ -1790,12 +1861,14 @@ mod tests {
             8,
             true,
             false,
+            None,
             &h_in,
             &c_in,
             ctrl_w,
             Some(&gdn_ov),
             &mut outs,
-            |st, _step, _zero, ov, _with_tap| {
+            |st, _step, _zero, ov, _with_tap, wants_align| {
+                assert!(!wants_align);
                 saw_ov = ov.is_some();
                 st.co[0].fill(0x7E00); // NaN
                 Ok(())
@@ -1817,12 +1890,13 @@ mod tests {
             8,
             true,
             false,
+            None,
             &h_in,
             &c_in,
             ctrl_w,
             Some(&gdn_ov),
             &mut outs,
-            |st, _step, _zero, _ov, _with_tap| {
+            |st, _step, _zero, _ov, _with_tap, _wants_align| {
                 chunk += 1;
                 st.ho_f16.fill(0x3C00);
                 for l in 0..LM_GDN_LAYERS {
@@ -1844,20 +1918,82 @@ mod tests {
 
     #[test]
     fn check_lm_step_outputs_finite_catches_non_finite_before_commit() {
-        let mut st = LmSlotState::new(32);
-        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, true, true).is_ok());
+        let mut st = LmSlotState::new(32, Some(8));
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, true, true, Some(8)).is_ok());
 
         st.go[1][7] = 0x7E00; // quiet NaN
-        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, true, true).is_err());
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, true, true, None).is_err());
         st.go[1][7] = 0;
 
         st.k_new[5] = 0x7C00; // +Inf
-        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, false, false).is_err());
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, false, false, None).is_err());
         st.k_new[5] = 0;
 
         st.trace_f16[0] = 0xFC00; // -Inf (checked on verify path)
-        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, true, false).is_err());
-        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, false, false).is_ok());
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, true, false, None).is_err());
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, false, false, None).is_ok());
+        st.trace_f16[0] = 0;
+
+        st.align_f16[7] = 0x7E00; // NaN in align_attn
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, false, false, Some(8)).is_err());
+        assert!(CoreMlCompiledSubgraph::check_lm_step_outputs_finite(&st, 8, false, false, None).is_ok());
+    }
+
+    #[test]
+    fn recurrent_lm_tx_unpacks_align_attn_f16_to_f32_and_validates_audit() {
+        let cap = 32;
+        let align_cap = 6usize;
+        let ctrl_w = 64 + cap + 16;
+        let h_in = vec![0.25f32; 16 * LM_WIDTH];
+        let c_in = vec![0.0f32; 16 * ctrl_w];
+        let mut h_out = vec![0.0f32; 16 * LM_WIDTH];
+        let mut a_out = vec![0.0f32; 16 * align_cap];
+        let mut outs = [
+            TensorOut::new(c"hidden_out", &mut h_out, 2, [16, LM_WIDTH as u32, 0, 0]),
+            TensorOut::new(c"align_attn", &mut a_out, 2, [16, align_cap as u32, 0, 0]),
+        ];
+        let mut slot = None;
+        let mut chunk = 0usize;
+        CoreMlCompiledSubgraph::run_recurrent_lm_tx(
+            &mut slot, cap, 0, 16, 8, true, false, Some(align_cap),
+            &h_in, &c_in, ctrl_w, None, &mut outs,
+            |st, step, _zero, _ov, _tap, wants_align| {
+                assert!(wants_align);
+                chunk += 1;
+                st.ho_f16[..step * LM_WIDTH].fill(0x3C00);
+                for l in 0..LM_GDN_LAYERS {
+                    st.co[l].fill(0x3C00);
+                    st.go[l].fill(0x3C00);
+                }
+                st.k_new[..2 * step * 256].fill(0x3C00);
+                st.v_new[..2 * step * 256].fill(0x3C00);
+                let base_bits = if chunk == 1 { 0x3800u16 } else { 0x4000u16 }; // 0.5 vs 2.0
+                st.align_f16[..step * align_cap].fill(base_bits);
+                Ok(())
+            },
+        ).unwrap();
+        assert!(a_out[..8 * align_cap].iter().all(|&v| v == 0.5));
+        assert!(a_out[8 * align_cap..].iter().all(|&v| v == 2.0));
+
+        // Zero allocation when align_attn_cap is None.
+        assert!(LmSlotState::new(cap, None).align_f16.is_empty());
+
+        // Bundle audit reader validates optional [1, cap] and v8 consistency.
+        let dir = std::env::temp_dir().join(format!("voice_apple_coreml_align_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_lm_align_attn_cap(&dir, "music4", 64).unwrap(), None);
+        std::fs::write(dir.join("music4.audit.json"), br#"{"outputs":{"hidden_out":[1,2048]}}"#).unwrap();
+        assert_eq!(read_lm_align_attn_cap(&dir, "music4", 64).unwrap(), None);
+        std::fs::write(dir.join("music4.audit.json"), br#"{"outputs":{"align_attn":[1,16]},"v8_outputs":{"align_attn":[8,16]}}"#).unwrap();
+        assert_eq!(read_lm_align_attn_cap(&dir, "music4", 64).unwrap(), Some(16));
+        std::fs::write(dir.join("music4.audit.json"), br#"{"outputs":{"align_attn":[1,16]},"v8_outputs":{"align_attn":[8,12]}}"#).unwrap();
+        assert!(read_lm_align_attn_cap(&dir, "music4", 64).is_err());
+        std::fs::write(dir.join("music4.audit.json"), br#"{"outputs":{"align_attn":[1,16]},"v8_outputs":{"align_attn":[4,16]}}"#).unwrap();
+        assert!(read_lm_align_attn_cap(&dir, "music4", 64).is_err());
+        std::fs::write(dir.join("music4.audit.json"), br#"{"outputs":{"align_attn":[1,99]}}"#).unwrap();
+        assert!(read_lm_align_attn_cap(&dir, "music4", 64).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use voice_contract::{CancelToken, TtsError};
 use crate::{
     assets::AceAssets,
     config::{AceConfig, LM_VOCAB, LM_WIDTH},
-    invalid, Flash,
+    invalid, Flash, RecurrentExtArgs,
 };
 
 const SHARD_IDS: [&str; 8] = [
@@ -228,10 +228,14 @@ impl<'a> RecurrentRunner<'a> {
         pos: usize,
         n: usize,
         fill_initial: &mut FillInitialFn<'_>,
+        align_target: Option<(usize, usize)>,
+        align_out: Option<&mut Vec<f32>>,
     ) -> Result<(), TtsError> {
         let ctrl = control_rows_direct(pos, n, self.cfg.capacity, self.ctrl_w)?;
         let span = n * LM_WIDTH;
         self.next_x.resize(span, 0.0);
+        let mut align_captured = false;
+        let mut align_slot = align_out;
         for (step_idx, &(shard_idx, slot_id)) in self.visits.iter().enumerate() {
             if shard_idx == 2 {
                 if step_idx == 2 {
@@ -241,7 +245,15 @@ impl<'a> RecurrentRunner<'a> {
                 }
                 ortho_inject_cpu(hidden, &self.write, self.decay, n);
             }
-            self.model.run_recurrent_slot(
+            let align_buf = match (align_slot.as_deref_mut(), align_target) {
+                (Some(buf), Some((a_shard, a_cap))) if shard_idx == a_shard && !align_captured => {
+                    align_captured = true;
+                    buf.resize(n * a_cap, 0.0);
+                    Some(&mut buf[..n * a_cap])
+                }
+                _ => None,
+            };
+            self.model.run_recurrent_slot_ext(
                 SHARD_IDS[shard_idx],
                 hidden,
                 &ctrl,
@@ -249,6 +261,7 @@ impl<'a> RecurrentRunner<'a> {
                 slot_id,
                 pos,
                 &mut self.next_x[..span],
+                RecurrentExtArgs { align_attn_out: align_buf, ..RecurrentExtArgs::default() },
                 self.cancel,
             )?;
             std::mem::swap(hidden, &mut self.next_x);
@@ -262,24 +275,39 @@ impl<'a> RecurrentRunner<'a> {
         prefix_len: usize,
         pf_chunk: usize,
         fill_initial: &mut FillInitialFn<'_>,
-    ) -> Result<Vec<f32>, TtsError> {
+        align_target: Option<(usize, usize)>,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), TtsError> {
         let mut x = vec![0.0f32; pf_chunk * LM_WIDTH];
         let mut step_x = vec![0.0f32; LM_WIDTH];
+        let mut align_chunk = Vec::new();
+        let mut last_align_row = None;
         let mut pos = 0usize;
         while pos < prefix_len {
             if self.cancel.is_cancelled() {
                 return Err(TtsError::Cancelled);
             }
             let n = if pf_chunk > 1 && pos + pf_chunk <= prefix_len { pf_chunk } else { 1 };
+            let is_last = pos + n == prefix_len;
             x.resize(n * LM_WIDTH, 0.0);
             x.copy_from_slice(&prefix[pos * LM_WIDTH..(pos + n) * LM_WIDTH]);
-            self.advance(&mut x, pos, n, fill_initial)?;
-            if pos + n == prefix_len {
+            let want_align = is_last && align_target.is_some();
+            self.advance(
+                &mut x,
+                pos,
+                n,
+                fill_initial,
+                align_target,
+                want_align.then_some(&mut align_chunk),
+            )?;
+            if is_last {
                 step_x.copy_from_slice(&x[(n - 1) * LM_WIDTH..n * LM_WIDTH]);
+                if let Some((_, cap)) = align_target {
+                    last_align_row = Some(align_chunk[(n - 1) * cap..n * cap].to_vec());
+                }
             }
             pos += n;
         }
-        Ok(step_x)
+        Ok((step_x, last_align_row))
     }
 }
 
@@ -293,7 +321,27 @@ pub fn generate_stateful_in_memory(
     max_tokens: usize,
     seed: u64,
     params: SampleParams,
+    on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    cancel: &CancelToken,
+) -> Result<Vec<usize>, TtsError> {
+    generate_stateful_in_memory_with_align(
+        model, assets, cfg, lm_prefix_ids, max_tokens, seed, params, on_progress, None, cancel,
+    )
+}
+
+/// Run in-memory stateful Music LM generation while optionally collecting `align_attn` rows
+/// with exact 1:1 parity against accepted non-EOS `history` tokens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_stateful_in_memory_with_align(
+    model: &Flash,
+    assets: &AceAssets,
+    cfg: &AceConfig,
+    lm_prefix_ids: &[u32],
+    max_tokens: usize,
+    seed: u64,
+    params: SampleParams,
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
+    mut align_collector: Option<&mut super::align::AlignAttnCollector>,
     cancel: &CancelToken,
 ) -> Result<Vec<usize>, TtsError> {
     model.verify_bound_assets(cfg, assets)?;
@@ -312,6 +360,7 @@ pub fn generate_stateful_in_memory(
     let decay = assets.loop_decay();
     let norm_w = assets.lm_norm_weight();
     let (emb_eos, emb_im_end) = assets.eos_embeddings()?;
+    let align_target = align_collector.as_ref().map(|c| (c.shard_idx, c.prefix_cap));
 
     let mut runner = RecurrentRunner::new(model, cfg, ctrl_w, &visits, decay, pf_chunk, cancel);
     let mut fill_initial = |pos: usize, dst: &mut [f32]| -> Result<(), TtsError> {
@@ -320,7 +369,8 @@ pub fn generate_stateful_in_memory(
         }
         Ok(())
     };
-    let mut step_x = runner.prefill_prefix(&prefix_emb, prefix_len, pf_chunk, &mut fill_initial)?;
+    let (mut step_x, mut pending_align) =
+        runner.prefill_prefix(&prefix_emb, prefix_len, pf_chunk, &mut fill_initial, align_target)?;
 
     let (mut rng_seed, mut history) = (seed, Vec::with_capacity(max_tokens));
     for step in 0..max_tokens {
@@ -341,12 +391,22 @@ pub fn generate_stateful_in_memory(
             break; // eos (LM_VOCAB) or im_end (LM_VOCAB + 1)
         }
         history.push(id);
+        if let (Some(col), Some(row)) = (align_collector.as_deref_mut(), pending_align.as_deref()) {
+            col.push_row(row)?;
+        }
         if let Some(cb) = on_progress.as_deref_mut() {
             cb(history.len(), max_tokens);
         }
         if step + 1 == max_tokens { break; }
         assets.embed_lm_music(id, &mut step_x)?;
-        runner.advance(&mut step_x, prefix_len + step, 1, &mut fill_initial)?;
+        runner.advance(
+            &mut step_x,
+            prefix_len + step,
+            1,
+            &mut fill_initial,
+            align_target,
+            pending_align.as_mut(),
+        )?;
     }
     Ok(history)
 }
