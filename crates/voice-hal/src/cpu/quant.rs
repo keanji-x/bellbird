@@ -159,6 +159,264 @@ pub fn f16_from_f32_finite(value: f32) -> u16 {
     sign | mag
 }
 
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+unsafe fn fcvtl_4h(h: core::arch::aarch64::uint16x4_t) -> core::arch::aarch64::float32x4_t {
+    let v: core::arch::aarch64::float32x4_t;
+    core::arch::asm!(
+        "fcvtl {out:v}.4s, {inp:v}.4h",
+        inp = in(vreg) h,
+        out = lateout(vreg) v,
+        options(pure, nomem, nostack),
+    );
+    v
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+unsafe fn fcvtn_4s(v: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::uint16x4_t {
+    let h: core::arch::aarch64::uint16x4_t;
+    core::arch::asm!(
+        "fcvtn {out:v}.4h, {inp:v}.4s",
+        inp = in(vreg) v,
+        out = lateout(vreg) h,
+        options(pure, nomem, nostack),
+    );
+    h
+}
+
+/// Clamp finite overflow (`|v| > 65504.0`) to `±65504.0` while preserving `±Inf`, `NaN`, and `-0.0`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+#[inline]
+unsafe fn clamp_finite_f16_neon(
+    v: core::arch::aarch64::float32x4_t,
+    hi: core::arch::aarch64::float32x4_t,
+    lo: core::arch::aarch64::float32x4_t,
+    v_inf: core::arch::aarch64::float32x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{vabsq_f32, vbslq_f32, vcltq_f32, vmaxq_f32, vminq_f32};
+    let is_finite = vcltq_f32(vabsq_f32(v), v_inf);
+    let clamped = vmaxq_f32(vminq_f32(v, hi), lo);
+    vbslq_f32(is_finite, clamped, v)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+unsafe fn f32_slice_to_f16_neon(src: &[f32], dst: &mut [u16]) {
+    use core::arch::aarch64::{vdupq_n_f32, vld1q_f32, vst1_u16};
+    let n = src.len();
+    let mut i = 0usize;
+    let hi = vdupq_n_f32(65504.0);
+    let lo = vdupq_n_f32(-65504.0);
+    let v_inf = vdupq_n_f32(f32::INFINITY);
+    while i + 4 <= n {
+        let v = clamp_finite_f16_neon(vld1q_f32(src.as_ptr().add(i)), hi, lo, v_inf);
+        vst1_u16(dst.as_mut_ptr().add(i), fcvtn_4s(v));
+        i += 4;
+    }
+    while i < n {
+        dst[i] = f16_from_f32_finite(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+unsafe fn f16_slice_to_f32_neon(src: &[u16], dst: &mut [f32]) {
+    use core::arch::aarch64::{vld1_u16, vst1q_f32};
+    let n = src.len();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        vst1q_f32(dst.as_mut_ptr().add(i), fcvtl_4h(vld1_u16(src.as_ptr().add(i))));
+        i += 4;
+    }
+    while i < n {
+        dst[i] = f16_to_f32(src[i]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+unsafe fn pack_2d_f32_to_transposed_f16_neon(src: &[f32], n: usize, c: usize, dst: &mut [u16]) {
+    use core::arch::aarch64::{
+        vdupq_n_f32, vld1q_f32, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1_u16,
+        vtrn1q_f32, vtrn2q_f32, vzip1q_f64, vzip2q_f64,
+    };
+    let hi = vdupq_n_f32(65504.0);
+    let lo = vdupq_n_f32(-65504.0);
+    let v_inf = vdupq_n_f32(f32::INFINITY);
+    let mut r = 0usize;
+    while r + 4 <= n {
+        let mut ch = 0usize;
+        while ch + 4 <= c {
+            let f0 = clamp_finite_f16_neon(vld1q_f32(src.as_ptr().add(r * c + ch)), hi, lo, v_inf);
+            let f1 = clamp_finite_f16_neon(vld1q_f32(src.as_ptr().add((r + 1) * c + ch)), hi, lo, v_inf);
+            let f2 = clamp_finite_f16_neon(vld1q_f32(src.as_ptr().add((r + 2) * c + ch)), hi, lo, v_inf);
+            let f3 = clamp_finite_f16_neon(vld1q_f32(src.as_ptr().add((r + 3) * c + ch)), hi, lo, v_inf);
+            let t0 = vreinterpretq_f64_f32(vtrn1q_f32(f0, f1));
+            let t1 = vreinterpretq_f64_f32(vtrn2q_f32(f0, f1));
+            let t2 = vreinterpretq_f64_f32(vtrn1q_f32(f2, f3));
+            let t3 = vreinterpretq_f64_f32(vtrn2q_f32(f2, f3));
+            let c0 = vreinterpretq_f32_f64(vzip1q_f64(t0, t2));
+            let c1 = vreinterpretq_f32_f64(vzip1q_f64(t1, t3));
+            let c2 = vreinterpretq_f32_f64(vzip2q_f64(t0, t2));
+            let c3 = vreinterpretq_f32_f64(vzip2q_f64(t1, t3));
+            vst1_u16(dst.as_mut_ptr().add(ch * n + r), fcvtn_4s(c0));
+            vst1_u16(dst.as_mut_ptr().add((ch + 1) * n + r), fcvtn_4s(c1));
+            vst1_u16(dst.as_mut_ptr().add((ch + 2) * n + r), fcvtn_4s(c2));
+            vst1_u16(dst.as_mut_ptr().add((ch + 3) * n + r), fcvtn_4s(c3));
+            ch += 4;
+        }
+        while ch < c {
+            for j in 0..4 {
+                dst[ch * n + r + j] = f16_from_f32_finite(src[(r + j) * c + ch]);
+            }
+            ch += 1;
+        }
+        r += 4;
+    }
+    while r < n {
+        let row = &src[r * c..(r + 1) * c];
+        for ch in 0..c {
+            dst[ch * n + r] = f16_from_f32_finite(row[ch]);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "fp16")]
+unsafe fn unpack_transposed_f16_to_2d_f32_neon(src: &[u16], n: usize, c: usize, dst: &mut [f32]) {
+    use core::arch::aarch64::{
+        vld1_u16, vreinterpretq_f32_f64, vreinterpretq_f64_f32, vst1q_f32, vtrn1q_f32,
+        vtrn2q_f32, vzip1q_f64, vzip2q_f64,
+    };
+    let mut r = 0usize;
+    while r + 4 <= n {
+        let mut ch = 0usize;
+        while ch + 4 <= c {
+            let f0 = fcvtl_4h(vld1_u16(src.as_ptr().add(ch * n + r)));
+            let f1 = fcvtl_4h(vld1_u16(src.as_ptr().add((ch + 1) * n + r)));
+            let f2 = fcvtl_4h(vld1_u16(src.as_ptr().add((ch + 2) * n + r)));
+            let f3 = fcvtl_4h(vld1_u16(src.as_ptr().add((ch + 3) * n + r)));
+            let t0 = vreinterpretq_f64_f32(vtrn1q_f32(f0, f1));
+            let t1 = vreinterpretq_f64_f32(vtrn2q_f32(f0, f1));
+            let t2 = vreinterpretq_f64_f32(vtrn1q_f32(f2, f3));
+            let t3 = vreinterpretq_f64_f32(vtrn2q_f32(f2, f3));
+            vst1q_f32(dst.as_mut_ptr().add(r * c + ch), vreinterpretq_f32_f64(vzip1q_f64(t0, t2)));
+            vst1q_f32(dst.as_mut_ptr().add((r + 1) * c + ch), vreinterpretq_f32_f64(vzip1q_f64(t1, t3)));
+            vst1q_f32(dst.as_mut_ptr().add((r + 2) * c + ch), vreinterpretq_f32_f64(vzip2q_f64(t0, t2)));
+            vst1q_f32(dst.as_mut_ptr().add((r + 3) * c + ch), vreinterpretq_f32_f64(vzip2q_f64(t1, t3)));
+            ch += 4;
+        }
+        while ch < c {
+            for j in 0..4 {
+                dst[(r + j) * c + ch] = f16_to_f32(src[ch * n + r + j]);
+            }
+            ch += 1;
+        }
+        r += 4;
+    }
+    while r < n {
+        let row = &mut dst[r * c..(r + 1) * c];
+        for ch in 0..c {
+            row[ch] = f16_to_f32(src[ch * n + r]);
+        }
+        r += 1;
+    }
+}
+
+/// Bulk-convert FP32 slice to IEEE-754 FP16 (clamping finite overflow to `±65504.0`,
+/// preserving `±Inf`, `NaN`, and `-0.0`). Uses ARM64 `fcvtn` when `FEAT_FP16` is present.
+#[inline]
+pub fn f32_slice_to_f16(src: &[f32], dst: &mut [u16]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "aarch64")]
+    if crate::has_arm_fp16() {
+        // SAFETY: guarded by runtime `has_arm_fp16()` check and equal slice lengths.
+        unsafe { f32_slice_to_f16_neon(src, dst) };
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = f16_from_f32_finite(s);
+    }
+}
+
+/// Bulk-convert IEEE-754 FP16 slice to FP32. Uses ARM64 `fcvtl` when `FEAT_FP16` is present.
+#[inline]
+pub fn f16_slice_to_f32(src: &[u16], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "aarch64")]
+    if crate::has_arm_fp16() {
+        // SAFETY: guarded by runtime `has_arm_fp16()` check and equal slice lengths.
+        unsafe { f16_slice_to_f32_neon(src, dst) };
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = f16_to_f32(s);
+    }
+}
+
+/// Convert row-major FP32 `[N, C]` into transposed FP16 `[C, N]`
+/// (4x4 NEON-tiled when `FEAT_FP16` is present).
+#[inline]
+pub fn pack_2d_f32_to_transposed_f16(src: &[f32], n: usize, c: usize, dst: &mut [u16]) {
+    let total = n.checked_mul(c).expect("matrix dimensions overflow");
+    assert_eq!(src.len(), total);
+    assert_eq!(dst.len(), total);
+    if total == 0 {
+        return;
+    }
+    if n == 1 || c == 1 {
+        f32_slice_to_f16(src, dst);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::has_arm_fp16() && n >= 4 && c >= 4 {
+        // SAFETY: guarded by runtime `has_arm_fp16()` check and validated `n * c` bounds.
+        unsafe { pack_2d_f32_to_transposed_f16_neon(src, n, c, dst) };
+        return;
+    }
+    for r in 0..n {
+        let row = &src[r * c..(r + 1) * c];
+        for ch in 0..c {
+            dst[ch * n + r] = f16_from_f32_finite(row[ch]);
+        }
+    }
+}
+
+/// Convert transposed FP16 `[C, N]` into row-major FP32 `[N, C]`
+/// (4x4 NEON-tiled when `FEAT_FP16` is present).
+#[inline]
+pub fn unpack_transposed_f16_to_2d_f32(src: &[u16], n: usize, c: usize, dst: &mut [f32]) {
+    let total = n.checked_mul(c).expect("matrix dimensions overflow");
+    assert_eq!(src.len(), total);
+    assert_eq!(dst.len(), total);
+    if total == 0 {
+        return;
+    }
+    if n == 1 || c == 1 {
+        f16_slice_to_f32(src, dst);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::has_arm_fp16() && n >= 4 && c >= 4 {
+        // SAFETY: guarded by runtime `has_arm_fp16()` check and validated `n * c` bounds.
+        unsafe { unpack_transposed_f16_to_2d_f32_neon(src, n, c, dst) };
+        return;
+    }
+    for r in 0..n {
+        let row = &mut dst[r * c..(r + 1) * c];
+        for ch in 0..c {
+            row[ch] = f16_to_f32(src[ch * n + r]);
+        }
+    }
+}
+
 /// Convert IEEE-754 `f16` (binary16) back to `f32`.
 #[inline]
 pub fn f16_to_f32(bits: u16) -> f32 {
@@ -618,5 +876,149 @@ mod tests {
         assert_eq!(f16_from_f32_finite(-2.0f32.powi(-30)), 0x8000);
         assert_eq!(f16_from_f32_finite(f32::MIN_POSITIVE), 0x0000);
         assert_eq!(f16_from_f32_finite(-f32::MIN_POSITIVE), 0x8000);
+    }
+
+    fn assert_f32_bits_equiv(got: f32, exp: f32, ctx: &str) {
+        if exp.is_nan() {
+            assert!(got.is_nan(), "{ctx}: expected NaN, got {got:?}");
+        } else {
+            assert_eq!(got.to_bits(), exp.to_bits(), "{ctx}: got={got:?}, exp={exp:?}");
+        }
+    }
+
+    fn assert_f16_equiv(got: u16, exp: u16, ctx: &str) {
+        if (exp & 0x7FFF) > 0x7C00 {
+            assert!((got & 0x7FFF) > 0x7C00, "{ctx}: expected NaN, got 0x{got:04X}");
+        } else {
+            assert_eq!(got, exp, "{ctx}: got=0x{got:04X}, exp=0x{exp:04X}");
+        }
+    }
+
+    #[test]
+    fn bulk_f16_slice_conversions_handle_tails_specials_and_roundtrip() {
+        let min_sub = 2.0f32.powi(-24);
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5 * min_sub,
+            1.5 * min_sub,
+            2.5 * min_sub,
+            1023.5 * min_sub,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            65504.0,
+            -65504.0,
+            65520.0,
+            -65520.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        // Cover empty, sub-vector, aligned, and unaligned tail lengths.
+        for len in [0usize, 1, 2, 3, 4, 5, 7, 15, 17, 63] {
+            let src: Vec<f32> = (0..len)
+                .map(|i| {
+                    if i < specials.len() {
+                        specials[i]
+                    } else {
+                        ((i as f32) * 0.37 - 5.0) * 1.25
+                    }
+                })
+                .collect();
+            let mut f16_buf = vec![0u16; len];
+            f32_slice_to_f16(&src, &mut f16_buf);
+            for i in 0..len {
+                assert_f16_equiv(
+                    f16_buf[i],
+                    f16_from_f32_finite(src[i]),
+                    &format!("f32->f16 len={len} i={i}"),
+                );
+            }
+            let mut rt = vec![0.0f32; len];
+            f16_slice_to_f32(&f16_buf, &mut rt);
+            for i in 0..len {
+                assert_f32_bits_equiv(
+                    rt[i],
+                    f16_to_f32(f16_buf[i]),
+                    &format!("f16->f32 len={len} i={i}"),
+                );
+            }
+            // Exact round-trip for values already representable in binary16.
+            let mut f16_rt = vec![0u16; len];
+            f32_slice_to_f16(&rt, &mut f16_rt);
+            for i in 0..len {
+                assert_f16_equiv(
+                    f16_rt[i],
+                    f16_buf[i],
+                    &format!("roundtrip len={len} i={i}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transposed_f16_pack_unpack_matches_scalar_across_shapes() {
+        let specials = [
+            0.0f32,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            65520.0,
+            -70000.0,
+            1.5 * 2.0f32.powi(-24),
+        ];
+        for (n, c) in [
+            (0usize, 5usize),
+            (5, 0),
+            (1, 7),
+            (7, 1),
+            (3, 5),
+            (4, 4),
+            (5, 7),
+            (7, 3),
+            (8, 13),
+            (16, 32),
+        ] {
+            let total = n * c;
+            let src: Vec<f32> = (0..total)
+                .map(|i| {
+                    if i < specials.len() {
+                        specials[i]
+                    } else {
+                        ((i as f32) * 0.19 - 3.0) * 2.5
+                    }
+                })
+                .collect();
+            let mut packed = vec![0u16; total];
+            pack_2d_f32_to_transposed_f16(&src, n, c, &mut packed);
+
+            // Check against scalar [N, C] -> [C, N] reference.
+            for r in 0..n {
+                for ch in 0..c {
+                    assert_f16_equiv(
+                        packed[ch * n + r],
+                        f16_from_f32_finite(src[r * c + ch]),
+                        &format!("pack n={n} c={c} r={r} ch={ch}"),
+                    );
+                }
+            }
+
+            let mut unpacked = vec![0.0f32; total];
+            unpack_transposed_f16_to_2d_f32(&packed, n, c, &mut unpacked);
+            for r in 0..n {
+                for ch in 0..c {
+                    assert_f32_bits_equiv(
+                        unpacked[r * c + ch],
+                        f16_to_f32(packed[ch * n + r]),
+                        &format!("unpack n={n} c={c} r={r} ch={ch}"),
+                    );
+                }
+            }
+        }
     }
 }

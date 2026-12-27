@@ -36,6 +36,9 @@ impl AccelBackend for MockBe {
     fn backend_id(&self) -> &str { "qnn" }
     fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
     fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+    fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+        Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+    }
     fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
         self.opened.lock().unwrap().push(id.to_string());
         let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
@@ -86,14 +89,14 @@ fn mock_pipeline_runs_end_to_end_multi_window_cancel_and_validation() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
     };
     write_audits(&tmp.0, &cfg);
     let (dec_calls, opened) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
-    let pipe = AceMusicPipeline::with_backend_and_decoder(assets, tmp.0.clone(), cfg.clone(), Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }), Arc::new(MockDec(dec_calls.clone())));
+    let pipe = AceMusicPipeline::with_backend_and_decoder(assets, tmp.0.clone(), cfg.clone(), Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }), Arc::new(MockDec(dec_calls.clone()))).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let req = MusicRequest {
         prompt: SongPrompt { caption: "ambient lofi beat".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -197,7 +200,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -209,7 +212,7 @@ fn pipeline_skips_reference_prefix_pcm_and_survives_oversized_ref_on_short_gener
         cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
 
     // 1. 5.5s (137 tokens) with 30-frame reference -> emits exact (137 - 30) frames PCM,
     //    progress reaches target_samples, and info.latents keeps all 137 frames.
@@ -290,7 +293,7 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -303,7 +306,7 @@ fn text_conditioning_lru_cache_hits_evicts_and_matches_output() {
         cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mk_req = |caption: &str| MusicRequest {
         prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 3.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 11, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -339,7 +342,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -398,7 +401,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
         cfg.clone(),
         Arc::new(OverlapBe { health: Arc::new(AccelBackendHealth::new()), gpu_entered: gpu_entered_n, npu_saw_gpu: npu_saw_gpu_n }),
         Arc::new(OverlapDec { entered: gpu_entered_d, calls: Arc::new(0.into()) }),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let req = MusicRequest {
         prompt: SongPrompt { caption: "ambient overlap".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 10.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -438,7 +441,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
         cfg.clone(),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         Arc::new(CancelDec(cancel_tok.clone())),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert!(matches!(cancel_pipe.generate_song(&req, &cancel_tok, &mut |_| {}), Err(TtsError::Cancelled)));
 
     // 3. GPU decoder error propagation.
@@ -454,7 +457,7 @@ fn concurrent_gpu_decoder_overlaps_npu_matches_sequential_cancels_and_propagates
         cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         Arc::new(FailDec),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let err = fail_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap_err();
     assert!(err.to_string().contains("gpu boom"), "got: {err}");
 }
@@ -465,7 +468,7 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 4, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -478,7 +481,7 @@ fn single_window_dit_reports_monotonic_per_nfe_progress() {
         cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     // 2.0s -> 50 tokens <= 72 frame window -> exactly 1 window, dit_steps=4 -> 5 NFE steps (incl. RK2 midpoint).
     let req = MusicRequest {
         prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
@@ -558,7 +561,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
         let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
         let cfg = AceConfig {
-            target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+            backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
             dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps, dit_cache,
             tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
             flat_layout: true, model_fp: Some(fp),
@@ -570,7 +573,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
             assets, tmp.0.clone(), cfg,
             Arc::new(CountBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 999, prefix_len: 0, counts: counts.clone() }),
             Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-        );
+        ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
         let req = MusicRequest {
             prompt: SongPrompt { caption: "solo piano".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(80), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None },
             seed: 5, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -596,7 +599,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 5, dit_cache: 4,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -616,7 +619,7 @@ fn power_grid_and_taylorseer_report_exact_nfe_and_shard_counts_single_and_stream
         assets, tmp.0.clone(), cfg,
         Arc::new(CountBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 299, prefix_len, counts: counts.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mut flow_prog = Vec::new();
     let song = pipe.generate_song(&req, &CancelToken::new(), &mut |p| {
         if p.stage == MusicStage::RenderingFlow { flow_prog.push((p.current, p.total)); }
@@ -638,7 +641,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
     let (sd_frames, sd_seq) = (56usize, budget + 2 + 56);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None,
@@ -651,7 +654,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mk_req = |dur: f32| MusicRequest {
         prompt: SongPrompt { caption: "short vs long".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: dur, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 4, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -678,7 +681,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         assets.clone(), tmp.0.clone(), ds_cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let err = ds_pipe.generate_song(&mk_req(2.0), &CancelToken::new(), &mut |_| {}).unwrap_err();
     assert!(err.to_string().contains("markov_blob"), "got: {err}");
     assert!(!opened.lock().unwrap().iter().any(|s| s == "music0"));
@@ -719,7 +722,7 @@ fn pipeline_selects_short_or_long_dit_shards_and_fails_fast_without_dspark_marko
         fb_assets, fb_dir, fb_cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let fb_song = fb_pipe.generate_song(&MusicRequest { prompt: probe_prompt, seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() }, quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None, initial_reference_latents: None, is_background: false }, &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(fb_song.frames, probe.target_frames);
     let fb_opened = opened.lock().unwrap();
@@ -755,7 +758,7 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -804,7 +807,7 @@ fn cross_segment_npu_gate_allows_npu_gpu_overlap_and_prompt_wait_cancel() {
             s1_gpu_done: s1_gpu_done.clone(),
             s2_npu_done_gate: s2_npu_done_gate.clone(),
         }),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     let req = MusicRequest {
         prompt: SongPrompt { caption: "cross segment overlap".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 21, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -931,7 +934,7 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -972,7 +975,7 @@ fn multi_window_invokes_on_npu_released_once_after_final_dit_window_and_park() {
         cfg,
         Arc::new(CountTailBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: tail_calls.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     // 5.5s -> 137 frames (> 72 window frames -> 3 DiT windows).
     let req = MusicRequest {
         prompt: SongPrompt { caption: "multi window release".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 5.5, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
@@ -1013,7 +1016,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -1074,7 +1077,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: counts.clone(), active, reject_dual: false, saw_dual_reject: Arc::new(AtomicBool::new(false)) }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(counts.lock().unwrap().get("music0").copied(), Some(1));
@@ -1088,7 +1091,7 @@ fn dual_residency_reuses_lm_and_dit_and_falls_back_cleanly() {
         assets, tmp.0.clone(), cfg,
         Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: fb_counts.clone(), active: fb_active, reject_dual: true, saw_dual_reject: saw_rej.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     fb_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     assert!(saw_rej.load(Ordering::SeqCst));
     assert!(!fb_pipe.resident.lock().unwrap().dual_residency_enabled);
@@ -1114,7 +1117,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&mk_bytes),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -1226,6 +1229,9 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(DsSg {
@@ -1267,7 +1273,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
             early_decode_gate,
             threshold_pos,
         }),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mut stream_pcm = Vec::new();
     let mut noop_prog = |_| {};
     let mut on_pcm = |c: &[f32]| stream_pcm.extend_from_slice(c);
@@ -1290,7 +1296,7 @@ fn intra_song_streaming_emits_pcm_before_last_lm_window_and_matches_monolithic()
             threshold_pos,
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     mono_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let mono = mono_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     assert_eq!(stream_info.music_tokens, mono.music_tokens);
@@ -1305,7 +1311,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
     let (short_tb, short_seq) = (260usize, 260 + 2 + frames);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None,
@@ -1329,7 +1335,7 @@ fn ace_v3_dual_text_short_dit_routes_by_effective_text_budget() {
         assets, tmp.0.clone(), cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: opened.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
 
     // Multi-window 5.5s (137 > 72 frames) with SHORT text (<= 260) -> dit0_s72..tail_s72 + primary front_cond/front_step!
     let short_req = MusicRequest {
@@ -1440,7 +1446,7 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -1453,12 +1459,12 @@ fn ace_loaded_model_park_npu_releases_live_graph_handles_across_owners() {
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(LiveBe { health: Arc::new(AccelBackendHealth::new()), live: live_a.clone() }),
         dec.clone(),
-    )), "a");
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true))), "a");
     let owner_b = AceLoadedModel::new(Arc::new(AceMusicPipeline::with_backend_and_decoder(
         assets, tmp.0.clone(), cfg,
         Arc::new(LiveBe { health: Arc::new(AccelBackendHealth::new()), live: live_b.clone() }),
         dec,
-    )), "b");
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true))), "b");
     let req = MusicRequest {
         prompt: SongPrompt { caption: "park test".into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 2.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 1, sample_params: SampleParams { temperature: 0.0, ..Default::default() },
@@ -1531,7 +1537,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -1548,7 +1554,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(CapBe { health: Arc::new(AccelBackendHealth::new()), active_groups: Arc::new(Mutex::new(HashSet::new())), max_groups: 2 }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     dual_pipe.generate_song(&mk_req("first station"), &CancelToken::new(), &mut |_| {}).unwrap();
     assert!(dual_pipe.resident.lock().unwrap().dual_residency_enabled);
     dual_pipe.generate_song(&mk_req("second station"), &CancelToken::new(), &mut |_| {}).unwrap();
@@ -1559,7 +1565,7 @@ fn ephemeral_text_cache_miss_parks_resident_on_single_and_tight_dual_capacity() 
         assets, tmp.0.clone(), cfg,
         Arc::new(CapBe { health: Arc::new(AccelBackendHealth::new()), active_groups: Arc::new(Mutex::new(HashSet::new())), max_groups: 1 }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     single_pipe.generate_song(&mk_req("first station"), &CancelToken::new(), &mut |_| {}).unwrap();
     assert!(!single_pipe.resident.lock().unwrap().dual_residency_enabled);
     single_pipe.generate_song(&mk_req("second station"), &CancelToken::new(), &mut |_| {}).unwrap();
@@ -1603,7 +1609,7 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -1621,14 +1627,14 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(FlakyBe { health: Arc::new(AccelBackendHealth::new()), music0_opens: opens.clone(), music0_runs: Arc::new(AtomicUsize::new(0)), fail_first: false }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let poisoned_h = Arc::new(AccelBackendHealth::new());
     poisoned_h.poison();
     let exp = ExpectedRecurrent { capacity: cap, hidden: LM_WIDTH, ctrl_w: cfg.ctrl_width().unwrap(), prefill: cfg.prefill };
     let poisoned_flash = Flash::from_backend(
         Arc::new(FlakyBe { health: poisoned_h, music0_opens: Arc::new(AtomicUsize::new(0)), music0_runs: Arc::new(AtomicUsize::new(0)), fail_first: false }),
         &tmp.0, music::shard_ids(), perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     poisoned_flash.activate_npu().unwrap();
     assert!(!poisoned_flash.is_healthy());
     pipe.resident.lock().unwrap().lm = Some((music::shard_ids().iter().map(|s| s.to_string()).collect(), Arc::new(poisoned_flash)));
@@ -1655,7 +1661,7 @@ fn resident_slot_evicts_failed_and_poisoned_handles_and_recovers() {
             })
         }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert!(t_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).is_err());
     assert!(t_pipe.resident.lock().unwrap().lm.is_none(), "failed resident LM slot must be evicted");
     assert_eq!(t_opens.load(Ordering::SeqCst), 1);
@@ -1676,7 +1682,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -1801,7 +1807,7 @@ fn intra_song_step_until_on_step_drains_pcm_before_window_lm_finishes() {
             drained: drained_before_window_end.clone(),
         }),
         Arc::new(NotifyDec(gate)),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let drained_cb = drained_before_window_end.clone();
     let mut noop_prog = |_| {};
     let mut on_pcm = |_: &[f32]| {
@@ -1867,6 +1873,9 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(RollDsSg { id: id.to_string(), health: self.health.clone(), info, eos_after_tokens: self.eos_after_tokens, prefix_len: self.prefix_len, tail_calls: self.tail_calls.clone() }))
@@ -1879,7 +1888,7 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -1903,12 +1912,12 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let m_pipe = AceMusicPipeline::with_backend_and_decoder(
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let s_song = s_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     let m_song = m_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -1929,12 +1938,12 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let rm_pipe = AceMusicPipeline::with_backend_and_decoder(
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: None, prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     rm_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let rs_song = rs_pipe.generate_song(&full_ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
     let rm_song = rm_pipe.generate_song(&full_ref_req, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -1955,12 +1964,12 @@ fn intra_song_rolling_latent_matches_monolithic_and_caps_oversized_ref_on_early_
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let eos_m_pipe = AceMusicPipeline::with_backend_and_decoder(
         assets, tmp.0.clone(), cfg,
         Arc::new(RollDsBe { health: Arc::new(AccelBackendHealth::new()), eos_after_tokens: Some(259), prefix_len, tail_calls: Arc::new(AtomicUsize::new(0)) }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     eos_m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let eos_s = eos_s_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
     let eos_m = eos_m_pipe.generate_song(&eos_req, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -2013,6 +2022,9 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(EosDsSg { id: id.to_string(), health: self.health.clone(), info, eos_at: self.eos_at, prefix_len: self.prefix_len, tail_calls: self.tail_calls.clone() }))
@@ -2025,7 +2037,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -2049,7 +2061,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(EosDsBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 255, prefix_len, tail_calls: tails_b.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mut flow_b = Vec::new();
     let song_b = pipe_b.generate_song(&req, &CancelToken::new(), &mut |p| {
         if p.stage == MusicStage::RenderingFlow { flow_b.push((p.current, p.total)); }
@@ -2065,7 +2077,7 @@ fn intra_song_early_eos_at_boundary_and_mid_window_reconciles_nfe_progress() {
         assets, tmp.0.clone(), cfg,
         Arc::new(EosDsBe { health: Arc::new(AccelBackendHealth::new()), eos_at: 299, prefix_len, tail_calls: tails_m.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mut flow_m = Vec::new();
     let song_m = pipe_m.generate_song(&req, &CancelToken::new(), &mut |p| {
         if p.stage == MusicStage::RenderingFlow { flow_m.push((p.current, p.total)); }
@@ -2085,7 +2097,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x44; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -2140,7 +2152,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: counts.clone(), active, fail_dit: false }),
         Arc::new(MockDec(dec_calls.clone())),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     pipe.warmup(&req, &CancelToken::new()).unwrap();
     assert_eq!(dec_calls.load(Ordering::SeqCst), 0);
     let after_warmup = counts.lock().unwrap().clone();
@@ -2159,7 +2171,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: c_counts.clone(), active: Arc::new(Mutex::new(HashSet::new())), fail_dit: false }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let tok = CancelToken::new();
     tok.cancel();
     assert!(matches!(c_pipe.warmup(&req, &tok), Err(TtsError::Cancelled)));
@@ -2172,7 +2184,7 @@ fn warmup_populates_text_cache_and_dual_resident_groups_and_honors_fallback_and_
         assets, tmp.0.clone(), cfg,
         Arc::new(TrackBe { health: Arc::new(AccelBackendHealth::new()), open_counts: f_counts.clone(), active: Arc::new(Mutex::new(HashSet::new())), fail_dit: true }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert!(f_pipe.warmup(&req, &CancelToken::new()).is_ok());
     assert_eq!(f_counts.lock().unwrap().get("music0").copied(), Some(1));
     {
@@ -2223,7 +2235,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x45; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -2245,7 +2257,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(HealthTrackBe { health: health.clone(), open_counts: counts.clone(), active: active.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     let after_first = counts.lock().unwrap().clone();
     assert_eq!(after_first.get("music0").copied(), Some(1));
@@ -2288,7 +2300,7 @@ fn resident_cancel_reuses_healthy_sessions_and_health_visible_during_inference_a
     let separate_flash = Arc::new(Flash::from_backend(
         Arc::new(HealthTrackBe { health: slot_health.clone(), open_counts: Arc::new(Mutex::new(HashMap::new())), active: active.clone() }),
         &tmp.0, music::shard_ids(), perf_hint_from_env(), Some(exp), cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
-    ).unwrap());
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true))));
     separate_flash.activate_npu().unwrap();
     pipe.resident.lock().unwrap().lm = Some((music::shard_ids().iter().map(|s| s.to_string()).collect(), separate_flash));
     let mut saw_unhealthy = false;
@@ -2396,7 +2408,7 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x46; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -2423,7 +2435,7 @@ fn park_resident_npu_busy_during_blocked_open_and_shared_health_poison_rejects_w
             dit0_release: dit_release.clone(),
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
 
     // 1. Direct park_resident_npu() during blocked Flow open inside warmup() fails as busy
     //    without racing or detaching LM; warmup() completes with both LM & Flow resident.
@@ -2541,7 +2553,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x47; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -2572,7 +2584,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
             track_reopen: track_reopen.clone(),
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     pipe.warmup(&mk_req("first prompt"), &CancelToken::new()).unwrap();
     assert!(pipe.resident.lock().unwrap().lm.is_some());
     assert!(pipe.resident.lock().unwrap().flow.is_some());
@@ -2623,7 +2635,7 @@ fn park_holds_npu_gate_through_drop_and_ephemeral_poison_evicts_residents() {
             track_reopen: Arc::new(AtomicBool::new(false)),
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     pipe2.warmup(&mk_req("cached station"), &CancelToken::new()).unwrap();
     assert!(pipe2.resident.lock().unwrap().lm.is_some());
     assert!(pipe2.resident.lock().unwrap().flow.is_some());
@@ -3200,6 +3212,9 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(CacheTraceSg { id: id.to_string(), health: self.health.clone(), info, st: self.st.clone() }))
@@ -3217,7 +3232,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&mk),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -3254,7 +3269,7 @@ fn pipeline_lm_prefix_prefill_cache_reuses_same_channel_and_invalidates_on_chang
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(CacheTraceBe { health: Arc::new(AccelBackendHealth::new()), st: st.clone() }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let make_req = |caption: &str, depth: Option<usize>| MusicRequest {
         prompt: SongPrompt { caption: caption.into(), lyrics: "".into(), max_duration_secs: None, duration_secs: 4.0, bpm: Some(90), keyscale: Some("C minor".into()), timesignature: Some("4/4".into()), language: None },
         seed: 7, sample_params: SampleParams { temperature: 0.0, rep_penalty: 1.0, ..Default::default() },
@@ -3323,7 +3338,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
         fp,
     ));
     let cfg = AceConfig {
-        target: "v79".into(),
+        backend_id: "qnn".into(), target: "v79".into(),
         capacity: cap,
         frames,
         prefill: 16,
@@ -3434,7 +3449,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
             counts: counts.clone(),
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let base_req = MusicRequest {
         prompt: SongPrompt {
             caption: "ambient".into(),
@@ -3563,7 +3578,7 @@ fn pipeline_resolves_custom_manifest_render_profiles_and_raw_overrides_win() {
             counts: counts.clone(),
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let mut exp_mismatch = base_req.clone();
     exp_mismatch.quality_profile = Some(QualityProfile::Studio);
     exp_mismatch.dit_steps = Some(6);
@@ -3639,7 +3654,7 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x77; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
@@ -3659,7 +3674,7 @@ fn monolithic_fallback_rereads_thermal_before_flow_after_lm_escalation() {
             seen: seen.clone(),
         }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    )
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true))
     .with_thermal(thermal);
 
     let req = MusicRequest {
@@ -3819,7 +3834,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
@@ -3843,7 +3858,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
         fail_dec_while_lm_open: Arc::new(AtomicBool::new(false)),
         open_set: Arc::new(Mutex::new(Vec::new())),
     });
-    let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone());
+    let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone()).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert!(pipe.uses_npu_decoder());
     assert!(!pipe.decoder_supports_256());
 
@@ -3904,7 +3919,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
         fail_dec_while_lm_open: Arc::new(AtomicBool::new(false)),
         open_set: Arc::new(Mutex::new(Vec::new())),
     });
-    let pipe_fb = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be_fb, meta.clone());
+    let pipe_fb = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be_fb, meta.clone()).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let cancel = CancelToken::new();
     let _ = pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
     let _ = pipe_fb.ensure_resident_slot(&pipe_fb.cfg, NpuGroupSlot::Flow, &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"], PerfHint::Balanced, true, &cancel).unwrap();
@@ -3927,7 +3942,7 @@ fn npu_vocoder_pipeline_holds_npu_lease_until_final_tail_and_warms_three_groups(
         fail_dec_while_lm_open: Arc::new(AtomicBool::new(true)),
         open_set: Arc::new(Mutex::new(Vec::new())),
     });
-    let pipe_fb2 = AceMusicPipeline::with_backend_and_npu_decoder(assets, tmp.0.clone(), cfg, be_fb2, meta);
+    let pipe_fb2 = AceMusicPipeline::with_backend_and_npu_decoder(assets, tmp.0.clone(), cfg, be_fb2, meta).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let _ = pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel).unwrap();
     let _ = pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Flow, &["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"], PerfHint::Balanced, true, &cancel).unwrap();
     pipe_fb2.ensure_resident_slot(&pipe_fb2.cfg, NpuGroupSlot::Dec, &["dec_pre", "dec_front", "dec_tail"], PerfHint::Balanced, true, &cancel).unwrap();
@@ -4035,7 +4050,7 @@ fn triple_residency_fallback_avoids_thrash_and_park_resets_flags() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
@@ -4055,7 +4070,7 @@ fn triple_residency_fallback_avoids_thrash_and_park_resets_flags() {
         open_subgraphs: open_subgraphs.clone(),
         evicted_groups: evicted_groups.clone(),
     });
-    let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone());
+    let pipe = AceMusicPipeline::with_backend_and_npu_decoder(assets.clone(), tmp.0.clone(), cfg.clone(), be, meta.clone()).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let flow_ids = ["front_cond", "front_step", "dit0", "dit1", "dit2", "tail"];
     let dec_ids = ["dec_pre", "dec_front", "dec_tail"];
     let cancel = CancelToken::new();
@@ -4109,7 +4124,7 @@ fn ace_loaded_model_reports_live_residency_and_footprint() {
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
@@ -4126,7 +4141,7 @@ fn ace_loaded_model_reports_live_residency_and_footprint() {
             cfg,
             Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
             meta,
-        )),
+        ).with_npu(voice_hal::NpuCapability::qualcomm(79, true))),
         "ace-fp",
     );
 
@@ -4172,7 +4187,7 @@ fn park_resident_npu_fails_busy_while_gpu_gate_held() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x72; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
@@ -4185,7 +4200,7 @@ fn park_resident_npu_fails_busy_while_gpu_gate_held() {
         cfg,
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         Arc::new(MockDec(Arc::new(std::sync::atomic::AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let cancel = CancelToken::new();
     let _ = pipe
         .ensure_resident_slot(&pipe.cfg, NpuGroupSlot::Lm, music::shard_ids(), PerfHint::Burst, true, &cancel)
@@ -4217,7 +4232,7 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let meta = synth_test_npu_decoder_meta();
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None,
@@ -4253,7 +4268,7 @@ fn triple_residency_propagates_unhealthy_on_dec_even_with_independent_backend() 
         gpu_gate: Arc::new(GpuDecodeGate::new()),
         active_npu_decoder_bytes: AtomicU64::new(0),
         thermal: Arc::new(AtomicU8::new(ThermalLevel::None as u8)),
-        npu_cap: None,
+        npu_cap: Some(voice_hal::NpuCapability::qualcomm(79, true)),
     };
     let err = match pipe.ensure_triple_resident_unlocked(
         &pipe.cfg,
@@ -4326,7 +4341,7 @@ fn recommended_segment_duration_ms_aligns_npu_vs_vulkan() {
         &tmp.0.join("m256.qtts"), cap, 256, pmax, lmax, budget, fp,
     ));
     let mk_cfg = |frames: usize, short_dit: Option<crate::config::ShortDitMeta>| AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None,
@@ -4339,7 +4354,7 @@ fn recommended_segment_duration_ms_aligns_npu_vs_vulkan() {
     // NPU + cfg.frames == 256 -> 29,440 ms (736f).
     let npu_256 = Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
         assets_256.clone(), tmp.0.clone(), mk_cfg(256, None), be.clone(), meta.clone(),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     assert_eq!(npu_256.recommended_segment_duration_ms(), 29_440);
     assert_eq!(AceLoadedModel::new(npu_256, "ace-v5").recommended_segment_duration_ms(), 29_440);
 
@@ -4347,19 +4362,19 @@ fn recommended_segment_duration_ms_aligns_npu_vs_vulkan() {
     let sd_256 = crate::config::ShortDitMeta { frames: 256, dit_seq: budget + 2 + 256, text_budget: None };
     let npu_sd256 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_256.clone(), tmp.0.clone(), mk_cfg(768, Some(sd_256)), be.clone(), meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert_eq!(npu_sd256.recommended_segment_duration_ms(), 28_160);
 
     // NPU + non-256 frames -> 28,160 ms (704f fallback).
     let npu_768 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_256.clone(), tmp.0.clone(), mk_cfg(768, None), be.clone(), meta,
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert_eq!(npu_768.recommended_segment_duration_ms(), 28_160);
 
     // External/Vulkan + 256f -> 28,160 ms (704f = 3x256f/224s Vulkan blocks).
     let ext_256 = Arc::new(AceMusicPipeline::with_backend_and_decoder(
         assets_256, tmp.0.clone(), mk_cfg(256, None), be, dec,
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     assert_eq!(ext_256.recommended_segment_duration_ms(), 28_160);
     assert_eq!(AceLoadedModel::new(ext_256, "ace-v4").recommended_segment_duration_ms(), 28_160);
 }
@@ -4372,7 +4387,7 @@ fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
         &tmp.0.join("m256.qtts"), cap, 256, pmax, lmax, budget, fp,
     ));
     let mk_cfg = |frames: usize, short_dit: Option<crate::config::ShortDitMeta>| AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit, npu_decoder: None,
@@ -4384,15 +4399,15 @@ fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
     let cfg_256 = mk_cfg(256, None);
     let npu_256 = Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
         assets.clone(), tmp.0.clone(), cfg_256.clone(), be.clone(), meta.clone(),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     let npu_loaded = AceLoadedModel::new(npu_256.clone(), "ace-v5");
     let sd_256 = crate::config::ShortDitMeta { frames: 256, dit_seq: budget + 2 + 256, text_budget: None };
     let npu_sd256 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets.clone(), tmp.0.clone(), mk_cfg(768, Some(sd_256)), be.clone(), meta,
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let ext_256 = AceMusicPipeline::with_backend_and_decoder(
         assets.clone(), tmp.0.clone(), cfg_256.clone(), be, dec,
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
 
     let short_prompt = SongPrompt {
         caption: "warm lofi".into(),
@@ -4478,6 +4493,9 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(ParitySg { id: id.to_string(), health: self.health.clone(), info, tail_calls: self.tail_calls.clone() }))
@@ -4490,7 +4508,7 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
         &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
     ));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 1, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp),
@@ -4512,12 +4530,12 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: s_tails.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let m_pipe = AceMusicPipeline::with_backend_and_decoder(
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: m_tails.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     m_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let s_song = s_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
     let m_song = m_pipe.generate_song(&req, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -4538,12 +4556,12 @@ fn intra_song_ov16_redo8_736f_and_rolling_redo8_parity() {
         assets.clone(), tmp.0.clone(), cfg.clone(),
         Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: rs_tails.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let rm_pipe = AceMusicPipeline::with_backend_and_decoder(
         assets, tmp.0.clone(), cfg,
         Arc::new(ParityBe { health: Arc::new(AccelBackendHealth::new()), tail_calls: rm_tails.clone() }),
         Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     rm_pipe.resident.lock().unwrap().dual_residency_enabled = false;
     let rs_song = rs_pipe.generate_song(&roll_req, &CancelToken::new(), &mut |_| {}).unwrap();
     let rm_song = rm_pipe.generate_song(&roll_req, &CancelToken::new(), &mut |_| {}).unwrap();
@@ -4560,7 +4578,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let tmp = crate::TempTestDir::new("pipe_caps_clamp");
     let (pmax, lmax, budget, fp) = (256, 384, 510, [0x79; 16]);
     let mk_cfg = |cap: usize, frames: usize, dspark: bool, short_dit: Option<crate::config::ShortDitMeta>, varlen: bool| AceConfig {
-        target: "v79".into(),
+        backend_id: "qnn".into(), target: "v79".into(),
         capacity: cap,
         frames,
         prefill: 16,
@@ -4608,7 +4626,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let cfg_v7 = mk_cfg(3072, 256, true, Some(sd_126), true);
     let pipe_v7 = Arc::new(AceMusicPipeline::with_backend_and_npu_decoder(
         assets_v7.clone(), tmp.0.clone(), cfg_v7.clone(), be.clone(), meta.clone(),
-    ));
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true)));
     let caps_v7 = pipe_v7.capabilities();
     assert_eq!(caps_v7.capacity, 3072);
     assert_eq!(caps_v7.window_frames, 256);
@@ -4648,7 +4666,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     ));
     let pipe_v7_tight = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_v7_tight, tmp.0.clone(), mk_cfg(min_pref + 2896 + 4, 256, true, None, true), be.clone(), meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert_eq!(pipe_v7_tight.capabilities().max_duration_ms, 106_240);
 
     // With headroom for "duration: 115.84" vs "duration: 2", exact 2896f = 115_840 ms fits.
@@ -4657,7 +4675,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     ));
     let pipe_v7_exact = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_v7_exact, tmp.0.clone(), mk_cfg(min_pref + 2896 + 8, 256, true, None, true), be.clone(), meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert_eq!(pipe_v7_exact.capabilities().max_duration_ms, 115_840);
 
     // 2. ace-v6-like (cap=1152, frames=256, ov=16): 60s request clamps downward to window-aligned ms.
@@ -4667,7 +4685,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let cfg_v6 = mk_cfg(1152, 256, true, None, true);
     let pipe_v6 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_v6.clone(), tmp.0.clone(), cfg_v6.clone(), be.clone(), meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let caps_v6 = pipe_v6.capabilities();
     assert!(caps_v6.max_duration_ms <= 39_040);
     assert_eq!((caps_v6.max_duration_ms as usize / 40 - 256) % 240, 0);
@@ -4693,7 +4711,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     ));
     let pipe_v6_exact = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_v6_exact, tmp.0.clone(), mk_cfg(min_pref + 976 + 8, 256, true, None, true), be.clone(), meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert_eq!(pipe_v6_exact.capabilities().max_duration_ms, 39_040);
 
     // 3. 250-300 Chinese chars on cap=3072: requesting 115.84s clamps safely down to a fitting window.
@@ -4737,7 +4755,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     ));
     let pipe_tiny = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_tiny, tmp.0.clone(), mk_cfg(260, 256, false, None, false), be.clone(), meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     assert_eq!(pipe_tiny.capabilities().max_duration_ms, 0);
     assert!(!pipe_tiny.capabilities().supports_intra_song_streaming);
     assert_eq!(pipe_tiny.resolve_segment_duration_ms(&req_10), 0);
@@ -4749,7 +4767,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     ));
     let pipe_small = AceMusicPipeline::with_backend_and_decoder(
         assets_small, tmp.0.clone(), mk_cfg(cap_small, 256, true, None, true), be, dec,
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let def_small = SongPrompt { duration_secs: 28.16, ..probe.clone() };
     let clamped_def = pipe_small.resolve_segment_duration_ms(&def_small);
     assert!(clamped_def > 0 && clamped_def < 28_160, "clamped_def={clamped_def}");
@@ -4770,7 +4788,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         assets_1936, tmp.0.clone(), mk_cfg(cap_1936, 256, true, None, true),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         meta.clone(),
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let req_105 = SongPrompt { duration_secs: 105.0, ..probe.clone() };
     assert_eq!(pipe_1936.resolve_segment_duration_ms(&req_105), 77_440);
     assert_eq!(pipe_1936.capabilities().max_duration_ms, 77_440);
@@ -4801,7 +4819,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         assets_1900.clone(), tmp.0.clone(), mk_cfg(cap_1900, 256, true, None, true),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
         meta,
-    );
+    ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let req_77_106 = SongPrompt { duration_secs: 77.44, max_duration_secs: Some(106.24), ..probe.clone() };
     assert_eq!(pipe_1900.resolve_segment_duration_ms(&req_77_106), 67_840);
     let clamped_67 = SongPrompt { duration_secs: 67.84, max_duration_secs: Some(67.84), ..probe };
@@ -4867,7 +4885,7 @@ fn stateful_lm_early_eos_emits_final_reconciled_progress() {
     let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x42; 16]);
     let assets = Arc::new(crate::assets::tests::open_synth_assets(&tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp));
     let cfg = AceConfig {
-        target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
         dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
         tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
         flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
@@ -4880,7 +4898,7 @@ fn stateful_lm_early_eos_emits_final_reconciled_progress() {
     let flash = Flash::from_backend(
         be, &tmp.0, music::shard_ids(), PerfHint::Burst, Some(exp),
         cfg.flat_layout, cfg.model_fp, Some((assets.model_fp(), assets.dims_tuple())),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
     let mut prog = Vec::new();
     let mut cb = |cur: usize, tot: usize| prog.push((cur, tot));
@@ -4891,4 +4909,470 @@ fn stateful_lm_early_eos_emits_final_reconciled_progress() {
     ).unwrap();
     assert!(toks.len() < 20 && !toks.is_empty(), "expected early EOS, got len={}", toks.len());
     assert_eq!(prog.last().copied(), Some((toks.len(), toks.len())));
+}
+
+#[test]
+fn sync_external_decoder_holds_lease_trims_skip_samples_and_cancels_cleanly() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SeqSg {
+        id: String,
+        health: Arc<AccelBackendHealth>,
+        info: AccelInfo,
+        events: Arc<Mutex<Vec<String>>>,
+        dec_calls: Arc<AtomicUsize>,
+    }
+    impl CompiledSubgraph for SeqSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], outs: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> {
+            // Confirm no vocoder call overlaps with a subsequent LM/Flow step after release.
+            if self.id == "dspark_draft" && self.dec_calls.load(Ordering::SeqCst) > 0 {
+                self.events.lock().unwrap().push("draft_after_dec".to_string());
+            }
+            for o in outs {
+                o.data.fill(0.0);
+                if self.id == "head_raw" {
+                    let cols = LM_VOCAB;
+                    let rows = o.data.len() / cols;
+                    for r in 0..rows { o.data[r * cols + 1] = 5.0; }
+                } else if self.id == "tail" {
+                    o.data.fill(0.1);
+                }
+            }
+            Ok(())
+        }
+    }
+    struct SeqBe {
+        health: Arc<AccelBackendHealth>,
+        events: Arc<Mutex<Vec<String>>>,
+        dec_calls: Arc<AtomicUsize>,
+    }
+    impl AccelBackend for SeqBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(SeqSg {
+                id: id.to_string(),
+                health: self.health.clone(),
+                info,
+                events: self.events.clone(),
+                dec_calls: self.dec_calls.clone(),
+            }))
+        }
+    }
+    struct SeqDec {
+        calls: Arc<AtomicUsize>,
+        released_before_dec: Arc<AtomicBool>,
+        npu_released: Arc<AtomicBool>,
+        events: Arc<Mutex<Vec<String>>>,
+        main_thread: std::thread::ThreadId,
+        ran_on_main_thread: Arc<AtomicBool>,
+    }
+    impl LatentDecoder for SeqDec {
+        fn prefers_sequential_decode(&self) -> bool { true }
+        fn decode_128(&self, lat: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+            assert_eq!((lat.len(), out.len()), (DECODER_CHUNK_FRAMES * LATENT_DIM, DECODER_SPEC_FLOATS));
+            if std::thread::current().id() == self.main_thread {
+                self.ran_on_main_thread.store(true, Ordering::SeqCst);
+            }
+            if self.npu_released.load(Ordering::SeqCst) {
+                self.released_before_dec.store(true, Ordering::SeqCst);
+            }
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.events.lock().unwrap().push(format!("dec_{idx}"));
+            out.fill(0.0);
+            let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+            for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (409.6, -409.6); }
+            Ok(())
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("sync_ext_dec");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x66; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+        &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+    ));
+    let cfg = AceConfig {
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp),
+        dspark: Some(crate::config::DsparkMeta {
+            block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
+            width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
+        }),
+        short_dit: None, npu_decoder: None, render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    write_audits(&tmp.0, &cfg);
+    write_dspark_test_audits(&tmp.0, &cfg);
+
+    let make_pipe = || {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let dec_calls = Arc::new(AtomicUsize::new(0));
+        let npu_released = Arc::new(AtomicBool::new(false));
+        let released_before_dec = Arc::new(AtomicBool::new(false));
+        let ran_on_main = Arc::new(AtomicBool::new(false));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(),
+            tmp.0.clone(),
+            cfg.clone(),
+            Arc::new(SeqBe { health: Arc::new(AccelBackendHealth::new()), events: events.clone(), dec_calls: dec_calls.clone() }),
+            Arc::new(SeqDec {
+                calls: dec_calls.clone(),
+                released_before_dec: released_before_dec.clone(),
+                npu_released: npu_released.clone(),
+                events: events.clone(),
+                main_thread: std::thread::current().id(),
+                ran_on_main_thread: ran_on_main.clone(),
+            }),
+        ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+        pipe.resident.lock().unwrap().dual_residency_enabled = true;
+        (pipe, events, dec_calls, npu_released, released_before_dec, ran_on_main)
+    };
+
+    // 1. Sequential intra-song stream with rolling reference (tests skip_samples + lease hold).
+    let (pipe, events, dec_calls, npu_released, released_before_dec, ran_on_main) = make_pipe();
+    let ref_frames = 20usize;
+    let ref_latents = vec![0.05f32; ref_frames * LATENT_DIM];
+    let req = MusicRequest {
+        prompt: SongPrompt {
+            caption: "calm piano".into(), lyrics: "".into(),
+            max_duration_secs: None, duration_secs: 6.0, // 150 frames > 72 (triggers intra-song)
+            bpm: Some(90), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None,
+        },
+        seed: 11,
+        sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
+        initial_reference_latents: Some(ref_latents),
+        is_background: false,
+    };
+    let mut pcm = Vec::new();
+    let mut prog = Vec::new();
+    let mut modes = Vec::new();
+    let mut on_prog = |p| prog.push(p);
+    let mut on_pcm = |c: &[f32]| pcm.extend_from_slice(c);
+    let mut on_rel = |_: &[f32]| {
+        npu_released.store(true, Ordering::SeqCst);
+        events.lock().unwrap().push("npu_release".to_string());
+    };
+    let mut on_mode = |m: bool| modes.push(m);
+    let mut hooks = AceStreamHooks::new(&mut on_prog, &mut on_pcm);
+    hooks.on_npu_released = Some(&mut on_rel);
+    hooks.on_decoder_mode_256 = Some(&mut on_mode);
+    let info = pipe.generate_streaming(&req, &CancelToken::new(), &mut hooks).unwrap();
+
+    let expected_samples = (info.frames - ref_frames) * ACE_SAMPLES_PER_LATENT * ACE_CHANNELS;
+    assert_eq!(info.total_samples, expected_samples);
+    assert_eq!(pcm.len(), expected_samples);
+    assert!(dec_calls.load(Ordering::SeqCst) >= 2);
+    assert!(ran_on_main.load(Ordering::SeqCst), "sequential decoder must run on caller thread");
+    assert!(!released_before_dec.load(Ordering::SeqCst), "NPU/ANE lease must remain held until final vocoder tile finishes");
+    assert!(npu_released.load(Ordering::SeqCst));
+    assert_eq!(modes, vec![false]);
+    let evs = events.lock().unwrap();
+    let rel_pos = evs.iter().position(|e| e == "npu_release").expect("npu_release event");
+    assert!(evs[rel_pos + 1..].iter().all(|e| !e.starts_with("dec_")));
+    assert_eq!(
+        prog.iter().rfind(|p| p.stage == MusicStage::DecodingAudio).map(|p| (p.current, p.total)),
+        Some((expected_samples, expected_samples))
+    );
+
+    // 2. Cancel inside on_pcm_chunk returns Cancelled, omits final progress, and releases lease.
+    let (pipe2, _, dec_calls2, npu_released2, _, _) = make_pipe();
+    let cancel = CancelToken::new();
+    let mut chunks2 = 0usize;
+    let mut prog2 = Vec::new();
+    let mut on_prog2 = |p| prog2.push(p);
+    let mut on_pcm2 = |_: &[f32]| {
+        chunks2 += 1;
+        if chunks2 == 1 { cancel.cancel(); }
+    };
+    let mut on_rel2 = |_: &[f32]| { npu_released2.store(true, Ordering::SeqCst); };
+    let mut hooks2 = AceStreamHooks::new(&mut on_prog2, &mut on_pcm2);
+    hooks2.on_npu_released = Some(&mut on_rel2);
+    let res = pipe2.generate_streaming(&req, &cancel, &mut hooks2);
+    assert!(matches!(res, Err(TtsError::Cancelled)));
+    assert_eq!(chunks2, 1);
+    assert!(dec_calls2.load(Ordering::SeqCst) >= 1);
+    assert!(!npu_released2.load(Ordering::SeqCst), "cancelled run must abort without firing on_npu_released");
+    assert!(!prog2.iter().any(|p| p.stage == MusicStage::DecodingAudio && p.current == p.total));
+}
+
+#[test]
+fn sync_external_decoder_monolithic_fallback_and_error_paths() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MonoBe {
+        health: Arc<AccelBackendHealth>,
+    }
+    impl AccelBackend for MonoBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(MockSg { id: id.to_string(), health: self.health.clone(), info }))
+        }
+    }
+
+    struct OrderDec {
+        calls: Arc<AtomicUsize>,
+        npu_released: Arc<AtomicBool>,
+        released_before_dec: Arc<AtomicBool>,
+        events: Arc<Mutex<Vec<String>>>,
+        main_thread: std::thread::ThreadId,
+        ran_on_main: Arc<AtomicBool>,
+        fail_on_call: Option<usize>,
+        block_last_call: bool,
+    }
+    impl LatentDecoder for OrderDec {
+        fn prefers_sequential_decode(&self) -> bool { true }
+        fn decode_128(&self, lat: &[f32], out: &mut [f32]) -> Result<(), TtsError> {
+            assert_eq!((lat.len(), out.len()), (DECODER_CHUNK_FRAMES * LATENT_DIM, DECODER_SPEC_FLOATS));
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if std::thread::current().id() == self.main_thread {
+                self.ran_on_main.store(true, Ordering::SeqCst);
+            }
+            if self.block_last_call && idx >= 1 {
+                // Simulate a slow final vocoder tile; `npu_released` must stay false throughout
+                // and `timings.flow_ms` must exclude this synchronous decode duration.
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if self.npu_released.load(Ordering::SeqCst) {
+                self.released_before_dec.store(true, Ordering::SeqCst);
+            }
+            if self.fail_on_call == Some(idx) {
+                return Err(TtsError::Internal("simulated vocoder failure".into()));
+            }
+            self.events.lock().unwrap().push(format!("dec_{idx}"));
+            out.fill(0.0);
+            let plane = ACE_STFT_STEPS * ACE_STFT_BINS;
+            for t in 0..ACE_STFT_STEPS { (out[t * ACE_STFT_BINS], out[2 * plane + t * ACE_STFT_BINS]) = (409.6, -409.6); }
+            Ok(())
+        }
+    }
+
+    let tmp_mono = crate::TempTestDir::new("sync_ext_mono_nods");
+    let tmp_ds = crate::TempTestDir::new("sync_ext_mono_ds");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x77; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets_with_markov(
+        &tmp_mono.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp, Some(&make_markov_blob()),
+    ));
+    let no_dspark_cfg = AceConfig {
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
+        render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    let dspark_cfg = AceConfig {
+        dspark: Some(crate::config::DsparkMeta {
+            block_size: 8, verify_n: 8, layers: 5, kv_heads: 2, head_dim: 256,
+            width: DIT_HIDDEN_DIM, append_seq: Some(1), append_seqs: None, markov_asset: None,
+        }),
+        ..no_dspark_cfg.clone()
+    };
+    write_audits(&tmp_mono.0, &no_dspark_cfg);
+    write_audits(&tmp_ds.0, &dspark_cfg);
+    write_dspark_test_audits(&tmp_ds.0, &dspark_cfg);
+
+    let run_case = |dir: &Path, cfg: &AceConfig, dual_res: bool, secs: f32, fail_on_call: Option<usize>, block_last: bool| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let npu_released = Arc::new(AtomicBool::new(false));
+        let released_before_dec = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ran_on_main = Arc::new(AtomicBool::new(false));
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(),
+            dir.to_path_buf(),
+            cfg.clone(),
+            Arc::new(MonoBe { health: Arc::new(AccelBackendHealth::new()) }),
+            Arc::new(OrderDec {
+                calls: calls.clone(),
+                npu_released: npu_released.clone(),
+                released_before_dec: released_before_dec.clone(),
+                events: events.clone(),
+                main_thread: std::thread::current().id(),
+                ran_on_main: ran_on_main.clone(),
+                fail_on_call,
+                block_last_call: block_last,
+            }),
+        ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+        pipe.resident.lock().unwrap().dual_residency_enabled = dual_res;
+        let req = MusicRequest {
+            prompt: SongPrompt {
+                caption: "warm synth".into(), lyrics: "".into(),
+                max_duration_secs: None, duration_secs: secs,
+                bpm: Some(90), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None,
+            },
+            seed: 9,
+            sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+            quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
+            initial_reference_latents: None, is_background: false,
+        };
+        let mut pcm = Vec::new();
+        let mut prog = Vec::new();
+        let mut on_prog = |p| prog.push(p);
+        let mut on_pcm = |c: &[f32]| {
+            events.lock().unwrap().push("pcm".to_string());
+            pcm.extend_from_slice(c);
+        };
+        let mut on_mode = |m: bool| events.lock().unwrap().push(format!("mode_{m}"));
+        let mut on_rel = |_: &[f32]| {
+            npu_released.store(true, Ordering::SeqCst);
+            events.lock().unwrap().push("npu_release".to_string());
+        };
+        let mut hooks = AceStreamHooks::new(&mut on_prog, &mut on_pcm);
+        hooks.on_decoder_mode_256 = Some(&mut on_mode);
+        hooks.on_npu_released = Some(&mut on_rel);
+        let res = pipe.generate_streaming(&req, &CancelToken::new(), &mut hooks);
+        (res, pcm, events, calls, npu_released, released_before_dec, ran_on_main)
+    };
+
+    // 1. Single-window (no DSpark): synchronous on caller thread, mode emitted strictly before first PCM.
+    let (res, pcm, evs, calls, rel, rel_early, on_main) = run_case(&tmp_mono.0, &no_dspark_cfg, true, 2.0, None, false);
+    let info = res.unwrap();
+    assert_eq!(pcm.len(), info.total_samples);
+    assert!(calls.load(Ordering::SeqCst) >= 1 && on_main.load(Ordering::SeqCst));
+    assert!(rel.load(Ordering::SeqCst) && !rel_early.load(Ordering::SeqCst));
+    {
+        let e = evs.lock().unwrap();
+        let mode_pos = e.iter().position(|s| s == "mode_false").expect("mode_false event");
+        let pcm_pos = e.iter().position(|s| s == "pcm").expect("pcm event");
+        assert!(mode_pos < pcm_pos, "on_decoder_mode_256 must fire before first PCM chunk: {e:?}");
+        let rel_pos = e.iter().position(|s| s == "npu_release").expect("npu_release event");
+        assert!(e[rel_pos + 1..].iter().all(|s| !s.starts_with("dec_")));
+    }
+
+    // 2. Residency-downgraded multi-window DSpark with blocking final tile: lease held until tile ends
+    //    AND `timings.flow_ms` must NOT double-count synchronous `decode_ms`.
+    let (res2, pcm2, evs2, calls2, rel2, rel_early2, on_main2) = run_case(&tmp_ds.0, &dspark_cfg, false, 6.0, None, true);
+    let info2 = res2.unwrap();
+    assert_eq!(pcm2.len(), info2.total_samples);
+    assert!(calls2.load(Ordering::SeqCst) >= 2 && on_main2.load(Ordering::SeqCst));
+    assert!(rel2.load(Ordering::SeqCst) && !rel_early2.load(Ordering::SeqCst));
+    assert!(
+        info2.timings.decode_ms >= 35.0,
+        "expected injected 40ms decode sleep in decode_ms, got {}",
+        info2.timings.decode_ms
+    );
+    let stage_sum = info2.timings.text_ms
+        + info2.timings.lm_ms
+        + info2.timings.flow_ms
+        + info2.timings.decode_ms;
+    assert!(
+        stage_sum <= info2.timings.total_ms + 5.0,
+        "stage timings must not double-count synchronous decode_ms: sum={stage_sum:.2}ms > total={:.2}ms (flow={:.2}, dec={:.2})",
+        info2.timings.total_ms,
+        info2.timings.flow_ms,
+        info2.timings.decode_ms,
+    );
+    {
+        let e = evs2.lock().unwrap();
+        let mode_pos = e.iter().position(|s| s == "mode_false").expect("mode_false event");
+        let pcm_pos = e.iter().position(|s| s == "pcm").expect("pcm event");
+        assert!(mode_pos < pcm_pos);
+        let rel_pos = e.iter().position(|s| s == "npu_release").expect("npu_release event");
+        assert!(e[rel_pos + 1..].iter().all(|s| !s.starts_with("dec_")));
+    }
+
+    // 3. Final-tile error path: returns Err, does NOT fire on_npu_released, and cleanly releases lease.
+    let (res3, _, _, calls3, rel3, _, _) = run_case(&tmp_ds.0, &dspark_cfg, false, 6.0, Some(1), false);
+    assert!(res3.is_err());
+    assert!(calls3.load(Ordering::SeqCst) >= 2);
+    assert!(!rel3.load(Ordering::SeqCst), "error path must not fire on_npu_released");
+}
+
+#[test]
+fn pipeline_rejects_mismatched_backend_before_opening_subgraphs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBe {
+        id: &'static str,
+        tag: &'static str,
+        health: Arc<AccelBackendHealth>,
+        opens: Arc<AtomicUsize>,
+    }
+    impl AccelBackend for CountingBe {
+        fn backend_id(&self) -> &str { self.id }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag(self.tag).unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let info = AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: self.id.into(), target_tag: self.tag.into(), backend_name: "mock".into(),
+            };
+            Ok(Arc::new(MockSg { id: id.to_string(), health: self.health.clone(), info }))
+        }
+    }
+
+    let tmp = crate::TempTestDir::new("backend_mismatch");
+    let (cap, frames, pmax, lmax, budget, fp) = (640, 72, 128, 128, 250, [0x88; 16]);
+    let assets = Arc::new(crate::assets::tests::open_synth_assets(
+        &tmp.0.join("m.qtts"), cap, frames, pmax, lmax, budget, fp,
+    ));
+    let qnn_cfg = AceConfig {
+        backend_id: "qnn".into(), target: "v79".into(), capacity: cap, frames, prefill: 16, prompt_len: pmax, lyrics_len: lmax,
+        dit_seq: budget + 2 + frames, loop_depth: 1, dit_steps: 2, dit_cache: 0,
+        tokens: frames, varlen: true, prompt_max: pmax, lyrics_max: lmax, text_budget: budget,
+        flat_layout: true, model_fp: Some(fp), dspark: None, short_dit: None, npu_decoder: None,
+        render_profiles: crate::RenderProfiles::default(), solver_override: None,
+    };
+    let coreml_cfg = AceConfig { backend_id: "coreml".into(), target: "ane".into(), ..qnn_cfg.clone() };
+    write_audits(&tmp.0, &qnn_cfg);
+
+    let req = MusicRequest {
+        prompt: SongPrompt {
+            caption: "test mismatch".into(), lyrics: "".into(),
+            max_duration_secs: None, duration_secs: 2.0,
+            bpm: Some(90), keyscale: Some("C major".into()), timesignature: Some("4/4".into()), language: None,
+        },
+        seed: 1,
+        sample_params: SampleParams { temperature: 0.0, ..Default::default() },
+        quality_profile: None, dit_steps: None, dit_cache: None, loop_depth: None,
+        initial_reference_latents: None, is_background: false,
+    };
+
+    for (cfg, be_id, be_tag) in [
+        (&coreml_cfg, "qnn", "qnn:v79"),
+        (&qnn_cfg, "coreml", "coreml:ane"),
+        (&qnn_cfg, "qnn", "qnn:v73"),
+    ] {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let be = Arc::new(CountingBe {
+            id: be_id, tag: be_tag, health: Arc::new(AccelBackendHealth::new()), opens: opens.clone(),
+        });
+        // open_with_backend fails fast with InvalidArgument before opening anything.
+        let open_res = AceMusicPipeline::open_with_backend(
+            assets.clone(), None, tmp.0.clone(), cfg.clone(), 0, Some(be.clone()),
+        );
+        assert!(matches!(open_res, Err(TtsError::InvalidArgument(_))), "expected InvalidArgument for {be_id}/{be_tag}");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+
+        // open_group (via generate_song on with_backend_and_decoder) also rejects before opening any subgraph.
+        let pipe = AceMusicPipeline::with_backend_and_decoder(
+            assets.clone(), tmp.0.clone(), cfg.clone(), be, Arc::new(MockDec(Arc::new(AtomicUsize::new(0)))),
+        ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+        let run_res = pipe.generate_song(&req, &CancelToken::new(), &mut |_| {});
+        assert!(matches!(run_res, Err(TtsError::InvalidArgument(_))), "expected InvalidArgument in open_group for {be_id}/{be_tag}");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+    }
 }

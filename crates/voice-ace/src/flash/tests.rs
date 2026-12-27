@@ -29,18 +29,18 @@ fn flat_bundle_uses_bundle_dir_and_requires_bound_model_fp() {
     std::fs::write(bundle_tmp.0.join("front.audit.json"), &audit).unwrap();
 
     let no_fp = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
-    let f_no_fp = Flash::from_backend(no_fp, &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, None, None).unwrap();
+    let f_no_fp = Flash::from_backend(no_fp, &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     assert!(f_no_fp.activate_npu().is_err());
 
     let be = Arc::new(CaptureBackend { health: Arc::new(AccelBackendHealth::new()), seen: Mutex::new(Vec::new()) });
     let assets = assets::tests::open_synth_assets(&bundle_tmp.0.join("m.qtts"), 8, 4, 16, 16, 24, [0x7E; 16]);
     let other = assets::tests::open_synth_assets(&bundle_tmp.0.join("b.qtts"), 8, 4, 16, 16, 24, [0x5A; 16]);
-    let f_ok = Flash::from_backend(be.clone(), &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, Some([0x7E; 16]), Some((assets.model_fp(), assets.dims_tuple()))).unwrap();
+    let f_ok = Flash::from_backend(be.clone(), &bundle_tmp.0, &["front"], PerfHint::Sustained, None, true, Some([0x7E; 16]), Some((assets.model_fp(), assets.dims_tuple()))).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_ok.activate_npu().unwrap();
     assert_eq!(*be.seen.lock().unwrap(), vec![(bundle_tmp.0.clone(), [0x7E; 16])]);
 
     let cfg = AceConfig {
-        target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: 8, frames: 4, prefill: 8, prompt_len: 16, lyrics_len: 16,
         dit_seq: 30, loop_depth: 2, dit_steps: 15, dit_cache: 0, tokens: 4,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 24,
         flat_layout: true, model_fp: Some([0x7E; 16]), dspark: None, short_dit: None, npu_decoder: None,
@@ -137,6 +137,9 @@ fn recurrent_and_stateless_pf8_validation() {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(SpySg { h: self.h.clone(), info, li: self.li.clone(), lo: self.lo.clone(), sp: self.sp.clone(), calls: self.calls.clone() }))
@@ -158,7 +161,7 @@ fn recurrent_and_stateless_pf8_validation() {
     let (li, lo, sp, calls) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
     let mk = |c: &Arc<Mutex<usize>>| Arc::new(SpyBe { h: Arc::new(AccelBackendHealth::new()), li: li.clone(), lo: lo.clone(), sp: sp.clone(), calls: c.clone() });
     let exp = ExpectedRecurrent { capacity: 16, hidden: 4, ctrl_w: 128, prefill: 1 };
-    let flash = Flash::from_backend(mk(&calls), &tmp.0, &["music0", "dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    let flash = Flash::from_backend(mk(&calls), &tmp.0, &["music0", "dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
     assert_eq!(flash.recurrent_verify_info("music0").unwrap().unwrap(), RecurrentVerifyInfo { verify_n: 8, gdn_shape: (2, 4), tap_cols: Some(4), trace_shape: Some((3, 4)) });
     let (mut ho, mut tap, mut tr, mut go) = (vec![0.0; 32], vec![0.0; 32], vec![0.0; 12], vec![0.0; 8]);
@@ -188,23 +191,23 @@ fn recurrent_and_stateless_pf8_validation() {
         kp_audit.replace(r#""v_new":[5,2,1,256]"#, r#""v_new":[5,2,1,256],"extra":[1,1]"#),
     ] {
         std::fs::write(kp_dir.join("audit.json"), &bad_kp).unwrap();
-        let fb = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+        let fb = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
         assert!(fb.activate_npu().is_err(), "expected reject: {bad_kp}");
     }
     assert_eq!(*calls.lock().unwrap(), calls_before);
     std::fs::write(kp_dir.join("audit.json"), &kp_audit).unwrap();
     std::fs::write(kp_dir.join("dspark_draft.v8.ctx.onnx"), b"shadow").unwrap();
-    let f_sh = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    let f_sh = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_sh.activate_npu().unwrap();
     assert!(f_sh.append_kv_pair_rows("dspark_draft", 0, 0, &[0.0; 8], 1, &CancelToken::new()).is_err());
     assert_eq!(*calls.lock().unwrap(), calls_before);
     let _ = std::fs::remove_file(kp_dir.join("dspark_draft.v8.ctx.onnx"));
     let _ = std::fs::remove_file(kp_dir.join("dspark_draft.append.ctx.onnx"));
-    let f_no = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    let f_no = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_no.activate_npu().unwrap();
     assert!(f_no.run_kv_pair_append("dspark_draft", &[0.0; 8], &[0.0; 256], 1, 0, 0, &CancelToken::new()).is_err());
     assert_eq!(*calls.lock().unwrap(), calls_before);
-    let f_cap = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(ExpectedRecurrent { capacity: 32, ..exp }), false, None, None).unwrap();
+    let f_cap = Flash::from_backend(mk(&calls), &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(ExpectedRecurrent { capacity: 32, ..exp }), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     assert!(f_cap.activate_npu().is_err());
 
     // Multi-input stateless matching (order-independent, rejects missing/extra/dup/bad len).
@@ -342,7 +345,7 @@ fn flash_dynamic_perf_hint_updates_run_params_without_reopen() {
     let opens = Arc::new(AtomicUsize::new(0));
     let seen_perfs = Arc::new(Mutex::new(Vec::new()));
     let be = Arc::new(PerfSpyBe { h: Arc::new(AccelBackendHealth::new()), opens: opens.clone(), seen_perfs: seen_perfs.clone() });
-    let flash = Flash::from_backend(be, &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x33; 16]), None).unwrap();
+    let flash = Flash::from_backend(be, &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x33; 16]), None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
 
     let x = [0.0f32; 4];
@@ -441,7 +444,7 @@ fn flash_short_locks_allow_park_during_run_and_activate() {
         run_entered: run_entered.clone(), run_release: run_release.clone(),
         sg_dropped: sg_dropped.clone(), block_open: AtomicBool::new(true),
     });
-    let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x11; 16]), None).unwrap());
+    let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["front"], PerfHint::Burst, None, true, Some([0x11; 16]), None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true))));
 
     // 1. park_npu completes immediately while activate_npu is blocked in open_subgraph;
     //    the superseded activation returns Err(Cancelled) and drops the built subgraph.
@@ -551,7 +554,7 @@ fn flash_concurrent_activate_no_lock_and_partial_failure_drops_outside_lock() {
         first_release: first_release.clone(),
         fail_second: std::sync::atomic::AtomicBool::new(true),
     });
-    let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["a", "b"], PerfHint::Burst, None, true, Some([0x22; 16]), None).unwrap());
+    let flash = Arc::new(Flash::from_backend(be.clone(), &tmp.0, &["a", "b"], PerfHint::Burst, None, true, Some([0x22; 16]), None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true))));
 
     // 1. Failed partial activation drops partial subgraph outside lock and stays Parked.
     assert!(flash.activate_npu().is_err());
@@ -644,7 +647,7 @@ fn select_decoder_perf_hint_and_fallback_specs_contract() {
     // Metrics-only audit.json (exact ace-v5 format, no inputs/outputs/source_sha256).
     std::fs::write(tmp.0.join("dec_pre.audit.json"), r#"{"subgraph":"dec_pre","vtcm_mb":8,"opt_mode":"3"}"#).unwrap();
     let be = Arc::new(NoopBe(Arc::new(AccelBackendHealth::new())));
-    let flash = Flash::from_backend_with_specs(be.clone(), &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).unwrap();
+    let flash = Flash::from_backend_with_specs(be.clone(), &tmp.0, &["dec_pre"], PerfHint::Balanced, None, true, Some([0x11; 16]), None, Some(&fb)).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
     let out = flash.run_multi("dec_pre", &[("latent", &vec![0.0; 16 * config::LATENT_DIM])], &CancelToken::new()).unwrap();
     assert_eq!(out.len(), 2 * 2 * 16 * 4);
@@ -744,7 +747,7 @@ fn select_decoder_tail_perf_hint_and_micro_kernel_fallback_specs() {
 
     // Per-subgraph init_perf overrides for ace-v6 micro-kernel vs ace-v5 monolithic decoder.
     let base_cfg = AceConfig {
-        target: "v79".into(), capacity: 64, frames: 256, prefill: 16, prompt_len: 16, lyrics_len: 16,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: 64, frames: 256, prefill: 16, prompt_len: 16, lyrics_len: 16,
         dit_seq: 384, loop_depth: 1, dit_steps: 5, dit_cache: 4, tokens: 64,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 126,
         flat_layout: true, model_fp: Some([0x42; 16]),
@@ -822,7 +825,8 @@ fn select_decoder_tail_perf_hint_and_micro_kernel_fallback_specs() {
         be, &tmp.0, &dec_ids, PerfHint::Balanced, None, true, Some([0x42; 16]), None, Some(&fb_strict),
     )
     .unwrap()
-    .with_subgraph_init_perf(default_ov);
+    .with_subgraph_init_perf(default_ov)
+    .with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     flash.activate_npu().unwrap();
 
     let got = opened.lock().unwrap();
@@ -857,6 +861,9 @@ fn append_kv_pair_rows_batches_with_max_seq_len_16_vs_v5_step_1() {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = voice_hal::plugin_abi::AccelInfo { abi_version: 3, max_batch: 1, flags: 0, backend_id: "qnn".into(), target_tag: "qnn:v79".into(), backend_name: "mock".into() };
             Ok(Arc::new(RecSg { h: self.h.clone(), info, chunks: self.chunks.clone() }))
@@ -875,7 +882,7 @@ fn append_kv_pair_rows_batches_with_max_seq_len_16_vs_v5_step_1() {
     // ace-v5: only .append.ctx.onnx -> max_seq_len == 1.
     let chunks_v5 = Arc::new(Mutex::new(Vec::new()));
     let be_v5 = Arc::new(RecBe { h: Arc::new(AccelBackendHealth::new()), chunks: chunks_v5.clone() });
-    let f_v5 = Flash::from_backend(be_v5, &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    let f_v5 = Flash::from_backend(be_v5, &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_v5.activate_npu().unwrap();
     assert_eq!(f_v5.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(1));
     f_v5.append_kv_pair_rows("dspark_draft", 0, 2, &[0.0; 5 * 8], 5, &CancelToken::new()).unwrap();
@@ -886,7 +893,7 @@ fn append_kv_pair_rows_batches_with_max_seq_len_16_vs_v5_step_1() {
     std::fs::write(kp_dir.join("dspark_draft.append16.ctx.onnx"), b"a16").unwrap();
     let chunks_v6 = Arc::new(Mutex::new(Vec::new()));
     let be_v6 = Arc::new(RecBe { h: Arc::new(AccelBackendHealth::new()), chunks: chunks_v6.clone() });
-    let f_v6 = Flash::from_backend(be_v6, &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap();
+    let f_v6 = Flash::from_backend(be_v6, &tmp.0, &["dspark_draft"], PerfHint::Burst, Some(exp), false, None, None).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_v6.activate_npu().unwrap();
     assert_eq!(f_v6.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(16));
 
@@ -936,6 +943,9 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
         fn backend_id(&self) -> &str { "qnn" }
         fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
         fn health(&self) -> &Arc<AccelBackendHealth> { &self.h }
+        fn probe_subgraph_variants(&self, id: &str, dir: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            Some(voice_runtime::accel::probe_qnn_ctx_onnx_variants(id, dir))
+        }
         fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
             let info = voice_hal::plugin_abi::AccelInfo {
                 abi_version: 3, max_batch: 1, flags: 0,
@@ -946,7 +956,7 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
     }
 
     let cfg = AceConfig {
-        target: "v79".into(), capacity: 64, frames: 256, prefill: 16, prompt_len: 16, lyrics_len: 16,
+        backend_id: "qnn".into(), target: "v79".into(), capacity: 64, frames: 256, prefill: 16, prompt_len: 16, lyrics_len: 16,
         dit_seq: 384, loop_depth: 1, dit_steps: 6, dit_cache: 1, tokens: 64,
         varlen: true, prompt_max: 16, lyrics_max: 16, text_budget: 126,
         flat_layout: true, model_fp: Some([0x42; 16]),
@@ -984,7 +994,7 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
     std::fs::write(tmp_v6.0.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
     let f_v6 = Flash::from_backend_with_specs(
         be.clone(), &tmp_v6.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_v6.activate_npu().unwrap();
     assert!(f_v6.supports_input_len("head_raw", config::LM_WIDTH));
     assert!(f_v6.supports_input_len("head_raw", 8 * config::LM_WIDTH));
@@ -1005,7 +1015,7 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
     std::fs::write(tmp_n1.0.join("head_raw.audit.json"), v6_audit).unwrap();
     let f_n1 = Flash::from_backend_with_specs(
         be.clone(), &tmp_n1.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_n1.activate_npu().unwrap();
     assert!(f_n1.supports_input_len("head_raw", config::LM_WIDTH));
     assert!(!f_n1.supports_input_len("head_raw", 8 * config::LM_WIDTH));
@@ -1021,7 +1031,7 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
     std::fs::write(tmp_v5.0.join("head_raw.v8.ctx.onnx"), b"stub").unwrap();
     let f_v5 = Flash::from_backend_with_specs(
         be.clone(), &tmp_v5.0, &["head_raw"], PerfHint::Burst, None, true, Some([0x42; 16]), None, Some(&fb),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     f_v5.activate_npu().unwrap();
     assert_eq!(f_v5.run("head_raw", &vec![0.0; config::LM_WIDTH], &cancel).unwrap().len(), config::LM_VOCAB);
     assert_eq!(f_v5.run("head_raw", &vec![0.0; 8 * config::LM_WIDTH], &cancel).unwrap().len(), 8 * config::LM_VOCAB);
@@ -1041,7 +1051,7 @@ fn head_raw_metadata_only_audit_fallback_and_fail_closed() {
     std::fs::write(nf_dir.join("audit.json"), &sha_audit).unwrap();
     let f_nf = Flash::from_backend_with_specs(
         be.clone(), &tmp_nonflat.0, &["head_raw"], PerfHint::Burst, None, false, Some([0x42; 16]), None, Some(&fb),
-    ).unwrap();
+    ).unwrap().with_npu(Some(voice_hal::NpuCapability::qualcomm(79, true)));
     assert_eq!(f_nf.catalog["head_raw"].source_sha256, ZERO_SHA);
 
     // 5. Fail-closed negative cases: partial I/O, wrong/non-string subgraph, non-object JSON, non-string sha, unbound non-flat.
@@ -1117,4 +1127,267 @@ fn check_bundle_manifest_requirements_enforces_fp16_vtcm_and_invalid() {
     let nested_flash = Flash::from_backend(be.clone(), &tmp.0, &["music0"], PerfHint::Balanced, None, false, None, None).unwrap().with_npu(Some(sm8950));
     assert!(nested_flash.activate_npu().is_err());
     assert!(!be.1.load(Ordering::SeqCst));
+}
+
+#[test]
+fn coreml_activate_npu_derives_siblings_declaratively_without_filename_sniffing() {
+    use voice_hal::plugin_abi::AccelInfo;
+    struct CoreMlMockSg { id: String, health: Arc<AccelBackendHealth>, info: AccelInfo }
+    impl CompiledSubgraph for CoreMlMockSg {
+        fn subgraph_id(&self) -> &str { &self.id }
+        fn backend_name(&self) -> &str { "coreml-mock" }
+        fn info(&self) -> &AccelInfo { &self.info }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn run_raw(&self, _: &[TensorIn<'_>], _: &mut [TensorOut<'_>], _: &AccelRunParams) -> Result<(), String> { Ok(()) }
+    }
+    struct CoreMlMockBe(Arc<AccelBackendHealth>);
+    impl AccelBackend for CoreMlMockBe {
+        fn backend_id(&self) -> &str { "coreml" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("coreml:ane").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.0 }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "coreml".into(), target_tag: "coreml:ane".into(), backend_name: "coreml-mock".into(),
+            };
+            Ok(Arc::new(CoreMlMockSg { id: id.to_string(), health: self.0.clone(), info }))
+        }
+    }
+
+    let tmp = TempTestDir::new("coreml_decl_siblings");
+    let (cap, h, cw, dcw, gr, tr) = (
+        640usize,
+        crate::config::LM_WIDTH,
+        crate::config::ctrl_width(640, 16).unwrap(),
+        crate::config::dspark_ctrl_width(640, 8).unwrap(),
+        crate::dspark::DSPARK_GDN_ROWS_PER_SHARD,
+        crate::dspark::DSPARK_TRACE_ROWS_PER_SHARD,
+    );
+    let taps_dim = crate::dspark_flash::DSPARK_TAP_TOTAL_DIM;
+
+    // Deliberately create ZERO .mlmodelc / .ctx.onnx files on disk to prove metadata-only resolution.
+    std::fs::write(
+        tmp.0.join("music0.audit.json"),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{h}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{h}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256]}},"pf_inputs":{{"hidden_in":[16,{h}],"ctrl_in":[16,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"pf_outputs":{{"hidden_out":[16,{h}],"gdn_out":[{gr},128],"k_new":[2,16,256],"v_new":[2,16,256]}},"v8_inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{h}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256],"tap_out":[8,{h}],"gdn_trace":[{tr},128]}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.0.join("dspark_draft.audit.json"),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{h}]}},"append_inputs":{{"taps_in":[1,{taps_dim}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}},"append_seqs":[1,4,16]}}"#
+        ),
+    )
+    .unwrap();
+    let be: Arc<dyn AccelBackend> = Arc::new(CoreMlMockBe(Arc::new(AccelBackendHealth::new())));
+    let exp = ExpectedRecurrent { capacity: cap, hidden: h, ctrl_w: cw, prefill: 16 };
+    let flash = Flash::from_backend(
+        be.clone(), &tmp.0, &["music0", "dspark_draft"], PerfHint::Balanced, Some(exp), true, Some([0x11; 16]), None,
+    )
+    .unwrap()
+    .with_npu(Some(voice_hal::NpuCapability::apple_ane()));
+    flash.activate_npu().unwrap();
+    assert_eq!(flash.effective_prefill_chunk("music0").unwrap(), 16);
+    assert_eq!(flash.recurrent_verify_info("music0").unwrap().map(|v| v.verify_n), Some(8));
+    assert_eq!(flash.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(16));
+
+    // Explicit max_append_seq=4 works and max_append_seq=0 fails closed.
+    std::fs::write(
+        tmp.0.join("dspark_draft.audit.json"),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{h}]}},"append_inputs":{{"taps_in":[1,{taps_dim}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}},"max_append_seq":4}}"#
+        ),
+    )
+    .unwrap();
+    let f4 = Flash::from_backend(be.clone(), &tmp.0, &["dspark_draft"], PerfHint::Balanced, Some(exp), true, Some([0x11; 16]), None)
+        .unwrap()
+        .with_npu(Some(voice_hal::NpuCapability::apple_ane()));
+    f4.activate_npu().unwrap();
+    assert_eq!(f4.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(4));
+
+    // Default (no append_seqs / max_append_seq) falls back conservatively to 1.
+    std::fs::write(
+        tmp.0.join("dspark_draft.audit.json"),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{h}]}},"append_inputs":{{"taps_in":[1,{taps_dim}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#
+        ),
+    )
+    .unwrap();
+    let f1 = Flash::from_backend(be.clone(), &tmp.0, &["dspark_draft"], PerfHint::Balanced, Some(exp), true, Some([0x11; 16]), None)
+        .unwrap()
+        .with_npu(Some(voice_hal::NpuCapability::apple_ane()));
+    f1.activate_npu().unwrap();
+    assert_eq!(f1.kv_pair_max_append_seq("dspark_draft").unwrap(), Some(1));
+
+    // Invalid max_append_seq=0 fails closed.
+    std::fs::write(
+        tmp.0.join("dspark_draft.audit.json"),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{h}]}},"append_inputs":{{"taps_in":[1,{taps_dim}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}},"max_append_seq":0}}"#
+        ),
+    )
+    .unwrap();
+    let f0 = Flash::from_backend(be.clone(), &tmp.0, &["dspark_draft"], PerfHint::Balanced, Some(exp), true, Some([0x11; 16]), None)
+        .unwrap()
+        .with_npu(Some(voice_hal::NpuCapability::apple_ane()));
+    assert!(f0.activate_npu().is_err());
+
+    // Conflicting v8 + append declarations, orphan append_seqs, and mismatched max_append_seq fail closed.
+    for bad_audit in [
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[1,{h}],"ctrl_in":[1,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"outputs":{{"hidden_out":[1,{h}],"gdn_out":[{gr},128],"k_new":[2,1,256],"v_new":[2,1,256]}},"v8_inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{cw}],"gdn_in":[{gr},128],"k_in":[2,{cap},256],"v_in":[2,{cap},256]}},"v8_outputs":{{"hidden_out":[8,{h}],"gdn_out":[{gr},128],"k_new":[2,8,256],"v_new":[2,8,256]}},"append_inputs":{{"taps_in":[1,{taps_dim}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}}}}"#
+        ),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{h}]}},"append_seqs":[1,4,16]}}"#
+        ),
+        format!(
+            r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"hidden_in":[8,{h}],"ctrl_in":[8,{dcw}],"k_in":[5,2,{cap},256],"v_in":[5,2,{cap},256]}},"outputs":{{"hidden_out":[8,{h}]}},"append_inputs":{{"taps_in":[1,{taps_dim}],"rope_in":[1,256]}},"append_outputs":{{"k_new":[5,2,1,256],"v_new":[5,2,1,256]}},"append_seqs":[1,4,16],"max_append_seq":4}}"#
+        ),
+    ] {
+        std::fs::write(tmp.0.join("dspark_draft.audit.json"), bad_audit).unwrap();
+        let fb = Flash::from_backend(be.clone(), &tmp.0, &["dspark_draft"], PerfHint::Balanced, Some(exp), true, Some([0x11; 16]), None)
+            .unwrap()
+            .with_npu(Some(voice_hal::NpuCapability::apple_ane()));
+        assert!(fb.activate_npu().is_err());
+    }
+
+    // Non-QNN backend ("litert") uses declarative metadata + HAL policy without sniffing `.ctx.onnx`.
+    struct GenericMockBe(Arc<AccelBackendHealth>);
+    impl AccelBackend for GenericMockBe {
+        fn backend_id(&self) -> &str { "litert" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("litert:npu").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.0 }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            let info = AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "litert".into(), target_tag: "litert:npu".into(), backend_name: "litert-mock".into(),
+            };
+            Ok(Arc::new(CoreMlMockSg { id: id.to_string(), health: self.0.clone(), info }))
+        }
+    }
+    std::fs::write(
+        tmp.0.join("music0.audit.json"),
+        format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#),
+    )
+    .unwrap();
+    let generic_flash = Flash::from_backend(
+        Arc::new(GenericMockBe(Arc::new(AccelBackendHealth::new()))),
+        &tmp.0, &["music0"], PerfHint::Balanced, None, true, Some([0x11; 16]), None,
+    )
+    .unwrap()
+    .with_npu(Some(voice_hal::NpuCapability::allow_self_probe("other")));
+    assert!(generic_flash.activate_npu().is_ok());
+
+    // HAL policy check rejects Denied and Qualcomm Authoritative for non-QNN backend BEFORE calling open_subgraph.
+    struct CountingCoreMlBe {
+        health: Arc<AccelBackendHealth>,
+        tag: &'static str,
+        opens: std::sync::atomic::AtomicUsize,
+    }
+    impl AccelBackend for CountingCoreMlBe {
+        fn backend_id(&self) -> &str { "coreml" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag(self.tag).unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn open_subgraph(&self, id: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            let info = AccelInfo {
+                abi_version: 3, max_batch: 1, flags: 0,
+                backend_id: "coreml".into(), target_tag: self.tag.into(), backend_name: "coreml-mock".into(),
+            };
+            Ok(Arc::new(CoreMlMockSg { id: id.to_string(), health: self.health.clone(), info }))
+        }
+    }
+    for (tag, npu_cap) in [
+        ("coreml:ane", voice_hal::NpuCapability::denied("apple_simulator_no_ane")),
+        ("coreml:ane", voice_hal::NpuCapability::qualcomm(79, true)),
+    ] {
+        let be_c = Arc::new(CountingCoreMlBe {
+            health: Arc::new(AccelBackendHealth::new()),
+            tag,
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let f_bad = Flash::from_backend(
+            be_c.clone(), &tmp.0, &["music0"], PerfHint::Balanced, None, true, Some([0x11; 16]), None,
+        )
+        .unwrap()
+        .with_npu(Some(npu_cap));
+        assert!(f_bad.activate_npu().is_err(), "expected err for tag={tag} npu={npu_cap:?}");
+        assert_eq!(be_c.opens.load(Ordering::SeqCst), 0, "must not open any subgraph on denied policy");
+    }
+
+    // Positive: AllowSelfProbe { vendor: "apple" } + coreml:ane activates cleanly.
+    let be_ok = Arc::new(CountingCoreMlBe {
+        health: Arc::new(AccelBackendHealth::new()),
+        tag: "coreml:ane",
+        opens: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let f_ok = Flash::from_backend(
+        be_ok.clone(), &tmp.0, &["music0"], PerfHint::Balanced, None, true, Some([0x11; 16]), None,
+    )
+    .unwrap()
+    .with_npu(Some(voice_hal::NpuCapability::allow_self_probe("apple")));
+    f_ok.activate_npu().expect("apple self-probe candidate should activate coreml:ane");
+    assert_eq!(be_ok.opens.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn qnn_activate_npu_denies_before_probe_and_open_without_bypass() {
+    struct CountingQnnBe {
+        health: Arc<AccelBackendHealth>,
+        probes: std::sync::atomic::AtomicUsize,
+        opens: std::sync::atomic::AtomicUsize,
+    }
+    impl AccelBackend for CountingQnnBe {
+        fn backend_id(&self) -> &str { "qnn" }
+        fn target(&self) -> AccelTarget { AccelTarget::from_tag("qnn:v79").unwrap() }
+        fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+        fn probe_subgraph_variants(&self, _: &str, _: &Path) -> Option<voice_runtime::SubgraphVariantCapabilities> {
+            self.probes.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+        fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Err(invalid("must not open"))
+        }
+    }
+
+    let tmp = TempTestDir::new("qnn_auth_before_probe");
+    std::fs::write(
+        tmp.0.join("music0.audit.json"),
+        format!(r#"{{"source_sha256":"{ZERO_SHA}","inputs":{{"x":[1,4]}},"outputs":{{"y":[1,4]}}}}"#),
+    )
+    .unwrap();
+
+    // Explicit Denied policy blocks QNN before probe_subgraph_variants and open_subgraph.
+    let be_denied = Arc::new(CountingQnnBe {
+        health: Arc::new(AccelBackendHealth::new()),
+        probes: std::sync::atomic::AtomicUsize::new(0),
+        opens: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let f_denied = Flash::from_backend(
+        be_denied.clone(), &tmp.0, &["music0"], PerfHint::Balanced, None, true, Some([0x11; 16]), None,
+    )
+    .unwrap()
+    .with_npu(Some(voice_hal::NpuCapability::denied("unclassified_soc")));
+    assert!(f_denied.activate_npu().is_err());
+    assert_eq!(be_denied.probes.load(Ordering::SeqCst), 0);
+    assert_eq!(be_denied.opens.load(Ordering::SeqCst), 0);
+
+    // Unset self.npu (None) must NOT bypass HAL auth for QNN when host DeviceProfile denies QNN.
+    let host_npu = voice_hal::DeviceProfile::probe().npu;
+    if host_npu.auth_policy.authorize_backend("qnn", host_npu.fast_rpc_accessible, Some("qnn:v79")).is_err() {
+        let be_none = Arc::new(CountingQnnBe {
+            health: Arc::new(AccelBackendHealth::new()),
+            probes: std::sync::atomic::AtomicUsize::new(0),
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let f_none = Flash::from_backend(
+            be_none.clone(), &tmp.0, &["music0"], PerfHint::Balanced, None, true, Some([0x11; 16]), None,
+        )
+        .unwrap();
+        assert!(f_none.activate_npu().is_err());
+        assert_eq!(be_none.probes.load(Ordering::SeqCst), 0);
+        assert_eq!(be_none.opens.load(Ordering::SeqCst), 0);
+    }
 }

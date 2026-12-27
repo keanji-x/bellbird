@@ -23,6 +23,7 @@ use voice_contract::TtsError;
 pub use accel::{
     AccelBackend, AccelBackendHealth, AccelOffloadConfig, AccelPolicy, AccelTarget,
     CompiledSubgraph, ExecutionProfile, PerfHint, PluginAccelBackend, PluginCompiledSubgraph,
+    SubgraphVariantCapabilities,
 };
 pub use buffering::{BackpressurePolicy, BufferState, Buffering, FixedBudget, Watermark};
 pub use decoder::{

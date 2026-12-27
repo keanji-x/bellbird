@@ -481,6 +481,44 @@ impl CompiledSubgraph for PluginCompiledSubgraph {
     }
 }
 
+/// Capability flags describing optional sibling or multi-function variants of a compiled subgraph
+/// discovered by an accelerator backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SubgraphVariantCapabilities {
+    pub has_prefill: bool,
+    pub has_verify8: bool,
+    pub has_append: bool,
+    pub max_append_seq: usize,
+}
+
+#[doc(hidden)]
+pub fn probe_qnn_ctx_onnx_variants(
+    subgraph_id: &str,
+    graph_dir: &Path,
+) -> SubgraphVariantCapabilities {
+    let file_nonempty = |p: PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let has_prefill = file_nonempty(graph_dir.join(format!("{subgraph_id}.pf16.ctx.onnx")));
+    let has_verify8 = file_nonempty(graph_dir.join(format!("{subgraph_id}.v8.ctx.onnx")));
+    // Mirrors plugin sibling precedence: `.v8.ctx.onnx` shadows `.append*.ctx.onnx`.
+    let has_append =
+        !has_verify8 && file_nonempty(graph_dir.join(format!("{subgraph_id}.append.ctx.onnx")));
+    let mut max_append_seq = 1usize;
+    if has_append {
+        if file_nonempty(graph_dir.join(format!("{subgraph_id}.append4.ctx.onnx"))) {
+            max_append_seq = max_append_seq.max(4);
+        }
+        if file_nonempty(graph_dir.join(format!("{subgraph_id}.append16.ctx.onnx"))) {
+            max_append_seq = max_append_seq.max(16);
+        }
+    }
+    SubgraphVariantCapabilities {
+        has_prefill,
+        has_verify8,
+        has_append,
+        max_append_seq,
+    }
+}
+
 /// Subgraph-level accelerator backend factory (opens AOT subgraphs sharing one backend health latch).
 pub trait AccelBackend: Send + Sync {
     fn backend_id(&self) -> &str;
@@ -493,6 +531,16 @@ pub trait AccelBackend: Send + Sync {
         model_fp: [u8; 16],
         initial_perf_hint: PerfHint,
     ) -> Result<Arc<dyn CompiledSubgraph>, TtsError>;
+    /// Probe backend-specific subgraph variants (e.g. QNN `.pf16/.v8/.append*.ctx.onnx` files).
+    /// Returns `None` by default for backends that declare variants via metadata instead of
+    /// filesystem filename suffixes.
+    fn probe_subgraph_variants(
+        &self,
+        _subgraph_id: &str,
+        _graph_dir: &Path,
+    ) -> Option<SubgraphVariantCapabilities> {
+        None
+    }
 }
 
 /// Concrete [`AccelBackend`] wrapping a lazily loaded ABI v3 [`AccelPluginLibrary`].
@@ -545,6 +593,37 @@ impl PluginAccelBackend {
         ))
     }
 
+    fn validate_candidate_bundle_manifest(
+        id: &str,
+        graphs: &Path,
+        from_staged_manifest: bool,
+        npu: &NpuCapability,
+    ) -> Result<(), String> {
+        match read_bundle_manifest_catalog(
+            graphs,
+            &mut crate::observation::Catalog::default(),
+            &[],
+        ) {
+            BundleManifestStatus::Invalid => Err(format!(
+                "invalid accel_bundle_manifest.json for {id} in {}",
+                graphs.display()
+            )),
+            BundleManifestStatus::Absent
+                if from_staged_manifest && matches!(id, "qnn" | "litert") =>
+            {
+                Err(format!(
+                    "missing required accel_bundle_manifest.json for staged {id} in {}",
+                    graphs.display()
+                ))
+            }
+            BundleManifestStatus::Absent => Ok(()),
+            BundleManifestStatus::Valid(meta) => meta
+                .requirements
+                .check_device(npu)
+                .map_err(|cap_err| format!("device capability mismatch for {id}: {cap_err}")),
+        }
+    }
+
     fn resolve_any_with_loader<T, F>(
         npu: &NpuCapability,
         config: &AccelOffloadConfig,
@@ -582,7 +661,7 @@ impl PluginAccelBackend {
                     continue;
                 }
             };
-            let (plugin, graphs) = match &config.plugin_dir {
+            let (plugin, graphs, from_staged_manifest) = match &config.plugin_dir {
                 Some(dir) => {
                     let filename = match voice_hal::plugin_abi::plugin_filename_for_backend(id) {
                         Ok(name) => name,
@@ -598,6 +677,7 @@ impl PluginAccelBackend {
                     (
                         dir.clone(),
                         config.graph_dir.clone().unwrap_or_else(|| dir.clone()),
+                        false,
                     )
                 }
                 None => {
@@ -613,28 +693,14 @@ impl PluginAccelBackend {
                         errors.push("missing sibling plugins".into());
                         continue;
                     };
-                    (plugin, dir)
+                    (plugin, dir, true)
                 }
             };
-            match read_bundle_manifest_catalog(
-                &graphs,
-                &mut crate::observation::Catalog::default(),
-                &[],
-            ) {
-                BundleManifestStatus::Invalid => {
-                    errors.push(format!(
-                        "invalid accel_bundle_manifest.json for {id} in {}",
-                        graphs.display()
-                    ));
-                    continue;
-                }
-                BundleManifestStatus::Absent => {}
-                BundleManifestStatus::Valid(meta) => {
-                    if let Err(cap_err) = meta.requirements.check_device(npu) {
-                        errors.push(format!("device capability mismatch for {id}: {cap_err}"));
-                        continue;
-                    }
-                }
+            if let Err(err) =
+                Self::validate_candidate_bundle_manifest(id, &graphs, from_staged_manifest, npu)
+            {
+                errors.push(err);
+                continue;
             }
             let (lib, target_tag) = match load_backend(&plugin, id, expected) {
                 Ok(res) => res,
@@ -746,6 +812,14 @@ impl AccelBackend for PluginAccelBackend {
     ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
         let sg = self.open_plugin_subgraph(subgraph_id, graph_dir, model_fp, initial_perf_hint)?;
         Ok(Arc::new(sg))
+    }
+
+    fn probe_subgraph_variants(
+        &self,
+        subgraph_id: &str,
+        graph_dir: &Path,
+    ) -> Option<SubgraphVariantCapabilities> {
+        (self.backend_id() == "qnn").then(|| probe_qnn_ctx_onnx_variants(subgraph_id, graph_dir))
     }
 }
 
@@ -1241,5 +1315,92 @@ mod tests {
         assert_eq!(PerfHint::from_str_name(""), None);
         assert_eq!(PerfHint::from_str_name("   "), None);
         assert_eq!(PerfHint::from_str_name("unknown"), None);
+    }
+
+    #[test]
+    fn staged_absent_bundle_manifest_fails_closed_while_explicit_dir_stays_compatible() {
+        let dir = std::env::temp_dir().join(format!(
+            "voice_rt_staged_absent_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let npu = NpuCapability::apple_ane();
+
+        for id in ["qnn", "litert"] {
+            let err = PluginAccelBackend::validate_candidate_bundle_manifest(id, &dir, true, &npu)
+                .expect_err("staged backend without accel_bundle_manifest.json must fail closed");
+            assert!(err.contains("missing required accel_bundle_manifest.json"), "{err}");
+            assert!(PluginAccelBackend::validate_candidate_bundle_manifest(id, &dir, false, &npu).is_ok());
+        }
+
+        let mut load_calls = 0usize;
+        let res = PluginAccelBackend::resolve_any_with_loader::<(), _>(
+            &NpuCapability::qualcomm(79, true),
+            &AccelOffloadConfig::default(),
+            &dir,
+            &["qnn"],
+            |_, _, _| {
+                load_calls += 1;
+                Err("must not load".into())
+            },
+        );
+        assert!(res.is_err());
+        assert_eq!(load_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_probe_subgraph_variants_returns_none_and_qnn_helper_sniffs_ctx_onnx() {
+        struct VariantMockBe {
+            id: &'static str,
+            tag: &'static str,
+            health: Arc<AccelBackendHealth>,
+        }
+        impl AccelBackend for VariantMockBe {
+            fn backend_id(&self) -> &str { self.id }
+            fn target(&self) -> AccelTarget { AccelTarget::from_tag(self.tag).unwrap() }
+            fn health(&self) -> &Arc<AccelBackendHealth> { &self.health }
+            fn open_subgraph(&self, _: &str, _: &Path, _: [u8; 16], _: PerfHint) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+                Err(TtsError::Internal("unused".into()))
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "voice_rt_probe_variants_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("music0.pf16.ctx.onnx"), b"pf").unwrap();
+        std::fs::write(dir.join("music0.v8.ctx.onnx"), b"v8").unwrap();
+        std::fs::write(dir.join("music0.append.ctx.onnx"), b"ap").unwrap();
+        std::fs::write(dir.join("dspark_draft.append.ctx.onnx"), b"ap").unwrap();
+        std::fs::write(dir.join("dspark_draft.append4.ctx.onnx"), b"a4").unwrap();
+        std::fs::write(dir.join("dspark_draft.append16.ctx.onnx"), b"a16").unwrap();
+
+        let qnn = VariantMockBe { id: "qnn", tag: "qnn:v79", health: Arc::new(AccelBackendHealth::new()) };
+        assert_eq!(qnn.probe_subgraph_variants("music0", &dir), None);
+        assert_eq!(
+            probe_qnn_ctx_onnx_variants("music0", &dir),
+            SubgraphVariantCapabilities {
+                has_prefill: true,
+                has_verify8: true,
+                has_append: false,
+                max_append_seq: 1,
+            }
+        );
+        assert_eq!(
+            probe_qnn_ctx_onnx_variants("dspark_draft", &dir),
+            SubgraphVariantCapabilities {
+                has_prefill: false,
+                has_verify8: false,
+                has_append: true,
+                max_append_seq: 16,
+            }
+        );
+
+        let other = VariantMockBe { id: "litert", tag: "litert:npu", health: Arc::new(AccelBackendHealth::new()) };
+        assert_eq!(other.probe_subgraph_variants("music0", &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

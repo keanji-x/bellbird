@@ -155,6 +155,8 @@ pub enum NpuVendor {
     None,
     /// Qualcomm Hexagon HTP architecture generation (e.g. 69=SM8475, 73=SM8550, 75=SM8650, 79=SM8750, 81=SM8850, 85=SM8950/SM8975).
     QualcommHexagon { arch: u16 },
+    /// Apple Silicon Neural Engine (CoreML ANE on macOS / iOS).
+    AppleAne,
 }
 
 /// Declarative capability descriptor for a Qualcomm Hexagon HTP ISA generation.
@@ -199,6 +201,23 @@ impl Default for NpuCapability {
     }
 }
 
+#[cfg(any(all(target_vendor = "apple", target_arch = "aarch64"), test))]
+fn apple_ane_capability_from_signals(
+    is_simulator: bool,
+    has_apple_silicon: bool,
+    has_fp16: bool,
+) -> NpuCapability {
+    if is_simulator {
+        return NpuCapability::denied("apple_simulator_no_ane");
+    }
+    if !has_apple_silicon || !has_fp16 {
+        return NpuCapability::denied("apple_ane_hw_unavailable");
+    }
+    // HAL does not probe CoreML/ANE vendor frameworks directly: emit a candidate
+    // self-probe policy so the CoreML adapter layer confirms ANE availability.
+    NpuCapability::allow_self_probe("apple")
+}
+
 impl NpuCapability {
     /// Construct a simulated authorized Qualcomm Hexagon capability (tests/benchmarks).
     pub fn qualcomm(arch: u16, fast_rpc_accessible: bool) -> Self {
@@ -231,6 +250,28 @@ impl NpuCapability {
             vendor: NpuVendor::None,
             fast_rpc_accessible: false,
             auth_policy: crate::soc_registry::AccelAuthPolicy::AllowSelfProbe { vendor },
+        }
+    }
+
+    /// Construct an explicitly authorized Apple Silicon Neural Engine (CoreML) capability.
+    ///
+    /// Note: [`Self::probe()`] on Apple Silicon only returns `AllowSelfProbe { vendor: "apple" }`
+    /// as a candidate signal. Adapter layers (e.g. `voice-apple-coreml`) should inject
+    /// `NpuCapability::apple_ane()` via `.with_npu(...)` only after self-probing confirms ANE
+    /// availability, keeping real-device and unit-test semantics aligned.
+    pub const fn apple_ane() -> Self {
+        Self {
+            vendor: NpuVendor::AppleAne,
+            fast_rpc_accessible: false,
+            auth_policy: crate::soc_registry::AccelAuthPolicy::Authoritative {
+                soc_id: "apple_silicon",
+                backend_id: "coreml",
+                target_tag: "coreml:ane",
+                hexagon_arch: 0,
+                native_w4a16: false,
+                native_fp16: crate::soc_registry::CapabilitySupport::Supported,
+                physical_vtcm_mb: 0,
+            },
         }
     }
 
@@ -270,26 +311,44 @@ impl NpuCapability {
     /// Read-only probe for local NPU hardware, FastRPC accessibility, and HAL authorization policy.
     /// Never loads vendor SDKs, never opens device nodes with ioctls, and never panics.
     pub fn probe() -> Self {
-        let fast_rpc_node = is_path_readable("/dev/adsprpc-smd")
-            || is_path_readable("/dev/fastrpc-cdsp")
-            || is_path_readable("/dev/fastrpc-cdsp-secure");
-        let fast_rpc_accessible =
-            fast_rpc_node && is_path_readable("/vendor/lib64/libcdsprpc.so");
-        let owned = OwnedSocSignals::probe();
-        let resolution = crate::soc_registry::resolve_soc_identity(&owned.as_borrowed());
-        let auth_policy = crate::soc_registry::authorize_accel(&resolution);
-        let vendor = match auth_policy {
-            crate::soc_registry::AccelAuthPolicy::Authoritative {
-                backend_id: "qnn",
-                hexagon_arch,
-                ..
-            } if hexagon_arch > 0 => NpuVendor::QualcommHexagon { arch: hexagon_arch },
-            _ => NpuVendor::None,
-        };
-        Self {
-            vendor,
-            fast_rpc_accessible,
-            auth_policy,
+        #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
+        {
+            if cfg!(target_abi = "sim") {
+                return apple_ane_capability_from_signals(true, false, false);
+            }
+            let has_apple_silicon = read_apple_sysctl_u64("hw.perflevel0.physicalcpu")
+                .unwrap_or(0)
+                > 0
+                || read_apple_sysctl_u64("hw.physicalcpu").unwrap_or(0) > 0;
+            let has_fp16 = read_apple_sysctl_u64("hw.optional.arm.FEAT_FP16")
+                .unwrap_or(0)
+                == 1
+                || read_apple_sysctl_u64("hw.optional.neon_fp16").unwrap_or(0) == 1;
+            return apple_ane_capability_from_signals(false, has_apple_silicon, has_fp16);
+        }
+        #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
+        {
+            let fast_rpc_node = is_path_readable("/dev/adsprpc-smd")
+                || is_path_readable("/dev/fastrpc-cdsp")
+                || is_path_readable("/dev/fastrpc-cdsp-secure");
+            let fast_rpc_accessible =
+                fast_rpc_node && is_path_readable("/vendor/lib64/libcdsprpc.so");
+            let owned = OwnedSocSignals::probe();
+            let resolution = crate::soc_registry::resolve_soc_identity(&owned.as_borrowed());
+            let auth_policy = crate::soc_registry::authorize_accel(&resolution);
+            let vendor = match auth_policy {
+                crate::soc_registry::AccelAuthPolicy::Authoritative {
+                    backend_id: "qnn",
+                    hexagon_arch,
+                    ..
+                } if hexagon_arch > 0 => NpuVendor::QualcommHexagon { arch: hexagon_arch },
+                _ => NpuVendor::None,
+            };
+            Self {
+                vendor,
+                fast_rpc_accessible,
+                auth_policy,
+            }
         }
     }
 
@@ -297,7 +356,7 @@ impl NpuCapability {
     pub const fn qualcomm_arch(&self) -> Option<u16> {
         match self.vendor {
             NpuVendor::QualcommHexagon { arch } => Some(arch),
-            NpuVendor::None => None,
+            NpuVendor::None | NpuVendor::AppleAne => None,
         }
     }
 
@@ -387,11 +446,19 @@ impl DeviceProfile {
         let avail = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let cpu_ids = probe_linux_cpu_ids(avail);
-        let logical_cores = cpu_ids.len().max(avail);
         let isa_features = probe_isa_features();
-        let (raw_clusters, cap_by_core, midr_by_core) = probe_linux_cpu_clusters(&cpu_ids);
-        let clusters = classify_clusters_with_signals(raw_clusters, &cap_by_core, &midr_by_core);
+        #[cfg(target_vendor = "apple")]
+        let (logical_cores, clusters) = probe_apple_cpu_clusters(avail);
+        #[cfg(not(target_vendor = "apple"))]
+        let (logical_cores, clusters) = {
+            let cpu_ids = probe_linux_cpu_ids(avail);
+            let logical = cpu_ids.len().max(avail);
+            let (raw_clusters, cap_by_core, midr_by_core) = probe_linux_cpu_clusters(&cpu_ids);
+            (
+                logical,
+                classify_clusters_with_signals(raw_clusters, &cap_by_core, &midr_by_core),
+            )
+        };
         let mut profile = Self::from_classified(
             std::env::consts::ARCH,
             isa_features,
@@ -903,6 +970,87 @@ fn parse_hex_u64(raw: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
+#[cfg(any(target_vendor = "apple", test))]
+fn build_apple_cpu_clusters(
+    perf: usize,
+    eff: usize,
+    perf_l2_kb: u64,
+    eff_l2_kb: u64,
+    fallback_cores: usize,
+) -> (usize, Vec<CpuCluster>) {
+    if perf > 0 && eff > 0 {
+        let total = perf + eff;
+        return (
+            total,
+            vec![
+                CpuCluster {
+                    kind: ClusterKind::Perf,
+                    max_freq_khz: 0,
+                    l2_cache_kb: perf_l2_kb,
+                    core_ids: (0..perf).collect(),
+                },
+                CpuCluster {
+                    kind: ClusterKind::Little,
+                    max_freq_khz: 0,
+                    l2_cache_kb: eff_l2_kb,
+                    core_ids: (perf..total).collect(),
+                },
+            ],
+        );
+    }
+    let total = if perf > 0 {
+        perf
+    } else if eff > 0 {
+        eff
+    } else {
+        fallback_cores.max(1)
+    };
+    let l2_kb = if perf > 0 { perf_l2_kb } else { eff_l2_kb };
+    (
+        total,
+        vec![CpuCluster {
+            kind: ClusterKind::Uniform,
+            max_freq_khz: 0,
+            l2_cache_kb: l2_kb,
+            core_ids: (0..total).collect(),
+        }],
+    )
+}
+
+#[cfg(target_vendor = "apple")]
+fn read_apple_sysctl_u64(name: &str) -> Option<u64> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    let mut buf = [0u8; 8];
+    let mut size = buf.len();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    match size {
+        4 => Some(u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64),
+        8 => Some(u64::from_ne_bytes(buf)),
+        _ => None,
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn probe_apple_cpu_clusters(fallback_cores: usize) -> (usize, Vec<CpuCluster>) {
+    let perf = read_apple_sysctl_u64("hw.perflevel0.physicalcpu").unwrap_or(0) as usize;
+    let eff = read_apple_sysctl_u64("hw.perflevel1.physicalcpu").unwrap_or(0) as usize;
+    let perf_l2_kb = read_apple_sysctl_u64("hw.perflevel0.l2cachesize").unwrap_or(0) / 1024;
+    let eff_l2_kb = read_apple_sysctl_u64("hw.perflevel1.l2cachesize").unwrap_or(0) / 1024;
+    build_apple_cpu_clusters(perf, eff, perf_l2_kb, eff_l2_kb, fallback_cores)
+}
+
+#[cfg(not(target_vendor = "apple"))]
 fn probe_linux_cpu_clusters(
     cpu_ids: &[usize],
 ) -> (Vec<CpuCluster>, BTreeMap<usize, u32>, BTreeMap<usize, u64>) {
@@ -990,6 +1138,7 @@ fn probe_linux_cpu_clusters(
     (clusters, cap_by_core, midr_by_core)
 }
 
+#[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
 fn is_path_readable(path: &str) -> bool {
     #[cfg(unix)]
     {
@@ -1429,5 +1578,74 @@ mod tests {
         assert_eq!(sm8550.native_fp16, crate::soc_registry::CapabilitySupport::Supported);
         assert_eq!(sm8550.compile_vtcm_mb, 0);
         assert_eq!(sm8550.physical_vtcm_mb, 0);
+    }
+
+    #[test]
+    fn apple_ane_capability_and_cluster_builder() {
+        let ane = NpuCapability::apple_ane();
+        assert_eq!(ane.vendor, NpuVendor::AppleAne);
+        assert_eq!(ane.qualcomm_arch(), None);
+        assert_eq!(ane.hexagon_capabilities(), None);
+        assert!(matches!(
+            ane.auth_policy,
+            crate::soc_registry::AccelAuthPolicy::Authoritative {
+                backend_id: "coreml",
+                target_tag: "coreml:ane",
+                hexagon_arch: 0,
+                native_fp16: crate::soc_registry::CapabilitySupport::Supported,
+                physical_vtcm_mb: 0,
+                ..
+            }
+        ));
+
+        // Simulator MUST always be denied even when host hardware reports Apple Silicon + FP16.
+        let sim = apple_ane_capability_from_signals(true, true, true);
+        assert_eq!(sim.vendor, NpuVendor::None);
+        assert!(matches!(
+            sim.auth_policy,
+            crate::soc_registry::AccelAuthPolicy::Denied {
+                reason: "apple_simulator_no_ane"
+            }
+        ));
+        // Missing Apple Silicon or FP16 hardware signals fail closed to Denied.
+        assert!(matches!(
+            apple_ane_capability_from_signals(false, false, true).auth_policy,
+            crate::soc_registry::AccelAuthPolicy::Denied {
+                reason: "apple_ane_hw_unavailable"
+            }
+        ));
+        assert!(matches!(
+            apple_ane_capability_from_signals(false, true, false).auth_policy,
+            crate::soc_registry::AccelAuthPolicy::Denied {
+                reason: "apple_ane_hw_unavailable"
+            }
+        ));
+        assert_eq!(
+            apple_ane_capability_from_signals(false, true, true),
+            NpuCapability::allow_self_probe("apple")
+        );
+        assert!(matches!(
+            apple_ane_capability_from_signals(false, true, true).auth_policy,
+            crate::soc_registry::AccelAuthPolicy::AllowSelfProbe { vendor: "apple" }
+        ));
+
+        let (total, clusters) = build_apple_cpu_clusters(5, 6, 16 * 1024, 4 * 1024, 4);
+        assert_eq!(total, 11);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].kind, ClusterKind::Perf);
+        assert_eq!(clusters[0].core_ids, vec![0, 1, 2, 3, 4]);
+        assert_eq!(clusters[0].l2_cache_kb, 16 * 1024);
+        assert_eq!(clusters[1].kind, ClusterKind::Little);
+        assert_eq!(clusters[1].core_ids, vec![5, 6, 7, 8, 9, 10]);
+        assert_eq!(clusters[1].l2_cache_kb, 4 * 1024);
+
+        let (u_total, u_clusters) = build_apple_cpu_clusters(8, 0, 12 * 1024, 0, 4);
+        assert_eq!(u_total, 8);
+        assert_eq!(u_clusters.len(), 1);
+        assert_eq!(u_clusters[0].kind, ClusterKind::Uniform);
+
+        let (fb_total, fb_clusters) = build_apple_cpu_clusters(0, 0, 0, 0, 0);
+        assert_eq!(fb_total, 1);
+        assert_eq!(fb_clusters.len(), 1);
     }
 }

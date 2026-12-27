@@ -168,6 +168,8 @@ struct JobDesc {
 }
 
 struct SharedPool {
+    #[cfg(target_vendor = "apple")]
+    role: ClusterRole,
     /// Packed `(epoch << 16) | active_workers` published atomically by caller.
     /// Inactive workers (`worker_id >= active_workers`) skip `job` completely and park at 0% CPU.
     dispatch_state: CachePadded<AtomicU64>,
@@ -407,6 +409,8 @@ impl ClusterThreadPool {
 
         let mask_len = affinity_mask.len().max(1);
         let shared = Arc::new(SharedPool {
+            #[cfg(target_vendor = "apple")]
+            role,
             dispatch_state: CachePadded(AtomicU64::new(0)),
             shutdown: CachePadded(AtomicBool::new(false)),
             done_count: CachePadded(AtomicUsize::new(0)),
@@ -831,7 +835,26 @@ fn compute_slice(
     }
 }
 
+#[cfg(target_vendor = "apple")]
+fn apply_apple_worker_qos(role: ClusterRole) {
+    let qos = match role {
+        ClusterRole::PrimeBurst | ClusterRole::AllNonLittle => {
+            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
+        }
+        ClusterRole::PerfSteady | ClusterRole::VocoderAsync => {
+            libc::qos_class_t::QOS_CLASS_USER_INITIATED
+        }
+    };
+    // SAFETY: `pthread_set_qos_class_self_np` applies a scheduling hint to the calling thread.
+    let rc = unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
+    if rc != 0 {
+        eprintln!("[voice-hal] pthread_set_qos_class_self_np failed for role={role:?} rc={rc}");
+    }
+}
+
 fn worker_loop(worker_id: usize, _core_id: usize, shared: Arc<SharedPool>) {
+    #[cfg(target_vendor = "apple")]
+    apply_apple_worker_qos(shared.role);
     let mut applied_mask_epoch = shared.mask_epoch.load(Ordering::Acquire);
     {
         let mask = shared

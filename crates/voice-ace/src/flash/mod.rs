@@ -40,6 +40,22 @@ pub(crate) struct Spec {
     #[serde(default)] v8_outputs: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(default)] append_inputs: Option<BTreeMap<String, Vec<u32>>>,
     #[serde(default)] append_outputs: Option<BTreeMap<String, Vec<u32>>>,
+    #[serde(default)] append_seqs: Option<Vec<usize>>,
+    #[serde(default)] max_append_seq: Option<usize>,
+}
+
+impl Spec {
+    /// Resolve the declaratively configured maximum batch append sequence length from
+    /// audit/catalog metadata without sniffing backend filenames on disk.
+    fn declared_max_append_seq(&self) -> usize {
+        if let Some(m) = self.max_append_seq {
+            return m;
+        }
+        if let Some(ref seqs) = self.append_seqs {
+            return seqs.iter().copied().max().unwrap_or(0);
+        }
+        1
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +106,8 @@ pub(crate) fn bundle_fallback_specs(cfg: &AceConfig) -> Result<BTreeMap<String, 
                 v8_outputs: Some(BTreeMap::from([("y".to_string(), vec![verify_n, vocab])])),
                 append_inputs: None,
                 append_outputs: None,
+                append_seqs: None,
+                max_append_seq: None,
             }),
         );
     }
@@ -146,6 +164,8 @@ pub(crate) fn npu_decoder_fallback_specs(meta: &config::NpuDecoderMeta) -> Resul
         v8_outputs: None,
         append_inputs: None,
         append_outputs: None,
+        append_seqs: None,
+        max_append_seq: None,
     };
     let mut map = BTreeMap::new();
     map.insert(
@@ -275,8 +295,47 @@ pub fn resolve_prefill_chunk(
     }
 }
 
-fn file_nonempty(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+fn resolve_declarative_subgraph_variants(
+    name: &str,
+    s: &Spec,
+) -> Result<(bool, bool, bool, usize), TtsError> {
+    let pf = s.pf_inputs.is_some() && s.pf_outputs.is_some();
+    let v8 = s.v8_inputs.is_some() && s.v8_outputs.is_some();
+    let has_append_decl = s.append_inputs.is_some() || s.append_outputs.is_some();
+    let has_append_meta = s.append_seqs.is_some() || s.max_append_seq.is_some();
+    if s.append_inputs.is_some() != s.append_outputs.is_some() {
+        return Err(invalid(format!("{name}: incomplete append sibling spec")));
+    }
+    if has_append_meta && !has_append_decl {
+        return Err(invalid(format!(
+            "{name}: append_seqs/max_append_seq declared without append_inputs/append_outputs"
+        )));
+    }
+    if v8 && (has_append_decl || has_append_meta) {
+        return Err(invalid(format!(
+            "{name}: conflicting v8 and append sibling declarations"
+        )));
+    }
+    if let (Some(max_seq), Some(seqs)) = (s.max_append_seq, s.append_seqs.as_deref()) {
+        if seqs.is_empty()
+            || seqs.contains(&0)
+            || seqs.iter().copied().max() != Some(max_seq)
+        {
+            return Err(invalid(format!(
+                "{name}: max_append_seq={max_seq} conflicts with append_seqs={seqs:?}"
+            )));
+        }
+    } else if let Some(seqs) = s.append_seqs.as_deref() {
+        if seqs.is_empty() || seqs.contains(&0) {
+            return Err(invalid(format!("{name}: invalid append_seqs={seqs:?}")));
+        }
+    }
+    let max_seq = if has_append_decl {
+        s.declared_max_append_seq()
+    } else {
+        1
+    };
+    Ok((pf, v8, has_append_decl, max_seq))
 }
 
 fn pf_seq_len(pf_inputs: Option<&BTreeMap<String, Vec<u32>>>, key: Option<&str>) -> Option<usize> {
@@ -735,6 +794,12 @@ impl Flash {
     /// Open using separate plugin and bundle dirs with an explicit initial `PerfHint`.
     pub fn open_with_dirs_perf(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], cfg: &AceConfig, assets: &assets::AceAssets, perf: PerfHint) -> Result<Self, TtsError> {
         cfg.verify_against_assets(assets)?;
+        if cfg.backend_id != "qnn" {
+            return Err(invalid(format!(
+                "Flash::open_with_dirs_perf only supports backend_id=\"qnn\", got {:?}",
+                cfg.backend_id
+            )));
+        }
         let exp = ExpectedRecurrent { capacity: cfg.capacity, hidden: config::LM_WIDTH, ctrl_w: cfg.ctrl_width()?, prefill: cfg.prefill };
         let fallback = bundle_fallback_specs(cfg)?;
         let init_perf = bundle_init_perf_overrides(cfg);
@@ -766,8 +831,12 @@ impl Flash {
     fn open_inner_with_specs(runtime_dir: &Path, bundle_dir: &Path, ids: &[&str], arch: u16, perf: PerfHint, expected_recurrent: Option<ExpectedRecurrent>, flat_layout: bool, cfg_model_fp: Option<[u8; 16]>, bound: Option<AssetBinding>, fallback_specs: Option<&BTreeMap<String, FallbackSpec>>) -> Result<Self, TtsError> {
         let npu = voice_hal::DeviceProfile::probe().npu;
         check_bundle_manifest_requirements(bundle_dir, &npu)?;
+        let expected_tag = format!("qnn:v{arch}");
+        npu.auth_policy
+            .authorize_backend("qnn", npu.fast_rpc_accessible, Some(&expected_tag))
+            .map_err(|reason| invalid(format!("backend \"qnn\" denied by HAL policy: {reason}")))?;
         let library = AccelPluginLibrary::load_qnn_for_arch(runtime_dir, arch).map_err(TtsError::Internal)?;
-        let target = AccelTarget::from_tag(&format!("qnn:v{arch}")).ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
+        let target = AccelTarget::from_tag(&expected_tag).ok_or_else(|| invalid(format!("invalid target arch v{arch}")))?;
         let backend = PluginAccelBackend::new(Arc::new(library), runtime_dir.to_owned(), target, Arc::new(AccelBackendHealth::new()));
         Ok(Self::from_backend_with_specs(Arc::new(backend), bundle_dir, ids, perf, expected_recurrent, flat_layout, cfg_model_fp, bound, fallback_specs)?.with_npu(Some(npu)))
     }
@@ -1156,8 +1225,15 @@ impl LoadedModel for Flash {
             if guard.active.is_some() { return Ok(()); }
             guard.epoch
         };
+        let backend_id = self.backend.backend_id();
+        let actual_target = self.backend.target();
         let npu = self.npu.unwrap_or_else(|| voice_hal::DeviceProfile::probe().npu);
         check_bundle_manifest_requirements(&self.bundle_dir, &npu)?;
+        npu.auth_policy
+            .authorize_backend(backend_id, npu.fast_rpc_accessible, Some(actual_target.as_str()))
+            .map_err(|reason| {
+                invalid(format!("backend {backend_id:?} denied by HAL policy: {reason}"))
+            })?;
         let mut graphs = BTreeMap::new();
         for (name, s) in &self.catalog {
             let fp = if self.flat_layout {
@@ -1172,19 +1248,11 @@ impl LoadedModel for Flash {
             if !self.flat_layout {
                 check_bundle_manifest_requirements(&dir, &npu)?;
             }
-            let has_pf16 = file_nonempty(&dir.join(format!("{name}.pf16.ctx.onnx")));
-            let has_v8 = file_nonempty(&dir.join(format!("{name}.v8.ctx.onnx")));
-            // Mirrors plugin sibling precedence: `.v8.ctx.onnx` shadows `.append*.ctx.onnx`.
-            let has_append = !has_v8 && file_nonempty(&dir.join(format!("{name}.append.ctx.onnx")));
-            let mut max_append_seq = 1usize;
-            if has_append {
-                if file_nonempty(&dir.join(format!("{name}.append4.ctx.onnx"))) {
-                    max_append_seq = max_append_seq.max(4);
-                }
-                if file_nonempty(&dir.join(format!("{name}.append16.ctx.onnx"))) {
-                    max_append_seq = max_append_seq.max(16);
-                }
-            }
+            let (has_pf16, has_v8, has_append, max_append_seq) =
+                match self.backend.probe_subgraph_variants(name, &dir) {
+                    Some(v) => (v.has_prefill, v.has_verify8, v.has_append, v.max_append_seq.max(1)),
+                    None => resolve_declarative_subgraph_variants(name, s)?,
+                };
             let cfg_pf = self.expected_recurrent.map_or(1, |e| e.prefill);
             let is_rec = ["gdn_in", "k_in", "v_in"].iter().all(|k| s.inputs.contains_key(*k));
             let is_kv_pair = !is_rec && s.inputs.contains_key("k_in") && s.inputs.contains_key("v_in");

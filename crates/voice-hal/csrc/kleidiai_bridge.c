@@ -224,8 +224,10 @@ static int32_t portable_matmul_q4_g32_slice(
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4c32ps1s0nrx4_qsu4c32s1s0_neon.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x8_qsi4c32p4x8_1x4x32_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_8x4x32_neon_i8mm.h"
+#if !defined(VOICE_HAL_DISABLE_SME2)
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa.h"
+#endif
 
 uint32_t voice_kai_has_arm_kernels(void) {
     return 1u;
@@ -243,6 +245,7 @@ int32_t voice_kai_layout_info(
     }
 
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
+#if !defined(VOICE_HAL_DISABLE_SME2)
         size_t nr = kai_get_nr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
         size_t kr = kai_get_kr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
         size_t sr = kai_get_sr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
@@ -258,6 +261,9 @@ int32_t voice_kai_layout_info(
             n, k, nr, kr, sr, bl, kai_dt_bf16
         );
         return 0;
+#else
+        return -1;
+#endif
     }
 
     if (isa_tag == VOICE_KAI_ISA_ARM_I8MM || isa_tag == VOICE_KAI_ISA_ARM_DOTPROD) {
@@ -323,12 +329,16 @@ int32_t voice_kai_repack_q4_g32(
     const size_t scale_stride = (k / bl) * sizeof(uint16_t);
 
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
+#if !defined(VOICE_HAL_DISABLE_SME2)
         kai_run_rhs_pack_nxk_qsi4c32ps1s0nrx4_qsu4c32s1s0_neon(
             1, n, k, info.nr, info.kr, info.sr, bl,
             rhs_qsu4_nxk, rhs_stride, bias_opt, scales_bf16, scale_stride,
             rhs_packed_out, 0, &params
         );
         return 0;
+#else
+        return -1;
+#endif
     }
 
     kai_run_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(
@@ -342,12 +352,16 @@ int32_t voice_kai_repack_q4_g32(
 size_t voice_kai_lhs_packed_size(uint32_t isa_tag, size_t m, size_t k) {
     if (!valid_q4(m, k, 32)) return 0;
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
+#if !defined(VOICE_HAL_DISABLE_SME2)
         size_t mr = (m == 1)
             ? kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot()
             : kai_get_mr_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa();
         size_t kr = kai_get_kr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
         size_t sr = kai_get_sr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
         return kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(m, k, mr, kr, sr);
+#else
+        return 0;
+#endif
     }
     if (isa_tag == VOICE_KAI_ISA_ARM_I8MM && m >= 2) {
         size_t mr = kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_8x4x32_neon_i8mm();
@@ -381,11 +395,15 @@ int32_t voice_kai_pack_lhs_f32(
     }
     size_t mr = 1, kr = 16, sr = 2;
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
+#if !defined(VOICE_HAL_DISABLE_SME2)
         mr = (m == 1)
             ? kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot()
             : kai_get_mr_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa();
         kr = kai_get_kr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
         sr = kai_get_sr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot();
+#else
+        return -1;
+#endif
     } else if (isa_tag == VOICE_KAI_ISA_ARM_I8MM && m >= 2) {
         mr = kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_8x4x32_neon_i8mm();
         kr = kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_8x4x32_neon_i8mm();
@@ -429,6 +447,7 @@ int32_t voice_kai_matmul_q4_g32_slice(
     float* dst_slice = dst_f32 + n_start;
 
     if (isa_tag == VOICE_KAI_ISA_ARM_SME2) {
+#if !defined(VOICE_HAL_DISABLE_SME2)
         if (m == 1) {
             size_t rhs_off = kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot(
                 n_start, k, bl
@@ -447,6 +466,9 @@ int32_t voice_kai_matmul_q4_g32_slice(
             );
         }
         return 0;
+#else
+        return -1;
+#endif
     }
 
     if (isa_tag == VOICE_KAI_ISA_ARM_I8MM && m >= 2) {

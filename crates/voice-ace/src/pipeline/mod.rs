@@ -205,6 +205,16 @@ impl AceMusicPipeline {
         backend_override: Option<Arc<dyn AccelBackend>>,
     ) -> Result<Self, TtsError> {
         cfg.verify_against_assets(&assets)?;
+        match backend_override {
+            Some(ref be) => cfg.verify_against_backend(be.as_ref())?,
+            None if cfg.backend_id != "qnn" => {
+                return Err(invalid(format!(
+                    "ACE pipeline without injected backend only supports backend_id=\"qnn\", got {:?}",
+                    cfg.backend_id
+                )));
+            }
+            None => {}
+        }
         let decoder_backend = match resolve_decoder_backend(&cfg, &bundle_dir)? {
             DecoderBackendChoice::Npu => {
                 let meta = cfg

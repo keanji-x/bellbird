@@ -18,6 +18,8 @@ fn main() {
     println!("cargo:rerun-if-changed=third_party/kleidiai/VERSION");
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap_or_default();
+    let is_apple = target_vendor == "apple";
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
@@ -45,6 +47,9 @@ fn main() {
             .file(kai_root.join(
                 "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4c32ps1s0nrx4_qsu4c32s1s0_neon.c",
             ));
+        if is_apple {
+            base.define("VOICE_HAL_DISABLE_SME2", "1");
+        }
         base.compile("voice_hal_kleidiai_base");
 
         cc::Build::new()
@@ -64,7 +69,7 @@ fn main() {
             .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x8_qsi4c32p4x8_1x4x32_neon_dotprod_asm.S"));
         dot.compile("voice_hal_kleidiai_dotprod");
 
-        // 2. i8mm microkernel for Snapdragon 8 Elite (SM8750) / 8 Gen 3 (-march=armv8-a+i8mm+dotprod)
+        // 2. i8mm microkernel for Snapdragon 8 Elite (SM8750) / 8 Gen 3 / Apple Silicon (-march=armv8-a+i8mm+dotprod)
         let mut i8mm = cc::Build::new();
         i8mm.include(&kai_root)
             .include(&csrc_dir)
@@ -75,17 +80,20 @@ fn main() {
             .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp4x8_qsi4c32p4x8_8x4x32_neon_i8mm_asm.S"));
         i8mm.compile("voice_hal_kleidiai_i8mm");
 
-        // 3. SME2 microkernels for Snapdragon 8 Elite Gen 5 (SM8850) (-march=armv8-a+sve2+sme2)
-        let mut sme2 = cc::Build::new();
-        sme2.include(&kai_root)
-            .opt_level(3)
-            .flag("-march=armv8-a+sve2+sme2")
-            .file(kai_root.join("kai/kai_common_sme_asm.S"))
-            .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot.c"))
-            .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot_asm.S"))
-            .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa.c"))
-            .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa_asm.S"));
-        sme2.compile("voice_hal_kleidiai_sme2");
+        // 3. SME2 microkernels for Snapdragon 8 Elite Gen 5 (SM8850) (-march=armv8-a+sve2+sme2).
+        // Apple Clang / iOS SDK does not support the Linux SVE2+SME2 streaming ABI; skip on Apple targets.
+        if !is_apple {
+            let mut sme2 = cc::Build::new();
+            sme2.include(&kai_root)
+                .opt_level(3)
+                .flag("-march=armv8-a+sve2+sme2")
+                .file(kai_root.join("kai/kai_common_sme_asm.S"))
+                .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot.c"))
+                .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p4vlx4_1x4vl_sme2_dot_asm.S"))
+                .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa.c"))
+                .file(kai_root.join("kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1vlx4_qsi4c32p4vlx4_1vlx4vl_sme2_mopa_asm.S"));
+            sme2.compile("voice_hal_kleidiai_sme2");
+        }
 
         // On Android, Rust passes `-nodefaultlibs`, so link clang_rt builtins for SME ABI (`__arm_tpidr2_save`).
         let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
