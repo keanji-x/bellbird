@@ -224,7 +224,7 @@ public final class RadioViewModel {
         return lines.count - 1
     }
 
-    private static let builtInTitleAliases: [String: String] = {
+    private nonisolated static let builtInTitleAliases: [String: String] = {
         var map: [String: String] = [:]
         for st in FmStation.defaultStations {
             let loc = st.localizedDisplayName
