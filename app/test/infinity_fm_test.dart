@@ -1992,7 +1992,6 @@ void main() {
       final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
       final ctrl = MusicRadioController(
         bridge: fake,
-        latePrebufferTimeout: const Duration(seconds: 20),
       );
       await ctrl.activate();
       await ctrl.togglePlayPause();
@@ -2032,7 +2031,6 @@ void main() {
       final fake = FakeVoicePlatformBridge(engineStatus: _musicStatus());
       final ctrl = MusicRadioController(
         bridge: fake,
-        latePrebufferTimeout: const Duration(seconds: 20),
       );
       await ctrl.activate();
       await ctrl.togglePlayPause();
@@ -2099,7 +2097,6 @@ void main() {
         ..musicStartResult = (ok: false, reloading: false, thermalBlocked: false);
       final ctrl = MusicRadioController(
         bridge: fake,
-        latePrebufferTimeout: const Duration(seconds: 20),
       );
       await ctrl.activate();
       await ctrl.togglePlayPause();
@@ -2119,8 +2116,11 @@ void main() {
       ctrl.dispose();
     });
 
-    testWidgets('R2 P2-2: InfinityFmControls shows Pause for promoted buffering and Stop for cold-start generating', (tester) async {
-      Widget buildControls({required bool promoted}) => MaterialApp(
+    testWidgets('R2 P2-2: InfinityFmControls shows Pause for late prebuffer wait and Stop for cold-start generating', (tester) async {
+      Widget buildControls({
+        required MusicPlaybackState state,
+        bool waitingForLatePrebuffer = false,
+      }) => MaterialApp(
         home: Scaffold(
           body: InfinityFmControls(
             palette: FmStation.defaultStations.first.palette,
@@ -2128,8 +2128,8 @@ void main() {
             viewState: InfinityFmViewState(
               station: FmStation.defaultStations.first,
               tune: const MusicTuneConfig(),
-              state: MusicPlaybackState.generating,
-              isPromotedBuffering: promoted,
+              state: state,
+              waitingForLatePrebuffer: waitingForLatePrebuffer,
             ),
             onTune: () {},
             onPrev: () {},
@@ -2140,7 +2140,12 @@ void main() {
         ),
       );
 
-      await tester.pumpWidget(buildControls(promoted: true));
+      await tester.pumpWidget(
+        buildControls(
+          state: MusicPlaybackState.idle,
+          waitingForLatePrebuffer: true,
+        ),
+      );
       final promotedBtn = tester.widget<TransportKey>(
         find.byKey(const Key('music_play_btn')),
       );
@@ -2152,7 +2157,9 @@ void main() {
             .radioPauseTooltip,
       );
 
-      await tester.pumpWidget(buildControls(promoted: false));
+      await tester.pumpWidget(
+        buildControls(state: MusicPlaybackState.generating),
+      );
       final coldStartBtn = tester.widget<TransportKey>(
         find.byKey(const Key('music_play_btn')),
       );
@@ -2521,7 +2528,7 @@ void main() {
               station: station,
               tune: const MusicTuneConfig(customLyrics: ''),
               state: MusicPlaybackState.generating,
-              isPromotedBuffering: true,
+              positionMs: 1000,
               segmentId: segmentId,
               stage: stage,
               stageCurrent: current,

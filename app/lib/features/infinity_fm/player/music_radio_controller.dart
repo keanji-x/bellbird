@@ -48,7 +48,6 @@ class MusicRadioController extends ChangeNotifier {
     required this.bridge,
     int initialSeed = 1001,
     this.savedBannerDuration = const Duration(seconds: 3),
-    this.latePrebufferTimeout = const Duration(seconds: 60),
     this.channelWarmupDebounce = const Duration(milliseconds: 300),
     int Function()? nowMs,
     EndlessRadioScheduler? scheduler,
@@ -272,7 +271,6 @@ class MusicRadioController extends ChangeNotifier {
 
   final VoicePlatformBridge bridge;
   final Duration savedBannerDuration;
-  final Duration latePrebufferTimeout;
   final Duration channelWarmupDebounce;
   final int Function() _nowMs;
   final EndlessRadioScheduler _scheduler;
@@ -538,7 +536,6 @@ class MusicRadioController extends ChangeNotifier {
   double get generationProgress => _fgProgressTracker.value;
   double get prebufferProgress => _asyncQueue.progress;
   bool get bufferingPaused => _continuation.bufferingPaused;
-  bool get isPromotedBuffering => false;
   bool get npuReleased => _continuation.npuReleased;
   bool get waitingThermalRecovery => _asyncQueue.waitingThermalRecovery;
   bool get pausedWaitingCooldown => _endless.pausedWaitingCooldown;
@@ -563,15 +560,6 @@ class MusicRadioController extends ChangeNotifier {
   int get positionMs => _snap.positionMs;
   int get durationMs => _snap.durationMs;
   bool get bufferedNext => _replay.ready;
-  int get bufferedMs {
-    if (!_replay.ready) return 0;
-    final id = _replay.trackId ?? '';
-    if (id.isEmpty) return 0;
-    final cached = _history.findById(id);
-    if (cached != null) return cached.durationMs;
-    final fav = _favoritesState.favorites.where((f) => f.id == id).firstOrNull;
-    return fav?.durationMs ?? 0;
-  }
   MusicGenStage get prebufferStage => _asyncQueue.stage;
   int get prebufferStageCurrent => _asyncQueue.stageCurrent;
   int get prebufferStageTotal => _asyncQueue.stageTotal;
@@ -615,7 +603,7 @@ class MusicRadioController extends ChangeNotifier {
   String get activeTrackSource => _replay.activeTrackSource;
 
   /// Source kind of the currently ready or staged Up Next slot (`fresh`/`favorite`/`cached`).
-  String? get upNextSource => _replay.upNextSource(bufferedNext: false);
+  String? get upNextSource => _replay.upNextSource();
   MorandiPalette get palette => (_tune.stationSnapshot ?? station).palette;
   MorandiPalette get fromPalette => _snap.fromPalette;
   int get paletteEpoch => _snap.paletteEpoch;
@@ -1516,9 +1504,6 @@ class MusicRadioController extends ChangeNotifier {
     }
     return ok;
   }
-
-  Future<void> handoffPrebufferedNext() =>
-      _skipCoordinator.handoffPrebufferedNext();
 
   Future<void> skipNext() => _skipCoordinator.skipNext();
 

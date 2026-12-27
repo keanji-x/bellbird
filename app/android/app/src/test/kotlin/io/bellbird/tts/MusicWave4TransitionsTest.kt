@@ -5,21 +5,18 @@ import io.bellbird.tts.music.CrossfadeTrigger
 import io.bellbird.tts.music.DualSlotPlaybackCoordinator
 import io.bellbird.tts.music.MusicGenerationGuard
 import io.bellbird.tts.music.MusicPrebufferThermalGate
-import io.bellbird.tts.music.MusicSessionCache
 import io.bellbird.tts.music.PauseCrossfadeSignal
 import io.bellbird.tts.music.RollingStereoPcmBuffer
 import io.bellbird.tts.music.StatefulHeadFadeIn
 import io.bellbird.tts.music.StereoCrossfadeMixer
 import io.bellbird.tts.music.StreamingMusicSegment
 import io.bellbird.tts.music.TrackTransitionStyle
-import io.bellbird.tts.music.resolveStreamEofCacheCursor
 import io.bellbird.tts.music.resolveTrackTransitionStyle
 import io.bellbird.tts.music.runBufferedSegmentLoop
 import io.bellbird.tts.music.runStreamingSegmentLoop
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -713,79 +710,6 @@ class MusicWave4TransitionsTest {
         assertEquals("hf_b", restoredB?.segmentId)
         assertEquals("hf_b", out.nextBuffered?.segmentId)
         assertEquals(-1, seekTarget.get())
-    }
-
-    @Test
-    fun wave4R4P1_2_earlyStreamBEofWhileAIsActiveWritesZeroCursorAndPreservesACursor() {
-        val dir = Files.createTempDirectory("wave4_r4_eof_cursor").toFile()
-        try {
-            val cache = MusicSessionCache(dir, minDurationMs = 0L)
-            val pcmA = constantStereoPcm(48_000, 3_000)
-            val pcmB = constantStereoPcm(48_000, -3_000)
-
-            cache.recordTrack(
-                pcm = pcmA,
-                title = "Track A",
-                presetId = "lofi_piano",
-                seed = 1L,
-                bpm = 84,
-                caption = "piano",
-                id = "seg_a",
-                createdAtMs = 1_000L,
-                positionMs = 750L,
-                updateCursor = true,
-            )
-
-            val earlyCursorB = resolveStreamEofCacheCursor(
-                activeSegmentId = "seg_a",
-                streamSegmentId = "seg_b",
-                currentPositionMs = 750L,
-            )
-            assertEquals(0L, earlyCursorB.positionMs)
-            assertFalse(earlyCursorB.updateCursor)
-
-            cache.recordTrack(
-                pcm = pcmB,
-                title = "Track B",
-                presetId = "lofi_piano",
-                seed = 2L,
-                bpm = 84,
-                caption = "piano",
-                id = "seg_b",
-                createdAtMs = 2_000L,
-                positionMs = earlyCursorB.positionMs,
-                updateCursor = earlyCursorB.updateCursor,
-            )
-            val afterEarlyB = cache.loadHistory()
-            assertEquals("seg_a", afterEarlyB.lastTrackId)
-            assertEquals(750L, afterEarlyB.lastPositionMs)
-            assertEquals(listOf("seg_b", "seg_a"), afterEarlyB.tracks.map { it.id })
-
-            val activeCursorB = resolveStreamEofCacheCursor(
-                activeSegmentId = "seg_b",
-                streamSegmentId = "seg_b",
-                currentPositionMs = 420L,
-            )
-            assertEquals(420L, activeCursorB.positionMs)
-            assertTrue(activeCursorB.updateCursor)
-            cache.recordTrack(
-                pcm = pcmB,
-                title = "Track B",
-                presetId = "lofi_piano",
-                seed = 2L,
-                bpm = 84,
-                caption = "piano",
-                id = "seg_b",
-                createdAtMs = 3_000L,
-                positionMs = activeCursorB.positionMs,
-                updateCursor = activeCursorB.updateCursor,
-            )
-            val afterActiveB = cache.loadHistory()
-            assertEquals("seg_b", afterActiveB.lastTrackId)
-            assertEquals(420L, afterActiveB.lastPositionMs)
-        } finally {
-            dir.deleteRecursively()
-        }
     }
 
     @Test

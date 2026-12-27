@@ -1235,7 +1235,7 @@ void main() {
       expect(emptyCtrl.state, MusicPlaybackState.idle);
     });
 
-    test('R5-4 (P2-A): handoffPrebufferedNext crossfades staged Replay when Fresh not buffered', () async {
+    test('R5-4 (P2-A): skipNext crossfades staged Replay when Fresh not buffered', () async {
       final bridge = FakeVoicePlatformBridge();
       final controller = MusicRadioController(
         bridge: bridge,
@@ -1257,7 +1257,7 @@ void main() {
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      await controller.handoffPrebufferedNext();
+      await controller.skipNext();
       expect(bridge.musicCrossfadeCount, 1);
       expect(bridge.musicCrossfadeAutomaticCalls.single, isFalse);
     });

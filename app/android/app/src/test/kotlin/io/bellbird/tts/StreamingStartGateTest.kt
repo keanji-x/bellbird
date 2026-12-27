@@ -304,52 +304,12 @@ class StreamingStartGateTest {
     }
 
     @Test
-    fun rollingContinuation200msSlicesWaitsForEofWithZeroUnderruns() {
-        // 128-frame rolling reference trims block 1 down to 2,880ms, followed by
-        // stride-96 (3,840ms) blocks taking 5.75s each. With hasRollingReference = true,
-        // the gate MUST wait conservatively for EOF instead of latching mid-block at 4,080ms.
-        val totalDurationMs = 24_880L
-        val blockSizes = listOf(2_880L, 3_840L, 3_840L, 3_840L, 3_840L, 3_840L, 2_800L)
-        val blockTimes = listOf(4_900L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L, 5_750L)
-        val gate = StreamingStartGate(
-            estimatedDurationMs = totalDurationMs,
-            hasRollingReference = true,
-        )
-
-        var clockMs = 0L
-        var appendedMs = 0L
-        var openedOnEof = false
-        for (i in blockSizes.indices) {
-            val blockTarget = (appendedMs + blockSizes[i]).coerceAtMost(totalDurationMs)
-            val blockReady = clockMs + blockTimes[i]
-            var firstSlice = true
-            while (appendedMs < blockTarget) {
-                val readStart = if (firstSlice) clockMs else blockReady
-                val readEnd = blockReady
-                firstSlice = false
-                appendedMs = (appendedMs + 200L).coerceAtMost(blockTarget)
-                val eof = appendedMs >= totalDurationMs
-                val opened = gate.onReadResult(readStart, readEnd, appendedMs, eof)
-                if (!eof) {
-                    assertFalse("Rolling continuation must never open before EOF (appended=$appendedMs)", opened)
-                } else {
-                    assertTrue(opened)
-                    openedOnEof = true
-                }
-            }
-            clockMs = blockReady
-        }
-        assertTrue(openedOnEof)
-    }
-
-    @Test
     fun customSingleWindowMaxMsAppliesToShortWindowModels() {
         // E.g. 256-frame short window = 10,240ms.
         val shortWindowMs = 10_240L
         // 12s exceeds 10.24s -> must wait for EOF even on a fast GPU.
         val multiWinGate = StreamingStartGate(
             estimatedDurationMs = 12_000L,
-            hasRollingReference = false,
             singleWindowMaxMs = shortWindowMs,
         )
         assertFalse(multiWinGate.onReadResult(0L, 1_000L, 4_160L, eof = false))
@@ -360,7 +320,6 @@ class StreamingStartGateTest {
         // 10s fits within 10.24s -> uses discrete fast watermark and opens before EOF.
         val singleWinGate = StreamingStartGate(
             estimatedDurationMs = 10_000L,
-            hasRollingReference = false,
             singleWindowMaxMs = shortWindowMs,
         )
         assertFalse(singleWinGate.onReadResult(0L, 1_000L, 4_160L, eof = false))
@@ -1335,7 +1294,6 @@ class StreamingStartGateTest {
 
             val coord = StartGateCoordinator(
                 estimatedDurationMs = totalDurationMs,
-                hasRollingReference = false,
                 streamStartMs = 1L,
                 nowMs = { 0L },
                 decoderChunkFrames = StreamingStartGate.DECODER_CHUNK_FRAMES,
@@ -1608,14 +1566,12 @@ class StreamingStartGateTest {
         streamStartMs: Long = 1_000L,
         npuActiveMs: Long = 1_000L,
         estimatedDurationMs: Long = 28_160L,
-        hasRollingReference: Boolean = false,
         singleWindowMaxMs: Long = 30_720L,
         usesNpuDecoder: Boolean = false,
     ): Pair<Long, Long> {
         val gate = StreamingStartGate(
             estimatedDurationMs = estimatedDurationMs,
             singleWindowMaxMs = singleWindowMaxMs,
-            hasRollingReference = hasRollingReference,
             streamStartMs = streamStartMs,
             autoDetectChunk256 = autoDetect,
             usesNpuDecoder = usesNpuDecoder,
@@ -1806,34 +1762,6 @@ class StreamingStartGateTest {
             explicitFalse = true,
             estimatedDurationMs = 29_440L,
         )
-
-        // (c) Rolling Latent 736f replay (skipFrames=64 -> rendered starts at 64,
-        //     window ends [304, 544, 736], finalized locks [296, 536, 736],
-        //     exact playable EOF = (736 - 64) * 40 = 26,880 ms) waits for EOF with 0 underrun.
-        val rollingLocks736 = intArrayOf(296, 536, 736)
-        val rolling736 = buildRealAceV5TileArrivals(
-            winNpuEndMs = longArrayOf(6_500L, 14_500L, 22_500L),
-            preMs = 130L,
-            frontPairMs = 260L,
-            tailPairMs = 90L,
-            availByWin = rollingLocks736,
-            skipFrames = 64,
-        )
-        assertEquals(9, rolling736.count { it.windowIdx == 0 })
-        assertEquals(19, rolling736.count { it.windowIdx == 1 })
-        assertEquals(32, rolling736.count { it.windowIdx == 2 })
-        assertEquals(60, rolling736.size)
-        assertEquals(3_627L, rolling736.last { it.windowIdx == 0 }.audioMs)
-        assertEquals(12_367L, rolling736.last { it.windowIdx == 1 }.audioMs)
-        assertEquals(26_880L, rolling736.last().audioMs)
-        val (rollingOpenMs, rollingOpenAudioMs) = replayAceV5With200msReads(
-            events = rolling736,
-            explicitFalse = true,
-            estimatedDurationMs = 29_440L,
-            hasRollingReference = true,
-        )
-        assertEquals("Rolling 736f must wait cleanly until EOF", rolling736.last().readyMs, rollingOpenMs)
-        assertEquals(26_880L, rollingOpenAudioMs)
     }
 
     @Test

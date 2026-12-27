@@ -380,7 +380,6 @@ internal class StereoMusicPlayer(
             }
             slotCoord.explicitlyStopped = true
             pauseSignal.reset()
-            thermalGate.wakeAll()
             warmupCoord.cancelActive()
             cancelAllHandlesLocked()
             slotCoord.clearStagedReplayLocked()
@@ -649,7 +648,6 @@ internal class StereoMusicPlayer(
             }
             slotCoord.explicitlyStopped = true
             pauseSignal.reset()
-            thermalGate.wakeAll()
             warmupCoord.cancelActive()
             warmupCoord.clearWarmed()
             cancelAllHandlesLocked()

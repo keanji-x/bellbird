@@ -145,11 +145,11 @@ class MusicWarmupCoordinatorTest {
             assertTrue(warmupEntered.await(2, TimeUnit.SECONDS))
 
             pool.submit {
-                val ok = coord.awaitOrCancelForStart(
+                val ok = coord.awaitOrCancelForStartResult(
                     presetId = "lofi_piano",
                     shouldAbort = { false },
                     pollMs = 5L,
-                )
+                ) == MusicWarmupCoordinator.WarmupJoinResult.READY
                 assertTrue(ok)
                 val permitRes = gate.withPermit(enabled = true, cancelled = { false }) {
                     startAcquiredPermit.set(true)
@@ -199,11 +199,11 @@ class MusicWarmupCoordinatorTest {
             }
 
             val waiter = pool.submit<Boolean> {
-                coord.awaitOrCancelForStart(
+                coord.awaitOrCancelForStartResult(
                     presetId = "lofi_piano",
                     shouldAbort = { stopped.get() },
                     pollMs = 5L,
-                )
+                ) == MusicWarmupCoordinator.WarmupJoinResult.READY
             }
             Thread.sleep(25L)
             assertEquals(0, cancelCalls.get())
@@ -249,11 +249,11 @@ class MusicWarmupCoordinatorTest {
             }
             assertTrue(warmupHeld.await(2, TimeUnit.SECONDS))
 
-            val proceeded = coord.awaitOrCancelForStart(
+            val proceeded = coord.awaitOrCancelForStartResult(
                 presetId = "rainy_jazz",
                 shouldAbort = { false },
                 pollMs = 5L,
-            )
+            ) == MusicWarmupCoordinator.WarmupJoinResult.READY
             assertTrue(proceeded)
             assertEquals(1, cancelCalls.get())
             // Permit must already be free immediately upon return.
@@ -489,14 +489,14 @@ class MusicWarmupCoordinatorTest {
             val awaitReturned = CountDownLatch(1)
             val permitFreeImmediately = AtomicBoolean(false)
             val startThread = Thread {
-                val ok = coord.awaitOrCancelForStart(
+                val ok = coord.awaitOrCancelForStartResult(
                     presetId = "preset_3",
                     shouldAbort = {
                         waitLoopEntered.countDown()
                         false
                     },
                     pollMs = 5L,
-                )
+                ) == MusicWarmupCoordinator.WarmupJoinResult.READY
                 assertTrue(ok)
                 // Must already be free strictly upon return (no 100ms sleep masking).
                 val acquired = gate.tryEnter()
@@ -516,7 +516,7 @@ class MusicWarmupCoordinatorTest {
 
             allowT1Release.countDown()
             assertTrue(awaitReturned.await(2, TimeUnit.SECONDS))
-            assertTrue("NPU permit must be free immediately upon awaitOrCancelForStart return", permitFreeImmediately.get())
+            assertTrue("NPU permit must be free immediately upon awaitOrCancelForStartResult return", permitFreeImmediately.get())
             assertFalse("superseded/cancelled t2 must never run", t2Ran.get())
         } finally {
             allowT1Release.countDown()
@@ -588,14 +588,14 @@ class MusicWarmupCoordinatorTest {
             val awaitReturned = CountDownLatch(1)
             val permitFreeImmediately = AtomicBoolean(false)
             val startThread = Thread {
-                val ok = coord.awaitOrCancelForStart(
+                val ok = coord.awaitOrCancelForStartResult(
                     presetId = "preset_2",
                     shouldAbort = {
                         waitLoopEntered.countDown()
                         false
                     },
                     pollMs = 5L,
-                )
+                ) == MusicWarmupCoordinator.WarmupJoinResult.READY
                 assertTrue(ok)
                 val acquired = gate.tryEnter()
                 permitFreeImmediately.set(acquired)
@@ -663,11 +663,11 @@ class MusicWarmupCoordinatorTest {
             )
 
             val startNs = System.nanoTime()
-            val ok = coord.awaitOrCancelForStart(
+            val ok = coord.awaitOrCancelForStartResult(
                 presetId = "rainy_jazz",
                 shouldAbort = { false },
                 pollMs = 5L,
-            )
+            ) == MusicWarmupCoordinator.WarmupJoinResult.READY
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
             assertTrue(ok)
             assertTrue("unstarted queued warmup cancel must not block: took ${elapsedMs}ms", elapsedMs < 200L)
@@ -1085,7 +1085,6 @@ class MusicWarmupCoordinatorTest {
                 playbackGateEstRef.set(resolved.estimatedDurationMs)
                 val gate = StartGateCoordinator(
                     estimatedDurationMs = resolved.estimatedDurationMs,
-                    hasRollingReference = false,
                     streamStartMs = 1_000L,
                     nowMs = { 1_000L },
                     autoDetectChunk256 = true,

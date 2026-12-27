@@ -1058,9 +1058,8 @@ class ReplaySlotState {
     cancelledStagedGenFloor = 0;
   }
 
-  String? upNextSource({required bool bufferedNext}) => bufferedNext
-      ? 'fresh'
-      : (source != null && source!.isNotEmpty ? source : null);
+  String? upNextSource() =>
+      (source != null && source!.isNotEmpty) ? source : null;
 
   bool isReplayTakeover({
     required String incomingSegmentId,

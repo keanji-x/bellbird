@@ -219,7 +219,6 @@ internal fun StereoMusicPlayer.runStartSegment(
         }
         slotCoord.explicitlyStopped = false
         pauseSignal.reset()
-        thermalGate.wakeAll()
         cancelAllHandlesLocked()
         slotCoord.clearStagedReplayLocked()
         slotCoord.bufferingPaused = false
@@ -663,7 +662,6 @@ private fun StereoMusicPlayer.streamIntoSegment(
     }
     val startGateCoord = StartGateCoordinator(
         estimatedDurationMs = startGateBudgetMs,
-        hasRollingReference = false,
         singleWindowMaxMs = singleWindowMaxMs,
         streamStartMs = SystemClock.elapsedRealtime(),
         nowMs = SystemClock::elapsedRealtime,

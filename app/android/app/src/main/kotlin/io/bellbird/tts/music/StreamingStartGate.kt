@@ -367,14 +367,13 @@ internal fun isLmActiveProgress(stageCode: Long, stageCurrent: Long): Boolean =
 
 /**
  * Adaptive start-of-playback buffer watermark gate for streaming stereo music.
- * Single-window non-rolling requests (`<= singleWindowMaxMs`) model discrete
+ * Single-window requests (`<= singleWindowMaxMs`) model discrete
  * stride-96 output blocks (after the 104-frame / 4,160 ms first block) and full
  * 128-frame final-block decode cost so AudioTrack never underruns. Multi-window
- * requests and rolling continuations (variable leading trim) wait for EOF.
+ * requests wait for EOF.
  */
 internal class StreamingStartGate(
     private val estimatedDurationMs: Long,
-    private val hasRollingReference: Boolean = false,
     private val singleWindowMaxMs: Long = DEFAULT_SINGLE_WINDOW_MAX_MS,
     private val streamStartMs: Long = 0L,
     private val decoderChunkFrames: Int = DECODER_CHUNK_FRAMES,
@@ -398,7 +397,6 @@ internal class StreamingStartGate(
     private var probeStartMs: Long = 0L
     private var probeAudioMs: Long = 0L
     private var npuReleasedAtMs: Long = 0L
-    private var chunk0StartMs: Long = 0L
     private var lastPreUnlockObservedMs: Long = 0L
     private var sawPostUnlockProgress: Boolean = false
 
@@ -468,13 +466,6 @@ internal class StreamingStartGate(
             schedule = null
             probeStartMs = 0L
             probeAudioMs = 0L
-        }
-    }
-
-    /** Records an observed timestamp when chunk 0 decode actually began (window 1 ready). */
-    fun onChunk0DecodeStarted(startedAtMs: Long) {
-        if (chunk0StartMs <= 0L && startedAtMs > 0L) {
-            chunk0StartMs = startedAtMs
         }
     }
 
@@ -649,7 +640,7 @@ internal class StreamingStartGate(
         if (appendedTotalMs <= 0L) {
             return false
         }
-        if (hasRollingReference || estimatedDurationMs > singleWindowMaxMs) {
+        if (estimatedDurationMs > singleWindowMaxMs) {
             return false
         }
 
@@ -927,7 +918,7 @@ internal class StreamingStartGate(
      * For 256f/stride-224 streams, block 0 (9,280 ms) unlocks after window `firstWinIdx`
      * (e.g. window 1 on 704f, or the final window on 257–480f clips). Once NPU releases,
      * compute chunk 0's GPU decode duration strictly from an observed pre-unlock lower bound
-     * or chunk-0 start timestamp (never from `npuReleasedAtMs`, which may be observed late).
+     * (never from `npuReleasedAtMs`, which may be observed late).
      * If no valid start timestamp was observed, wait conservatively for block 1 (or EOF).
      */
     private fun evaluate256FirstBlockAfterNpuRelease(appendedTotalMs: Long): Boolean {
@@ -935,10 +926,10 @@ internal class StreamingStartGate(
         if (estimatedDurationMs <= 0L || npuReleasedAtMs <= 0L) {
             return false
         }
-        val observedStartMs = when {
-            chunk0StartMs > 0L -> chunk0StartMs
-            lastPreUnlockObservedMs > 0L -> lastPreUnlockObservedMs
-            else -> return false
+        val observedStartMs = if (lastPreUnlockObservedMs > 0L) {
+            lastPreUnlockObservedMs
+        } else {
+            return false
         }
         if (firstBlockEndMs < observedStartMs) {
             return false
@@ -1007,7 +998,6 @@ internal class StreamingStartGate(
  */
 internal class StartGateCoordinator(
     estimatedDurationMs: Long,
-    hasRollingReference: Boolean = false,
     singleWindowMaxMs: Long = StreamingStartGate.DEFAULT_SINGLE_WINDOW_MAX_MS,
     streamStartMs: Long = 0L,
     private val nowMs: () -> Long = { 0L },
@@ -1018,7 +1008,6 @@ internal class StartGateCoordinator(
     private val lock = Any()
     private val gate = StreamingStartGate(
         estimatedDurationMs = estimatedDurationMs,
-        hasRollingReference = hasRollingReference,
         singleWindowMaxMs = singleWindowMaxMs,
         streamStartMs = streamStartMs,
         decoderChunkFrames = decoderChunkFrames,
@@ -1041,10 +1030,6 @@ internal class StartGateCoordinator(
 
     fun onDecoderChunkMode(is256: Boolean) {
         synchronized(lock) { gate.onDecoderChunkMode(is256) }
-    }
-
-    fun onChunk0DecodeStarted(startedAtMs: Long) {
-        synchronized(lock) { gate.onChunk0DecodeStarted(startedAtMs) }
     }
 
     fun onProgress(stageCode: Long, stageCurrent: Long, nowMs: Long, stageTotal: Long = 0L) {

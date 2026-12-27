@@ -45,79 +45,34 @@ class MusicThermalAndSessionTest {
         }
 
         assertEquals("normal", MusicThermalPolicy.NORMAL.levelName)
-        assertEquals(0.30, MusicThermalPolicy.NORMAL.prebufferTriggerRatio, 1e-9)
-        assertEquals(0L, MusicThermalPolicy.NORMAL.prebufferCooldownMs)
         assertTrue(MusicThermalPolicy.NORMAL.allowPrebuffer)
         assertFalse(MusicThermalPolicy.NORMAL.perfDegraded)
 
         assertEquals("moderate", MusicThermalPolicy.MODERATE.levelName)
-        assertEquals(0.30, MusicThermalPolicy.MODERATE.prebufferTriggerRatio, 1e-9)
-        assertEquals(0L, MusicThermalPolicy.MODERATE.prebufferCooldownMs)
         assertTrue(MusicThermalPolicy.MODERATE.allowPrebuffer)
         assertFalse(MusicThermalPolicy.MODERATE.perfDegraded)
 
         assertEquals("severe", MusicThermalPolicy.SEVERE.levelName)
-        assertEquals(0.70, MusicThermalPolicy.SEVERE.prebufferTriggerRatio, 1e-9)
-        assertEquals(6_000L, MusicThermalPolicy.SEVERE.prebufferCooldownMs)
         assertTrue(MusicThermalPolicy.SEVERE.allowPrebuffer)
         assertTrue(MusicThermalPolicy.SEVERE.perfDegraded)
 
         assertEquals("critical", MusicThermalPolicy.CRITICAL.levelName)
-        assertEquals(1.0, MusicThermalPolicy.CRITICAL.prebufferTriggerRatio, 1e-9)
-        assertEquals(10_000L, MusicThermalPolicy.CRITICAL.prebufferCooldownMs)
         assertFalse(MusicThermalPolicy.CRITICAL.allowPrebuffer)
         assertTrue(MusicThermalPolicy.CRITICAL.perfDegraded)
     }
 
     @Test
-    fun prebufferThermalGateBlocksCriticalAndWakesCooldownImmediatelyOnCancel() {
+    fun prebufferThermalGateBlocksCriticalAndAllowsNonCritical() {
         val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_NONE)
         assertTrue(gate.canStartPrebuffer())
-        assertTrue(gate.awaitCooldown { false })
 
-        // Critical immediately rejects prebuffer without waiting.
-        gate.updateStatus(MusicThermalPolicy.STATUS_CRITICAL)
-        assertFalse(gate.canStartPrebuffer())
-        assertFalse(gate.awaitCooldown { false })
-
-        // Severe cooldown wakes immediately when cancelled / wakeAll is triggered.
         gate.updateStatus(MusicThermalPolicy.STATUS_SEVERE)
         assertTrue(gate.canStartPrebuffer())
-        val cancelled = AtomicBoolean(false)
-        val started = CountDownLatch(1)
-        val finished = CountDownLatch(1)
-        var result = true
-        val worker = Thread {
-            started.countDown()
-            result = gate.awaitCooldown { cancelled.get() }
-            finished.countDown()
-        }
-        worker.start()
-        assertTrue(started.await(1, TimeUnit.SECONDS))
-        Thread.sleep(30L)
-        val t0 = System.nanoTime()
-        cancelled.set(true)
-        gate.wakeAll()
-        assertTrue(finished.await(1, TimeUnit.SECONDS))
-        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-        assertFalse(result)
-        assertTrue("expected immediate wakeup, took ${elapsedMs}ms", elapsedMs < 500L)
+        assertTrue(gate.currentAdvice().perfDegraded)
 
-        // Transitioning from severe -> critical mid-cooldown aborts prebuffer immediately.
-        gate.updateStatus(MusicThermalPolicy.STATUS_SEVERE)
-        val modStarted = CountDownLatch(1)
-        val modDone = CountDownLatch(1)
-        var modResult = true
-        Thread {
-            modStarted.countDown()
-            modResult = gate.awaitCooldown { false }
-            modDone.countDown()
-        }.start()
-        assertTrue(modStarted.await(1, TimeUnit.SECONDS))
-        Thread.sleep(30L)
         gate.updateStatus(MusicThermalPolicy.STATUS_CRITICAL)
-        assertTrue(modDone.await(1, TimeUnit.SECONDS))
-        assertFalse(modResult)
+        assertFalse(gate.canStartPrebuffer())
+        assertEquals("critical", gate.currentAdvice().levelName)
     }
 
     @Test
@@ -269,22 +224,10 @@ class MusicThermalAndSessionTest {
 
     @Test
     fun criticalThermalEscalationEmitsCancellationReceiptForPrebuffer() {
-        // P1-6: Simulate cooldown aborted by critical thermal status.
         val gate = MusicPrebufferThermalGate(MusicThermalPolicy.STATUS_SEVERE)
-        val cancelled = AtomicBoolean(false)
-        val done = CountDownLatch(1)
-        var emittedCancelled = false
-        Thread {
-            val proceed = gate.awaitCooldown { cancelled.get() }
-            if (!proceed && !gate.currentAdvice().allowPrebuffer) {
-                emittedCancelled = true
-            }
-            done.countDown()
-        }.start()
-        Thread.sleep(30L)
         gate.updateStatus(MusicThermalPolicy.STATUS_CRITICAL)
-        assertTrue(done.await(1, TimeUnit.SECONDS))
-        assertTrue(emittedCancelled)
+        assertFalse(gate.canStartPrebuffer())
+        assertFalse(gate.currentAdvice().allowPrebuffer)
         assertEquals("critical", gate.currentAdvice().levelName)
         // P1-7: Remote skip_next always delegates to Flutter with remoteHandled=false.
         var delegatedAction = ""
@@ -515,8 +458,6 @@ class MusicThermalAndSessionTest {
             val osModerate = coord.handleThermalStateChangedLocked(osStatus = 2, batteryTenthsC = 350)
             assertFalse(osModerate.isCritical)
             assertEquals("moderate", osModerate.levelName)
-            assertEquals(0L, gate.currentAdvice().prebufferCooldownMs)
-            assertEquals(0.30, gate.currentAdvice().prebufferTriggerRatio, 1e-9)
 
             val battModerate = coord.handleThermalStateChangedLocked(osStatus = 0, batteryTenthsC = 385)
             assertFalse(battModerate.isCritical)

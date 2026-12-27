@@ -44,10 +44,7 @@ class InfinityFmControls extends StatelessWidget {
     final secondaryColor = palette.ink.withValues(alpha: 0.80);
     final state = viewState.state;
     final showPauseForLateWait =
-        (state == MusicPlaybackState.idle &&
-            viewState.waitingForLatePrebuffer) ||
-        (state == MusicPlaybackState.generating &&
-            viewState.isPromotedBuffering);
+        state == MusicPlaybackState.idle && viewState.waitingForLatePrebuffer;
     final playIcon = switch (state) {
       MusicPlaybackState.playing => Icons.pause_rounded,
       MusicPlaybackState.generating => showPauseForLateWait

@@ -60,10 +60,6 @@ class MusicSkipCoordinator {
   bool get _allowAutoPrebuffer =>
       allowsAutoPrebufferForThermal(snap.thermalLevel);
 
-  /// Compatibility delegate: with pure async disk queue, handing off the
-  /// ready next track is identical to an explicit skip.
-  Future<void> handoffPrebufferedNext() => skipNext();
-
   void prepareSkipTransitionState() {
     history.recordPreviousTrack(
       snap.playingCachedId ?? (snap.segmentId.isNotEmpty ? snap.segmentId : null),

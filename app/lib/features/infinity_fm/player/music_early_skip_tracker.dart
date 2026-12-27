@@ -116,18 +116,6 @@ class MusicEarlySkipTracker {
     }
   }
 
-  /// Advances a matching armed feedback entry's `opGen` when a confirmed
-  /// prebuffer handoff bumps the controller operation generation.
-  void retargetPendingEarlySkipOpGen({
-    required int fromOpGen,
-    required int toOpGen,
-  }) {
-    final pending = _pendingEarlySkipFeedback;
-    if (pending != null && pending.opGen == fromOpGen) {
-      pending.opGen = toOpGen;
-    }
-  }
-
   /// Records the concrete target segment ID once `_startNewSegment` allocates
   /// it for the matching operation generation.
   void retargetPendingEarlySkipTarget({

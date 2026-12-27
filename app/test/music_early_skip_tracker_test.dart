@@ -103,16 +103,15 @@ void main() {
       expect(recorded, isEmpty);
     });
 
-    test('retargetPendingEarlySkipOpGen and Target preserve settlement across handoff', () {
+    test('retargetPendingEarlySkipTarget preserves settlement across handoff', () {
       tracker.armPendingEarlySkip(
         sourcePlayTurnId: 4,
         id: 'seg_old',
         source: 'cached',
         listenedMs: 2000,
-        opGen: 5,
+        opGen: 6,
         isBenchmarkActive: false,
       );
-      tracker.retargetPendingEarlySkipOpGen(fromOpGen: 5, toOpGen: 6);
       tracker.retargetPendingEarlySkipTarget(
         opGen: 6,
         targetSegmentId: 'seg_new',

@@ -139,7 +139,7 @@ class InfinityFmWorkspace extends TerminalWorkspace {
           ? (station) => unawaited(controller.selectStation(station.id))
           : null,
       onSkip: controlsEnabled
-          ? () => unawaited(controller.handoffPrebufferedNext())
+          ? () => unawaited(controller.skipNext())
           : null,
       previousFrequencyMhz: resolvedPrevFreq,
       pinnedLyricTitle: resolvedTitle,

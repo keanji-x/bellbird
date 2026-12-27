@@ -286,7 +286,7 @@ void main() {
 
   group('Act III breathing loading feedback for buffering & late prebuffer', () {
     testWidgets(
-      'isPromotedBuffering & waitingForLatePrebuffer show calm Act III breathing and stop at 0fps on play',
+      'waitingForLatePrebuffer shows calm Act III breathing and stops at 0fps on play',
       (tester) async {
         final base = InfinityFmViewState(
           station: FmStation.byId('lofi_piano'),
@@ -295,7 +295,7 @@ void main() {
           stage: MusicGenStage.renderingFlow,
           stageCurrent: 4,
           stageTotal: 10,
-          isPromotedBuffering: true,
+          waitingForLatePrebuffer: true,
           positionMs: 0,
         );
 
@@ -580,7 +580,6 @@ void main() {
                   tune: const MusicTuneConfig(presetId: 'lofi_piano'),
                   state: MusicPlaybackState.generating,
                   waitingForLatePrebuffer: true,
-                  isPromotedBuffering: false,
                   positionMs: 0,
                   stage: MusicGenStage.renderingFlow,
                   stageCurrent: 2,
