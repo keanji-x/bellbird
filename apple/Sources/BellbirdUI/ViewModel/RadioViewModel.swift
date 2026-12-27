@@ -103,6 +103,9 @@ private struct PendingInitLaunch: Sendable {
     let modelKey, qtts, accel, req, segId, wav, title, sub: String
     let epoch: UInt64
 }
+private struct SilentModelLoadRequest: Sendable {
+    let modelKey, qtts, accel: String
+}
 private struct ActiveTrackMeta: Sendable {
     var id, title, prompt, lyrics, keyscale, stationId: String
     var bpm, durationMs: Int
@@ -215,6 +218,7 @@ public final class RadioViewModel {
     @ObservationIgnored private var initConsumerRunning = false
     @ObservationIgnored private var activeModelOpId: UUID?
     @ObservationIgnored private var desiredLaunch: PendingInitLaunch?
+    @ObservationIgnored private var pendingSilentModelLoad: SilentModelLoadRequest?
     @ObservationIgnored private var stationSwitchTask: Task<Void, Never>?
     @ObservationIgnored private var lastElapsedReportedMs = 0
     @ObservationIgnored private var userStopped = true
@@ -683,7 +687,7 @@ public final class RadioViewModel {
         audioHost?.stop()
         hostEpoch &+= 1
         let expected = hostEpoch
-        (desiredLaunch, activeMeta, stagedMeta, stagedToken, lastCompletedSegId, userStopped) = (nil, nil, nil, nil, nil, true)
+        (desiredLaunch, pendingSilentModelLoad, activeMeta, stagedMeta, stagedToken, lastCompletedSegId, userStopped) = (nil, nil, nil, nil, nil, nil, true)
         (playbackState, elapsedMs, lastElapsedReportedMs, durationMs, currentTrackIsFavorite) = (.idle, 0, 0, 0, false)
         (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (false, 0, 0, "")
         audioHost = AppleAudioHost(
@@ -800,11 +804,89 @@ public final class RadioViewModel {
             }
             return
         }
-        guard isDemoMode || (currentPathsKey().map { loadedModelKey == $0 } == true),
-              let spec = prepareFreshTrackSpec(for: station, overrideLyrics: nil, overrideLyricId: nil) else { return }
+        guard isDemoMode || (currentPathsKey().map { loadedModelKey == $0 } == true) else {
+            ensureModelPreloadedInBackground()
+            return
+        }
+        guard let spec = prepareFreshTrackSpec(for: station, overrideLyrics: nil, overrideLyricId: nil) else { return }
         (stagedMeta, stagedToken) = (spec.meta, nil)
         cacheTrackMeta(spec.meta)
         audioHost?.stageNextStream(requestJson: spec.requestJson, segmentId: spec.meta.id, saveWavPath: spec.saveWavPath, transitionStyle: .albumBreathingGap, title: spec.meta.title, subtitle: station.localizedDisplayName)
+    }
+
+    private func ensureModelPreloadedInBackground() {
+        guard !isDemoMode, !isModelBusy, !userStopped, audioHost?.currentState == .playing,
+              let paths = modelStore.modelPaths() else { return }
+        let key = "\(paths.modelQttsUrl.path)|\(paths.accelBundleDirUrl.path)"
+        guard loadedModelKey != key else { return }
+        pendingSilentModelLoad = SilentModelLoadRequest(modelKey: key, qtts: paths.modelQttsUrl.path, accel: paths.accelBundleDirUrl.path)
+        runInitConsumerIfNeeded()
+    }
+
+    private func runInitConsumerIfNeeded() {
+        guard !initConsumerRunning else { return }
+        initConsumerRunning = true
+        Task { @MainActor [weak self] in
+            var completedSilentKey: String?
+            defer {
+                self?.initConsumerRunning = false
+                if let self, let key = completedSilentKey,
+                   self.desiredLaunch == nil, !self.isDemoMode,
+                   self.currentPathsKey() == key {
+                    self.scheduleBackgroundPrebufferIfEligible()
+                }
+            }
+            while let self {
+                if let req = self.desiredLaunch {
+                    self.pendingSilentModelLoad = nil
+                    let isCurrent = self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId && self.desiredLaunch?.segId == req.segId
+                    guard isCurrent else {
+                        if self.desiredLaunch?.segId == req.segId && self.desiredLaunch?.epoch == req.epoch { self.desiredLaunch = nil }
+                        if self.desiredLaunch == nil { (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "") }
+                        continue
+                    }
+                    if self.loadedModelKey == req.modelKey {
+                        self.desiredLaunch = nil
+                        (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption, self.statusMessage) = (false, 1.0, 2, "已就绪", nil)
+                        self.audioHost?.playStream(requestJson: req.req, segmentId: req.segId, saveWavPath: req.wav, title: req.title, subtitle: req.sub)
+                        break
+                    }
+                    (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (0.62, 1, "正在加载引擎…")
+                    let engine = self.realEngine
+                    do {
+                        try await Task.detached(priority: .userInitiated) { try engine.initModel(path: req.qtts, cacheDir: req.accel) }.value
+                        self.loadedModelKey = req.modelKey
+                        if self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId && self.desiredLaunch?.segId == req.segId {
+                            (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (1.0, 2, "已就绪")
+                        } else if self.desiredLaunch == nil {
+                            (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
+                        }
+                    } catch {
+                        if self.desiredLaunch?.segId == req.segId && self.desiredLaunch?.epoch == req.epoch {
+                            self.desiredLaunch = nil
+                            (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
+                            if self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId {
+                                (self.playbackState, self.errorMessage) = (.error, Self.friendlyModelError(error, fallback: "加载模型失败"))
+                            }
+                        } else if self.desiredLaunch == nil {
+                            (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
+                        }
+                    }
+                    continue
+                }
+                guard let silent = self.pendingSilentModelLoad else { break }
+                self.pendingSilentModelLoad = nil
+                if self.loadedModelKey == silent.modelKey || self.isDemoMode || self.isModelBusy { continue }
+                let engine = self.realEngine
+                do {
+                    try await Task.detached(priority: .utility) { try engine.initModel(path: silent.qtts, cacheDir: silent.accel) }.value
+                    self.loadedModelKey = silent.modelKey
+                    completedSilentKey = silent.modelKey
+                } catch {
+                    // Silent background preload never interrupts local WAV playback or surfaces an error banner.
+                }
+            }
+        }
     }
 
     private func launchStream(requestJson: String, segId: String, saveWavPath: String, title: String, subtitle: String) {
@@ -824,46 +906,7 @@ public final class RadioViewModel {
         desiredLaunch = PendingInitLaunch(modelKey: key, qtts: paths.modelQttsUrl.path, accel: paths.accelBundleDirUrl.path, req: requestJson, segId: segId, wav: saveWavPath, title: title, sub: subtitle, epoch: hostEpoch)
         (playbackState, statusMessage) = (.generating, "正在准备音乐…")
         (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (true, 0.22, 0, "正在检查模型…")
-        guard !initConsumerRunning else { return }
-        initConsumerRunning = true
-        Task { @MainActor [weak self] in
-            defer { self?.initConsumerRunning = false }
-            while let self, let req = self.desiredLaunch {
-                let isCurrent = self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId && self.desiredLaunch?.segId == req.segId
-                guard isCurrent else {
-                    if self.desiredLaunch?.segId == req.segId && self.desiredLaunch?.epoch == req.epoch { self.desiredLaunch = nil }
-                    if self.desiredLaunch == nil { (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "") }
-                    continue
-                }
-                if self.loadedModelKey == req.modelKey {
-                    self.desiredLaunch = nil
-                    (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption, self.statusMessage) = (false, 1.0, 2, "已就绪", nil)
-                    self.audioHost?.playStream(requestJson: req.req, segmentId: req.segId, saveWavPath: req.wav, title: req.title, subtitle: req.sub)
-                    break
-                }
-                (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (0.62, 1, "正在加载引擎…")
-                let engine = self.realEngine
-                do {
-                    try await Task.detached(priority: .userInitiated) { try engine.initModel(path: req.qtts, cacheDir: req.accel) }.value
-                    self.loadedModelKey = req.modelKey
-                    if self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId && self.desiredLaunch?.segId == req.segId {
-                        (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (1.0, 2, "已就绪")
-                    } else if self.desiredLaunch == nil {
-                        (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
-                    }
-                } catch {
-                    if self.desiredLaunch?.segId == req.segId && self.desiredLaunch?.epoch == req.epoch {
-                        self.desiredLaunch = nil
-                        (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
-                        if self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId {
-                            (self.playbackState, self.errorMessage) = (.error, Self.friendlyModelError(error, fallback: "加载模型失败"))
-                        }
-                    } else if self.desiredLaunch == nil {
-                        (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
-                    }
-                }
-            }
-        }
+        runInitConsumerIfNeeded()
     }
 
     private func pickScheduledLocalMeta(stationId: String, excludeId: String?) -> ActiveTrackMeta? {
@@ -884,6 +927,7 @@ public final class RadioViewModel {
         let shownTitle = Self.displayTitle(for: meta.title, station: currentStation, seed: meta.seed)
         if let wavUrl = meta.wavUrl, (try? audioHost?.playWavFile(url: wavUrl, segmentId: meta.id, title: shownTitle, subtitle: currentStation.localizedDisplayName)) != nil {
             scheduleBackgroundPrebufferIfEligible()
+            ensureModelPreloadedInBackground()
             return
         }
         startFreshTrack(for: currentStation, overrideLyrics: meta.lyrics.isEmpty ? nil : meta.lyrics, overrideLyricId: meta.lyricId, forceFresh: true)
@@ -928,7 +972,10 @@ public final class RadioViewModel {
         case .streamProducerFinished(let segId):
             if segId == activeMeta?.id { scheduleBackgroundPrebufferIfEligible() }
         case .stagedTrackActivated(let segId, _, _):
-            if handleStagedActivation(segId: segId, isStream: false) { scheduleBackgroundPrebufferIfEligible() }
+            if handleStagedActivation(segId: segId, isStream: false) {
+                scheduleBackgroundPrebufferIfEligible()
+                ensureModelPreloadedInBackground()
+            }
         case .stagedStreamActivated(let segId, _):
             _ = handleStagedActivation(segId: segId, isStream: true)
         case .trackCompleted(let segId):

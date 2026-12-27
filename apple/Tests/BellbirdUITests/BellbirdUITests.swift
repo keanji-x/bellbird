@@ -8,10 +8,30 @@ private final class SilentAudioPort: AudioOutputPortProtocol, @unchecked Sendabl
     private let lock = NSLock()
     private var delayMs = 15
     private var epoch = 0
+    private var hold = false
+    private var held: [(Int, @Sendable () -> Void)] = []
     func setCompletionDelayMs(_ ms: Int) { lock.withLock { delayMs = ms } }
+    func setHoldCompletions(_ enabled: Bool) {
+        let toRun = lock.withLock { () -> [@Sendable () -> Void] in
+            hold = enabled
+            guard !enabled else { return [] }
+            let cur = epoch
+            let batch = held.compactMap { $0.0 == cur ? $0.1 : nil }
+            held.removeAll()
+            return batch
+        }
+        toRun.forEach { cb in q.async(execute: cb) }
+    }
     func startIfNeeded() throws {}
     func schedulePcm16(_ pcm: Data, callbackMode: AudioScheduleCallbackMode, completion: (@Sendable () -> Void)?) throws {
-        let (expected, delay) = lock.withLock { (epoch, delayMs) }
+        let (expected, delay, isHeld) = lock.withLock { () -> (Int, Int, Bool) in
+            if hold {
+                if let completion { held.append((epoch, completion)) }
+                return (epoch, delayMs, true)
+            }
+            return (epoch, delayMs, false)
+        }
+        if isHeld { return }
         q.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
             guard let self, self.lock.withLock({ self.epoch }) == expected else { return }
             completion?()
@@ -19,7 +39,12 @@ private final class SilentAudioPort: AudioOutputPortProtocol, @unchecked Sendabl
     }
     func pause() {}
     func resume() throws {}
-    func stop() { lock.withLock { epoch &+= 1 } }
+    func stop() {
+        lock.withLock {
+            epoch &+= 1
+            held.removeAll()
+        }
+    }
     func setInterruptionHandler(_ handler: (@Sendable (AudioInterruptionEvent) -> Void)?) {}
 }
 
@@ -43,13 +68,40 @@ private final class InitRecorder: @unchecked Sendable {
     func snapshot() -> [(String, String)] { lock.withLock { calls } }
 }
 
+private final class CountingStream: BellbirdMusicStreamProtocol, @unchecked Sendable {
+    private let inner: any BellbirdMusicStreamProtocol
+    private let onClose: @Sendable () -> Void
+    init(_ inner: any BellbirdMusicStreamProtocol, onClose: @escaping @Sendable () -> Void) {
+        self.inner = inner
+        self.onClose = onClose
+    }
+    func readPcm(maxBytes: Int) throws -> MusicPcmChunk { try inner.readPcm(maxBytes: maxBytes) }
+    func progress() throws -> MusicProgressSnapshot { try inner.progress() }
+    func close() {
+        inner.close()
+        onClose()
+    }
+}
+
 private final class CountingDemoEngine: BellbirdEngineProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private let base: DemoBellbirdEngine
+    private let onInit: (@Sendable () -> Void)?
     private var openCount = 0
-    init(durationSecs: Double = 2.0) { self.base = DemoBellbirdEngine(durationSecs: durationSecs) }
+    private var closedCount = 0
+    private var initCount = 0
+    init(durationSecs: Double = 2.0, onInit: (@Sendable () -> Void)? = nil) {
+        self.base = DemoBellbirdEngine(durationSecs: durationSecs)
+        self.onInit = onInit
+    }
     func opens() -> Int { lock.withLock { openCount } }
-    func initModel(path: String, cacheDir: String) throws { try base.initModel(path: path, cacheDir: cacheDir) }
+    func closed() -> Int { lock.withLock { closedCount } }
+    func inits() -> Int { lock.withLock { initCount } }
+    func initModel(path: String, cacheDir: String) throws {
+        lock.withLock { initCount += 1 }
+        onInit?()
+        try base.initModel(path: path, cacheDir: cacheDir)
+    }
     func resetEngine() throws { try base.resetEngine() }
     func modelModality() -> UInt8 { base.modelModality() }
     func musicCapabilitiesJson() throws -> String? { try base.musicCapabilitiesJson() }
@@ -65,7 +117,8 @@ private final class CountingDemoEngine: BellbirdEngineProtocol, @unchecked Senda
     func writeWavAtomic(path: String, pcm: Data, sampleRate: UInt32) throws { try base.writeWavAtomic(path: path, pcm: pcm, sampleRate: sampleRate) }
     func openMusicStream(requestJson: String, cancelToken: BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol {
         lock.withLock { openCount += 1 }
-        return try base.openMusicStream(requestJson: requestJson, cancelToken: cancelToken)
+        let stream = try base.openMusicStream(requestJson: requestJson, cancelToken: cancelToken)
+        return CountingStream(stream) { [weak self] in self?.lock.withLock { self?.closedCount += 1 } }
     }
 }
 
@@ -593,5 +646,97 @@ final class BellbirdUITests: XCTestCase {
         vm.composerDraft = ComposerDraft(station: slowStation, bpm: 50, caption: "slow felt", renderMode: .balanced)
         XCTAssertEqual(vm.resolvedComposerDraft(for: fastStation).bpm, 180)
         vm.popRoute()
+    }
+
+    @MainActor
+    private func makePreloadFixture(root: URL, engine: CountingDemoEngine, holdCompletions: Bool = true) throws -> (RadioViewModel, CachedTrack, SilentAudioPort) {
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let localModel = root.appendingPathComponent("local_preload")
+        try FileManager.default.createDirectory(at: localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc"), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        _ = try modelStore.registerLocalDirectory(at: localModel)
+
+        let wav = root.appendingPathComponent("seed_cached.wav")
+        try DemoBellbirdEngine().writeWavAtomic(path: wav.path, pcm: Data(count: 48_000 * 2 * 4), sampleRate: 48_000)
+        let cached = CachedTrack(id: "cached_cold_start", title: "Cold Cached", prompt: "piano", bpm: 84, keyscale: "C minor", durationMs: 2_000, seed: 42, stationId: "lofi_piano", createdAtMs: 100)
+        _ = try trackStore.registerCachedTrack(cached, wavSourceUrl: wav, moveSource: false)
+
+        let audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(20)
+        audioPort.setHoldCompletions(holdCompletions)
+        let vm = RadioViewModel(
+            realEngine: engine,
+            demoEngine: DemoBellbirdEngine(durationSecs: 2.0),
+            trackStore: trackStore,
+            modelStore: modelStore,
+            scheduler: EndlessRadioScheduler(nextRandom01: { 0.99 }),
+            outputPort: audioPort,
+            nowPlayingPort: SilentNowPlayingPort()
+        )
+        return (vm, try XCTUnwrap(vm.recentTracks.first { $0.id == "cached_cold_start" }), audioPort)
+    }
+
+    @MainActor
+    func testCachedPlaybackSilentlyPreloadsModelAndPrebuffersNextFreshTrack() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = CountingDemoEngine(durationSecs: 2.0)
+        let (vm, cached, audioPort) = try makePreloadFixture(root: root, engine: engine)
+        XCTAssertFalse(vm.isDemoMode)
+
+        // Hold cached WAV completions so cached track CANNOT end before background preload + prebuffer finish.
+        vm.playCachedTrack(cached)
+        XCTAssertFalse(vm.isBootstrappingModel)
+        XCTAssertNil(vm.errorMessage)
+
+        let preloadedWhileStillPlayingCached = await waitUntil(4.0) {
+            vm.currentTrackSessionKey == cached.id && vm.playbackState == .playing && engine.inits() == 1 && engine.opens() == 1 && engine.closed() == 1
+        }
+        XCTAssertTrue(preloadedWhileStillPlayingCached)
+        XCTAssertFalse(vm.isBootstrappingModel)
+
+        // Release cached track completion: must seamlessly relay to the already-completed prebuffered fresh track directly in .playing without a second init.
+        audioPort.setHoldCompletions(false)
+        let transitionedToFresh = await waitUntil(4.0) {
+            vm.currentTrackSessionKey != cached.id && vm.currentTrackSessionKey.hasPrefix("trk_lofi_piano_") && vm.playbackState == .playing
+        }
+        XCTAssertTrue(transitionedToFresh)
+        XCTAssertEqual(vm.playbackState, .playing)
+        XCTAssertEqual(engine.inits(), 1)
+        XCTAssertNil(vm.errorMessage)
+    }
+
+    @MainActor
+    func testForegroundLaunchJoinsInFlightSilentPreloadWithoutDuplicateInit() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let releaseInit = DispatchSemaphore(value: 0)
+        defer { releaseInit.signal() }
+        let engine = CountingDemoEngine(durationSecs: 2.0) {
+            _ = releaseInit.wait(timeout: .now() + 5)
+        }
+        let (vm, cached, audioPort) = try makePreloadFixture(root: root, engine: engine)
+
+        vm.playCachedTrack(cached)
+        let initStarted = await waitUntil(3.0) { engine.inits() == 1 && vm.currentTrackSessionKey == cached.id }
+        XCTAssertTrue(initStarted)
+        XCTAssertFalse(vm.isBootstrappingModel)
+
+        vm.nextTrack()
+        XCTAssertTrue(vm.isBootstrappingModel)
+        XCTAssertEqual(engine.inits(), 1)
+        XCTAssertEqual(engine.opens(), 0)
+
+        audioPort.setHoldCompletions(false)
+        releaseInit.signal()
+        let launched = await waitUntil(4.0) {
+            !vm.isBootstrappingModel && vm.playbackState == .playing && engine.opens() >= 1 && vm.currentTrackSessionKey != cached.id
+        }
+        XCTAssertTrue(launched)
+        XCTAssertEqual(engine.inits(), 1)
+        XCTAssertEqual(vm.bootProgress, 1.0)
+        XCTAssertNil(vm.errorMessage)
     }
 }
