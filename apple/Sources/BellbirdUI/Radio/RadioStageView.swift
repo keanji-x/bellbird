@@ -105,7 +105,7 @@ public struct RadioStageView: View {
                 timings: viewModel.currentLyricTimings
             ) ?? 0
             let clamped = min(max(0, activeIdx), lines.count - 1)
-            let display = RadioViewModel.displayTitle(for: viewModel.currentTitle, station: viewModel.currentStation)
+            let display = viewModel.currentDisplayTitle
             BraunScriptStageView(
                 title: display.isEmpty ? viewModel.currentStation.localizedDisplayName : display,
                 takeIndex: nil,
@@ -118,7 +118,7 @@ public struct RadioStageView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: 310)
         } else {
-            let display = RadioViewModel.displayTitle(for: viewModel.currentTitle, station: viewModel.currentStation)
+            let display = viewModel.currentDisplayTitle
             VStack(spacing: 14) {
                 DotMatrixWaveView(
                     seedKey: viewModel.currentTrackSessionKey,

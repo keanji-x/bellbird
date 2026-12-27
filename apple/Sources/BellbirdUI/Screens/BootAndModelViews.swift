@@ -139,7 +139,7 @@ public struct ModelDeckView: View {
                                     leadingDotColor: isActive ? pal.accent : (pack.warmedUp ? pal.success : pal.iconMuted.opacity(0.45)),
                                     trailingText: isActive ? "当前" : "启用",
                                     isActiveState: isActive,
-                                    onTap: { if !isActive { viewModel.activateModelPack(id: pack.id) } }
+                                    onTap: { if !isActive && !viewModel.isModelBusy { viewModel.activateModelPack(id: pack.id) } }
                                 )
                             }
                         }
@@ -148,7 +148,7 @@ public struct ModelDeckView: View {
                     if let onPickBbpack {
                         Button("导入模型包", action: onPickBbpack)
                             .buttonStyle(BraunPrimaryButtonStyle())
-                            .disabled(viewModel.isImportingModel)
+                            .disabled(viewModel.isModelBusy)
                             .padding(.top, 6)
                     }
 
@@ -166,19 +166,21 @@ public struct ModelDeckView: View {
                             if let onPickLocalDirectory {
                                 Button("挂载本地模型目录", action: onPickLocalDirectory)
                                     .buttonStyle(BraunGlassButtonStyle())
+                                    .disabled(viewModel.isModelBusy)
                             }
 
                             if let active = viewModel.activePack {
                                 HStack(spacing: 10) {
                                     Button("手动预热 ANE") { viewModel.warmupActiveModel() }
                                         .buttonStyle(BraunGlassButtonStyle())
-                                        .disabled(viewModel.isWarmingUp)
+                                        .disabled(viewModel.isModelBusy)
                                     Button { pendingDeletePack = active } label: {
                                         BraunIcon(.trash, size: 18, color: pal.danger)
                                             .frame(width: 48, height: 48)
                                             .braunGlassSurface(cornerRadius: 12, interactive: true)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(viewModel.isModelBusy)
                                     .accessibilityLabel(active.directoryName.isEmpty ? "解除关联" : "删除模型")
                                 }
 

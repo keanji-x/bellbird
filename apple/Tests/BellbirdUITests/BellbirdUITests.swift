@@ -338,6 +338,8 @@ final class BellbirdUITests: XCTestCase {
         // applyComposerTune cancels pending selectStation debounce without spawning a second track
         audioPort.setCompletionDelayMs(800)
         vm.playCachedTrack(vm.recentTracks[0])
+        let playing = await waitUntil { vm.playbackState == .playing }
+        XCTAssertTrue(playing)
         let sessionBefore = vm.currentTrackSessionKey
         vm.selectStation(vm.stations[2])
         vm.applyComposerTune(station: vm.stations[4], bpm: 116, caption: "bright synth", renderMode: .balanced, playNow: false, popToRoot: true)

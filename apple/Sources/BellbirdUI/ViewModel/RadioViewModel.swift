@@ -115,6 +115,10 @@ public final class RadioViewModel {
     public var currentTrackIsFavorite = false
     public var isWarmingUp = false
     public var isImportingModel = false
+    public var isModelBusy: Bool { isImportingModel || isWarmingUp }
+    public var currentDisplayTitle: String {
+        Self.displayTitle(for: currentTitle, station: activeMeta.map { station(forId: $0.stationId) } ?? currentStation, seed: activeMeta?.seed)
+    }
     public var importProgress = 0.0
     public var importStatusLabel = ""
     public var isDemoMode: Bool
@@ -416,22 +420,15 @@ public final class RadioViewModel {
         guard let meta = activeMeta else { return }
         if trackStore.isFavorite(id: meta.id) {
             requestRemoveFavorite(id: meta.id, title: Self.displayTitle(for: meta.title, station: station(forId: meta.stationId), seed: meta.seed))
-        } else { toggleFavoriteCurrent() }
+        } else { addFavoriteCurrent(meta) }
     }
     public func confirmRemoveFavorite() {
         guard let target = pendingUnfavorite else { return }
         pendingUnfavorite = nil
         removeFavorite(id: target.id)
     }
-    public func toggleFavoriteCurrent() {
-        guard let meta = activeMeta else { return }
-        if trackStore.isFavorite(id: meta.id) {
-            runOp("取消收藏失败", "已取消收藏") {
-                try trackStore.deleteFavorite(id: meta.id)
-                (currentTrackIsFavorite, favorites) = (false, trackStore.listFavorites())
-            }
-            return
-        }
+    public func toggleFavoriteCurrent() { requestToggleFavoriteCurrent() }
+    private func addFavoriteCurrent(_ meta: ActiveTrackMeta) {
         guard let wavUrl = meta.wavUrl ?? trackStore.cachedWavUrl(id: meta.id) else {
             statusMessage = "音频归档后可收藏"
             return
@@ -495,39 +492,37 @@ public final class RadioViewModel {
             lyricDrafts = trackStore.listLyricDrafts()
         }
     }
+    private func ensureModelIdle() -> Bool {
+        guard !isModelBusy else {
+            statusMessage = "请等待当前模型操作完成"
+            return false
+        }
+        return true
+    }
     public func importLocalModelDirectory(at url: URL) {
-        activeModelOpId = UUID()
-        (isImportingModel, isWarmingUp, importStatusLabel, warmupLabel) = (false, false, "", "")
+        guard ensureModelIdle() else { return }
         do {
             _ = try modelStore.registerLocalDirectory(at: url)
             syncPacks(demo: false, message: "已挂载本地模型")
-        } catch {
-            errorMessage = Self.friendlyModelError(error, fallback: "挂载模型失败")
-        }
+        } catch { errorMessage = Self.friendlyModelError(error, fallback: "挂载模型失败") }
     }
     public func activateModelPack(id: String) {
-        activeModelOpId = UUID()
-        (isImportingModel, isWarmingUp, importStatusLabel, warmupLabel) = (false, false, "", "")
+        guard ensureModelIdle() else { return }
         do {
             try modelStore.setActivePack(packId: id)
             syncPacks(demo: false, message: "已切换模型")
-        } catch {
-            errorMessage = Self.friendlyModelError(error, fallback: "切换模型失败")
-        }
+        } catch { errorMessage = Self.friendlyModelError(error, fallback: "切换模型失败") }
     }
     public func deleteModelPack(id: String) {
-        activeModelOpId = UUID()
-        (isImportingModel, isWarmingUp, importStatusLabel, warmupLabel) = (false, false, "", "")
+        guard ensureModelIdle() else { return }
         do {
             try modelStore.deletePack(packId: id)
             syncPacks(demo: modelStore.activePack() == nil, message: nil)
-        } catch {
-            errorMessage = Self.friendlyModelError(error, fallback: "删除模型失败")
-        }
+        } catch { errorMessage = Self.friendlyModelError(error, fallback: "删除模型失败") }
     }
 
     public func importBbpack(at url: URL, trustedPublicKeyHex: String) {
-        guard !isImportingModel else { return }
+        guard ensureModelIdle() else { return }
         let store = modelStore
         runAsyncModelTask(isImport: true, targetPackId: nil, failPrefix: "导入模型包失败", startLabel: "正在导入模型…") { onProg in
             try store.importBbpack(at: url, trustedPublicKeyHex: trustedPublicKeyHex) { p, _ in onProg(p, "正在导入模型…") }.id
@@ -535,17 +530,12 @@ public final class RadioViewModel {
     }
 
     public func warmupActiveModel() {
-        guard let pack = activePack, !isWarmingUp else { return }
+        guard ensureModelIdle(), let pack = activePack else { return }
         let store = modelStore, packId = pack.id
         runAsyncModelTask(isImport: false, targetPackId: packId, failPrefix: "准备模型失败", startLabel: "正在准备模型…") { onProg in
-            try store.warmupPack(packId: packId) { done, total, _ in
-                onProg(Double(done) / Double(max(1, total)), "正在准备模型 · \(done)/\(total)")
-            }
+            try store.warmupPack(packId: packId) { done, total, _ in onProg(Double(done) / Double(max(1, total)), "正在准备模型 · \(done)/\(total)") }
             return packId
-        } onSuccess: { [weak self] _ in
-            guard let self else { return }
-            (self.isWarmingUp, self.installedPacks, self.activePack, self.statusMessage) = (false, store.installedPacks(), store.activePack(), "模型已就绪")
-        }
+        } onSuccess: { [weak self] _ in self?.statusMessage = "模型已就绪" }
     }
 
     public func toggleDemoMode() {
@@ -559,13 +549,10 @@ public final class RadioViewModel {
         work: @escaping @Sendable (@escaping @Sendable (Double, String) -> Void) throws -> String,
         onSuccess: @escaping @MainActor (String) -> Void
     ) {
-        let opId = UUID()
+        let opId = UUID(), store = modelStore
         activeModelOpId = opId
-        if isImport {
-            (isImportingModel, isWarmingUp, importProgress, importStatusLabel, errorMessage) = (true, false, 0, startLabel, nil)
-        } else {
-            (isWarmingUp, isImportingModel, warmupProgress, warmupLabel, errorMessage) = (true, false, 0, startLabel, nil)
-        }
+        if isImport { (isImportingModel, isWarmingUp, importProgress, importStatusLabel, errorMessage) = (true, false, 0, startLabel, nil) }
+        else { (isWarmingUp, isImportingModel, warmupProgress, warmupLabel, errorMessage) = (true, false, 0, startLabel, nil) }
         let report: @Sendable (Double, String) -> Void = { [weak self] p, l in
             Task { @MainActor in
                 guard let self, self.activeModelOpId == opId, (targetPackId == nil || self.activePack?.id == targetPackId) else { return }
@@ -577,12 +564,16 @@ public final class RadioViewModel {
                 let res = try work(report)
                 await MainActor.run { [weak self] in
                     guard let self, self.activeModelOpId == opId, (targetPackId == nil || self.activePack?.id == targetPackId) else { return }
-                    if isImport { (self.isImportingModel, self.importProgress, self.importStatusLabel) = (false, 1.0, "") } else { (self.warmupProgress, self.warmupLabel) = (1.0, "") }
+                    self.activeModelOpId = nil
+                    (self.installedPacks, self.activePack) = (store.installedPacks(), store.activePack())
+                    if isImport { (self.isImportingModel, self.importProgress, self.importStatusLabel) = (false, 1.0, "") } else { (self.isWarmingUp, self.warmupProgress, self.warmupLabel) = (false, 1.0, "") }
                     onSuccess(res)
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self, self.activeModelOpId == opId, (targetPackId == nil || self.activePack?.id == targetPackId) else { return }
+                    self.activeModelOpId = nil
+                    (self.installedPacks, self.activePack) = (store.installedPacks(), store.activePack())
                     if isImport { (self.isImportingModel, self.importStatusLabel) = (false, "") } else { (self.isWarmingUp, self.warmupLabel) = (false, "") }
                     self.errorMessage = Self.friendlyModelError(error, fallback: failPrefix)
                 }
@@ -611,7 +602,7 @@ public final class RadioViewModel {
         }
     }
     private func syncPacks(demo: Bool, message: String?) {
-        (installedPacks, activePack, isDemoMode) = (modelStore.installedPacks(), modelStore.activePack(), demo)
+        (installedPacks, activePack, isDemoMode, errorMessage) = (modelStore.installedPacks(), modelStore.activePack(), demo, nil)
         if let message { statusMessage = message }
         rebuildAudioHost()
     }
@@ -815,7 +806,7 @@ public final class RadioViewModel {
             if let meta = (activeMeta?.id == segId ? activeMeta : trackMetas[segId]) {
                 try? trackStore.recordFeedback(id: segId, source: meta.source, completeDelta: 1, nowMs: Self.nowMs())
             }
-        case .failed(_, let message): (playbackState, errorMessage) = (.error, message)
+        case .failed: (playbackState, errorMessage) = (.error, "生成遇到问题，请重试")
         case .renderedToWav: break
         }
     }

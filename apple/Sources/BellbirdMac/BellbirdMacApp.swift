@@ -97,7 +97,7 @@ struct BellbirdMacApp: App {
                 do {
                     try modelStore.registerLocalDirectory(at: URL(fileURLWithPath: (modelDir as NSString).expandingTildeInPath, isDirectory: true))
                 } catch {
-                    modelError = "挂载模型目录失败：\(error)"
+                    modelError = RadioViewModel.friendlyModelError(error, fallback: "挂载模型目录失败")
                 }
             }
             let vm = RadioViewModel(realEngine: client, trackStore: trackStore, modelStore: modelStore)
@@ -110,7 +110,7 @@ struct BellbirdMacApp: App {
             self.startupError = nil
         } catch {
             self.viewModel = nil
-            self.startupError = "启动失败：\(error)"
+            self.startupError = "启动失败，请检查本地存储权限后重试"
         }
     }
 
@@ -194,8 +194,9 @@ private struct BellbirdCommands: Commands {
             Button("上一首") { viewModel?.previousTrack() }.keyboardShortcut(.leftArrow, modifiers: .command).disabled(viewModel == nil)
             Button("下一首") { viewModel?.nextTrack() }.keyboardShortcut(.rightArrow, modifiers: .command).disabled(viewModel == nil)
             Divider()
-            Button("上一频点") { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(viewModel == nil)
-            Button("下一频点") { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(viewModel == nil)
+            let onStage = viewModel?.routeStack.isEmpty == true && viewModel?.isBootstrappingModel == false
+            Button("上一频点") { viewModel?.tunePreviousStation() }.keyboardShortcut(.leftArrow, modifiers: .option).disabled(!onStage)
+            Button("下一频点") { viewModel?.tuneNextStation() }.keyboardShortcut(.rightArrow, modifiers: .option).disabled(!onStage)
             Divider()
             Button("收藏 / 取消收藏") { viewModel?.requestToggleFavoriteCurrent() }.keyboardShortcut("l", modifiers: .command).disabled(viewModel == nil)
         }
