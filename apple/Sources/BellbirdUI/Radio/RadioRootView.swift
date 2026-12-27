@@ -5,42 +5,152 @@ public struct RadioPlatformActions: Sendable {
     public let onPickLocalModelDirectory: (@MainActor @Sendable () -> Void)?
     public let onPickBbpackFile: (@MainActor @Sendable () -> Void)?
     public let onRevealWavFile: (@MainActor @Sendable (URL) -> Void)?
-    public init(onPickLocalModelDirectory: (@MainActor @Sendable () -> Void)? = nil, onPickBbpackFile: (@MainActor @Sendable () -> Void)? = nil, onRevealWavFile: (@MainActor @Sendable (URL) -> Void)? = nil) {
+    public init(
+        onPickLocalModelDirectory: (@MainActor @Sendable () -> Void)? = nil,
+        onPickBbpackFile: (@MainActor @Sendable () -> Void)? = nil,
+        onRevealWavFile: (@MainActor @Sendable (URL) -> Void)? = nil
+    ) {
         (self.onPickLocalModelDirectory, self.onPickBbpackFile, self.onRevealWavFile) = (onPickLocalModelDirectory, onPickBbpackFile, onRevealWavFile)
     }
 }
 
-/// Top-level cross-platform Infinity FM view hosting the stage, Morandi wash, and sheets.
+/// Shared top navigation bar for secondary in-chassis screens.
+struct ChassisHeaderBar<Trailing: View>: View {
+    let title: String
+    let onBack: () -> Void
+    private let trailing: Trailing
+    @Environment(\.braunPalette) private var pal
+
+    init(_ title: String, onBack: @escaping () -> Void, @ViewBuilder trailing: () -> Trailing) {
+        (self.title, self.onBack, self.trailing) = (title, onBack, trailing())
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onBack) {
+                HStack(spacing: 6) {
+                    BraunIcon(.back, size: 17, color: pal.ink)
+                    Text(title)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(pal.ink)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("返回 \(title)")
+            Spacer(minLength: 8)
+            trailing
+        }
+        .frame(height: 44)
+        .padding(.horizontal, 20)
+    }
+}
+
+extension ChassisHeaderBar where Trailing == EmptyView {
+    init(_ title: String, onBack: @escaping () -> Void) {
+        self.init(title, onBack: onBack) { EmptyView() }
+    }
+}
+
+/// Single continuous anodized-aluminum / ceramic chassis hosting every screen via
+/// `ChassisRoute` without modal sheets.
 public struct RadioRootView: View {
     @Bindable public var viewModel: RadioViewModel
     public let actions: RadioPlatformActions
-    public init(viewModel: RadioViewModel, actions: RadioPlatformActions = RadioPlatformActions()) { (self.viewModel, self.actions) = (viewModel, actions) }
+    public let topSafeInset: CGFloat
+
+    public init(viewModel: RadioViewModel, actions: RadioPlatformActions = RadioPlatformActions(), topSafeInset: CGFloat = 0) {
+        (self.viewModel, self.actions, self.topSafeInset) = (viewModel, actions, max(0, topSafeInset))
+    }
+
+    private var activeTransition: AnyTransition {
+        let forward = viewModel.lastNavigationForward
+        return .asymmetric(
+            insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
+            removal: .move(edge: forward ? .leading : .trailing).combined(with: .opacity)
+        )
+    }
 
     public var body: some View {
-        let p = viewModel.palette
-        ZStack(alignment: .top) {
-            p.backgroundGradient.ignoresSafeArea().animation(.easeInOut(duration: 0.45), value: p.paletteIndex)
-            RadioStageView(viewModel: viewModel)
+        let pal = viewModel.palette
+        ZStack(alignment: .bottom) {
+            pal.backgroundGradient
+                .ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.45), value: pal.paletteIndex)
+
+            ZStack {
+                RadioStageView(viewModel: viewModel)
+                    .padding(.top, topSafeInset)
+                    .allowsHitTesting(viewModel.routeStack.isEmpty && !viewModel.isBootstrappingModel)
+                    .accessibilityHidden(!viewModel.routeStack.isEmpty || viewModel.isBootstrappingModel)
+                ForEach(Array(viewModel.routeStack.enumerated()), id: \.element.id) { idx, route in
+                    let isTop = idx == viewModel.routeStack.count - 1 && !viewModel.isBootstrappingModel
+                    ZStack {
+                        pal.backgroundGradient.ignoresSafeArea()
+                        routeView(for: route).padding(.top, topSafeInset)
+                    }
+                    .allowsHitTesting(isTop)
+                    .accessibilityHidden(!isTop)
+                    .transition(activeTransition)
+                }
+                if viewModel.isBootstrappingModel {
+                    ZStack {
+                        pal.backgroundGradient.ignoresSafeArea()
+                        TerminalBootView(viewModel: viewModel).padding(.top, topSafeInset)
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.spring(duration: 0.34, bounce: 0.06), value: viewModel.routeStack)
+            .animation(.easeInOut(duration: 0.24), value: viewModel.isBootstrappingModel)
+
             if let message = viewModel.errorMessage ?? viewModel.statusMessage {
                 let isErr = viewModel.errorMessage != nil
                 Text(message)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isErr ? p.danger : p.ink)
-                    .padding(.horizontal, 14).padding(.vertical, 6)
-                    .background(p.sheetBackground.opacity(0.92))
-                    .overlay(Rectangle().strokeBorder(isErr ? p.danger.opacity(0.5) : p.hairline, lineWidth: BraunMetrics.hairlineWidth))
-                    .padding(.top, 10)
+                    .foregroundStyle(isErr ? pal.danger : pal.ink)
+                    .lineLimit(2)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(pal.sheetBackground.opacity(pal.isLight ? 0.92 : 0.88)))
+                    .overlay(Capsule().strokeBorder(isErr ? pal.danger.opacity(0.45) : pal.hairline, lineWidth: BraunMetrics.hairlineWidth))
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 86)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                     .onTapGesture { (viewModel.errorMessage, viewModel.statusMessage) = (nil, nil) }
             }
         }
-        .preferredColorScheme(p.preferredColorScheme)
-        .sheet(item: $viewModel.activeSheet) { route in
-            switch route {
-            case .tune: StationTuneSheet(viewModel: viewModel)
-            case .lyrics: LyricsSheet(viewModel: viewModel)
-            case .library: LibrarySheet(viewModel: viewModel, onRevealFile: actions.onRevealWavFile)
-            case .modelSetup: ModelSetupSheet(viewModel: viewModel, onPickLocalDirectory: actions.onPickLocalModelDirectory, onPickBbpack: actions.onPickBbpackFile)
-            }
+        .environment(\.braunPalette, pal)
+        .preferredColorScheme(pal.preferredColorScheme)
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.escape) {
+            guard !viewModel.routeStack.isEmpty, !viewModel.isBootstrappingModel else { return .ignored }
+            viewModel.popRoute()
+            return .handled
+        }
+        .animation(.easeOut(duration: 0.2), value: viewModel.errorMessage ?? viewModel.statusMessage)
+    }
+
+    @ViewBuilder
+    private func routeView(for route: ChassisRoute) -> some View {
+        switch route {
+        case .stage:
+            RadioStageView(viewModel: viewModel)
+        case .composer:
+            StationComposerView(viewModel: viewModel)
+        case .stationEditor(let station):
+            StationEditorView(viewModel: viewModel, editingStation: station)
+        case .lyrics(let draft):
+            LyricStationeryView(viewModel: viewModel, editingDraft: draft)
+        case .library(let section):
+            LibraryView(viewModel: viewModel, section: section, onRevealFile: actions.onRevealWavFile)
+        case .modelSetup:
+            ModelDeckView(viewModel: viewModel, onPickLocalDirectory: actions.onPickLocalModelDirectory, onPickBbpack: actions.onPickBbpackFile)
+        case .onboarding:
+            StationOnboardingView(viewModel: viewModel)
         }
     }
 }

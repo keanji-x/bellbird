@@ -123,7 +123,7 @@ struct BellbirdMacApp: App {
                     },
                     onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) }
                 )
-                RadioRootView(viewModel: viewModel, actions: actions)
+                RadioRootView(viewModel: viewModel, actions: actions, topSafeInset: 28)
                     .frame(minWidth: 380, minHeight: 620)
                     .onDrop(of: [.fileURL], isTargeted: nil) { MacPlatformServices.handleDropProviders($0, into: viewModel) }
                     .onAppear {
@@ -138,7 +138,7 @@ struct BellbirdMacApp: App {
             }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 440, height: 740)
+        .defaultSize(width: 440, height: 760)
         .commands { BellbirdCommands(viewModel: viewModel) }
     }
 
@@ -160,7 +160,7 @@ private struct BellbirdCommands: Commands {
             Button("导入 .bbpack 模型包…") {
                 if let vm = viewModel, let url = MacPlatformServices.pickBbpackFile() { MacPlatformServices.importBbpackWithPrompt(at: url, into: vm) }
             }.keyboardShortcut("o", modifiers: [.command, .shift]).disabled(viewModel == nil)
-            Button("模型与 ANE 设置…") { viewModel?.activeSheet = .modelSetup }
+            Button("模型与 ANE 设置…") { viewModel?.navigate(to: .modelSetup) }
                 .keyboardShortcut(",", modifiers: .command).disabled(viewModel == nil)
         }
         CommandMenu("播放") {

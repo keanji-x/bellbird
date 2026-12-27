@@ -89,27 +89,6 @@ public struct MorandiPalette: Equatable, Sendable {
     }
 }
 
-/// Naked 48pt primary play/pause/stop transport glyph (no outer circle, border, or fill).
-public struct BraunPlayButton: View {
-    public let systemName, label: String
-    public let color: Color
-    public let action: () -> Void
-    public init(systemName: String, label: String, color: Color, action: @escaping () -> Void) {
-        (self.systemName, self.label, self.color, self.action) = (systemName, label, color, action)
-    }
-    public var body: some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 36, weight: .regular))
-                .frame(width: BraunMetrics.playButtonSize, height: BraunMetrics.playButtonSize)
-                .foregroundStyle(color)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-    }
-}
-
 public struct BraunHairlineDivider: View {
     public let color: Color
     public init(color: Color) { self.color = color }

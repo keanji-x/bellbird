@@ -41,6 +41,16 @@ public struct BraunCrystalProgressBar: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("播放进度")
         .accessibilityValue("\(currentLabel) / \(endLabel)")
+        .accessibilityAdjustableAction { direction in
+            guard let onSeekEnd else { return }
+            let delta: Double
+            switch direction {
+            case .increment: delta = 0.05
+            case .decrement: delta = -0.05
+            @unknown default: return
+            }
+            onSeekEnd(Self.clampedProgress(clamped + delta))
+        }
     }
 }
 

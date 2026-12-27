@@ -143,4 +143,127 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertTrue(initRec.snapshot()[0].0.hasSuffix("/model.qtts"))
         XCTAssertTrue(initRec.snapshot()[0].1.hasSuffix("/accel/coreml"))
     }
+
+    func testLocalizedStationDisplayNamesAndCleanLyricPreview() {
+        let expected: [String: String] = [
+            "lofi_piano": "深夜钢琴", "rainy_jazz": "雨夜爵士", "morning_folk": "晨光木吉他",
+            "focus_ambient": "专注白噪", "city_pop": "日落合成器", "tea_chamber": "茶室弦乐", "indie_vocal": "轻吟民谣",
+        ]
+        for st in FmStation.defaultStations {
+            XCTAssertEqual(st.localizedDisplayName, expected[st.id])
+        }
+        let custom = FmStation(id: "custom_my_tape", name: "My Tape", frequencyMhz: 99.2, caption: "warm tape", bpm: 88, keyscale: "C major")
+        XCTAssertEqual(custom.localizedDisplayName, "My Tape")
+        let inlinePreview = RadioViewModel.cleanLyricPreview("[verse] 第一行 [instrumental] [chorus] 第二行")
+        XCTAssertEqual(inlinePreview, "第一行 · 第二行")
+        XCTAssertFalse(inlinePreview.contains("["))
+    }
+
+    @MainActor
+    func testInChassisNavigationComposerTuneLyricAndBootLifecycle() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.5), demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+
+        XCTAssertEqual(vm.currentRoute, .stage)
+        vm.navigate(to: .composer)
+        XCTAssertEqual(vm.currentRoute, .composer)
+        XCTAssertTrue(vm.lastNavigationForward)
+        vm.navigate(to: .library(.playlist))
+        vm.navigate(to: .library(.favorites))
+        XCTAssertEqual(vm.routeStack.count, 3)
+        vm.popRoute()
+        XCTAssertEqual(vm.currentRoute, .library(.playlist))
+        XCTAssertFalse(vm.lastNavigationForward)
+        vm.navigate(to: .composer)
+        XCTAssertEqual(vm.currentRoute, .composer)
+        XCTAssertEqual(vm.routeStack.count, 1)
+        vm.popToRoot()
+        XCTAssertEqual(vm.currentRoute, .stage)
+
+        let target = vm.stations[3]
+        vm.navigate(to: .composer)
+        vm.applyComposerTune(station: target, bpm: 108, caption: "crisp tape synth", renderMode: .studio, playNow: true)
+        XCTAssertEqual(vm.currentRoute, .stage)
+        XCTAssertEqual(vm.currentStation.id, target.id)
+        XCTAssertEqual(vm.previousStationFrequencyMhz, vm.stations[0].frequencyMhz)
+        XCTAssertEqual(vm.customBpmOverride, 108)
+        XCTAssertEqual(vm.customCaptionOverride, "crisp tape synth")
+        XCTAssertEqual(vm.renderMode, .studio)
+
+        vm.navigate(to: .lyrics(nil))
+        vm.saveAndSingLyric(id: vm.lyricDrafts.first?.id, title: "雨夜来信", rawLyrics: "[verse]\n灯影落在窗台")
+        XCTAssertEqual(vm.currentRoute, .stage)
+        XCTAssertTrue(vm.lyricDrafts.contains { $0.title == "雨夜来信" && !$0.isBuiltIn })
+
+        vm.previewChoreographyProgress = 0.55
+        XCTAssertEqual(vm.generationProgressFraction, 0.55, accuracy: 0.001)
+        vm.previewChoreographyProgress = nil
+
+        let localModel = root.appendingPathComponent("local_boot")
+        try FileManager.default.createDirectory(at: localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc"), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        vm.importLocalModelDirectory(at: localModel)
+        vm.togglePlayPause()
+        let settled = await waitUntil { !vm.isBootstrappingModel && vm.bootProgress == 1.0 }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(vm.bootStepIndex, 2)
+    }
+
+    @MainActor
+    func testRound2OverridesReturnBoolsAndBootstrapReset() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let vm = RadioViewModel(realEngine: DemoBellbirdEngine(durationSecs: 1.5), demoEngine: DemoBellbirdEngine(durationSecs: 1.5), trackStore: trackStore, modelStore: modelStore, outputPort: SilentAudioPort(), nowPlayingPort: SilentNowPlayingPort())
+
+        let badStation = FmStation(id: vm.stations[0].id, name: "Dup", frequencyMhz: 101.2, caption: "cap", bpm: 90, keyscale: "C major")
+        XCTAssertFalse(vm.saveCustomStation(badStation))
+        XCTAssertFalse(vm.deleteCustomStation(id: vm.stations[0].id))
+        XCTAssertFalse(vm.saveAndSingLyric(id: nil, title: "空", rawLyrics: "   "))
+
+        vm.navigate(to: .composer)
+        vm.applyComposerTune(station: vm.stations[0], bpm: 112, caption: "warm tape", renderMode: .balanced, playNow: false, popToRoot: false)
+        XCTAssertEqual(vm.currentRoute, .composer)
+        XCTAssertEqual(vm.customBpmOverride, 112)
+        XCTAssertEqual(vm.customCaptionOverride, "warm tape")
+
+        vm.togglePlayPause()
+        let archived = await waitUntil { !vm.recentTracks.isEmpty }
+        XCTAssertTrue(archived)
+        let cached = try XCTUnwrap(vm.recentTracks.first)
+        vm.playCachedTrack(cached)
+        vm.toggleFavoriteCurrent()
+        let fav = try XCTUnwrap(vm.favorites.first)
+        vm.selectStation(vm.stations[2])
+        vm.applyComposerTune(station: vm.stations[2], bpm: 120, caption: "bright", renderMode: .fast, playNow: false, popToRoot: true)
+        vm.playFavorite(fav)
+        XCTAssertEqual(vm.currentStation.id, fav.stationId)
+        XCTAssertEqual(vm.previousStationFrequencyMhz, vm.stations[2].frequencyMhz)
+        XCTAssertNil(vm.customBpmOverride)
+        XCTAssertNil(vm.customCaptionOverride)
+
+        let okLyric = vm.saveAndSingLyric(id: nil, title: "锁定测试", rawLyrics: "[verse]\n静夜微风")
+        XCTAssertTrue(okLyric)
+        vm.toggleLyricLock()
+        vm.nextTrack()
+        XCTAssertTrue(vm.currentLyrics.contains("静夜微风"))
+
+        let localModel = root.appendingPathComponent("local_cancel")
+        try FileManager.default.createDirectory(at: localModel.appendingPathComponent("accel/coreml/stage_a.mlmodelc"), withIntermediateDirectories: true)
+        try Data("stub".utf8).write(to: localModel.appendingPathComponent("model.qtts"))
+        try Data("{}".utf8).write(to: localModel.appendingPathComponent("accel/coreml/accel_bundle_manifest.json"))
+        vm.importLocalModelDirectory(at: localModel)
+        vm.togglePlayPause()
+        vm.cancelBootstrap()
+        XCTAssertFalse(vm.isBootstrappingModel)
+        XCTAssertEqual(vm.playbackState, .idle)
+        vm.togglePlayPause()
+        vm.playCachedTrack(cached)
+        XCTAssertFalse(vm.isBootstrappingModel)
+    }
 }
