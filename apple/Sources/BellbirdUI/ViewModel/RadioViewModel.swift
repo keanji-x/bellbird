@@ -502,11 +502,11 @@ public final class RadioViewModel {
         guard !allowedIds.contains(lid) else { return }
         guard let host = audioHost, let stagedGen = stagedHostGeneration, host.currentGeneration == stagedGen else { return }
         host.clearStagedNext()
+        guard host.currentGeneration == stagedGen else { return }
         (stagedMeta, stagedToken, stagedHostGeneration) = (nil, nil, nil)
-        if playbackState == .playing {
+        needsPrebufferOnResume = true
+        if host.currentState == .playing {
             scheduleBackgroundPrebufferIfEligible()
-        } else if playbackState == .paused {
-            needsPrebufferOnResume = true
         }
     }
 
@@ -1025,7 +1025,7 @@ public final class RadioViewModel {
                 isInstrumentalAutoTitle: next.lyrics.isEmpty && next.lyricId == nil
             )
             let subtitle = station.displayName(in: resolvedLanguage)
-            (stagedMeta, stagedToken, stagedHostGeneration) = (next, tok, expectedGen)
+            (stagedMeta, stagedToken, stagedHostGeneration, needsPrebufferOnResume) = (next, tok, expectedGen, false)
             cacheTrackMeta(next)
             Task.detached(priority: .utility) { [weak self] in
                 let ok = (try? host.stageNextWav(url: url, segmentId: next.id, transitionStyle: .albumBreathingGap, title: title, subtitle: subtitle, expectedGeneration: expectedGen, expectedStageToken: tok)) ?? false
@@ -1043,7 +1043,7 @@ public final class RadioViewModel {
             return
         }
         guard let spec = prepareFreshTrackSpec(for: station, overrideLyrics: nil, overrideLyricId: nil) else { return }
-        (stagedMeta, stagedToken, stagedHostGeneration) = (spec.meta, nil, audioHost?.currentGeneration)
+        (stagedMeta, stagedToken, stagedHostGeneration, needsPrebufferOnResume) = (spec.meta, nil, audioHost?.currentGeneration, false)
         cacheTrackMeta(spec.meta)
         audioHost?.stageNextStream(requestJson: spec.requestJson, segmentId: spec.meta.id, saveWavPath: spec.saveWavPath, transitionStyle: .albumBreathingGap, title: spec.meta.title, subtitle: station.displayName(in: resolvedLanguage))
     }
@@ -1193,7 +1193,6 @@ public final class RadioViewModel {
             if let segId, let cur = activeMeta?.id, segId != cur && stagedMeta?.id != segId { return }
             playbackState = next
             if next == .playing && needsPrebufferOnResume {
-                needsPrebufferOnResume = false
                 scheduleBackgroundPrebufferIfEligible()
             }
         case .progress(_, let snap): progress = snap

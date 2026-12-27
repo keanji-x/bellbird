@@ -886,7 +886,7 @@ final class BellbirdUITests: XCTestCase {
         let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
         let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
         let demo = CountingDemoEngine(durationSecs: 2.0), audioPort = SilentAudioPort()
-        audioPort.setCompletionDelayMs(250)
+        audioPort.setHoldCompletions(true)
 
         // Seed 0 -> 0 % 3 == 0 and (0 / 3) % 3 == 0:
         // Chinese pool picks built-in "lyric_builtin_last_train" (末班车)
@@ -911,6 +911,7 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertEqual(vm.playbackState, .playing)
         let restagedEn = await waitUntil(4.0) { demo.opens() >= 3 }
         XCTAssertTrue(restagedEn)
+        XCTAssertEqual(vm.currentTrackSessionKey, playingKey)
 
         vm.nextTrack()
         let skippedToEn = await waitUntil(4.0) { vm.currentTrackSessionKey != playingKey && vm.playbackState == .playing }
