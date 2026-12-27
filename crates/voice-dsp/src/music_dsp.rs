@@ -510,61 +510,137 @@ pub fn parse_stereo_wav_header(wav: &[u8]) -> Result<StereoWavInfo, MusicDspErro
     })
 }
 
-/// Validate that `path` is non-empty, names a regular-file target (not a directory or symlink),
-/// and has no symlink components in its parent or any ancestor.
-pub fn validate_atomic_wav_target(path: &Path) -> Result<PathBuf, MusicDspError> {
+fn has_trailing_separator(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().ends_with(b"/")
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy()
+            .chars()
+            .next_back()
+            .is_some_and(std::path::is_separator)
+    }
+}
+
+fn has_non_leading_cur_dir(path: &Path) -> bool {
+    // `Path::components()` silently normalizes away non-leading `.` segments, so inspect
+    // raw path segments directly to reject paths such as `sym_dir/./out.wav` or `/./out.wav`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut saw_prefix = bytes.starts_with(b"/");
+        for seg in bytes.split(|&b| b == b'/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == b"." && saw_prefix {
+                return true;
+            }
+            saw_prefix = true;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let text = path.to_string_lossy();
+        let mut saw_prefix =
+            path.has_root() || text.chars().next().is_some_and(std::path::is_separator);
+        for seg in text.split(std::path::is_separator) {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == "." && saw_prefix {
+                return true;
+            }
+            saw_prefix = true;
+        }
+        false
+    }
+}
+
+/// Validate that `path` is non-empty, contains no `..` traversal or non-leading `.` segments,
+/// names a regular-file target (not a directory or symlink), and has a direct parent that is a
+/// real non-symlink directory.
+///
+/// Earlier OS-level symlink ancestors (such as `/var -> /private/var` or `/tmp -> /private/tmp`
+/// on macOS/iOS) are safely resolved via [`fs::canonicalize`] on the validated direct parent.
+/// Returns `(canonical_parent, canonical_target)`.
+pub fn validate_atomic_wav_target(path: &Path) -> Result<(PathBuf, PathBuf), MusicDspError> {
     if path.as_os_str().is_empty() {
         return Err(MusicDspError::InvalidArgument(
             "WAV output path must not be empty".into(),
         ));
     }
-    let last_comp = path.components().next_back();
-    if !matches!(last_comp, Some(Component::Normal(_))) || path.file_name().is_none() {
+    if has_trailing_separator(path) {
+        return Err(MusicDspError::InvalidArgument(
+            "WAV output path must not end with a path separator".into(),
+        ));
+    }
+    if has_non_leading_cur_dir(path) {
+        return Err(MusicDspError::InvalidArgument(
+            "non-leading '.' component rejected in WAV output path".into(),
+        ));
+    }
+    let mut file_name = None;
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(MusicDspError::InvalidArgument(
+                "parent traversal ('..') rejected in WAV output path".into(),
+            ));
+        }
+        file_name = match comp {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        };
+    }
+    let Some(file_name) = file_name.filter(|_| path.file_name().is_some()) else {
         return Err(MusicDspError::InvalidArgument(
             "WAV output path must end in a normal file name".into(),
         ));
-    }
+    };
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
 
-    // Walk every ancestor component using symlink_metadata so symlink ancestors fail closed.
-    let mut prefix = PathBuf::new();
-    for comp in parent.components() {
-        prefix.push(comp);
-        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
-            continue;
-        }
-        let meta = fs::symlink_metadata(&prefix).map_err(|e| {
-            MusicDspError::Io(format!("stat ancestor {}: {e}", prefix.display()))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(MusicDspError::InvalidArgument(format!(
-                "symlink ancestor rejected: {}",
-                prefix.display()
-            )));
-        }
-        if !meta.file_type().is_dir() {
-            return Err(MusicDspError::InvalidArgument(format!(
-                "ancestor is not a directory: {}",
-                prefix.display()
-            )));
-        }
+    // Check the direct parent with symlink_metadata so `sym_dir/out.wav` fails closed while
+    // OS-level symlink ancestors (e.g. `/var -> /private/var`) remain usable once canonicalized.
+    let parent_meta = fs::symlink_metadata(parent)
+        .map_err(|e| MusicDspError::Io(format!("stat parent {}: {e}", parent.display())))?;
+    if parent_meta.file_type().is_symlink() {
+        return Err(MusicDspError::InvalidArgument(format!(
+            "symlink parent rejected: {}",
+            parent.display()
+        )));
+    }
+    if !parent_meta.file_type().is_dir() {
+        return Err(MusicDspError::InvalidArgument(format!(
+            "parent is not a directory: {}",
+            parent.display()
+        )));
     }
 
-    match fs::symlink_metadata(path) {
+    let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+        MusicDspError::Io(format!("canonicalize parent {}: {e}", parent.display()))
+    })?;
+    let canonical_target = canonical_parent.join(file_name);
+
+    match fs::symlink_metadata(&canonical_target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
                 return Err(MusicDspError::InvalidArgument(format!(
                     "symlink target rejected: {}",
-                    path.display()
+                    canonical_target.display()
                 )));
             }
             if !meta.file_type().is_file() {
                 return Err(MusicDspError::InvalidArgument(format!(
                     "target path is not a regular file: {}",
-                    path.display()
+                    canonical_target.display()
                 )));
             }
         }
@@ -572,12 +648,12 @@ pub fn validate_atomic_wav_target(path: &Path) -> Result<PathBuf, MusicDspError>
         Err(e) => {
             return Err(MusicDspError::Io(format!(
                 "stat target {}: {e}",
-                path.display()
+                canonical_target.display()
             )));
         }
     }
 
-    Ok(parent.to_path_buf())
+    Ok((canonical_parent, canonical_target))
 }
 
 /// RAII handle for a unique same-directory temporary WAV file created with `create_new(true)`.
@@ -590,10 +666,11 @@ pub struct AtomicWavTemp {
 }
 
 impl AtomicWavTemp {
-    /// Validate `target_path` (no empty path, no target/ancestor symlinks) and create a unique
-    /// temporary file in the same directory using `OpenOptions::create_new(true)`.
+    /// Validate `target_path` (no empty path, no `..`/non-leading `.` segments, no symlink direct
+    /// parent or target; OS-level symlink ancestors are canonicalized) and create a unique
+    /// temporary file in the canonical parent directory using `OpenOptions::create_new(true)`.
     pub fn create(target_path: &Path) -> Result<Self, MusicDspError> {
-        let parent = validate_atomic_wav_target(target_path)?;
+        let (canonical_parent, canonical_target) = validate_atomic_wav_target(target_path)?;
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -603,7 +680,7 @@ impl AtomicWavTemp {
         for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
             let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let temp_name = format!(".bellbird_wav_{pid}_{nanos}_{seq}.tmp");
-            let temp_path = parent.join(temp_name);
+            let temp_path = canonical_parent.join(temp_name);
             match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -611,7 +688,7 @@ impl AtomicWavTemp {
             {
                 Ok(file) => {
                     return Ok(Self {
-                        target_path: target_path.to_path_buf(),
+                        target_path: canonical_target,
                         temp_path,
                         file: Some(file),
                         armed: true,
@@ -752,7 +829,8 @@ impl Drop for AtomicWavTemp {
 }
 
 /// Atomically write a canonical 44-byte stereo PCM16 LE WAV file to `path`.
-/// Rejects empty paths, non-4-byte-aligned PCM, invalid headers, and target/ancestor symlinks.
+/// Rejects empty paths, `..`/non-leading `.` segments, non-4-byte-aligned PCM, invalid headers,
+/// and direct-parent/target symlinks while canonicalizing OS-level symlink ancestors.
 pub fn write_stereo_wav_atomic(
     path: &Path,
     pcm: &[u8],
@@ -960,8 +1038,15 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["track.wav"]);
 
-        // Empty path, misaligned PCM, and directory target fail without leaving temps.
+        // Empty path, trailing separator, misaligned PCM, and directory target fail without leaving temps.
         assert!(write_stereo_wav_atomic(Path::new(""), &pcm, MUSIC_SAMPLE_RATE).is_err());
+        let trailing_sep_existing = PathBuf::from(format!("{}/", out.display()));
+        let original_bytes = fs::read(&out).unwrap();
+        assert!(write_stereo_wav_atomic(&trailing_sep_existing, &pcm, MUSIC_SAMPLE_RATE).is_err());
+        assert_eq!(fs::read(&out).unwrap(), original_bytes);
+        let trailing_sep_new = PathBuf::from(format!("{}/", tmp.0.join("trailing_new.wav").display()));
+        assert!(write_stereo_wav_atomic(&trailing_sep_new, &pcm, MUSIC_SAMPLE_RATE).is_err());
+        assert!(!tmp.0.join("trailing_new.wav").exists());
         assert!(write_stereo_wav_atomic(&tmp.0.join("bad.wav"), &[1, 2, 3], MUSIC_SAMPLE_RATE).is_err());
         assert!(write_stereo_wav_atomic(&tmp.0, &pcm, MUSIC_SAMPLE_RATE).is_err());
 
@@ -1003,18 +1088,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_wav_rejects_target_and_ancestor_symlinks() {
+    fn atomic_wav_symlink_and_canonical_parent_policy() {
         use std::os::unix::fs::symlink;
 
         let tmp = TempDir::new("symlink");
+        let real_prefix = tmp.0.join("real_prefix");
+        let real_app_dir = real_prefix.join("real_app_dir");
+        fs::create_dir_all(&real_app_dir).unwrap();
+        let os_prefix_link = tmp.0.join("os_prefix_link");
+        symlink(&real_prefix, &os_prefix_link).unwrap();
+
+        let pcm = make_sine_stereo(64, 440.0, 10_000.0);
+
+        // OS-style symlink ancestor (e.g. `/var -> /private/var`) with a real direct parent
+        // succeeds and writes to the canonicalized real path with no leftover temp files.
+        let canonical_app_dir = fs::canonicalize(&real_app_dir).unwrap();
+        let via_os_prefix = os_prefix_link.join("real_app_dir").join("out.wav");
+        let (validated_parent, validated_target) =
+            validate_atomic_wav_target(&via_os_prefix).unwrap();
+        assert_eq!(validated_parent, canonical_app_dir);
+        assert_eq!(validated_target, canonical_app_dir.join("out.wav"));
+
+        write_stereo_wav_atomic(&via_os_prefix, &pcm, MUSIC_SAMPLE_RATE).unwrap();
+        let disk = fs::read(&validated_target).unwrap();
+        let info = parse_stereo_wav_header(&disk).unwrap();
+        assert_eq!(&disk[info.data_offset..], pcm.as_slice());
+        let entries: Vec<_> = fs::read_dir(&real_app_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["out.wav"]);
+
         let real_dir = tmp.0.join("real");
         fs::create_dir_all(&real_dir).unwrap();
         let sym_dir = tmp.0.join("link_dir");
         symlink(&real_dir, &sym_dir).unwrap();
 
-        let pcm = make_sine_stereo(64, 440.0, 10_000.0);
-        assert!(write_stereo_wav_atomic(&sym_dir.join("out.wav"), &pcm, MUSIC_SAMPLE_RATE).is_err());
+        // Direct symlink parent, `/./` bypass, and `..` traversal must be rejected.
+        assert!(!has_non_leading_cur_dir(Path::new("out.wav")));
+        assert!(!has_non_leading_cur_dir(Path::new("./out.wav")));
+        assert!(has_non_leading_cur_dir(Path::new("././out.wav")));
+        assert!(has_non_leading_cur_dir(Path::new("/./out.wav")));
+        assert!(has_non_leading_cur_dir(Path::new("sym_dir//./out.wav")));
 
+        assert!(write_stereo_wav_atomic(&sym_dir.join("out.wav"), &pcm, MUSIC_SAMPLE_RATE).is_err());
+        let curdir_bypass_err =
+            write_stereo_wav_atomic(&sym_dir.join(".").join("out.wav"), &pcm, MUSIC_SAMPLE_RATE)
+                .unwrap_err();
+        assert!(matches!(
+            curdir_bypass_err,
+            MusicDspError::InvalidArgument(ref msg) if msg.contains("non-leading '.'")
+        ));
+        assert!(write_stereo_wav_atomic(
+            &real_dir.join("..").join("real").join("out.wav"),
+            &pcm,
+            MUSIC_SAMPLE_RATE
+        )
+        .is_err());
+        assert!(write_stereo_wav_atomic(
+            &real_dir.join(".").join("out.wav"),
+            &pcm,
+            MUSIC_SAMPLE_RATE
+        )
+        .is_err());
+
+        // Symlink target must be rejected without touching the referent.
         let real_file = real_dir.join("existing.wav");
         fs::write(&real_file, b"sentinel").unwrap();
         let sym_file = real_dir.join("link.wav");
