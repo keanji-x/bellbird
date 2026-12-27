@@ -9,6 +9,7 @@ public enum AudioHostError: Error, Equatable, Sendable {
 public enum AudioHostEvent: Equatable, Sendable {
     case stateChanged(MusicPlaybackState, segmentId: String?)
     case progress(segmentId: String, MusicProgressSnapshot)
+    case lyricAlignment(segmentId: String, LyricTimingPayload)
     case position(segmentId: String, elapsedMs: Int, durationMs: Int)
     case streamArchived(segmentId: String, path: String, durationMs: Int)
     case streamProducerFinished(segmentId: String)
@@ -22,9 +23,11 @@ public enum AudioHostEvent: Equatable, Sendable {
 public struct AudioHostEventEnvelope: Equatable, Sendable {
     public let seq: UInt64
     public let event: AudioHostEvent
-    public init(seq: UInt64, event: AudioHostEvent) {
+    public let generation: UInt64
+    public init(seq: UInt64, event: AudioHostEvent, generation: UInt64 = 0) {
         self.seq = seq
         self.event = event
+        self.generation = generation
     }
 }
 
@@ -60,6 +63,13 @@ public final class AppleAudioHost: @unchecked Sendable {
         private var flag = false
         var value: Bool { lock.withLock { flag } }
         func set() { lock.withLock { flag = true } }
+        func tryClaim() -> Bool {
+            lock.withLock {
+                guard !flag else { return false }
+                flag = true
+                return true
+            }
+        }
     }
     private final class ProgressTracker: @unchecked Sendable {
         private let lock = NSLock()
@@ -87,6 +97,8 @@ public final class AppleAudioHost: @unchecked Sendable {
         var totalFrames = 0
         var fadeCursor: UInt32 = 0
         var lastProgress: MusicProgressSnapshot?
+        let alignClaimed = LockedFlag()
+        var alignEmitted = false
         var eof = false
         var promotedGen: UInt64?
         var promotedEpoch: UInt64?
@@ -257,8 +269,8 @@ public final class AppleAudioHost: @unchecked Sendable {
             oldToks.forEach { $0.cancel() }
             stopPortIfCurrent(newGen)
             syncNowPlaying(TrackMeta(segId: wav.segId, title: wav.title, subtitle: wav.subtitle, durationMs: Self.framesToMs(wav.pcm.count / Self.frameBytes)), isPlaying: true)
-            emit(.stagedTrackActivated(segmentId: wav.segId, url: wav.url, transitionStyle: wav.style))
-            emit(.stateChanged(.playing, segmentId: wav.segId))
+            emit(.stagedTrackActivated(segmentId: wav.segId, url: wav.url, transitionStyle: wav.style), generation: newGen)
+            emit(.stateChanged(.playing, segmentId: wav.segId), generation: newGen)
             scheduleSlices([OutputSlice(data: bSplit.body, hostGen: newGen, epoch: newEpoch, segId: wav.segId, isStream: false, lastConsumed: bSplit.hasTail)])
             return true
         }
@@ -302,7 +314,7 @@ public final class AppleAudioHost: @unchecked Sendable {
             return
         }
         syncNowPlaying(m, isPlaying: true)
-        emit(.stateChanged(.playing, segmentId: m.segId))
+        emit(.stateChanged(.playing, segmentId: m.segId), guardGen: gen)
         if shouldDrive { driveRelay(gen: gen, epoch: epoch, tailEnded: tailEnded) }
     }
 
@@ -325,7 +337,7 @@ public final class AppleAudioHost: @unchecked Sendable {
             return (pcm, seg, meta, hostGeneration, playbackEpoch, off, paused)
         }
         guard let (pcm, seg, m, gen, epoch, off, paused) = snap else { return }
-        emit(.position(segmentId: seg, elapsedMs: m.elapsedMs, durationMs: m.durationMs))
+        emit(.position(segmentId: seg, elapsedMs: m.elapsedMs, durationMs: m.durationMs), guardGen: gen)
         if paused {
             onOutputQueue { outputPort.stop() }
             syncNowPlaying(m, isPlaying: false)
@@ -378,7 +390,7 @@ public final class AppleAudioHost: @unchecked Sendable {
         stopPortIfCurrent(gen)
         if withLock({ hostGeneration == gen }) {
             syncNowPlaying(m, isPlaying: target == .playing)
-            emit(.stateChanged(target, segmentId: m.segId))
+            emit(.stateChanged(target, segmentId: m.segId), generation: gen)
         }
         return (gen, epoch)
     }
@@ -390,7 +402,7 @@ public final class AppleAudioHost: @unchecked Sendable {
             return
         }
         syncNowPlaying(m, isPlaying: true)
-        if emitPlaying { emit(.stateChanged(.playing, segmentId: seg)) }
+        if emitPlaying { emit(.stateChanged(.playing, segmentId: seg), guardGen: gen) }
         scheduleSplit(pcm, offset: offset, gen: gen, epoch: epoch, seg: seg)
     }
 
@@ -436,9 +448,19 @@ public final class AppleAudioHost: @unchecked Sendable {
             if token.isCancelled { resetState(to: .idle, gen: gen) }
             return nil
         }
-        let tracker = ProgressTracker(), closed = LockedFlag()
+        let tracker = ProgressTracker(), closed = LockedFlag(), alignFetched = LockedFlag()
+        let maybeFetchAlign: @Sendable (MusicProgressSnapshot) -> Void = { [weak self] prog in
+            guard let self, !alignFetched.value, prog.hasLyricAlignment,
+                  self.isStreamActive(gen: gen, token: token),
+                  alignFetched.tryClaim() else { return }
+            guard let json = try? stream.lyricAlignmentJson(),
+                  let payload = try? LyricTimingPayload.decode(from: json),
+                  self.isStreamActive(gen: gen, token: token) else { return }
+            self.emit(.lyricAlignment(segmentId: seg, payload), guardGen: gen)
+        }
         let timer = startProgressTimer(token: token, closed: closed) { [weak self] in
             guard let self, self.isStreamActive(gen: gen, token: token), let prog = try? stream.progress() else { return }
+            maybeFetchAlign(prog)
             if self.isStreamActive(gen: gen, token: token), tracker.accept(prog) {
                 self.emit(.progress(segmentId: seg, prog), guardGen: gen)
             }
@@ -452,8 +474,11 @@ public final class AppleAudioHost: @unchecked Sendable {
                 handleStreamError(error, seg: seg, gen: gen, token: token)
                 return nil
             }
-            if let prog = isStreamActive(gen: gen, token: token) ? (try? stream.progress()) : nil, tracker.accept(prog) {
-                emit(.progress(segmentId: seg, prog), guardGen: gen)
+            if let prog = isStreamActive(gen: gen, token: token) ? (try? stream.progress()) : nil {
+                maybeFetchAlign(prog)
+                if tracker.accept(prog) {
+                    emit(.progress(segmentId: seg, prog), guardGen: gen)
+                }
             }
             guard isStreamActive(gen: gen, token: token) else {
                 if token.isCancelled { resetState(to: .idle, gen: gen) }
@@ -491,7 +516,7 @@ public final class AppleAudioHost: @unchecked Sendable {
                 guard step.0 else { return nil }
                 if step.1 {
                     syncNowPlaying(step.3, isPlaying: true)
-                    emit(.stateChanged(.playing, segmentId: seg))
+                    emit(.stateChanged(.playing, segmentId: seg), generation: gen)
                 }
                 if !scheduleSlices([OutputSlice(data: play, hostGen: gen, epoch: epoch, segId: seg, isStream: true, single: true)], pauseFirst: step.2) { return nil }
                 continue
@@ -531,7 +556,7 @@ public final class AppleAudioHost: @unchecked Sendable {
                 return (emitPlay, state == .paused, false, false, eofPcm != nil && activeArchive?.hostGen == gen, nil, meta)
             }
             guard let (emitPlay, pausedNow, relayAtEof, deferRelay, archNow, eofBody, finalMeta) = fin else { return nil }
-            if emitPlay { emit(.stateChanged(.playing, segmentId: seg)) }
+            if emitPlay { emit(.stateChanged(.playing, segmentId: seg), generation: gen) }
             if let body = eofBody, !body.isEmpty,
                !scheduleSlices([OutputSlice(data: body, hostGen: gen, epoch: epoch, segId: seg, isStream: true, lastConsumed: split?.hasTail ?? false)], pauseFirst: pausedNow) { return nil }
             syncNowPlaying(finalMeta, isPlaying: !pausedNow)
@@ -583,8 +608,30 @@ public final class AppleAudioHost: @unchecked Sendable {
             }
             guard bound else { return }
             let tracker = ProgressTracker(), closed = LockedFlag()
+            let maybeFetchAlign: @Sendable (MusicProgressSnapshot) -> Void = { [weak self] prog in
+                guard let self, !pre.alignClaimed.value, prog.hasLyricAlignment,
+                      self.isPrebufferActive(pre),
+                      pre.alignClaimed.tryClaim() else { return }
+                guard let json = try? stream.lyricAlignmentJson(),
+                      let payload = try? LyricTimingPayload.decode(from: json) else { return }
+                let emitGen = self.withLock { () -> (Bool, UInt64?) in
+                    guard !pre.token.isCancelled, !pre.alignEmitted else { return (false, nil) }
+                    if let pGen = pre.promotedGen {
+                        guard self.hostGeneration == pGen else { return (false, nil) }
+                        pre.alignEmitted = true
+                        return (true, pGen)
+                    }
+                    guard self.stagedStream?.version == pre.version else { return (false, nil) }
+                    pre.alignEmitted = true
+                    return (true, nil)
+                }
+                if emitGen.0 {
+                    self.emit(.lyricAlignment(segmentId: pre.segId, payload), guardGen: emitGen.1, guardPrebuffer: pre)
+                }
+            }
             let reportProg: @Sendable (MusicProgressSnapshot) -> Void = { [weak self] prog in
                 guard let self else { return }
+                maybeFetchAlign(prog)
                 let emitGen = self.withLock { () -> UInt64? in
                     guard !pre.token.isCancelled else { return nil }
                     if let pGen = pre.promotedGen {
@@ -724,12 +771,12 @@ public final class AppleAudioHost: @unchecked Sendable {
             if fc < fade { prepareFadeIn(&play, start: fc, total: fade) }
             if emitPlay {
                 syncNowPlaying(m, isPlaying: true)
-                emit(.stateChanged(.playing, segmentId: pre.segId))
+                emit(.stateChanged(.playing, segmentId: pre.segId), generation: pGen)
             }
             _ = scheduleSlices([OutputSlice(data: play, hostGen: pGen, epoch: pEpoch, segId: pre.segId, isStream: true, single: true)], pauseFirst: pauseFirst)
             return nil
         case .eof(_, let fc, let pGen, let pEpoch, let eGen, let emitPlay, let pauseFirst, let relayAtEof, let deferRelay, let archNow, var body, let hasTail, let finalMeta):
-            if emitPlay { emit(.stateChanged(.playing, segmentId: pre.segId)) }
+            if emitPlay { emit(.stateChanged(.playing, segmentId: pre.segId), generation: pGen) }
             if var b = body, !b.isEmpty {
                 if fc < fade { prepareFadeIn(&b, start: fc, total: fade) }
                 body = b
@@ -859,7 +906,7 @@ public final class AppleAudioHost: @unchecked Sendable {
                 }
             }
         }
-        if let p = pos { emit(.position(segmentId: p.0, elapsedMs: p.1, durationMs: p.2)) }
+        if let p = pos { emit(.position(segmentId: p.0, elapsedMs: p.1, durationMs: p.2), generation: gen) }
         if let ra = retiringArch { dispatchArchive(ra.0, engGen: ra.1) }
         if let eg = archEg { evaluateArchive(gen: gen, engGen: eg) }
         if drive { driveRelay(gen: gen, epoch: epoch, tailEnded: tailEnd) } else if let s = doneSeg { finishTrack(gen: gen, epoch: epoch, seg: s) }
@@ -938,10 +985,10 @@ public final class AppleAudioHost: @unchecked Sendable {
             if res.0 == 1 { continue }
             res.1.forEach { $0.cancel() }
             if plan.leadOut.isEmpty && plan.retiringTailBytes == 0, let rg = res.4 { flushRetiringArchiveIfEligible(hostGen: rg) }
-            if !next.3.isEmpty { emit(.trackCompleted(segmentId: next.3)) }
+            if !next.3.isEmpty { emit(.trackCompleted(segmentId: next.3), generation: gen) }
             syncNowPlaying(TrackMeta(segId: cand.segId, title: cand.title, subtitle: cand.subtitle, durationMs: Self.framesToMs(cand.pcm.count / Self.frameBytes)), isPlaying: true)
-            emit(.stagedTrackActivated(segmentId: cand.segId, url: cand.url, transitionStyle: cand.style))
-            emit(.stateChanged(.playing, segmentId: cand.segId))
+            emit(.stagedTrackActivated(segmentId: cand.segId, url: cand.url, transitionStyle: cand.style), generation: res.2)
+            emit(.stateChanged(.playing, segmentId: cand.segId), generation: res.2)
             scheduleSlices(slices)
             return
         }
@@ -998,7 +1045,7 @@ public final class AppleAudioHost: @unchecked Sendable {
         case .branchA(let oldToks, let newGen, let newEpoch, let durMs, let pcm, let eofReady, let retGen):
             oldToks.forEach { $0.cancel() }
             if !naturalRelay { stopPortIfCurrent(newGen) }
-            if naturalRelay && !prevSeg.isEmpty { emit(.trackCompleted(segmentId: prevSeg)) }
+            if naturalRelay && !prevSeg.isEmpty { emit(.trackCompleted(segmentId: prevSeg), generation: expectedGen) }
             let plan = naturalRelay ? buildTransition(tailA: tailA, pcmB: pcm, style: pre.style) : headFadePlan(pcmB: pcm, style: pre.style)
             let bSplit = Self.splitTransition(plan)
             var slices: [OutputSlice] = []
@@ -1016,8 +1063,8 @@ public final class AppleAudioHost: @unchecked Sendable {
             guard valid else { return true }
             if (!eofReady || (plan.leadOut.isEmpty && plan.retiringTailBytes == 0)), let rg = retGen { flushRetiringArchiveIfEligible(hostGen: rg) }
             syncNowPlaying(TrackMeta(segId: pre.segId, title: pre.title, subtitle: pre.subtitle, durationMs: durMs), isPlaying: true)
-            emit(.stagedStreamActivated(segmentId: pre.segId, transitionStyle: pre.style))
-            emit(.stateChanged(.playing, segmentId: pre.segId))
+            emit(.stagedStreamActivated(segmentId: pre.segId, transitionStyle: pre.style), generation: newGen)
+            emit(.stateChanged(.playing, segmentId: pre.segId), generation: newGen)
             emit(.streamProducerFinished(segmentId: pre.segId), guardGen: newGen)
             if eofReady {
                 scheduleSlices(slices)
@@ -1028,7 +1075,7 @@ public final class AppleAudioHost: @unchecked Sendable {
         case .branchB(let oldToks, let newGen, let newEpoch, let ready, let retGen):
             oldToks.forEach { $0.cancel() }
             if !naturalRelay { stopPortIfCurrent(newGen) }
-            if naturalRelay && !prevSeg.isEmpty { emit(.trackCompleted(segmentId: prevSeg)) }
+            if naturalRelay && !prevSeg.isEmpty { emit(.trackCompleted(segmentId: prevSeg), generation: expectedGen) }
             let plan = naturalRelay ? buildTransition(tailA: tailA, pcmB: ready, style: pre.style) : headFadePlan(pcmB: ready, style: pre.style)
             var slices: [OutputSlice] = []
             let valid = withLock { () -> Bool in
@@ -1040,19 +1087,19 @@ public final class AppleAudioHost: @unchecked Sendable {
             guard valid else { return true }
             if plan.leadOut.isEmpty && plan.retiringTailBytes == 0, let rg = retGen { flushRetiringArchiveIfEligible(hostGen: rg) }
             syncNowPlaying(TrackMeta(segId: pre.segId, title: pre.title, subtitle: pre.subtitle, durationMs: 0), isPlaying: true)
-            emit(.stagedStreamActivated(segmentId: pre.segId, transitionStyle: pre.style))
-            emit(.stateChanged(.playing, segmentId: pre.segId))
+            emit(.stagedStreamActivated(segmentId: pre.segId, transitionStyle: pre.style), generation: newGen)
+            emit(.stateChanged(.playing, segmentId: pre.segId), generation: newGen)
             scheduleSlices(slices)
             finishPrebufferHandoff(pre, gen: newGen, epoch: newEpoch)
             return true
         case .branchC(let oldToks, let newGen, let newEpoch, let lastProg, let retGen):
             oldToks.forEach { $0.cancel() }
             if !naturalRelay { stopPortIfCurrent(newGen) }
-            if naturalRelay && !prevSeg.isEmpty { emit(.trackCompleted(segmentId: prevSeg)) }
+            if naturalRelay && !prevSeg.isEmpty { emit(.trackCompleted(segmentId: prevSeg), generation: expectedGen) }
             if let rg = retGen { flushRetiringArchiveIfEligible(hostGen: rg) }
             syncNowPlaying(TrackMeta(segId: pre.segId, title: pre.title, subtitle: pre.subtitle, durationMs: 0), isPlaying: false)
-            emit(.stagedStreamActivated(segmentId: pre.segId, transitionStyle: pre.style))
-            emit(.stateChanged(.generating, segmentId: pre.segId))
+            emit(.stagedStreamActivated(segmentId: pre.segId, transitionStyle: pre.style), generation: newGen)
+            emit(.stateChanged(.generating, segmentId: pre.segId), generation: newGen)
             if let lastProg { emit(.progress(segmentId: pre.segId, lastProg), guardGen: newGen) }
             finishPrebufferHandoff(pre, gen: newGen, epoch: newEpoch)
             return true
@@ -1183,7 +1230,7 @@ public final class AppleAudioHost: @unchecked Sendable {
             }
             do { try eng.writeWavAtomic(path: tmpUrl.path, pcm: a.pcm, sampleRate: Self.sampleRate) }
             catch {
-                self.emit(.failed(segmentId: a.segId, message: String(describing: error)))
+                if valid() { self.emit(.failed(segmentId: a.segId, message: String(describing: error)), guardGen: a.hostGen) }
                 return
             }
             guard valid(), !isLink() else { return }
@@ -1191,24 +1238,24 @@ public final class AppleAudioHost: @unchecked Sendable {
                 if FileManager.default.fileExists(atPath: dstUrl.path) { _ = try FileManager.default.replaceItemAt(dstUrl, withItemAt: tmpUrl) }
                 else { try FileManager.default.moveItem(at: tmpUrl, to: dstUrl) }
                 published = true
-                if valid() { self.emit(.streamArchived(segmentId: a.segId, path: a.path, durationMs: Self.framesToMs(a.totalFrames))) }
+                if valid() { self.emit(.streamArchived(segmentId: a.segId, path: a.path, durationMs: Self.framesToMs(a.totalFrames)), generation: a.hostGen) }
             } catch {
-                self.emit(.failed(segmentId: a.segId, message: String(describing: error)))
+                if valid() { self.emit(.failed(segmentId: a.segId, message: String(describing: error)), guardGen: a.hostGen) }
             }
         }
     }
 
     private func applyPause(byInterruption: Bool) {
-        let m = withLock { () -> TrackMeta? in
+        let snap = withLock { () -> (TrackMeta, UInt64)? in
             guard state == .playing || state == .generating else { return nil }
             state = .paused
             pausedByInterruption = byInterruption
-            return meta
+            return (meta, hostGeneration)
         }
-        guard let m else { return }
+        guard let (m, gen) = snap else { return }
         onOutputQueue { outputPort.pause() }
         syncNowPlaying(m, isPlaying: false)
-        emit(.stateChanged(.paused, segmentId: m.segId))
+        emit(.stateChanged(.paused, segmentId: m.segId), guardGen: gen)
     }
 
     private func resetState(to target: MusicPlaybackState, seg: String? = nil, error: String? = nil, gen expectedGen: UInt64? = nil, epoch expectedEp: UInt64? = nil) {
@@ -1229,8 +1276,8 @@ public final class AppleAudioHost: @unchecked Sendable {
         stopPortIfCurrent(g)
         if withLock({ hostGeneration == g }) {
             nowPlayingPort.clearNowPlaying()
-            emit(.stateChanged(target, segmentId: target == .idle ? nil : seg))
-            if let error { emit(.failed(segmentId: seg, message: error)) }
+            emit(.stateChanged(target, segmentId: target == .idle ? nil : seg), generation: g)
+            if let error { emit(.failed(segmentId: seg, message: error), generation: g) }
         }
     }
 
@@ -1271,8 +1318,8 @@ public final class AppleAudioHost: @unchecked Sendable {
         }
         if done {
             nowPlayingPort.clearNowPlaying()
-            emit(.trackCompleted(segmentId: seg))
-            emit(.stateChanged(.idle, segmentId: nil))
+            emit(.trackCompleted(segmentId: seg), generation: gen)
+            emit(.stateChanged(.idle, segmentId: nil), generation: gen)
         }
     }
 
@@ -1426,16 +1473,26 @@ public final class AppleAudioHost: @unchecked Sendable {
         return (Data(plan.trackB.prefix(cut)), tail.isEmpty ? nil : tail, !tail.isEmpty)
     }
 
-    private func emit(_ event: AudioHostEvent, guardGen: UInt64? = nil) {
-        guard let handler = withLock({ onEvent }) else { return }
+    private func emit(_ event: AudioHostEvent, guardGen: UInt64? = nil, generation: UInt64? = nil, guardPrebuffer pre: PrebufferStream? = nil) {
+        let (handler, capturedGen) = withLock { (onEvent, hostGeneration) }
+        guard let handler else { return }
+        let envGen = generation ?? guardGen ?? capturedGen
         eventQueue.async { [weak self] in
             guard let self else { return }
             let seq = self.withLock { () -> UInt64? in
                 if let g = guardGen, self.hostGeneration != g { return nil }
+                if let pre {
+                    guard !pre.token.isCancelled else { return nil }
+                    if let pGen = pre.promotedGen {
+                        guard self.hostGeneration == pGen else { return nil }
+                    } else {
+                        guard self.stagedStream?.version == pre.version else { return nil }
+                    }
+                }
                 self.eventSeq &+= 1
                 return self.eventSeq
             }
-            if let seq { handler(AudioHostEventEnvelope(seq: seq, event: event)) }
+            if let seq { handler(AudioHostEventEnvelope(seq: seq, event: event, generation: envGen)) }
         }
     }
 

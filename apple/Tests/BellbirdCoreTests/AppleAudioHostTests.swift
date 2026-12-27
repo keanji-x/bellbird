@@ -123,11 +123,13 @@ private final class FakeStream: BellbirdMusicStreamProtocol, @unchecked Sendable
     private var chunks: [MusicPcmChunk], idx = 0
     private let onIdx: (@Sendable (Int) -> Void)?
     private let progProvider: (@Sendable () -> MusicProgressSnapshot)?
+    private let alignJson: String?
     private let onClose: (@Sendable () -> Void)?
-    init(_ chunks: [MusicPcmChunk], onIdx: (@Sendable (Int) -> Void)? = nil, progProvider: (@Sendable () -> MusicProgressSnapshot)? = nil, onClose: (@Sendable () -> Void)? = nil) {
+    init(_ chunks: [MusicPcmChunk], onIdx: (@Sendable (Int) -> Void)? = nil, progProvider: (@Sendable () -> MusicProgressSnapshot)? = nil, alignJson: String? = nil, onClose: (@Sendable () -> Void)? = nil) {
         self.chunks = chunks
         self.onIdx = onIdx
         self.progProvider = progProvider
+        self.alignJson = alignJson
         self.onClose = onClose
     }
     func readPcm(maxBytes: Int) throws -> MusicPcmChunk {
@@ -140,6 +142,7 @@ private final class FakeStream: BellbirdMusicStreamProtocol, @unchecked Sendable
         return c
     }
     func progress() throws -> MusicProgressSnapshot { progProvider?() ?? MusicProgressSnapshot(stage: .decodingAudio, current: 1, total: 1, emittedSamples: 48_000) }
+    func lyricAlignmentJson() throws -> String? { alignJson }
     func close() { onClose?() }
 }
 
@@ -149,6 +152,7 @@ private final class FakeEngine: BellbirdEngineProtocol, @unchecked Sendable {
     var health = PcmHealthSnapshot(frameCount: 48_000, clipCount: 0, hardJumpCount: 0, rmsDb: -12, peakAbs: 12_000, isSilent: false, isClipped: false, isHealthy: true)
     var chunks: [MusicPcmChunk] = [], openErr: Error?, onIdx: (@Sendable (Int) -> Void)?
     var streamFactory: (@Sendable (String, BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol)?
+    var onWriteWavAtomic: (@Sendable (String, Data) throws -> Void)?
     func currentGeneration() -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
@@ -195,7 +199,12 @@ private final class FakeEngine: BellbirdEngineProtocol, @unchecked Sendable {
     func writeWavAtomic(path: String, pcm: Data, sampleRate: UInt32) throws {
         lock.lock()
         wavWrites.append(path)
+        let hook = onWriteWavAtomic
         lock.unlock()
+        if let hook {
+            try hook(path, pcm)
+            return
+        }
         try makeWav(pcm).write(to: URL(fileURLWithPath: path))
     }
     func notifyThermalStatus(_ level: AppleThermalLevel) {}
@@ -221,6 +230,7 @@ private final class Recorder: @unchecked Sendable {
     func hasProducerFinished(_ seg: String) -> Bool { all().contains { if case .streamProducerFinished(seg) = $0.event { return true } else { return false } } }
     func hasCompleted(_ seg: String) -> Bool { all().contains { if case .trackCompleted(seg) = $0.event { return true } else { return false } } }
     func progresses(_ seg: String) -> [MusicProgressSnapshot] { all().compactMap { if case .progress(seg, let p) = $0.event { return p } else { return nil } } }
+    func alignments(_ seg: String) -> [LyricTimingPayload] { all().compactMap { if case .lyricAlignment(seg, let a) = $0.event { return a } else { return nil } } }
 }
 
 final class AppleAudioHostTests: XCTestCase {
@@ -618,6 +628,113 @@ final class AppleAudioHostTests: XCTestCase {
         XCTAssertTrue(r.hasArchived("t2"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: out1))
         XCTAssertTrue(FileManager.default.fileExists(atPath: out2))
+    }
+
+    func testLiveLyricAlignmentForegroundAndPrebufferAndGenerationEnvelope() throws {
+        let alignJson = #"{"version":1,"source":"ace_lm","durationMs":4000,"confidence":0.95,"lines":[{"lineIndex":0,"sung":true,"startMs":500,"endMs":2000}]}"#
+        let readyProg = MusicProgressSnapshot(stage: .composingLm, flags: 4, current: 4, total: 4, emittedSamples: 0)
+        let notReadyProg = MusicProgressSnapshot(stage: .composingLm, flags: 0, current: 1, total: 4, emittedSamples: 0)
+
+        // 1. Pre-promotion readiness: emitted ONCE across prebuffer -> promotion -> drain.
+        let (e, p, r, h) = makeHost()
+        let fgDone = DispatchSemaphore(value: 0), preDone = DispatchSemaphore(value: 0)
+        e.streamFactory = { req, _ in
+            if req.contains("fg") {
+                return FakeStream([MusicPcmChunk(data: makeSine(48_000), isFinal: true)], progProvider: { readyProg }, alignJson: alignJson, onClose: { fgDone.signal() })
+            }
+            return FakeStream([MusicPcmChunk(data: makeSine(48_000), isFinal: true)], progProvider: { readyProg }, alignJson: alignJson, onClose: { preDone.signal() })
+        }
+        let gen1 = h.playStream(requestJson: "fg", segmentId: "fg1")
+        XCTAssertEqual(fgDone.wait(timeout: .now() + 2.0), .success)
+        h.flushQueuesForTesting()
+        XCTAssertEqual(r.alignments("fg1").count, 1)
+        XCTAssertEqual(r.alignments("fg1").first?.lines.first?.startMs, 500)
+        XCTAssertTrue(r.all().filter { $0.generation == gen1 }.contains { if case .lyricAlignment("fg1", _) = $0.event { return true } else { return false } })
+
+        h.stageNextStream(requestJson: "pre", segmentId: "pre2")
+        XCTAssertEqual(preDone.wait(timeout: .now() + 2.0), .success)
+        h.flushQueuesForTesting()
+        XCTAssertEqual(r.alignments("pre2").count, 1)
+        drain(h, p)
+        XCTAssertTrue(r.hasStreamActivated("pre2"))
+        XCTAssertEqual(r.alignments("pre2").count, 1)
+        let promotedGen = r.all().compactMap { if case .stagedStreamActivated("pre2", _) = $0.event { return $0.generation } else { return nil } }.first
+        XCTAssertEqual(promotedGen, gen1 + 1)
+
+        // 2. Post-promotion readiness: emitted ONCE after promotion with promoted generation.
+        final class AtomicBoolBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag = false
+            func get() -> Bool { lock.withLock { flag } }
+            func set() { lock.withLock { flag = true } }
+        }
+        let (e2, p2, r2, h2) = makeHost()
+        let postReady = AtomicBoolBox(), enteredChunk1 = DispatchSemaphore(value: 0), postGate = DispatchSemaphore(value: 0)
+        let pre2Done = DispatchSemaphore(value: 0)
+        e2.streamFactory = { req, _ in
+            if req.contains("fg") {
+                return FakeStream([MusicPcmChunk(data: makeSine(48_000), isFinal: true)])
+            }
+            return FakeStream(
+                [MusicPcmChunk(data: makeSine(48_000), isFinal: false), MusicPcmChunk(data: makeSine(48_000), isFinal: true)],
+                onIdx: { if $0 == 1 { enteredChunk1.signal(); _ = postGate.wait(timeout: .now() + 2.0) } },
+                progProvider: { postReady.get() ? readyProg : notReadyProg },
+                alignJson: alignJson,
+                onClose: { pre2Done.signal() }
+            )
+        }
+        let gA = h2.playStream(requestJson: "fg", segmentId: "fgA")
+        h2.stageNextStream(requestJson: "pre", segmentId: "prePost")
+        // Wait until prebuffer stream is blocked inside onIdx(1) before promoting (never flush a blocked streamQueue!).
+        XCTAssertEqual(enteredChunk1.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(r2.alignments("prePost").count, 0)
+        XCTAssertTrue(h2.skipToStagedNext())
+        postReady.set()
+        postGate.signal()
+        XCTAssertEqual(pre2Done.wait(timeout: .now() + 2.0), .success)
+        h2.flushQueuesForTesting()
+        drain(h2, p2)
+        XCTAssertEqual(r2.alignments("prePost").count, 1)
+        let postEnvGen = r2.all().compactMap { if case .lyricAlignment("prePost", _) = $0.event { return $0.generation } else { return nil } }.first
+        XCTAssertEqual(postEnvGen, gA + 1)
+    }
+
+    func testDelayedArchiveFailureAfterStopOrPromotionDoesNotEmitStaleFailed() throws {
+        let dir = try makeDir(), c5s = makeSine(48_000 * 5)
+        // 1. After stop()
+        let (e1, p1, r1, h1) = makeHost(), writeEntered1 = DispatchSemaphore(value: 0), release1 = DispatchSemaphore(value: 0)
+        e1.chunks = [MusicPcmChunk(data: c5s, isFinal: false), MusicPcmChunk(data: c5s, isFinal: false), MusicPcmChunk(data: makeSine(48_000 * 2), isFinal: true)]
+        e1.onWriteWavAtomic = { _, _ in
+            writeEntered1.signal()
+            _ = release1.wait(timeout: .now() + 2.0)
+            throw BellbirdEngineError.internalError(-1, "disk full")
+        }
+        p1.autoComplete = true
+        h1.playStream(requestJson: "a", segmentId: "archStop", saveWavPath: dir.appendingPathComponent("stop.wav").path)
+        XCTAssertEqual(writeEntered1.wait(timeout: .now() + 2.0), .success)
+        h1.stop()
+        release1.signal()
+        h1.flushQueuesForTesting()
+        XCTAssertFalse(r1.all().contains { if case .failed = $0.event { return true } else { return false } })
+
+        // 2. After promotion to staged WAV
+        let wavB = dir.appendingPathComponent("nextB.wav")
+        try makeWav(makeSine(48_000)).write(to: wavB)
+        let (e2, p2, r2, h2) = makeHost(), writeEntered2 = DispatchSemaphore(value: 0), release2 = DispatchSemaphore(value: 0)
+        e2.chunks = [MusicPcmChunk(data: c5s, isFinal: false), MusicPcmChunk(data: c5s, isFinal: false), MusicPcmChunk(data: makeSine(48_000 * 2), isFinal: true)]
+        e2.onWriteWavAtomic = { _, _ in
+            writeEntered2.signal()
+            _ = release2.wait(timeout: .now() + 2.0)
+            throw BellbirdEngineError.internalError(-2, "io err")
+        }
+        p2.autoComplete = true
+        h2.playStream(requestJson: "a", segmentId: "archPromo", saveWavPath: dir.appendingPathComponent("promo.wav").path)
+        XCTAssertEqual(writeEntered2.wait(timeout: .now() + 2.0), .success)
+        try h2.stageNextWav(url: wavB, segmentId: "segB")
+        XCTAssertTrue(h2.skipToStagedNext())
+        release2.signal()
+        h2.flushQueuesForTesting()
+        XCTAssertFalse(r2.all().contains { if case .failed = $0.event { return true } else { return false } })
     }
 
     #if canImport(BellbirdEngine)

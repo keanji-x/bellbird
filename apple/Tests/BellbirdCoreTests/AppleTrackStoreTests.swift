@@ -220,4 +220,71 @@ final class AppleTrackStoreTests: XCTestCase {
         XCTAssertEqual(store.listCachedTracks().count, 12)
         XCTAssertTrue(store.listCachedTracks().allSatisfy { $0.stats.completeCount == 1 })
     }
+
+    func testLyricTimingPayloadValidationLegacyDecodeAndPersistence() throws {
+        // Matches Rust sha256_hex(normalize_lyrics_for_hash("  Line 1\r\nLine 2  "))
+        XCTAssertEqual(
+            LyricTimingPayload.lyricsSha256Hex(for: "  Line 1\r\nLine 2  "),
+            LyricTimingPayload.lyricsSha256Hex(for: "Line 1\nLine 2")
+        )
+        XCTAssertEqual(
+            LyricTimingPayload.lyricsSha256Hex(for: "abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+
+        // Legacy JSON omitting `sung` and `lyricsSha256` decodes cleanly with `sung == true`.
+        let legacyJson = #"{"version":1,"source":"ace_lm","durationMs":9000,"confidence":0.8,"lines":[{"lineIndex":0,"startMs":1000,"endMs":3000}]}"#
+        let legacy = try LyricTimingPayload.decode(from: legacyJson)
+        XCTAssertNil(legacy.lyricsSha256)
+        XCTAssertEqual(legacy.lines, [LyricLineTiming(lineIndex: 0, startMs: 1000, endMs: 3000, sung: true)])
+
+        let lyrics = "[verse]\nHello world\r\nUnsung line"
+        let hash = LyricTimingPayload.lyricsSha256Hex(for: lyrics)
+        let richJson = """
+        {"version":1,"source":"ace_lm","lyricsSha256":"\(hash)","durationMs":10000,"confidence":0.9,"lines":[
+          {"lineIndex":0,"text":"Hello world","sung":true,"startMs":1200,"endMs":3200,"words":[{"text":"Hello","startMs":1200,"endMs":2000}]},
+          {"lineIndex":1,"text":"Unsung line","sung":false,"startMs":0,"endMs":0,"words":[]}
+        ]}
+        """
+        let payload = try LyricTimingPayload.decode(from: richJson)
+        XCTAssertEqual(payload.validatedSungLines(for: lyrics, lineCount: 2)?.count, 1)
+        XCTAssertEqual(payload.validatedSungLines(for: lyrics, lineCount: 2)?.first?.lineIndex, 0)
+        // Hash mismatch rejected
+        XCTAssertNil(payload.validatedSungLines(for: "Different lyrics", lineCount: 2))
+        // Wrong version rejected
+        let badVer = LyricTimingPayload(version: 2, source: "ace_lm", lyricsSha256: hash, durationMs: 10000, confidence: 0.9, lines: payload.lines)
+        XCTAssertNil(badVer.validatedSungLines(for: lyrics, lineCount: 2))
+        // Degenerate sung bounds return nil, whereas explicitly all-unsung returns Some([]).
+        let badBounds = LyricTimingPayload(version: 1, source: "ace_lm", lyricsSha256: hash, durationMs: 10000, confidence: 0.9, lines: [LyricLineTiming(lineIndex: 0, startMs: 2000, endMs: 2000, sung: true)])
+        XCTAssertNil(badBounds.validatedSungLines(for: lyrics, lineCount: 2))
+        let outOfRange = LyricTimingPayload(version: 1, source: "ace_lm", lyricsSha256: hash, durationMs: 10000, confidence: 0.9, lines: [LyricLineTiming(lineIndex: 5, startMs: 0, endMs: 0, sung: false)])
+        XCTAssertNil(outOfRange.validatedSungLines(for: lyrics, lineCount: 2))
+        let allUnsung = LyricTimingPayload(version: 1, source: "ace_lm", lyricsSha256: hash, durationMs: 10000, confidence: 0.9, lines: [
+            LyricLineTiming(lineIndex: 0, startMs: 0, endMs: 0, sung: false),
+            LyricLineTiming(lineIndex: 1, startMs: 0, endMs: 0, sung: false),
+        ])
+        XCTAssertEqual(allUnsung.validatedSungLines(for: lyrics, lineCount: 2), [])
+
+        // Persist in AppleTrackStore, verify Hashable conformance, and confirm favorite promotion preserves lyricAlignment.
+        let root = tempRoot.appendingPathComponent("align_persist", isDirectory: true)
+        let store = try AppleTrackStore(rootDirectory: root)
+        let cached = CachedTrack(id: "al_1", title: "Aligned", prompt: "pop", lyrics: lyrics, bpm: 100, durationMs: 10_000, seed: 7, stationId: "lofi_piano", createdAtMs: 100, lyricAlignment: payload)
+        let cachedSet: Set<CachedTrack> = [cached]
+        XCTAssertEqual(cachedSet.count, 1)
+        try store.registerCachedTrack(cached, wavSourceUrl: try writeWav("al.wav", bytes: 256))
+        let fav = try store.saveFavorite(fromCachedId: "al_1", nowMs: 200)
+        let favSet: Set<FavoriteTrack> = [fav]
+        XCTAssertEqual(favSet.count, 1)
+        let reopened = try AppleTrackStore(rootDirectory: root)
+        XCTAssertEqual(reopened.listCachedTracks().first?.lyricAlignment, payload)
+        XCTAssertEqual(reopened.listFavorites().first?.lyricAlignment, payload)
+
+        // Legacy CachedTrack & FavoriteTrack sidecars omitting lyricAlignment still decode cleanly.
+        let legacyCachedJson = #"{"id":"leg_c","title":"Legacy C","prompt":"piano","lyrics":"","bpm":80,"keyscale":"C","durationMs":5000,"seed":1,"renderMode":"fast","stationId":"lofi_piano","createdAtMs":10,"lastAccessedAtMs":10,"sizeBytes":256,"stats":{"completeCount":0,"replayCount":0,"earlySkipCount":0,"lastPlayedAtMs":0}}"#
+        let decodedCached = try JSONDecoder().decode(CachedTrack.self, from: Data(legacyCachedJson.utf8))
+        XCTAssertNil(decodedCached.lyricAlignment)
+        let legacyFavJson = #"{"id":"leg_f","title":"Legacy F","prompt":"piano","lyrics":"","bpm":80,"keyscale":"C","durationMs":5000,"seed":2,"renderMode":"fast","stationId":"lofi_piano","createdAtMs":10,"sizeBytes":256,"stats":{"completeCount":0,"replayCount":0,"earlySkipCount":0,"lastPlayedAtMs":0}}"#
+        let decodedFav = try JSONDecoder().decode(FavoriteTrack.self, from: Data(legacyFavJson.utf8))
+        XCTAssertNil(decodedFav.lyricAlignment)
+    }
 }

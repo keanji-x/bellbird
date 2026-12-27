@@ -40,6 +40,7 @@ public struct CachedTrack: Codable, Equatable, Hashable, Identifiable, Sendable 
     public let createdAtMs, sizeBytes: Int64
     public var lastAccessedAtMs: Int64
     public var stats: RadioTrackStats
+    public var lyricAlignment: LyricTimingPayload?
 
     public var isVocal: Bool { !lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     public var canonicalId: String { computeCanonicalTrackId(presetId: stationId, seed: seed, lyricId: lyricId) }
@@ -47,7 +48,8 @@ public struct CachedTrack: Codable, Equatable, Hashable, Identifiable, Sendable 
     public init(
         id: String, title: String, prompt: String, lyrics: String = "", bpm: Int, keyscale: String = "",
         durationMs: Int, seed: UInt64, renderMode: MusicRenderMode = .fast, stationId: String,
-        lyricId: String? = nil, createdAtMs: Int64, lastAccessedAtMs: Int64? = nil, sizeBytes: Int64 = 0, stats: RadioTrackStats = .empty
+        lyricId: String? = nil, createdAtMs: Int64, lastAccessedAtMs: Int64? = nil, sizeBytes: Int64 = 0, stats: RadioTrackStats = .empty,
+        lyricAlignment: LyricTimingPayload? = nil
     ) {
         self.id = id; self.title = title; self.prompt = prompt; self.lyrics = lyrics
         self.bpm = bpm; self.keyscale = keyscale; self.durationMs = max(0, durationMs)
@@ -55,6 +57,7 @@ public struct CachedTrack: Codable, Equatable, Hashable, Identifiable, Sendable 
         self.lyricId = lyricId; self.createdAtMs = createdAtMs
         self.lastAccessedAtMs = lastAccessedAtMs ?? createdAtMs
         self.sizeBytes = max(0, sizeBytes); self.stats = stats
+        self.lyricAlignment = lyricAlignment
     }
 
     public func toCatalogTrack() -> RadioCatalogTrack {
@@ -73,6 +76,7 @@ public struct FavoriteTrack: Codable, Equatable, Hashable, Identifiable, Sendabl
     public let lyricId: String?
     public let createdAtMs, sizeBytes: Int64
     public var stats: RadioTrackStats
+    public var lyricAlignment: LyricTimingPayload?
 
     public var isVocal: Bool { !lyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     public var canonicalId: String { computeCanonicalTrackId(presetId: stationId, seed: seed, lyricId: lyricId) }
@@ -80,13 +84,15 @@ public struct FavoriteTrack: Codable, Equatable, Hashable, Identifiable, Sendabl
     public init(
         id: String, title: String, prompt: String, lyrics: String = "", bpm: Int, keyscale: String = "",
         durationMs: Int, seed: UInt64, renderMode: MusicRenderMode = .fast, stationId: String,
-        lyricId: String? = nil, createdAtMs: Int64, sizeBytes: Int64 = 0, stats: RadioTrackStats = .empty
+        lyricId: String? = nil, createdAtMs: Int64, sizeBytes: Int64 = 0, stats: RadioTrackStats = .empty,
+        lyricAlignment: LyricTimingPayload? = nil
     ) {
         self.id = id; self.title = title; self.prompt = prompt; self.lyrics = lyrics
         self.bpm = bpm; self.keyscale = keyscale; self.durationMs = max(0, durationMs)
         self.seed = seed; self.renderMode = renderMode; self.stationId = stationId
         self.lyricId = lyricId; self.createdAtMs = createdAtMs
         self.sizeBytes = max(0, sizeBytes); self.stats = stats
+        self.lyricAlignment = lyricAlignment
     }
 
     public func toCatalogTrack() -> RadioCatalogTrack {

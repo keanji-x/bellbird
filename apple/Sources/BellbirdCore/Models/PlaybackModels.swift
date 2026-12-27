@@ -1,4 +1,80 @@
+import CryptoKit
 import Foundation
+
+/// Single lyric line timing decoded from engine alignment JSON or legacy sidecars.
+public struct LyricLineTiming: Codable, Equatable, Hashable, Sendable {
+    public let lineIndex, startMs, endMs: Int
+    public let sung: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case lineIndex, startMs, endMs, sung
+    }
+
+    public init(lineIndex: Int, startMs: Int, endMs: Int, sung: Bool = true) {
+        (self.lineIndex, self.startMs, self.endMs, self.sung) = (lineIndex, startMs, endMs, sung)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lineIndex = try c.decode(Int.self, forKey: .lineIndex)
+        startMs = try c.decode(Int.self, forKey: .startMs)
+        endMs = try c.decode(Int.self, forKey: .endMs)
+        sung = try c.decodeIfPresent(Bool.self, forKey: .sung) ?? true
+    }
+}
+
+/// Anti-poisoning lyric alignment payload bound to normalized lyrics SHA-256.
+public struct LyricTimingPayload: Codable, Equatable, Hashable, Sendable {
+    public let version, durationMs: Int
+    public let source: String
+    public let lyricsSha256: String?
+    public let confidence: Double
+    public let lines: [LyricLineTiming]
+
+    public init(
+        version: Int = 1,
+        source: String,
+        lyricsSha256: String? = nil,
+        durationMs: Int,
+        confidence: Double,
+        lines: [LyricLineTiming]
+    ) {
+        (self.version, self.source, self.lyricsSha256, self.durationMs, self.confidence, self.lines) = (
+            version, source, lyricsSha256, durationMs, confidence, lines
+        )
+    }
+
+    public static func lyricsSha256Hex(for lyrics: String) -> String {
+        let normalized = lyrics
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return SHA256.hash(data: Data(normalized.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    public static func decode(from json: String) throws -> LyricTimingPayload {
+        try JSONDecoder().decode(LyricTimingPayload.self, from: Data(json.utf8))
+    }
+
+    public func validatedSungLines(for lyrics: String, lineCount: Int) -> [LyricLineTiming]? {
+        guard version == 1, lineCount > 0, !lines.isEmpty else { return nil }
+        if let expectedHash = lyricsSha256 {
+            guard expectedHash.lowercased() == Self.lyricsSha256Hex(for: lyrics) else {
+                return nil
+            }
+        }
+        guard lines.allSatisfy({ $0.lineIndex >= 0 && $0.lineIndex < lineCount }) else {
+            return nil
+        }
+        let sungLines = lines.filter { $0.sung && $0.startMs < $0.endMs }
+        if !sungLines.isEmpty {
+            return sungLines
+        }
+        return lines.allSatisfy({ !$0.sung }) ? [] : nil
+    }
+}
 
 /// Pipeline stages matching `BELLBIRD_MUSIC_STAGE_*` (0..4).
 public enum MusicPlaybackStage: UInt8, Codable, Equatable, Sendable {
@@ -28,6 +104,7 @@ public struct MusicProgressSnapshot: Equatable, Sendable {
 
     public var isNpuReleased: Bool { (flags & 1) != 0 }
     public var usesDecoder256: Bool { (flags & 2) != 0 }
+    public var hasLyricAlignment: Bool { (flags & 4) != 0 }
 }
 
 /// Model capabilities decoded from `bellbird_music_capabilities_json` (snake_case).

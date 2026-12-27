@@ -11,10 +11,12 @@ use voice_runtime::NpuLeaseGuard;
 use crate::ActiveStreamGuard;
 
 use super::{
-    f32_stereo_to_pcm16_le, normalized_rolling_session_id, AnchorNodeKind, BellbirdMusicProgress,
+    f32_stereo_to_pcm16_le, normalize_lyrics_for_hash, normalized_rolling_session_id,
+    serialize_lyric_alignment_json, sha256_hex, AnchorNodeKind, BellbirdMusicProgress,
     MusicRequestParams, MusicRunner, MusicStreamHooks, RollingAnchorStore, RollingLatentAnchor,
-    RollingLatentTail, MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256, MUSIC_FLAG_NPU_RELEASED,
-    MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE, ROLLING_LATENT_DIM,
+    RollingLatentTail, MUSIC_CHANNEL_DEPTH, MUSIC_FLAG_DECODER_256,
+    MUSIC_FLAG_LYRIC_ALIGNMENT_READY, MUSIC_FLAG_NPU_RELEASED, MUSIC_FRAME_BYTES, MUSIC_STAGE_DONE,
+    ROLLING_LATENT_DIM,
 };
 
 enum MusicStreamMsg {
@@ -150,6 +152,26 @@ struct MusicReaderState {
     eof_committed: bool,
 }
 
+#[derive(Default)]
+pub(super) struct StreamProgressState {
+    pub(super) progress: BellbirdMusicProgress,
+    pub(super) lyric_alignment_json: Option<String>,
+}
+
+#[cfg(test)]
+type BeforeAlignCommitHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static BEFORE_ALIGN_COMMIT_HOOK: std::cell::RefCell<Option<BeforeAlignCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_before_align_commit_hook(hook: Option<BeforeAlignCommitHook>) {
+    BEFORE_ALIGN_COMMIT_HOOK.with(|slot| *slot.borrow_mut() = hook);
+}
+
 /// Opaque Pull-mode 48 kHz stereo music generation stream.
 ///
 /// Field declaration order guarantees `reader` and `worker` drop BEFORE `_npu_lease`, and
@@ -159,7 +181,7 @@ pub struct MusicStreamHandle {
     queue: Arc<MusicStreamQueue>,
     reader: Mutex<MusicReaderState>,
     cancel: CancelToken,
-    progress: Arc<Mutex<BellbirdMusicProgress>>,
+    pub(super) progress_state: Arc<Mutex<StreamProgressState>>,
     worker: Option<JoinHandle<()>>,
     _npu_lease: Option<NpuLeaseGuard>,
     _active_guard: Option<ActiveStreamGuard>,
@@ -175,8 +197,9 @@ impl MusicStreamHandle {
     ) -> Result<Self, TtsError> {
         let queue = Arc::new(MusicStreamQueue::new(MUSIC_CHANNEL_DEPTH));
         let worker_queue = Arc::clone(&queue);
-        let progress = Arc::new(Mutex::new(BellbirdMusicProgress::default()));
-        let worker_progress = Arc::clone(&progress);
+        let progress_state = Arc::new(Mutex::new(StreamProgressState::default()));
+        let worker_progress_state = Arc::clone(&progress_state);
+        let lyrics_sha256 = sha256_hex(normalize_lyrics_for_hash(&params.lyrics).as_bytes());
         let is_warmup = params.warmup_only;
         let worker_anchor_arc = if is_warmup {
             None
@@ -220,11 +243,11 @@ impl MusicStreamHandle {
                 if is_warmup {
                     match runner.warmup(&params, &worker_cancel) {
                         Ok(()) if !worker_cancel.is_cancelled() => {
-                            if let Ok(mut guard) = worker_progress.lock() {
-                                guard.stage = MUSIC_STAGE_DONE;
-                                guard.flags |= MUSIC_FLAG_NPU_RELEASED;
-                                if guard.total > 0 {
-                                    guard.current = guard.total;
+                            if let Ok(mut guard) = worker_progress_state.lock() {
+                                guard.progress.stage = MUSIC_STAGE_DONE;
+                                guard.progress.flags |= MUSIC_FLAG_NPU_RELEASED;
+                                if guard.progress.total > 0 {
+                                    guard.progress.current = guard.progress.total;
                                 }
                             }
                             worker_queue.mark_npu_released();
@@ -252,12 +275,12 @@ impl MusicStreamHandle {
                     store.lock().ok()?.resolve_reference(seq)
                 };
                 let mut on_progress = |stage: u8, current: u32, total: u32| {
-                    if let Ok(mut guard) = worker_progress.lock() {
-                        guard.stage = stage;
-                        guard.current = current;
-                        guard.total = total;
+                    if let Ok(mut guard) = worker_progress_state.lock() {
+                        guard.progress.stage = stage;
+                        guard.progress.current = current;
+                        guard.progress.total = total;
                         if !runner.decoder_supports_256() {
-                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                            guard.progress.flags &= !MUSIC_FLAG_DECODER_256;
                         }
                     }
                 };
@@ -277,11 +300,11 @@ impl MusicStreamHandle {
                         worker_cancel.cancel();
                         return;
                     }
-                    if let Ok(mut guard) = worker_progress.lock() {
-                        guard.emitted_samples =
-                            guard.emitted_samples.saturating_add(added_samples);
+                    if let Ok(mut guard) = worker_progress_state.lock() {
+                        guard.progress.emitted_samples =
+                            guard.progress.emitted_samples.saturating_add(added_samples);
                         if !runner.decoder_supports_256() {
-                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                            guard.progress.flags &= !MUSIC_FLAG_DECODER_256;
                         }
                     }
                 };
@@ -314,25 +337,46 @@ impl MusicStreamHandle {
                         }
                     }
                     if !worker_cancel.is_cancelled() {
-                        if let Ok(mut guard) = worker_progress.lock() {
-                            guard.flags |= MUSIC_FLAG_NPU_RELEASED;
+                        if let Ok(mut guard) = worker_progress_state.lock() {
+                            guard.progress.flags |= MUSIC_FLAG_NPU_RELEASED;
                         }
                         worker_queue.mark_npu_released();
                     }
                 };
                 let mut on_decoder_mode_256 = |is_256: bool| {
-                    if let Ok(mut guard) = worker_progress.lock() {
+                    if let Ok(mut guard) = worker_progress_state.lock() {
                         if is_256 {
-                            guard.flags |= MUSIC_FLAG_DECODER_256;
+                            guard.progress.flags |= MUSIC_FLAG_DECODER_256;
                         } else {
-                            guard.flags &= !MUSIC_FLAG_DECODER_256;
+                            guard.progress.flags &= !MUSIC_FLAG_DECODER_256;
                         }
                     }
                 };
+                let mut on_lyric_alignment =
+                    |timeline: &voice_align::lyric_align::LyricAlignmentTimeline| {
+                        if worker_cancel.is_cancelled() || timeline.lines.is_empty() {
+                            return;
+                        }
+                        let Some(json) = serialize_lyric_alignment_json(timeline, &lyrics_sha256)
+                        else {
+                            return;
+                        };
+                        #[cfg(test)]
+                        if let Some(hook) = BEFORE_ALIGN_COMMIT_HOOK.with(|s| s.borrow_mut().take()) {
+                            hook();
+                        }
+                        if let Ok(mut guard) = worker_progress_state.lock() {
+                            if !worker_cancel.is_cancelled() {
+                                guard.lyric_alignment_json = Some(json);
+                                guard.progress.flags |= MUSIC_FLAG_LYRIC_ALIGNMENT_READY;
+                            }
+                        }
+                    };
                 let mut hooks = MusicStreamHooks::new(&mut on_progress, &mut on_pcm_f32)
                     .with_deferred_ref(&mut resolve_reference)
                     .with_npu_released(&mut on_npu_released)
-                    .with_decoder_mode_256(&mut on_decoder_mode_256);
+                    .with_decoder_mode_256(&mut on_decoder_mode_256)
+                    .with_lyric_alignment(&mut on_lyric_alignment);
                 let res = runner.run_streaming(&params, &worker_cancel, &mut hooks);
                 match res {
                     Ok(tail_opt) if !worker_cancel.is_cancelled() => {
@@ -345,10 +389,10 @@ impl MusicStreamHandle {
                             .filter(RollingLatentAnchor::is_valid),
                             _ => None,
                         };
-                        if let Ok(mut guard) = worker_progress.lock() {
-                            guard.stage = MUSIC_STAGE_DONE;
-                            if guard.total > 0 {
-                                guard.current = guard.total;
+                        if let Ok(mut guard) = worker_progress_state.lock() {
+                            guard.progress.stage = MUSIC_STAGE_DONE;
+                            if guard.progress.total > 0 {
+                                guard.progress.current = guard.progress.total;
                             }
                         }
                         worker_queue.mark_npu_released();
@@ -397,7 +441,7 @@ impl MusicStreamHandle {
                 eof_committed: false,
             }),
             cancel,
-            progress,
+            progress_state,
             worker: Some(worker),
             _npu_lease: lease,
             _active_guard: None,
@@ -420,10 +464,28 @@ impl MusicStreamHandle {
     }
 
     pub fn progress(&self) -> BellbirdMusicProgress {
-        self.progress
+        self.progress_state
             .lock()
-            .map(|g| *g)
+            .map(|g| {
+                let mut p = g.progress;
+                if self.cancel.is_cancelled() {
+                    p.flags &= !MUSIC_FLAG_LYRIC_ALIGNMENT_READY;
+                }
+                p
+            })
             .unwrap_or_default()
+    }
+
+    pub fn lyric_alignment_json(&self) -> Option<String> {
+        self.progress_state.lock().ok().and_then(|g| {
+            if !self.cancel.is_cancelled()
+                && (g.progress.flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY) != 0
+            {
+                g.lyric_alignment_json.clone()
+            } else {
+                None
+            }
+        })
     }
 
     /// Pull 48 kHz stereo PCM16 LE bytes using interior mutability (`&self`) so concurrent
