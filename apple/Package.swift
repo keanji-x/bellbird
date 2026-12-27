@@ -4,7 +4,8 @@ import PackageDescription
 
 let pkgDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let xcPath = pkgDir.appendingPathComponent("Frameworks/BellbirdEngine.xcframework").path
-let hasBridge = FileManager.default.fileExists(atPath: xcPath)
+let demoOnly = ProcessInfo.processInfo.environment["BELLBIRD_APPLE_DEMO_ONLY"] == "1"
+let hasBridge = !demoOnly && FileManager.default.fileExists(atPath: xcPath)
 
 var targets: [Target] = []
 var coreDeps: [Target.Dependency] = []
@@ -19,6 +20,8 @@ targets.append(.target(name: "BellbirdCore", dependencies: coreDeps, linkerSetti
 targets.append(.testTarget(name: "BellbirdCoreTests", dependencies: ["BellbirdCore"]))
 targets.append(.target(name: "BellbirdUI", dependencies: ["BellbirdCore"]))
 targets.append(.testTarget(name: "BellbirdUITests", dependencies: ["BellbirdUI", "BellbirdCore"]))
+let macSwiftSettings: [SwiftSetting] = hasBridge ? [.define("BELLBIRD_HAS_NATIVE_BRIDGE")] : []
+targets.append(.executableTarget(name: "BellbirdMac", dependencies: ["BellbirdCore", "BellbirdUI"], swiftSettings: macSwiftSettings))
 
 let package = Package(
     name: "BellbirdApple",
@@ -26,6 +29,7 @@ let package = Package(
     products: [
         .library(name: "BellbirdCore", targets: ["BellbirdCore"]),
         .library(name: "BellbirdUI", targets: ["BellbirdUI"]),
+        .executable(name: "BellbirdMac", targets: ["BellbirdMac"]),
     ],
     targets: targets
 )
