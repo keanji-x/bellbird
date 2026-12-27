@@ -1,7 +1,7 @@
 //! [`ModelFactory`] loading `ming_dense` `.qtts` packages with the static CoreML ANE backend.
 //!
 //! 100% safe Rust (0 `unsafe`). Upgrades `AllowSelfProbe("apple")` to the authoritative
-//! `NpuCapability::apple_ane()` token before invoking [`MingPipeline::load_with_backend`].
+//! `NpuCapability::apple_ane()` token before invoking [`MingPipeline::load_with_backend_and_flow_steps`].
 
 use std::sync::Arc;
 
@@ -16,6 +16,10 @@ use crate::common::{
 use crate::ffi::is_apple_ane_available;
 use crate::ming::backend::CoreMlMingBackend;
 use crate::ming::bundle::validate_ming_coreml_bundle;
+
+/// Default DiT Euler flow steps for Apple ANE: 6 steps noticeably reduce the high-frequency
+/// artifacts seen at 3 steps while remaining well above 2.6x real-time.
+pub const APPLE_MING_FLOW_STEPS: usize = 6;
 
 /// [`ModelFactory`] implementation for Ming 3.0 TTS 0.5B on Apple Silicon (CoreML ANE).
 #[derive(Clone, Copy)]
@@ -61,7 +65,7 @@ impl ModelFactory for AppleMingModelFactory {
         let mut profile = req.device.clone();
         profile.npu = authorized_npu;
 
-        let pipeline = MingPipeline::load_with_backend(
+        let pipeline = MingPipeline::load_with_backend_and_flow_steps(
             pkg,
             backend,
             bundle_dir,
@@ -69,6 +73,7 @@ impl ModelFactory for AppleMingModelFactory {
             Arc::clone(&req.thermal),
             req.config.accel.initial_perf_hint,
             self.0,
+            APPLE_MING_FLOW_STEPS,
         )?;
         crate::perf::emit_apple_hw_sample(None);
         Ok(Arc::new(pipeline))
@@ -120,5 +125,11 @@ mod tests {
         assert!(check_ane_policy(&NpuCapability::allow_self_probe("other"), true).is_err());
         assert!(check_ane_policy(&NpuCapability::denied("sim"), true).is_err());
         assert!(check_ane_policy(&NpuCapability::qualcomm(79, true), true).is_err());
+    }
+
+    #[test]
+    fn apple_ming_flow_steps_is_six_and_within_bounds() {
+        assert_eq!(APPLE_MING_FLOW_STEPS, 6);
+        assert!((1..=voice_ming::MAX_FLOW_STEPS).contains(&APPLE_MING_FLOW_STEPS));
     }
 }

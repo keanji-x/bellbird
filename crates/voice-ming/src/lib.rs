@@ -39,10 +39,26 @@ pub use pipeline::{MingFactory, MingPipeline};
 pub type Latent = [f32; 64];
 pub type Hidden = [f32; 896];
 
+/// Default linear Euler integration steps for the Ming DiT flow matcher.
+pub const DEFAULT_FLOW_STEPS: usize = 3;
+/// Maximum supported linear Euler integration steps for the Ming DiT flow matcher.
+pub const MAX_FLOW_STEPS: usize = 16;
+
+pub(crate) fn validate_flow_steps(steps: usize) -> Result<usize, TtsError> {
+    if (1..=MAX_FLOW_STEPS).contains(&steps) {
+        Ok(steps)
+    } else {
+        Err(TtsError::InvalidArgument(format!(
+            "Ming flow_steps must be in 1..={MAX_FLOW_STEPS}, got {steps}"
+        )))
+    }
+}
+
 pub struct AcousticStep {
     flow: Arc<dyn CompiledSubgraph>,
     feedback: Arc<dyn CompiledSubgraph>,
     params: AccelRunParams,
+    flow_steps: usize,
 }
 
 impl AcousticStep {
@@ -52,11 +68,28 @@ impl AcousticStep {
         fingerprint: [u8; 16],
         hint: PerfHint,
     ) -> Result<Self, TtsError> {
+        Self::open_with_flow_steps(backend, dir, fingerprint, hint, DEFAULT_FLOW_STEPS)
+    }
+
+    pub fn open_with_flow_steps(
+        backend: &dyn AccelBackend,
+        dir: &Path,
+        fingerprint: [u8; 16],
+        hint: PerfHint,
+        flow_steps: usize,
+    ) -> Result<Self, TtsError> {
+        let flow_steps = validate_flow_steps(flow_steps)?;
         Ok(Self {
             flow: backend.open_subgraph("ming.dit", dir, fingerprint, hint)?,
             feedback: backend.open_subgraph("ming.feedback", dir, fingerprint, hint)?,
             params: AccelRunParams::new(1, hint.to_abi()),
+            flow_steps,
         })
+    }
+
+    /// Number of linear Euler steps executed by each DiT flow call.
+    pub fn flow_steps(&self) -> usize {
+        self.flow_steps
     }
 
     /// Linear Euler grid with guidance 1. Commit both history paths together.
@@ -72,7 +105,7 @@ impl AcousticStep {
         Ok((z, embedding))
     }
 
-    /// Run only the 3-step linear Euler DiT flow without feedback projection.
+    /// Run only the configured linear Euler DiT flow without feedback projection.
     pub fn advance_flow(
         &self,
         condition: &Hidden,
@@ -94,9 +127,10 @@ impl AcousticStep {
         let mut z = noise;
         let mut velocity = [0.; 64];
         let shape = [1, 1, 64, 0];
-        for step in 0..3 {
-            let t = step as f32 / 3.;
-            let dt = (step + 1) as f32 / 3. - t;
+        let steps = self.flow_steps;
+        for step in 0..steps {
+            let t = step as f32 / steps as f32;
+            let dt = (step + 1) as f32 / steps as f32 - t;
             self.flow.run_guarded(
                 "ming.dit",
                 &[
@@ -205,6 +239,7 @@ mod graph_tests {
     struct Probe {
         health: Arc<AccelBackendHealth>,
         calls: Mutex<Vec<f32>>,
+        expected_steps: usize,
         cancel: Option<CancelToken>,
     }
 
@@ -244,11 +279,38 @@ mod graph_tests {
                 }
             } else {
                 assert_eq!(outputs[0].name, c"embedding");
-                assert_eq!(calls.len(), 3);
+                assert_eq!(calls.len(), self.expected_steps);
                 assert_eq!(inputs.len(), 1);
                 outputs[0].data.fill(inputs[0].data[0]);
             }
             Ok(())
+        }
+    }
+
+    struct RejectingBackend {
+        health: Arc<AccelBackendHealth>,
+        opened: Mutex<usize>,
+    }
+
+    impl AccelBackend for RejectingBackend {
+        fn backend_id(&self) -> &str {
+            "mock"
+        }
+        fn target(&self) -> voice_runtime::accel::AccelTarget {
+            voice_runtime::accel::AccelTarget::from_tag("mock:test").unwrap()
+        }
+        fn health(&self) -> &Arc<AccelBackendHealth> {
+            &self.health
+        }
+        fn open_subgraph(
+            &self,
+            _subgraph_id: &str,
+            _graph_dir: &Path,
+            _model_fp: [u8; 16],
+            _initial_perf_hint: PerfHint,
+        ) -> Result<Arc<dyn CompiledSubgraph>, TtsError> {
+            *self.opened.lock().unwrap() += 1;
+            unreachable!("invalid flow_steps must fail before opening subgraphs")
         }
     }
 
@@ -259,13 +321,16 @@ mod graph_tests {
             let probe = Arc::new(Probe {
                 health: Arc::new(AccelBackendHealth::new()),
                 calls: Mutex::default(),
+                expected_steps: DEFAULT_FLOW_STEPS,
                 cancel: stop.then(|| token.clone()),
             });
             let model = AcousticStep {
                 flow: probe.clone(),
                 feedback: probe.clone(),
                 params: AccelRunParams::new(1, PerfHint::Balanced.to_abi()),
+                flow_steps: DEFAULT_FLOW_STEPS,
             };
+            assert_eq!(model.flow_steps(), DEFAULT_FLOW_STEPS);
             let result = model.advance(&[2.; 896], &[3.; 64], [1.; 64], &token);
             let calls = probe.calls.lock().unwrap();
             if stop {
@@ -277,5 +342,47 @@ mod graph_tests {
                 assert_eq!(result.unwrap(), ([4.; 64], [4.; 896]));
             }
         }
+    }
+
+    #[test]
+    fn six_euler_steps_and_invalid_flow_step_bounds() {
+        let token = CancelToken::new();
+        let probe = Arc::new(Probe {
+            health: Arc::new(AccelBackendHealth::new()),
+            calls: Mutex::default(),
+            expected_steps: 6,
+            cancel: None,
+        });
+        let model = AcousticStep {
+            flow: probe.clone(),
+            feedback: probe.clone(),
+            params: AccelRunParams::new(1, PerfHint::Balanced.to_abi()),
+            flow_steps: 6,
+        };
+        assert_eq!(model.flow_steps(), 6);
+        let (latent, embedding) = model.advance(&[2.; 896], &[3.; 64], [1.; 64], &token).unwrap();
+        let calls = probe.calls.lock().unwrap();
+        let expected_t: Vec<f32> = (0..6).map(|s| s as f32 / 6.0).collect();
+        assert_eq!(*calls, expected_t);
+        assert!(latent.iter().all(|&v| (v - 4.0).abs() < 1e-6));
+        assert!(embedding.iter().all(|&v| (v - latent[0]).abs() == 0.0));
+
+        let backend = RejectingBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            opened: Mutex::new(0),
+        };
+        for invalid in [0, MAX_FLOW_STEPS + 1] {
+            assert!(matches!(
+                AcousticStep::open_with_flow_steps(
+                    &backend,
+                    Path::new("."),
+                    [0; 16],
+                    PerfHint::Balanced,
+                    invalid,
+                ),
+                Err(TtsError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(*backend.opened.lock().unwrap(), 0);
     }
 }

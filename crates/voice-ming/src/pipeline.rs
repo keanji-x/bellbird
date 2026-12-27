@@ -228,10 +228,17 @@ impl Resident {
         backend: &dyn AccelBackend,
         graphs: &Path,
         hint: PerfHint,
+        flow_steps: usize,
     ) -> Result<Self, TtsError> {
         let step = {
             let _phase = observation::enter(observation::Phase::OpenMingDit);
-            AcousticStep::open(backend, graphs, pkg.model_fingerprint, hint)?
+            AcousticStep::open_with_flow_steps(
+                backend,
+                graphs,
+                pkg.model_fingerprint,
+                hint,
+                flow_steps,
+            )?
         };
         let wave = {
             let _phase = observation::enter(observation::Phase::OpenMingWave);
@@ -345,14 +352,21 @@ pub struct MingPipeline {
     thermal: Arc<AtomicU8>,
     thermal_governor: Arc<Mutex<ThermalGovernor>>,
     hint: PerfHint,
+    flow_steps: usize,
     resident: Mutex<Option<Arc<Resident>>>,
     residency_epoch: AtomicU64,
     rate: u32,
 }
 
 impl MingPipeline {
+    /// Number of linear Euler steps configured for the DiT flow matcher.
+    pub fn flow_steps(&self) -> usize {
+        self.flow_steps
+    }
+
     /// Construct a [`MingPipeline`] backed by an arbitrary [`AccelBackend`] implementation
-    /// (such as a dynamic plugin backend or a platform-native accelerator backend).
+    /// (such as a dynamic plugin backend or a platform-native accelerator backend) using
+    /// [`DEFAULT_FLOW_STEPS`].
     pub fn load_with_backend(
         pkg: Arc<WeightPackage>,
         backend: Arc<dyn AccelBackend>,
@@ -362,6 +376,32 @@ impl MingPipeline {
         hint: PerfHint,
         output: OutputMode,
     ) -> Result<Self, TtsError> {
+        Self::load_with_backend_and_flow_steps(
+            pkg,
+            backend,
+            graphs,
+            profile,
+            thermal,
+            hint,
+            output,
+            DEFAULT_FLOW_STEPS,
+        )
+    }
+
+    /// Construct a [`MingPipeline`] backed by an arbitrary [`AccelBackend`] implementation
+    /// with an explicit DiT Euler step count in `1..=MAX_FLOW_STEPS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_with_backend_and_flow_steps(
+        pkg: Arc<WeightPackage>,
+        backend: Arc<dyn AccelBackend>,
+        graphs: PathBuf,
+        profile: DeviceProfile,
+        thermal: Arc<AtomicU8>,
+        hint: PerfHint,
+        output: OutputMode,
+        flow_steps: usize,
+    ) -> Result<Self, TtsError> {
+        let flow_steps = validate_flow_steps(flow_steps)?;
         validate_ming_package(&pkg)?;
         let pool = ClusterThreadPool::for_role(
             &profile,
@@ -378,6 +418,7 @@ impl MingPipeline {
             thermal,
             thermal_governor: Arc::new(Mutex::new(ThermalGovernor::new())),
             hint,
+            flow_steps,
             resident: Mutex::new(None),
             residency_epoch: AtomicU64::new(0),
             rate: if output == OutputMode::Native {
@@ -498,6 +539,7 @@ impl LoadedModel for MingPipeline {
             self.backend.as_ref(),
             &self.graphs,
             self.hint,
+            self.flow_steps,
         )?);
         let mut rejected: Option<TtsError> = None;
         let discarded = {
