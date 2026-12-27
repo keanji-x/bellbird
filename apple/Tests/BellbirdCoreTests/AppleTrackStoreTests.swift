@@ -298,18 +298,38 @@ final class AppleTrackStoreTests: XCTestCase {
             XCTAssertThrowsError(try store.deleteCachedTrack(id: badId))
         }
 
-        // Source with symlink parent directory (linkDir/song.wav) must be rejected.
+        // Source with symlink parent directory (linkDir/song.wav) and store roots under direct symlink parent must be rejected.
         let realParent = tempRoot.appendingPathComponent("real_parent", isDirectory: true)
         try FileManager.default.createDirectory(at: realParent, withIntermediateDirectories: true)
         let insideWav = realParent.appendingPathComponent("song.wav")
         try makeMinimalWav(totalBytes: 200).write(to: insideWav)
         let linkParent = tempRoot.appendingPathComponent("link_parent")
         try FileManager.default.createSymbolicLink(at: linkParent, withDestinationURL: realParent)
-        XCTAssertThrowsError(try store.registerCachedTrack(makeCached(id: "parent_sym"), wavSourceUrl: linkParent.appendingPathComponent("song.wav"))) { error in
-            guard case TrackStoreError.symlinkNotAllowed = error else {
-                XCTFail("expected symlinkNotAllowed, got \(error)"); return
+        let existingUnderReal = realParent.appendingPathComponent("existing_store", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingUnderReal, withIntermediateDirectories: true)
+        for p in [linkParent.path + "/song.wav", linkParent.path + "//song.wav"] {
+            XCTAssertThrowsError(try store.registerCachedTrack(makeCached(id: "parent_sym"), wavSourceUrl: URL(fileURLWithPath: p))) {
+                guard case TrackStoreError.symlinkNotAllowed = $0 else { XCTFail("expected symlinkNotAllowed, got \($0)"); return }
             }
         }
+        for p in [linkParent.path + "/new_store", linkParent.path + "//new_store", linkParent.path + "/existing_store", linkParent.path + "//existing_store"] {
+            XCTAssertThrowsError(try AppleTrackStore(rootDirectory: URL(fileURLWithPath: p, isDirectory: true))) {
+                guard case TrackStoreError.symlinkNotAllowed = $0 else { XCTFail("expected symlinkNotAllowed, got \($0)"); return }
+            }
+        }
+
+        // Sandbox-compatible OS-style symlink ancestor (os_ancestor_link/real_container/...) must work cleanly.
+        let realContainer = tempRoot.appendingPathComponent("real_container/sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: realContainer, withIntermediateDirectories: true)
+        let osAncestorLink = tempRoot.appendingPathComponent("os_ancestor_link")
+        try FileManager.default.createSymbolicLink(at: osAncestorLink, withDestinationURL: tempRoot.appendingPathComponent("real_container", isDirectory: true))
+        let ancestorSrc = osAncestorLink.appendingPathComponent("sub/src.wav")
+        try makeMinimalWav(totalBytes: 200).write(to: realContainer.appendingPathComponent("src.wav"))
+        let ancestorStore = try AppleTrackStore(rootDirectory: osAncestorLink.appendingPathComponent("sub/sandbox_store", isDirectory: true))
+        try ancestorStore.registerCachedTrack(makeCached(id: "sandbox_ok"), wavSourceUrl: ancestorSrc)
+        XCTAssertNotNil(ancestorStore.cachedWavUrl(id: "sandbox_ok"))
+        let ancestorReopened = try AppleTrackStore(rootDirectory: osAncestorLink.appendingPathComponent("sub/sandbox_store", isDirectory: true))
+        XCTAssertEqual(ancestorReopened.listCachedTracks().map(\.id), ["sandbox_ok"])
 
         // Path with dot/dotdot segments or trailing slash (isDirectory: true) rejected.
         let dotDotUrl = URL(fileURLWithPath: realParent.path + "/../real_parent/song.wav")

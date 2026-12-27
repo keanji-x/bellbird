@@ -75,37 +75,25 @@ public final class AppleTrackStore: @unchecked Sendable {
     }
 
     public init(
-        rootDirectory: URL,
-        maxCacheCount: Int = AppleTrackStore.defaultMaxCacheCount,
-        maxCacheBytes: Int64 = AppleTrackStore.defaultMaxCacheBytes,
-        maxTrackWavBytes: Int64 = AppleTrackStore.defaultMaxTrackWavBytes
+        rootDirectory: URL, maxCacheCount: Int = AppleTrackStore.defaultMaxCacheCount,
+        maxCacheBytes: Int64 = AppleTrackStore.defaultMaxCacheBytes, maxTrackWavBytes: Int64 = AppleTrackStore.defaultMaxTrackWavBytes
     ) throws {
-        let queue = DispatchQueue(label: "io.bellbird.apple.trackstore.io", qos: .utility)
-        let key = DispatchSpecificKey<Bool>()
+        let queue = DispatchQueue(label: "io.bellbird.apple.trackstore.io", qos: .utility), key = DispatchSpecificKey<Bool>()
         queue.setSpecific(key: key, value: true)
-        let handles = try queue.sync { () throws -> DirHandles in
-            try Self.openStoreDirectories(rootDirectory)
-        }
-        self.ioQueue = queue
-        self.ioQueueKey = key
-        self.rootDirectory = handles.rootUrl
-        self.rootFd = handles.rootFd
-        self.cacheFd = handles.cacheFd
-        self.favoritesFd = handles.favoritesFd
+        let handles = try queue.sync { () throws -> DirHandles in try Self.openStoreDirectories(rootDirectory) }
+        self.ioQueue = queue; self.ioQueueKey = key
+        self.rootDirectory = handles.rootUrl; self.rootFd = handles.rootFd
+        self.cacheFd = handles.cacheFd; self.favoritesFd = handles.favoritesFd
         self.cacheDir = handles.rootUrl.appendingPathComponent("cache", isDirectory: true)
         self.favoritesDir = handles.rootUrl.appendingPathComponent("favorites", isDirectory: true)
         self.maxCacheCount = max(1, maxCacheCount)
         self.maxCacheBytes = max(Self.minWavBytes, maxCacheBytes)
         self.maxTrackWavBytes = max(Self.minWavBytes, maxTrackWavBytes)
-        try self.onIoQueue { () throws -> Void in
-            try self.loadAndHealLocked()
-        }
+        try self.onIoQueue { () throws -> Void in try self.loadAndHealLocked() }
     }
 
     deinit {
-        var f = self.favoritesFd
-        var c = self.cacheFd
-        var r = self.rootFd
+        var f = self.favoritesFd, c = self.cacheFd, r = self.rootFd
         Self.closeOnce(&f)
         Self.closeOnce(&c)
         Self.closeOnce(&r)
@@ -632,19 +620,12 @@ public final class AppleTrackStore: @unchecked Sendable {
     }
 
     private func persistTrackPair(
-        externalSourceUrl: URL?,
-        internalSource: (dirFd: Int32, name: String)?,
-        tier: TrackTier,
-        fileStem: String,
-        oldWavFileName: String?,
-        moveSource: Bool,
-        makeJson: (Int64, String) throws -> Data
+        externalSourceUrl: URL?, internalSource: (dirFd: Int32, name: String)?, tier: TrackTier,
+        fileStem: String, oldWavFileName: String?, moveSource: Bool, makeJson: (Int64, String) throws -> Data
     ) throws -> (sizeBytes: Int64, wavFileName: String) {
         let destFd = self.fd(for: tier)
-        var srcFd: Int32 = -1
-        var srcParentFd: Int32 = -1
-        var srcInfo: ValidatedSourceInfo
-        var unlinkFileName: String?
+        var srcFd: Int32 = -1, srcParentFd: Int32 = -1, unlinkFileName: String?
+        let srcInfo: ValidatedSourceInfo
         defer { Self.closeOnce(&srcFd); Self.closeOnce(&srcParentFd) }
 
         if let internalSource {
@@ -652,10 +633,7 @@ public final class AppleTrackStore: @unchecked Sendable {
             srcInfo = try Self.validateWavDescriptor(srcFd, path: internalSource.name, maxBytes: self.maxTrackWavBytes)
         } else if let sourceUrl = externalSourceUrl {
             let opened = try Self.openValidatedExternalWav(sourceUrl, maxBytes: self.maxTrackWavBytes)
-            srcFd = opened.fd
-            srcParentFd = opened.parentFd
-            srcInfo = opened.info
-            unlinkFileName = opened.fileName
+            srcFd = opened.fd; srcParentFd = opened.parentFd; srcInfo = opened.info; unlinkFileName = opened.fileName
             if moveSource && self.isManagedSourceLocked(normalizedPath: opened.normalizedPath, dev: srcInfo.dev, ino: srcInfo.ino) {
                 throw TrackStoreError.managedSourceNotMovable(sourceUrl.path)
             }
@@ -663,43 +641,31 @@ public final class AppleTrackStore: @unchecked Sendable {
             throw TrackStoreError.invalidPath("missing WAV source")
         }
 
-        let newWavName = "\(fileStem).\(Self.randomHexId()).wav"
-        // Pre-validate JSON payload size before touching disk.
+        let newWavName = "\(fileStem).\(Self.randomHexId()).wav", wavTmp = Self.makeTempName()
         let jsonData = try makeJson(srcInfo.sizeBytes, newWavName)
-
-        let wavTmp = Self.makeTempName()
-        var keepWavTmp = false
-        var keepNewWav = false
+        var keepWavTmp = false, keepNewWav = false
         defer {
             if !keepWavTmp { _ = wavTmp.withCString { unlinkat(destFd, $0, 0) } }
             if keepWavTmp && !keepNewWav { _ = newWavName.withCString { unlinkat(destFd, $0, 0) } }
         }
 
-        let copiedBytes = try Self.copyDescriptorToTempAt(
-            srcFd: srcFd, expectedBytes: srcInfo.sizeBytes, dirFd: destFd, tempName: wavTmp
-        )
+        let copiedBytes = try Self.copyDescriptorToTempAt(srcFd: srcFd, expectedBytes: srcInfo.sizeBytes, dirFd: destFd, tempName: wavTmp)
         let finalJson = copiedBytes == srcInfo.sizeBytes ? jsonData : try makeJson(copiedBytes, newWavName)
         guard Self.renameAt(dirFd: destFd, from: wavTmp, to: newWavName) == 0 else {
             throw TrackStoreError.ioFailure("renameat WAV failed for \(newWavName) (errno \(errno))")
         }
         keepWavTmp = true
-
-        if let hook = self._testBeforeJsonCommit, !hook() {
-            throw TrackStoreError.ioFailure("injected failure before JSON commit")
-        }
+        if let hook = self._testBeforeJsonCommit, !hook() { throw TrackStoreError.ioFailure("injected failure before JSON commit") }
         try Self.writeFileAtomicAt(dirFd: destFd, fileName: "\(fileStem).json", data: finalJson)
         keepNewWav = true
 
-        // Only remove old versioned WAV after the new JSON sidecar is atomically committed.
         if let oldWav = oldWavFileName, oldWav != newWavName {
             _ = Self.unlinkRegularOrAbsentAt(dirFd: destFd, name: oldWav)
             _ = fsync(destFd)
         }
         if moveSource, let fileName = unlinkFileName,
            let st = try? Self.fstatatIfPresent(dirFd: srcParentFd, name: fileName),
-           (st.st_mode & S_IFMT) == S_IFREG,
-           st.st_dev == srcInfo.dev,
-           st.st_ino == srcInfo.ino {
+           (st.st_mode & S_IFMT) == S_IFREG, st.st_dev == srcInfo.dev, st.st_ino == srcInfo.ino {
             _ = fileName.withCString { unlinkat(srcParentFd, $0, 0) }
         }
         return (copiedBytes, newWavName)
@@ -815,14 +781,22 @@ public final class AppleTrackStore: @unchecked Sendable {
                 throw TrackStoreError.invalidPath(absStr)
             }
         }
-        var raw = url.path
+        let raw = url.path
         guard raw.hasPrefix("/"), !raw.utf8.contains(0) else { throw TrackStoreError.invalidPath(raw) }
         if rejectTrailingSlash && raw.count > 1 && raw.hasSuffix("/") { throw TrackStoreError.invalidPath(raw) }
-        while raw.count > 1 && raw.hasSuffix("/") { raw.removeLast() }
-        for comp in raw.split(separator: "/", omittingEmptySubsequences: true) where comp == "." || comp == ".." {
-            throw TrackStoreError.invalidPath(raw)
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: true)
+        for comp in parts where comp == "." || comp == ".." { throw TrackStoreError.invalidPath(raw) }
+        let collapsed = parts.isEmpty ? "/" : "/" + parts.joined(separator: "/")
+        return normalizeAppleSystemPrefix(collapsed)
+    }
+
+    private static func mapOpenError(_ err: Int32, op: String, path: String) -> TrackStoreError {
+        switch err {
+        case ELOOP: return .symlinkNotAllowed(path)
+        case ENOTDIR: return .invalidPath(path)
+        case ENOENT: return .trackNotFound(path)
+        default: return .ioFailure("\(op) failed for \(path) (errno \(err))")
         }
-        return normalizeAppleSystemPrefix(raw)
     }
 
     private static func openDirStep(parentFd: Int32, name: String, create: Bool, displayPath: String) throws -> Int32 {
@@ -836,67 +810,91 @@ public final class AppleTrackStore: @unchecked Sendable {
             throw TrackStoreError.trackNotFound(displayPath)
         }
         let fd = name.withCString { openat(parentFd, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
-        if fd < 0 {
-            if errno == ELOOP { throw TrackStoreError.symlinkNotAllowed(displayPath) }
-            if errno == ENOTDIR { throw TrackStoreError.invalidPath(displayPath) }
-            if errno == ENOENT { throw TrackStoreError.trackNotFound(displayPath) }
-            throw TrackStoreError.ioFailure("openat dir failed for \(displayPath) (errno \(errno))")
-        }
+        guard fd >= 0 else { throw mapOpenError(errno, op: "openat dir", path: displayPath) }
         return fd
     }
 
-    private static func openVerifiedDirectoryChain(components: [Substring], createMissing: Bool) throws -> Int32 {
-        var curFd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard curFd >= 0 else { throw TrackStoreError.ioFailure("open '/' failed (errno \(errno))") }
-        var curPath = ""
-        for comp in components {
-            curPath += "/\(comp)"
-            do {
-                let nextFd = try openDirStep(parentFd: curFd, name: String(comp), create: createMissing, displayPath: curPath)
-                closeOnce(&curFd)
-                curFd = nextFd
-            } catch {
-                closeOnce(&curFd)
-                throw error
-            }
+    private static func resolveCanonicalPath(fd: Int32, fallbackPath: String) -> String {
+        #if canImport(Darwin)
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        if fcntl(fd, F_GETPATH, &buf) >= 0 {
+            let resolved = buf.withUnsafeBufferPointer { $0.baseAddress.map { String(cString: $0) } ?? "" }
+            if !resolved.isEmpty { return resolved }
         }
-        return curFd
+        #endif
+        if let resolved = fallbackPath.withCString({ realpath($0, nil) }) {
+            defer { free(resolved) }
+            let path = String(cString: resolved)
+            if !path.isEmpty { return path }
+        }
+        return fallbackPath
+    }
+
+    private static func openDirectDirectoryNoFollow(_ path: String) throws -> Int32 {
+        var lst = stat()
+        guard path.withCString({ lstat($0, &lst) }) == 0 else { throw mapOpenError(errno, op: "lstat", path: path) }
+        try requireMode(lst, expected: S_IFDIR, path: path)
+        let fd = path.withCString { open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+        guard fd >= 0 else { throw mapOpenError(errno, op: "open dir", path: path) }
+        return fd
     }
 
     private static func openStoreDirectories(_ url: URL) throws -> DirHandles {
         let normalized = try validateRawAbsolutePath(url, rejectTrailingSlash: false)
-        let components = normalized.split(separator: "/", omittingEmptySubsequences: true)
-        var rFd = try openVerifiedDirectoryChain(components: components, createMissing: true)
-        var cFd: Int32 = -1
-        var fFd: Int32 = -1
-        do {
-            cFd = try openDirStep(parentFd: rFd, name: "cache", create: true, displayPath: normalized + "/cache")
-            fFd = try openDirStep(parentFd: rFd, name: "favorites", create: true, displayPath: normalized + "/favorites")
-            return DirHandles(rootUrl: URL(fileURLWithPath: normalized, isDirectory: true), rootFd: rFd, cacheFd: cFd, favoritesFd: fFd)
-        } catch {
-            closeOnce(&fFd); closeOnce(&cFd); closeOnce(&rFd)
-            throw error
+        var probe = normalized, missing: [String] = []
+        while true {
+            var st = stat()
+            if probe.withCString({ lstat($0, &st) }) == 0 { try requireMode(st, expected: S_IFDIR, path: probe); break }
+            guard errno == ENOENT else { throw mapOpenError(errno, op: "lstat", path: probe) }
+            guard let slash = probe.lastIndex(of: "/"), slash > probe.startIndex else {
+                if probe.count > 1 { missing.append(String(probe.dropFirst())) }
+                probe = "/"; break
+            }
+            missing.append(String(probe[probe.index(after: slash)...]))
+            probe = String(probe[..<slash])
         }
+        if missing.isEmpty, let slash = normalized.lastIndex(of: "/"), slash > normalized.startIndex {
+            let directParent = String(normalized[..<slash])
+            var pst = stat()
+            if directParent.withCString({ lstat($0, &pst) }) == 0, (pst.st_mode & S_IFMT) == S_IFLNK {
+                throw TrackStoreError.symlinkNotAllowed(directParent)
+            }
+        }
+        var rFd = try openDirectDirectoryNoFollow(probe)
+        var curPath = probe == "/" ? "" : probe
+        for comp in missing.reversed() {
+            curPath += "/\(comp)"
+            do {
+                let nextFd = try openDirStep(parentFd: rFd, name: comp, create: true, displayPath: curPath)
+                closeOnce(&rFd); rFd = nextFd
+            } catch { closeOnce(&rFd); throw error }
+        }
+        let canonicalRoot = resolveCanonicalPath(fd: rFd, fallbackPath: normalized)
+        var cFd: Int32 = -1, fFd: Int32 = -1
+        do {
+            cFd = try openDirStep(parentFd: rFd, name: "cache", create: true, displayPath: canonicalRoot + "/cache")
+            fFd = try openDirStep(parentFd: rFd, name: "favorites", create: true, displayPath: canonicalRoot + "/favorites")
+            return DirHandles(rootUrl: URL(fileURLWithPath: canonicalRoot, isDirectory: true), rootFd: rFd, cacheFd: cFd, favoritesFd: fFd)
+        } catch { closeOnce(&fFd); closeOnce(&cFd); closeOnce(&rFd); throw error }
     }
 
     private static func openValidatedExternalWav(
         _ url: URL, maxBytes: Int64
     ) throws -> (fd: Int32, parentFd: Int32, fileName: String, normalizedPath: String, info: ValidatedSourceInfo) {
         let normalized = try validateRawAbsolutePath(url, rejectTrailingSlash: true)
-        let components = normalized.split(separator: "/", omittingEmptySubsequences: true)
-        guard let last = components.last else { throw TrackStoreError.invalidPath(normalized) }
-        let fileName = String(last)
-        var parentFd = try openVerifiedDirectoryChain(components: Array(components.dropLast()), createMissing: false)
-        var fd: Int32 = -1
+        guard let slash = normalized.lastIndex(of: "/"), slash < normalized.index(before: normalized.endIndex) else {
+            throw TrackStoreError.invalidPath(normalized)
+        }
+        let parentPath = slash == normalized.startIndex ? "/" : String(normalized[..<slash])
+        let fileName = String(normalized[normalized.index(after: slash)...])
+        var parentFd = try openDirectDirectoryNoFollow(parentPath), fd: Int32 = -1
         do {
             fd = try openRegularReadOnlyAt(dirFd: parentFd, name: fileName)
             let info = try validateWavDescriptor(fd, path: normalized, maxBytes: maxBytes)
-            return (fd, parentFd, fileName, normalized, info)
-        } catch {
-            closeOnce(&fd)
-            closeOnce(&parentFd)
-            throw error
-        }
+            let canonicalParent = resolveCanonicalPath(fd: parentFd, fallbackPath: parentPath)
+            let canonicalPath = canonicalParent == "/" ? "/\(fileName)" : "\(canonicalParent)/\(fileName)"
+            return (fd, parentFd, fileName, canonicalPath, info)
+        } catch { closeOnce(&fd); closeOnce(&parentFd); throw error }
     }
 
     private static func validateWavAt(dirFd: Int32, name: String, maxBytes: Int64) throws -> ValidatedSourceInfo {
@@ -906,21 +904,12 @@ public final class AppleTrackStore: @unchecked Sendable {
     }
 
     private static func openRegularReadOnlyAt(dirFd: Int32, name: String) throws -> Int32 {
-        guard let lst = try fstatatIfPresent(dirFd: dirFd, name: name) else {
-            throw TrackStoreError.trackNotFound(name)
-        }
+        guard let lst = try fstatatIfPresent(dirFd: dirFd, name: name) else { throw TrackStoreError.trackNotFound(name) }
         try requireMode(lst, expected: S_IFREG, path: name)
         let fd = name.withCString { openat(dirFd, $0, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) }
-        if fd < 0 {
-            if errno == ELOOP { throw TrackStoreError.symlinkNotAllowed(name) }
-            if errno == ENOENT { throw TrackStoreError.trackNotFound(name) }
-            throw TrackStoreError.ioFailure("openat failed for \(name) (errno \(errno))")
-        }
+        guard fd >= 0 else { throw mapOpenError(errno, op: "openat", path: name) }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            _ = close(fd)
-            throw TrackStoreError.invalidPath(name)
-        }
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { _ = close(fd); throw TrackStoreError.invalidPath(name) }
         return fd
     }
 
