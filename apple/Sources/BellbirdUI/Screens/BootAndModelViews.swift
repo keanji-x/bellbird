@@ -6,21 +6,6 @@ private func friendlyModelName(for pack: InstalledModelPack, strings s: Bellbird
     return s.localMusicEngine
 }
 
-private func modelRowSubtitle(for pack: InstalledModelPack, index: Int, showQualifier: Bool, strings s: BellbirdStrings) -> String {
-    let status = pack.warmedUp ? s.modelReady : s.modelPending
-    guard showQualifier else { return status }
-    let leaf = pack.directoryName.trimmingCharacters(in: .whitespacesAndNewlines)
-    let rawDetail: String
-    if !leaf.isEmpty {
-        rawDetail = leaf.count > 16 ? String(leaf.prefix(15)) + "…" : leaf
-    } else if !pack.packVersion.isEmpty {
-        rawDetail = "v\(pack.packVersion)"
-    } else {
-        rawDetail = "#\(index + 1)"
-    }
-    return "\(status) · \(rawDetail)"
-}
-
 private struct ModelTonalButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         ModelTonalButtonBody(label: configuration.label, isPressed: configuration.isPressed)
@@ -132,6 +117,73 @@ public struct ModelDeckView: View {
         self.onPickBbpack = onPickBbpack
     }
 
+    /// Computes concise row subtitles that hide raw IDs for single installs and
+    /// mathematically guarantee distinct labels across multiple installed packs.
+    public nonisolated static func rowSubtitles(for packs: [InstalledModelPack], strings s: BellbirdStrings) -> [String] {
+        guard !packs.isEmpty else { return [] }
+        let statuses = packs.map { $0.warmedUp ? s.modelReady : s.modelPending }
+        guard packs.count > 1 else { return statuses }
+
+        func middleEllipsis(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count > 18 else { return trimmed }
+            return String(trimmed.prefix(9)) + "…" + String(trimmed.suffix(7))
+        }
+
+        func tailSegment(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            return trimmed.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? trimmed
+        }
+
+        let baseDetails = packs.map { pack -> String in
+            let leaf = tailSegment(pack.directoryName)
+            let modelTail = tailSegment(pack.modelId)
+            let idTail = tailSegment(pack.id)
+            let primaryRaw = !leaf.isEmpty ? leaf : (!modelTail.isEmpty ? modelTail : idTail)
+            let token = middleEllipsis(primaryRaw)
+            let ver = pack.packVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ver.isEmpty && ver.lowercased() != "local" && !primaryRaw.contains(ver) {
+                return token.isEmpty ? "v\(ver)" : "\(token) · v\(ver)"
+            }
+            return token
+        }
+
+        var baseCounts: [String: Int] = [:]
+        for detail in baseDetails { baseCounts[detail, default: 0] += 1 }
+
+        var resolved = packs.enumerated().map { index, pack -> String in
+            let base = baseDetails[index]
+            if baseCounts[base, default: 0] <= 1 && !base.isEmpty {
+                return base
+            }
+            let suffix = String(pack.id.trimmingCharacters(in: .whitespacesAndNewlines).suffix(6))
+            guard !suffix.isEmpty else { return base }
+            return base.isEmpty ? suffix : "\(base) · \(suffix)"
+        }
+
+        var resolvedCounts: [String: Int] = [:]
+        for detail in resolved { resolvedCounts[detail, default: 0] += 1 }
+        var seenOrdinal: [String: Int] = [:]
+        var used: Set<String> = []
+        for i in resolved.indices {
+            let key = resolved[i]
+            if key.isEmpty || resolvedCounts[key, default: 0] > 1 || used.contains(key) {
+                var n = seenOrdinal[key, default: 0] + 1
+                var candidate = key.isEmpty ? "#\(n)" : "\(key) · #\(n)"
+                while used.contains(candidate) {
+                    n += 1
+                    candidate = key.isEmpty ? "#\(n)" : "\(key) · #\(n)"
+                }
+                seenOrdinal[key] = n
+                resolved[i] = candidate
+            }
+            used.insert(resolved[i])
+        }
+
+        return packs.indices.map { "\(statuses[$0]) · \(resolved[$0])" }
+    }
+
     private var modeBinding: Binding<Bool> {
         Binding(get: { viewModel.isDemoMode }, set: { if $0 != viewModel.isDemoMode { viewModel.toggleDemoMode() } })
     }
@@ -192,13 +244,13 @@ public struct ModelDeckView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.vertical, 6)
                         } else {
-                            let multiPack = viewModel.installedPacks.count > 1
+                            let subtitles = Self.rowSubtitles(for: viewModel.installedPacks, strings: s)
                             VStack(spacing: 0) {
                                 ForEach(Array(viewModel.installedPacks.enumerated()), id: \.element.id) { index, pack in
                                     let isActive = viewModel.activePack?.id == pack.id
                                     let isLast = index == viewModel.installedPacks.count - 1
                                     let title = friendlyModelName(for: pack, strings: s)
-                                    let subtitle = modelRowSubtitle(for: pack, index: index, showQualifier: multiPack, strings: s)
+                                    let subtitle = subtitles[index]
                                     BraunEtchedRow(
                                         title: title,
                                         subtitle: subtitle,
