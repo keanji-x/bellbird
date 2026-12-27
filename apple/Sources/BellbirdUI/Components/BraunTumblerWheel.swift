@@ -36,6 +36,7 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
     @Environment(\.braunSelectionHaptic) private var selectionHaptic
     @State private var scrolledSlot: WheelSlot<Item>?
     @State private var scrollPhase: ScrollPhase = .idle
+    @State private var programmaticTarget: Item?
     @State private var hapticCount = 0
 
     private static var cycleCount: Int { 5 }
@@ -78,8 +79,20 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
         return items.map { WheelSlot(cycle: 0, item: $0) }
     }
 
+    private var isUserScrolling: Bool {
+        scrollPhase == .interacting || scrollPhase == .decelerating
+    }
+
     private func anchorSlot(for item: Item) -> WheelSlot<Item> {
         WheelSlot(cycle: anchorCycle, item: item)
+    }
+
+    private func snapSilently(to slot: WheelSlot<Item>) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            scrolledSlot = slot
+        }
     }
 
     private func emitUserSelectionHaptic() {
@@ -110,11 +123,12 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
                         let isSelected = scrolledSlot.map { $0 == slot } ?? (slot.cycle == anchorCycle && slot.item == selection)
                         Button {
                             guard !isSelected else { return }
+                            programmaticTarget = slot.item
+                            selection = slot.item
                             emitUserSelectionHaptic()
                             withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
                                 scrolledSlot = slot
                             }
-                            selection = slot.item
                         } label: {
                             row(slot.item, isSelected)
                                 .opacity(isSelected ? 1.0 : 0.62)
@@ -134,15 +148,17 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
             .scrollPosition(id: $scrolledSlot, anchor: .center)
             .onScrollPhaseChange { _, newPhase in
                 scrollPhase = newPhase
-                if newPhase == .idle,
-                   isWrapping,
-                   let slot = scrolledSlot,
-                   slot.cycle != Self.centerCycle,
-                   slot.item == selection {
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        scrolledSlot = WheelSlot(cycle: Self.centerCycle, item: slot.item)
+                if newPhase == .interacting {
+                    programmaticTarget = nil
+                } else if newPhase == .idle {
+                    programmaticTarget = nil
+                    if scrolledSlot?.item != selection {
+                        snapSilently(to: anchorSlot(for: selection))
+                    } else if isWrapping,
+                              let slot = scrolledSlot,
+                              slot.cycle != Self.centerCycle,
+                              slot.item == selection {
+                        snapSilently(to: WheelSlot(cycle: Self.centerCycle, item: slot.item))
                     }
                 }
             }
@@ -165,23 +181,27 @@ public struct BraunTumblerWheel<Item: Hashable & Sendable, RowContent: View>: Vi
             scrolledSlot = anchorSlot(for: selection)
         }
         .onChange(of: scrolledSlot) { _, newValue in
-            guard let slot = newValue, slot.item != selection else { return }
+            guard let slot = newValue else { return }
+            if let target = programmaticTarget {
+                if slot.item == target {
+                    programmaticTarget = nil
+                }
+                return
+            }
+            guard slot.item != selection else { return }
             emitUserSelectionHaptic()
             selection = slot.item
         }
         .onChange(of: selection) { _, newValue in
-            guard scrollPhase == .idle, scrolledSlot?.item != newValue else { return }
+            guard !isUserScrolling, scrolledSlot?.item != newValue else { return }
+            programmaticTarget = newValue
             withAnimation(.spring(duration: 0.28, bounce: 0.08)) {
                 scrolledSlot = anchorSlot(for: newValue)
             }
         }
         .onChange(of: items) { _, _ in
             if let current = scrolledSlot, !slots.contains(current) {
-                var transaction = Transaction(animation: nil)
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    scrolledSlot = anchorSlot(for: selection)
-                }
+                snapSilently(to: anchorSlot(for: selection))
             }
         }
         .accessibilityElement(children: .ignore)
