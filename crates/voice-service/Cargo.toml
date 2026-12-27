@@ -23,6 +23,7 @@ unicode-segmentation = "1.14"
 voice-ace = { path = "../voice-ace", optional = true }
 voice-align = { path = "../voice-align" }
 voice-contract = { path = "../voice-contract" }
+voice-dsp = { path = "../voice-dsp" }
 voice-hal = { path = "../voice-hal" }
 voice-ming = { path = "../voice-ming", optional = true }
 voice-models = { path = "../voice-models" }

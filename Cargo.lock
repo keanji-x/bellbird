@@ -735,6 +735,7 @@ dependencies = [
  "voice-ace",
  "voice-align",
  "voice-contract",
+ "voice-dsp",
  "voice-hal",
  "voice-ming",
  "voice-models",
