@@ -10,7 +10,7 @@ use voice_hal::DeviceProfile;
 use voice_runtime::accel::{AccelPolicy, PerfHint};
 use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::{ModelLoadConfig, VocoderPrecision};
-use voice_voxcpm::accel::resolve_voxcpm_htp_bundle;
+use voice_voxcpm::accel::resolve_voxcpm_accel_bundle;
 use voice_voxcpm::{VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache};
 
 use super::{parse_optional_u64_flag, read_stream_to_f32};
@@ -209,7 +209,7 @@ pub(crate) fn run_synth(args: &[String]) {
     let container = QttsContainer::open(&source).expect("open .qtts");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
-    if container.arch() != ModelArch::VoxCpm15 {
+    if container.arch() != ModelArch::VoxCpm2 {
         eprintln!(
             "VoxCPM offline/--seed flags are only supported for voxcpm models (got {})",
             container.arch()
@@ -235,12 +235,13 @@ pub(crate) fn run_synth(args: &[String]) {
 
     let t_bind = Instant::now();
     let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-    let htp_bundle = resolve_voxcpm_htp_bundle(
+    let htp_bundle = resolve_voxcpm_accel_bundle(
         &profile,
         &repack_dir,
         container.model_fingerprint,
         dims_preview.dit_mean_mode,
         &accel_cfg,
+        None,
     );
     let exec_profile = htp_bundle.profile;
     let shared = VoxCpmSharedCache::from_qtts(&container).expect("load VoxCpmSharedCache");

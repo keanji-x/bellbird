@@ -25,7 +25,7 @@ use crate::profile::Stage;
 use super::{snapshot_voice_prompt, BuiltinAnchorCtx, VoxCpm15Pipeline};
 use voice_runtime::decoder::DecoderSession;
 use voice_runtime::diagnostics;
-use voice_runtime::stream::WorkerPermit;
+use voice_runtime::stream::{SignalEpoch, WorkerPermit};
 use voice_runtime::thermal;
 use voice_models::text_frontend::split_batch_segments;
 #[cfg(test)]
@@ -107,6 +107,8 @@ impl VoxCpm15Pipeline {
         let thermal_governor = Arc::clone(&self.thermal_governor);
         let permit = WorkerPermit::acquire_with_cap(&status, 1)?;
         let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(16);
+        let queue_signal = Arc::new(SignalEpoch::new());
+        let queue_signal_worker = Arc::clone(&queue_signal);
         let cancel_worker = cancel.clone();
 
         // First pull publishes AUTO feedback before the worker chooses a width.
@@ -126,11 +128,17 @@ impl VoxCpm15Pipeline {
                         &tx,
                         BatchStreamItem::Error(TtsError::Cancelled),
                         &cancel_worker,
+                        &queue_signal_worker,
                     );
                     return;
                 }
                 if sentences.is_empty() {
-                    let _ = send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel_worker);
+                    let _ = send_batch_cancellable(
+                        &tx,
+                        BatchStreamItem::Done,
+                        &cancel_worker,
+                        &queue_signal_worker,
+                    );
                     return;
                 }
 
@@ -148,11 +156,17 @@ impl VoxCpm15Pipeline {
                                 sentence_done: true,
                             },
                             &cancel_worker,
+                            &queue_signal_worker,
                         ) {
                             return;
                         }
                     }
-                    let _ = send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel_worker);
+                    let _ = send_batch_cancellable(
+                        &tx,
+                        BatchStreamItem::Done,
+                        &cancel_worker,
+                        &queue_signal_worker,
+                    );
                     return;
                 }
 
@@ -163,6 +177,7 @@ impl VoxCpm15Pipeline {
                             &tx,
                             BatchStreamItem::Error(Self::parked_error()),
                             &cancel_worker,
+                            &queue_signal_worker,
                         );
                         return;
                     }
@@ -227,6 +242,7 @@ impl VoxCpm15Pipeline {
                                 &tx,
                                 BatchStreamItem::Error(e),
                                 &cancel_worker,
+                                &queue_signal_worker,
                             );
                             return;
                         }
@@ -255,6 +271,7 @@ impl VoxCpm15Pipeline {
                                     &tx,
                                     BatchStreamItem::Error(e),
                                     &cancel_worker,
+                                    &queue_signal_worker,
                                 );
                                 return;
                             }
@@ -266,6 +283,7 @@ impl VoxCpm15Pipeline {
                                 &tx,
                                 BatchStreamItem::Error(TtsError::UnknownVoice(voice_id)),
                                 &cancel_worker,
+                                &queue_signal_worker,
                             );
                             return;
                         };
@@ -293,6 +311,7 @@ impl VoxCpm15Pipeline {
                                     &tx,
                                     BatchStreamItem::Error(e.err),
                                     &cancel_worker,
+                                    &queue_signal_worker,
                                 );
                                 return;
                             }
@@ -322,6 +341,7 @@ impl VoxCpm15Pipeline {
                 let res = std::thread::scope(|s| {
                     let tx_voc = tx.clone();
                     let cancel_voc = cancel_worker.clone();
+                    let queue_signal_voc = Arc::clone(&queue_signal_worker);
                     let audio_vae = &eng.audio_vae;
                     let factory = decoder_factory.as_ref();
 
@@ -377,6 +397,7 @@ impl VoxCpm15Pipeline {
                                     sentence_done,
                                 },
                                 &cancel_voc,
+                                &queue_signal_voc,
                             )
                         };
 
@@ -611,11 +632,20 @@ impl VoxCpm15Pipeline {
 
                 match res {
                     Ok(()) => {
-                        let _ = send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel_worker);
+                        let _ = send_batch_cancellable(
+                            &tx,
+                            BatchStreamItem::Done,
+                            &cancel_worker,
+                            &queue_signal_worker,
+                        );
                     }
                     Err(e) => {
-                        let _ =
-                            send_batch_cancellable(&tx, BatchStreamItem::Error(e), &cancel_worker);
+                        let _ = send_batch_cancellable(
+                            &tx,
+                            BatchStreamItem::Error(e),
+                            &cancel_worker,
+                            &queue_signal_worker,
+                        );
                     }
                 }
             })
@@ -624,6 +654,7 @@ impl VoxCpm15Pipeline {
         let mut stream = BatchChannelStream::new(rx, cancel, worker);
         stream.start = Some(start_tx);
         stream.runway = runway;
+        stream.queue_signal = queue_signal;
         Ok(Box::new(stream))
     }
 }
@@ -682,11 +713,13 @@ pub(super) fn send_batch_cancellable(
     tx: &mpsc::SyncSender<BatchStreamItem>,
     mut item: BatchStreamItem,
     cancel: &CancelToken,
+    queue_signal: &SignalEpoch,
 ) -> bool {
     loop {
         if cancel.is_cancelled() && !matches!(item, BatchStreamItem::Error(_)) {
             return false;
         }
+        let seen = queue_signal.epoch();
         match tx.try_send(item) {
             Ok(()) => return true,
             Err(mpsc::TrySendError::Full(back)) => {
@@ -694,7 +727,7 @@ pub(super) fn send_batch_cancellable(
                     return false;
                 }
                 item = back;
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                let _ = queue_signal.wait_timeout_since(seen, std::time::Duration::from_millis(20));
             }
             Err(mpsc::TrySendError::Disconnected(_)) => return false,
         }
@@ -704,6 +737,7 @@ pub(super) fn send_batch_cancellable(
 pub(crate) struct BatchChannelStream {
     pub(super) start: Option<mpsc::Sender<()>>,
     runway: Arc<scheduler::PlaybackRunway>,
+    pub(super) queue_signal: Arc<SignalEpoch>,
     pub(super) rx: Option<mpsc::Receiver<BatchStreamItem>>,
     cancel: CancelToken,
     pub(super) worker: Option<std::thread::JoinHandle<()>>,
@@ -720,6 +754,7 @@ impl BatchChannelStream {
         Self {
             start: None,
             runway: Arc::default(),
+            queue_signal: Arc::new(SignalEpoch::new()),
             rx: Some(rx),
             cancel,
             worker: Some(worker),
@@ -735,6 +770,7 @@ impl Drop for BatchChannelStream {
         // Drop receiver first so a worker blocked on channel send wakes immediately on disconnect.
         drop(self.start.take());
         drop(self.rx.take());
+        self.queue_signal.notify();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -802,9 +838,11 @@ impl voice_models::BatchPcmStream for BatchChannelStream {
                     bytes,
                     sentence_done,
                 }) => {
+                    self.queue_signal.notify();
                     self.pending = Some((sentence_idx, bytes, 0, sentence_done));
                 }
                 Ok(BatchStreamItem::Done) => {
+                    self.queue_signal.notify();
                     self.finished = true;
                     return Ok(Some(voice_models::BatchChunkMeta {
                         bytes_written: 0,
@@ -814,6 +852,7 @@ impl voice_models::BatchPcmStream for BatchChannelStream {
                     }));
                 }
                 Ok(BatchStreamItem::Error(e)) => {
+                    self.queue_signal.notify();
                     self.finished = true;
                     return Err(e);
                 }

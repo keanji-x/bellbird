@@ -1,14 +1,16 @@
 use super::*;
 
 fn manifest_json(target: &str, cap: usize, frames: usize, prefill: usize, p: usize, l: usize, backend: &str) -> String {
-    let dit_seq = 2 + p + l + frames;
+    let fp = "0123456789abcdef0123456789abcdef";
+    let text_budget = p + l;
+    let dit_seq = text_budget + 2 + frames;
     format!(
-        r#"{{"target":"{target}","capacity":{cap},"frames":{frames},"prefill":{prefill},"prompt_len":{p},"lyrics_len":{l},"dit_seq":{dit_seq},"decoder_backend":"{backend}"}}"#
+        r#"{{"schema_version":1,"model_fp":"{fp}","target_tag":"qnn:{target}","compile_options":{{"htp_arch":"{target}","lm_max_seq":{cap}}},"ace_bundle":{{"varlen":true,"capacity":{cap},"frames":{frames},"prefill":{prefill},"prompt_max":{p},"lyrics_max":{l},"text_budget":{text_budget},"dit_seq":{dit_seq},"decoder_backend":"{backend}"}}}}"#
     )
 }
 
 #[test]
-fn parses_v79_short_and_v75_long_manifests() {
+fn parses_v79_short_and_v75_long_accel_manifests_and_rejects_legacy_bundle_manifest() {
     let s = AceConfig::from_manifest_json(&manifest_json("v79", 328, 128, 16, 122, 27, "vulkan")).unwrap();
     assert_eq!((s.target_arch().unwrap(), s.ctrl_width().unwrap(), s.tokens), (79, 512, 128));
     assert_eq!(s.condition_floats().unwrap(), 6058 * 128);
@@ -16,6 +18,10 @@ fn parses_v79_short_and_v75_long_manifests() {
     let l = AceConfig::from_manifest_json(&manifest_json("v75", 1104, 768, 8, 147, 91, "qnn")).unwrap();
     assert_eq!((l.target_arch().unwrap(), l.ctrl_width().unwrap(), l.dit_prefix()), (75, 1280, 240));
     assert_eq!(l.condition_floats().unwrap(), 768 * 4864 + 256 + 238 * 1024);
+
+    // Retired legacy `bundle_manifest.json` format (without `ace_bundle`) must be rejected.
+    let legacy = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan"}"#;
+    assert!(AceConfig::from_manifest_json(legacy).is_err());
 }
 
 #[test]
@@ -102,8 +108,12 @@ fn parses_flat_varlen_manifest_and_dir_discovery() {
         assert!(AceConfig::from_manifest_json(bad).is_err(), "{bad}");
     }
     let tmp = crate::TempTestDir::new("cfg_dir");
-    std::fs::write(tmp.0.join("bundle_manifest.json"), manifest_json("v75", 328, 128, 16, 122, 27, "vulkan")).unwrap();
-    assert!(!AceConfig::from_bundle_dir(&tmp.0).unwrap().flat_layout);
+    std::fs::write(
+        tmp.0.join("bundle_manifest.json"),
+        r#"{"target":"v75","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan"}"#,
+    )
+    .unwrap();
+    assert!(AceConfig::from_bundle_dir(&tmp.0).is_err(), "legacy bundle_manifest.json must not be discovered");
     std::fs::write(tmp.0.join("accel_bundle_manifest.json"), &flat).unwrap();
     assert!(AceConfig::from_bundle_dir(&tmp.0).unwrap().flat_layout);
 
@@ -167,13 +177,9 @@ fn parses_and_validates_dspark_and_short_dit_metadata() {
     ] {
         assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
     }
-    // Fixed (non-varlen) short_dit requires exact 2 + prompt_len + lyrics_len + frames and frames >= 4.
-    let fixed_ok = r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"dit_seq":160}}"#;
-    assert!(AceConfig::from_manifest_json(fixed_ok).is_ok());
-    assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"dit_seq\":160", "\"dit_seq\":159")).is_err());
-    assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":4,\"dit_seq\":36")).is_ok());
-    assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":3,\"dit_seq\":35")).is_err());
-    assert!(AceConfig::from_manifest_json(&fixed_ok.replace("\"frames\":128,\"dit_seq\":160", "\"frames\":2,\"dit_seq\":34")).is_err());
+    // Retired non-varlen legacy `bundle_manifest.json` with short_dit must fail closed.
+    let legacy_fixed = r#"{"target":"v79","capacity":328,"frames":256,"prefill":16,"prompt_len":10,"lyrics_len":20,"dit_seq":288,"short_dit":{"frames":128,"dit_seq":160}}"#;
+    assert!(AceConfig::from_manifest_json(legacy_fixed).is_err());
 }
 
 #[test]
@@ -263,9 +269,12 @@ fn parses_validates_and_defaults_render_profiles_in_both_manifests() {
     assert_eq!(c_accel.render_profiles.balanced, RenderProfiles::default().balanced);
     assert_eq!(c_accel.render_profiles.studio, RenderProfiles::default().studio);
 
-    // 3. bundle_manifest.json supports custom render_profiles including TimeGrid::Explicit.
-    let custom_nested = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"decoder_backend":"vulkan","render_profiles":{"fast":{"loop_depth":2,"dit_steps":4,"grid":{"type":"power","gamma":1.2},"rk2":false,"cache":{"type":"none"}},"balanced":{"loop_depth":1,"dit_steps":8,"grid":{"type":"uniform"},"rk2":true,"cache":{"type":"taylor_seer_dit01","min_steps":4,"skip_steps":[2],"damp_d0":0.75,"damp_d1":0.65}},"studio":{"loop_depth":2,"dit_steps":4,"grid":{"type":"explicit","timesteps":[1.0,0.7,0.4,0.15,0.0]},"rk2":true,"cache":{"type":"none"}}}}"#;
-    let c_nested = AceConfig::from_manifest_json(custom_nested).unwrap();
+    // 3. accel_bundle_manifest.json supports custom render_profiles including TimeGrid::Explicit.
+    let custom_explicit = format!(
+        r#"{{"schema_version":1,"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"render_profiles":{{"fast":{{"loop_depth":2,"dit_steps":4,"grid":{{"type":"power","gamma":1.2}},"rk2":false,"cache":{{"type":"none"}}}},"balanced":{{"loop_depth":1,"dit_steps":8,"grid":{{"type":"uniform"}},"rk2":true,"cache":{{"type":"taylor_seer_dit01","min_steps":4,"skip_steps":[2],"damp_d0":0.75,"damp_d1":0.65}}}},"studio":{{"loop_depth":2,"dit_steps":4,"grid":{{"type":"explicit","timesteps":[1.0,0.7,0.4,0.15,0.0]}},"rk2":true,"cache":{{"type":"none"}}}}}}}}}}"#
+    );
+    let c_nested = AceConfig::from_manifest_json(&custom_explicit).unwrap();
+    let custom_nested = custom_explicit.as_str();
     assert_eq!(c_nested.render_profiles.fast.loop_depth, 2);
     assert_eq!(c_nested.render_profiles.fast.cache, FlowCachePolicy::None {});
     assert_eq!(c_nested.render_profiles.balanced.loop_depth, 1);
@@ -331,7 +340,7 @@ fn parses_validates_and_defaults_render_profiles_in_both_manifests() {
 }
 
 #[test]
-fn parses_validates_ace_v5_npu_decoder_and_backend_resolution() {
+fn rejects_retired_ace_v5_monolithic_dec_tail_manifest() {
     let fp = "85fffbd4f55bbdce2072f2503d3c3b80";
     let npu_json = r#"{
         "schema_version": 1,
@@ -366,63 +375,8 @@ fn parses_validates_ace_v5_npu_decoder_and_backend_resolution() {
     let full = format!(
         r#"{{"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":1152}},"ace_bundle":{{"varlen":true,"capacity":1152,"frames":256,"prompt_max":256,"lyrics_max":384,"text_budget":510,"dit_seq":768,"prefill":16,"dit_masked":true,"front_split":true,"decoder_backend":"vulkan","npu_decoder":{npu_json}}}}}"#
     );
-    let cfg = AceConfig::from_manifest_json(&full).unwrap();
-    let meta = cfg.npu_decoder.as_ref().unwrap();
-    assert_eq!(meta.subgraph_ids(), ["dec_pre", "dec_front", "dec_tail"]);
-
-    // Reject invalid metadata mutations (fail-closed).
-    for bad in [
-        full.replace(r#""schema_version": 1"#, r#""schema_version": 2"#),
-        full.replace(r#""sample_rate": 48000"#, r#""sample_rate": 44100"#),
-        full.replace(r#""stft_scale": 4"#, r#""stft_scale": 2"#),
-        full.replace(r#""freq_bins": 2048"#, r#""freq_bins": 1024"#),
-        full.replace(r#""halo_frames": 2, "stride_frames": 124"#, r#""halo_frames": 64, "stride_frames": 0"#),
-        full.replace(r#""halo_frames": 2, "stride_frames": 124"#, r#""halo_frames": 0, "stride_frames": 128"#),
-        full.replace(r#""stride_frames": 124"#, r#""stride_frames": 120"#),
-        full.replace(r#""input_shape": [128, 128]"#, r#""input_shape": [128, 64]"#),
-        full.replace(r#""output_shape": [2, 1024, 128, 8]"#, r#""output_shape": [1, 1024, 128, 8]"#),
-        full.replace(r#""halo_frames": 5, "stride_frames": 54"#, r#""halo_frames": 0, "stride_frames": 64"#),
-        full.replace(r#""output_shape": [1, 512, 256, 128]"#, r#""output_shape": [1, 512, 128, 128]"#),
-        full.replace(r#""halo_stft": 9, "stride_stft": 46"#, r#""halo_stft": 0, "stride_stft": 64"#),
-        full.replace(r#""stride_stft": 46"#, r#""stride_stft": 48"#),
-        full.replace(r#""num_strips": 16"#, r#""num_strips": 15"#),
-        full.replace(r#""b4_lo": 5, "b4_hi": 19"#, r#""b4_lo": 6, "b4_hi": 20"#),
-        full.replace(r#""input": "x_1""#, r#""input": "x_0""#),
-        full.replace(r#""input": "x_1""#, r#""input": "x_99""#),
-        full.replace(r#""b4_hi": 128, "out_lo": 1920"#, r#""b4_hi": 129, "out_lo": 1920"#),
-        full.replace(r#""b4_lo": 0, "b4_hi": 11"#, r#""b4_lo": 11, "b4_hi": 11"#),
-        full.replace(r#""out_lo": 128, "out_hi": 256"#, r#""out_lo": 120, "out_hi": 256"#),
-        full.replace(r#""out_lo": 1920, "out_hi": 2048"#, r#""out_lo": 1920, "out_hi": 2000"#),
-        full.replace(r#""input": "x_1""#, r#""input": "x_0""#),
-        full.replace(r#""subgraph": "dec_tail""#, r#""subgraph": "dec_pre""#),
-        full.replace(r#""subgraph": "dec_tail""#, r#""subgraph": "../bad""#),
-    ] {
-        assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err for: {bad}");
-    }
-
-    // Backend resolution rules (auto / npu / vulkan / invalid / missing files).
-    let tmp = crate::TempTestDir::new("dec_choice");
-    // Without files: auto -> Vulkan, npu -> Err, vulkan -> Vulkan, bogus -> Err.
-    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
-    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("auto")).unwrap(), DecoderBackendChoice::Vulkan);
-    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("vulkan")).unwrap(), DecoderBackendChoice::Vulkan);
-    assert!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("npu")).is_err());
-    assert!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("metal")).is_err());
-
-    // With all 3 decoder files present: auto -> Npu, npu -> Npu, vulkan -> Vulkan override!
-    for id in meta.subgraph_ids() {
-        std::fs::write(tmp.0.join(format!("{id}.audit.json")), "{}").unwrap();
-        std::fs::write(tmp.0.join(format!("{id}.ctx.onnx")), b"ctx").unwrap();
-    }
-    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Npu);
-    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("npu")).unwrap(), DecoderBackendChoice::Npu);
-    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("VULKAN")).unwrap(), DecoderBackendChoice::Vulkan);
-
-    // Pack without npu_decoder: auto -> Vulkan, npu -> Err.
-    let mut v4_cfg = cfg.clone();
-    v4_cfg.npu_decoder = None;
-    assert_eq!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
-    assert!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, Some("npu")).is_err());
+    let err = AceConfig::from_manifest_json(&full).unwrap_err();
+    assert!(err.to_string().contains("retired"), "expected retired error, got: {err}");
 }
 
 fn encode_b64_std(bytes: &[u8]) -> String {
@@ -620,6 +574,25 @@ fn parses_validates_ace_v6_micro_kernel_and_dspark_append_seqs() {
     ] {
         assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err for mutation");
     }
+
+    // Backend resolution rules (auto / npu / vulkan / invalid / missing files) on ace-v6 micro-kernel.
+    let tmp = crate::TempTestDir::new("dec_choice");
+    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
+    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("auto")).unwrap(), DecoderBackendChoice::Vulkan);
+    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("vulkan")).unwrap(), DecoderBackendChoice::Vulkan);
+    assert!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("npu")).is_err());
+    assert!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("metal")).is_err());
+    for id in meta.subgraph_ids() {
+        std::fs::write(tmp.0.join(format!("{id}.audit.json")), "{}").unwrap();
+        std::fs::write(tmp.0.join(format!("{id}.ctx.onnx")), b"ctx").unwrap();
+    }
+    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Npu);
+    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("npu")).unwrap(), DecoderBackendChoice::Npu);
+    assert_eq!(resolve_decoder_backend_with_env(&cfg, &tmp.0, Some("VULKAN")).unwrap(), DecoderBackendChoice::Vulkan);
+    let mut v4_cfg = cfg;
+    v4_cfg.npu_decoder = None;
+    assert_eq!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, None).unwrap(), DecoderBackendChoice::Vulkan);
+    assert!(resolve_decoder_backend_with_env(&v4_cfg, &tmp.0, Some("npu")).is_err());
 }
 
 #[test]
@@ -684,9 +657,12 @@ fn parses_non_qnn_accel_bundle_generically_and_preserves_qnn_strict_gates() {
         assert!(AceConfig::from_manifest_json(&bad).is_err(), "expected err: {bad}");
     }
 
-    // Legacy include_decoder: Some(true) with decoder_backend omitted stays compatible.
-    let legacy_inc_only = r#"{"target":"v79","capacity":328,"frames":128,"prefill":16,"prompt_len":122,"lyrics_len":27,"dit_seq":279,"include_decoder":true}"#;
-    assert!(AceConfig::from_manifest_json(legacy_inc_only).is_ok());
+    // Legacy include_decoder: Some(true) inside ace_bundle with decoder_backend omitted stays compatible.
+    let fp = "0123456789abcdef0123456789abcdef";
+    let legacy_inc_only = format!(
+        r#"{{"schema_version":1,"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":328}},"ace_bundle":{{"varlen":true,"capacity":328,"frames":128,"prefill":16,"prompt_max":122,"lyrics_max":27,"text_budget":149,"dit_seq":279,"include_decoder":true}}}}"#
+    );
+    assert!(AceConfig::from_manifest_json(&legacy_inc_only).is_ok());
 
     // Runtime verify_against_backend positive/negative checks.
     use std::sync::Arc;

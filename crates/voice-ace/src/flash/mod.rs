@@ -184,40 +184,35 @@ pub(crate) fn npu_decoder_fallback_specs(meta: &config::NpuDecoderMeta) -> Resul
     );
     let b4_c = meta.front.output_shape[1];
     let tail_out = BTreeMap::from([(meta.tail.output.clone(), to_u32(&meta.tail.output_shape)?)]);
-    if let Some(ref mk) = meta.tail.micro_kernel {
-        let lo_w = meta.tail.strips[0].b4_hi - meta.tail.strips[0].b4_lo;
-        let mid_w = meta.tail.strips[1].b4_hi - meta.tail.strips[1].b4_lo;
-        let hi_last = meta.tail.strips.last().ok_or_else(|| invalid("empty tail strips"))?;
-        let hi_w = hi_last.b4_hi - hi_last.b4_lo;
-        map.insert(
-            mk.lo_subgraph.clone(),
-            make_spec(
-                BTreeMap::from([(mk.x_input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, lo_w])?)]),
-                tail_out.clone(),
-            ),
-        );
-        let mut mid_ins = BTreeMap::from([(
-            mk.x_input.clone(),
-            to_u32(&[1, b4_c, meta.tail.stft_frames, mid_w])?,
-        )]);
-        for si in &mk.snake_inputs {
-            mid_ins.insert(si.name.clone(), to_u32(&[1, 1, 1, si.len])?);
-        }
-        map.insert(mk.mid_subgraph.clone(), make_spec(mid_ins, tail_out.clone()));
-        map.insert(
-            mk.hi_subgraph.clone(),
-            make_spec(
-                BTreeMap::from([(mk.x_input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, hi_w])?)]),
-                tail_out,
-            ),
-        );
-    } else {
-        let mut tail_ins = BTreeMap::new();
-        for s in &meta.tail.strips {
-            tail_ins.insert(s.input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, s.b4_hi - s.b4_lo])?);
-        }
-        map.insert(meta.tail.subgraph.clone(), make_spec(tail_ins, tail_out));
+    let mk = meta.tail.micro_kernel.as_ref().ok_or_else(|| {
+        invalid("legacy ace-v5 monolithic dec_tail is retired; micro_kernel is required")
+    })?;
+    let lo_w = meta.tail.strips[0].b4_hi - meta.tail.strips[0].b4_lo;
+    let mid_w = meta.tail.strips[1].b4_hi - meta.tail.strips[1].b4_lo;
+    let hi_last = meta.tail.strips.last().ok_or_else(|| invalid("empty tail strips"))?;
+    let hi_w = hi_last.b4_hi - hi_last.b4_lo;
+    map.insert(
+        mk.lo_subgraph.clone(),
+        make_spec(
+            BTreeMap::from([(mk.x_input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, lo_w])?)]),
+            tail_out.clone(),
+        ),
+    );
+    let mut mid_ins = BTreeMap::from([(
+        mk.x_input.clone(),
+        to_u32(&[1, b4_c, meta.tail.stft_frames, mid_w])?,
+    )]);
+    for si in &mk.snake_inputs {
+        mid_ins.insert(si.name.clone(), to_u32(&[1, 1, 1, si.len])?);
     }
+    map.insert(mk.mid_subgraph.clone(), make_spec(mid_ins, tail_out.clone()));
+    map.insert(
+        mk.hi_subgraph.clone(),
+        make_spec(
+            BTreeMap::from([(mk.x_input.clone(), to_u32(&[1, b4_c, meta.tail.stft_frames, hi_w])?)]),
+            tail_out,
+        ),
+    );
     Ok(map)
 }
 

@@ -8,7 +8,7 @@
 //   - ExecMode::Stateless:         all other static float32 tensor graphs
 #pragma once
 
-#include "cache_identity.h"
+#include "../common/cache_identity.h"
 #include "voice_accel_plugin.h"
 
 #include <algorithm>

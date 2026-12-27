@@ -496,7 +496,7 @@ impl voice_models::factory::TtsFactory for VoxCpmModelFactory {
 
 impl ModelFactory for VoxCpmModelFactory {
     fn supports_arch(&self, arch: &str) -> bool {
-        matches!(ModelArch::from_arch_str(arch), ModelArch::VoxCpm15)
+        matches!(ModelArch::from_arch_str(arch), ModelArch::VoxCpm2)
     }
 
     fn npu_policy(&self) -> NpuPolicy {

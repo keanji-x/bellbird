@@ -150,7 +150,12 @@ mod tests {
     use crate::assets::tests::mini_tokenizer_json;
 
     fn varlen_cfg(cap: usize, p_max: usize, l_max: usize, budget: usize) -> AceConfig {
-        AceConfig::from_manifest_json(&format!(r#"{{"target":"v79","capacity":{cap},"frames":16,"prefill":16,"dit_seq":{},"varlen":true,"prompt_max":{p_max},"lyrics_max":{l_max},"text_budget":{budget}}}"#, budget + 18)).unwrap()
+        let fp = "0123456789abcdef0123456789abcdef";
+        AceConfig::from_manifest_json(&format!(
+            r#"{{"model_fp":"{fp}","target_tag":"qnn:v79","compile_options":{{"htp_arch":"v79","lm_max_seq":{cap}}},"ace_bundle":{{"varlen":true,"capacity":{cap},"frames":16,"prefill":16,"dit_seq":{},"prompt_max":{p_max},"lyrics_max":{l_max},"text_budget":{budget}}}}}"#,
+            budget + 18
+        ))
+        .unwrap()
     }
 
     #[test]

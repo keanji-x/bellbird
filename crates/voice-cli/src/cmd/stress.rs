@@ -10,7 +10,7 @@ use voice_models::text_frontend::split_sentences;
 use voice_runtime::accel::{AccelPolicy, PerfHint};
 use voice_runtime::package::{ModelArch, QttsContainer};
 use voice_runtime::{ModelLoadConfig, VocoderPrecision};
-use voice_voxcpm::accel::resolve_voxcpm_htp_bundle;
+use voice_voxcpm::accel::resolve_voxcpm_accel_bundle;
 use voice_voxcpm::{VoxCpm15Dims, VoxCpm15Engine, VoxCpmGenerateConfig, VoxCpmSharedCache};
 
 use super::{parse_optional_u64_flag, read_stream_to_f32, STRESS_NOVEL_PARAGRAPHS};
@@ -74,7 +74,7 @@ pub(crate) fn run_stress(args: &[String]) {
             eprintln!("Failed to open .qtts {qtts_path}: {e}");
             std::process::exit(2);
         });
-        if container.arch() != ModelArch::VoxCpm15 {
+        if container.arch() != ModelArch::VoxCpm2 {
             eprintln!(
                 "--timesteps/--seed offline stress path is only supported for voxcpm models (got {})",
                 container.arch()
@@ -88,12 +88,13 @@ pub(crate) fn run_stress(args: &[String]) {
             .expect("open/build repack cache");
         let repack_ms = t_repack.elapsed().as_secs_f64() * 1000.0;
         let dims_preview = VoxCpm15Dims::from_qtts(&container).expect("parse VoxCPM dims");
-        let htp_bundle = resolve_voxcpm_htp_bundle(
+        let htp_bundle = resolve_voxcpm_accel_bundle(
             &profile,
             &repack_dir,
             container.model_fingerprint,
             dims_preview.dit_mean_mode,
             &accel_cfg,
+            None,
         );
         println!(
             "\n=== Sustained Chapter Stress Test: arch={} execution_profile={} htp_perf={} paragraphs={} chars={} open={:.2}ms repack={:.2}ms (hit={}) ===",

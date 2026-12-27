@@ -22,7 +22,7 @@ mod tests;
 
 pub(crate) use plugin::resolve_voxcpm_accel_bundle_with_publish;
 pub use plugin::{
-    resolve_voxcpm_accel_bundle, resolve_voxcpm_htp_bundle, PluginLmBackbone, PluginLocDiTSolver,
+    resolve_voxcpm_accel_bundle, PluginLmBackbone, PluginLocDiTSolver,
     PluginPatchEncoder,
 };
 

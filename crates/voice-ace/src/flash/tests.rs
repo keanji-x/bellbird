@@ -619,7 +619,7 @@ fn select_decoder_perf_hint_and_fallback_specs_contract() {
             Ok(Arc::new(NoopSg { h: self.0.clone(), info }))
         }
     }
-    let meta = config::NpuDecoderMeta {
+    let meta_v5 = config::NpuDecoderMeta {
         schema_version: 1, sample_rate: 48_000, stft_scale: 4, freq_bins: 2048,
         pre: config::NpuDecoderPreMeta {
             subgraph: "dec_pre".into(), input: "latent".into(), output: "pre_out".into(),
@@ -637,6 +637,39 @@ fn select_decoder_perf_hint_and_fallback_specs_contract() {
             strips: vec![config::NpuDecoderStripMeta { input: "x_0".into(), b4_lo: 0, b4_hi: 8, out_lo: 0, out_hi: 2048 }],
             micro_kernel: None,
         },
+    };
+    assert!(npu_decoder_fallback_specs(&meta_v5).is_err(), "retired ace-v5 monolithic dec_tail must fail");
+    let snake_raw = [0u8; 2 * 2 * 4 * 4];
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for ch in snake_raw.chunks(3) {
+        let (a, b, c) = (ch[0] as usize, *ch.get(1).unwrap_or(&0) as usize, *ch.get(2).unwrap_or(&0) as usize);
+        b64.push(TBL[a >> 2] as char);
+        b64.push(TBL[((a & 3) << 4) | (b >> 4)] as char);
+        b64.push(if ch.len() > 1 { TBL[((b & 15) << 2) | (c >> 6)] as char } else { '=' });
+        b64.push(if ch.len() > 2 { TBL[c & 63] as char } else { '=' });
+    }
+    let meta = config::NpuDecoderMeta {
+        tail: config::NpuDecoderTailMeta {
+            subgraph: "dec_tail_mid".into(), output: "spectrum".into(), output_shape: [1, 2, 16, 512],
+            stft_frames: 16, halo_stft: 2, stride_stft: 12, num_strips: 4, b4_freq_bins: 8,
+            strips: vec![
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 0, b4_hi: 2, out_lo: 0, out_hi: 512 },
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 2, b4_hi: 4, out_lo: 512, out_hi: 1024 },
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 4, b4_hi: 6, out_lo: 1024, out_hi: 1536 },
+                config::NpuDecoderStripMeta { input: "x".into(), b4_lo: 6, b4_hi: 8, out_lo: 1536, out_hi: 2048 },
+            ],
+            micro_kernel: Some(config::NpuDecoderMicroKernelMeta {
+                lo_subgraph: "dec_tail_lo".into(),
+                mid_subgraph: "dec_tail_mid".into(),
+                hi_subgraph: "dec_tail_hi".into(),
+                x_input: "x".into(),
+                snake_table_shape: [2, 2, 4],
+                snake_inputs: vec![config::NpuDecoderSnakeInputMeta { name: "a".into(), row: 0, offset: 0, len: 4 }],
+                mid_snake_f32_le_b64: b64,
+            }),
+        },
+        ..meta_v5
     };
     let fb: BTreeMap<String, FallbackSpec> = npu_decoder_fallback_specs(&meta)
         .unwrap()

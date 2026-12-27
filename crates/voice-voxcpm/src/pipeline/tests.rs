@@ -1776,3 +1776,117 @@ fn retired_voxcpm15_qtts_is_rejected_and_voxcpm2_dims_parse() {
     assert_eq!(dims.sample_rate, 48_000);
     assert_eq!(dims.hidden_size, 16);
 }
+
+#[test]
+fn send_batch_cancellable_wakes_on_signal_and_cancel() {
+    use super::batch::send_batch_cancellable;
+    use voice_runtime::stream::SignalEpoch;
+
+    let (tx, rx) = mpsc::sync_channel::<BatchStreamItem>(1);
+    let signal = Arc::new(SignalEpoch::new());
+    let cancel = CancelToken::new();
+    assert!(send_batch_cancellable(&tx, BatchStreamItem::Done, &cancel, &signal));
+
+    // 1. Backpressure on full queue wakes immediately once receiver drains and notifies.
+    let tx_w = tx.clone();
+    let sig_w = Arc::clone(&signal);
+    let c_w = cancel.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        let ok = send_batch_cancellable(&tx_w, BatchStreamItem::Done, &c_w, &sig_w);
+        done_tx.send(ok).unwrap();
+    });
+    assert_eq!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    assert!(matches!(rx.recv(), Ok(BatchStreamItem::Done)));
+    signal.notify();
+    assert!(done_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap());
+    producer.join().unwrap();
+
+    // 2. External cancel unblocks a blocked full-queue sender cleanly.
+    let c2 = CancelToken::new();
+    let c2_w = c2.clone();
+    let sig_w2 = Arc::clone(&signal);
+    let (done_tx2, done_rx2) = mpsc::channel();
+    let producer2 = std::thread::spawn(move || {
+        let ok = send_batch_cancellable(&tx, BatchStreamItem::Done, &c2_w, &sig_w2);
+        done_tx2.send(ok).unwrap();
+    });
+    assert_eq!(
+        done_rx2.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    c2.cancel();
+    assert!(!done_rx2.recv_timeout(std::time::Duration::from_secs(1)).unwrap());
+    producer2.join().unwrap();
+}
+
+#[test]
+fn acquire_style_anchor_permit_wakes_on_signal_and_cancel() {
+    use super::resident::acquire_style_anchor_permit;
+    use std::sync::atomic::AtomicBool;
+    use voice_runtime::stream::SignalEpoch;
+
+    // 1. Wakes promptly on signal.notify() instead of sleeping the full step interval.
+    let signal = Arc::new(SignalEpoch::new());
+    let ready = Arc::new(AtomicBool::new(false));
+    let cancel = CancelToken::new();
+    let sig_w = Arc::clone(&signal);
+    let ready_w = Arc::clone(&ready);
+    let c_w = cancel.clone();
+    let (done_tx, done_rx) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let res = acquire_style_anchor_permit(
+            &c_w,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+            &sig_w,
+            || {
+                if ready_w.load(Ordering::Acquire) {
+                    Ok(7usize)
+                } else {
+                    Err(TtsError::Internal("busy".into()))
+                }
+            },
+        );
+        done_tx.send(res).unwrap();
+    });
+    assert_eq!(
+        done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    let t0 = std::time::Instant::now();
+    ready.store(true, Ordering::Release);
+    signal.notify();
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), Ok(7));
+    assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    waiter.join().unwrap();
+
+    // 2. External cancel returns TtsError::Cancelled promptly.
+    let c2 = CancelToken::new();
+    let c2_w = c2.clone();
+    let sig_w2 = Arc::clone(&signal);
+    let (done_tx2, done_rx2) = mpsc::channel();
+    let waiter2 = std::thread::spawn(move || {
+        let res: Result<(), TtsError> = acquire_style_anchor_permit(
+            &c2_w,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(15),
+            &sig_w2,
+            || Err(TtsError::Internal("busy".into())),
+        );
+        done_tx2.send(res).unwrap();
+    });
+    assert_eq!(
+        done_rx2.recv_timeout(std::time::Duration::from_millis(25)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    c2.cancel();
+    assert_eq!(
+        done_rx2.recv_timeout(std::time::Duration::from_secs(1)).unwrap(),
+        Err(TtsError::Cancelled)
+    );
+    waiter2.join().unwrap();
+}

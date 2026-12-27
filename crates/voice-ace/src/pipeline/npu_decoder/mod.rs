@@ -4,7 +4,6 @@
 mod istft_pipe;
 mod ring;
 mod runner;
-mod v5_tail;
 mod v6_micro_kernel;
 
 use std::sync::mpsc;
@@ -80,18 +79,12 @@ pub(crate) fn estimate_npu_decoder_rss_bytes(meta: &NpuDecoderMeta) -> Option<u6
         let se = b4_c.checked_mul(meta.tail.stft_frames)?.checked_mul(strip_w)?;
         scratch_elems = scratch_elems.checked_add(se)?;
     }
-    let snake_elems = match &meta.tail.micro_kernel {
-        Some(mk) => {
-            let [r, p, c] = mk.snake_table_shape;
-            r.checked_mul(p)?.checked_mul(c)?
-        }
-        None => 0,
+    let snake_elems = {
+        let mk = meta.tail.micro_kernel.as_ref()?;
+        let [r, p, c] = mk.snake_table_shape;
+        r.checked_mul(p)?.checked_mul(c)?
     };
-    let tail_out_w = if meta.tail.micro_kernel.is_some() {
-        meta.tail.output_shape[3]
-    } else {
-        meta.freq_bins
-    };
+    let tail_out_w = meta.tail.output_shape[3];
     let pre_out_elems = ACE_CHANNELS.checked_mul(pre_c)?.checked_mul(meta.pre.frames)?.checked_mul(pre_w)?;
     let front_out_elems = b4_c.checked_mul(b4_t)?.checked_mul(b4_w)?;
     let tail_out_elems = ACE_CHANNELS.checked_mul(meta.tail.stft_frames)?.checked_mul(tail_out_w)?;
@@ -180,15 +173,11 @@ impl NpuAceDecoder {
                 .ok_or_else(|| invalid("NPU vocoder scratch buffer element count overflow"))?;
             strip_elems_list.push(se);
         }
-        let mid_snake_table = match &meta.tail.micro_kernel {
-            Some(mk) => mk.decode_snake_table()?,
-            None => Vec::new(),
-        };
-        let tail_out_w = if meta.tail.micro_kernel.is_some() {
-            meta.tail.output_shape[3]
-        } else {
-            meta.freq_bins
-        };
+        let mk = meta.tail.micro_kernel.as_ref().ok_or_else(|| {
+            invalid("legacy ace-v5 monolithic dec_tail is retired; micro_kernel is required")
+        })?;
+        let mid_snake_table = mk.decode_snake_table()?;
+        let tail_out_w = meta.tail.output_shape[3];
         let pre_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, pre_c, meta.pre.frames, pre_w], "pre_out")?;
         let front_out_elems = Self::checked_scratch_elems(&[b4_c, b4_t, b4_w], "front_out")?;
         let tail_out_elems = Self::checked_scratch_elems(&[ACE_CHANNELS, meta.tail.stft_frames, tail_out_w], "tail_out")?;
@@ -324,11 +313,6 @@ impl NpuAceDecoder {
         self.apply_skip_decode_base(skip_samples);
     }
 
-    #[cfg(test)]
-    pub(crate) fn emitted_samples(&self) -> usize {
-        self.emitted_samples
-    }
-
     fn verify_output(
         name: &str,
         out: &[f32],
@@ -364,8 +348,7 @@ impl NpuAceDecoder {
         let tail_stride = self.meta.tail.stride_stft;
         let freq_bins = self.meta.freq_bins;
         let base_stft = self.base_lat * self.meta.stft_scale;
-        let is_micro = self.meta.tail.micro_kernel.is_some();
-        let strip_out_w = if is_micro { self.meta.tail.output_shape[3] } else { freq_bins };
+        let strip_out_w = self.meta.tail.output_shape[3];
         let expected_tail_out = ACE_CHANNELS * tail_t * strip_out_w;
         let preverified = runner.outputs_preverified_finite();
 
@@ -439,37 +422,21 @@ impl NpuAceDecoder {
                 if let (Some(p), Some(t0)) = (perf.as_deref_mut(), t_sl) {
                     p.tail_slice_us += crate::perf::elapsed_us(t0);
                 }
-                if is_micro {
-                    self.run_v6_micro_kernel_tail_tile(
-                        runner,
-                        side,
-                        local_t_lo,
-                        valid_t,
-                        src_plane,
-                        chunk_plane,
-                        freq_bins,
-                        strip_out_w,
-                        expected_tail_out,
-                        preverified,
-                        cancel,
-                        perf.as_deref_mut(),
-                        &mut spec_buf,
-                    )?;
-                } else {
-                    self.run_v5_monolithic_tail_tile(
-                        runner,
-                        side,
-                        local_t_lo,
-                        src_plane,
-                        chunk_plane,
-                        freq_bins,
-                        expected_tail_out,
-                        preverified,
-                        cancel,
-                        perf.as_deref_mut(),
-                        &mut spec_buf,
-                    )?;
-                }
+                self.run_v6_micro_kernel_tail_tile(
+                    runner,
+                    side,
+                    local_t_lo,
+                    valid_t,
+                    src_plane,
+                    chunk_plane,
+                    freq_bins,
+                    strip_out_w,
+                    expected_tail_out,
+                    preverified,
+                    cancel,
+                    perf.as_deref_mut(),
+                    &mut spec_buf,
+                )?;
             }
 
             if cancel.is_cancelled() {
