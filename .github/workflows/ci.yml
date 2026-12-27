@@ -178,6 +178,7 @@ jobs:
             tools/litert-export/test_export_ming_litert.py \
             tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
             tools/ace-flash/npu/tests/test_vk_decoder.py \
+            tools/ace-flash/coreml/tests/test_coreml_16slot.py \
             tools/bellbird-prof/bellbird_prof/tests
 
       - name: Install Rust stable toolchain

@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Cross-generation compatibility gate for 16-slot Apple Silicon CoreML bundles.
+
+Performs:
+  1. Static 16-slot bundle verification (Linux & macOS), matching `bundle.rs`:
+     - Validates `accel_bundle_manifest.json` (`coreml:ane`, `varlen=true`, `dspark`, no `htp_arch`)
+     - Requires `cpu_stages.qtts` (non-empty regular non-symlink file, matching `model_fp`)
+     - Requires all 20 `<id>.audit.json` files (non-symlink, 1..=64 KiB JSON object)
+     - Requires all 16 core ANE `.mlmodelc` dirs + `head.mlmodelc` (17 `.mlmodelc` dirs total)
+     - Full `.mlmodelc` tree check matching `bundle.rs`: no symlinks, no special files,
+       no empty dirs, no zero-byte files, depth <= 8, entries <= 2048
+     - Forbids `vocoder_128.mlmodelc`, single-shard `dit{0,1,2}.mlmodelc`, illegal `_c`..`_z`
+       or disallowed sub-shards, and all 8 CPU-hosted `.mlmodelc` dirs
+     - Requires non-empty regular `dspark_markov.bin`
+  2. Optional runtime CoreML audit (macOS with `--audit-bin <coreml_audit>`):
+     - Explicitly passes steady-state `--function` and `--compute-units cpu_and_ne`
+     - Validates returned `function`, `compute_units`, and finite metrics (rejects `NaN`/`Inf`)
+     - Asserts `ANE >= 95%`, warm load `< 500 ms`, warm memory `< 120 MiB`, and `cos >= 0.995`
+       (when `cos` is reported or supplied via `--parity-json`)
+     - Tracks exact `com.apple.e5rt.e5bundlecache` `.bundle` name sets across two rounds to
+       detect LRU eviction/replacement (`round1 <= round2`) and enforce delta `<= 32` bundles
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+for _p in (str(REPO_ROOT / "tools" / "ace-flash"), str(REPO_ROOT / "tools" / "qtts-packer")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from coreml.manifest_gen import (  # noqa: E402
+    BASE_LOGICAL_SUBGRAPHS,
+    DSPARK_LOGICAL_SUBGRAPHS,
+    validate_bundle_dims,
+)
+from coreml.pack_cpu_stages import CPU_STAGES_FILENAME, validate_model_fp_hex  # noqa: E402
+from coreml.quant_rules import (  # noqa: E402
+    MAX_E5RT_BUNDLES_STEADY,
+    SLOT16_CHAINED_DIT_SUBGRAPHS,
+    SLOT16_CORE_ANE_SUBGRAPHS,
+    SLOT16_FORBIDDEN_SUBGRAPHS,
+    SLOT16_LAZY_FALLBACK_SUBGRAPHS,
+)
+from qtts_packer.header import read_qtts_header  # noqa: E402
+
+# Bounds matching `crates/voice-apple-coreml/src/bundle.rs`.
+MAX_MLMODELC_DEPTH = 8
+MAX_MLMODELC_ENTRIES = 2048
+MAX_AUDIT_JSON_BYTES = 64 * 1024
+
+MIN_ANE_COVERAGE_PCT = 95.0
+MAX_WARM_LOAD_MS = 500.0
+MAX_WARM_MEM_MIB = 120.0
+MIN_COS_SIMILARITY = 0.995
+
+REQUIRED_MLMODELC_SUBGRAPHS: tuple[str, ...] = (
+    *SLOT16_CORE_ANE_SUBGRAPHS,
+    *SLOT16_LAZY_FALLBACK_SUBGRAPHS,
+)
+
+# Steady-state CoreML function routing matching `crates/voice-apple-coreml/src/backend.rs`.
+STEADY_AUDIT_FUNCTIONS: dict[str, str | None] = {
+    **{f"music{i}": "verify_8" for i in range(6)},
+    "head_raw": "n8",
+    "dspark_append": "n4",
+    "dspark_draft": None,
+    "dit0_a": None,
+    "dit0_b": None,
+    "dit1_a": None,
+    "dit1_b": None,
+    "dit2_a": None,
+    "dit2_b": None,
+    "vocoder_256": None,
+}
+
+_CHAINABLE_LOGICAL_IDS = frozenset(
+    {"prompt0", "prompt1", "lyrics0", "lyrics1", "dit0", "dit1", "dit2", "tail"}
+)
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def validate_mlmodelc_tree(path: Path) -> list[str]:
+    """Validate a compiled `.mlmodelc` directory tree strictly matching Rust `bundle.rs`."""
+    errors: list[str] = []
+    if path.is_symlink() or not path.is_dir():
+        return [f"CoreML model must be a real non-symlink directory: {path.name}"]
+
+    entries = 0
+    files = 0
+    total_bytes = 0
+    stack: list[tuple[Path, int]] = [(path, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > MAX_MLMODELC_DEPTH:
+            errors.append(f"{path.name}: exceeds max depth {MAX_MLMODELC_DEPTH}")
+            return errors
+        try:
+            children = list(cur.iterdir())
+        except OSError as exc:
+            errors.append(f"{path.name}: cannot list {cur.name}: {exc}")
+            return errors
+        for child in children:
+            entries += 1
+            if entries > MAX_MLMODELC_ENTRIES:
+                errors.append(f"{path.name}: exceeds max entry count {MAX_MLMODELC_ENTRIES}")
+                return errors
+            try:
+                st = child.lstat()
+            except OSError as exc:
+                errors.append(f"{path.name}: cannot stat {child.name}: {exc}")
+                continue
+            mode = st.st_mode
+            import stat
+
+            if stat.S_ISLNK(mode):
+                errors.append(f"{path.name}: symlink rejected inside .mlmodelc: {child.relative_to(path)}")
+            elif stat.S_ISDIR(mode):
+                if depth + 1 > MAX_MLMODELC_DEPTH:
+                    errors.append(f"{path.name}: exceeds max depth {MAX_MLMODELC_DEPTH}")
+                    return errors
+                stack.append((child, depth + 1))
+            elif stat.S_ISREG(mode):
+                if st.st_size == 0:
+                    errors.append(f"{path.name}: zero-byte file rejected: {child.relative_to(path)}")
+                files += 1
+                total_bytes += st.st_size
+            else:
+                errors.append(f"{path.name}: unsupported special file rejected: {child.relative_to(path)}")
+
+    if files == 0 or total_bytes == 0:
+        errors.append(f"{path.name}: empty CoreML model directory")
+    return errors
+
+
+def _check_illegal_subshards(bundle_dir: Path) -> list[str]:
+    errors: list[str] = []
+    for entry in sorted(bundle_dir.iterdir()):
+        if not entry.name.endswith(".mlmodelc"):
+            continue
+        stem = entry.name[: -len(".mlmodelc")]
+        if "_" not in stem:
+            continue
+        prefix, suffix = stem.rsplit("_", 1)
+        if len(suffix) != 1 or not ("a" <= suffix <= "z"):
+            continue
+        if prefix not in _CHAINABLE_LOGICAL_IDS:
+            errors.append(f"disallowed physical sub-shard for `{prefix}`: {entry.name}")
+        elif suffix not in ("a", "b"):
+            errors.append(f"illegal sub-shard suffix `_{suffix}` for `{prefix}` (only _a/_b allowed): {entry.name}")
+    return errors
+
+
+def validate_16slot_bundle_static(bundle_dir: Path) -> list[str]:
+    """Validate a 16-slot CoreML bundle directory strictly read-only.
+
+    Returns a list of error strings (empty list means PASS).
+    """
+    errors: list[str] = []
+    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        return [f"bundle_dir must be a real non-symlink directory: {bundle_dir}"]
+
+    manifest_path = bundle_dir / "accel_bundle_manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return [f"missing or symlinked accel_bundle_manifest.json in {bundle_dir}"]
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return [f"malformed accel_bundle_manifest.json: {exc}"]
+
+    if not isinstance(manifest, dict):
+        return ["accel_bundle_manifest.json root must be an object"]
+    if manifest.get("backend_id") != "coreml" or manifest.get("target_tag") != "coreml:ane":
+        errors.append(
+            f"expected backend_id='coreml' and target_tag='coreml:ane', got "
+            f"backend_id={manifest.get('backend_id')!r}, target_tag={manifest.get('target_tag')!r}"
+        )
+    if isinstance(manifest.get("compile_options"), dict) and "htp_arch" in manifest["compile_options"]:
+        errors.append("coreml bundle must not specify compile_options.htp_arch")
+
+    model_fp = manifest.get("model_fp")
+    try:
+        if not isinstance(model_fp, str):
+            raise ValueError("missing model_fp")
+        validate_model_fp_hex(model_fp)
+    except ValueError as exc:
+        errors.append(str(exc))
+        model_fp = None
+
+    ace = manifest.get("ace_bundle")
+    if not isinstance(ace, dict):
+        errors.append("missing ace_bundle object in manifest")
+    else:
+        if ace.get("varlen") is not True:
+            errors.append("ace_bundle.varlen must be true")
+        if not isinstance(ace.get("dspark"), dict):
+            errors.append("16-slot bundle requires ace_bundle.dspark metadata")
+        else:
+            required_int_fields = (
+                "capacity",
+                "frames",
+                "prefill",
+                "prompt_max",
+                "lyrics_max",
+                "text_budget",
+                "dit_seq",
+            )
+            missing_or_bad = [
+                k
+                for k in required_int_fields
+                if k not in ace or not isinstance(ace[k], int) or isinstance(ace[k], bool)
+            ]
+            if missing_or_bad:
+                errors.append(
+                    f"ace_bundle missing or non-integer required field(s): {missing_or_bad}"
+                )
+            else:
+                dspark = ace["dspark"]
+                append_seqs = dspark.get("append_seqs", [dspark.get("append_seq", 1)])
+                try:
+                    validate_bundle_dims(
+                        capacity=ace["capacity"],
+                        frames=ace["frames"],
+                        prefill=ace["prefill"],
+                        prompt_max=ace["prompt_max"],
+                        lyrics_max=ace["lyrics_max"],
+                        text_budget=ace["text_budget"],
+                        dit_seq=ace["dit_seq"],
+                        append_seqs=append_seqs,
+                    )
+                except ValueError as exc:
+                    errors.append(f"invalid ace_bundle dims: {exc}")
+
+    # Verify cpu_stages.qtts presence, non-symlink regular file, and header fingerprint binding.
+    cpu_qtts = bundle_dir / CPU_STAGES_FILENAME
+    if cpu_qtts.is_symlink() or not cpu_qtts.is_file():
+        errors.append(f"missing or symlinked {CPU_STAGES_FILENAME}")
+    elif cpu_qtts.stat().st_size == 0:
+        errors.append(f"{CPU_STAGES_FILENAME} is empty")
+    elif model_fp is not None:
+        try:
+            hdr = read_qtts_header(cpu_qtts, verify_crc=True)
+            if hdr["model_fp_hex"].lower() != model_fp:
+                errors.append(
+                    f"{CPU_STAGES_FILENAME} header fingerprint {hdr['model_fp_hex']} != manifest {model_fp}"
+                )
+            meta_fp = (hdr["metadata"].get("model_config") or {}).get("model_fp")
+            if meta_fp is not None and meta_fp != model_fp:
+                errors.append(
+                    f"{CPU_STAGES_FILENAME} metadata model_fp {meta_fp!r} != manifest {model_fp}"
+                )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"invalid {CPU_STAGES_FILENAME}: {exc}")
+
+    # Verify all 20 logical subgraph audits exist, are bounded <= 64 KiB, and parse as JSON objects.
+    expected_logical = set(BASE_LOGICAL_SUBGRAPHS) | set(DSPARK_LOGICAL_SUBGRAPHS)
+    declared = manifest.get("subgraphs")
+    if isinstance(declared, list):
+        declared_set = set(declared)
+    elif isinstance(declared, dict):
+        declared_set = set(declared.keys())
+    else:
+        declared_set = set()
+        errors.append("manifest subgraphs must be a list or object")
+
+    missing_declared = sorted(expected_logical - declared_set)
+    if missing_declared:
+        errors.append(f"manifest missing required logical subgraphs: {missing_declared}")
+
+    for sg_id in sorted(expected_logical):
+        audit_path = bundle_dir / f"{sg_id}.audit.json"
+        if audit_path.is_symlink() or not audit_path.is_file():
+            errors.append(f"missing or symlinked audit JSON: {audit_path.name}")
+            continue
+        size = audit_path.stat().st_size
+        if size == 0 or size > MAX_AUDIT_JSON_BYTES:
+            errors.append(f"audit JSON size {size} out of bounds (1..={MAX_AUDIT_JSON_BYTES}): {audit_path.name}")
+            continue
+        try:
+            doc = json.loads(audit_path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                errors.append(f"audit JSON must be an object: {audit_path.name}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"malformed audit JSON {audit_path.name}: {exc}")
+
+    # Require all 16 core ANE .mlmodelc dirs + head.mlmodelc (17 total) and validate every tree.
+    for name in REQUIRED_MLMODELC_SUBGRAPHS:
+        p = bundle_dir / f"{name}.mlmodelc"
+        tree_errs = validate_mlmodelc_tree(p)
+        errors.extend(tree_errs)
+
+    # Check illegal/unexpected physical sub-shards.
+    errors.extend(_check_illegal_subshards(bundle_dir))
+
+    # Forbid single-shard dit{0,1,2}.mlmodelc in 16-slot safe-envelope mode.
+    for dit_id in SLOT16_CHAINED_DIT_SUBGRAPHS:
+        single = bundle_dir / f"{dit_id}.mlmodelc"
+        if single.exists() or single.is_symlink():
+            errors.append(f"forbidden single-shard DiT model (must use _a/_b): {single.name}")
+
+    # Forbid vocoder_128 and all 8 CPU-hosted .mlmodelc models.
+    for bad in SLOT16_FORBIDDEN_SUBGRAPHS:
+        p = bundle_dir / f"{bad}.mlmodelc"
+        if p.exists() or p.is_symlink():
+            errors.append(f"forbidden .mlmodelc in 16-slot bundle: {p.name}")
+
+    # Require dspark_markov.bin.
+    mk = bundle_dir / "dspark_markov.bin"
+    if mk.is_symlink() or not mk.is_file() or mk.stat().st_size == 0:
+        errors.append("missing, symlinked, or empty dspark_markov.bin")
+
+    return errors
+
+
+def _list_e5rt_bundles(cache_dir: Path | None) -> set[str] | None:
+    if cache_dir is None:
+        return None
+    if not cache_dir.is_dir():
+        return set()
+    return {
+        str(p.relative_to(cache_dir))
+        for p in cache_dir.rglob("*.bundle")
+        if p.is_dir() or p.is_file()
+    }
+
+
+def _build_audit_cmd(audit_bin: Path, mlc: Path, function_name: str | None) -> list[str]:
+    cmd = [str(audit_bin), "bench-json", str(mlc), "--compute-units", "cpu_and_ne"]
+    if function_name is not None:
+        cmd.extend(["--function", function_name])
+    return cmd
+
+
+def _validate_audit_row(
+    name: str,
+    row: Any,
+    *,
+    expected_fn: str | None,
+    min_ane_pct: float,
+    max_warm_ms: float,
+    max_warm_mem_mib: float,
+    min_cos: float,
+) -> list[str]:
+    errs: list[str] = []
+    if not isinstance(row, dict):
+        return [f"{name}: audit JSON must be an object"]
+
+    got_cu = row.get("compute_units")
+    if got_cu != "cpu_and_ne":
+        errs.append(f"{name}: compute_units={got_cu!r} != 'cpu_and_ne'")
+
+    got_fn = row.get("function")
+    if expected_fn is not None:
+        if got_fn != expected_fn:
+            errs.append(f"{name}: function={got_fn!r} != expected {expected_fn!r}")
+    elif got_fn not in (None, "main"):
+        errs.append(f"{name}: unexpected function={got_fn!r} for single-function model")
+
+    for metric in ("ane_pct", "warm_load_ms", "warm_mem_mib"):
+        val = row.get(metric)
+        if not _is_finite_number(val):
+            errs.append(f"{name}: metric `{metric}` missing or non-finite ({val!r})")
+
+    if _is_finite_number(row.get("ane_pct")) and float(row["ane_pct"]) < min_ane_pct:
+        errs.append(f"{name}: ane_pct={float(row['ane_pct']):.1f}% < {min_ane_pct:.1f}%")
+    if _is_finite_number(row.get("warm_load_ms")) and float(row["warm_load_ms"]) > max_warm_ms:
+        errs.append(f"{name}: warm_load_ms={float(row['warm_load_ms']):.1f} > {max_warm_ms:.1f}")
+    if _is_finite_number(row.get("warm_mem_mib")) and float(row["warm_mem_mib"]) > max_warm_mem_mib:
+        errs.append(f"{name}: warm_mem_mib={float(row['warm_mem_mib']):.1f} > {max_warm_mem_mib:.1f}")
+
+    if "cos" in row:
+        cos_val = row.get("cos")
+        if not _is_finite_number(cos_val):
+            errs.append(f"{name}: metric `cos` non-finite ({cos_val!r})")
+        elif float(cos_val) < min_cos:
+            errs.append(f"{name}: cos={float(cos_val):.6f} < {min_cos:.6f}")
+
+    return errs
+
+
+def _validate_parity_json(parity_path: Path, min_cos: float) -> tuple[dict[str, float], list[str]]:
+    errs: list[str] = []
+    values: dict[str, float] = {}
+    if parity_path.is_symlink() or not parity_path.is_file():
+        return values, [f"missing or symlinked parity JSON: {parity_path}"]
+    try:
+        doc = json.loads(parity_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return values, [f"malformed parity JSON {parity_path}: {exc}"]
+    if not isinstance(doc, dict) or not doc:
+        return values, ["parity JSON must be a non-empty object mapping name -> {cos} or float"]
+    for name, entry in doc.items():
+        cos_val = entry.get("cos") if isinstance(entry, dict) else entry
+        if not _is_finite_number(cos_val):
+            errs.append(f"parity[{name}]: non-finite cos ({cos_val!r})")
+            continue
+        fval = float(cos_val)
+        values[name] = fval
+        if fval < min_cos:
+            errs.append(f"parity[{name}]: cos={fval:.6f} < {min_cos:.6f}")
+
+    missing_targets = sorted(set(SLOT16_CORE_ANE_SUBGRAPHS) - set(doc.keys()))
+    if missing_targets:
+        errs.append(f"parity JSON missing required core ANE target(s): {missing_targets}")
+    return values, errs
+
+
+def run_runtime_audit(
+    bundle_dir: Path,
+    audit_bin: Path,
+    *,
+    e5rt_cache_dir: Path | None = None,
+    parity_json: Path | None = None,
+    require_parity: bool = False,
+    min_ane_pct: float = MIN_ANE_COVERAGE_PCT,
+    max_warm_ms: float = MAX_WARM_LOAD_MS,
+    max_warm_mem_mib: float = MAX_WARM_MEM_MIB,
+    min_cos: float = MIN_COS_SIMILARITY,
+    max_e5rt_delta: int = MAX_E5RT_BUNDLES_STEADY,
+) -> dict[str, Any]:
+    """Run two-round macOS `coreml_audit` per core ANE model with strict eviction & parity gates."""
+    failures: list[str] = []
+    before_set: set[str] | None = None
+    if e5rt_cache_dir is not None:
+        if e5rt_cache_dir.is_symlink() or not e5rt_cache_dir.is_dir():
+            return {
+                "models": {},
+                "e5rt_bundle_delta": None,
+                "e5rt_evicted": [],
+                "parity": {},
+                "parity_verified": False,
+                "failures": [f"e5rt cache dir does not exist or is not a real directory: {e5rt_cache_dir}"],
+            }
+        before_set = _list_e5rt_bundles(e5rt_cache_dir)
+
+    round1_results: dict[str, Any] = {}
+    round2_results: dict[str, Any] = {}
+
+    def _run_round(target: dict[str, Any], label: str, *, enforce_metrics: bool) -> None:
+        for name in SLOT16_CORE_ANE_SUBGRAPHS:
+            mlc = bundle_dir / f"{name}.mlmodelc"
+            expected_fn = STEADY_AUDIT_FUNCTIONS[name]
+            cmd = _build_audit_cmd(audit_bin, mlc, expected_fn)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                failures.append(f"{name} ({label}): audit_bin exited {proc.returncode}: {proc.stderr.strip()}")
+                continue
+            try:
+                row = json.loads(proc.stdout)
+            except json.JSONDecodeError as exc:
+                failures.append(f"{name} ({label}): invalid audit JSON output: {exc}")
+                continue
+            target[name] = row
+            if enforce_metrics:
+                failures.extend(
+                    _validate_audit_row(
+                        name,
+                        row,
+                        expected_fn=expected_fn,
+                        min_ane_pct=min_ane_pct,
+                        max_warm_ms=max_warm_ms,
+                        max_warm_mem_mib=max_warm_mem_mib,
+                        min_cos=min_cos,
+                    )
+                )
+
+    _run_round(round1_results, "round1", enforce_metrics=False)
+    after_round1_set = _list_e5rt_bundles(e5rt_cache_dir)
+    _run_round(round2_results, "round2", enforce_metrics=True)
+    after_round2_set = _list_e5rt_bundles(e5rt_cache_dir)
+
+    e5rt_delta: int | None = None
+    e5rt_evicted: list[str] = []
+    if before_set is not None and after_round1_set is not None and after_round2_set is not None:
+        observed = after_round1_set | after_round2_set
+        if not observed:
+            failures.append(
+                f"e5bundlecache snapshot observed zero .bundle entries in {e5rt_cache_dir}; cannot verify zero eviction"
+            )
+        evicted = after_round1_set - after_round2_set
+        e5rt_evicted = sorted(evicted)
+        if evicted:
+            failures.append(
+                f"e5bundlecache LRU eviction detected between round1 and round2: {len(evicted)} evicted ({e5rt_evicted[:5]})"
+            )
+        new_bundles = observed - before_set
+        e5rt_delta = len(new_bundles)
+        if e5rt_delta > max_e5rt_delta:
+            failures.append(f"e5bundlecache new bundle count={e5rt_delta} > ceiling {max_e5rt_delta}")
+
+    parity_values: dict[str, float] = {}
+    if parity_json is not None:
+        parity_values, p_errs = _validate_parity_json(parity_json, min_cos)
+        failures.extend(p_errs)
+
+    missing_inline_cos = [
+        name
+        for name in SLOT16_CORE_ANE_SUBGRAPHS
+        if not (
+            name in round2_results
+            and isinstance(round2_results[name], dict)
+            and _is_finite_number(round2_results[name].get("cos"))
+            and float(round2_results[name]["cos"]) >= min_cos
+        )
+    ]
+    missing_file_cos = [
+        name
+        for name in SLOT16_CORE_ANE_SUBGRAPHS
+        if not (name in parity_values and parity_values[name] >= min_cos)
+    ]
+    parity_verified = (len(missing_inline_cos) == 0) or (len(missing_file_cos) == 0)
+    if require_parity and not parity_verified:
+        failures.append(
+            f"parity verification required but missing finite cos >= {min_cos} for: "
+            f"{sorted(set(missing_inline_cos) & set(missing_file_cos))}"
+        )
+
+    return {
+        "models": round2_results,
+        "e5rt_bundle_delta": e5rt_delta,
+        "e5rt_evicted": e5rt_evicted,
+        "parity": parity_values,
+        "parity_verified": parity_verified,
+        "failures": failures,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle_dir", type=Path, help="16-slot CoreML bundle directory")
+    parser.add_argument("--audit-bin", type=Path, default=None, help="Optional macOS coreml_audit binary")
+    parser.add_argument(
+        "--e5rt-cache-dir",
+        "--cache-dir",
+        dest="e5rt_cache_dir",
+        type=Path,
+        default=None,
+        help="Optional app com.apple.e5rt.e5bundlecache directory to measure bundle delta & evictions",
+    )
+    parser.add_argument(
+        "--parity-json",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping all 16 core ANE model names to FP32 cosine similarities (asserts cos >= 0.995)",
+    )
+    parser.add_argument(
+        "--require-parity",
+        action="store_true",
+        help="Fail if any of the 16 core ANE models lacks verified finite cos >= 0.995",
+    )
+    parser.add_argument("--report-out", type=Path, default=None, help="Optional JSON report output path")
+    args = parser.parse_args(argv)
+    if args.e5rt_cache_dir is not None and args.audit_bin is None:
+        parser.error("--cache-dir / --e5rt-cache-dir requires --audit-bin (cannot verify cache eviction without two-round audit)")
+
+    static_errors = validate_16slot_bundle_static(args.bundle_dir)
+    report: dict[str, Any] = {
+        "bundle_dir": str(args.bundle_dir),
+        "static_ok": len(static_errors) == 0,
+        "static_errors": static_errors,
+    }
+
+    runtime_ok = True
+    parity_ok = True
+    if not static_errors and args.audit_bin is not None:
+        rt = run_runtime_audit(
+            args.bundle_dir,
+            args.audit_bin,
+            e5rt_cache_dir=args.e5rt_cache_dir,
+            parity_json=args.parity_json,
+            require_parity=args.require_parity,
+        )
+        report["runtime"] = rt
+        report["parity_verified"] = rt["parity_verified"]
+        runtime_ok = len(rt["failures"]) == 0
+    elif args.parity_json is not None:
+        # Standalone --parity-json verification even when --audit-bin is not provided.
+        parity_values, p_errs = _validate_parity_json(args.parity_json, MIN_COS_SIMILARITY)
+        report["parity"] = parity_values
+        report["parity_errors"] = p_errs
+        report["parity_verified"] = len(p_errs) == 0
+        parity_ok = len(p_errs) == 0
+    else:
+        report["parity_verified"] = False
+        if args.require_parity:
+            report["parity_errors"] = ["--require-parity requires --parity-json or --audit-bin reporting cos"]
+            parity_ok = False
+
+    report["ok"] = report["static_ok"] and runtime_ok and parity_ok
+    text = json.dumps(report, indent=2) + "\n"
+    if args.report_out is not None:
+        args.report_out.parent.mkdir(parents=True, exist_ok=True)
+        args.report_out.write_text(text, encoding="utf-8")
+    print(text, end="")
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,6 +10,7 @@ This directory holds host-side export pipelines, container packers, shared Pytho
 | [`ming-export/`](ming-export/) | **Ming 3.0 TTS 0.5B** ONNX/QDQ export (backbone, AudioVAE, prefill, decode). |
 | [`litert-export/`](litert-export/) | **LiteRT (`.tflite`)** conversion pipeline for Ming 3.0 (`export_ming_litert.py`, builtin-only TFLite v3 verification, ABI v3 bundle manifest). |
 | [`ace-flash/npu/`](ace-flash/npu/) | **ACE Music Flash** varlen HTP export, DSpark draft export, `.qtts` packer, bundle builder, unit tests (`tests/`), and the standalone Vulkan 1.2 decoder (`vk_decoder/`). |
+| [`ace-flash/coreml/`](ace-flash/coreml/) | **ACE Music Flash (Apple Silicon / ANE)** 16-slot CoreML ANE export pipeline, `cpu_stages.qtts` packer, 8-rule MIL lint, cross-generation `compat_gate.py`, and pure-host tests (`tests/test_coreml_16slot.py`). |
 
 ## Packaging & Shared Libraries
 
@@ -44,7 +45,8 @@ PYTHONPATH=tools/qtts-packer pytest -q \
 # ACE Music Flash pure-host tests (test_cache/dspark/tower/varlen_pack also require gguf + onnx)
 PYTHONPATH=tools/qtts-packer pytest -q \
   tools/ace-flash/npu/tests/test_pack_ace_qtts.py \
-  tools/ace-flash/npu/tests/test_vk_decoder.py
+  tools/ace-flash/npu/tests/test_vk_decoder.py \
+  tools/ace-flash/coreml/tests/test_coreml_16slot.py
 
 # Script & docs link checks
 PYTHONPATH=tools/qtts-packer pytest -q scripts/tests

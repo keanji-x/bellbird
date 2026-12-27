@@ -1,0 +1,364 @@
+"""Apple Silicon ANE 8 iron rules, safe-envelope validator, MIL linter, and 16-slot recipes.
+
+Pure Python + numpy (zero `coremltools` or `torch` dependency) so all rules and
+static checks run directly in Linux CI.
+
+Empirical rules verified on Apple M3 Pro (`h15g`) and M4 Pro (`h16s`):
+  1. 4D `[1, C, 1, N]` + `1x1 Conv2d` for all linear projections (2D `nn.Linear` falls back to CPU).
+  2. Uniform FP16 I/O on every ANE subgraph (mixed FP32/FP16 I/O triggers 0% ANE fallback).
+  3. ANE-safe ops: static `index_select` (no 4D `reverse`/`flip`), `maximum(x, -x)` (no `abs()`),
+     finite `clamp` bounds (no unbounded `clip`), explicit `valid_mask` on GDN `q`/`k`.
+  4. Per-channel/LUT quantization + dead-zero-row epsilon `1e-4` (avoids FP16 `0/0` underflow).
+  5. Explicit `ComputeUnits`: `.cpuAndNeuralEngine` (never `.all`, which blows up memory/SNR).
+  6. Direct `.permute(0, 2, 1).reshape(1, C, 1, N)` into `o_proj` (avoids `n == head_dim` scramble).
+  7. 4-op exp-based `silu_fast` / `sigmoid_fast` (avoids ANE `0.015` LUT error floor).
+  8. Per-app E5RT cache budget (`<= 32` bundles / 16 steady-state ANE functions; <= 6L, <= 4L w/ cross-attn).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Safe-envelope & E5RT cache constants (Iron Rule #8)
+# ---------------------------------------------------------------------------
+MAX_LAYERS_PER_SHARD = 6
+MAX_LAYERS_WITH_CROSS_ATTN = 4
+MAX_MIL_OPS_PER_SHARD = 5500
+MAX_WEIGHT_BYTES_PER_SHARD = 250 * 1024 * 1024  # 250 MiB
+DEAD_ZERO_ROW_EPS = 1e-4
+MAX_CLIP_BOUND = 1e6
+
+# Apple E5RT per-app LRU bundle ceiling (2 bundles per compiled function).
+STEADY_ANE_FUNCTION_COUNT = 16
+MAX_E5RT_BUNDLES_STEADY = STEADY_ANE_FUNCTION_COUNT * 2  # 32 bundles
+PEAK_ANE_FUNCTION_COUNT = 22  # if tail pos+8 > cap lazily opens music0..5 decode_1
+MAX_E5RT_BUNDLES_PEAK = PEAK_ANE_FUNCTION_COUNT * 2  # 44 bundles
+
+# ---------------------------------------------------------------------------
+# 16-slot hybrid architecture subgraph inventory
+# ---------------------------------------------------------------------------
+SLOT16_CPU_HOSTED_SUBGRAPHS: tuple[str, ...] = (
+    "write",
+    "front_cond",
+    "front_step",
+    "tail",
+    "prompt0",
+    "prompt1",
+    "lyrics0",
+    "lyrics1",
+)
+
+# Physical `.mlmodelc` artifacts for the 16 steady-state core ANE functions:
+# music0..5 (6) + dspark_draft (1) + dspark_append (1) + head_raw (1) + dit0..2_a/b (6) + vocoder_256 (1) = 16.
+SLOT16_CORE_ANE_SUBGRAPHS: tuple[str, ...] = (
+    "music0",
+    "music1",
+    "music2",
+    "music3",
+    "music4",
+    "music5",
+    "dspark_draft",
+    "dspark_append",
+    "head_raw",
+    "dit0_a",
+    "dit0_b",
+    "dit1_a",
+    "dit1_b",
+    "dit2_a",
+    "dit2_b",
+    "vocoder_256",
+)
+
+SLOT16_CHAINED_DIT_SUBGRAPHS: tuple[str, ...] = ("dit0", "dit1", "dit2")
+SLOT16_LAZY_FALLBACK_SUBGRAPHS: tuple[str, ...] = ("head",)
+SLOT16_FORBIDDEN_SUBGRAPHS: tuple[str, ...] = (
+    "vocoder_128",
+    *SLOT16_CPU_HOSTED_SUBGRAPHS,
+)
+
+# ---------------------------------------------------------------------------
+# Default 16-slot quantization recipe (empirically locked on M3 Pro & M4 Pro)
+# ---------------------------------------------------------------------------
+SLOT16_QUANT_RECIPE: dict[str, str] = {
+    "music0": "LUT6_g32",
+    "music1": "LUT6_g32",
+    "music2": "LUT6_g32",
+    "music3": "LUT6_g32",
+    "music4": "LUT6_g32",
+    "music5": "LUT6_g32",
+    "dspark_draft": "LUT6_g32",
+    "dspark_append": "FP16",
+    "head_raw": "W8",
+    "head": "W8",
+    "dit0_a": "INT8_ch",
+    "dit0_b": "INT8_ch",
+    "dit1_a": "INT8_ch",
+    "dit1_b": "INT8_ch",
+    "dit2_a": "INT8_ch",
+    "dit2_b": "INT8_ch",
+    "vocoder_256": "FP16",
+}
+
+
+def quant_recipe_for(model_name: str) -> str:
+    """Return the locked quantization recipe string for a 16-slot CoreML artifact name."""
+    if model_name not in SLOT16_QUANT_RECIPE:
+        raise KeyError(f"Unknown 16-slot CoreML artifact {model_name!r}")
+    return SLOT16_QUANT_RECIPE[model_name]
+
+
+def fix_dead_zero_rows(w: Any, eps: float = DEAD_ZERO_ROW_EPS) -> Any:
+    """Guard all-zero output rows in a 2D weight matrix to prevent FP16 `0/0` NaN scales.
+
+    Works on both `numpy.ndarray` and `torch.Tensor` without importing `torch`.
+    """
+    if eps <= 0.0 or not math.isfinite(eps):
+        raise ValueError(f"eps must be positive and finite, got {eps!r}")
+    if isinstance(w, np.ndarray):
+        out = w.copy()
+        if out.ndim == 2:
+            zero_rows = np.max(np.abs(out), axis=1) == 0
+            if np.any(zero_rows):
+                out[zero_rows, 0] = np.asarray(eps, dtype=out.dtype)
+        return out
+    # Duck-typed torch.Tensor support without eager torch import.
+    if hasattr(w, "clone") and hasattr(w, "amax"):
+        out = w.clone()
+        if out.ndim == 2:
+            zero_rows = out.abs().amax(dim=1) == 0
+            if bool(zero_rows.any()):
+                out[zero_rows, 0] = eps
+        return out
+    arr = np.asarray(w, dtype=np.float32).copy()
+    if arr.ndim == 2:
+        zero_rows = np.max(np.abs(arr), axis=1) == 0
+        if np.any(zero_rows):
+            arr[zero_rows, 0] = np.float32(eps)
+    return arr
+
+
+@dataclass(frozen=True)
+class EnvelopeViolation:
+    subgraph_id: str
+    reason: str
+
+
+def validate_safe_envelope(
+    subgraph_id: str,
+    num_layers: int,
+    op_count: int,
+    weight_bytes: int,
+    *,
+    has_cross_attn: bool = False,
+) -> list[str]:
+    """Validate a single `.mlmodelc` shard against the cross-generation ANE safe envelope.
+
+    Returns a list of human-readable violation strings (empty means compliant).
+    """
+    violations: list[str] = []
+    if num_layers < 0 or op_count < 0 or weight_bytes < 0:
+        violations.append(f"{subgraph_id}: negative envelope metric")
+        return violations
+    max_layers = MAX_LAYERS_WITH_CROSS_ATTN if has_cross_attn else MAX_LAYERS_PER_SHARD
+    if num_layers > max_layers:
+        kind = "cross-attn " if has_cross_attn else ""
+        violations.append(
+            f"{subgraph_id}: {kind}num_layers={num_layers} exceeds safe ceiling {max_layers}"
+        )
+    if op_count > MAX_MIL_OPS_PER_SHARD:
+        violations.append(
+            f"{subgraph_id}: op_count={op_count} exceeds safe ceiling {MAX_MIL_OPS_PER_SHARD}"
+        )
+    if weight_bytes > MAX_WEIGHT_BYTES_PER_SHARD:
+        mb = weight_bytes / (1024 * 1024)
+        cap_mb = MAX_WEIGHT_BYTES_PER_SHARD / (1024 * 1024)
+        violations.append(
+            f"{subgraph_id}: weight_bytes={mb:.1f} MiB exceeds safe ceiling {cap_mb:.1f} MiB"
+        )
+    return violations
+
+
+def _op_type(op: str | Mapping[str, Any]) -> str:
+    if isinstance(op, str):
+        return op.strip().lower()
+    raw = op.get("op_type") or op.get("op") or op.get("type") or ""
+    return str(raw).strip().lower()
+
+
+def _is_unbounded_bound(val: Any) -> bool:
+    if val is None:
+        return True
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return True
+    return not math.isfinite(f) or abs(f) > MAX_CLIP_BOUND
+
+
+def lint_mil_ops(ops: Sequence[str | Mapping[str, Any]]) -> list[str]:
+    """Static linter detecting known cross-generation Apple ANE bug patterns in MIL op lists.
+
+    Each element may be either an op-name string (e.g. `"conv"`, `"add"`, `"abs"`, `"reverse"`)
+    or a dict with keys `op_type` (or `op`/`type`), optional `rank`, `alpha`/`beta` (for `clip`),
+    and optional `name`.
+    """
+    issues: list[str] = []
+    op_types: list[str] = []
+    for idx, entry in enumerate(ops):
+        kind = _op_type(entry)
+        op_types.append(kind)
+        meta: Mapping[str, Any] = entry if isinstance(entry, Mapping) else {}
+        label = f"op[{idx}] ({meta.get('name', kind)})"
+
+        # Iron Rule #3a: 4D reverse / torch.flip silently scrambles odd GDN layers on M3 Pro ANE.
+        if kind in ("reverse", "flip", "torch.flip"):
+            rank = meta.get("rank")
+            if rank is None or int(rank) == 4:
+                issues.append(f"{label}: banned ANE op `{kind}` (use static index_select instead)")
+
+        # Iron Rule #3c: unbounded clip overflows FLT_MAX to +Inf in FP16 MIL lowering.
+        if kind in ("clip", "clamp"):
+            if isinstance(entry, Mapping):
+                lo = entry.get("alpha", entry.get("min"))
+                hi = entry.get("beta", entry.get("max"))
+                if _is_unbounded_bound(lo) or _is_unbounded_bound(hi):
+                    issues.append(
+                        f"{label}: unbounded `{kind}` (alpha/min={lo!r}, beta/max={hi!r}); require finite bounds <= {MAX_CLIP_BOUND:g}"
+                    )
+
+        # Iron Rule #7: flag builtin silu/sigmoid when callers opt into strict audit via dict metadata.
+        if kind in ("silu", "sigmoid") and meta.get("strict_activation", False):
+            issues.append(
+                f"{label}: builtin `{kind}` has ~0.015 ANE LUT error floor; use 4-op silu_fast/sigmoid_fast"
+            )
+
+    # Iron Rule #3b: conv -> add -> abs triggers ANE fusion bug (+ln(2) softplus bias).
+    for idx in range(len(op_types) - 2):
+        if (
+            op_types[idx] in ("conv", "conv2d", "conv1d")
+            and op_types[idx + 1] == "add"
+            and op_types[idx + 2] == "abs"
+        ):
+            issues.append(
+                f"ops[{idx}..{idx + 2}]: banned `conv+add+abs` ANE fusion pattern (use maximum(x, -x))"
+            )
+
+    return issues
+
+
+def _extract_var_val(var: Any) -> Any:
+    if var is None:
+        return None
+    if isinstance(var, Mapping):
+        return var.get("val")
+    return getattr(var, "val", None)
+
+
+def _extract_var_rank(var: Any) -> int | None:
+    if var is None:
+        return None
+    shape = var.get("shape") if isinstance(var, Mapping) else getattr(var, "shape", None)
+    if shape is None:
+        return None
+    try:
+        return len(shape)
+    except TypeError:
+        return None
+
+
+def extract_mil_ops(
+    mil_program: Any,
+    *,
+    strict_activation: bool = False,
+) -> list[dict[str, Any]]:
+    """Extract normalized op descriptors across all functions in a CoreML MIL program.
+
+    Works on real `coremltools.converters.mil.Program` instances as well as
+    lightweight duck-typed mocks in unit tests. When `strict_activation=True`,
+    built-in `silu`/`sigmoid` ops on both dict and non-dict MIL `Operation` objects
+    are marked for rejection by `lint_mil_ops`.
+    """
+    if mil_program is None:
+        raise ValueError("mil_program must not be None")
+    functions = (
+        mil_program.get("functions")
+        if isinstance(mil_program, Mapping)
+        else getattr(mil_program, "functions", None)
+    )
+    if not isinstance(functions, Mapping) or not functions:
+        raise ValueError("mil_program must expose a non-empty `functions` mapping")
+
+    extracted: list[dict[str, Any]] = []
+    for fn_name, fn in functions.items():
+        if isinstance(fn, Mapping):
+            ops_iter = fn.get("operations")
+        else:
+            ops_iter = getattr(fn, "operations", None)
+        if ops_iter is None:
+            raise ValueError(f"MIL function {fn_name!r} missing `operations`")
+        for op in ops_iter:
+            if isinstance(op, Mapping):
+                op_type = str(op.get("op_type") or op.get("op") or op.get("type") or "").strip().lower()
+                name = str(op.get("name", op_type))
+                entry: dict[str, Any] = {
+                    "op_type": op_type,
+                    "name": f"{fn_name}.{name}",
+                }
+                if "rank" in op:
+                    entry["rank"] = op["rank"]
+                if "alpha" in op or "min" in op:
+                    entry["alpha"] = op.get("alpha", op.get("min"))
+                if "beta" in op or "max" in op:
+                    entry["beta"] = op.get("beta", op.get("max"))
+                if op.get("strict_activation", strict_activation):
+                    entry["strict_activation"] = True
+            else:
+                op_type = str(getattr(op, "op_type", "")).strip().lower()
+                name = str(getattr(op, "name", op_type))
+                entry = {"op_type": op_type, "name": f"{fn_name}.{name}"}
+                inputs = getattr(op, "inputs", None) or {}
+                outputs = getattr(op, "outputs", None) or ()
+                if outputs:
+                    rank = _extract_var_rank(outputs[0])
+                    if rank is not None:
+                        entry["rank"] = rank
+                if op_type in ("clip", "clamp") and isinstance(inputs, Mapping):
+                    entry["alpha"] = _extract_var_val(inputs.get("alpha", inputs.get("min")))
+                    entry["beta"] = _extract_var_val(inputs.get("beta", inputs.get("max")))
+                if strict_activation and op_type in ("silu", "sigmoid"):
+                    entry["strict_activation"] = True
+            extracted.append(entry)
+    return extracted
+
+
+def validate_mil_program(
+    subgraph_id: str,
+    mil_program: Any,
+    *,
+    num_layers: int,
+    weight_bytes: int = 0,
+    has_cross_attn: bool = False,
+    strict_activation: bool = False,
+) -> tuple[int, list[str]]:
+    """Run `lint_mil_ops` + `validate_safe_envelope` against real extracted MIL ops.
+
+    Returns `(op_count, violations)` where empty `violations` means compliant.
+    """
+    ops = extract_mil_ops(mil_program, strict_activation=strict_activation)
+    op_count = len(ops)
+    violations = lint_mil_ops(ops)
+    violations.extend(
+        validate_safe_envelope(
+            subgraph_id,
+            num_layers=num_layers,
+            op_count=op_count,
+            weight_bytes=weight_bytes,
+            has_cross_attn=has_cross_attn,
+        )
+    )
+    return op_count, violations
