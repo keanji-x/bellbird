@@ -145,7 +145,7 @@ private struct BellbirdMacWindowContent: View {
             onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) }
         )
         RadioRootView(viewModel: viewModel, actions: actions, topSafeInset: 28)
-            .frame(minWidth: 380, minHeight: 620)
+            .frame(minWidth: 340, minHeight: 164)
             .overlay {
                 if isDropTargeted {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)

@@ -1,7 +1,28 @@
 import SwiftUI
 
+public enum ChassisLayoutMode: Equatable, Sendable {
+    case mini
+    case compact
+    case expanded
+
+    public nonisolated static func resolve(size: CGSize) -> ChassisLayoutMode {
+        if size.height < 360 { return .mini }
+        if size.width >= 760 { return .expanded }
+        return .compact
+    }
+}
+
+public enum BraunPanelStyle: Equatable, Sendable {
+    case fullPage
+    case drawer
+    case sideInspector
+}
+
 public extension EnvironmentValues {
     @Entry var braunPalette: MorandiPalette = .slateMist
+    @Entry var braunPanelStyle: BraunPanelStyle = .fullPage
+    @Entry var braunPanelIsRoot: Bool = true
+    @Entry var braunClosePanel: (@MainActor @Sendable () -> Void)? = nil
 }
 
 private struct BraunPrimaryStyleBody<Content: View>: View {

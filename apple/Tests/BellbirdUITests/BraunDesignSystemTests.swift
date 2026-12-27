@@ -110,4 +110,24 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(pNeg.paletteIndex, 3)
         XCTAssertEqual(MorandiPalette.byIndex(Int.max).paletteIndex, Int(Int.max.magnitude % UInt(MorandiPalette.allPalettes.count)))
     }
+
+    func testChassisLayoutModeResolveBoundaries() {
+        XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 440, height: 164)), .mini)
+        XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 820, height: 359)), .mini)
+        XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 340, height: 360)), .compact)
+        XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 759, height: 700)), .compact)
+        XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 760, height: 360)), .expanded)
+        XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 1024, height: 760)), .expanded)
+    }
+
+    func testBraunTumblerMathSteppedIndex() {
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 0, delta: 1, count: 5), 1)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 3, delta: -2, count: 5), 1)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 0, delta: -1, count: 5), 0)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 4, delta: 3, count: 5), 4)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: -10, delta: 1, count: 5), 1)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 99, delta: -1, count: 5), 3)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 2, delta: 1, count: 0), 0)
+        XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 2, delta: -1, count: -3), 0)
+    }
 }

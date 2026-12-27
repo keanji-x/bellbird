@@ -52,6 +52,32 @@ public struct ComposerDraft: Equatable, Sendable {
         (self.station, self.bpm, self.caption, self.renderMode) = (station, bpm, caption, renderMode)
     }
 }
+public struct StationEditDraft: Equatable, Sendable {
+    public var bpm: Int
+    public var caption: String
+    public init(bpm: Int, caption: String) {
+        (self.bpm, self.caption) = (bpm, caption)
+    }
+}
+public struct LyricEditorDraft: Equatable, Sendable {
+    public var routeKey: String
+    public var title: String
+    public var blocks: [LyricBlock]
+    public init(routeKey: String, title: String, blocks: [LyricBlock]) {
+        (self.routeKey, self.title, self.blocks) = (routeKey, title, blocks)
+    }
+}
+public struct StationEditorDraft: Equatable, Sendable {
+    public var routeKey: String
+    public var name: String
+    public var caption: String
+    public var freq: Double
+    public var bpm: Int
+    public var paletteIndex: Int
+    public init(routeKey: String, name: String, caption: String, freq: Double, bpm: Int, paletteIndex: Int) {
+        (self.routeKey, self.name, self.caption, self.freq, self.bpm, self.paletteIndex) = (routeKey, name, caption, freq, bpm, paletteIndex)
+    }
+}
 public struct PendingUnfavorite: Equatable, Sendable {
     public let id, title: String
     public init(id: String, title: String) { (self.id, self.title) = (id, title) }
@@ -101,6 +127,9 @@ public final class RadioViewModel {
     public var currentStation = FmStation.defaultStations[0]
     public var previewPaletteIndex: Int?
     public var composerDraft: ComposerDraft?
+    public var composerStationEdits: [String: StationEditDraft] = [:]
+    public var lyricEditorDrafts: [String: LyricEditorDraft] = [:]
+    public var stationEditorDraft: StationEditorDraft?
     public var pendingUnfavorite: PendingUnfavorite?
     public var palette: MorandiPalette { MorandiPalette.byIndex(previewPaletteIndex ?? currentStation.paletteIndex) }
     public var playbackState: MusicPlaybackState = .idle
@@ -291,6 +320,27 @@ public final class RadioViewModel {
             .joined(separator: " · ")
     }
 
+    private func syncDraftsWithRouteStack() {
+        let hasComposer = routeStack.contains(.composer)
+        let hasOnboarding = routeStack.contains(.onboarding)
+        if !hasComposer {
+            composerDraft = nil
+            composerStationEdits.removeAll()
+        }
+        if !hasComposer && !hasOnboarding {
+            previewPaletteIndex = nil
+        }
+        let activeIds = Set(routeStack.map(\.id))
+        lyricEditorDrafts = lyricEditorDrafts.filter { activeIds.contains($0.key) }
+        if let stationDraft = stationEditorDraft {
+            let stillOpen = routeStack.contains { route in
+                if case .stationEditor = route { return route.id == stationDraft.routeKey }
+                return false
+            }
+            if !stillOpen { stationEditorDraft = nil }
+        }
+    }
+
     public func navigate(to route: ChassisRoute) {
         if route == .stage {
             popToRoot()
@@ -304,19 +354,22 @@ public final class RadioViewModel {
             lastNavigationForward = true
             routeStack.append(route)
         }
+        syncDraftsWithRouteStack()
     }
 
     public func popRoute() {
         guard !routeStack.isEmpty else { return }
         lastNavigationForward = false
         routeStack.removeLast()
+        syncDraftsWithRouteStack()
     }
 
     public func popToRoot() {
-        (previewPaletteIndex, composerDraft) = (nil, nil)
-        guard !routeStack.isEmpty else { return }
-        lastNavigationForward = false
-        routeStack.removeAll()
+        if !routeStack.isEmpty {
+            lastNavigationForward = false
+            routeStack.removeAll()
+        }
+        syncDraftsWithRouteStack()
     }
 
     public func toggleLyricLock() { isLyricLocked.toggle() }
@@ -346,11 +399,20 @@ public final class RadioViewModel {
         }
     }
 
+    public func resolvedComposerDraft(for station: FmStation, renderMode: MusicRenderMode? = nil) -> ComposerDraft {
+        let edit = composerStationEdits[station.id]
+        let isCurrent = station.id == currentStation.id
+        let bpm = edit?.bpm ?? (isCurrent ? (customBpmOverride ?? station.bpm) : station.bpm)
+        let caption = edit?.caption ?? (isCurrent ? (customCaptionOverride ?? station.caption) : station.caption)
+        return ComposerDraft(station: station, bpm: bpm, caption: caption, renderMode: renderMode ?? composerDraft?.renderMode ?? self.renderMode)
+    }
+
     public func applyComposerTune(station: FmStation, bpm: Int?, caption: String?, renderMode: MusicRenderMode, playNow: Bool, popToRoot: Bool = true) {
         stationSwitchTask?.cancel()
         audioHost?.clearStagedNext()
         (stagedMeta, stagedToken) = (nil, nil)
         (previewPaletteIndex, composerDraft) = (nil, nil)
+        composerStationEdits.removeAll()
         if station.id != currentStation.id { previousStationFrequencyMhz = currentStation.frequencyMhz }
         let trimmed = caption?.trimmingCharacters(in: .whitespacesAndNewlines)
         (currentStation, self.renderMode, errorMessage) = (station, renderMode, nil)
@@ -370,11 +432,13 @@ public final class RadioViewModel {
         let hasCjk = body.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
         let draft = LyricDraft(id: targetId, title: cleanTitle.isEmpty ? "未命名词稿" : cleanTitle, text: body, languageTag: hasCjk ? "zh-CN" : "en-US", isBuiltIn: false, inRadioPool: existing?.inRadioPool ?? true, updatedAtMs: Self.nowMs())
         guard saveLyricDraft(draft) else { return false }
-        if let pending = composerDraft {
+        let fromComposer = routeStack.count >= 2 && routeStack[routeStack.count - 2] == .composer
+        if fromComposer, let pending = composerDraft {
             applyComposerTune(station: pending.station, bpm: pending.bpm, caption: pending.caption, renderMode: pending.renderMode, playNow: false, popToRoot: false)
         } else {
             stationSwitchTask?.cancel()
             (previewPaletteIndex, composerDraft) = (nil, nil)
+            composerStationEdits.removeAll()
         }
         popToRoot()
         startFreshTrack(for: currentStation, overrideLyrics: body, overrideLyricId: targetId, forceFresh: true)
