@@ -76,6 +76,10 @@ enum MacPlatformServices {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
+    static func triggerSelectionHaptic() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
     static func handleDropProviders(_ providers: [NSItemProvider], into viewModel: RadioViewModel) -> Bool {
         let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
         guard !matching.isEmpty else { return false }

@@ -76,7 +76,7 @@ final class BraunDesignSystemTests: XCTestCase {
     }
 
     func testBraunSymbolPathsAndRulerHelpers() {
-        XCTAssertEqual(BraunSymbol.allCases.count, 25)
+        XCTAssertEqual(BraunSymbol.allCases.count, 26)
         let box = CGRect(x: 0, y: 0, width: 24, height: 24)
         for symbol in BraunSymbol.allCases {
             let path = BraunSymbolShape(symbol: symbol).path(in: box)
@@ -89,6 +89,7 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertTrue(BraunSymbol.more.isFilled)
         XCTAssertFalse(BraunSymbol.heart.isFilled)
         XCTAssertFalse(BraunSymbol.music.isFilled)
+        XCTAssertFalse(BraunSymbol.edit.isFilled)
 
         XCTAssertEqual(BraunCrystalProgressBar.clampedProgress(-0.5), 0)
         XCTAssertEqual(BraunCrystalProgressBar.clampedProgress(1.5), 1)
@@ -121,7 +122,7 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(ChassisLayoutMode.resolve(size: CGSize(width: 1024, height: 760)), .expanded)
     }
 
-    func testBraunTumblerMathSteppedIndex() {
+    func testBraunTumblerMathSteppedAndWrappedIndex() {
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 0, delta: 1, count: 5), 1)
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 3, delta: -2, count: 5), 1)
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 0, delta: -1, count: 5), 0)
@@ -130,6 +131,15 @@ final class BraunDesignSystemTests: XCTestCase {
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 99, delta: -1, count: 5), 3)
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 2, delta: 1, count: 0), 0)
         XCTAssertEqual(BraunTumblerMath.steppedIndex(current: 2, delta: -1, count: -3), 0)
+
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 0, delta: -1, count: 7), 6)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 6, delta: 1, count: 7), 0)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 1, delta: 14, count: 7), 1)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 2, delta: -10, count: 7), 6)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 8, delta: 1, count: 7), 2)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: -1, delta: -2, count: 5), 2)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 2, delta: 1, count: 0), 0)
+        XCTAssertEqual(BraunTumblerMath.wrappedIndex(current: 2, delta: -1, count: -3), 0)
     }
 
     func testLanguageResolutionAndBilingualMetadata() {

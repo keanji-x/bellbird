@@ -151,7 +151,8 @@ private struct BellbirdMacWindowContent: View {
             onPickBbpackFile: {
                 if let url = MacPlatformServices.pickBbpackFile(isChinese: viewModel.resolvedLanguage == .chinese) { MacPlatformServices.importBbpackWithPrompt(at: url, into: viewModel) }
             },
-            onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) }
+            onRevealWavFile: { url in MacPlatformServices.revealInFinder(url) },
+            onSelectionHaptic: { MacPlatformServices.triggerSelectionHaptic() }
         )
         RadioRootView(viewModel: viewModel, actions: actions, topSafeInset: 28)
             .frame(minWidth: 340, minHeight: 164)
