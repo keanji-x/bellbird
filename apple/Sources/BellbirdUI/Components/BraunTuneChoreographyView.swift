@@ -39,8 +39,10 @@ public struct BraunTuneChoreographyView: View {
     public let fromFrequencyMhz: Double?
     public let sessionKey: String?
     public let active, startInBreathing: Bool
+    public let isVisible: Bool
     public let height: CGFloat
     public let generationProgress: Double?
+    public let showPercentage: Bool
     public let statusLabel: String?
     public let triadStates: [TriadLedState]?
     public let staticProgress: Double?
@@ -48,21 +50,33 @@ public struct BraunTuneChoreographyView: View {
 
     @Environment(\.braunPalette) private var pal
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var startDate: Date = .now
 
     public init(
         targetFrequencyMhz: Double, fromFrequencyMhz: Double? = nil, sessionKey: String? = nil,
-        active: Bool = true, startInBreathing: Bool = false, height: CGFloat = 156,
-        generationProgress: Double? = nil, statusLabel: String? = nil, triadStates: [TriadLedState]? = nil,
-        staticProgress: Double? = nil, staticBreathePhase: Double = 0
+        active: Bool = true, isVisible: Bool = true, startInBreathing: Bool = false, height: CGFloat = 156,
+        generationProgress: Double? = nil, showPercentage: Bool = true, statusLabel: String? = nil,
+        triadStates: [TriadLedState]? = nil, staticProgress: Double? = nil, staticBreathePhase: Double = 0
     ) {
-        (self.targetFrequencyMhz, self.fromFrequencyMhz, self.sessionKey) = (targetFrequencyMhz, fromFrequencyMhz, sessionKey)
-        (self.active, self.startInBreathing, self.height) = (active, startInBreathing, height)
-        (self.generationProgress, self.statusLabel, self.triadStates) = (generationProgress, statusLabel, triadStates)
-        (self.staticProgress, self.staticBreathePhase) = (staticProgress, staticBreathePhase)
+        self.targetFrequencyMhz = targetFrequencyMhz
+        self.fromFrequencyMhz = fromFrequencyMhz
+        self.sessionKey = sessionKey
+        self.active = active
+        self.isVisible = isVisible
+        self.startInBreathing = startInBreathing
+        self.height = height
+        self.generationProgress = generationProgress
+        self.showPercentage = showPercentage
+        self.statusLabel = statusLabel
+        self.triadStates = triadStates
+        self.staticProgress = staticProgress
+        self.staticBreathePhase = staticBreathePhase
     }
 
-    private var shouldAnimate: Bool { active && !reduceMotion && staticProgress == nil }
+    private var shouldAnimate: Bool {
+        active && isVisible && scenePhase == .active && !reduceMotion && staticProgress == nil
+    }
     private var clampedTarget: Double { min(108.0, max(88.0, targetFrequencyMhz)) }
     private var resolvedFromFreq: Double {
         if let from = fromFrequencyMhz, abs(from - clampedTarget) >= 0.4 { return min(108.0, max(88.0, from)) }
@@ -107,11 +121,16 @@ public struct BraunTuneChoreographyView: View {
             HStack(spacing: 8) {
                 BraunSignalTriad(states: states, label: label)
                 Spacer(minLength: 8)
-                Text("\(pct)%").font(.system(size: 12.5, weight: .medium)).monospacedDigit().foregroundStyle(pal.inkSecondary)
+                if showPercentage {
+                    Text("\(pct)%")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(pal.inkSecondary)
+                }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(label) \(pct)%")
+        .accessibilityLabel(showPercentage ? "\(label) \(pct)%" : label)
     }
 
     private func drawChoreography(in ctx: inout GraphicsContext, size: CGSize, t: Double, breathePhase: Double) {

@@ -82,7 +82,9 @@ public struct MorandiPalette: Equatable, Sendable {
     ])
 
     public static let allPalettes = [dustyRose, slateMist, sageAsh, oatKhaki, lilacSmoke, terracotta, celadonPorcelain, indigoInk]
-    public static func byIndex(_ index: Int) -> MorandiPalette { allPalettes[abs(index) % allPalettes.count] }
+    public static func byIndex(_ index: Int) -> MorandiPalette {
+        allPalettes[Int(index.magnitude % UInt(allPalettes.count))]
+    }
     public static func byKey(_ key: String?) -> MorandiPalette? {
         guard let key, !key.isEmpty else { return nil }
         return allPalettes.first { $0.key == (key == "oat_aluminum" ? "oat_khaki" : key) }

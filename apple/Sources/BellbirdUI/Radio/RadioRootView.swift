@@ -26,19 +26,21 @@ struct ChassisHeaderBar<Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button(action: onBack) {
-                HStack(spacing: 6) {
-                    BraunIcon(.back, size: 17, color: pal.ink)
-                    Text(title)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(pal.ink)
-                        .lineLimit(1)
-                }
-                .contentShape(Rectangle())
+                BraunIcon(.back, size: 17, color: pal.ink)
+                    .frame(width: 28, height: 36, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("返回 \(title)")
+            .accessibilityLabel("返回")
+
+            Text(title)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(pal.ink)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+
             Spacer(minLength: 8)
             trailing
         }
@@ -56,15 +58,19 @@ extension ChassisHeaderBar where Trailing == EmptyView {
 /// Single continuous anodized-aluminum / ceramic chassis hosting every screen via
 /// `ChassisRoute` without modal sheets.
 public struct RadioRootView: View {
-    @Bindable public var viewModel: RadioViewModel
+    public let viewModel: RadioViewModel
     public let actions: RadioPlatformActions
     public let topSafeInset: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(viewModel: RadioViewModel, actions: RadioPlatformActions = RadioPlatformActions(), topSafeInset: CGFloat = 0) {
-        (self.viewModel, self.actions, self.topSafeInset) = (viewModel, actions, max(0, topSafeInset))
+        self.viewModel = viewModel
+        self.actions = actions
+        self.topSafeInset = max(0, topSafeInset)
     }
 
     private var activeTransition: AnyTransition {
+        if reduceMotion { return .opacity }
         let forward = viewModel.lastNavigationForward
         return .asymmetric(
             insertion: .move(edge: forward ? .trailing : .leading).combined(with: .opacity),
@@ -74,22 +80,25 @@ public struct RadioRootView: View {
 
     public var body: some View {
         let pal = viewModel.palette
+        let isStageTop = viewModel.routeStack.isEmpty && !viewModel.isBootstrappingModel
         ZStack(alignment: .bottom) {
             pal.backgroundGradient
                 .ignoresSafeArea()
                 .animation(.easeInOut(duration: 0.45), value: pal.paletteIndex)
 
             ZStack {
-                RadioStageView(viewModel: viewModel)
+                RadioStageView(viewModel: viewModel, isStageVisible: isStageTop)
                     .padding(.top, topSafeInset)
-                    .allowsHitTesting(viewModel.routeStack.isEmpty && !viewModel.isBootstrappingModel)
-                    .accessibilityHidden(!viewModel.routeStack.isEmpty || viewModel.isBootstrappingModel)
+                    .disabled(!isStageTop)
+                    .allowsHitTesting(isStageTop)
+                    .accessibilityHidden(!isStageTop)
                 ForEach(Array(viewModel.routeStack.enumerated()), id: \.element.id) { idx, route in
                     let isTop = idx == viewModel.routeStack.count - 1 && !viewModel.isBootstrappingModel
                     ZStack {
                         pal.backgroundGradient.ignoresSafeArea()
                         routeView(for: route).padding(.top, topSafeInset)
                     }
+                    .disabled(!isTop)
                     .allowsHitTesting(isTop)
                     .accessibilityHidden(!isTop)
                     .transition(activeTransition)
@@ -108,18 +117,33 @@ public struct RadioRootView: View {
 
             if let message = viewModel.errorMessage ?? viewModel.statusMessage {
                 let isErr = viewModel.errorMessage != nil
-                Text(message)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isErr ? pal.danger : pal.ink)
-                    .lineLimit(2)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(Capsule().fill(pal.sheetBackground.opacity(pal.isLight ? 0.92 : 0.88)))
-                    .overlay(Capsule().strokeBorder(isErr ? pal.danger.opacity(0.45) : pal.hairline, lineWidth: BraunMetrics.hairlineWidth))
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 86)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                    .onTapGesture { (viewModel.errorMessage, viewModel.statusMessage) = (nil, nil) }
+                Group {
+                    if isErr {
+                        Text(message)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(pal.danger)
+                            .lineLimit(2)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(Capsule().fill(pal.sheetBackground.opacity(pal.isLight ? 0.94 : 0.90)))
+                            .overlay(Capsule().strokeBorder(pal.danger.opacity(0.45), lineWidth: BraunMetrics.hairlineWidth))
+                    } else {
+                        Text(message)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(pal.ink)
+                            .lineLimit(2)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .braunGlassCapsule(interactive: false)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 86)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .onTapGesture {
+                    viewModel.errorMessage = nil
+                    viewModel.statusMessage = nil
+                }
             }
         }
         .environment(\.braunPalette, pal)
@@ -132,6 +156,13 @@ public struct RadioRootView: View {
             return .handled
         }
         .animation(.easeOut(duration: 0.2), value: viewModel.errorMessage ?? viewModel.statusMessage)
+        .task(id: viewModel.statusMessage) {
+            guard let shown = viewModel.statusMessage else { return }
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled && viewModel.statusMessage == shown {
+                viewModel.statusMessage = nil
+            }
+        }
     }
 
     @ViewBuilder

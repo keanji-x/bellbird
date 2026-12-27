@@ -29,6 +29,19 @@ public extension FmStation {
         default: name
         }
     }
+
+    var localizedMoodSummary: String? {
+        switch id {
+        case "lofi_piano": "柔和毛毡钢琴 · 轻微黑胶底噪 · 深夜书房氛围"
+        case "rainy_jazz": "雨夜爵士三重奏 · 电钢琴与低音提琴 · 舒缓微醺"
+        case "morning_folk": "晨光木吉他 · 轻柔大提琴铺底 · 清爽咖啡气息"
+        case "focus_ambient": "极简模拟氛围 · 玻璃感合成和弦 · 沉静专注"
+        case "city_pop": "日落城市流行 · 丝滑合成器与贝斯 · 复古晚风"
+        case "tea_chamber": "静谧茶室弦乐 · 拨弦与独奏大提琴 · 温润克制"
+        case "indie_vocal": "柔和独立民谣 · 轻扫木吉他 · 梦幻暮色"
+        default: nil
+        }
+    }
 }
 public enum LibrarySection: String, CaseIterable, Hashable, Sendable {
     case playlist, favorites, lyrics
@@ -73,7 +86,8 @@ private struct ActiveTrackMeta: Sendable {
 public final class RadioViewModel {
     public var stations = FmStation.defaultStations
     public var currentStation = FmStation.defaultStations[0]
-    public var palette: MorandiPalette { MorandiPalette.byIndex(currentStation.paletteIndex) }
+    public var previewPaletteIndex: Int?
+    public var palette: MorandiPalette { MorandiPalette.byIndex(previewPaletteIndex ?? currentStation.paletteIndex) }
     public var playbackState: MusicPlaybackState = .idle
     public var progress = MusicProgressSnapshot()
     public var elapsedMs = 0
@@ -85,6 +99,9 @@ public final class RadioViewModel {
     public var currentLyricTimings: [LyricLineTiming]?
     public var currentTrackIsFavorite = false
     public var isWarmingUp = false
+    public var isImportingModel = false
+    public var importProgress = 0.0
+    public var importStatusLabel = ""
     public var isDemoMode: Bool
     public var warmupProgress = 0.0
     public var renderMode: MusicRenderMode = .fast
@@ -120,12 +137,15 @@ public final class RadioViewModel {
         case .done: return 1.0
         }
     }
+    public var hasKnownGenerationProgress: Bool {
+        previewChoreographyProgress != nil || progress.total > 0 || progress.stage == .done
+    }
     public var generationStageLabel: String {
         switch progress.stage {
-        case .encodingText, .composingLm: "正在编排乐句"
-        case .renderingFlow: "正在合成声场"
-        case .decodingAudio: "正在解码立体声"
-        case .done: "即将开始播放"
+        case .encodingText, .composingLm: "调频中"
+        case .renderingFlow: "编织旋律"
+        case .decodingAudio: "准备播放"
+        case .done: "即将播放"
         }
     }
     @ObservationIgnored private let realEngine: any BellbirdEngineProtocol
@@ -204,6 +224,32 @@ public final class RadioViewModel {
         return lines.count - 1
     }
 
+    private static let builtInTitleAliases: [String: String] = {
+        var map: [String: String] = [:]
+        for st in FmStation.defaultStations {
+            let loc = st.localizedDisplayName
+            map[st.name] = loc
+            map[loc] = loc
+        }
+        return map
+    }()
+
+    nonisolated public static func displayTitle(for rawTitle: String, station: FmStation) -> String {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let range = trimmed.range(of: #" · #\d+$"#, options: .regularExpression) {
+            let base = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let localized = builtInTitleAliases[base] { return localized }
+            if base == station.name || base == station.localizedDisplayName { return station.localizedDisplayName }
+            return trimmed
+        }
+        return builtInTitleAliases[trimmed] ?? trimmed
+    }
+
+    public func station(forId id: String) -> FmStation {
+        stations.first(where: { $0.id == id }) ?? FmStation.byId(id)
+    }
+
     nonisolated public static func cleanLyricPreview(_ raw: String) -> String {
         parseLyricsToBlocks(raw).filter(\.kind.isVocal)
             .flatMap { $0.text.components(separatedBy: "\n") }
@@ -234,6 +280,7 @@ public final class RadioViewModel {
     }
 
     public func popToRoot() {
+        previewPaletteIndex = nil
         guard !routeStack.isEmpty else { return }
         lastNavigationForward = false
         routeStack.removeAll()
@@ -249,6 +296,7 @@ public final class RadioViewModel {
     }
 
     public func selectStation(_ station: FmStation) {
+        previewPaletteIndex = nil
         if station.id != currentStation.id {
             previousStationFrequencyMhz = currentStation.frequencyMhz
             (customCaptionOverride, customBpmOverride) = (nil, nil)
@@ -264,6 +312,8 @@ public final class RadioViewModel {
     }
 
     public func applyComposerTune(station: FmStation, bpm: Int?, caption: String?, renderMode: MusicRenderMode, playNow: Bool, popToRoot: Bool = true) {
+        stationSwitchTask?.cancel()
+        previewPaletteIndex = nil
         if station.id != currentStation.id { previousStationFrequencyMhz = currentStation.frequencyMhz }
         let trimmed = caption?.trimmingCharacters(in: .whitespacesAndNewlines)
         (currentStation, self.renderMode, errorMessage) = (station, renderMode, nil)
@@ -275,7 +325,10 @@ public final class RadioViewModel {
     @discardableResult
     public func saveAndSingLyric(id: String?, title: String, rawLyrics: String) -> Bool {
         let body = rawLyrics.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !body.isEmpty else { return false }
+        let hasSingable = parseLyricsToBlocks(body).contains {
+            $0.kind.isVocal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard hasSingable else { return false }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let isBuiltIn = id.flatMap { key in lyricDrafts.first(where: { $0.id == key })?.isBuiltIn } ?? false
         let targetId = (id != nil && !isBuiltIn) ? id! : "lyric_\(Self.nowMs())"
@@ -416,37 +469,53 @@ public final class RadioViewModel {
     }
 
     public func importBbpack(at url: URL, trustedPublicKeyHex: String) {
+        guard !isImportingModel else { return }
+        isImportingModel = true
         let store = modelStore
-        runAsyncModelTask(failPrefix: "导入模型包失败", startLabel: "校验并导入…") { onProg in
-            try store.importBbpack(at: url, trustedPublicKeyHex: trustedPublicKeyHex, onProgress: onProg).id
-        } onSuccess: { [weak self] id in self?.syncPacks(demo: false, message: "已导入 \(id)") }
+        runAsyncModelTask(isImport: true, failPrefix: "导入模型包失败", startLabel: "正在导入模型…") { onProg in
+            try store.importBbpack(at: url, trustedPublicKeyHex: trustedPublicKeyHex) { p, _ in onProg(p, "正在导入模型…") }.id
+        } onSuccess: { [weak self] _ in self?.syncPacks(demo: false, message: "模型已导入") }
     }
 
     public func warmupActiveModel() {
         guard let pack = activePack, !isWarmingUp else { return }
         isWarmingUp = true
         let store = modelStore, packId = pack.id
-        runAsyncModelTask(failPrefix: "预热失败", startLabel: "准备预热…") { onProg in
-            try store.warmupPack(packId: packId) { done, total, graph in onProg(Double(done) / Double(max(1, total)), "\(done)/\(total) \(graph)") }
+        runAsyncModelTask(isImport: false, failPrefix: "准备模型失败", startLabel: "正在准备模型…") { onProg in
+            try store.warmupPack(packId: packId) { done, total, _ in
+                onProg(Double(done) / Double(max(1, total)), "正在准备模型 · \(done)/\(total)")
+            }
             return packId
         } onSuccess: { [weak self] _ in
             guard let self else { return }
-            (self.isWarmingUp, self.installedPacks, self.activePack, self.statusMessage) = (false, store.installedPacks(), store.activePack(), "ANE 预热完成")
+            (self.isWarmingUp, self.installedPacks, self.activePack, self.statusMessage) = (false, store.installedPacks(), store.activePack(), "模型已就绪")
         }
     }
 
     public func toggleDemoMode() {
         if !isDemoMode { (isDemoMode, statusMessage) = (true, "已切换至演示模式") }
-        else if activePack != nil { (isDemoMode, statusMessage) = (false, "已切换至真实 ANE 模型") }
-        else { statusMessage = "请先导入或挂载模型包" }
+        else if activePack != nil { (isDemoMode, statusMessage) = (false, "已切换至本地引擎") }
+        else { statusMessage = "请先导入模型包" }
         rebuildAudioHost()
     }
-    private func runAsyncModelTask(failPrefix: String, startLabel: String, work: @escaping @Sendable (@escaping @Sendable (Double, String) -> Void) throws -> String, onSuccess: @escaping @MainActor (String) -> Void) {
-        (warmupProgress, warmupLabel, errorMessage) = (0, startLabel, nil)
+    private func runAsyncModelTask(
+        isImport: Bool, failPrefix: String, startLabel: String,
+        work: @escaping @Sendable (@escaping @Sendable (Double, String) -> Void) throws -> String,
+        onSuccess: @escaping @MainActor (String) -> Void
+    ) {
+        if isImport {
+            (importProgress, importStatusLabel, errorMessage) = (0, startLabel, nil)
+        } else {
+            (warmupProgress, warmupLabel, errorMessage) = (0, startLabel, nil)
+        }
         let report: @Sendable (Double, String) -> Void = { [weak self] p, l in
             Task { @MainActor in
                 guard let self else { return }
-                (self.warmupProgress, self.warmupLabel) = (p, l)
+                if isImport {
+                    (self.importProgress, self.importStatusLabel) = (p, l)
+                } else {
+                    (self.warmupProgress, self.warmupLabel) = (p, l)
+                }
             }
         }
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -454,13 +523,22 @@ public final class RadioViewModel {
                 let res = try work(report)
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    (self.warmupProgress, self.warmupLabel) = (1.0, "")
+                    if isImport {
+                        (self.isImportingModel, self.importProgress, self.importStatusLabel) = (false, 1.0, "")
+                    } else {
+                        (self.warmupProgress, self.warmupLabel) = (1.0, "")
+                    }
                     onSuccess(res)
                 }
             } catch {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
-                    (self.isWarmingUp, self.warmupLabel, self.errorMessage) = (false, "", "\(failPrefix)：\(error)")
+                    if isImport {
+                        (self.isImportingModel, self.importStatusLabel) = (false, "")
+                    } else {
+                        (self.isWarmingUp, self.warmupLabel) = (false, "")
+                    }
+                    self.errorMessage = "\(failPrefix)：\(error)"
                 }
             }
         }
@@ -548,7 +626,9 @@ public final class RadioViewModel {
             return
         }
         let tag = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
-        let segId = "trk_\(station.id)_\(tag)", title = "\(station.localizedDisplayName) · #\(seed % 10_000)"
+        let segId = "trk_\(station.id)_\(tag)"
+        let draftTitle = plan.lyricId.flatMap { id in lyricDrafts.first(where: { $0.id == id })?.title }?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (draftTitle?.isEmpty == false) ? draftTitle! : station.localizedDisplayName
         let tmpWav = FileManager.default.temporaryDirectory.appendingPathComponent("bellbird_arch_\(segId).wav")
         let meta = ActiveTrackMeta(id: segId, title: title, prompt: plan.compiledCaption, lyrics: plan.compiledLyrics, keyscale: plan.keyscale, stationId: station.id, bpm: plan.bpm, durationMs: Int(plan.durationSecs * 1_000), seed: seed, renderMode: renderMode, lyricId: plan.lyricId, source: .fresh, wavUrl: nil)
         (activeMeta, trackMetas[segId]) = (meta, meta)
@@ -575,8 +655,8 @@ public final class RadioViewModel {
             return
         }
         desiredLaunch = PendingInitLaunch(modelKey: key, qtts: paths.modelQttsUrl.path, accel: paths.accelBundleDirUrl.path, req: requestJson, segId: segId, wav: saveWavPath, title: title, sub: subtitle, epoch: hostEpoch)
-        (playbackState, statusMessage) = (.generating, "正在装载 ANE 模型…")
-        (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (true, 0.22, 0, "正在校验模型文件与索引…")
+        (playbackState, statusMessage) = (.generating, "正在准备音乐…")
+        (isBootstrappingModel, bootProgress, bootStepIndex, bootStageCaption) = (true, 0.22, 0, "正在检查模型…")
         guard !initConsumerRunning else { return }
         initConsumerRunning = true
         Task { @MainActor [weak self] in
@@ -590,17 +670,17 @@ public final class RadioViewModel {
                 }
                 if self.loadedModelKey == req.modelKey {
                     self.desiredLaunch = nil
-                    (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption, self.statusMessage) = (false, 1.0, 2, "引擎就绪", nil)
+                    (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption, self.statusMessage) = (false, 1.0, 2, "已就绪", nil)
                     self.audioHost?.playStream(requestJson: req.req, segmentId: req.segId, saveWavPath: req.wav, title: req.title, subtitle: req.sub)
                     break
                 }
-                (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (0.62, 1, "正在装载 CoreML ANE 计算图…")
+                (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (0.62, 1, "正在加载引擎…")
                 let engine = self.realEngine
                 do {
                     try await Task.detached(priority: .userInitiated) { try engine.initModel(path: req.qtts, cacheDir: req.accel) }.value
                     self.loadedModelKey = req.modelKey
                     if self.hostEpoch == req.epoch && !self.userStopped && self.activeMeta?.id == req.segId && self.desiredLaunch?.segId == req.segId {
-                        (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (1.0, 2, "引擎就绪")
+                        (self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (1.0, 2, "已就绪")
                     } else if self.desiredLaunch == nil {
                         (self.isBootstrappingModel, self.bootProgress, self.bootStepIndex, self.bootStageCaption) = (false, 0, 0, "")
                     }

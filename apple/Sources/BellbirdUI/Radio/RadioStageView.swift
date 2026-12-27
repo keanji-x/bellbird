@@ -6,9 +6,13 @@ import SwiftUI
 /// or pure 48×9 dot-matrix wave for instrumentals, anchored by the crystal progress bar.
 public struct RadioStageView: View {
     public let viewModel: RadioViewModel
+    public let isStageVisible: Bool
     @Environment(\.braunPalette) private var pal
 
-    public init(viewModel: RadioViewModel) { self.viewModel = viewModel }
+    public init(viewModel: RadioViewModel, isStageVisible: Bool = true) {
+        self.viewModel = viewModel
+        self.isStageVisible = isStageVisible
+    }
 
     public var body: some View {
         let isGenerating = viewModel.playbackState == .generating
@@ -32,21 +36,12 @@ public struct RadioStageView: View {
 
     private var topHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Button { viewModel.navigate(to: .modelSetup) } label: {
-                HStack(spacing: 5) {
-                    BraunIcon(.music, size: 12, color: pal.inkSecondary)
-                    Text(viewModel.isDemoMode ? "DEMO · FM \(viewModel.currentStation.formattedFrequency)" : "ACE Flash · FM \(viewModel.currentStation.formattedFrequency)")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .monospacedDigit()
-                        .tracking(0.3)
-                        .foregroundStyle(viewModel.isDemoMode ? pal.warning : pal.inkSecondary)
-                    BraunIcon(.npuBolt, size: 12, color: viewModel.isDemoMode ? pal.warning : pal.accent)
-                    BraunIcon(.chevronRight, size: 11, color: pal.iconMuted)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("模型与算力设置")
+            Text(viewModel.isDemoMode ? "FM \(viewModel.currentStation.formattedFrequency) · 演示" : "FM \(viewModel.currentStation.formattedFrequency)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .monospacedDigit()
+                .tracking(0.3)
+                .foregroundStyle(viewModel.isDemoMode ? pal.warning : pal.inkSecondary)
+                .contentTransition(.numericText())
 
             HStack(spacing: 12) {
                 Button { viewModel.navigate(to: .composer) } label: {
@@ -93,8 +88,10 @@ public struct RadioStageView: View {
                 fromFrequencyMhz: viewModel.previousStationFrequencyMhz,
                 sessionKey: viewModel.currentTrackSessionKey,
                 active: true,
+                isVisible: isStageVisible,
                 height: 184,
                 generationProgress: frac,
+                showPercentage: viewModel.hasKnownGenerationProgress,
                 statusLabel: viewModel.generationStageLabel,
                 triadStates: triadStatesForProgress(frac, allReady: viewModel.progress.stage == .done),
                 staticProgress: viewModel.previewChoreographyProgress
@@ -108,10 +105,10 @@ public struct RadioStageView: View {
                 timings: viewModel.currentLyricTimings
             ) ?? 0
             let clamped = min(max(0, activeIdx), lines.count - 1)
-            let split = splitTitleAndTake(viewModel.currentTitle)
+            let display = RadioViewModel.displayTitle(for: viewModel.currentTitle, station: viewModel.currentStation)
             BraunScriptStageView(
-                title: split.title.isEmpty ? viewModel.currentStation.localizedDisplayName : split.title,
-                takeIndex: split.take,
+                title: display.isEmpty ? viewModel.currentStation.localizedDisplayName : display,
+                takeIndex: nil,
                 isLocked: viewModel.isLyricLocked,
                 onToggleLock: { viewModel.toggleLyricLock() },
                 prevLines: Array(lines[max(0, clamped - 2)..<clamped]),
@@ -121,6 +118,7 @@ public struct RadioStageView: View {
             )
             .frame(maxWidth: .infinity, maxHeight: 310)
         } else {
+            let display = RadioViewModel.displayTitle(for: viewModel.currentTitle, station: viewModel.currentStation)
             VStack(spacing: 14) {
                 DotMatrixWaveView(
                     seedKey: viewModel.currentTrackSessionKey,
@@ -130,8 +128,8 @@ public struct RadioStageView: View {
                     seekSessionKey: viewModel.currentTrackSessionKey,
                     onSeekMs: { viewModel.seek(ms: $0) }
                 )
-                if !viewModel.currentTitle.isEmpty {
-                    Text(viewModel.currentTitle)
+                if !display.isEmpty && display != viewModel.currentStation.localizedDisplayName {
+                    Text(display)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(pal.inkSecondary)
                         .lineLimit(1)
@@ -144,25 +142,28 @@ public struct RadioStageView: View {
     private var playbackTelemetry: some View {
         let canSeek = (viewModel.playbackState == .playing || viewModel.playbackState == .paused) && viewModel.durationMs > 0
         let progress = viewModel.durationMs > 0 ? Double(viewModel.elapsedMs) / Double(viewModel.durationMs) : 0
+        let showCrystalBar = !(viewModel.playbackState == .idle && viewModel.durationMs <= 0)
         let triad: ([TriadLedState], String, Color?) = {
             switch viewModel.playbackState {
-            case .playing: ([.done, .done, .done], "播放中 · \(viewModel.currentStation.bpm) BPM", nil)
-            case .paused: ([.done, .done, .idle], "已暂停 · \(viewModel.currentStation.formattedFrequency) MHz", nil)
+            case .playing: ([.done, .done, .done], "播放中", nil)
+            case .paused: ([.done, .done, .idle], "已暂停", nil)
             case .error: ([.active, .idle, .idle], "信号中断", pal.danger)
-            case .idle, .generating: ([.idle, .idle, .idle], "就绪 · 轻按播放开启电台", nil)
+            case .idle, .generating: ([.idle, .idle, .idle], "点播放开始", nil)
             }
         }()
         return VStack(alignment: .leading, spacing: 10) {
-            BraunCrystalProgressBar(
-                progress: progress,
-                currentLabel: DotMatrixWaveView.formatTime(viewModel.elapsedMs),
-                endLabel: DotMatrixWaveView.formatTime(viewModel.durationMs),
-                divisions: 32,
-                seekSessionKey: viewModel.currentTrackSessionKey,
-                onSeekEnd: canSeek ? { ratio in
-                    viewModel.seek(ms: Int((ratio * Double(viewModel.durationMs)).rounded()))
-                } : nil
-            )
+            if showCrystalBar {
+                BraunCrystalProgressBar(
+                    progress: progress,
+                    currentLabel: DotMatrixWaveView.formatTime(viewModel.elapsedMs),
+                    endLabel: DotMatrixWaveView.formatTime(viewModel.durationMs),
+                    divisions: 32,
+                    seekSessionKey: viewModel.currentTrackSessionKey,
+                    onSeekEnd: canSeek ? { ratio in
+                        viewModel.seek(ms: Int((ratio * Double(viewModel.durationMs)).rounded()))
+                    } : nil
+                )
+            }
             BraunSignalTriad(states: triad.0, label: triad.1, emphasizeLabel: viewModel.playbackState == .error, colorOverride: triad.2)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
@@ -190,11 +191,5 @@ public struct RadioStageView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
-    }
-
-    private func splitTitleAndTake(_ raw: String) -> (title: String, take: Int?) {
-        let parts = raw.components(separatedBy: " · #")
-        if parts.count == 2, let n = Int(parts[1]) { return (parts[0], n) }
-        return (raw, nil)
     }
 }

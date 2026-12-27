@@ -111,15 +111,14 @@ enum MacPlatformServices {
         if !handled { viewModel.statusMessage = "请拖放本地模型目录或 .bbpack 文件" }
     }
 
-    static func installSpacebarMonitor(handler: @escaping @MainActor @Sendable () -> Void) -> Any? {
+    static func installSpacebarMonitor(handler: @escaping @MainActor @Sendable () -> Bool) -> Any? {
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            guard event.keyCode == 49, flags.isEmpty else { return event }
+            guard event.keyCode == 49, !event.isARepeat, flags.isEmpty else { return event }
             let consumed = MainActor.assumeIsolated { () -> Bool in
                 guard NSApp.modalWindow == nil, event.window?.attachedSheet == nil,
                       !(event.window?.firstResponder is NSText) else { return false }
-                handler()
-                return true
+                return handler()
             }
             return consumed ? nil : event
         }

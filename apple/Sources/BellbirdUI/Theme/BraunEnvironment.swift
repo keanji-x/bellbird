@@ -4,41 +4,64 @@ public extension EnvironmentValues {
     @Entry var braunPalette: MorandiPalette = .slateMist
 }
 
-private struct BraunPressableStyleBody<Content: View>: View {
+private struct BraunPrimaryStyleBody<Content: View>: View {
     let label: Content
     let isPressed: Bool
-    let isPrimary: Bool
     @Environment(\.braunPalette) private var pal
     @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        let glassIdle = pal.isLight ? pal.ink.opacity(0.08) : Color.white.opacity(0.11)
-        let glassPressed = pal.isLight ? pal.ink.opacity(0.13) : Color.white.opacity(0.17)
-        let fill = isPrimary ? (enabled ? pal.ctaFill : pal.ctaFill.opacity(0.62)) : (isPressed && enabled ? glassPressed : glassIdle)
-        let fg = isPrimary ? (enabled ? pal.ctaInk : pal.ctaInk.opacity(0.92)) : (enabled ? pal.ink : pal.iconMuted.opacity(0.55))
         label
-            .font(.system(size: isPrimary ? 15.5 : 15, weight: isPrimary ? .semibold : .medium))
-            .foregroundStyle(fg)
+            .font(.system(size: 15.5, weight: .semibold))
+            .foregroundStyle(enabled ? pal.ctaInk : pal.ctaInk.opacity(0.92))
             .frame(maxWidth: .infinity, minHeight: 48)
             .padding(.horizontal, 16)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(enabled ? pal.ctaFill : pal.ctaFill.opacity(0.62)))
             .scaleEffect(isPressed && enabled ? 0.985 : 1.0)
             .animation(.spring(duration: 0.2, bounce: 0.12), value: isPressed)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 
+private struct BraunGlassStyleBody<Content: View>: View {
+    let label: Content
+    let isPressed: Bool
+    @Environment(\.braunPalette) private var pal
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        let base = label
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(enabled ? pal.ink : pal.iconMuted.opacity(0.55))
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .padding(.horizontal, 16)
+            .braunGlassSurface(cornerRadius: 12, interactive: enabled)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            base
+        } else {
+            base.scaleEffect(isPressed && enabled ? 0.985 : 1.0)
+                .animation(.spring(duration: 0.2, bounce: 0.12), value: isPressed)
+        }
+        #else
+        base.scaleEffect(isPressed && enabled ? 0.985 : 1.0)
+            .animation(.spring(duration: 0.2, bounce: 0.12), value: isPressed)
+        #endif
+    }
+}
+
 public struct BraunPrimaryButtonStyle: ButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
-        BraunPressableStyleBody(label: configuration.label, isPressed: configuration.isPressed, isPrimary: true)
+        BraunPrimaryStyleBody(label: configuration.label, isPressed: configuration.isPressed)
     }
 }
 
 public struct BraunGlassButtonStyle: ButtonStyle {
     public init() {}
     public func makeBody(configuration: Configuration) -> some View {
-        BraunPressableStyleBody(label: configuration.label, isPressed: configuration.isPressed, isPrimary: false)
+        BraunGlassStyleBody(label: configuration.label, isPressed: configuration.isPressed)
     }
 }
 
@@ -72,17 +95,73 @@ public extension View {
     }
 }
 
-public struct BraunGlassSurface: ViewModifier {
-    public let cornerRadius: CGFloat
+public struct BraunGlassContainer<Content: View>: View {
+    public let spacing: CGFloat
+    private let content: Content
+    public init(spacing: CGFloat = 8, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+    public var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) { GlassEffectContainer(spacing: spacing) { content } } else { content }
+        #else
+        content
+        #endif
+    }
+}
+
+public struct BraunGlassSurface<S: InsettableShape>: ViewModifier {
+    public let shape: S
+    public let interactive: Bool
     @Environment(\.braunPalette) private var pal
-    public init(cornerRadius: CGFloat = 12) { self.cornerRadius = cornerRadius }
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.displayScale) private var displayScale
+    public init(shape: S, interactive: Bool = false) {
+        self.shape = shape
+        self.interactive = interactive
+    }
+    @ViewBuilder
     public func body(content: Content) -> some View {
-        content.background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(pal.isLight ? Color.white.opacity(0.50) : Color.white.opacity(0.052)))
+        if reduceTransparency {
+            content.background(shape.fill(pal.sheetBackground)).overlay(shape.strokeBorder(pal.hairline, lineWidth: BraunMetrics.hairlineWidth))
+        } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, iOS 26.0, *) { content.glassEffect(.regular.interactive(interactive), in: shape) } else { fallbackGlass(content) }
+            #else
+            fallbackGlass(content)
+            #endif
+        }
+    }
+    private func fallbackGlass(_ content: Content) -> some View {
+        let rim = LinearGradient(colors: [pal.seamLight.opacity(pal.isLight ? 0.90 : 0.68), pal.seamDark.opacity(pal.isLight ? 0.30 : 0.58)], startPoint: .top, endPoint: .bottom)
+        return content.background(.ultraThinMaterial, in: shape).overlay(shape.strokeBorder(rim, lineWidth: 1.0 / max(1.0, displayScale)))
+    }
+}
+
+private struct BraunGlassSelectionIDModifier<ID: Hashable & Sendable>: ViewModifier {
+    let id: ID
+    let namespace: Namespace.ID
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) { content.glassEffectID(id, in: namespace) } else { content.matchedGeometryEffect(id: id, in: namespace) }
+        #else
+        content.matchedGeometryEffect(id: id, in: namespace)
+        #endif
     }
 }
 
 public extension View {
-    func braunGlassSurface(cornerRadius: CGFloat = 12) -> some View { modifier(BraunGlassSurface(cornerRadius: cornerRadius)) }
+    func braunGlassSurface(cornerRadius: CGFloat = 12, interactive: Bool = false) -> some View {
+        modifier(BraunGlassSurface(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: interactive))
+    }
+    func braunGlassCapsule(interactive: Bool = false) -> some View {
+        modifier(BraunGlassSurface(shape: Capsule(), interactive: interactive))
+    }
+    func braunGlassSelectionID(_ id: some Hashable & Sendable, in namespace: Namespace.ID) -> some View {
+        modifier(BraunGlassSelectionIDModifier(id: id, namespace: namespace))
+    }
 }
 
 public struct BraunSectionHeader: View {
@@ -98,11 +177,14 @@ public struct BraunSectionHeader: View {
             Text(title).font(.system(size: 12, weight: .semibold)).tracking(0.3).foregroundStyle(pal.iconMuted).lineLimit(1)
             Spacer(minLength: 8)
             if let trailingTitle, !trailingTitle.isEmpty {
-                Button { onTrailingAction?() } label: {
+                if let onTrailingAction {
+                    Button(action: onTrailingAction) {
+                        Text(trailingTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(pal.accent).lineLimit(1).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
                     Text(trailingTitle).font(.system(size: 12.5, weight: .medium)).foregroundStyle(pal.iconMuted).lineLimit(1)
                 }
-                .buttonStyle(.plain)
-                .disabled(onTrailingAction == nil)
             }
         }
         .padding(.top, 12)
@@ -193,39 +275,42 @@ public struct BraunDetentBar<Value: Hashable & Sendable>: View {
     }
 
     public var body: some View {
-        let trackFill = pal.isLight ? pal.ink.opacity(0.06) : Color.white.opacity(0.055)
-        let activeFill = borderless ? (pal.isLight ? Color.white.opacity(enabled ? 0.86 : 0.45) : Color.white.opacity(enabled ? 0.13 : 0.06)) : pal.ink.opacity(enabled ? 0.13 : 0.06)
+        let trackFill = pal.isLight ? pal.ink.opacity(0.05) : Color.white.opacity(0.05)
         let borderColor = enabled ? pal.hairline : pal.hairline.opacity(0.45)
-        HStack(spacing: 0) {
-            ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
-                let selected = option.value == selection
-                if !borderless && index > 0 { Rectangle().fill(borderColor).frame(width: BraunMetrics.hairlineWidth) }
-                Button {
-                    guard !selected else { return }
-                    withAnimation(.spring(duration: 0.28, bounce: 0.08)) { selection = option.value }
-                } label: {
-                    Text(option.label)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(enabled ? (selected ? pal.ink : pal.iconMuted) : pal.iconMuted.opacity(0.52))
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background {
-                            if selected {
-                                RoundedRectangle(cornerRadius: borderless ? 8 : 0, style: .continuous).fill(activeFill).matchedGeometryEffect(id: "detentThumb", in: thumbSpace)
+        BraunGlassContainer(spacing: 4) {
+            HStack(spacing: 0) {
+                ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
+                    let selected = option.value == selection
+                    if !borderless && index > 0 { Rectangle().fill(borderColor).frame(width: BraunMetrics.hairlineWidth) }
+                    Button {
+                        guard !selected else { return }
+                        withAnimation(.spring(duration: 0.28, bounce: 0.08)) { selection = option.value }
+                    } label: {
+                        Text(option.label)
+                            .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(enabled ? (selected ? pal.ink : pal.iconMuted) : pal.iconMuted.opacity(0.52))
+                            .lineLimit(1)
+                            .padding(.horizontal, 8)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background {
+                                if selected {
+                                    Color.clear
+                                        .braunGlassSurface(cornerRadius: borderless ? 8 : 0, interactive: false)
+                                        .braunGlassSelectionID("detentThumb", in: thumbSpace)
+                                }
                             }
-                        }
-                        .contentShape(Rectangle())
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(borderless ? 2.5 : 0)
+        .padding(borderless ? 3 : 0)
         .frame(height: height)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(borderless ? trackFill : .clear))
-        .overlay { if !borderless { RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(borderColor, lineWidth: BraunMetrics.hairlineWidth) } }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(borderless ? trackFill : .clear))
+        .overlay { if !borderless { RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(borderColor, lineWidth: BraunMetrics.hairlineWidth) } }
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
     }
 }
 

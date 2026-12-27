@@ -8,6 +8,9 @@ public struct BraunLinearScale: View {
     public let height: CGFloat
     public let onChanged, onChangeEnd: ((Double) -> Void)?
     public let semanticLabel: String?
+    public let accessibilityValueText: String?
+    public let onIncrement: (() -> Void)?
+    public let onDecrement: (() -> Void)?
 
     @Environment(\.braunPalette) private var pal
     @State private var lastDragValue: Double?
@@ -15,10 +18,21 @@ public struct BraunLinearScale: View {
 
     public init(
         value: Double, divisions: Int = 40, labels: [String]? = nil, activeLabelIndex: Int? = nil,
-        height: CGFloat = 40, onChanged: ((Double) -> Void)? = nil, onChangeEnd: ((Double) -> Void)? = nil, semanticLabel: String? = nil
+        height: CGFloat = 40, onChanged: ((Double) -> Void)? = nil, onChangeEnd: ((Double) -> Void)? = nil,
+        semanticLabel: String? = nil, accessibilityValueText: String? = nil,
+        onIncrement: (() -> Void)? = nil, onDecrement: (() -> Void)? = nil
     ) {
-        (self.value, self.divisions, self.labels, self.activeLabelIndex) = (value, max(2, divisions), labels, activeLabelIndex)
-        (self.height, self.onChanged, self.onChangeEnd, self.semanticLabel) = (height, onChanged, onChangeEnd, semanticLabel)
+        self.value = value
+        self.divisions = max(2, divisions)
+        self.labels = labels
+        self.activeLabelIndex = activeLabelIndex
+        self.height = height
+        self.onChanged = onChanged
+        self.onChangeEnd = onChangeEnd
+        self.semanticLabel = semanticLabel
+        self.accessibilityValueText = accessibilityValueText
+        self.onIncrement = onIncrement
+        self.onDecrement = onDecrement
     }
 
     private var normalized: Double { value.isFinite ? min(1, max(0, value)) : 0 }
@@ -63,7 +77,8 @@ public struct BraunLinearScale: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(semanticLabel ?? "刻度")
-        .accessibilityValue("\(Int((normalized * 100).rounded()))%")
+        .accessibilityValue(accessibilityValueText ?? "\(Int((normalized * 100).rounded()))%")
+        .modifier(OptionalAdjustableAction(onIncrement: onIncrement, onDecrement: onDecrement))
     }
 
     private func drawScale(in ctx: inout GraphicsContext, size: CGSize) {
@@ -103,5 +118,25 @@ public struct BraunLinearScale: View {
         diamond.addLines([CGPoint(x: needleX, y: nTop - r), CGPoint(x: needleX + r, y: nTop), CGPoint(x: needleX, y: nTop + r), CGPoint(x: needleX - r, y: nTop)])
         diamond.closeSubpath()
         ctx.fill(diamond, with: .color(pal.accent))
+    }
+}
+
+private struct OptionalAdjustableAction: ViewModifier {
+    let onIncrement: (() -> Void)?
+    let onDecrement: (() -> Void)?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if onIncrement != nil || onDecrement != nil {
+            content.accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: onIncrement?()
+                case .decrement: onDecrement?()
+                @unknown default: break
+                }
+            }
+        } else {
+            content
+        }
     }
 }
