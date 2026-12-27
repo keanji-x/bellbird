@@ -188,6 +188,30 @@ typedef struct BellbirdMusicProgress {
     uint64_t emitted_samples;
 } BellbirdMusicProgress;
 
+typedef struct BellbirdPcmHealth {
+    uint64_t frame_count;
+    uint64_t clip_count;
+    uint64_t hard_jump_count;
+    double   rms_db;
+    uint32_t peak_abs;
+    uint8_t  is_silent;
+    uint8_t  is_clipped;
+    uint8_t  is_healthy;
+    uint8_t  _pad;
+} BellbirdPcmHealth;
+
+typedef struct BellbirdMusicRenderResult {
+    uint64_t          pcm_bytes_written;
+    uint32_t          sample_rate;
+    uint32_t          duration_ms;
+    BellbirdPcmHealth health;
+} BellbirdMusicRenderResult;
+
+typedef void (*BellbirdMusicProgressFn)(
+    const BellbirdMusicProgress* progress,
+    void* user_data
+);
+
 uint8_t bellbird_model_modality(void);
 char* bellbird_music_capabilities_json(void);
 uint32_t bellbird_music_recommended_duration_ms(void);
@@ -212,6 +236,49 @@ VoiceStatus bellbird_music_get_progress(
     BellbirdMusicProgress* out_progress
 );
 void bellbird_music_stream_free(BellbirdMusicStreamHandle* handle);
+
+VoiceStatus bellbird_music_render_to_wav(
+    const char* request_json,
+    const char* out_wav_path,
+    const VoiceCancelToken* cancel_token,
+    BellbirdMusicProgressFn progress_cb,
+    void* progress_user_data,
+    BellbirdMusicRenderResult* out_result
+);
+
+/* Zero-dependency stereo PCM16 LE music DSP & WAV helpers (backed by voice-dsp::music_dsp) */
+VoiceStatus bellbird_music_dsp_crossfade_pcm16(
+    const uint8_t* tail_a,
+    size_t tail_a_len,
+    const uint8_t* head_b,
+    size_t head_b_len,
+    uint32_t max_frames,
+    uint8_t* out_buf,
+    size_t out_cap,
+    size_t* out_len
+);
+VoiceStatus bellbird_music_dsp_fade_in_pcm16(
+    uint8_t* pcm,
+    size_t pcm_len,
+    uint32_t start_frame,
+    uint32_t total_fade_frames
+);
+VoiceStatus bellbird_music_dsp_fade_out_pcm16(
+    uint8_t* pcm,
+    size_t pcm_len,
+    uint32_t fade_frames
+);
+VoiceStatus bellbird_music_dsp_check_pcm_health(
+    const uint8_t* pcm,
+    size_t pcm_len,
+    BellbirdPcmHealth* out_health
+);
+VoiceStatus bellbird_music_write_wav_atomic(
+    const char* out_wav_path,
+    const uint8_t* pcm,
+    size_t pcm_len,
+    uint32_t sample_rate
+);
 
 #ifdef __cplusplus
 }

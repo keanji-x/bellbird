@@ -1182,6 +1182,76 @@ fn bridge_header_declares_all_bellbird_exports_and_matches_layout() {
         "BellbirdMusicProgress C field order/types drifted in bellbird_bridge.h"
     );
 
+    // Assert BellbirdPcmHealth layout AND exact ordered C field declarations match bellbird_bridge.h.
+    assert_eq!(std::mem::size_of::<BellbirdPcmHealth>(), 40);
+    assert_eq!(std::mem::align_of::<BellbirdPcmHealth>(), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, frame_count), 0);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, clip_count), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, hard_jump_count), 16);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, rms_db), 24);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, peak_abs), 32);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, is_silent), 36);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, is_clipped), 37);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, is_healthy), 38);
+    assert_eq!(std::mem::offset_of!(BellbirdPcmHealth, _pad), 39);
+    let health_start = header
+        .find("typedef struct BellbirdPcmHealth {")
+        .expect("BellbirdPcmHealth struct definition missing from bellbird_bridge.h");
+    let health_body_start = health_start + "typedef struct BellbirdPcmHealth {".len();
+    let health_end = header[health_body_start..]
+        .find("} BellbirdPcmHealth;")
+        .expect("BellbirdPcmHealth closing typedef missing from bellbird_bridge.h");
+    let health_fields: Vec<String> = header[health_body_start..health_body_start + health_end]
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        health_fields,
+        vec![
+            "uint64_t frame_count;",
+            "uint64_t clip_count;",
+            "uint64_t hard_jump_count;",
+            "double rms_db;",
+            "uint32_t peak_abs;",
+            "uint8_t is_silent;",
+            "uint8_t is_clipped;",
+            "uint8_t is_healthy;",
+            "uint8_t _pad;",
+        ],
+        "BellbirdPcmHealth C field order/types drifted in bellbird_bridge.h"
+    );
+
+    // Assert BellbirdMusicRenderResult layout AND exact ordered C field declarations match bellbird_bridge.h.
+    assert_eq!(std::mem::size_of::<BellbirdMusicRenderResult>(), 56);
+    assert_eq!(std::mem::align_of::<BellbirdMusicRenderResult>(), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicRenderResult, pcm_bytes_written), 0);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicRenderResult, sample_rate), 8);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicRenderResult, duration_ms), 12);
+    assert_eq!(std::mem::offset_of!(BellbirdMusicRenderResult, health), 16);
+    let render_start = header
+        .find("typedef struct BellbirdMusicRenderResult {")
+        .expect("BellbirdMusicRenderResult struct definition missing from bellbird_bridge.h");
+    let render_body_start = render_start + "typedef struct BellbirdMusicRenderResult {".len();
+    let render_end = header[render_body_start..]
+        .find("} BellbirdMusicRenderResult;")
+        .expect("BellbirdMusicRenderResult closing typedef missing from bellbird_bridge.h");
+    let render_fields: Vec<String> = header[render_body_start..render_body_start + render_end]
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        render_fields,
+        vec![
+            "uint64_t pcm_bytes_written;",
+            "uint32_t sample_rate;",
+            "uint32_t duration_ms;",
+            "BellbirdPcmHealth health;",
+        ],
+        "BellbirdMusicRenderResult C field order/types drifted in bellbird_bridge.h"
+    );
+
     // Assert modality & music stage/flag macros match Rust enums/constants.
     assert!(header.contains(&format!(
         "#define BELLBIRD_MODALITY_UNKNOWN  {}u",
@@ -1334,4 +1404,432 @@ fn bellbird_perf_bridge_roundtrip_validation_and_truncation() {
         let last_line = drained_str.lines().last().unwrap();
         assert!(last_line.contains(&format!("t_ms={:07}", total_pushed - 1)));
     }
+}
+
+#[test]
+fn music_dsp_and_atomic_wav_ffi_bounds_and_roundtrip() {
+    use std::ffi::CString;
+
+    fn make_const_stereo(frames: usize, l: i16, r: i16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(frames * 4);
+        for _ in 0..frames {
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "voice_service_music_dsp_ffi_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let a = make_const_stereo(32, 10_000, -10_000);
+    let b = make_const_stereo(32, 0, 12_000);
+    let mut out = vec![0u8; 32 * 4];
+    let mut out_len: usize = 999;
+    let mut health = BellbirdPcmHealth::default();
+
+    unsafe {
+        // Crossfade error bounds
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(), 32, out.as_mut_ptr(), out.len(), ptr::null_mut()
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                ptr::null(), 4, b.as_ptr(), b.len(), 32, out.as_mut_ptr(), out.len(), &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(out_len, 0);
+        // Unaligned length
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), 3, b.as_ptr(), b.len(), 32, out.as_mut_ptr(), out.len(), &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        // Oversized length (> isize::MAX)
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), (isize::MAX as usize) + 1, b.as_ptr(), b.len(), 32, out.as_mut_ptr(), out.len(), &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        // Insufficient output capacity
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(), 16, out.as_mut_ptr(), 8, &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        // Crossfade aliasing / overlap rejection (full and partial overlap with tail_a / head_b)
+        let mut alias_buf = make_const_stereo(64, 5_000, -5_000);
+        let len_half = 32 * 4;
+        // Complete overlap with tail_a
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                alias_buf.as_ptr(), len_half, b.as_ptr(), b.len(), 16, alias_buf.as_mut_ptr(), len_half, &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        // Partial overlap with tail_a (out starts mid-tail_a)
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                alias_buf.as_ptr(), len_half, b.as_ptr(), b.len(), 16, alias_buf.as_mut_ptr().add(16), len_half, &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        // Complete overlap with head_b
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), alias_buf.as_ptr(), len_half, 16, alias_buf.as_mut_ptr(), len_half, &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        // Partial overlap with head_b (tail of out overlaps head_b)
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), alias_buf.as_ptr().add(len_half), len_half, 16, alias_buf.as_mut_ptr(), len_half + 16, &mut out_len
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+
+        // Misaligned typed pointer rejection (out_len, out_health)
+        #[repr(align(16))]
+        struct AlignedBytes([u8; 128]);
+        let mut unaligned = AlignedBytes([0u8; 128]);
+        let bad_ptr = unaligned.0.as_mut_ptr().add(1);
+        assert!(std::mem::align_of::<usize>() > 1);
+        assert!(std::mem::align_of::<BellbirdPcmHealth>() > 1);
+        assert!(std::mem::align_of::<BellbirdMusicRenderResult>() > 1);
+        assert!(std::mem::align_of::<voice_contract::CancelToken>() > 1);
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(), 16, out.as_mut_ptr(), out.len(), bad_ptr.cast::<usize>()
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_dsp_check_pcm_health(a.as_ptr(), a.len(), bad_ptr.cast::<BellbirdPcmHealth>()),
+            VoiceStatus::ErrInvalidArg
+        );
+
+        // Crossfade out_len aliasing rejection (out_len overlapping tail_a, head_b, or out_buf)
+        let mut out_len_alias = AlignedBytes([0x5Au8; 128]);
+        let alias_word_ptr = out_len_alias.0.as_mut_ptr().cast::<usize>();
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                out_len_alias.0.as_ptr(), 32, b.as_ptr(), b.len(), 8, out.as_mut_ptr(), out.len(), alias_word_ptr
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(out_len_alias.0[0], 0x5A, "out_len aliasing tail_a must not mutate input");
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), out_len_alias.0.as_ptr(), 32, 8, out.as_mut_ptr(), out.len(), alias_word_ptr
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(out_len_alias.0[0], 0x5A, "out_len aliasing head_b must not mutate input");
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(), 8, out_len_alias.0.as_mut_ptr(), 64, alias_word_ptr
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(out_len_alias.0[0], 0x5A, "out_len aliasing out_buf must not mutate output");
+
+        // Valid crossfade into genuinely uninitialized MaybeUninit output buffer
+        let mut uninit_out = std::mem::MaybeUninit::<[u8; 16 * 4]>::uninit();
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(), 16, uninit_out.as_mut_ptr().cast::<u8>(), 16 * 4, &mut out_len
+            ),
+            VoiceStatus::Ok
+        );
+        assert_eq!(out_len, 16 * 4);
+        let init_out = uninit_out.assume_init();
+        assert_eq!(i16::from_le_bytes([init_out[0], init_out[1]]), 10_000);
+
+        // Valid crossfade
+        assert_eq!(
+            bellbird_music_dsp_crossfade_pcm16(
+                a.as_ptr(), a.len(), b.as_ptr(), b.len(), 16, out.as_mut_ptr(), out.len(), &mut out_len
+            ),
+            VoiceStatus::Ok
+        );
+        assert_eq!(out_len, 16 * 4);
+
+        // Fade in/out bounds & valid execution
+        assert_eq!(bellbird_music_dsp_fade_in_pcm16(ptr::null_mut(), 4, 0, 10), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_dsp_fade_in_pcm16(out.as_mut_ptr(), 3, 0, 10), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_dsp_fade_out_pcm16(ptr::null_mut(), 4, 10), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_dsp_fade_out_pcm16(out.as_mut_ptr(), 5, 10), VoiceStatus::ErrInvalidArg);
+        let mut fade_buf = make_const_stereo(20, 16_000, -16_000);
+        assert_eq!(bellbird_music_dsp_fade_in_pcm16(fade_buf.as_mut_ptr(), fade_buf.len(), 0, 10), VoiceStatus::Ok);
+        assert_eq!(i16::from_le_bytes([fade_buf[0], fade_buf[1]]), 0);
+        assert_eq!(bellbird_music_dsp_fade_out_pcm16(fade_buf.as_mut_ptr(), fade_buf.len(), 10), VoiceStatus::Ok);
+        assert_eq!(i16::from_le_bytes([fade_buf[fade_buf.len() - 4], fade_buf[fade_buf.len() - 3]]), 0);
+
+        // Health check bounds & valid execution
+        assert_eq!(bellbird_music_dsp_check_pcm_health(a.as_ptr(), a.len(), ptr::null_mut()), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_dsp_check_pcm_health(ptr::null(), 4, &mut health), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_dsp_check_pcm_health(a.as_ptr(), 3, &mut health), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_dsp_check_pcm_health(a.as_ptr(), a.len(), &mut health), VoiceStatus::Ok);
+        assert_eq!(health.frame_count, 32);
+        assert_eq!(health.is_healthy, 1);
+        assert_eq!(health.is_silent, 0);
+        assert_eq!(health.is_clipped, 0);
+        assert_eq!(health._pad, 0);
+
+        // Atomic WAV write bounds & roundtrip
+        let wav_path = tmp_dir.join("helper.wav");
+        let wav_cstr = CString::new(wav_path.to_str().unwrap()).unwrap();
+        assert_eq!(bellbird_music_write_wav_atomic(ptr::null(), a.as_ptr(), a.len(), 48_000), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_write_wav_atomic(c"".as_ptr(), a.as_ptr(), a.len(), 48_000), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_write_wav_atomic(wav_cstr.as_ptr(), a.as_ptr(), 3, 48_000), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_write_wav_atomic(wav_cstr.as_ptr(), a.as_ptr(), a.len(), 0), VoiceStatus::ErrInvalidArg);
+        assert_eq!(bellbird_music_write_wav_atomic(wav_cstr.as_ptr(), a.as_ptr(), a.len(), 48_000), VoiceStatus::Ok);
+        let written = std::fs::read(&wav_path).unwrap();
+        let info = voice_dsp::music_dsp::parse_stereo_wav_header(&written).unwrap();
+        assert_eq!(info.sample_rate, 48_000);
+        assert_eq!(&written[info.data_offset..], a.as_slice());
+
+        // bellbird_music_render_to_wav null / empty / invalid args
+        let mut res = BellbirdMusicRenderResult::default();
+        assert_eq!(
+            bellbird_music_render_to_wav(ptr::null(), wav_cstr.as_ptr(), ptr::null(), None, ptr::null_mut(), &mut res),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_render_to_wav(c"{}".as_ptr(), ptr::null(), ptr::null(), None, ptr::null_mut(), &mut res),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_render_to_wav(c"{}".as_ptr(), wav_cstr.as_ptr(), ptr::null(), None, ptr::null_mut(), ptr::null_mut()),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_render_to_wav(c"{}".as_ptr(), c"".as_ptr(), ptr::null(), None, ptr::null_mut(), &mut res),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_render_to_wav(
+                c"{}".as_ptr(), wav_cstr.as_ptr(), ptr::null(), None, ptr::null_mut(), bad_ptr.cast::<BellbirdMusicRenderResult>()
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            bellbird_music_render_to_wav(
+                c"{}".as_ptr(), wav_cstr.as_ptr(), bad_ptr.cast::<voice_contract::CancelToken>(), None, ptr::null_mut(), &mut res
+            ),
+            VoiceStatus::ErrInvalidArg
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use voice_contract::CancelToken;
+    use crate::music::{MusicRequestParams, MusicRunner, MusicStreamHandle, MusicStreamHooks, RollingLatentTail};
+
+    struct ScriptedRunner {
+        chunks: Vec<Vec<f32>>,
+        fail_after: Option<TtsError>,
+    }
+
+    impl MusicRunner for ScriptedRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            for (idx, chunk) in self.chunks.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(TtsError::Cancelled);
+                }
+                (hooks.on_progress)(2, (idx + 1) as u32, self.chunks.len() as u32);
+                (hooks.on_pcm_f32)(chunk);
+            }
+            if let Some(ref err) = self.fail_after {
+                return Err(err.clone());
+            }
+            Ok(None)
+        }
+    }
+
+    fn sine_chunk(frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.5;
+            out.push(v);
+            out.push(v);
+        }
+        out
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "voice_service_render_wav_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Healthy stream reaches EOF and publishes valid WAV with progress callbacks.
+    let ok_path = tmp_dir.join("ok.wav");
+    let cancel = CancelToken::new();
+    let runner = Arc::new(ScriptedRunner {
+        chunks: vec![sine_chunk(2_400), sine_chunk(2_400)],
+        fail_after: None,
+    });
+    let stream = MusicStreamHandle::spawn(runner, MusicRequestParams::self_check(), cancel.clone(), None, None).unwrap();
+    let mut snapshots = Vec::new();
+    let summary = render_music_stream_to_wav(&stream, &ok_path, &cancel, |p| {
+        snapshots.push(*p);
+    })
+    .expect("healthy render should succeed");
+    assert!(snapshots.len() >= 2, "expected initial + final progress callbacks, got {}", snapshots.len());
+    for pair in snapshots.windows(2) {
+        assert!(
+            pair[0].emitted_samples <= pair[1].emitted_samples,
+            "emitted_samples must be monotonically non-decreasing: {} -> {}",
+            pair[0].emitted_samples,
+            pair[1].emitted_samples
+        );
+    }
+    assert!(
+        snapshots.last().unwrap().emitted_samples > 0,
+        "final progress snapshot should report emitted samples > 0"
+    );
+    assert_eq!(summary.sample_rate, 48_000);
+    assert_eq!(summary.pcm_bytes_written, 4_800 * 4);
+    assert_eq!(summary.duration_ms, 100);
+    assert_eq!(summary.health.is_healthy, 1);
+    assert_eq!(summary.health.frame_count, 4_800);
+    let disk = std::fs::read(&ok_path).unwrap();
+    let info = voice_dsp::music_dsp::parse_stereo_wav_header(&disk).unwrap();
+    assert_eq!(info.data_bytes as u64, summary.pcm_bytes_written);
+
+    // 2. Cancelled token refuses to publish or leave temp files.
+    let cancel_path = tmp_dir.join("cancelled.wav");
+    let pre_cancel = CancelToken::new();
+    pre_cancel.cancel();
+    let runner_c = Arc::new(ScriptedRunner { chunks: vec![sine_chunk(512)], fail_after: None });
+    let stream_c = MusicStreamHandle::spawn(runner_c, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    assert_eq!(
+        render_music_stream_to_wav(&stream_c, &cancel_path, &pre_cancel, |_| {}).unwrap_err(),
+        VoiceStatus::ErrCancelled
+    );
+    assert!(!cancel_path.exists());
+
+    // 3. Stream error cleans up temp file and never publishes partial WAV.
+    let err_path = tmp_dir.join("errored.wav");
+    let runner_e = Arc::new(ScriptedRunner {
+        chunks: vec![sine_chunk(512)],
+        fail_after: Some(TtsError::Internal("boom".into())),
+    });
+    let stream_e = MusicStreamHandle::spawn(runner_e, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    assert_eq!(
+        render_music_stream_to_wav(&stream_e, &err_path, &CancelToken::new(), |_| {}).unwrap_err(),
+        VoiceStatus::ErrInternal
+    );
+    assert!(!err_path.exists());
+
+    // 4. Silent output rejected by health gate.
+    let silent_path = tmp_dir.join("silent.wav");
+    let runner_s = Arc::new(ScriptedRunner {
+        chunks: vec![vec![0.0f32; 1024]],
+        fail_after: None,
+    });
+    let stream_s = MusicStreamHandle::spawn(runner_s, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    assert_eq!(
+        render_music_stream_to_wav(&stream_s, &silent_path, &CancelToken::new(), |_| {}).unwrap_err(),
+        VoiceStatus::ErrInternal
+    );
+    assert!(!silent_path.exists());
+
+    // 5. Clipped output rejected by health gate.
+    let clip_path = tmp_dir.join("clipped.wav");
+    let runner_cl = Arc::new(ScriptedRunner {
+        chunks: vec![vec![1.0f32; 1024]],
+        fail_after: None,
+    });
+    let stream_cl = MusicStreamHandle::spawn(runner_cl, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    assert_eq!(
+        render_music_stream_to_wav(&stream_cl, &clip_path, &CancelToken::new(), |_| {}).unwrap_err(),
+        VoiceStatus::ErrInternal
+    );
+    assert!(!clip_path.exists());
+
+    // 6. Empty EOF stream rejected and no temp files left behind.
+    let empty_path = tmp_dir.join("empty.wav");
+    let runner_em = Arc::new(ScriptedRunner { chunks: vec![], fail_after: None });
+    let stream_em = MusicStreamHandle::spawn(runner_em, MusicRequestParams::self_check(), CancelToken::new(), None, None).unwrap();
+    assert_eq!(
+        render_music_stream_to_wav(&stream_em, &empty_path, &CancelToken::new(), |_| {}).unwrap_err(),
+        VoiceStatus::ErrInternal
+    );
+    assert!(!empty_path.exists());
+
+    // 7. Cancel triggered on the 3rd (post-EOF final) progress callback refuses to publish WAV.
+    let late_cancel_path = tmp_dir.join("late_cancel.wav");
+    let late_cancel = CancelToken::new();
+    let runner_lc = Arc::new(ScriptedRunner {
+        chunks: vec![sine_chunk(2_400)],
+        fail_after: None,
+    });
+    let stream_lc = MusicStreamHandle::spawn(runner_lc, MusicRequestParams::self_check(), late_cancel.clone(), None, None).unwrap();
+    let lc_calls = AtomicUsize::new(0);
+    let saw_done_on_third = AtomicBool::new(false);
+    assert_eq!(
+        render_music_stream_to_wav(&stream_lc, &late_cancel_path, &late_cancel, |p| {
+            if lc_calls.fetch_add(1, Ordering::Relaxed) == 2 {
+                assert_eq!(p.stage, crate::music::MUSIC_STAGE_DONE);
+                saw_done_on_third.store(true, Ordering::Relaxed);
+                late_cancel.cancel();
+            }
+        })
+        .unwrap_err(),
+        VoiceStatus::ErrCancelled
+    );
+    assert_eq!(lc_calls.load(Ordering::Relaxed), 3);
+    assert!(
+        saw_done_on_third.load(Ordering::Relaxed),
+        "expected MUSIC_STAGE_DONE on 3rd (post-EOF) progress callback"
+    );
+    assert!(!late_cancel_path.exists());
+
+    // 8. Post-EOF, post-sync_all prepare + rename-time commit_if cancellation never publishes or leaves .tmp.
+    let commit_cancel_path = tmp_dir.join("commit_cancel.wav");
+    let commit_cancel = CancelToken::new();
+    let pcm_bytes = vec![0u8; 64 * 4];
+    let hdr = voice_dsp::music_dsp::encode_stereo_wav_header(pcm_bytes.len(), 48_000).unwrap();
+    let mut temp = voice_dsp::music_dsp::AtomicWavTemp::create(&commit_cancel_path).unwrap();
+    let temp_path = temp.temp_path().to_path_buf();
+    temp.write_all(&[0u8; 44]).unwrap();
+    temp.write_all(&pcm_bytes).unwrap();
+    temp.prepare_with_header(&hdr).unwrap();
+    commit_cancel.cancel();
+    assert!(!temp.commit_if(|| !commit_cancel.is_cancelled()).unwrap());
+    assert!(!commit_cancel_path.exists());
+    assert!(!temp_path.exists());
+
+    let remaining: Vec<_> = std::fs::read_dir(&tmp_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining, vec!["ok.wav"], "no leftover .tmp files allowed");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

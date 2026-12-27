@@ -8,7 +8,7 @@
 # `bellbird_register_apple_backends()` declared in `bellbird_apple.h` at launch.
 #
 # Usage:
-#   ./scripts/build-ios-xcframework.sh [--with-sim] [--with-macos] [--out-dir <dir>] [--profile release|debug]
+#   ./scripts/build-ios-xcframework.sh [--with-sim] [--with-macos | --macos-only] [--out-dir <dir>] [--profile release|debug]
 
 set -euo pipefail
 
@@ -17,6 +17,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 WITH_SIM=0
 WITH_MACOS=0
+MACOS_ONLY=0
 PROFILE="release"
 OUT_DIR="${REPO_ROOT}/build/ios"
 
@@ -27,6 +28,11 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --with-macos)
+            WITH_MACOS=1
+            shift
+            ;;
+        --macos-only)
+            MACOS_ONLY=1
             WITH_MACOS=1
             shift
             ;;
@@ -70,7 +76,14 @@ case "${PROFILE}" in
         ;;
 esac
 
-export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-18.0}"
+if [[ "${MACOS_ONLY}" -eq 1 && "${WITH_SIM}" -eq 1 ]]; then
+    echo "error: --macos-only cannot be combined with --with-sim" >&2
+    exit 2
+fi
+
+if [[ "${MACOS_ONLY}" -eq 0 ]]; then
+    export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-18.0}"
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "error: build-ios-xcframework.sh must be run on macOS" >&2
@@ -82,7 +95,10 @@ command -v nm >/dev/null 2>&1 || { echo "error: nm not found" >&2; exit 1; }
 command -v xcodebuild >/dev/null 2>&1 || { echo "error: xcodebuild not found" >&2; exit 1; }
 command -v rustup >/dev/null 2>&1 || { echo "error: rustup not found" >&2; exit 1; }
 
-REQUIRED_TARGETS=("aarch64-apple-ios")
+REQUIRED_TARGETS=()
+if [[ "${MACOS_ONLY}" -eq 0 ]]; then
+    REQUIRED_TARGETS+=("aarch64-apple-ios")
+fi
 if [[ "${WITH_SIM}" -eq 1 ]]; then
     REQUIRED_TARGETS+=("aarch64-apple-ios-sim")
 fi
@@ -132,7 +148,15 @@ verify_exported_symbols() {
     # Ignore warnings/errors from rustup precompiled std members on stderr and avoid
     # SIGPIPE under `set -o pipefail` by capturing output before matching.
     syms="$(nm -gU "${lib}" 2>/dev/null || true)"
-    for sym in _voice_init_from_path _bellbird_register_apple_backends; do
+    for sym in \
+        _voice_init_from_path \
+        _bellbird_register_apple_backends \
+        _bellbird_music_render_to_wav \
+        _bellbird_music_dsp_crossfade_pcm16 \
+        _bellbird_music_dsp_fade_in_pcm16 \
+        _bellbird_music_dsp_fade_out_pcm16 \
+        _bellbird_music_dsp_check_pcm_health \
+        _bellbird_music_write_wav_atomic; do
         if ! grep -Eq "(^|[[:space:]])${sym}$" <<<"${syms}"; then
             echo "error: ${lib} is missing required exported symbol '${sym}'" >&2
             exit 1
@@ -140,14 +164,18 @@ verify_exported_symbols() {
     done
 }
 
-echo "==> Building voice-ios for aarch64-apple-ios (${PROFILE}, IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})..."
-(
-    cd "${REPO_ROOT}"
-    cargo build -p voice-ios --target aarch64-apple-ios --target-dir "${TARGET_DIR}" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
-)
-verify_exported_symbols "${IOS_LIB}"
+XC_ARGS=()
 
-XC_ARGS=(-library "${IOS_LIB}" -headers "${HEADERS_DIR}")
+if [[ "${MACOS_ONLY}" -eq 0 ]]; then
+    echo "==> Building voice-ios for aarch64-apple-ios (${PROFILE}, IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET})..."
+    (
+        cd "${REPO_ROOT}"
+        cargo build -p voice-ios --target aarch64-apple-ios --target-dir "${TARGET_DIR}" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+    )
+    verify_exported_symbols "${IOS_LIB}"
+
+    XC_ARGS+=(-library "${IOS_LIB}" -headers "${HEADERS_DIR}")
+fi
 
 if [[ "${WITH_SIM}" -eq 1 ]]; then
     SIM_LIB="${TARGET_DIR}/aarch64-apple-ios-sim/${PROFILE}/libvoice_ios.a"
