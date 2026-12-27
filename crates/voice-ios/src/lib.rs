@@ -19,10 +19,15 @@ pub fn register_apple_backends() {
     voice_engine::register_ace_model_factory(Arc::new(AppleAceModelFactory));
 }
 
-/// Internal static-initializer hook called solely by `objc/ios_init.m` (`+load`).
-/// Not part of the public `voice_engine.h` / `bellbird_bridge.h` C-ABI.
+/// Idempotent 0-argument Apple Silicon backend registration hook declared in
+/// `crates/voice-ios/include/bellbird_apple.h`.
+///
+/// Called automatically by `objc/ios_init.m` (`+[BellbirdAppleBackendLoader load]`) when the host
+/// target links with `-ObjC` or `-force_load`. Host Swift/Flutter apps that may omit `-ObjC`
+/// should also call `bellbird_register_apple_backends()` once explicitly at startup to guard
+/// against dead-stripping. This is not a parallel inference C-ABI; all inference stays on
+/// `voice_engine.h` / `bellbird_bridge.h`.
 #[cfg(target_vendor = "apple")]
-#[doc(hidden)]
 #[no_mangle]
 pub extern "C" fn bellbird_register_apple_backends() {
     register_apple_backends();

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Build BellbirdEngine.xcframework from crates/voice-ios (staticlib, zero dlopen).
 #
-# Host Xcode targets linking BellbirdEngine.xcframework MUST pass `-ObjC` (or
+# Host Xcode targets linking BellbirdEngine.xcframework should pass `-ObjC` (or
 # `-force_load`) in OTHER_LDFLAGS so `+[BellbirdAppleBackendLoader load]` in
 # `libvoice_ios.a` executes at app launch and registers `AppleAceModelFactory`.
+# As a safeguard against dead-stripping, hosts may also call the idempotent
+# `bellbird_register_apple_backends()` declared in `bellbird_apple.h` at launch.
 #
 # Usage:
-#   ./scripts/build-ios-xcframework.sh [--with-sim] [--out-dir <dir>] [--profile release|debug]
+#   ./scripts/build-ios-xcframework.sh [--with-sim] [--with-macos] [--out-dir <dir>] [--profile release|debug]
 
 set -euo pipefail
 
@@ -14,6 +16,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 WITH_SIM=0
+WITH_MACOS=0
 PROFILE="release"
 OUT_DIR="${REPO_ROOT}/build/ios"
 
@@ -21,6 +24,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-sim)
             WITH_SIM=1
+            shift
+            ;;
+        --with-macos)
+            WITH_MACOS=1
             shift
             ;;
         --out-dir)
@@ -34,7 +41,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            sed -n '2,10p' "$0"
+            sed -n '2,12p' "$0"
             exit 0
             ;;
         *)
@@ -79,6 +86,9 @@ REQUIRED_TARGETS=("aarch64-apple-ios")
 if [[ "${WITH_SIM}" -eq 1 ]]; then
     REQUIRED_TARGETS+=("aarch64-apple-ios-sim")
 fi
+if [[ "${WITH_MACOS}" -eq 1 ]]; then
+    REQUIRED_TARGETS+=("aarch64-apple-darwin")
+fi
 
 INSTALLED_TARGETS="$(rustup target list --installed)"
 for tgt in "${REQUIRED_TARGETS[@]}"; do
@@ -99,10 +109,12 @@ HEADERS_DIR="${STAGE_DIR}/headers"
 mkdir -p "${HEADERS_DIR}"
 cp "${REPO_ROOT}/crates/voice-contract/include/voice_engine.h" "${HEADERS_DIR}/"
 cp "${REPO_ROOT}/crates/voice-service/include/bellbird_bridge.h" "${HEADERS_DIR}/"
+cp "${REPO_ROOT}/crates/voice-ios/include/bellbird_apple.h" "${HEADERS_DIR}/"
 cat > "${HEADERS_DIR}/module.modulemap" <<'EOF'
 module BellbirdEngine {
     header "voice_engine.h"
     header "bellbird_bridge.h"
+    header "bellbird_apple.h"
     export *
 }
 EOF
@@ -148,6 +160,18 @@ if [[ "${WITH_SIM}" -eq 1 ]]; then
     XC_ARGS+=(-library "${SIM_LIB}" -headers "${HEADERS_DIR}")
 fi
 
+if [[ "${WITH_MACOS}" -eq 1 ]]; then
+    export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+    MACOS_LIB="${TARGET_DIR}/aarch64-apple-darwin/${PROFILE}/libvoice_ios.a"
+    echo "==> Building voice-ios for aarch64-apple-darwin (${PROFILE}, MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET})..."
+    (
+        cd "${REPO_ROOT}"
+        cargo build -p voice-ios --target aarch64-apple-darwin --target-dir "${TARGET_DIR}" ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+    )
+    verify_exported_symbols "${MACOS_LIB}"
+    XC_ARGS+=(-library "${MACOS_LIB}" -headers "${HEADERS_DIR}")
+fi
+
 XCFRAMEWORK_PATH="${OUT_DIR}/BellbirdEngine.xcframework"
 rm -rf "${XCFRAMEWORK_PATH}"
 
@@ -155,5 +179,6 @@ echo "==> Creating ${XCFRAMEWORK_PATH}..."
 xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "${XCFRAMEWORK_PATH}"
 
 echo "==> Done: ${XCFRAMEWORK_PATH}"
-echo "    Reminder: host Xcode targets MUST pass -ObjC (or -force_load) in OTHER_LDFLAGS"
-echo "    so +[BellbirdAppleBackendLoader load] auto-registers AppleAceModelFactory."
+echo "    Reminder: host Xcode targets should pass -ObjC (or -force_load) in OTHER_LDFLAGS"
+echo "    so +[BellbirdAppleBackendLoader load] auto-registers AppleAceModelFactory;"
+echo "    alternatively call bellbird_register_apple_backends() (bellbird_apple.h) once at launch."
