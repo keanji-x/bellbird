@@ -1,11 +1,13 @@
-//! Lock-free `BellbirdPerf v2` telemetry helpers, L0 Apple `hw_sample`, and `os_log` sink.
+//! Short-lock `BellbirdPerf v2` telemetry helpers, L0 Apple `hw_sample`, and `os_log` sink.
 //!
 //! All emitted lines pass through [`voice_runtime::diagnostics::validate_kv_line`] (Zero-PII).
-//! Per-model call accumulators use lock-free `AtomicU64` counters flushed every 64 calls and
-//! on `Drop`, keeping the 32 KiB `CaptureRing` bounded with zero mutex contention on hot paths.
+//! Per-model call accumulators use a tiny `Mutex<PerfWindow>` to update/drain `(calls, setup_us,
+//! exec_us, copy_us)` atomically with strict capture-session isolation. Diagnostics emission
+//! (`emit_kv` / `emit_kv_for_gen`) ALWAYS runs strictly outside all mutexes.
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Mutex;
 
 use voice_contract::ThermalLevel;
 use voice_runtime::diagnostics;
@@ -35,19 +37,28 @@ pub fn apple_os_log_enabled() -> bool {
     }
 }
 
-/// Forward a single telemetry line to Apple `os_log` (`io.bellbird.tts` / `BellbirdPerf`).
+#[inline]
+fn filter_os_log_line(line: &str) -> Option<&str> {
+    diagnostics::validate_kv_line(line).then_some(line)
+}
+
+/// Forward a single validated `BellbirdPerf v2` line to Apple `os_log` (`io.bellbird.tts` /
+/// `BellbirdPerf`). Unvalidated or PII lines are silently dropped even if called directly.
 /// No-op on non-Apple targets.
 pub fn write_apple_os_log(line: &str) {
+    let Some(safe_line) = filter_os_log_line(line) else {
+        return;
+    };
     #[cfg(target_vendor = "apple")]
     {
-        if let Ok(cstr) = std::ffi::CString::new(line) {
+        if let Ok(cstr) = std::ffi::CString::new(safe_line) {
             // SAFETY: `cstr` remains valid and NUL-terminated for the duration of the call.
             unsafe { bb_apple_os_log(cstr.as_ptr()) };
         }
     }
     #[cfg(not(target_vendor = "apple"))]
     {
-        let _ = line;
+        let _ = safe_line;
     }
 }
 
@@ -96,10 +107,47 @@ fn sanitize_role(role: &str) -> &'static str {
 }
 
 #[inline]
+fn is_mac_or_hex_id(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() >= 12 && b.iter().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    if b.windows(17).any(|w| {
+        matches!(w[2], b':' | b'-' | b'_')
+            && w.iter().enumerate().all(|(i, &c)| {
+                if i % 3 == 2 { c == w[2] } else { c.is_ascii_hexdigit() }
+            })
+    }) {
+        return true;
+    }
+    if raw
+        .split('_')
+        .any(|seg| seg.len() >= 12 && seg.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    false
+}
+
+/// Strict CoreML subgraph/function identifier validator: `[a-z][a-z0-9_]{0,31}` with hex-MAC
+/// and long-hex-ID rejection. Returns `"custom"` for anything else.
+#[inline]
+pub fn sanitize_coreml_ident(raw: &str) -> &str {
+    let b = raw.as_bytes();
+    let ok = !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        && !is_mac_or_hex_id(raw);
+    if ok { raw } else { "custom" }
+}
+
+#[inline]
 fn sanitize_fn_label(fn_name: Option<&str>) -> &str {
     match fn_name {
         None | Some("") => "main",
-        Some(raw) => diagnostics::sanitize_label(raw),
+        Some(raw) => sanitize_coreml_ident(raw),
     }
 }
 
@@ -122,7 +170,7 @@ pub fn format_coreml_open_line(
     cu: CoreMlComputeUnits,
     open_ms: f64,
 ) -> String {
-    let sg_safe = diagnostics::sanitize_label(sg);
+    let sg_safe = sanitize_coreml_ident(sg);
     let fn_safe = sanitize_fn_label(fn_name);
     let cu_tag = compute_units_tag(cu);
     let ms = if open_ms.is_finite() && open_ms >= 0.0 {
@@ -135,11 +183,51 @@ pub fn format_coreml_open_line(
     )
 }
 
+/// Deferred L1 `ev=coreml_open` payload emitted strictly after releasing caller mutexes.
+#[derive(Debug, Clone)]
+pub struct CoreMlOpenEvent {
+    t_ms: u64,
+    sg: String,
+    fn_label: String,
+    cu: CoreMlComputeUnits,
+    open_ms: f64,
+    capture_gen: Option<u64>,
+}
+
+impl CoreMlOpenEvent {
+    pub fn new(sg: &str, fn_name: Option<&str>, cu: CoreMlComputeUnits, open_ms: f64) -> Self {
+        let capture_gen = diagnostics::capture_active().then(diagnostics::capture_session_gen);
+        Self {
+            t_ms: diagnostics::mono_ms(),
+            sg: sanitize_coreml_ident(sg).to_owned(),
+            fn_label: sanitize_fn_label(fn_name).to_owned(),
+            cu,
+            open_ms,
+            capture_gen,
+        }
+    }
+
+    pub fn emit(self) {
+        let make = || {
+            format_coreml_open_line(
+                self.t_ms,
+                &self.sg,
+                Some(&self.fn_label),
+                self.cu,
+                self.open_ms,
+            )
+        };
+        if let Some(expected_gen) = self.capture_gen {
+            diagnostics::emit_kv_for_gen(expected_gen, make);
+        } else {
+            diagnostics::emit_kv(make);
+        }
+    }
+}
+
 /// Emit an L1 `ev=coreml_open` event when diagnostics capture or logging is active.
 pub fn emit_coreml_open(sg: &str, fn_name: Option<&str>, cu: CoreMlComputeUnits, open_ms: f64) {
-    diagnostics::emit_kv(|| {
-        format_coreml_open_line(diagnostics::mono_ms(), sg, fn_name, cu, open_ms)
-    });
+    CoreMlOpenEvent::new(sg, fn_name, cu, open_ms).emit();
 }
 
 /// Format an L1 `ev=coreml_stat` line with sanitized Zero-PII labels.
@@ -154,7 +242,7 @@ pub fn format_coreml_stat_line(
     exec_us: u64,
     copy_us: u64,
 ) -> String {
-    let sg_safe = diagnostics::sanitize_label(sg);
+    let sg_safe = sanitize_coreml_ident(sg);
     let role_safe = sanitize_role(role);
     let cu_safe = match cu {
         "ane" | "gpu" | "cpu" => cu,
@@ -168,16 +256,56 @@ pub fn format_coreml_stat_line(
     )
 }
 
-/// Lock-free per-model CoreML timing accumulator flushed every 64 calls and on `Drop`.
+#[derive(Default)]
+struct PerfWindow {
+    calls: u64,
+    setup_us: u64,
+    exec_us: u64,
+    copy_us: u64,
+    capture_active: bool,
+    capture_gen: u64,
+}
+
+impl PerfWindow {
+    fn clear_counters(&mut self) {
+        self.calls = 0;
+        self.setup_us = 0;
+        self.exec_us = 0;
+        self.copy_us = 0;
+    }
+
+    fn sync_session(&mut self, cap_on: bool, cur_gen: u64) {
+        if cap_on {
+            if !self.capture_active || self.capture_gen != cur_gen {
+                self.clear_counters();
+                self.capture_active = true;
+                self.capture_gen = cur_gen;
+            }
+        } else if self.capture_active {
+            self.clear_counters();
+            self.capture_active = false;
+        }
+    }
+}
+
+struct PerfSnapshot {
+    calls: u64,
+    setup_us: u64,
+    exec_us: u64,
+    copy_us: u64,
+    capture_gen: Option<u64>,
+}
+
+/// Short-lock per-model CoreML timing accumulator flushed every 64 calls and on `Drop`.
+///
+/// The internal `Mutex<PerfWindow>` is ONLY ever held to update or drain 4 `u64` counters and
+/// session metadata — NEVER across `diagnostics::emit_kv`.
 pub struct CoreMlModelPerf {
     sg: String,
     role: &'static str,
     cu: &'static str,
     fn_label: String,
-    calls: AtomicU64,
-    setup_us: AtomicU64,
-    exec_us: AtomicU64,
-    copy_us: AtomicU64,
+    window: Mutex<PerfWindow>,
 }
 
 impl CoreMlModelPerf {
@@ -190,14 +318,11 @@ impl CoreMlModelPerf {
         fn_name: Option<&str>,
     ) -> Self {
         Self {
-            sg: diagnostics::sanitize_label(sg).to_owned(),
+            sg: sanitize_coreml_ident(sg).to_owned(),
             role: sanitize_role(role),
             cu: compute_units_tag(cu),
             fn_label: sanitize_fn_label(fn_name).to_owned(),
-            calls: AtomicU64::new(0),
-            setup_us: AtomicU64::new(0),
-            exec_us: AtomicU64::new(0),
-            copy_us: AtomicU64::new(0),
+            window: Mutex::new(PerfWindow::default()),
         }
     }
 
@@ -205,48 +330,119 @@ impl CoreMlModelPerf {
         &self.fn_label
     }
 
-    /// Record a single CoreML prediction timing sample, flushing automatically every 64 calls.
-    pub fn record(&self, timing: CoreMlPredictTiming) {
-        if !diagnostics::enabled() {
+    /// Record a timing sample without emitting (safe to call while a caller mutex is held).
+    pub fn record_deferred(&self, timing: CoreMlPredictTiming) {
+        let cap_on = diagnostics::capture_active();
+        let cur_gen = diagnostics::capture_session_gen();
+        let any_on = diagnostics::enabled();
+        let mut win = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        if !any_on {
+            if win.calls > 0 || win.capture_active {
+                win.clear_counters();
+                win.capture_active = false;
+            }
             return;
         }
-        self.setup_us.fetch_add(timing.setup_us, Ordering::Relaxed);
-        self.exec_us.fetch_add(timing.exec_us, Ordering::Relaxed);
-        self.copy_us.fetch_add(timing.copy_us, Ordering::Relaxed);
-        let prev = self.calls.fetch_add(1, Ordering::AcqRel);
-        if (prev + 1).is_multiple_of(Self::FLUSH_INTERVAL) {
-            self.flush_inner();
+        win.sync_session(cap_on, cur_gen);
+        win.setup_us = win.setup_us.saturating_add(timing.setup_us);
+        win.exec_us = win.exec_us.saturating_add(timing.exec_us);
+        win.copy_us = win.copy_us.saturating_add(timing.copy_us);
+        win.calls = win.calls.saturating_add(1);
+    }
+
+    /// Record a single CoreML prediction timing sample, flushing automatically every 64 calls.
+    /// Must NOT be called while holding any caller mutex.
+    pub fn record(&self, timing: CoreMlPredictTiming) {
+        self.record_deferred(timing);
+        self.flush_if_due();
+    }
+
+    fn take_snapshot(&self, only_if_due: bool) -> Option<PerfSnapshot> {
+        let cap_on = diagnostics::capture_active();
+        let cur_gen = diagnostics::capture_session_gen();
+        let any_on = diagnostics::enabled();
+        let mut win = self.window.lock().unwrap_or_else(|e| e.into_inner());
+        if win.calls == 0 {
+            if !cap_on && win.capture_active {
+                win.capture_active = false;
+            }
+            return None;
+        }
+        if win.capture_active {
+            if !cap_on || cur_gen != win.capture_gen {
+                // Capture session ended or changed: discard stale tail to prevent cross-session leakage.
+                win.clear_counters();
+                win.capture_active = false;
+                return None;
+            }
+        } else if cap_on || !any_on {
+            // Non-capture samples must not leak into a newly started capture session.
+            win.clear_counters();
+            return None;
+        }
+        if only_if_due && win.calls < Self::FLUSH_INTERVAL {
+            return None;
+        }
+        let snap = PerfSnapshot {
+            calls: win.calls,
+            setup_us: win.setup_us,
+            exec_us: win.exec_us,
+            copy_us: win.copy_us,
+            capture_gen: win.capture_active.then_some(win.capture_gen),
+        };
+        win.clear_counters();
+        Some(snap)
+    }
+
+    fn emit_snapshot(&self, snap: PerfSnapshot) {
+        let t_ms = diagnostics::mono_ms();
+        let make = || {
+            format_coreml_stat_line(
+                t_ms,
+                &self.sg,
+                self.role,
+                self.cu,
+                snap.calls,
+                snap.setup_us,
+                snap.exec_us,
+                snap.copy_us,
+            )
+        };
+        if let Some(expected_gen) = snap.capture_gen {
+            diagnostics::emit_kv_for_gen(expected_gen, make);
+        } else {
+            diagnostics::emit_kv(make);
+        }
+    }
+
+    /// Flush accumulated timings if at least `FLUSH_INTERVAL` calls have been recorded.
+    /// Must NOT be called while holding any caller mutex.
+    pub fn flush_if_due(&self) {
+        if let Some(snap) = self.take_snapshot(true) {
+            self.emit_snapshot(snap);
         }
     }
 
     /// Atomically drain accumulated timings and emit `ev=coreml_stat` if any calls are pending.
+    /// Must NOT be called while holding any caller mutex.
     pub fn flush(&self) {
-        if !diagnostics::enabled() {
-            return;
+        if let Some(snap) = self.take_snapshot(false) {
+            self.emit_snapshot(snap);
         }
-        self.flush_inner();
     }
 
-    fn flush_inner(&self) {
-        let calls = self.calls.swap(0, Ordering::AcqRel);
-        if calls == 0 {
-            return;
-        }
-        let setup_us = self.setup_us.swap(0, Ordering::AcqRel);
-        let exec_us = self.exec_us.swap(0, Ordering::AcqRel);
-        let copy_us = self.copy_us.swap(0, Ordering::AcqRel);
-        let t_ms = diagnostics::mono_ms();
-        diagnostics::emit_kv(|| {
-            format_coreml_stat_line(
-                t_ms, &self.sg, self.role, self.cu, calls, setup_us, exec_us, copy_us,
-            )
-        });
+    fn drop_with_emitter(&mut self, emit: impl FnOnce(&Self, PerfSnapshot)) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(snap) = self.take_snapshot(false) {
+                emit(self, snap);
+            }
+        }));
     }
 }
 
 impl Drop for CoreMlModelPerf {
     fn drop(&mut self) {
-        self.flush();
+        self.drop_with_emitter(|this, snap| this.emit_snapshot(snap));
     }
 }
 
@@ -407,5 +603,131 @@ mod tests {
         assert!(lines[0].starts_with("ev=hw_sample t_ms="));
         assert!(lines[0].contains("therm_os="));
         assert!(lines[0].contains("soc_w=14.25"));
+    }
+
+    #[test]
+    fn strict_coreml_ident_and_os_log_filter_reject_pii() {
+        for good in [
+            "prompt0",
+            "dit0",
+            "front_cond",
+            "head_raw",
+            "music0",
+            "dspark_draft",
+            "dspark_append",
+            "vocoder_256",
+            "vocoder_128",
+            "main",
+            "n8",
+            "decode_1",
+            "verify_8",
+            "n4",
+        ] {
+            assert_eq!(sanitize_coreml_ident(good), good, "expected keep for {good:?}");
+        }
+        for bad in [
+            "",
+            "secret.mlmodelc",
+            "bundle.mlpackage",
+            "aabb.ccdd.eeff",
+            "foo_aa-bb-cc-dd-ee-ff",
+            "foo_aa_bb_cc_dd_ee_ff",
+            "deadbeef01234567",
+            "foo_deadbeef01234567",
+            "UpperCase",
+            "1leading_digit",
+            &"a".repeat(33),
+        ] {
+            assert_eq!(sanitize_coreml_ident(bad), "custom", "expected reject for {bad:?}");
+        }
+
+        assert!(filter_os_log_line("ev=coreml_open t_ms=1 sg=dit0 target=coreml:ane cu=ane fn=main open_ms=1.00").is_some());
+        assert!(filter_os_log_line("free form /Users/alice/secret").is_none());
+        assert!(filter_os_log_line("ev=coreml_open sg=secret.mlmodelc").is_none());
+        write_apple_os_log("free form /Users/alice/secret");
+    }
+
+    #[test]
+    fn accumulator_isolates_capture_sessions_and_drop_survives_panic() {
+        let _serial = perf_test_lock();
+
+        // Session A records 10 calls, stops without dropping `perf`.
+        diagnostics::set_capture_active(true);
+        let _ = diagnostics::drain_capture_lines();
+        {
+            let perf = CoreMlModelPerf::new(
+                "dit0",
+                "pri",
+                CoreMlComputeUnits::CpuAndNeuralEngine,
+                Some("verify_8"),
+            );
+            for _ in 0..10 {
+                perf.record_deferred(CoreMlPredictTiming {
+                    setup_us: 100,
+                    exec_us: 500,
+                    copy_us: 50,
+                });
+            }
+            diagnostics::set_capture_active(false);
+            let _ = diagnostics::drain_capture_lines();
+
+            // Session B starts and records 3 calls; Drop must emit ONLY calls=3.
+            diagnostics::set_capture_active(true);
+            let _ = diagnostics::drain_capture_lines();
+            for _ in 0..3 {
+                perf.record_deferred(CoreMlPredictTiming {
+                    setup_us: 20,
+                    exec_us: 200,
+                    copy_us: 10,
+                });
+            }
+        }
+        let session_b = diagnostics::drain_capture_lines();
+        diagnostics::set_capture_active(false);
+        assert_eq!(session_b.len(), 1);
+        assert!(session_b[0].contains("calls=3"), "got {}", session_b[0]);
+        assert!(session_b[0].contains("setup_ms=0.06"), "got {}", session_b[0]);
+        assert!(session_b[0].contains("run_ms=0.60"), "got {}", session_b[0]);
+
+        // Stale Session A window with 0 calls in Session B emits nothing.
+        diagnostics::set_capture_active(true);
+        let _ = diagnostics::drain_capture_lines();
+        {
+            let perf = CoreMlModelPerf::new(
+                "music0",
+                "pri",
+                CoreMlComputeUnits::CpuAndNeuralEngine,
+                Some("decode_1"),
+            );
+            for _ in 0..4 {
+                perf.record_deferred(CoreMlPredictTiming {
+                    setup_us: 10,
+                    exec_us: 100,
+                    copy_us: 5,
+                });
+            }
+            diagnostics::set_capture_active(false);
+            diagnostics::set_capture_active(true);
+            let _ = diagnostics::drain_capture_lines();
+        }
+        assert!(diagnostics::drain_capture_lines().is_empty());
+
+        // Drop survives a panicking emitter without unwinding/aborting.
+        {
+            let mut perf = CoreMlModelPerf::new(
+                "dit1",
+                "pri",
+                CoreMlComputeUnits::CpuAndNeuralEngine,
+                None,
+            );
+            perf.record_deferred(CoreMlPredictTiming {
+                setup_us: 10,
+                exec_us: 100,
+                copy_us: 5,
+            });
+            perf.drop_with_emitter(|_, _| panic!("simulated sink panic"));
+        }
+        diagnostics::set_capture_active(false);
+        let _ = diagnostics::drain_capture_lines();
     }
 }

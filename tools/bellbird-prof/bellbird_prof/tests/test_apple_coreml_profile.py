@@ -188,3 +188,149 @@ def test_end_to_end_apple_analyze_outputs_and_android_isolation(tmp_path: Path) 
     }
     assert "L1: CoreML ANE Subgraphs" not in android_procs
     assert "L1: QNN Subgraphs" in android_procs
+
+
+def test_strict_pii_filtering_for_model_exts_and_mac_variants() -> None:
+    for bad_sg in [
+        "foo.mlmodelc",
+        "foo.mlpackage",
+        "foo.onnx",
+        "foo.qtts",
+        "foo.so",
+        "foo.bin",
+        "foo.tflite",
+        "foo.wav.bak",
+        "aabb.ccdd.eeff",
+        "foo_aa-bb-cc-dd-ee-ff",
+        "foo_aa:bb:cc:dd:ee:ff",
+    ]:
+        clean, _ = sanitize_event_fields("coreml_open", {"sg": bad_sg})
+        assert "sg" not in clean, f"expected sg reject for {bad_sg!r}"
+
+    for bad_lbl in [
+        "aabb.ccdd.eeff",
+        "aa-bb-cc-dd-ee-ff",
+        "foo_aa-bb-cc-dd-ee-ff",
+        "foo_aa:bb:cc:dd:ee:ff",
+    ]:
+        for key in ("fn", "stage", "name", "backend"):
+            clean, _ = sanitize_event_fields("stage", {key: bad_lbl})
+            assert key not in clean, f"expected {key} reject for {bad_lbl!r}"
+
+    for bad_tgt in [
+        "coreml:aa-bb-cc-dd-ee-ff",
+        "coreml:aa:bb:cc:dd:ee:ff",
+        "coreml:aabb.ccdd.eeff",
+        "foo_aa-bb-cc-dd-ee-ff:ane",
+    ]:
+        clean, _ = sanitize_event_fields("coreml_open", {"target": bad_tgt})
+        assert "target" not in clean, f"expected target reject for {bad_tgt!r}"
+
+
+def test_late_drop_coreml_stat_does_not_distort_energy_window_or_throttle(tmp_path: Path) -> None:
+    from bellbird_prof.diagnostics import _rule_thermal_throttle_inflection
+    from bellbird_prof.power import PowerPoint
+
+    inp = tmp_path / "late_drop.txt"
+    inp.write_text(
+        """## Bellbird diagnostics v2
+```text
+soc=M3Pro soc_vendor=apple soc_match=self_probe
+[PERF_TRACE]
+ev=seg_start t_ms=1000 seg=1 bg=0 thermal=0 lm_perf=0 dit_perf=0 dec_perf=0 dec_backend=sync_ext frames=50
+ev=hw_sample t_ms=1000 therm_os=0 soc_w=4.00
+ev=hw_sample t_ms=2000 therm_os=0 soc_w=4.00
+ev=hw_sample t_ms=3000 therm_os=0 soc_w=4.00
+ev=seg_end t_ms=3000 seg=1 wall_ms=2000.0 pcm_samples=192000
+ev=hw_sample t_ms=6000 therm_os=0 soc_w=4.00
+ev=hw_sample t_ms=9000 therm_os=0 soc_w=4.00
+ev=coreml_stat t_ms=9000 sg=dit0 role=pri cu=ane calls=5 setup_ms=1.0 run_ms=50.0 copy_ms=1.0
+```""",
+        encoding="utf-8",
+    )
+    summary = analyze_run(str(inp), write_outputs=False)
+    assert abs((summary["kpis"]["total_j"] or 0.0) - 8.0) < 0.05
+
+    # Thermal inflection check must also exclude post-seg_end samples even with late coreml_stat.
+    run = parse_input(str(inp))
+    al = ClockAlignment(mode="boottime_native", offset_ms=0.0, origin_ms=0.0, confidence="high")
+    pts = [
+        PowerPoint(
+            aligned_t_ms=float(t),
+            watts=4.0,
+            delta_w=None,
+            current_a=None,
+            voltage_mv=0.0,
+            bat_c=None,
+            skin_c=None,
+            therm_os=0,
+            therm_hr=None,
+            cpu_mhz={"policy0": 3000.0 if t <= 3000 else 1000.0},
+            gpu_mhz=None,
+            gpu_busy_pct=None,
+            charging=False,
+            direct_watt=True,
+        )
+        for t in range(1000, 9500, 500)
+    ]
+    assert _rule_thermal_throttle_inflection(pts, run.events, al) is None
+
+
+def test_multifunction_coreml_open_aggregation_and_zero_call_stat_guard(tmp_path: Path) -> None:
+    inp = tmp_path / "multifn.txt"
+    inp.write_text(
+        """## Bellbird diagnostics v2
+```text
+soc=M3Pro soc_vendor=apple soc_match=self_probe
+[PERF_TRACE]
+ev=coreml_open t_ms=100 sg=music0 target=coreml:ane cu=ane fn=decode_1 open_ms=12.50
+ev=coreml_open t_ms=120 sg=music0 target=coreml:ane cu=ane fn=verify_8 open_ms=30.25
+ev=coreml_open t_ms=140 sg=music0 target=coreml:ane cu=ane fn=decode_1 open_ms=1.25
+ev=coreml_stat t_ms=200 sg=music0 role=pri cu=ane calls=0 setup_ms=99.0 run_ms=999.0 copy_ms=99.0
+ev=coreml_stat t_ms=300 sg=music0 role=pri cu=ane calls=4 setup_ms=2.0 run_ms=40.0 copy_ms=4.0
+```""",
+        encoding="utf-8",
+    )
+    summary = analyze_run(str(inp), write_outputs=False)
+    cm = summary["coreml_subgraphs"]
+    assert len(cm) == 1
+    row = cm[0]
+    assert row["sg"] == "music0"
+    assert row["fn"] == "decode_1,verify_8"
+    assert abs(row["open_ms"] - 44.0) < 1e-6
+    assert row["calls"] == 4
+    assert row["run_ms"] == 40.0
+    assert row["setup_ms"] == 2.0
+    assert row["copy_ms"] == 4.0
+    assert row["avg_ms_per_call"] == 10.0
+
+
+def test_accel_err_and_pcm_anomaly_full_round_trip(tmp_path: Path) -> None:
+    inp = tmp_path / "faults.txt"
+    inp.write_text(
+        """## Bellbird diagnostics v2
+```text
+soc=SM8750 soc_vendor=qualcomm
+[PERF_TRACE]
+ev=accel_err t_ms=100 op=run target=coreml:ane sg=dit0 kind=non_finite fault=5 rc=4 vendor=1007
+ev=pcm_anomaly t_ms=110 model=ming reason=non_finite kind=non_finite fault=5
+```""",
+        encoding="utf-8",
+    )
+    run = parse_input(str(inp))
+    assert len(run.events) == 2
+
+    ae = next(e for e in run.events if e.ev == "accel_err")
+    assert ae.fields["op"] == "run"
+    assert ae.fields["target"] == "coreml:ane"
+    assert ae.fields["sg"] == "dit0"
+    assert ae.fields["kind"] == "non_finite"
+    assert ae.fields["fault"] == 5
+    assert ae.fields["rc"] == 4
+    assert ae.fields["vendor"] == 1007
+
+    pa = next(e for e in run.events if e.ev == "pcm_anomaly")
+    assert pa.fields["model"] == "ming"
+    assert pa.fields["reason"] == "non_finite"
+    assert pa.fields["kind"] == "non_finite"
+    assert pa.fields["fault"] == 5

@@ -38,7 +38,9 @@ _FORBIDDEN_META_KEYS = frozenset(
         "host_path",
     }
 )
-_MAC_RE = re.compile(r"\b[0-9a-fA-F]{2}(?:[:-][0-9a-fA-F]{2}){5}\b")
+_MAC_RE = re.compile(
+    r"(?:[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})"
+)
 _HOME_PATH_RE = re.compile(
     r"(?:/home/[^/\s]+|/Users/[^/\s]+|/data/user/\d+/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)"
 )
@@ -121,6 +123,7 @@ _BAD_SG_EXTS = frozenset(
     {
         "mp3", "wav", "flac", "ogg", "m4a", "aac", "mp4", "txt", "md", "pdf",
         "doc", "docx", "json", "log", "csv", "zip", "apk", "jpg", "png",
+        "onnx", "qtts", "so", "bin", "mlmodelc", "mlpackage", "tflite",
     }
 )
 
@@ -173,7 +176,24 @@ _ENUM_ALLOWLIST: Dict[str, frozenset] = {
     "htp_shared": frozenset({"ok", "off", "part", "fallback"}),
     "component": frozenset({"prefill", "decode", "lm", "dit", "vocoder", "audio"}),
     "anomaly": frozenset({"silent_output", "waveform_explosion", "none"}),
-    "kind": frozenset({"silent_output", "waveform_explosion", "none"}),
+    "op": frozenset({"open", "run", "other"}),
+    "kind": frozenset(
+        {
+            "none",
+            "plugin_runtime",
+            "plugin_io",
+            "plugin_unsup",
+            "plugin_invalid",
+            "non_finite",
+            "backend_poisoned",
+            "recovery_exhausted",
+            "npu_ssr",
+            "open_failed",
+            "internal",
+            "silent_output",
+            "waveform_explosion",
+        }
+    ),
     "decode_hint": frozenset(
         {"Burst", "Sustained", "Balanced", "Eco", "burst", "sustained", "balanced", "eco"}
     ),
@@ -181,10 +201,23 @@ _ENUM_ALLOWLIST: Dict[str, frozenset] = {
         {"start", "first_chunk", "gate_open", "promote", "eof", "gap", "underrun", "cancel"}
     ),
     "reason": frozenset(
-        {"ok", "stopped", "error", "thermal_critical", "cooldown", "none", "timeout", "busy"}
+        {
+            "ok",
+            "stopped",
+            "error",
+            "thermal_critical",
+            "cooldown",
+            "none",
+            "timeout",
+            "busy",
+            "non_finite",
+            "silent_output",
+            "waveform_explosion",
+            "unknown",
+        }
     ),
     "outcome": frozenset({"done", "ok", "cancel", "rejected", "incomplete", "error"}),
-    "model": frozenset({"ace", "voxcpm", "ming", "tts", "music"}),
+    "model": frozenset({"ace", "voxcpm", "voxcpm2", "ming", "tts", "music", "unknown"}),
     "action": frozenset({"acquire", "early_release", "release", "retry_cpu_only"}),
     "eff": frozenset(
         {"normal", "warm", "hot", "critical", "burst", "sustained", "balanced", "eco", "0", "1", "2", "3"}
@@ -194,7 +227,7 @@ _ENUM_ALLOWLIST: Dict[str, frozenset] = {
 _INT_KEYS = frozenset(
     {
         "run", "win", "blk", "push", "final", "avail", "calls", "ovr", "init_perf", "perf",
-        "rpc_lat_ok", "share_ctx", "vtcm_mb", "fault", "pos", "piece", "frames", "eos",
+        "rpc_lat_ok", "share_ctx", "vtcm_mb", "fault", "rc", "vendor", "pos", "piece", "frames", "eos",
         "peak_abs", "hard_jumps", "fallback", "fallback_triggered", "early_wave", "lm_cpu",
         "bg", "thermal", "lm_perf", "dit_perf", "dec_perf", "cached", "tokens", "rounds",
         "shards", "pre_n", "front_n", "tail_n", "pcm_samples", "mode", "ts_ok", "ts_period_ns",
@@ -291,8 +324,7 @@ def _is_valid_subgraph(raw: str) -> bool:
     if _MAC_RE.search(raw) or _HOME_PATH_RE.search(raw) or not _SG_RE.fullmatch(raw):
         return False
     if "." in raw:
-        ext = raw.rsplit(".", 1)[1].lower()
-        if ext in _BAD_SG_EXTS:
+        if any(seg.lower() in _BAD_SG_EXTS for seg in raw.split(".")[1:]):
             return False
     return True
 

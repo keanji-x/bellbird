@@ -740,10 +740,18 @@ def _rule_thermal_throttle_inflection(
         if ev.t_ms is not None
         and ev.ev in (
             "seg_start", "seg_end", "lm_prefill", "lm_win", "dit_win", "npu_dec_push",
-            "qnn_stat", "coreml_open", "coreml_stat", "tts_req", "stage", "span",
+            "qnn_stat", "tts_req", "stage", "span",
         )
     ]
     active_ts_f = [t for t in active_ts if t is not None]
+    if not active_ts_f:
+        active_ts_f = [
+            t
+            for ev in events
+            if ev.t_ms is not None
+            and ev.ev in ("coreml_open", "coreml_stat")
+            and (t := _ev_al(ev, alignment)) is not None
+        ]
     if active_ts_f and (alignment is None or getattr(alignment, "precise_attribution", True)):
         a_start, a_end = min(active_ts_f), max(active_ts_f)
         active_pts = [p for p in power_points if a_start <= p.aligned_t_ms <= a_end]

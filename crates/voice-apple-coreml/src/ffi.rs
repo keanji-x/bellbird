@@ -358,10 +358,10 @@ impl CoreMlModel {
         fn_name: Option<&str>,
         compute_units: CoreMlComputeUnits,
     ) -> Result<Self, TtsError> {
-        Self::open_inner(mlmodelc_path, fn_name, compute_units, None)
+        Self::open_inner(mlmodelc_path, fn_name, compute_units, None).map(|(m, _)| m)
     }
 
-    /// Open a compiled `.mlmodelc` model and attach lock-free `BellbirdPerf v2` telemetry
+    /// Open a compiled `.mlmodelc` model and attach short-lock `BellbirdPerf v2` telemetry
     /// (`ev=coreml_open` on success and periodic/drop `ev=coreml_stat` flushes).
     pub fn open_tagged(
         mlmodelc_path: &Path,
@@ -370,6 +370,23 @@ impl CoreMlModel {
         sg: &str,
         role: &'static str,
     ) -> Result<Self, TtsError> {
+        let (model, open_ev) =
+            Self::open_tagged_deferred(mlmodelc_path, fn_name, compute_units, sg, role)?;
+        if let Some(ev) = open_ev {
+            ev.emit();
+        }
+        Ok(model)
+    }
+
+    /// Open a tagged CoreML model and return the deferred `ev=coreml_open` payload so callers
+    /// holding a mutex (such as `LazyCoreMlFn::open_mu`) can emit strictly after unlocking.
+    pub fn open_tagged_deferred(
+        mlmodelc_path: &Path,
+        fn_name: Option<&str>,
+        compute_units: CoreMlComputeUnits,
+        sg: &str,
+        role: &'static str,
+    ) -> Result<(Self, Option<crate::perf::CoreMlOpenEvent>), TtsError> {
         Self::open_inner(mlmodelc_path, fn_name, compute_units, Some((sg, role)))
     }
 
@@ -378,7 +395,7 @@ impl CoreMlModel {
         fn_name: Option<&str>,
         compute_units: CoreMlComputeUnits,
         tag: Option<(&str, &'static str)>,
-    ) -> Result<Self, TtsError> {
+    ) -> Result<(Self, Option<crate::perf::CoreMlOpenEvent>), TtsError> {
         #[cfg(target_vendor = "apple")]
         {
             let t0 = tag.map(|_| std::time::Instant::now());
@@ -413,16 +430,32 @@ impl CoreMlModel {
                     mlmodelc_path.display()
                 )));
             }
-            let perf = tag.map(|(sg, role)| {
-                let open_ms = t0.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
-                crate::perf::emit_coreml_open(sg, fn_name, compute_units, open_ms);
-                crate::perf::CoreMlModelPerf::new(sg, role, compute_units, fn_name)
-            });
-            Ok(Self {
-                handle,
-                predict_lock: Mutex::new(()),
-                perf,
-            })
+            let (perf, open_ev) = match tag {
+                Some((sg, role)) => {
+                    let open_ms = t0.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+                    let ev = voice_runtime::diagnostics::enabled().then(|| {
+                        crate::perf::CoreMlOpenEvent::new(sg, fn_name, compute_units, open_ms)
+                    });
+                    (
+                        Some(crate::perf::CoreMlModelPerf::new(
+                            sg,
+                            role,
+                            compute_units,
+                            fn_name,
+                        )),
+                        ev,
+                    )
+                }
+                None => (None, None),
+            };
+            Ok((
+                Self {
+                    handle,
+                    predict_lock: Mutex::new(()),
+                    perf,
+                },
+                open_ev,
+            ))
         }
         #[cfg(not(target_vendor = "apple"))]
         {
@@ -431,12 +464,14 @@ impl CoreMlModel {
         }
     }
 
-    pub fn predict(
+    /// Execute prediction and record timing into the short-lock accumulator WITHOUT emitting.
+    /// Call [`Self::flush_perf_if_due`] after releasing any outer caller mutex.
+    pub fn predict_no_flush(
         &self,
         ins: &[CoreMlInput<'_>],
         outs: &mut [CoreMlOutput<'_>],
     ) -> Result<CoreMlPredictTiming, String> {
-        self.run_serialized(|| {
+        let timing = self.run_serialized(|| {
             #[cfg(target_vendor = "apple")]
             {
                 let mut err_buf = [0 as c_char; 512];
@@ -485,9 +520,6 @@ impl CoreMlModel {
                         .into_owned();
                     return Err(format!("CoreML predict rc={rc}: {msg}"));
                 }
-                if let Some(ref perf) = self.perf {
-                    perf.record(timing);
-                }
                 Ok(timing)
             }
             #[cfg(not(target_vendor = "apple"))]
@@ -500,7 +532,31 @@ impl CoreMlModel {
                 }
                 Err(unsupported_err().to_string())
             }
-        })
+        })?;
+        #[cfg(target_vendor = "apple")]
+        if let Some(ref perf) = self.perf {
+            perf.record_deferred(timing);
+        }
+        Ok(timing)
+    }
+
+    /// Flush accumulated `ev=coreml_stat` telemetry if `FLUSH_INTERVAL` calls have been recorded.
+    /// Must NOT be called while holding any caller mutex.
+    pub fn flush_perf_if_due(&self) {
+        #[cfg(target_vendor = "apple")]
+        if let Some(ref perf) = self.perf {
+            perf.flush_if_due();
+        }
+    }
+
+    pub fn predict(
+        &self,
+        ins: &[CoreMlInput<'_>],
+        outs: &mut [CoreMlOutput<'_>],
+    ) -> Result<CoreMlPredictTiming, String> {
+        let timing = self.predict_no_flush(ins, outs)?;
+        self.flush_perf_if_due();
+        Ok(timing)
     }
 
     /// Run a static `MLComputePlan` audit on a compiled `.mlmodelc` directory.

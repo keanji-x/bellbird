@@ -337,11 +337,22 @@ def _build_coreml_table(events: Sequence[Any]) -> List[Dict[str, Any]]:
         f = ev.fields
         if ev.ev == "coreml_open":
             sg = str(f.get("sg", "?"))
-            info = open_info.setdefault(sg, {})
-            for k in ("target", "cu", "fn", "open_ms"):
+            info = open_info.setdefault(sg, {"fns": [], "open_ms": None})
+            for k in ("target", "cu"):
                 if k in f:
                     info[k] = f[k]
+            fn = f.get("fn")
+            if fn is not None:
+                fn_s = str(fn)
+                if fn_s and fn_s not in info["fns"]:
+                    info["fns"].append(fn_s)
+            open_ms = safe_float(f.get("open_ms"))
+            if open_ms is not None and open_ms >= 0.0:
+                info["open_ms"] = (info["open_ms"] or 0.0) + open_ms
         elif ev.ev == "coreml_stat":
+            calls = safe_int(f.get("calls")) or 0
+            if calls <= 0:
+                continue
             sg = str(f.get("sg", "?"))
             role = str(f.get("role", "-"))
             key = (sg, role)
@@ -359,7 +370,7 @@ def _build_coreml_table(events: Sequence[Any]) -> List[Dict[str, Any]]:
             )
             if f.get("cu") is not None:
                 st["cu"] = f.get("cu")
-            st["calls"] += safe_int(f.get("calls")) or 0
+            st["calls"] += calls
             st["run_ms"] += safe_float(f.get("run_ms")) or 0.0
             st["setup_ms"] += safe_float(f.get("setup_ms")) or 0.0
             st["copy_ms"] += safe_float(f.get("copy_ms")) or 0.0
@@ -381,6 +392,9 @@ def _build_coreml_table(events: Sequence[Any]) -> List[Dict[str, Any]]:
             },
         )
         oi = open_info.get(sg, {})
+        fns = oi.get("fns") or []
+        fn_str = ",".join(fns) if fns else None
+        open_ms_val = oi.get("open_ms")
         run_ms = st["run_ms"] if math.isfinite(st["run_ms"]) else 0.0
         setup_ms = st["setup_ms"] if math.isfinite(st["setup_ms"]) else 0.0
         copy_ms = st["copy_ms"] if math.isfinite(st["copy_ms"]) else 0.0
@@ -390,13 +404,13 @@ def _build_coreml_table(events: Sequence[Any]) -> List[Dict[str, Any]]:
                 "sg": sg,
                 "role": role,
                 "cu": st["cu"] or oi.get("cu"),
-                "fn": oi.get("fn"),
+                "fn": fn_str,
                 "calls": st["calls"],
                 "run_ms": round(run_ms, 2),
                 "setup_ms": round(setup_ms, 2),
                 "copy_ms": round(copy_ms, 2),
                 "avg_ms_per_call": round(avg_ms, 3),
-                "open_ms": oi.get("open_ms"),
+                "open_ms": round(open_ms_val, 2) if open_ms_val is not None else None,
                 "target": oi.get("target"),
             }
         )
@@ -745,9 +759,15 @@ def analyze_run(
         if ev.t_ms is not None
         and ev.ev in (
             "seg_start", "seg_end", "lm_prefill", "lm_win", "dit_win", "npu_dec_push",
-            "coreml_open", "coreml_stat", "tts_req", "stage", "span",
+            "tts_req", "stage", "span",
         )
     ]
+    if not active_ts:
+        active_ts = [
+            float(alignment.event_to_aligned_ms(ev.t_ms))
+            for ev in events
+            if ev.t_ms is not None and ev.ev in ("coreml_open", "coreml_stat")
+        ]
     first_active_ms = min(active_ts) if active_ts else None
     last_active_ms = max(active_ts) if active_ts else None
     workload_window = (

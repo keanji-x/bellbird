@@ -282,7 +282,7 @@ fn has_blocked_file_ext(raw: &str) -> bool {
             seg.to_ascii_lowercase().as_str(),
             "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "mp4" | "txt" | "md" | "pdf"
                 | "doc" | "docx" | "json" | "log" | "csv" | "zip" | "apk" | "jpg" | "png"
-                | "onnx" | "qtts" | "so"
+                | "onnx" | "qtts" | "so" | "mlmodelc" | "mlpackage" | "tflite"
         )
     })
 }
@@ -408,6 +408,12 @@ pub fn capture_active() -> bool {
     CAPTURE_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Monotonic generation identifier of the current (or most recent) capture session.
+#[inline]
+pub fn capture_session_gen() -> u64 {
+    CAPTURE_GEN.load(Ordering::Acquire)
+}
+
 /// Drain and return captured lines (head + optional `ev=trace_truncated` + tail, `<= 32 KiB`).
 pub fn drain_capture_lines() -> Vec<String> {
     let mut ring = capture_ring().lock().unwrap_or_else(|e| e.into_inner());
@@ -480,25 +486,38 @@ pub fn emit_kv(make: impl FnOnce() -> String) {
     }
 }
 
-/// Legacy free-form debug log output (`stderr` / platform sink / `logcat` only; NEVER enters capture ring buffer).
+/// Emit a `BellbirdPerf v2` line into the capture ring only if `expected_gen` still matches
+/// the active capture session. Non-capture sinks still receive the validated line if enabled.
+#[inline]
+pub fn emit_kv_for_gen(expected_gen: u64, make: impl FnOnce() -> String) {
+    let cur_gen = CAPTURE_GEN.load(Ordering::Acquire);
+    let cap_on = capture_active() && cur_gen == expected_gen;
+    let any_on = cap_on || env_profile_enabled() || platform_sink_enabled() || {
+        #[cfg(target_os = "android")]
+        { android::enabled() }
+        #[cfg(not(target_os = "android"))]
+        { false }
+    };
+    if any_on {
+        let line = make();
+        let _ = emit_kv_str_with_gen(&line, expected_gen, cap_on);
+    }
+}
+
+/// Legacy free-form debug log output (`stderr` / `logcat` only; NEVER enters capture ring buffer
+/// or `PLATFORM_SINK`, both of which strictly require `validate_kv_line`).
 pub fn log(make: impl FnOnce() -> String) {
     let env_on = env_profile_enabled();
-    let plat_on = platform_sink_enabled();
     #[cfg(target_os = "android")]
     let android_on = android::enabled();
     #[cfg(not(target_os = "android"))]
     let android_on = false;
-    if !(env_on || plat_on || android_on) {
+    if !(env_on || android_on) {
         return;
     }
     let line = make();
     if env_on {
         write_stderr_fallible(&line);
-    }
-    if plat_on {
-        if let Some(sink) = PLATFORM_SINK.get() {
-            (sink.write)(&line);
-        }
     }
     #[cfg(target_os = "android")]
     if android_on {
@@ -686,6 +705,9 @@ mod tests {
             "ev=stage backend=aa-bb-cc-dd-ee-ff",
             "ev=qnn_stat sg=song.mp3",
             "ev=qnn_stat sg=model.onnx",
+            "ev=coreml_open sg=dit0.mlmodelc",
+            "ev=coreml_open sg=dit0.mlpackage",
+            "ev=litert_stat sg=model.tflite",
             "ev=stage sg=..escape",
             "ev=stage sg=.hidden",
             "ev=stage sg=trail.",
