@@ -31,7 +31,7 @@ public struct LibraryView: View {
 
     private func stationDotColor(for stationId: String, isPlaying: Bool) -> Color {
         if isPlaying { return pal.accent }
-        guard let st = viewModel.station(forId: stationId) else { return pal.iconMuted.opacity(0.6) }
+        guard let st = viewModel.stations.first(where: { $0.id == stationId }) else { return pal.iconMuted.opacity(0.6) }
         let targetPal = MorandiPalette.byIndex(st.paletteIndex)
         return (targetPal.isLight && !pal.isLight) ? targetPal.surfaceTop : targetPal.accent
     }
