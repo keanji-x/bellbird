@@ -1293,6 +1293,10 @@ fn bridge_header_declares_all_bellbird_exports_and_matches_layout() {
         "#define BELLBIRD_MUSIC_FLAG_DECODER_256     {}u",
         crate::music::MUSIC_FLAG_DECODER_256
     )));
+    assert!(header.contains(&format!(
+        "#define BELLBIRD_MUSIC_FLAG_LYRIC_ALIGNMENT_READY {}u",
+        crate::music::MUSIC_FLAG_LYRIC_ALIGNMENT_READY
+    )));
 
     // Assert key numeric macros in bellbird_bridge.h match Rust constants.
     assert!(header.contains(&format!(
@@ -1832,4 +1836,90 @@ fn render_music_stream_to_wav_atomic_publish_cancel_and_health_gates() {
     assert_eq!(remaining, vec!["ok.wav"], "no leftover .tmp files allowed");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn ffi_music_stream_lyric_alignment_json_null_unavailable_and_ready() {
+    use std::ffi::CStr;
+    use std::sync::Arc;
+    use voice_align::lyric_align::{AlignedLyricLine, LyricAlignmentTimeline};
+    use voice_contract::CancelToken;
+    use crate::ffi::{bellbird_music_stream_lyric_alignment_json, voice_free_string};
+    use crate::music::{
+        MusicRequestParams, MusicRunner, MusicStreamHandle, MusicStreamHooks,
+        MUSIC_FLAG_LYRIC_ALIGNMENT_READY,
+    };
+
+    unsafe {
+        assert!(bellbird_music_stream_lyric_alignment_json(ptr::null()).is_null());
+    }
+
+    struct OptionalAlignRunner(Option<LyricAlignmentTimeline>);
+    impl MusicRunner for OptionalAlignRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            _cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<crate::music::RollingLatentTail>, TtsError> {
+            if let (Some(tl), Some(cb)) = (&self.0, hooks.on_lyric_alignment.as_deref_mut()) {
+                cb(tl);
+            }
+            (hooks.on_pcm_f32)(&[0.1f32; 8]);
+            Ok(None)
+        }
+    }
+
+    let mut buf = [0u8; 32];
+    let no_align = MusicStreamHandle::spawn(
+        Arc::new(OptionalAlignRunner(None)),
+        MusicRequestParams::self_check(),
+        CancelToken::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    while no_align.read_pcm_into(&mut buf).unwrap().is_some() {}
+    unsafe {
+        assert!(bellbird_music_stream_lyric_alignment_json(&no_align).is_null());
+    }
+
+    let with_align_cancel = CancelToken::new();
+    let with_align = MusicStreamHandle::spawn(
+        Arc::new(OptionalAlignRunner(Some(LyricAlignmentTimeline {
+            duration_ms: 8_000,
+            confidence: 0.92,
+            lines: vec![AlignedLyricLine {
+                line_index: 0,
+                text: "Sky".into(),
+                sung: true,
+                start_ms: 700,
+                end_ms: 2_000,
+                words: vec![],
+            }],
+        }))),
+        MusicRequestParams { lyrics: "Sky".into(), ..MusicRequestParams::self_check() },
+        with_align_cancel.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+    while with_align.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_ne!(with_align.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    unsafe {
+        let raw = bellbird_music_stream_lyric_alignment_json(&with_align);
+        assert!(!raw.is_null());
+        let text = CStr::from_ptr(raw).to_str().unwrap().to_string();
+        voice_free_string(raw);
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["source"], "ace_lm");
+        assert_eq!(v["lines"][0]["text"], "Sky");
+    }
+    // Cancelling after READY hides both flag and C-ABI JSON pointer.
+    with_align_cancel.cancel();
+    assert_eq!(with_align.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    unsafe {
+        assert!(bellbird_music_stream_lyric_alignment_json(&with_align).is_null());
+    }
 }

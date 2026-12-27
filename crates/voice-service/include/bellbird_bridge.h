@@ -175,6 +175,7 @@ size_t bellbird_perf_drain(uint8_t* out_buf, size_t out_cap);
 
 #define BELLBIRD_MUSIC_FLAG_NPU_RELEASED    1u
 #define BELLBIRD_MUSIC_FLAG_DECODER_256     2u
+#define BELLBIRD_MUSIC_FLAG_LYRIC_ALIGNMENT_READY 4u
 
 typedef struct BellbirdMusicStreamHandle BellbirdMusicStreamHandle;
 
@@ -234,6 +235,9 @@ VoiceStatus bellbird_music_read_pcm_into(
 VoiceStatus bellbird_music_get_progress(
     const BellbirdMusicStreamHandle* handle,
     BellbirdMusicProgress* out_progress
+);
+char* bellbird_music_stream_lyric_alignment_json(
+    const BellbirdMusicStreamHandle* handle
 );
 void bellbird_music_stream_free(BellbirdMusicStreamHandle* handle);
 

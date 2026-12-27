@@ -18,13 +18,13 @@ private protocol TrackRecord: Codable, Sendable {
 
 extension CachedTrack: TrackRecord {
     fileprivate func withSize(_ n: Int64) -> CachedTrack {
-        CachedTrack(id: id, title: title, prompt: prompt, lyrics: lyrics, bpm: bpm, keyscale: keyscale, durationMs: durationMs, seed: seed, renderMode: renderMode, stationId: stationId, lyricId: lyricId, createdAtMs: createdAtMs, lastAccessedAtMs: lastAccessedAtMs, sizeBytes: n, stats: stats)
+        CachedTrack(id: id, title: title, prompt: prompt, lyrics: lyrics, bpm: bpm, keyscale: keyscale, durationMs: durationMs, seed: seed, renderMode: renderMode, stationId: stationId, lyricId: lyricId, createdAtMs: createdAtMs, lastAccessedAtMs: lastAccessedAtMs, sizeBytes: n, stats: stats, lyricAlignment: lyricAlignment)
     }
 }
 
 extension FavoriteTrack: TrackRecord {
     fileprivate func withSize(_ n: Int64) -> FavoriteTrack {
-        FavoriteTrack(id: id, title: title, prompt: prompt, lyrics: lyrics, bpm: bpm, keyscale: keyscale, durationMs: durationMs, seed: seed, renderMode: renderMode, stationId: stationId, lyricId: lyricId, createdAtMs: createdAtMs, sizeBytes: n, stats: stats)
+        FavoriteTrack(id: id, title: title, prompt: prompt, lyrics: lyrics, bpm: bpm, keyscale: keyscale, durationMs: durationMs, seed: seed, renderMode: renderMode, stationId: stationId, lyricId: lyricId, createdAtMs: createdAtMs, sizeBytes: n, stats: stats, lyricAlignment: lyricAlignment)
     }
 }
 
@@ -150,7 +150,7 @@ public final class AppleTrackStore: @unchecked Sendable {
         try onIoQueue {
             try Self.requireSafeId(id)
             guard let c = cachedEntries[id], let srcName = cachedWavNames[id] else { throw TrackStoreError.trackNotFound(id) }
-            let fav = FavoriteTrack(id: c.id, title: c.title, prompt: c.prompt, lyrics: c.lyrics, bpm: c.bpm, keyscale: c.keyscale, durationMs: c.durationMs, seed: c.seed, renderMode: c.renderMode, stationId: c.stationId, lyricId: c.lyricId, createdAtMs: nowMs ?? c.createdAtMs, sizeBytes: c.sizeBytes, stats: c.stats)
+            let fav = FavoriteTrack(id: c.id, title: c.title, prompt: c.prompt, lyrics: c.lyrics, bpm: c.bpm, keyscale: c.keyscale, durationMs: c.durationMs, seed: c.seed, renderMode: c.renderMode, stationId: c.stationId, lyricId: c.lyricId, createdAtMs: nowMs ?? c.createdAtMs, sizeBytes: c.sizeBytes, stats: c.stats, lyricAlignment: c.lyricAlignment)
             let (stored, wavName) = try persistTrack(fav, tier: .favorite, sourceUrl: cacheDir.appendingPathComponent(srcName), oldWavName: favoriteWavNames[fav.id], moveSource: false)
             favoriteEntries[fav.id] = stored
             favoriteWavNames[fav.id] = wavName

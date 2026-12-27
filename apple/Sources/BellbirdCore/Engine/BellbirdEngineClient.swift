@@ -324,6 +324,14 @@ public final class BellbirdEngineClient: BellbirdEngineProtocol, @unchecked Send
             }
         }
 
+        func lyricAlignmentJson() throws -> String? {
+            try withHandle { ptr in
+                guard let raw = bellbird_music_stream_lyric_alignment_json(ptr) else { return nil }
+                defer { voice_free_string(raw) }
+                return String(cString: raw)
+            }
+        }
+
         func close() {
             var toFree: OpaquePointer?; var notify = false
             lock.lock(); closed = true

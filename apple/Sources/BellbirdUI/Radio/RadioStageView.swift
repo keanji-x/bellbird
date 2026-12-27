@@ -144,21 +144,36 @@ public struct RadioStageView: View {
                 elapsedMs: viewModel.elapsedMs,
                 durationMs: viewModel.durationMs,
                 timings: viewModel.currentLyricTimings
-            ) ?? 0
-            let clamped = min(max(0, activeIdx), lines.count - 1)
+            )
             let display = viewModel.currentDisplayTitle
             let stationName = viewModel.currentStation.displayName(in: lang)
-            BraunScriptStageView(
-                title: display.isEmpty ? stationName : display,
-                takeIndex: nil,
-                isLocked: viewModel.isLyricLocked,
-                onToggleLock: { viewModel.toggleLyricLock() },
-                prevLines: Array(lines[max(0, clamped - 2)..<clamped]),
-                heroLines: [lines[clamped]],
-                nextLines: clamped + 1 < lines.count ? Array(lines[(clamped + 1)..<min(lines.count, clamped + 4)]) : [],
-                activeScrollToken: clamped
-            )
-            .frame(maxWidth: .infinity, maxHeight: scriptMaxHeight)
+            let resolvedTitle = display.isEmpty ? stationName : display
+            if let activeIdx {
+                let clamped = min(max(0, activeIdx), lines.count - 1)
+                BraunScriptStageView(
+                    title: resolvedTitle,
+                    takeIndex: nil,
+                    isLocked: viewModel.isLyricLocked,
+                    onToggleLock: { viewModel.toggleLyricLock() },
+                    prevLines: Array(lines[max(0, clamped - 2)..<clamped]),
+                    heroLines: [lines[clamped]],
+                    nextLines: clamped + 1 < lines.count ? Array(lines[(clamped + 1)..<min(lines.count, clamped + 4)]) : [],
+                    activeScrollToken: clamped
+                )
+                .frame(maxWidth: .infinity, maxHeight: scriptMaxHeight)
+            } else {
+                BraunScriptStageView(
+                    title: resolvedTitle,
+                    takeIndex: nil,
+                    isLocked: viewModel.isLyricLocked,
+                    onToggleLock: { viewModel.toggleLyricLock() },
+                    prevLines: [],
+                    heroLines: [],
+                    nextLines: Array(lines.prefix(5)),
+                    activeScrollToken: -1
+                )
+                .frame(maxWidth: .infinity, maxHeight: scriptMaxHeight)
+            }
         } else {
             let display = viewModel.currentDisplayTitle
             VStack(spacing: isTight ? 6 : 14) {

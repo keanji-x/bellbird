@@ -51,7 +51,12 @@ public struct MusicPcmChunk: Equatable, Sendable {
 public protocol BellbirdMusicStreamProtocol: AnyObject, Sendable {
     func readPcm(maxBytes: Int) throws -> MusicPcmChunk
     func progress() throws -> MusicProgressSnapshot
+    func lyricAlignmentJson() throws -> String?
     func close()
+}
+
+public extension BellbirdMusicStreamProtocol {
+    func lyricAlignmentJson() throws -> String? { nil }
 }
 
 /// Abstract engine contract enabling headless `FakeEngine` tests and real C-ABI execution.

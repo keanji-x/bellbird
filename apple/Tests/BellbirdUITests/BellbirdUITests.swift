@@ -152,7 +152,7 @@ final class BellbirdUITests: XCTestCase {
     }
 
     func testVisibleVocalLinesAndLyricTimings() {
-        let raw = "[intro]\n\n[verse]\nLine one\n[interlude]\n[chorus]\nSecond longer line\n[outro]\n"
+        let raw = "[intro]\n\n[verse]\nLine one\n[instrumental solo with warm electric guitar]\n[chorus]\nSecond longer line\n[outro]\n"
         let lines = RadioViewModel.visibleVocalLines(from: raw)
         XCTAssertEqual(lines, ["Line one", "Second longer line"])
         let timings = [
@@ -162,7 +162,9 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertNil(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 1_500, durationMs: 15_000, timings: timings))
         XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 4_000, durationMs: 15_000, timings: timings), 0)
         XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 9_000, durationMs: 15_000, timings: timings), 1)
-        // Fallback linear interpolation without timings
+        // Validated empty timings (all-unsung) stay nil instead of falling back proportionally.
+        XCTAssertNil(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 5_000, durationMs: 10_000, timings: []))
+        // Fallback linear interpolation without timings (nil)
         XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 1_000, durationMs: 10_000, timings: nil), 0)
         XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 8_000, durationMs: 10_000, timings: nil), 1)
     }
@@ -936,5 +938,254 @@ final class BellbirdUITests: XCTestCase {
         XCTAssertEqual(vm.statusMessage, BellbirdStrings.english.audioFileMissing)
         vm.languagePreference = .chinese
         XCTAssertEqual(vm.statusMessage, BellbirdStrings.chinese.audioFileMissing)
+    }
+
+    @MainActor
+    func testLiveLyricAlignmentCachedReplayAndRapidSameTrackReplayFence() async throws {
+        final class AlignedStream: BellbirdMusicStreamProtocol, @unchecked Sendable {
+            let lyrics: String
+            let base: any BellbirdMusicStreamProtocol
+            init(lyrics: String, base: any BellbirdMusicStreamProtocol) { (self.lyrics, self.base) = (lyrics, base) }
+            func readPcm(maxBytes: Int) throws -> MusicPcmChunk { try base.readPcm(maxBytes: maxBytes) }
+            func progress() throws -> MusicProgressSnapshot {
+                let p = try base.progress()
+                return MusicProgressSnapshot(stage: p.stage, flags: p.flags | 4, current: p.current, total: p.total, emittedSamples: p.emittedSamples)
+            }
+            func lyricAlignmentJson() throws -> String? {
+                let hash = LyricTimingPayload.lyricsSha256Hex(for: lyrics)
+                return """
+                {"version":1,"source":"ace_lm","lyricsSha256":"\(hash)","durationMs":2000,"confidence":0.95,"lines":[
+                  {"lineIndex":0,"text":"First line","sung":true,"startMs":800,"endMs":1500},
+                  {"lineIndex":1,"text":"Second line","sung":false,"startMs":0,"endMs":0}
+                ]}
+                """
+            }
+            func close() { base.close() }
+        }
+        final class AlignedDemoEngine: BellbirdEngineProtocol, @unchecked Sendable {
+            let base = DemoBellbirdEngine(durationSecs: 1.5)
+            let lyrics: String
+            init(lyrics: String) { self.lyrics = lyrics }
+            func initModel(path: String, cacheDir: String) throws { try base.initModel(path: path, cacheDir: cacheDir) }
+            func resetEngine() throws { try base.resetEngine() }
+            func modelModality() -> UInt8 { base.modelModality() }
+            func musicCapabilitiesJson() throws -> String? { try base.musicCapabilitiesJson() }
+            func recommendedDurationMs() -> UInt32 { base.recommendedDurationMs() }
+            func resolveDurationMs(requestJson: String) -> UInt32 { base.resolveDurationMs(requestJson: requestJson) }
+            func notifyThermalStatus(_ level: AppleThermalLevel) { base.notifyThermalStatus(level) }
+            func currentGeneration() -> UInt64 { base.currentGeneration() }
+            func crossfadePcm16(tailA: Data, headB: Data, maxFrames: UInt32) throws -> Data { try base.crossfadePcm16(tailA: tailA, headB: headB, maxFrames: maxFrames) }
+            func fadeInPcm16(_ pcm: inout Data, startFrame: UInt32, totalFadeFrames: UInt32) throws { try base.fadeInPcm16(&pcm, startFrame: startFrame, totalFadeFrames: totalFadeFrames) }
+            func fadeOutPcm16(_ pcm: inout Data, fadeFrames: UInt32) throws { try base.fadeOutPcm16(&pcm, fadeFrames: fadeFrames) }
+            func renderToWav(requestJson: String, outWavPath: String, cancelToken: BellbirdCancelToken?, onProgress: (@Sendable (MusicProgressSnapshot) -> Void)?) throws -> MusicRenderOutcome { try base.renderToWav(requestJson: requestJson, outWavPath: outWavPath, cancelToken: cancelToken, onProgress: onProgress) }
+            func checkPcmHealth(_ pcm: Data) throws -> PcmHealthSnapshot { try base.checkPcmHealth(pcm) }
+            func writeWavAtomic(path: String, pcm: Data, sampleRate: UInt32) throws { try base.writeWavAtomic(path: path, pcm: pcm, sampleRate: sampleRate) }
+            func openMusicStream(requestJson: String, cancelToken: BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol {
+                AlignedStream(lyrics: lyrics, base: try base.openMusicStream(requestJson: requestJson, cancelToken: cancelToken))
+            }
+        }
+
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let audioPort = SilentAudioPort()
+        let lyrics = "[verse]\nFirst line\nSecond line"
+        let engine = AlignedDemoEngine(lyrics: lyrics)
+        let vm = RadioViewModel(realEngine: engine, demoEngine: engine, trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
+
+        audioPort.setCompletionDelayMs(150)
+        XCTAssertTrue(vm.saveAndSingLyric(id: "al_draft", title: "Aligned Song", rawLyrics: lyrics))
+        let aligned = await waitUntil(4.0) { vm.currentLyricTimings?.count == 1 }
+        XCTAssertTrue(aligned)
+        let lines = RadioViewModel.visibleVocalLines(from: lyrics)
+        // Pre-intro before 800ms returns nil (calm intro, no premature hero highlight).
+        XCTAssertNil(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 200, durationMs: 2_000, timings: vm.currentLyricTimings))
+        XCTAssertEqual(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 900, durationMs: 2_000, timings: vm.currentLyricTimings), 0)
+
+        // Cached track sidecar retained lyricAlignment and replays with validated timings.
+        let archived = await waitUntil(4.0) { vm.recentTracks.contains { $0.lyricAlignment != nil } }
+        XCTAssertTrue(archived)
+        let cached = try XCTUnwrap(vm.recentTracks.first { $0.lyricAlignment != nil })
+        audioPort.setCompletionDelayMs(15)
+        vm.playCachedTrack(cached)
+        XCTAssertEqual(vm.currentLyricTimings?.count, 1)
+
+        // Rapid same-track replay regression: stale `.idle` from gen 1 must not hijack gen 2.
+        audioPort.setCompletionDelayMs(600)
+        vm.playCachedTrack(cached)
+        let stayedPlaying = await waitUntil(2.0) { vm.playbackState == .playing }
+        XCTAssertTrue(stayedPlaying)
+        let activeKey = vm.currentTrackSessionKey
+        vm.toggleLyricLock()
+
+        // Deterministic event-barrier stale-generation fencing:
+        // stale trackCompleted, stateChanged(.idle), failed, and stagedStreamActivated never hijack active track or state.
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 901, event: .trackCompleted(segmentId: activeKey), generation: 1))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 902, event: .stateChanged(.idle, segmentId: nil), generation: 1))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 903, event: .failed(segmentId: activeKey, message: "stale"), generation: 1))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 904, event: .stagedStreamActivated(segmentId: "stale_staged", transitionStyle: .albumBreathingGap), generation: 1))
+        XCTAssertEqual(vm.currentTrackSessionKey, activeKey)
+        XCTAssertEqual(vm.playbackState, .playing)
+        XCTAssertNil(vm.errorMessage)
+        // Mismatched current-gen staged activation must not trigger lyric-lock stop either.
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 905, event: .stagedStreamActivated(segmentId: "unknown_staged", transitionStyle: .albumBreathingGap), generation: 999))
+        XCTAssertEqual(vm.currentTrackSessionKey, activeKey)
+        XCTAssertEqual(vm.playbackState, .playing)
+
+        // Across stop: stale gen-1 events must not resurrect playback or overwrite errorMessage.
+        vm.cancelBootstrap()
+        XCTAssertEqual(vm.playbackState, .idle)
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 906, event: .stateChanged(.playing, segmentId: activeKey), generation: 1))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 907, event: .failed(segmentId: activeKey, message: "stale"), generation: 1))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 908, event: .trackCompleted(segmentId: activeKey), generation: 1))
+        XCTAssertEqual(vm.playbackState, .idle)
+        XCTAssertNil(vm.errorMessage)
+
+        // Across host rebuild: active track identity clears and host stays idle.
+        vm.toggleDemoMode()
+        XCTAssertEqual(vm.playbackState, .idle)
+        XCTAssertNil(vm.errorMessage)
+    }
+
+    @MainActor
+    func testAllUnsungAlignmentPersistsAndStaysCalmOnLiveAndCachedReplay() async throws {
+        final class UnsungStream: BellbirdMusicStreamProtocol, @unchecked Sendable {
+            let lyrics: String
+            let base: any BellbirdMusicStreamProtocol
+            init(lyrics: String, base: any BellbirdMusicStreamProtocol) { (self.lyrics, self.base) = (lyrics, base) }
+            func readPcm(maxBytes: Int) throws -> MusicPcmChunk { try base.readPcm(maxBytes: maxBytes) }
+            func progress() throws -> MusicProgressSnapshot {
+                let p = try base.progress()
+                return MusicProgressSnapshot(stage: p.stage, flags: p.flags | 4, current: p.current, total: p.total, emittedSamples: p.emittedSamples)
+            }
+            func lyricAlignmentJson() throws -> String? {
+                let hash = LyricTimingPayload.lyricsSha256Hex(for: lyrics)
+                return """
+                {"version":1,"source":"ace_lm","lyricsSha256":"\(hash)","durationMs":2000,"confidence":0.9,"lines":[
+                  {"lineIndex":0,"text":"First line","sung":false,"startMs":0,"endMs":0},
+                  {"lineIndex":1,"text":"Second line","sung":false,"startMs":0,"endMs":0}
+                ]}
+                """
+            }
+            func close() { base.close() }
+        }
+        final class UnsungDemoEngine: BellbirdEngineProtocol, @unchecked Sendable {
+            let base = DemoBellbirdEngine(durationSecs: 1.5)
+            let lyrics: String
+            init(lyrics: String) { self.lyrics = lyrics }
+            func initModel(path: String, cacheDir: String) throws { try base.initModel(path: path, cacheDir: cacheDir) }
+            func resetEngine() throws { try base.resetEngine() }
+            func modelModality() -> UInt8 { base.modelModality() }
+            func musicCapabilitiesJson() throws -> String? { try base.musicCapabilitiesJson() }
+            func recommendedDurationMs() -> UInt32 { base.recommendedDurationMs() }
+            func resolveDurationMs(requestJson: String) -> UInt32 { base.resolveDurationMs(requestJson: requestJson) }
+            func notifyThermalStatus(_ level: AppleThermalLevel) { base.notifyThermalStatus(level) }
+            func currentGeneration() -> UInt64 { base.currentGeneration() }
+            func crossfadePcm16(tailA: Data, headB: Data, maxFrames: UInt32) throws -> Data { try base.crossfadePcm16(tailA: tailA, headB: headB, maxFrames: maxFrames) }
+            func fadeInPcm16(_ pcm: inout Data, startFrame: UInt32, totalFadeFrames: UInt32) throws { try base.fadeInPcm16(&pcm, startFrame: startFrame, totalFadeFrames: totalFadeFrames) }
+            func fadeOutPcm16(_ pcm: inout Data, fadeFrames: UInt32) throws { try base.fadeOutPcm16(&pcm, fadeFrames: fadeFrames) }
+            func renderToWav(requestJson: String, outWavPath: String, cancelToken: BellbirdCancelToken?, onProgress: (@Sendable (MusicProgressSnapshot) -> Void)?) throws -> MusicRenderOutcome { try base.renderToWav(requestJson: requestJson, outWavPath: outWavPath, cancelToken: cancelToken, onProgress: onProgress) }
+            func checkPcmHealth(_ pcm: Data) throws -> PcmHealthSnapshot { try base.checkPcmHealth(pcm) }
+            func writeWavAtomic(path: String, pcm: Data, sampleRate: UInt32) throws { try base.writeWavAtomic(path: path, pcm: pcm, sampleRate: sampleRate) }
+            func openMusicStream(requestJson: String, cancelToken: BellbirdCancelToken?) throws -> any BellbirdMusicStreamProtocol {
+                UnsungStream(lyrics: lyrics, base: try base.openMusicStream(requestJson: requestJson, cancelToken: cancelToken))
+            }
+        }
+
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let audioPort = SilentAudioPort()
+        let lyrics = "[verse]\nFirst line\nSecond line"
+        let engine = UnsungDemoEngine(lyrics: lyrics)
+        let vm = RadioViewModel(realEngine: engine, demoEngine: engine, trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
+
+        audioPort.setCompletionDelayMs(150)
+        XCTAssertTrue(vm.saveAndSingLyric(id: "unsung_draft", title: "Unsung Song", rawLyrics: lyrics))
+        let received = await waitUntil(4.0) { vm.currentLyricTimings == [] }
+        XCTAssertTrue(received)
+        let lines = RadioViewModel.visibleVocalLines(from: lyrics)
+        XCTAssertNil(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 1_200, durationMs: 2_000, timings: vm.currentLyricTimings))
+
+        let archived = await waitUntil(4.0) { vm.recentTracks.contains { $0.lyricAlignment != nil } }
+        XCTAssertTrue(archived)
+        let cached = try XCTUnwrap(vm.recentTracks.first { $0.lyricAlignment != nil })
+        vm.playCachedTrack(cached)
+        XCTAssertEqual(vm.currentLyricTimings, [])
+        XCTAssertNil(RadioViewModel.activeLyricLineIndex(lines: lines, elapsedMs: 1_200, durationMs: 2_000, timings: vm.currentLyricTimings))
+    }
+
+    @MainActor
+    func testStaleMatchingStagedEventsValidPromotionRetiringArchiveAndHostRebuild() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let trackStore = try AppleTrackStore(rootDirectory: root.appendingPathComponent("tracks"))
+        let modelStore = try AppleModelStore(modelsRoot: root.appendingPathComponent("models"), warmupPort: FakeWarmupPort())
+        let audioPort = SilentAudioPort()
+        audioPort.setCompletionDelayMs(500)
+        let engine = DemoBellbirdEngine(durationSecs: 2.0)
+        let vm = RadioViewModel(realEngine: engine, demoEngine: engine, trackStore: trackStore, modelStore: modelStore, outputPort: audioPort, nowPlayingPort: SilentNowPlayingPort())
+
+        // 1. Start track 0, then advance to track A so activeHostGeneration >= 2 unconditionally,
+        //    and wait for real background prebuffer to stage track B.
+        vm.togglePlayPause()
+        let startedFirst = await waitUntil(4.0) { vm.playbackState == .playing }
+        XCTAssertTrue(startedFirst)
+        let firstSeg = vm.currentTrackSessionKey
+        vm.nextTrack()
+        let stagedB = await waitUntil(4.0) { vm.currentTrackSessionKey != firstSeg && vm.playbackState == .playing && vm.stagedSegmentIdForTesting != nil }
+        XCTAssertTrue(stagedB)
+        let segA = vm.currentTrackSessionKey
+        let segB = try XCTUnwrap(vm.stagedSegmentIdForTesting)
+        let activeGen = vm.activeHostGenerationForTesting
+        XCTAssertGreaterThanOrEqual(activeGen, 2)
+
+        // 2. Stale events with MATCHING staged segment ID (and lyric lock armed!) must be dropped by generation fence.
+        vm.toggleLyricLock()
+        let staleGen = activeGen - 1
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 601, event: .stagedStreamActivated(segmentId: segB, transitionStyle: .albumBreathingGap), generation: staleGen))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 602, event: .stagedTrackActivated(segmentId: segB, url: root, transitionStyle: .albumBreathingGap), generation: staleGen))
+        XCTAssertEqual(vm.currentTrackSessionKey, segA)
+        XCTAssertEqual(vm.playbackState, .playing)
+        XCTAssertEqual(vm.stagedSegmentIdForTesting, segB)
+        vm.toggleLyricLock()
+
+        // 3. Real staged promotion via nextTrack() promotes segB through AppleAudioHost and advances activeHostGeneration.
+        vm.nextTrack()
+        let promotedB = await waitUntil(4.0) { vm.currentTrackSessionKey == segB && vm.activeHostGenerationForTesting > activeGen && vm.playbackState == .playing }
+        XCTAssertTrue(promotedB)
+        let promotedGen = vm.activeHostGenerationForTesting
+
+        // 4. Stale events from activeGen (< promotedGen) cannot hijack segB.
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 701, event: .trackCompleted(segmentId: segA), generation: activeGen))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 702, event: .stateChanged(.idle, segmentId: nil), generation: activeGen))
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 703, event: .failed(segmentId: segA, message: "old"), generation: activeGen))
+        XCTAssertEqual(vm.currentTrackSessionKey, segB)
+        XCTAssertEqual(vm.playbackState, .playing)
+        XCTAssertNil(vm.errorMessage)
+
+        // 5. Late retiring .streamArchived for segA persists into recentTracks without hijacking segB or playbackState.
+        let archUrl = root.appendingPathComponent("retiring_a.wav")
+        try DemoBellbirdEngine().writeWavAtomic(path: archUrl.path, pcm: Data(count: 48_000 * 4), sampleRate: 48_000)
+        vm.handleHostEvent(AudioHostEventEnvelope(seq: 704, event: .streamArchived(segmentId: segA, path: archUrl.path, durationMs: 1_000), generation: activeGen))
+        let archivedA = await waitUntil(3.0) { vm.recentTracks.contains { $0.id == segA } }
+        XCTAssertTrue(archivedA)
+        XCTAssertEqual(vm.currentTrackSessionKey, segB)
+        XCTAssertEqual(vm.playbackState, .playing)
+
+        // 6. Queued old-host failure dispatched after host rebuild is deterministically dropped by hostEpoch fence.
+        let oldEpoch = vm.hostEpochForTesting
+        vm.toggleDemoMode()
+        XCTAssertGreaterThan(vm.hostEpochForTesting, oldEpoch)
+        XCTAssertEqual(vm.playbackState, .idle)
+        vm.dispatchHostEvent(
+            AudioHostEventEnvelope(seq: 999, event: .failed(segmentId: segB, message: "old host failure"), generation: promotedGen + 10),
+            epoch: oldEpoch
+        )
+        XCTAssertEqual(vm.playbackState, .idle)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertNotEqual(vm.currentTrackSessionKey, segB)
     }
 }

@@ -152,6 +152,7 @@ verify_exported_symbols() {
         _voice_init_from_path \
         _bellbird_register_apple_backends \
         _bellbird_music_render_to_wav \
+        _bellbird_music_stream_lyric_alignment_json \
         _bellbird_music_dsp_crossfade_pcm16 \
         _bellbird_music_dsp_fade_in_pcm16 \
         _bellbird_music_dsp_fade_out_pcm16 \

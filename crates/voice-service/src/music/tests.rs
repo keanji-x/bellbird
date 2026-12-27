@@ -1921,3 +1921,366 @@ fn music_capabilities_json_and_explicit_duration_clamping_ffi() {
         *DEFAULT_TTS_SLOT.write().unwrap_or_else(|e| e.into_inner()) = Some(binding);
     }
 }
+
+#[test]
+fn sha256_hex_nist_vectors_and_lyric_normalization() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    assert_eq!(
+        normalize_lyrics_for_hash("  Line 1\r\nLine 2\rLine 3  \n"),
+        "Line 1\nLine 2\nLine 3"
+    );
+    assert_eq!(
+        sha256_hex(normalize_lyrics_for_hash("  Line 1\r\nLine 2  ").as_bytes()),
+        sha256_hex(b"Line 1\nLine 2")
+    );
+}
+
+#[test]
+fn lyric_alignment_flag_ordering_schema_and_cancel_guard() {
+    use voice_align::lyric_align::{AlignedLyricLine, AlignedLyricWord, LyricAlignmentTimeline};
+
+    struct AlignRunner {
+        timeline: LyricAlignmentTimeline,
+        cancel_before_emit: bool,
+        hold_open: Option<Arc<WaitGate>>,
+    }
+    impl MusicRunner for AlignRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            if self.cancel_before_emit {
+                cancel.cancel();
+            }
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&self.timeline);
+            }
+            if let Some(gate) = &self.hold_open {
+                let _ = gate.wait_timeout(Duration::from_secs(2));
+            }
+            let pcm = vec![0.25f32; 8 * 2];
+            (hooks.on_pcm_f32)(&pcm);
+            Ok(None)
+        }
+    }
+
+    let sample_tl = LyricAlignmentTimeline {
+        duration_ms: 12_000,
+        confidence: 0.87,
+        lines: vec![
+            AlignedLyricLine {
+                line_index: 0,
+                text: "Hello world".into(),
+                sung: true,
+                start_ms: 1_200,
+                end_ms: 3_500,
+                words: vec![
+                    AlignedLyricWord { text: "Hello".into(), start_ms: 1_200, end_ms: 2_100 },
+                    AlignedLyricWord { text: "world".into(), start_ms: 2_200, end_ms: 3_500 },
+                ],
+            },
+            AlignedLyricLine {
+                line_index: 1,
+                text: "Unsung".into(),
+                sung: false,
+                start_ms: 0,
+                end_ms: 0,
+                words: vec![],
+            },
+        ],
+    };
+
+    let params = parse_music_request_json(
+        r#"{"caption":"pop","lyrics":"  Hello world\r\nUnsung  ","duration_secs":12.0}"#,
+    )
+    .unwrap();
+    let gate = Arc::new(WaitGate::new());
+    let handle = MusicStreamHandle::spawn(
+        Arc::new(AlignRunner {
+            timeline: sample_tl.clone(),
+            cancel_before_emit: false,
+            hold_open: Some(Arc::clone(&gate)),
+        }),
+        params.clone(),
+        CancelToken::new(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Flag observed -> JSON must already be readable and valid.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if (handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY) != 0 {
+            let json = handle
+                .lyric_alignment_json()
+                .expect("JSON must be set strictly before MUSIC_FLAG_LYRIC_ALIGNMENT_READY");
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["version"], 1);
+            assert_eq!(v["source"], "ace_lm");
+            assert_eq!(v["lyricsSha256"], sha256_hex(b"Hello world\nUnsung"));
+            assert_eq!(v["durationMs"], 12_000);
+            assert_eq!(v["lines"].as_array().unwrap().len(), 2);
+            assert_eq!(v["lines"][0]["lineIndex"], 0);
+            assert_eq!(v["lines"][0]["text"], "Hello world");
+            assert_eq!(v["lines"][0]["sung"], true);
+            assert_eq!(v["lines"][0]["startMs"], 1_200);
+            assert_eq!(v["lines"][0]["endMs"], 3_500);
+            assert_eq!(v["lines"][0]["words"][0]["text"], "Hello");
+            assert_eq!(v["lines"][1]["sung"], false);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for alignment flag");
+        std::thread::yield_now();
+    }
+    gate.open();
+    let mut buf = [0u8; 64];
+    let _ = handle.read_pcm_into(&mut buf);
+
+    // Cancelled before emit -> neither flag nor JSON published.
+    let cancelled_handle = MusicStreamHandle::spawn(
+        Arc::new(AlignRunner {
+            timeline: sample_tl,
+            cancel_before_emit: true,
+            hold_open: None,
+        }),
+        params.clone(),
+        CancelToken::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    let _ = cancelled_handle.read_pcm_into(&mut buf);
+    assert_eq!(cancelled_handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    assert!(cancelled_handle.lyric_alignment_json().is_none());
+
+    // Empty timeline -> neither flag nor JSON published.
+    let empty_handle = MusicStreamHandle::spawn(
+        Arc::new(AlignRunner {
+            timeline: LyricAlignmentTimeline { duration_ms: 4_000, confidence: f32::NAN, lines: vec![] },
+            cancel_before_emit: false,
+            hold_open: None,
+        }),
+        params,
+        CancelToken::new(),
+        None,
+        None,
+    )
+    .unwrap();
+    while empty_handle.read_pcm_into(&mut buf).unwrap().is_some() {}
+    assert_eq!(empty_handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    assert!(empty_handle.lyric_alignment_json().is_none());
+
+    // Non-finite confidence serializes cleanly as 0.0.
+    let nan_tl = LyricAlignmentTimeline {
+        duration_ms: 4_000,
+        confidence: f32::NAN,
+        lines: vec![AlignedLyricLine { line_index: 0, text: "A".into(), sung: true, start_ms: 100, end_ms: 500, words: vec![] }],
+    };
+    let nan_json = serialize_lyric_alignment_json(&nan_tl, "deadbeef").unwrap();
+    let nan_val: serde_json::Value = serde_json::from_str(&nan_json).unwrap();
+    assert_eq!(nan_val["confidence"], 0.0);
+}
+
+#[test]
+fn lyric_alignment_mid_publication_cancel_never_exposes_json_or_flag() {
+    use std::sync::mpsc;
+    use voice_align::lyric_align::{AlignedLyricLine, LyricAlignmentTimeline};
+
+    struct MidPublishRunner {
+        timeline: LyricAlignmentTimeline,
+        serialized_tx: Mutex<Option<mpsc::Sender<()>>>,
+        proceed_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        done_tx: Mutex<Option<mpsc::Sender<()>>>,
+    }
+    impl MusicRunner for MidPublishRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            _cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            let stx = self.serialized_tx.lock().unwrap().take().unwrap();
+            let prx = self.proceed_rx.lock().unwrap().take().unwrap();
+            super::stream::set_before_align_commit_hook(Some(Box::new(move || {
+                let _ = stx.send(());
+                let _ = prx.recv();
+            })));
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&self.timeline);
+            }
+            if let Some(dtx) = self.done_tx.lock().unwrap().take() {
+                let _ = dtx.send(());
+            }
+            Ok(None)
+        }
+    }
+
+    let (serialized_tx, serialized_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let cancel = CancelToken::new();
+    let params = parse_music_request_json(r#"{"caption":"pop","lyrics":"Line","duration_secs":6.0}"#).unwrap();
+    let handle = MusicStreamHandle::spawn(
+        Arc::new(MidPublishRunner {
+            timeline: LyricAlignmentTimeline {
+                duration_ms: 6_000,
+                confidence: 0.9,
+                lines: vec![AlignedLyricLine {
+                    line_index: 0,
+                    text: "Line".into(),
+                    sung: true,
+                    start_ms: 500,
+                    end_ms: 1_500,
+                    words: vec![],
+                }],
+            },
+            serialized_tx: Mutex::new(Some(serialized_tx)),
+            proceed_rx: Mutex::new(Some(proceed_rx)),
+            done_tx: Mutex::new(Some(done_tx)),
+        }),
+        params,
+        cancel.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Synchronize strictly between JSON serialization and state lock commit.
+    serialized_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    cancel.cancel();
+    proceed_tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Inspect raw locked state directly so getter masking cannot hide a publication bug.
+    let raw = handle.progress_state.lock().unwrap();
+    assert_eq!(raw.progress.flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    assert!(raw.lyric_alignment_json.is_none());
+    drop(raw);
+    assert_eq!(handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    assert!(handle.lyric_alignment_json().is_none());
+}
+
+#[test]
+fn lyric_alignment_ready_then_cancel_masks_flag_and_clears_getter() {
+    use voice_align::lyric_align::{AlignedLyricLine, LyricAlignmentTimeline};
+
+    struct HoldAfterReadyRunner {
+        timeline: LyricAlignmentTimeline,
+        release: Arc<WaitGate>,
+    }
+    impl MusicRunner for HoldAfterReadyRunner {
+        fn run_streaming(
+            &self,
+            _params: &MusicRequestParams,
+            _cancel: &CancelToken,
+            hooks: &mut MusicStreamHooks<'_>,
+        ) -> Result<Option<RollingLatentTail>, TtsError> {
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&self.timeline);
+            }
+            let _ = self.release.wait_timeout(Duration::from_secs(2));
+            Ok(None)
+        }
+    }
+
+    let release = Arc::new(WaitGate::new());
+    let cancel = CancelToken::new();
+    let params = parse_music_request_json(r#"{"caption":"pop","lyrics":"Line","duration_secs":6.0}"#).unwrap();
+    let handle = MusicStreamHandle::spawn(
+        Arc::new(HoldAfterReadyRunner {
+            timeline: LyricAlignmentTimeline {
+                duration_ms: 6_000,
+                confidence: 0.9,
+                lines: vec![AlignedLyricLine {
+                    line_index: 0,
+                    text: "Line".into(),
+                    sung: true,
+                    start_ms: 500,
+                    end_ms: 1_500,
+                    words: vec![],
+                }],
+            },
+            release: Arc::clone(&release),
+        }),
+        params,
+        cancel.clone(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while (handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY) == 0 {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for READY flag");
+        std::thread::yield_now();
+    }
+    assert!(handle.lyric_alignment_json().is_some());
+
+    cancel.cancel();
+    assert_eq!(handle.progress().flags & MUSIC_FLAG_LYRIC_ALIGNMENT_READY, 0);
+    assert!(handle.lyric_alignment_json().is_none());
+    release.open();
+}
+
+#[cfg(feature = "ace")]
+#[test]
+fn ace_runner_adapter_forwards_lyric_alignment_callback() {
+    use voice_align::lyric_align::{AlignedLyricLine, LyricAlignmentTimeline};
+    struct AlignAce;
+    impl voice_ace::AceMusicRunner for AlignAce {
+        fn generate_streaming(
+            &self,
+            _req: &voice_ace::MusicRequest,
+            _cancel: &CancelToken,
+            hooks: &mut voice_ace::AceStreamHooks<'_>,
+        ) -> Result<voice_ace::GeneratedSongInfo, TtsError> {
+            let tl = LyricAlignmentTimeline {
+                duration_ms: 5_000,
+                confidence: 0.9,
+                lines: vec![AlignedLyricLine { line_index: 0, text: "Hi".into(), sung: true, start_ms: 500, end_ms: 1_500, words: vec![] }],
+            };
+            if let Some(cb) = hooks.on_lyric_alignment.as_deref_mut() {
+                cb(&tl);
+            }
+            Ok(voice_ace::GeneratedSongInfo {
+                sample_rate: MUSIC_SAMPLE_RATE,
+                channels: 2,
+                frames: 1,
+                total_samples: 2,
+                music_tokens: vec![],
+                latents: vec![],
+                timings: voice_ace::StageTimings::default(),
+                resolved_language: "en".into(),
+                lyric_alignment: Some(tl),
+            })
+        }
+    }
+    let adapter = AceRunnerAdapter(Arc::new(AlignAce));
+    let params = parse_music_request_json(r#"{"caption":"pop","lyrics":"Hi","duration_secs":5.0}"#).unwrap();
+    let mut seen_lines = 0usize;
+    let mut on_prog = |_, _, _| {};
+    let mut on_pcm = |_: &[f32]| {};
+    let mut on_align = |tl: &LyricAlignmentTimeline| seen_lines = tl.lines.len();
+    adapter
+        .run_streaming(
+            &params,
+            &CancelToken::new(),
+            &mut MusicStreamHooks::new(&mut on_prog, &mut on_pcm).with_lyric_alignment(&mut on_align),
+        )
+        .unwrap();
+    assert_eq!(seen_lines, 1);
+}

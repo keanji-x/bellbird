@@ -438,6 +438,25 @@ pub unsafe extern "C" fn bellbird_music_get_progress(
     VoiceStatus::Ok
 }
 
+/// Return the serialized lyric alignment JSON as a heap-allocated UTF-8 C string
+/// (freed via [`super::voice_free_string`]), or `NULL` when `handle` is null or alignment
+/// is unavailable / not yet ready.
+///
+/// # Safety
+/// - `handle` must be null or a live pointer from `bellbird_music_open_stream` or `open_self_check`.
+#[no_mangle]
+pub unsafe extern "C" fn bellbird_music_stream_lyric_alignment_json(
+    handle: *const MusicStreamHandle,
+) -> *mut c_char {
+    let Some(stream) = handle.as_ref() else {
+        return ptr::null_mut();
+    };
+    stream
+        .lyric_alignment_json()
+        .and_then(|json| std::ffi::CString::new(json).ok())
+        .map_or(ptr::null_mut(), std::ffi::CString::into_raw)
+}
+
 /// Cancel and free a music stream handle.
 ///
 /// # Safety
