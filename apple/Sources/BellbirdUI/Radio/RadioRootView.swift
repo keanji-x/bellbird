@@ -124,7 +124,7 @@ extension ChassisHeaderBar where Trailing == EmptyView {
 
 /// Elastic bottom Liquid Glass drawer used in `.compact` vertical chassis mode.
 private struct ChassisGlassDrawer<Content: View>: View {
-    static let grabberHeight: CGFloat = 24
+    static var grabberHeight: CGFloat { 24 }
     let onDismiss: () -> Void
     private let content: Content
     @Environment(\.braunPalette) private var pal
