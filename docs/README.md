@@ -19,7 +19,6 @@ Bellbird 当前聚焦于 **VoxCPM2 2.0B（48 kHz）**、**Ming 3.0 TTS 0.5B**、
 | **诊断与回放** | [诊断 v2 规范](DIAGNOSTICS_V2.md) · [播放收口文档](VOICE_CONSOLIDATION.md) | 脱敏诊断报告、自检协议、24/48 kHz 输出与 AIDL 契约 |
 | **产品与 UI/UX 架构** | [产品与交互设计](PRODUCT_UX_ARCHITECTURE.md) | 功能主导 UI/UX、能力驱动插槽与分阶段落地计划 |
 | **Android 应用与 C-ABI 契约** | [Android 应用说明](../app/README.md) · [冻结 C 头文件](../crates/voice-contract/include/voice_engine.h) | 纯原生 `BellbirdTtsService`、单页 Flutter 界面、角色编辑器与冻结 6-API 契约 |
-| **Apple（macOS → iOS）SwiftUI 架构** | [Apple SwiftUI 架构宪法](APPLE_SWIFT_ARCHITECTURE.md) | 原生 Swift/SwiftUI Infinity FM 架构、红线 A1–A8、`apple/` 目录拓扑与 PR-0–PR-4 交付路线图 |
 
 ## 无模型权重快速本地检查
 

@@ -31,7 +31,6 @@ def test_docs_and_allowlisted_metadata_skip_all_heavy_lanes() -> None:
         "python_heavy": False,
         "flutter": False,
         "android": False,
-        "apple": False,
     }
 
 
@@ -52,7 +51,6 @@ def test_flutter_only_pr_skips_rust_python_android() -> None:
         "python_heavy": False,
         "flutter": True,
         "android": False,
-        "apple": False,
     }
 
 
@@ -69,7 +67,6 @@ def test_android_only_pr_skips_rust_python_flutter() -> None:
         "python_heavy": False,
         "flutter": False,
         "android": True,
-        "apple": False,
     }
 
 
@@ -117,52 +114,33 @@ def test_rust_crate_only_triggers_rust_cpp() -> None:
         "python_heavy": False,
         "flutter": False,
         "android": False,
-        "apple": False,
     }
 
 
-def test_jni_header_triggers_rust_android_and_apple() -> None:
+def test_jni_header_triggers_rust_and_android() -> None:
     lanes = ci_changes.classify_paths(["crates/voice-service/include/bellbird_bridge.h"])
     assert lanes["rust_cpp"] is True
     assert lanes["android"] is True
-    assert lanes["apple"] is True
     assert lanes["flutter"] is False
 
 
-def test_apple_only_pr_triggers_only_apple_lane() -> None:
-    lanes = ci_changes.classify_paths(
-        [
-            "apple/Package.swift",
-            "apple/Sources/BellbirdCore/Engine/BellbirdEngineClient.swift",
-        ]
-    )
-    assert lanes == {
-        "full": False,
-        "rust_cpp": False,
-        "python_heavy": False,
-        "flutter": False,
-        "android": False,
-        "apple": True,
-    }
-
-
-def test_apple_rust_crates_and_xcframework_script_trigger_apple_lane() -> None:
-    for path, expected_extra in (
+def test_apple_engine_crates_and_xcframework_script_route_to_open_core_lanes() -> None:
+    for path, expected_lane in (
         ("crates/voice-ios/src/lib.rs", "rust_cpp"),
         ("crates/voice-apple-coreml/src/lib.rs", "rust_cpp"),
         ("scripts/build-ios-xcframework.sh", "python_heavy"),
         ("crates/voice-contract/include/voice_engine.h", "android"),
     ):
         lanes = ci_changes.classify_paths([path])
-        assert lanes["apple"] is True, f"expected apple lane for {path}"
-        assert lanes[expected_extra] is True, f"expected {expected_extra} for {path}"
+        assert lanes[expected_lane] is True, f"expected {expected_lane} for {path}"
+        assert "apple" not in lanes
 
 
-def test_trademarks_and_app_meta_files_do_not_trigger_apple_lane() -> None:
+def test_trademarks_and_app_meta_files_route_cleanly() -> None:
     assert not any(ci_changes.classify_paths(["TRADEMARKS.md"]).values())
     for path in ("app/.metadata", "app/.gitignore", "app/LICENSE", "app/NOTICE"):
         lanes = ci_changes.classify_paths([path])
-        assert lanes["flutter"] is True and lanes["apple"] is False, path
+        assert lanes["flutter"] is True and lanes["android"] is False, path
 
 
 def test_ssot_registry_triggers_all_four_product_lanes() -> None:

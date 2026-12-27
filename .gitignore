@@ -17,5 +17,3 @@ key.properties
 build/local.toml
 *.bbpack
 build/bbpack-signing.pem
-apple/Frameworks/
-apple/.build/
