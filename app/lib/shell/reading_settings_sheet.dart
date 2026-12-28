@@ -33,6 +33,9 @@ Future<ReadingSettingsAction?> showReadingSettings({
   bool systemTtsEligible = true,
   bool showImportPoster = false,
   EngineStatus? engineStatus,
+  bool hasModelUpdates = false,
+  Listenable? modelUpdatesListenable,
+  bool Function()? resolveHasModelUpdates,
   AppLanguageController? languageController,
   ValueChanged<AppLanguage>? onSelectLanguage,
 }) {
@@ -74,6 +77,29 @@ Future<ReadingSettingsAction?> showReadingSettings({
           null => s.systemTtsSubtitleUnknown,
         };
 
+        Widget buildModelsRow() {
+          final hasUpdates = resolveHasModelUpdates?.call() ?? hasModelUpdates;
+          return BraunEtchedRow(
+            key: const Key('settings_models_row'),
+            palette: palette,
+            leading: PlayerIcon(
+              PlayerSymbol.layers,
+              color: iconColor,
+              size: 20,
+            ),
+            title: s.settingsModelsTitle,
+            subtitle: modelsSubtitle,
+            trailingText: hasUpdates ? s.settingsModelsUpdateAvailable : null,
+            trailingKey: hasUpdates
+                ? const Key('settings_models_update_hint')
+                : null,
+            isActiveState: hasUpdates,
+            showTopBorder: true,
+            showChevron: true,
+            onTap: () => Navigator.pop(sheetCtx, ReadingSettingsAction.models),
+          );
+        }
+
         return BraunSheetScaffold(
           palette: palette,
           title: s.voiceSettingsTitle,
@@ -87,21 +113,13 @@ Future<ReadingSettingsAction?> showReadingSettings({
                 label: s.settingsEngineSectionTitle,
                 padding: const EdgeInsets.only(top: 6, bottom: 6),
               ),
-              BraunEtchedRow(
-                key: const Key('settings_models_row'),
-                palette: palette,
-                leading: PlayerIcon(
-                  PlayerSymbol.layers,
-                  color: iconColor,
-                  size: 20,
-                ),
-                title: s.settingsModelsTitle,
-                subtitle: modelsSubtitle,
-                showTopBorder: true,
-                showChevron: true,
-                onTap: () =>
-                    Navigator.pop(sheetCtx, ReadingSettingsAction.models),
-              ),
+              if (modelUpdatesListenable != null)
+                ListenableBuilder(
+                  listenable: modelUpdatesListenable,
+                  builder: (_, _) => buildModelsRow(),
+                )
+              else
+                buildModelsRow(),
               BraunEtchedRow(
                 key: const Key('settings_benchmark_row'),
                 palette: palette,

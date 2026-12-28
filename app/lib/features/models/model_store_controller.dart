@@ -6,12 +6,15 @@ import '../../core/platform/models/model_benchmark.dart';
 import '../../core/platform/models/model_guide_info.dart';
 import '../../core/platform/voice_models.dart';
 import '../../core/platform/tts_platform_channel.dart';
+import 'model_catalog.dart';
+import 'model_update.dart';
 
 /// Typed feedback emitted by [ModelStoreController] and forwarded through
 /// [ModelSelectionController] so UI layers map outcomes to localized snackbars
 /// without holding a `BuildContext` inside controllers.
 enum ModelFeedbackKind {
   downloadSuccess,
+  updateSuccess,
   selectedRestart,
   savedNeedsRestart,
   selectedActive,
@@ -204,6 +207,7 @@ class ModelStoreController extends ChangeNotifier {
     if (onEngineStateChanged != null) {
       _engineStateListeners.add(onEngineStateChanged);
     }
+    ModelCatalog.activeNotifier.addListener(_onCatalogChanged);
   }
 
   // Isolate-wide monotonic IDs & per-bridge dedup/abort buckets so distinct
@@ -331,6 +335,11 @@ class ModelStoreController extends ChangeNotifier {
   int _guideReqGen = 0;
   int _lastInstalledRefreshGen = 0;
   int _lastBenchmarkRefreshGen = 0;
+  int _catalogFetchGen = 0;
+  int _updateCheckGen = 0;
+  bool _updateCheckInFlight = false;
+  final Map<String, ModelCatalog> _remoteCatalogBySource = {};
+  final Set<String> _checkedCatalogSources = <String>{};
 
   StreamSubscription<ModelDownloadProgress>? _downloadSub;
   final List<void Function(ModelFeedback feedback)> _feedbackListeners = [];
@@ -355,6 +364,130 @@ class ModelStoreController extends ChangeNotifier {
       _guide.chipSupportState == ChipSupportState.supported;
   bool get isStarted => _started;
   bool get isDisposed => _disposed;
+
+  /// Returns an available update for [item] against [catalog] (defaulting to
+  /// [ModelCatalog.active]).
+  InstalledModelUpdate? availableUpdateFor(
+    InstalledLocalModel item, {
+    ModelCatalog? catalog,
+  }) => resolveAvailableModelUpdate(
+    item: item,
+    catalog: catalog ?? ModelCatalog.active,
+    guide: _guide,
+  );
+
+  /// Returns all available updates for currently installed models against
+  /// [ModelCatalog.active].
+  Map<String, InstalledModelUpdate> get availableUpdates =>
+      resolveAvailableModelUpdates(
+        installed: _installedLocal,
+        catalog: ModelCatalog.active,
+        guide: _guide,
+      );
+
+  /// True when at least one installed model has a newer compatible remote pack.
+  bool get hasAvailableUpdates {
+    final catalog = ModelCatalog.active;
+    for (final item in _installedLocal) {
+      if (resolveAvailableModelUpdate(
+            item: item,
+            catalog: catalog,
+            guide: _guide,
+          ) !=
+          null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Last successfully parsed remote catalog cached for [source] (`cn`/`intl`).
+  ModelCatalog? cachedRemoteCatalog(String source) =>
+      _remoteCatalogBySource[source.trim()];
+
+  /// Invalidates any in-flight remote catalog fetch so stale responses cannot
+  /// overwrite a newer source selection (including `ModelSource.local`).
+  void invalidateRemoteCatalogFetches() {
+    _catalogFetchGen++;
+  }
+
+  /// Fetches and caches a remote catalog for [source] (`cn` / `intl`) using
+  /// a shared monotonic generation counter so stale responses never overwrite
+  /// a newer source switch or invalidation.
+  Future<ModelCatalog?> fetchRemoteCatalog({
+    required String source,
+    bool force = false,
+  }) async {
+    final trimmedSource = source.trim();
+    if (trimmedSource != 'cn' && trimmedSource != 'intl') return null;
+    if (_disposed) return null;
+    if (!force && _checkedCatalogSources.contains(trimmedSource)) {
+      return _remoteCatalogBySource[trimmedSource];
+    }
+    final activeBridge = _bridge;
+    final bridgeGen = _bridgeGen;
+    final gen = ++_catalogFetchGen;
+    try {
+      final raw = await activeBridge.fetchModelCatalog(source: trimmedSource);
+      if (_disposed ||
+          bridgeGen != _bridgeGen ||
+          gen != _catalogFetchGen ||
+          !identical(_bridge, activeBridge) ||
+          raw == null) {
+        return null;
+      }
+      final parsed = ModelCatalog.tryParseJson(raw);
+      if (parsed == null) return null;
+      _remoteCatalogBySource[trimmedSource] = parsed;
+      _checkedCatalogSources.add(trimmedSource);
+      ModelCatalog.updateActive(parsed, isRemote: true);
+      _notify();
+      return parsed;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Silently checks the remote catalog for newer compatible model packs.
+  ///
+  /// Single-flight and cached per successful [source]; failures and offline
+  /// states silently fall back with zero errors or dialogs.
+  Future<void> checkForModelUpdates({
+    required String source,
+    bool force = false,
+  }) async {
+    final trimmedSource = source.trim();
+    if (trimmedSource != 'cn' && trimmedSource != 'intl') return;
+    if (_disposed || _updateCheckInFlight) return;
+    if (!force && _checkedCatalogSources.contains(trimmedSource)) return;
+    _updateCheckInFlight = true;
+    final activeBridge = _bridge;
+    final bridgeGen = _bridgeGen;
+    final initialCatalogGen = _catalogFetchGen;
+    final gen = ++_updateCheckGen;
+    try {
+      await Future.wait([
+        if (_guide.displaySocCode.isEmpty && _guide.vendor.isEmpty)
+          refreshGuide(),
+        refreshInstalledLocal(),
+        ModelCatalog.ensureBundledLoaded(),
+      ]);
+      if (_disposed ||
+          bridgeGen != _bridgeGen ||
+          gen != _updateCheckGen ||
+          initialCatalogGen != _catalogFetchGen ||
+          !identical(_bridge, activeBridge)) {
+        return;
+      }
+      await fetchRemoteCatalog(source: trimmedSource, force: force);
+    } catch (_) {
+      // Silent fallback on offline/network/platform errors.
+    } finally {
+      if (gen == _updateCheckGen) {
+        _updateCheckInFlight = false;
+      }
+    }
+  }
 
   void addFeedbackListener(void Function(ModelFeedback feedback) listener) {
     if (!_feedbackListeners.contains(listener)) {
@@ -402,12 +535,17 @@ class ModelStoreController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    ModelCatalog.activeNotifier.removeListener(_onCatalogChanged);
     _downloadSub?.cancel();
     _downloadSub = null;
     _feedbackListeners.clear();
     _activationListenerCounts.clear();
     _engineStateListeners.clear();
     super.dispose();
+  }
+
+  void _onCatalogChanged() {
+    _notify();
   }
 
   void _notify() {
@@ -468,6 +606,11 @@ class ModelStoreController extends ChangeNotifier {
     _guideReqGen++;
     _lastInstalledRefreshGen++;
     _lastBenchmarkRefreshGen++;
+    _catalogFetchGen++;
+    _updateCheckGen++;
+    _updateCheckInFlight = false;
+    _remoteCatalogBySource.clear();
+    _checkedCatalogSources.clear();
     _lastSeenSeq = 0;
     _activeTransfer = null;
     _ownsActiveFuture = false;
@@ -727,7 +870,10 @@ class ModelStoreController extends ChangeNotifier {
           sessionGen != _transferSessionGen) {
         return;
       }
-      if (_activationListenerCounts.isNotEmpty &&
+      final shouldNotifyActivation =
+          stage != ModelDownloadStage.completed || event.initialized != false;
+      if (shouldNotifyActivation &&
+          _activationListenerCounts.isNotEmpty &&
           _claimImportReadyNotification(
             activeBridge,
             event.requestId,
@@ -1065,6 +1211,8 @@ class ModelStoreController extends ChangeNotifier {
     required String expectedSha256,
     int? expectedBytes,
     Object? origin,
+    bool activate = true,
+    bool isUpdate = false,
   }) async {
     if (_disposed || hasActiveTransfer || _switching || !isChipSupported) return;
     final activeBridge = _bridge;
@@ -1092,6 +1240,7 @@ class ModelStoreController extends ChangeNotifier {
         expectedSha256: expectedSha256,
         expectedBytes: expectedBytes,
         requestId: requestId,
+        activate: activate,
       );
       if (_disposed ||
           bridgeGen != _bridgeGen ||
@@ -1100,24 +1249,29 @@ class ModelStoreController extends ChangeNotifier {
         return;
       }
       if (res.ok) {
-        await _notifyEngineStateChanged();
-        if (_disposed ||
-            bridgeGen != _bridgeGen ||
-            sessionGen != _transferSessionGen ||
-            !isChipSupported) {
-          return;
+        final shouldSyncActivation =
+            activate || res.initialized || res.requiresRestart;
+        if (shouldSyncActivation) {
+          await _notifyEngineStateChanged();
+          if (_disposed ||
+              bridgeGen != _bridgeGen ||
+              sessionGen != _transferSessionGen ||
+              !isChipSupported) {
+            return;
+          }
+          if (_activationListenerCounts.isNotEmpty &&
+              _claimReadyNotification(activeBridge, requestId)) {
+            await _notifyActivation();
+          }
+          if (_disposed ||
+              bridgeGen != _bridgeGen ||
+              sessionGen != _transferSessionGen ||
+              !isChipSupported) {
+            return;
+          }
         }
-        if (_activationListenerCounts.isNotEmpty &&
-            _claimReadyNotification(activeBridge, requestId)) {
-          await _notifyActivation();
-        }
-        if (_disposed ||
-            bridgeGen != _bridgeGen ||
-            sessionGen != _transferSessionGen ||
-            !isChipSupported) {
-          return;
-        }
-        final activated = res.initialized && !res.requiresRestart;
+        final activated =
+            shouldSyncActivation && res.initialized && !res.requiresRestart;
         await Future.wait([
           refreshInstalledLocal(),
           refreshBenchmarks(),
@@ -1129,11 +1283,25 @@ class ModelStoreController extends ChangeNotifier {
             !isChipSupported) {
           return;
         }
-        if (res.initialized) {
+        final successKind = isUpdate
+            ? ModelFeedbackKind.updateSuccess
+            : ModelFeedbackKind.downloadSuccess;
+        if (!activate && !res.initialized && !res.requiresRestart) {
           _emitTerminalFeedback(
             activeBridge,
             ModelFeedback(
-              ModelFeedbackKind.downloadSuccess,
+              successKind,
+              activatedModel: false,
+              fromTransfer: true,
+              origin: origin,
+            ),
+            requestId: requestId,
+          );
+        } else if (res.initialized) {
+          _emitTerminalFeedback(
+            activeBridge,
+            ModelFeedback(
+              successKind,
               activatedModel: activated,
               fromTransfer: true,
               origin: origin,
@@ -1164,7 +1332,11 @@ class ModelStoreController extends ChangeNotifier {
           !isChipSupported) {
         return;
       }
-      await refreshEngineStatus();
+      await Future.wait([
+        refreshInstalledLocal(),
+        refreshBenchmarks(),
+        refreshEngineStatus(),
+      ]);
       if (_disposed ||
           bridgeGen != _bridgeGen ||
           sessionGen != _transferSessionGen ||

@@ -4,6 +4,13 @@ import io.bellbird.tts.channels.pickLocalImportActivationTarget
 import io.bellbird.tts.engine.ModelSourceBundle
 import io.bellbird.tts.engine.ModelSourceTier
 import io.bellbird.tts.engine.prioritizeExplicitLocalModel
+import io.bellbird.tts.channels.coordinatePostDownloadActivation
+import io.bellbird.tts.channels.normalizeForcedActivationOutcome
+import io.bellbird.tts.channels.parseBbpackPackIdFromSourceKey
+import io.bellbird.tts.channels.resolveDrainRollbackPreferredLocalModel
+import io.bellbird.tts.channels.resolveMigratedPreferredLocalModel
+import io.bellbird.tts.channels.shouldActivateDownloadedModel
+import io.bellbird.tts.speech.ModelSwitchCoordinator
 import io.bellbird.tts.packaging.ActiveDownloadTracker
 import io.bellbird.tts.packaging.BbpackInstaller
 import io.bellbird.tts.packaging.GITHUB_PAGES_MANIFEST_URL
@@ -2440,6 +2447,206 @@ class ModelDownloadAndImportTest {
                 "unknown:folder/.trashed-1800496918-model.bbpack/",
                 "model.bbpack",
                 null,
+            ),
+        )
+    }
+
+    @Test
+    fun shouldActivateDownloadedModelCoversActiveReplacedUninitializedAndInactiveCases() {
+        assertEquals("ming-v3-v79", parseBbpackPackIdFromSourceKey("bbpack:ming-v3-v79:abcdef123456"))
+        assertNull(parseBbpackPackIdFromSourceKey("private_files"))
+        assertNull(parseBbpackPackIdFromSourceKey("bbpack:../escape:123"))
+
+        // Active request always activates.
+        assertTrue(
+            shouldActivateDownloadedModel(
+                activateRequested = true,
+                engineInitialized = true,
+                activeSourceKey = "bbpack:other-v79:111111111111",
+                savedPackId = "ming-v4-v79",
+                replacedPackIds = emptyList(),
+            ),
+        )
+        // Uninitialized engine always activates even if caller passed activate=false.
+        assertTrue(
+            shouldActivateDownloadedModel(
+                activateRequested = false,
+                engineInitialized = false,
+                activeSourceKey = null,
+                savedPackId = "ming-v4-v79",
+                replacedPackIds = emptyList(),
+            ),
+        )
+        // Same packId currently running forces hot reload.
+        assertTrue(
+            shouldActivateDownloadedModel(
+                activateRequested = false,
+                engineInitialized = true,
+                activeSourceKey = "bbpack:ming-v4-v79:111111111111",
+                savedPackId = "ming-v4-v79",
+                replacedPackIds = emptyList(),
+            ),
+        )
+        // Cross-packId replacement of the currently running pack forces hot reload.
+        assertTrue(
+            shouldActivateDownloadedModel(
+                activateRequested = false,
+                engineInitialized = true,
+                activeSourceKey = "bbpack:ming-v3-v79:111111111111",
+                savedPackId = "ming-v4-v79",
+                replacedPackIds = listOf("ming-v3-v79"),
+            ),
+        )
+        // Strictly inactive model update leaves the running engine untouched.
+        assertFalse(
+            shouldActivateDownloadedModel(
+                activateRequested = false,
+                engineInitialized = true,
+                activeSourceKey = "bbpack:ming-v4-v79:111111111111",
+                savedPackId = "ace-flash-v8-v79",
+                replacedPackIds = listOf("ace-flash-v7-v79"),
+            ),
+        )
+    }
+
+    @Test
+    fun coordinatePostDownloadActivationForcesReloadWhenTargetSwitchedInConcurrently() {
+        val coordinator = ModelSwitchCoordinator()
+
+        // 1. User switched concurrently to the SAME packId while downloading -> stale seq MUST force reload.
+        val staleSeq1 = coordinator.allocateSeq()
+        coordinator.allocateSeq() // Concurrent selectLocalModel to same pack.
+        val outcomeSame = coordinatePostDownloadActivation(
+            coordinator = coordinator,
+            downloadSwitchSeq = staleSeq1,
+            activateRequested = false,
+            savedPackId = "ming-v4-v79",
+            replacedPackIds = listOf("ming-v3-v79"),
+            isEngineInitialized = { true },
+            readActiveSourceKey = { "bbpack:ming-v3-v79:111111111111" },
+            onActivate = { "RELOADED" },
+            onSuperseded = { "SUPERSEDED" },
+            onSkipInactive = { "SKIPPED" },
+        )
+        assertEquals("RELOADED", outcomeSame)
+
+        // 2. User switched concurrently to a DIFFERENT model -> stale seq MUST be superseded.
+        val staleSeq2 = coordinator.allocateSeq()
+        coordinator.allocateSeq() // Concurrent selectLocalModel to another pack.
+        val outcomeOther = coordinatePostDownloadActivation(
+            coordinator = coordinator,
+            downloadSwitchSeq = staleSeq2,
+            activateRequested = true,
+            savedPackId = "ming-v4-v79",
+            replacedPackIds = listOf("ming-v3-v79"),
+            isEngineInitialized = { true },
+            readActiveSourceKey = { "bbpack:ace-flash-v8-v79:222222222222" },
+            onActivate = { "RELOADED" },
+            onSuperseded = { "SUPERSEDED" },
+            onSkipInactive = { "SKIPPED" },
+        )
+        assertEquals("SUPERSEDED", outcomeOther)
+
+        // 3. Inactive update when another model is active skips reload cleanly.
+        val latestSeq = coordinator.allocateSeq()
+        val outcomeInactive = coordinatePostDownloadActivation(
+            coordinator = coordinator,
+            downloadSwitchSeq = latestSeq,
+            activateRequested = false,
+            savedPackId = "ace-flash-v8-v79",
+            replacedPackIds = listOf("ace-flash-v7-v79"),
+            isEngineInitialized = { true },
+            readActiveSourceKey = { "bbpack:ming-v4-v79:111111111111" },
+            onActivate = { "RELOADED" },
+            onSuperseded = { "SUPERSEDED" },
+            onSkipInactive = { "SKIPPED" },
+        )
+        assertEquals("SKIPPED", outcomeInactive)
+    }
+
+    @Test
+    fun resolveMigratedPreferredLocalModelAndForcedOutcomeNormalization() {
+        // Migrates only when preference still targets one of replacedPackIds.
+        assertEquals(
+            "ming-v4-v79",
+            resolveMigratedPreferredLocalModel(
+                currentPreferred = "ming-v3-v79",
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+        assertEquals(
+            "ming-v4-v79",
+            resolveMigratedPreferredLocalModel(
+                currentPreferred = "ming-v3-v79/model.qtts",
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+        // Must NOT overwrite a concurrent selectLocalModel preference.
+        assertNull(
+            resolveMigratedPreferredLocalModel(
+                currentPreferred = "ace-flash-v8-v79",
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+        assertNull(
+            resolveMigratedPreferredLocalModel(
+                currentPreferred = null,
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+
+        // Forced reload returning neither initialized nor requiresRestart nor error becomes RELOAD_FAILED.
+        assertEquals(
+            Triple(false, false, "RELOAD_FAILED"),
+            normalizeForcedActivationOutcome(Triple(false, false, null)),
+        )
+        assertEquals(
+            Triple(false, true, null),
+            normalizeForcedActivationOutcome(Triple(false, true, null)),
+        )
+        assertEquals(
+            Triple(true, false, null),
+            normalizeForcedActivationOutcome(Triple(true, false, null)),
+        )
+        assertEquals(
+            Triple(false, false, "RELOAD_DRAIN_TIMEOUT"),
+            normalizeForcedActivationOutcome(Triple(false, false, "RELOAD_DRAIN_TIMEOUT")),
+        )
+
+        // Drain-timeout rollback must remap a deleted replacedPackId to savedPackId while preserving unrelated preferences.
+        assertEquals(
+            "ming-v4-v79",
+            resolveDrainRollbackPreferredLocalModel(
+                prevPreferred = "ming-v3-v79",
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+        assertEquals(
+            "ming-v4-v79",
+            resolveDrainRollbackPreferredLocalModel(
+                prevPreferred = "ming-v3-v79/model.qtts",
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+        assertEquals(
+            "ace-flash-v8-v79",
+            resolveDrainRollbackPreferredLocalModel(
+                prevPreferred = "ace-flash-v8-v79",
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
+            ),
+        )
+        assertNull(
+            resolveDrainRollbackPreferredLocalModel(
+                prevPreferred = null,
+                replacedPackIds = listOf("ming-v3-v79"),
+                savedPackId = "ming-v4-v79",
             ),
         )
     }

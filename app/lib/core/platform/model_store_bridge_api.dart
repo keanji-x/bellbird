@@ -313,6 +313,7 @@ abstract class ModelStoreBridgeApi {
     required String expectedSha256,
     int? expectedBytes,
     int? requestId,
+    bool activate = true,
   });
   Future<ModelDownloadProgress?> getActiveModelDownload();
   Future<void> cancelModelDownload();
@@ -419,6 +420,7 @@ class AndroidModelStoreBridge implements ModelStoreBridgeApi {
     required String expectedSha256,
     int? expectedBytes,
     int? requestId,
+    bool activate = true,
   }) async {
     try {
       final raw = await _channel.invokeMethod<Map<dynamic, dynamic>>(
@@ -430,6 +432,7 @@ class AndroidModelStoreBridge implements ModelStoreBridgeApi {
           if (expectedBytes != null && expectedBytes > 0)
             'sizeBytes': expectedBytes,
           'requestId': ?requestId,
+          if (!activate) 'activate': false,
         },
       );
       if (raw == null) {

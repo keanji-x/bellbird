@@ -332,6 +332,12 @@ class AppLocalizationsTh extends AppLocalizations {
   String get modelDownloadSuccessSnack => 'ดาวน์โหลดโมเดลเสร็จแล้ว';
 
   @override
+  String get modelUpdateAction => 'อัปเดต';
+
+  @override
+  String get modelUpdateSuccessSnack => 'อัปเดตโมเดลแล้ว';
+
+  @override
   String get modelDownloadFailedSnack =>
       'ดาวน์โหลดไม่สำเร็จ กรุณาลองใหม่หรือเปลี่ยนแหล่งดาวน์โหลด';
 
@@ -453,6 +459,9 @@ class AppLocalizationsTh extends AppLocalizations {
   @override
   String get settingsModelsSubtitle =>
       'สลับ ดาวน์โหลด หรือนำเข้าโมเดลในเครื่อง';
+
+  @override
+  String get settingsModelsUpdateAvailable => 'มีอัปเดต';
 
   @override
   String get settingsBenchmarkTitle => 'ทดสอบประสิทธิภาพ';

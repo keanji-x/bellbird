@@ -33,6 +33,112 @@ internal data class DownloadTerminalOutcome(
 )
 
 /**
+ * Extracts a safe `.bbpack` packId from `bbpack:<packId>[:<sha12>]`, or `null` otherwise.
+ */
+internal fun parseBbpackPackIdFromSourceKey(sourceKey: String?): String? {
+    val trimmed = sourceKey?.trim().orEmpty()
+    if (!trimmed.startsWith("bbpack:")) return null
+    val packId = trimmed.removePrefix("bbpack:").substringBefore(':')
+    return packId.takeIf { BbpackInstaller.isSafePackId(it) }
+}
+
+/**
+ * Determines whether a completed download must activate / hot-reload the engine:
+ * - Always activate when caller requested `activate = true` or engine is not initialized yet.
+ * - Always force hot-reload when the saved packId or any replaced sibling packId is currently
+ *   running in memory, so stale weights/handles are never left resident.
+ */
+internal fun shouldActivateDownloadedModel(
+    activateRequested: Boolean,
+    engineInitialized: Boolean,
+    activeSourceKey: String?,
+    savedPackId: String,
+    replacedPackIds: List<String>,
+): Boolean {
+    if (activateRequested || !engineInitialized) return true
+    val activePackId = parseBbpackPackIdFromSourceKey(activeSourceKey) ?: return false
+    return activePackId == savedPackId || activePackId in replacedPackIds
+}
+
+/**
+ * Pure-JVM coordinator for post-download activation under [ModelSwitchCoordinator]'s lock:
+ * - Re-reads live engine state inside the lock.
+ * - Forces hot reload whenever [savedPackId] or any [replacedPackIds] is currently running in
+ *   memory, even if [downloadSwitchSeq] was superseded by a concurrent switch.
+ * - Otherwise activates only when [activateRequested] or the engine is uninitialized AND
+ *   [downloadSwitchSeq] is still latest.
+ * - Strictly inactive updates run [onSkipInactive] without disturbing the active engine.
+ */
+internal fun resolveMigratedPreferredLocalModel(
+    currentPreferred: String?,
+    replacedPackIds: List<String>,
+    savedPackId: String,
+): String? {
+    if (savedPackId.isEmpty() || !BbpackInstaller.isSafePackId(savedPackId)) return null
+    if (currentPreferred == null || replacedPackIds.isEmpty()) return null
+    val matchesReplaced = replacedPackIds.any { oldId ->
+        currentPreferred == oldId || currentPreferred.startsWith("$oldId/")
+    }
+    return if (matchesReplaced) savedPackId else null
+}
+
+internal fun resolveDrainRollbackPreferredLocalModel(
+    prevPreferred: String?,
+    replacedPackIds: List<String>,
+    savedPackId: String,
+): String? = resolveMigratedPreferredLocalModel(
+    currentPreferred = prevPreferred,
+    replacedPackIds = replacedPackIds,
+    savedPackId = savedPackId,
+) ?: prevPreferred
+
+internal fun normalizeForcedActivationOutcome(
+    outcome: Triple<Boolean, Boolean, String?>,
+): Triple<Boolean, Boolean, String?> =
+    if (!outcome.first && !outcome.second && outcome.third == null) {
+        Triple(false, false, "RELOAD_FAILED")
+    } else {
+        outcome
+    }
+
+internal fun <T> coordinatePostDownloadActivation(
+    coordinator: ModelSwitchCoordinator,
+    downloadSwitchSeq: Long,
+    activateRequested: Boolean,
+    savedPackId: String,
+    replacedPackIds: List<String>,
+    isEngineInitialized: () -> Boolean,
+    readActiveSourceKey: () -> String?,
+    onActivate: () -> T,
+    onSuperseded: () -> T,
+    onSkipInactive: () -> T,
+): T {
+    var shouldRun = false
+    return coordinator.runIfLatestOrForced(
+        requestSeq = downloadSwitchSeq,
+        force = {
+            val initializedNow = isEngineInitialized()
+            val activePackId = parseBbpackPackIdFromSourceKey(readActiveSourceKey())
+            val targetIsCurrentlyActive = initializedNow &&
+                activePackId != null &&
+                (activePackId == savedPackId || activePackId in replacedPackIds)
+            shouldRun = targetIsCurrentlyActive || activateRequested || !initializedNow
+            targetIsCurrentlyActive
+        },
+        onSuperseded = {
+            if (shouldRun) onSuperseded() else onSkipInactive()
+        },
+        action = {
+            if (!shouldRun) {
+                onSkipInactive()
+            } else {
+                onActivate()
+            }
+        },
+    )
+}
+
+/**
  * Runs a single-flight tracked download with strict finalization ordering across normal,
  * cancelled, and exceptional exits:
  * 1. Stop foreground service (`stopService`).
@@ -448,6 +554,96 @@ internal class ModelsChannelHandler(
         }
     }
 
+    private fun activateInstalledTargetLocked(
+        savedPackId: String,
+        savedName: String,
+        preferredTarget: String,
+        replacedPackIds: List<String> = emptyList(),
+    ): Triple<Boolean, Boolean, String?> {
+        val prevPreferred = VoicePreferences.getPreferredLocalModel(appContext)
+        val rollbackPreferred = resolveDrainRollbackPreferredLocalModel(
+            prevPreferred = prevPreferred,
+            replacedPackIds = replacedPackIds,
+            savedPackId = savedPackId,
+        )
+        VoicePreferences.setPreferredLocalModel(appContext, preferredTarget)
+        val wasInitialized = EngineBridge.isInitialized()
+        val reloadOutcome = if (!wasInitialized) {
+            val ok = runCatching {
+                EngineBridge.ensureInitialized(appContext)
+            }.getOrDefault(false)
+            if (ok) ReloadDrainOutcome.Completed else ReloadDrainOutcome.ReloadFailed
+        } else {
+            stopAudioAndReloadModel()
+        }
+        if (reloadOutcome == ReloadDrainOutcome.DrainFailed) {
+            VoicePreferences.setPreferredLocalModel(appContext, rollbackPreferred)
+            val readyNow = EngineBridge.getCachedEngineStatus()["ready"] == true
+            return Triple(readyNow, false, "RELOAD_DRAIN_TIMEOUT")
+        }
+        val loadOk = reloadOutcome == ReloadDrainOutcome.Completed
+        val status = EngineBridge.getCachedEngineStatus()
+        val engineReady = status["ready"] == true
+        val activeName = status["modelName"] as? String
+        val activeSourceKey = status["modelSourceKey"] as? String
+        val activeStamp = status["localFileStamp"] as? String
+        val dir = modelsDir()
+        val active = when {
+            savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> {
+                val hw = DeviceModelGuide.hardware()
+                val verified = BbpackInstaller.verifyInstalledPackDir(
+                    packDir = File(dir, savedPackId),
+                    boundaryDir = appContext.filesDir,
+                    trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                    currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                    deviceHexagonArch = hw.hexagonArch,
+                    deviceNativeFp16 = hw.nativeFp16,
+                    devicePhysicalVtcmMb = hw.physicalVtcmMb,
+                )
+                engineReady &&
+                    verified != null &&
+                    activeSourceKey == verified.sourceKey &&
+                    activeName == verified.manifest.modelFile
+            }
+            isQttsFilename(savedName) -> {
+                val expectedStamp = BbpackInstaller.computeLocalQttsStamp(File(dir, savedName)).orEmpty()
+                isLocalQttsTargetActive(
+                    ready = engineReady,
+                    activeSourceKey = activeSourceKey,
+                    activeModelName = activeName,
+                    activeLocalFileStamp = activeStamp,
+                    targetFileName = savedName,
+                    expectedStamp = expectedStamp,
+                )
+            }
+            BbpackInstaller.isSafePackId(savedName) -> {
+                val hw = DeviceModelGuide.hardware()
+                val verified = BbpackInstaller.verifyInstalledPackDir(
+                    packDir = File(dir, savedName),
+                    boundaryDir = appContext.filesDir,
+                    trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
+                    currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
+                    deviceHexagonArch = hw.hexagonArch,
+                    deviceNativeFp16 = hw.nativeFp16,
+                    devicePhysicalVtcmMb = hw.physicalVtcmMb,
+                )
+                engineReady &&
+                    verified != null &&
+                    activeSourceKey == verified.sourceKey &&
+                    activeName == verified.manifest.modelFile
+            }
+            else -> loadOk && engineReady
+        }
+        return Triple(active, engineReady && !active, null)
+    }
+
+    private fun preferredTargetForInstall(savedPackId: String, savedName: String): String? = when {
+        savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> savedPackId
+        isQttsFilename(savedName) -> savedName
+        BbpackInstaller.isSafePackId(savedName) -> savedName
+        else -> null
+    }
+
     private fun activateInstalledTarget(
         savedPackId: String,
         savedName: String,
@@ -455,15 +651,8 @@ internal class ModelsChannelHandler(
         removeBenchmarks: Boolean = true,
         emitInitializing: () -> Unit,
     ): Triple<Boolean, Boolean, String?> {
-        val preferredTarget = when {
-            savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> savedPackId
-            isQttsFilename(savedName) -> savedName
-            BbpackInstaller.isSafePackId(savedName) -> savedName
-            else -> null
-        }
-        if (preferredTarget == null) {
-            return Triple(false, false, null)
-        }
+        val preferredTarget = preferredTargetForInstall(savedPackId, savedName)
+            ?: return Triple(false, false, null)
         if (removeBenchmarks) {
             if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
                 VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
@@ -476,76 +665,11 @@ internal class ModelsChannelHandler(
             requestSeq = switchSeq,
             onSuperseded = { Triple(false, false, null) },
         ) {
-            val prevPreferred = VoicePreferences.getPreferredLocalModel(appContext)
-            VoicePreferences.setPreferredLocalModel(appContext, preferredTarget)
-            val wasInitialized = EngineBridge.isInitialized()
-            val reloadOutcome = if (!wasInitialized) {
-                val ok = runCatching {
-                    EngineBridge.ensureInitialized(appContext)
-                }.getOrDefault(false)
-                if (ok) ReloadDrainOutcome.Completed else ReloadDrainOutcome.ReloadFailed
-            } else {
-                stopAudioAndReloadModel()
-            }
-            if (reloadOutcome == ReloadDrainOutcome.DrainFailed) {
-                VoicePreferences.setPreferredLocalModel(appContext, prevPreferred)
-                val readyNow = EngineBridge.getCachedEngineStatus()["ready"] == true
-                return@runIfLatest Triple(readyNow, false, "RELOAD_DRAIN_TIMEOUT")
-            }
-            val loadOk = reloadOutcome == ReloadDrainOutcome.Completed
-            val status = EngineBridge.getCachedEngineStatus()
-            val engineReady = status["ready"] == true
-            val activeName = status["modelName"] as? String
-            val activeSourceKey = status["modelSourceKey"] as? String
-            val activeStamp = status["localFileStamp"] as? String
-            val dir = modelsDir()
-            val active = when {
-                savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId) -> {
-                    val hw = DeviceModelGuide.hardware()
-                    val verified = BbpackInstaller.verifyInstalledPackDir(
-                        packDir = File(dir, savedPackId),
-                        boundaryDir = appContext.filesDir,
-                        trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                        currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                        deviceHexagonArch = hw.hexagonArch,
-                        deviceNativeFp16 = hw.nativeFp16,
-                        devicePhysicalVtcmMb = hw.physicalVtcmMb,
-                    )
-                    engineReady &&
-                        verified != null &&
-                        activeSourceKey == verified.sourceKey &&
-                        activeName == verified.manifest.modelFile
-                }
-                isQttsFilename(savedName) -> {
-                    val expectedStamp = BbpackInstaller.computeLocalQttsStamp(File(dir, savedName)).orEmpty()
-                    isLocalQttsTargetActive(
-                        ready = engineReady,
-                        activeSourceKey = activeSourceKey,
-                        activeModelName = activeName,
-                        activeLocalFileStamp = activeStamp,
-                        targetFileName = savedName,
-                        expectedStamp = expectedStamp,
-                    )
-                }
-                BbpackInstaller.isSafePackId(savedName) -> {
-                    val hw = DeviceModelGuide.hardware()
-                    val verified = BbpackInstaller.verifyInstalledPackDir(
-                        packDir = File(dir, savedName),
-                        boundaryDir = appContext.filesDir,
-                        trustedPublicKeys = BbpackInstaller.defaultTrustedPublicKeys(),
-                        currentAppVersionCode = DeviceModelGuide.appVersionCode(appContext),
-                        deviceHexagonArch = hw.hexagonArch,
-                        deviceNativeFp16 = hw.nativeFp16,
-                        devicePhysicalVtcmMb = hw.physicalVtcmMb,
-                    )
-                    engineReady &&
-                        verified != null &&
-                        activeSourceKey == verified.sourceKey &&
-                        activeName == verified.manifest.modelFile
-                }
-                else -> loadOk && engineReady
-            }
-            Triple(active, engineReady && !active, null)
+            activateInstalledTargetLocked(
+                savedPackId = savedPackId,
+                savedName = savedName,
+                preferredTarget = preferredTarget,
+            )
         }
     }
 
@@ -896,6 +1020,7 @@ internal class ModelsChannelHandler(
                 val expectedSha256 = call.argument<String>("expectedSha256").orEmpty()
                 val expectedBytes = (call.argument<Number>("sizeBytes"))?.toLong() ?: 0L
                 val requestId = (call.argument<Number>("requestId"))?.toInt()
+                val activateAfterInstall = call.argument<Boolean>("activate") ?: true
                 // Allocate cancel token synchronously on the caller thread before queuing work.
                 val token = downloader.acquireDownloadToken()
                 if (token == null) {
@@ -1041,21 +1166,82 @@ internal class ModelsChannelHandler(
                             preAcquiredToken = token,
                             emitCompletedOnFinish = false,
                             releaseTokenOnExit = false,
+                            pruneSupersededPackIds = true,
                             requestId = requestId,
                             onProgress = emitUiProgress,
                         )
                         var initialized = EngineBridge.isInitialized()
                         var requiresRestart = false
                         var switchErrorCode: String? = null
+                        var shouldActivate = activateAfterInstall
                         if (transfer["ok"] == true) {
                             val savedPackId = (transfer["packId"] as? String).orEmpty().trim()
                             val savedName = (transfer["fileName"] as? String).orEmpty().trim()
-                            val switchOutcome = activateInstalledTarget(
+                            val replacedPackIds = (transfer["replacedPackIds"] as? List<*>)
+                                ?.filterIsInstance<String>()
+                                ?.filter { BbpackInstaller.isSafePackId(it) && it != savedPackId }
+                                .orEmpty()
+                            for (oldId in replacedPackIds) {
+                                VoicePreferences.removeModelBenchmarks(appContext, packId = oldId)
+                            }
+                            val preferredTarget = preferredTargetForInstall(savedPackId, savedName)
+                            val switchOutcome = coordinatePostDownloadActivation(
+                                coordinator = modelSwitchCoordinator,
+                                downloadSwitchSeq = downloadSwitchSeq,
+                                activateRequested = activateAfterInstall,
                                 savedPackId = savedPackId,
-                                savedName = savedName,
-                                switchSeq = downloadSwitchSeq,
-                                emitInitializing = {
-                                    emitUiProgress(stageEvent("initializing", 1.0))
+                                replacedPackIds = replacedPackIds,
+                                isEngineInitialized = { EngineBridge.isInitialized() },
+                                readActiveSourceKey = {
+                                    EngineBridge.getCachedEngineStatus()["modelSourceKey"] as? String
+                                },
+                                onActivate = {
+                                    shouldActivate = true
+                                    if (preferredTarget == null) {
+                                        Triple(false, false, "RELOAD_FAILED")
+                                    } else {
+                                        if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
+                                            VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
+                                        } else {
+                                            removeBenchmarksForTarget(savedName)
+                                        }
+                                        emitUiProgress(stageEvent("initializing", 1.0))
+                                        normalizeForcedActivationOutcome(
+                                            activateInstalledTargetLocked(
+                                                savedPackId = savedPackId,
+                                                savedName = savedName,
+                                                preferredTarget = preferredTarget,
+                                                replacedPackIds = replacedPackIds,
+                                            ),
+                                        )
+                                    }
+                                },
+                                onSuperseded = {
+                                    shouldActivate = true
+                                    resolveMigratedPreferredLocalModel(
+                                        currentPreferred = VoicePreferences.getPreferredLocalModel(appContext),
+                                        replacedPackIds = replacedPackIds,
+                                        savedPackId = savedPackId,
+                                    )?.let { nextPreferred ->
+                                        VoicePreferences.setPreferredLocalModel(appContext, nextPreferred)
+                                    }
+                                    Triple(false, false, null)
+                                },
+                                onSkipInactive = {
+                                    shouldActivate = false
+                                    resolveMigratedPreferredLocalModel(
+                                        currentPreferred = VoicePreferences.getPreferredLocalModel(appContext),
+                                        replacedPackIds = replacedPackIds,
+                                        savedPackId = savedPackId,
+                                    )?.let { nextPreferred ->
+                                        VoicePreferences.setPreferredLocalModel(appContext, nextPreferred)
+                                    }
+                                    if (savedPackId.isNotEmpty() && BbpackInstaller.isSafePackId(savedPackId)) {
+                                        VoicePreferences.removeModelBenchmarks(appContext, packId = savedPackId)
+                                    } else {
+                                        removeBenchmarksForTarget(savedName)
+                                    }
+                                    Triple(false, false, null)
                                 },
                             )
                             initialized = switchOutcome.first
@@ -1066,7 +1252,7 @@ internal class ModelsChannelHandler(
                         val transferCode = switchErrorCode ?: (transfer["code"] as? String).orEmpty()
                         val terminalState = when {
                             switchErrorCode != null -> "failed"
-                            transferOk && initialized -> "completed"
+                            transferOk && (initialized || !shouldActivate) -> "completed"
                             transferCode == "CANCELLED" -> "cancelled"
                             else -> "failed"
                         }

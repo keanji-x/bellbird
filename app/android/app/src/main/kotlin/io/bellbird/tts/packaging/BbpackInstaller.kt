@@ -43,6 +43,7 @@ internal data class BbpackInstallResult(
     val modelFile: String? = null,
     val hasAccel: Boolean = false,
     val manifest: BbpackManifest? = null,
+    val replacedPackIds: List<String> = emptyList(),
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "ok" to ok,
@@ -137,6 +138,8 @@ internal object BbpackInstaller {
     private val SAFE_BACKEND_REGEX = Regex("^[a-z0-9_]{1,23}$")
     private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
     private val MODEL_FP_HEX_REGEX = Regex("^[0-9a-f]{32}$")
+    private val STRICT_PACK_VERSION_REGEX =
+        Regex("^(?:([a-z0-9][a-z0-9_-]*)-)?v(0|[1-9][0-9]{0,8})$")
     private val REQUIRED_KEYS = setOf(
         "packSchemaVersion",
         "packId",
@@ -150,6 +153,23 @@ internal object BbpackInstaller {
         "modelFp",
         "files",
     )
+
+    internal fun parseStrictPackVersion(raw: String?): Pair<String, Int>? {
+        val normalized = raw?.trim()?.lowercase() ?: return null
+        if (normalized.isEmpty()) return null
+        val m = STRICT_PACK_VERSION_REGEX.matchEntire(normalized) ?: return null
+        val num = m.groupValues[2].toIntOrNull() ?: return null
+        return m.groupValues[1] to num
+    }
+
+    internal fun isStrictlyNewerPackVersion(
+        installedVersion: String,
+        incomingVersion: String,
+    ): Boolean {
+        val installed = parseStrictPackVersion(installedVersion) ?: return false
+        val incoming = parseStrictPackVersion(incomingVersion) ?: return false
+        return installed.first == incoming.first && incoming.second > installed.second
+    }
 
     fun hasZipMagic(header: ByteArray, length: Int = header.size): Boolean {
         if (length < 4 || header.size < 4) return false
@@ -618,6 +638,7 @@ internal object BbpackInstaller {
         devicePhysicalVtcmMb: Int = 0,
         requireSignatureForCpu: Boolean = false,
         alreadyDownloaded: Boolean = false,
+        pruneSupersededPackIds: Boolean = false,
         isCancelled: () -> Boolean = { false },
         commitLock: Any? = null,
         freeSpaceProvider: (File) -> Long = ::usableSpaceFor,
@@ -878,6 +899,7 @@ internal object BbpackInstaller {
                                     boundaryDir = boundaryDir,
                                     manifest = manifest,
                                     sigValid = sigValid,
+                                    pruneSupersededPackIds = pruneSupersededPackIds,
                                     isCancelled = isCancelled,
                                     trashList = trashToDelete,
                                 )
@@ -893,6 +915,7 @@ internal object BbpackInstaller {
                                 boundaryDir = boundaryDir,
                                 manifest = manifest,
                                 sigValid = sigValid,
+                                pruneSupersededPackIds = pruneSupersededPackIds,
                                 isCancelled = isCancelled,
                                 trashList = trashToDelete,
                             )
@@ -950,6 +973,7 @@ internal object BbpackInstaller {
         boundaryDir: File?,
         manifest: BbpackManifest,
         sigValid: Boolean,
+        pruneSupersededPackIds: Boolean = false,
         isCancelled: () -> Boolean,
         trashList: MutableList<File>,
     ): BbpackInstallResult {
@@ -965,6 +989,32 @@ internal object BbpackInstaller {
         }
         if (finalDir.exists() && !finalDir.isDirectory) {
             return BbpackInstallResult(false, "CONFLICT_WITH_FILE", manifest.packId, manifest.modelFile)
+        }
+        if (pruneSupersededPackIds && sigValid && finalDir.exists()) {
+            val existingManifestFile = File(finalDir, MANIFEST_NAME)
+            if (hasSymlinkInRelativeChain(finalDir, MANIFEST_NAME) || !existingManifestFile.isFile) {
+                return BbpackInstallResult(false, "DOWNGRADE_REJECTED", manifest.packId, manifest.modelFile)
+            }
+            val existingBytes = try {
+                existingManifestFile.inputStream().use { readBoundedBytes(it, MAX_MANIFEST_BYTES) }
+            } catch (_: IOException) {
+                null
+            } ?: return BbpackInstallResult(false, "DOWNGRADE_REJECTED", manifest.packId, manifest.modelFile)
+            val existingManifest = parseManifestBytes(existingBytes)
+                ?: return BbpackInstallResult(false, "DOWNGRADE_REJECTED", manifest.packId, manifest.modelFile)
+            val sameIdentity = existingManifest.packId == manifest.packId &&
+                existingManifest.modelId.equals(manifest.modelId, ignoreCase = true) &&
+                existingManifest.targetArch.equals(manifest.targetArch, ignoreCase = true) &&
+                existingManifest.accelBackend.equals(manifest.accelBackend, ignoreCase = true)
+            val existingVersion = parseStrictPackVersion(existingManifest.packVersion)
+            val incomingVersion = parseStrictPackVersion(manifest.packVersion)
+            val comparableNotDowngrade = existingVersion != null &&
+                incomingVersion != null &&
+                existingVersion.first == incomingVersion.first &&
+                incomingVersion.second >= existingVersion.second
+            if (!sameIdentity || !comparableNotDowngrade) {
+                return BbpackInstallResult(false, "DOWNGRADE_REJECTED", manifest.packId, manifest.modelFile)
+            }
         }
 
         val backupDir = if (finalDir.exists()) {
@@ -1004,6 +1054,43 @@ internal object BbpackInstaller {
                 trashList.add(trashDir)
             }
         }
+        val replacedPackIds = mutableListOf<String>()
+        if (pruneSupersededPackIds && sigValid) {
+            val siblings = modelsDir.listFiles().orEmpty()
+            for (sibling in siblings) {
+                if (!sibling.isDirectory ||
+                    isSymlink(sibling) ||
+                    sibling.name.startsWith('.') ||
+                    !isSafePackId(sibling.name) ||
+                    sibling.name == manifest.packId
+                ) {
+                    continue
+                }
+                val siblingManifestFile = File(sibling, MANIFEST_NAME)
+                if (hasSymlinkInRelativeChain(sibling, MANIFEST_NAME) || !siblingManifestFile.isFile) {
+                    continue
+                }
+                val siblingBytes = try {
+                    siblingManifestFile.inputStream().use { readBoundedBytes(it, MAX_MANIFEST_BYTES) }
+                } catch (_: IOException) {
+                    null
+                } ?: continue
+                val siblingManifest = parseManifestBytes(siblingBytes) ?: continue
+                if (siblingManifest.packId != sibling.name) continue
+                if (siblingManifest.modelId.equals(manifest.modelId, ignoreCase = true) &&
+                    siblingManifest.targetArch.equals(manifest.targetArch, ignoreCase = true) &&
+                    siblingManifest.accelBackend.equals(manifest.accelBackend, ignoreCase = true) &&
+                    isStrictlyNewerPackVersion(siblingManifest.packVersion, manifest.packVersion)
+                ) {
+                    val siblingTrash = File(modelsDir, "$TRASH_PREFIX${UUID.randomUUID()}")
+                    if (moveDirAtomic(sibling, siblingTrash)) {
+                        activeTrashDirs.add(siblingTrash.name)
+                        trashList.add(siblingTrash)
+                        replacedPackIds.add(sibling.name)
+                    }
+                }
+            }
+        }
         return BbpackInstallResult(
             ok = true,
             code = "OK",
@@ -1011,6 +1098,7 @@ internal object BbpackInstaller {
             modelFile = manifest.modelFile,
             hasAccel = manifest.hasAccel && sigValid,
             manifest = manifest,
+            replacedPackIds = replacedPackIds,
         )
     }
 

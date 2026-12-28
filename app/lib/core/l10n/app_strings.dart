@@ -425,6 +425,8 @@ class AppStrings {
   String get modelDeletedSnack => _l10n.modelDeletedSnack;
   String get modelDeleteFailedSnack => _l10n.modelDeleteFailedSnack;
   String get modelDownloadSuccessSnack => _l10n.modelDownloadSuccessSnack;
+  String get modelUpdateAction => _l10n.modelUpdateAction;
+  String get modelUpdateSuccessSnack => _l10n.modelUpdateSuccessSnack;
   String get modelDownloadFailedSnack => _l10n.modelDownloadFailedSnack;
   String get modelSavedNeedsRestartSnack => _l10n.modelSavedNeedsRestartSnack;
   String get modelSelectedRestartSnack => _l10n.modelSelectedRestartSnack;
@@ -453,6 +455,7 @@ class AppStrings {
   String get chipManageCopyHardwareLink => _l10n.chipManageCopyHardwareLink;
   String get settingsModelsTitle => _l10n.settingsModelsTitle;
   String get settingsModelsSubtitle => _l10n.settingsModelsSubtitle;
+  String get settingsModelsUpdateAvailable => _l10n.settingsModelsUpdateAvailable;
   String get settingsBenchmarkTitle => _l10n.settingsBenchmarkTitle;
   String get settingsBenchmarkSubtitle => _l10n.settingsBenchmarkSubtitle;
   String get settingsImportPosterTitle => _l10n.settingsImportPosterTitle;

@@ -393,6 +393,7 @@ class ModelInstalledRow extends StatelessWidget {
     this.rowKey,
     this.benchmarkTriggerKey,
     this.deleteButtonKey,
+    this.updateButtonKey,
     required this.title,
     required this.subtitle,
     required this.sizeLabel,
@@ -403,6 +404,9 @@ class ModelInstalledRow extends StatelessWidget {
     required this.onTap,
     this.benchmarkActionLabel,
     this.onBenchmarkTap,
+    this.updateActionLabel,
+    this.updateMetaLabel,
+    this.onUpdateTap,
     this.deleteTooltip,
     this.onDeleteTap,
   });
@@ -410,6 +414,7 @@ class ModelInstalledRow extends StatelessWidget {
   final Key? rowKey;
   final Key? benchmarkTriggerKey;
   final Key? deleteButtonKey;
+  final Key? updateButtonKey;
   final String title;
   final String subtitle;
   final String sizeLabel;
@@ -420,6 +425,9 @@ class ModelInstalledRow extends StatelessWidget {
   final VoidCallback? onTap;
   final String? benchmarkActionLabel;
   final VoidCallback? onBenchmarkTap;
+  final String? updateActionLabel;
+  final String? updateMetaLabel;
+  final VoidCallback? onUpdateTap;
   final String? deleteTooltip;
   final VoidCallback? onDeleteTap;
 
@@ -577,6 +585,53 @@ class ModelInstalledRow extends StatelessWidget {
                     ],
                   ],
                 ),
+                if (updateActionLabel != null &&
+                    updateActionLabel!.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 2,
+                    children: [
+                      Opacity(
+                        opacity: onUpdateTap != null ? 1.0 : 0.45,
+                        child: InkWell(
+                          key: updateButtonKey,
+                          borderRadius: BorderRadius.circular(6),
+                          onTap: onUpdateTap,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 2,
+                              vertical: 2,
+                            ),
+                            child: Text(
+                              '$updateActionLabel ›',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: pal.accent,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (updateMetaLabel != null &&
+                          updateMetaLabel!.isNotEmpty)
+                        Text(
+                          updateMetaLabel!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: pal.inkSecondary,
+                            fontSize: 12,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -783,6 +838,7 @@ class ModelSourceSelector extends StatelessWidget {
     required this.pal,
     required this.hairline,
     required this.onSelect,
+    this.showLocalOption = true,
   });
 
   final ModelSource source;
@@ -790,16 +846,20 @@ class ModelSourceSelector extends StatelessWidget {
   final MorandiPalette pal;
   final Color hairline;
   final ValueChanged<ModelSource> onSelect;
+  final bool showLocalOption;
 
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context);
+    final effectiveSource =
+        !showLocalOption && source == ModelSource.local ? ModelSource.cn : source;
     final options = [
       (ModelSource.cn, s.modelSourceCn, 'model_source_cn'),
       (ModelSource.intl, s.modelSourceIntl, 'model_source_intl'),
-      (ModelSource.local, s.modelSourceLocal, 'model_source_local'),
+      if (showLocalOption)
+        (ModelSource.local, s.modelSourceLocal, 'model_source_local'),
     ];
-    final hint = switch (source) {
+    final hint = switch (effectiveSource) {
       ModelSource.cn => s.modelSourceCnHint,
       ModelSource.intl => s.modelSourceIntlHint,
       ModelSource.local => s.modelSourceLocalHint,
@@ -812,7 +872,7 @@ class ModelSourceSelector extends StatelessWidget {
         const SizedBox(height: 10),
         BraunDetentBar<ModelSource>(
           palette: pal,
-          selected: source,
+          selected: effectiveSource,
           options: [
             for (final opt in options)
               BraunDetentOption(

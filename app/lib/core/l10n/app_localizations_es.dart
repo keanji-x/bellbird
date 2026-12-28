@@ -334,6 +334,12 @@ class AppLocalizationsEs extends AppLocalizations {
   String get modelDownloadSuccessSnack => 'Modelo descargado';
 
   @override
+  String get modelUpdateAction => 'Actualizar';
+
+  @override
+  String get modelUpdateSuccessSnack => 'Modelo actualizado';
+
+  @override
   String get modelDownloadFailedSnack =>
       'Error de descarga. Reintenta o cambia de origen.';
 
@@ -457,6 +463,9 @@ class AppLocalizationsEs extends AppLocalizations {
   @override
   String get settingsModelsSubtitle =>
       'Cambia, descarga o importa modelos locales';
+
+  @override
+  String get settingsModelsUpdateAvailable => 'Actualizar';
 
   @override
   String get settingsBenchmarkTitle => 'Rendimiento';

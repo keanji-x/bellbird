@@ -1058,11 +1058,22 @@ void main() {
         await tester.pumpWidget(BellbirdApp(bridge: fake));
         await tester.pumpAndSettle();
 
-        // Before remote catalog fetch, falls back to validated packId.
-        expect(safeModelDisplayLabel(status, AppStrings.en), 'ace-step-turbo-v79');
-        expect(find.textContaining('ace-step-turbo-v79'), findsOneWidget);
+        // Silent startup update check fetches the remote catalog and resolves
+        // the new packId automatically once the engine is ready.
+        expect(
+          safeModelDisplayLabel(status, AppStrings.en),
+          'ACE-Step Flash Music 2.0B',
+        );
+        expect(
+          find.descendant(
+            of: find.byType(VoiceHeader),
+            matching: find.textContaining('ACE-Step Flash Music 2.0B'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('ace-step-turbo-v79'), findsNothing);
 
-        // Open ModelSelectionPage so it fetches & updates ModelCatalog.active.
+        // Open ModelSelectionPage and return; catalog resolution persists.
         await tester.tap(find.byKey(const Key('header_model_switcher_btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('model_selection_back_btn')));
