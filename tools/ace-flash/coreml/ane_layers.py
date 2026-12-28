@@ -177,6 +177,11 @@ def build_dit_shard_module(weights: Mapping[str, Any], start: int, end: int, *, 
     class _DitLayer(nn.Module):
         def __init__(self, idx: int, n: int, fr: int, chunk_size: int = 64):
             super().__init__()
+            # Use chunk_size=128 when divisible (e.g. dit_seq=768 -> 6 WY chunks instead of 12),
+            # keeping 4L Refiner shards (dit2_a/b) comfortably below the 5500 MIL-op safe ceiling
+            # while matching chunk_size=64 at >104 dB FP32 / >41 dB FP16.
+            if n >= 128 and n % 128 == 0:
+                chunk_size = 128
             self.idx, self.n, self.frames, self.chunk_size = idx, n, fr, chunk_size
             self.is_attn = idx % 4 == 3
             self.reverse = (not self.is_attn) and (idx % 2 == 1)
@@ -497,14 +502,23 @@ def build_lm_shard_module(
                         dim=2,
                     )
                     v = blk.v_proj(y).squeeze(0).squeeze(1).transpose(0, 1).reshape(seq_n, 2, 256).transpose(0, 1)
-                    ka = torch.cat([k_in, k], dim=1).repeat_interleave(4, dim=0)
-                    va = torch.cat([v_in, v], dim=1).repeat_interleave(4, dim=0)
-                    logits = torch.matmul(q, ka.transpose(1, 2)) * (256.0**-0.5) + attn_mask
-                    probs = torch.softmax(logits, dim=-1)
+                    # Split-GQA: reshape small Q [8, seq_n, 256] -> [2, 4*seq_n, 256] instead of
+                    # cat+repeat_interleave(4) on full KV cache (avoids 4x ANE KV traffic/spill).
+                    q_gqa = q.reshape(2, 4 * seq_n, 256)
+                    logits_past = torch.matmul(q_gqa, k_in.transpose(1, 2))
+                    logits_cur = torch.matmul(q_gqa, k.transpose(1, 2))
+                    logits = (
+                        torch.cat([logits_past, logits_cur], dim=-1) * (256.0**-0.5)
+                    ).reshape(2, 4, seq_n, -1) + attn_mask.unsqueeze(0)
+                    probs_4d = torch.softmax(logits, dim=-1)
                     if self.emit_align_attn_head is not None:
                         h = self.emit_align_attn_head
-                        align_out = probs[h : h + 1, :, : self.align_prefix_cap].unsqueeze(0)
-                    gated = torch.matmul(probs, va) * sigmoid_fast(gate)
+                        align_out = probs_4d[h // 4 : h // 4 + 1, h % 4 : h % 4 + 1, :, : self.align_prefix_cap]
+                    probs = probs_4d.reshape(2, 4 * seq_n, -1)
+                    att = (
+                        torch.matmul(probs[:, :, : self.cap], v_in) + torch.matmul(probs[:, :, self.cap :], v)
+                    ).reshape(8, seq_n, 256)
+                    gated = att * sigmoid_fast(gate)
                     x = x + blk.o_proj(gated.permute(0, 2, 1).reshape(1, 2048, 1, seq_n))
                     k_new, v_new = k, v
                 y2 = rms_norm_ane(x, blk.post_norm, dim=1)
@@ -608,10 +622,20 @@ def build_dspark_draft_module(npz: Mapping[str, np.ndarray]):
                     ],
                     dim=2,
                 )
-                ka = torch.cat([k_in[i], k], dim=1).repeat_interleave(4, dim=0)
-                va = torch.cat([v_in[i], v], dim=1).repeat_interleave(4, dim=0)
-                logits = torch.matmul(q, ka.transpose(1, 2)) * (256.0**-0.5) + attn_mask
-                att = torch.matmul(torch.softmax(logits, dim=-1), va).permute(0, 2, 1).reshape(1, 2048, 1, n)
+                # Split-GQA: zero cat/repeat_interleave(4) on 5-layer KV cache (3.5x faster at cap=3072).
+                q_gqa = q.reshape(2, 4 * n, 256)
+                logits_past = torch.matmul(q_gqa, k_in[i].transpose(1, 2))
+                logits_cur = torch.matmul(q_gqa, k.transpose(1, 2))
+                logits = (
+                    torch.cat([logits_past, logits_cur], dim=-1) * (256.0**-0.5)
+                ).reshape(2, 4, n, -1) + attn_mask.unsqueeze(0)
+                probs = torch.softmax(logits, dim=-1).reshape(2, 4 * n, -1)
+                att = (
+                    (torch.matmul(probs[:, :, :-n], v_in[i]) + torch.matmul(probs[:, :, -n:], v))
+                    .reshape(8, n, 256)
+                    .permute(0, 2, 1)
+                    .reshape(1, 2048, 1, n)
+                )
                 x = x + layer.o(att)
                 xn2 = rms_norm_ane(x, layer.post_norm, dim=1)
                 x = x + layer.down(silu_fast(layer.gate(xn2)) * layer.up(xn2))

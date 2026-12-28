@@ -57,6 +57,7 @@ from coreml.manifest_gen import (  # noqa: E402
 from coreml.pack_cpu_stages import (  # noqa: E402
     CPU_STAGES_FILENAME,
     VALID_TEXT_QUANTS,
+    open_dit_bf16_overlay,
     pack_cpu_stages_from_gguf,
     validate_model_fp_hex,
     validate_parent_qtts,
@@ -179,9 +180,84 @@ def _stage_reused_coreml_models(reuse_dir: Path, stage_dir: Path) -> None:
             raise ValueError(f"Forbidden artifact found in 16-slot staging dir: {bad_path.name}")
 
 
+def _export_dit_shards(
+    dit_weights: dict | object,
+    *,
+    stage_dir: Path,
+    work_dir: Path,
+    frames: int,
+    dit_seq: int,
+    compile_bin: Path | None,
+) -> None:
+    """Export the 6x4L DiT shards (`dit0_a..dit2_b.mlmodelc`, `INT8_ch`) into `stage_dir`."""
+    import coremltools as ct
+    import numpy as np
+    import torch
+
+    from coreml import ane_layers as al
+
+    for idx in range(3):
+        for suf, start, end in (("a", idx * 8, idx * 8 + 4), ("b", idx * 8 + 4, idx * 8 + 8)):
+            name = f"dit{idx}_{suf}"
+            mod = al.build_dit_shard_module(dit_weights, start, end, dit_seq=dit_seq, frames=frames)
+            ex = (torch.randn(1, 2048, 1, dit_seq), torch.ones(1, 1, 1, dit_seq))
+            ins = [
+                ct.TensorType("x", ex[0].shape, np.float16),
+                ct.TensorType("valid_mask", ex[1].shape, np.float16),
+            ]
+            al.save_single_mlc(
+                mod,
+                ex,
+                ins,
+                [ct.TensorType("y", dtype=np.float16)],
+                name=name,
+                out_dir=stage_dir,
+                work_dir=work_dir,
+                recipe=quant_recipe_for(name),
+                num_layers=4,
+                has_cross_attn=(end > 18),
+                compile_bin=compile_bin,
+            )
+
+
+def _export_dit_shards_only(
+    *,
+    gguf_path: Path,
+    dit_bf16_path: Path | None,
+    stage_dir: Path,
+    work_dir: Path,
+    frames: int,
+    dit_seq: int,
+    compile_bin: Path | None,
+) -> None:
+    """Export only the 6x4L DiT shards (`dit0_a..dit2_b.mlmodelc`, `INT8_ch`) into `stage_dir`."""
+    import contextlib
+
+    from extract import WeightsOnly
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    reader = WeightsOnly(gguf_path)
+    weights = dict(zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True))
+    with contextlib.ExitStack() as stack:
+        dit_weights = (
+            stack.enter_context(open_dit_bf16_overlay(weights, dit_bf16_path))
+            if dit_bf16_path is not None
+            else weights
+        )
+        _export_dit_shards(
+            dit_weights,
+            stage_dir=stage_dir,
+            work_dir=work_dir,
+            frames=frames,
+            dit_seq=dit_seq,
+            compile_bin=compile_bin,
+        )
+
+
 def _export_fresh_coreml_models(
     *,
     gguf_path: Path,
+    dit_bf16_path: Path | None = None,
     drafter_path: Path | None,
     markov_path: Path | None,
     vocoder_256_path: Path | None,
@@ -194,6 +270,8 @@ def _export_fresh_coreml_models(
     align_prefix_cap: int | None = None,
 ) -> None:
     """Export all 16 core ANE `.mlmodelc` models + mandatory `head.mlmodelc`."""
+    import contextlib
+
     import coremltools as ct
     import numpy as np
     import torch
@@ -214,28 +292,20 @@ def _export_fresh_coreml_models(
     weights = dict(zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True))
 
     # 1. DiT 6x4L (INT8_ch, safe envelope <= 4L per shard)
-    for idx in range(3):
-        for suf, start, end in (("a", idx * 8, idx * 8 + 4), ("b", idx * 8 + 4, idx * 8 + 8)):
-            name = f"dit{idx}_{suf}"
-            mod = al.build_dit_shard_module(weights, start, end, dit_seq=dit_seq, frames=frames)
-            ex = (torch.randn(1, 2048, 1, dit_seq), torch.ones(1, 1, 1, dit_seq))
-            ins = [
-                ct.TensorType("x", ex[0].shape, np.float16),
-                ct.TensorType("valid_mask", ex[1].shape, np.float16),
-            ]
-            al.save_single_mlc(
-                mod,
-                ex,
-                ins,
-                [ct.TensorType("y", dtype=np.float16)],
-                name=name,
-                out_dir=stage_dir,
-                work_dir=work_dir,
-                recipe=quant_recipe_for(name),
-                num_layers=4,
-                has_cross_attn=(end > 18),
-                compile_bin=compile_bin,
-            )
+    with contextlib.ExitStack() as stack:
+        dit_weights = (
+            stack.enter_context(open_dit_bf16_overlay(weights, dit_bf16_path))
+            if dit_bf16_path is not None
+            else weights
+        )
+        _export_dit_shards(
+            dit_weights,
+            stage_dir=stage_dir,
+            work_dir=work_dir,
+            frames=frames,
+            dit_seq=dit_seq,
+            compile_bin=compile_bin,
+        )
 
     # 2. Music LM 6x4L multi-function (LUT6_g32)
     for s_idx in range(6):
@@ -463,6 +533,7 @@ def assemble_16slot_bundle(
     model_fp: str,
     text_quant: str = "q4_0_g32",
     qtts_path: Path | None = None,
+    dit_bf16_path: Path | None = None,
     reuse_coreml_dir: Path | None = None,
     drafter_path: Path | None = None,
     markov_path: Path | None = None,
@@ -501,6 +572,7 @@ def assemble_16slot_bundle(
         out_dir,
         [
             ("qtts", qtts_path),
+            ("dit_bf16", dit_bf16_path),
             ("reuse_coreml_dir", reuse_coreml_dir),
             ("vocoder_256", vocoder_256_path),
             ("gguf", gguf_path),
@@ -549,6 +621,22 @@ def assemble_16slot_bundle(
     try:
         if reuse_coreml_dir is not None:
             _stage_reused_coreml_models(reuse_coreml_dir, stage_dir)
+            if dit_bf16_path is not None:
+                owned_work_dir = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{out_resolved.name}.pkgs-{os.getpid()}-",
+                        dir=(work_dir.resolve() if work_dir is not None else out_resolved.parent),
+                    )
+                )
+                _export_dit_shards_only(
+                    gguf_path=gguf_path,
+                    dit_bf16_path=dit_bf16_path,
+                    stage_dir=stage_dir,
+                    work_dir=owned_work_dir,
+                    frames=frames,
+                    dit_seq=dit_seq,
+                    compile_bin=compile_bin,
+                )
             if markov_path is not None and not (stage_dir / "dspark_markov.bin").exists():
                 if markov_path.is_symlink() or not markov_path.is_file():
                     raise FileNotFoundError(f"Invalid --dspark-markov: {markov_path}")
@@ -562,6 +650,7 @@ def assemble_16slot_bundle(
             )
             _export_fresh_coreml_models(
                 gguf_path=gguf_path,
+                dit_bf16_path=dit_bf16_path,
                 drafter_path=drafter_path,
                 markov_path=markov_path,
                 vocoder_256_path=vocoder_256_path,
@@ -579,12 +668,16 @@ def assemble_16slot_bundle(
                 "Missing dspark_markov.bin in staged bundle (pass --dspark-markov or include in --reuse-coreml-dir)"
             )
 
+        pack_kwargs: dict = {"model_fp_hex": model_fp, "text_quant": text_quant}
+        if dit_bf16_path is not None:
+            pack_kwargs["dit_bf16_path"] = dit_bf16_path
         pack_cpu_stages_from_gguf(
             gguf_path,
             stage_dir / CPU_STAGES_FILENAME,
-            model_fp_hex=model_fp,
-            text_quant=text_quant,
+            **pack_kwargs,
         )
+        dit_tag = "dit_bf16_int8" if dit_bf16_path is not None else "dit_int8"
+        cpu_tag = f"bf16_{text_quant}" if dit_bf16_path is not None else text_quant
         write_coreml_manifest_and_audits(
             stage_dir,
             model_fp=model_fp,
@@ -595,7 +688,7 @@ def assemble_16slot_bundle(
             text_budget=text_budget,
             dit_seq=dit_seq,
             prefill=prefill,
-            quant_label=f"p3_16slot_lm_dspark_lut6_dit_int8_ane_voc256_cpu_stages_{text_quant}",
+            quant_label=f"p3_16slot_lm_dspark_lut6_{dit_tag}_ane_voc256_cpu_stages_{cpu_tag}",
             align_prefix_cap=eff_align_cap,
             align_shard=eff_align_shard,
             align_lookahead_ms=eff_align_lookahead,
@@ -623,6 +716,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-fp", default=None, help="32-char lowercase hex model_fp from parent ace_flash.qtts")
     p.add_argument("--qtts", type=Path, default=None, help="Parent ace_flash.qtts to verify dims, Markov blob & read model_fp")
     p.add_argument("--text-quant", choices=list(VALID_TEXT_QUANTS), default="q4_0_g32")
+    p.add_argument(
+        "--dit-bf16",
+        type=Path,
+        default=None,
+        help="Optional official BF16 dit/weights.safetensors overlay for DiT INT8_ch & cpu_stages",
+    )
     p.add_argument(
         "--reuse-coreml-dir",
         type=Path,
@@ -681,6 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         model_fp=fp_hex,
         text_quant=args.text_quant,
         qtts_path=args.qtts,
+        dit_bf16_path=args.dit_bf16,
         reuse_coreml_dir=args.reuse_coreml_dir,
         drafter_path=args.drafter,
         markov_path=args.dspark_markov,

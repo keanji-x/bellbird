@@ -1165,3 +1165,196 @@ def test_pack_ace_qtts_omit_vk_blob(tmp_path: Path):
 
     with pytest.raises(ValueError, match="vk_blob"):
         _build_ace_qtts(tmp_path, "bad.qtts", omit_vk_blob=False, vk_blob=None)
+
+
+# ---------------------------------------------------------------------------
+# 6. Split-GQA parity, subnormal row guard, and BF16 DiT overlay tests
+# ---------------------------------------------------------------------------
+def test_fix_dead_zero_rows_guards_bf16_subnormals():
+    w = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [5.91e-38, -1.2e-38, 0.0],  # BF16 subnormal row that flushes to 0 in FP16
+            [-9e-5, 0.0, 0.0],          # Small valid FP16-representable negative row (must stay untouched!)
+            [0.02, -0.05, 0.01],
+        ],
+        dtype=np.float32,
+    )
+    fixed = qr.fix_dead_zero_rows(w)
+    assert fixed[0, 0] == pytest.approx(qr.DEAD_ZERO_ROW_EPS)
+    assert fixed[1, 0] == pytest.approx(qr.DEAD_ZERO_ROW_EPS)
+    assert np.allclose(fixed[2], w[2])
+    assert fixed[2, 0] == pytest.approx(-9e-5)
+    assert np.allclose(fixed[3], w[3])
+    # Input array is not mutated in place.
+    assert w[1, 0] == pytest.approx(5.91e-38)
+
+
+def test_split_gqa_math_and_align_attn_parity():
+    """Verify Split-GQA `[2, 4*seq_n, 256]` + `align_attn` head slicing matches cat+repeat_interleave(4)."""
+    rng = np.random.default_rng(7)
+    cap = 64
+    prefix_cap = 16
+    scale = 256.0**-0.5
+
+    def _softmax(x: np.ndarray) -> np.ndarray:
+        m = np.max(x, axis=-1, keepdims=True)
+        e = np.exp(x - m)
+        return e / np.sum(e, axis=-1, keepdims=True)
+
+    for seq_n in (1, 8, 16):
+        q = rng.standard_normal((8, seq_n, 256)).astype(np.float32)
+        k_in = rng.standard_normal((2, cap, 256)).astype(np.float32)
+        v_in = rng.standard_normal((2, cap, 256)).astype(np.float32)
+        k = rng.standard_normal((2, seq_n, 256)).astype(np.float32)
+        v = rng.standard_normal((2, seq_n, 256)).astype(np.float32)
+        mask = np.zeros((1, seq_n, cap + seq_n), dtype=np.float32)
+        mask[:, :, cap - 10 : cap] = -1e4
+
+        # Reference: cat + repeat_interleave(4)
+        ka = np.repeat(np.concatenate([k_in, k], axis=1), 4, axis=0)
+        va = np.repeat(np.concatenate([v_in, v], axis=1), 4, axis=0)
+        ref_logits = (q @ np.swapaxes(ka, 1, 2)) * scale + mask
+        ref_probs = _softmax(ref_logits)
+        ref_att = ref_probs @ va
+
+        # Split-GQA (matching ane_layers.py)
+        q_gqa = q.reshape(2, 4 * seq_n, 256)
+        logits_past = q_gqa @ np.swapaxes(k_in, 1, 2)
+        logits_cur = q_gqa @ np.swapaxes(k, 1, 2)
+        logits = (np.concatenate([logits_past, logits_cur], axis=-1) * scale).reshape(
+            2, 4, seq_n, -1
+        ) + mask[None, ...]
+        probs_4d = _softmax(logits)
+        probs = probs_4d.reshape(2, 4 * seq_n, -1)
+        got_att = (probs[:, :, :cap] @ v_in + probs[:, :, cap:] @ v).reshape(8, seq_n, 256)
+
+        assert np.max(np.abs(ref_att - got_att)) < 1e-5
+        for h in range(8):
+            ref_align = ref_probs[h : h + 1, :, :prefix_cap][None, ...]
+            got_align = probs_4d[h // 4 : h // 4 + 1, h % 4 : h % 4 + 1, :, :prefix_cap]
+            assert np.max(np.abs(ref_align - got_align)) < 1e-6
+
+
+def test_open_dit_bf16_overlay_mapping_transpose_parity_and_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import types
+
+    rng = np.random.default_rng(123)
+    proj_in_2d = rng.standard_normal((16, 8)).astype(np.float32)
+    proj_out_gguf = rng.standard_normal((8, 16)).astype(np.float32)
+    prompt_w = rng.standard_normal((4, 4)).astype(np.float32)
+    lyrics_w = rng.standard_normal((4, 4)).astype(np.float32)
+    null_tok = rng.standard_normal((1, 1, pcs.DIT_HIDDEN_DIM)).astype(np.float32)
+    silence = rng.standard_normal((1, 4, 128)).astype(np.float32)
+    lm_w = rng.standard_normal((4, 4)).astype(np.float32)
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def float(self) -> "_FakeTensor":
+            return self
+
+        @property
+        def ndim(self) -> int:
+            return self._arr.ndim
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        @property
+        def T(self) -> "_FakeTensor":
+            return _FakeTensor(self._arr.T)
+
+        def squeeze(self, dim: int) -> "_FakeTensor":
+            return _FakeTensor(np.squeeze(self._arr, axis=dim))
+
+        def reshape(self, *shape: int) -> "_FakeTensor":
+            return _FakeTensor(self._arr.reshape(*shape))
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    closed_flags: list[bool] = []
+
+    def _install_fake_safetensors(tensors: dict[str, np.ndarray]) -> None:
+        class _FakeSf:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                closed_flags.append(True)
+
+            def keys(self):
+                return tensors.keys()
+
+            def get_tensor(self, k: str):
+                return _FakeTensor(tensors[k])
+
+        fake_mod = types.SimpleNamespace(safe_open=lambda *_a, **_kw: _FakeSf())
+        monkeypatch.setitem(sys.modules, "safetensors", fake_mod)
+
+    sf_file = tmp_path / "dit_bf16.safetensors"
+    sf_file.write_bytes(b"fake")
+
+    gguf_weights = {
+        "dit/model.proj_in.weight": proj_in_2d * 0.5,
+        "dit/model.proj_out.weight": proj_out_gguf + 0.01 * rng.standard_normal(proj_out_gguf.shape).astype(np.float32),
+        "dit/prompt_encoder.layers.0.self_attn.q_proj.weight": np.zeros((4, 4), dtype=np.float32),
+        "dit/lyrics_encoder.layers.0.self_attn.q_proj.weight": np.zeros((4, 4), dtype=np.float32),
+        "dit/model.vocal_ref_encoder.null_token": np.zeros((pcs.DIT_HIDDEN_DIM,), dtype=np.float32),
+        "dit/silence_latents": np.zeros((4, 128), dtype=np.float32),
+        "lm/model.layers.0.weight": lm_w,
+    }
+    good_sf = {
+        "model.proj_in.weight": proj_in_2d[:, :, None],
+        # HuggingFace ConvTranspose1d stores [in_c, out_c, 1] == gguf.T[:, :, None]
+        "model.proj_out.weight": proj_out_gguf.T[:, :, None],
+        "prompt_encoder.transformer.layers.0.self_attn.q_proj.weight": prompt_w,
+        "lyrics_encoder.transformer.layers.0.self_attn.q_proj.weight": lyrics_w,
+        "model.vocal_ref_encoder.null_token": null_tok,
+        "silence_latents": silence,
+    }
+    _install_fake_safetensors(good_sf)
+    with pcs.open_dit_bf16_overlay(gguf_weights, sf_file) as ov:
+        assert np.allclose(ov["dit/model.proj_in.weight"], proj_in_2d)
+        assert np.allclose(ov["dit/model.proj_out.weight"], proj_out_gguf)
+        assert np.allclose(ov["dit/prompt_encoder.layers.0.self_attn.q_proj.weight"], prompt_w)
+        assert np.allclose(ov["dit/lyrics_encoder.layers.0.self_attn.q_proj.weight"], lyrics_w)
+        assert ov["dit/model.vocal_ref_encoder.null_token"].shape == (pcs.DIT_HIDDEN_DIM,)
+        assert ov["dit/silence_latents"].shape == (4, 128)
+        assert np.allclose(ov["lm/model.layers.0.weight"], lm_w)
+    assert len(closed_flags) == 1
+
+    # Fail-fast on corrupted/untransposed proj_out parity (and closes safetensors handle).
+    bad_sf = dict(good_sf)
+    bad_sf["model.proj_out.weight"] = -proj_out_gguf.T[:, :, None]
+    _install_fake_safetensors(bad_sf)
+    with pytest.raises(ValueError, match="parity"):
+        pcs.open_dit_bf16_overlay(gguf_weights, sf_file)
+    assert len(closed_flags) == 2
+
+    # Fail-fast on equal-element-count shape mismatch (e.g. (16, 8) vs (8, 16) with identical flat values).
+    bad_shape_sf = dict(good_sf)
+    bad_shape_sf["model.proj_out.weight"] = proj_out_gguf.reshape(16, 8)
+    _install_fake_safetensors(bad_shape_sf)
+    with pytest.raises(ValueError, match="shape"):
+        pcs.open_dit_bf16_overlay(gguf_weights, sf_file)
+    assert len(closed_flags) == 3
+
+    # Fail-fast on partial overlay missing any dit/* tensor (refuses silent mixed-precision fallback).
+    partial_sf = dict(good_sf)
+    del partial_sf["model.proj_out.weight"]
+    _install_fake_safetensors(partial_sf)
+    with pytest.raises(ValueError, match="missing"):
+        pcs.open_dit_bf16_overlay(gguf_weights, sf_file)
+    assert len(closed_flags) == 4
+
+    # Fail-fast when safetensors contains zero matching dit/* keys.
+    _install_fake_safetensors({"unrelated.weight": np.ones((2, 2), dtype=np.float32)})
+    with pytest.raises(ValueError, match="missing"):
+        pcs.open_dit_bf16_overlay(gguf_weights, sf_file)
+    assert len(closed_flags) == 5

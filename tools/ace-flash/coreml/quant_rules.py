@@ -112,33 +112,44 @@ def quant_recipe_for(model_name: str) -> str:
     return SLOT16_QUANT_RECIPE[model_name]
 
 
-def fix_dead_zero_rows(w: Any, eps: float = DEAD_ZERO_ROW_EPS) -> Any:
-    """Guard all-zero output rows in a 2D weight matrix to prevent FP16 `0/0` NaN scales.
+# IEEE-754 FP16 per-channel symmetric INT8 scale (`max(|row|) / 127`) rounds to exact 0.0
+# below `127 * 2^-25 ≈ 3.785e-6`. Detecting strictly below `4e-6` catches exact zero rows and
+# BF16 subnormal rows (~1e-38) without mutating small, valid FP16-representable rows (e.g. -9e-5).
+FP16_INT8_SCALE_UNDERFLOW_THRESHOLD: float = 4e-6
 
+
+def fix_dead_zero_rows(w: Any, eps: float = DEAD_ZERO_ROW_EPS) -> Any:
+    """Guard zero or FP16-scale-underflowing output rows to prevent `0/0` NaN quantization scales.
+
+    BF16 checkpoints (e.g. `ACE-Music-V1-Flash`) contain subnormal rows (~1e-38) that are
+    non-zero in BF16/FP32 but flush to exact 0.0 in FP16 during CoreML weight quantization.
+    Detection uses `min(eps, FP16_INT8_SCALE_UNDERFLOW_THRESHOLD)` so valid FP16-representable
+    small weights are never mutated or sign-flipped, while dead rows are bumped to `eps`.
     Works on both `numpy.ndarray` and `torch.Tensor` without importing `torch`.
     """
     if eps <= 0.0 or not math.isfinite(eps):
         raise ValueError(f"eps must be positive and finite, got {eps!r}")
+    detect_thresh = min(eps, FP16_INT8_SCALE_UNDERFLOW_THRESHOLD)
     if isinstance(w, np.ndarray):
         out = w.copy()
         if out.ndim == 2:
-            zero_rows = np.max(np.abs(out), axis=1) == 0
-            if np.any(zero_rows):
-                out[zero_rows, 0] = np.asarray(eps, dtype=out.dtype)
+            dead_rows = np.max(np.abs(out), axis=1) < detect_thresh
+            if np.any(dead_rows):
+                out[dead_rows, 0] = np.asarray(eps, dtype=out.dtype)
         return out
     # Duck-typed torch.Tensor support without eager torch import.
     if hasattr(w, "clone") and hasattr(w, "amax"):
         out = w.clone()
         if out.ndim == 2:
-            zero_rows = out.abs().amax(dim=1) == 0
-            if bool(zero_rows.any()):
-                out[zero_rows, 0] = eps
+            dead_rows = out.abs().amax(dim=1) < detect_thresh
+            if bool(dead_rows.any()):
+                out[dead_rows, 0] = eps
         return out
     arr = np.asarray(w, dtype=np.float32).copy()
     if arr.ndim == 2:
-        zero_rows = np.max(np.abs(arr), axis=1) == 0
-        if np.any(zero_rows):
-            arr[zero_rows, 0] = np.float32(eps)
+        dead_rows = np.max(np.abs(arr), axis=1) < detect_thresh
+        if np.any(dead_rows):
+            arr[dead_rows, 0] = np.float32(eps)
     return arr
 
 

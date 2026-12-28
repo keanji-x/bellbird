@@ -405,14 +405,128 @@ def pack_cpu_stages_from_weights(
     return fp_bytes, out_path.stat().st_size
 
 
+def open_dit_bf16_overlay(
+    gguf_weights: Mapping[str, Any],
+    dit_bf16_path: Path,
+) -> Mapping[str, Any]:
+    """Overlay official BF16 `dit/weights.safetensors` over a GGUF weight mapping for `dit/*` keys.
+
+    Handles HuggingFace safetensors key/shape differences (`*_encoder.transformer.layers.*`,
+    Conv1d `proj_in.weight`, ConvTranspose1d `proj_out.weight` transpose, `null_token`,
+    `silence_latents`) and fail-fast verifies key presence and `dit/model.proj_out.weight`
+    cosine parity (`>= 0.98`) against GGUF. Returns a Mapping supporting `close()` / `with`.
+    """
+    if dit_bf16_path.is_symlink() or not dit_bf16_path.is_file():
+        raise FileNotFoundError(f"Missing or symlinked BF16 DiT safetensors: {dit_bf16_path}")
+    from safetensors import safe_open  # deferred so pure-numpy Linux tests need no safetensors
+
+    sf_cm = safe_open(str(dit_bf16_path), framework="pt", device="cpu")
+    sf = sf_cm.__enter__()
+    try:
+        sf_keys = set(sf.keys())
+
+        def _map_key(gk: str) -> str | None:
+            if not gk.startswith("dit/"):
+                return None
+            k = gk.removeprefix("dit/")
+            if k in sf_keys:
+                return k
+            for prefix in ("prompt_encoder", "lyrics_encoder"):
+                if k.startswith(f"{prefix}.layers."):
+                    cand = k.replace(f"{prefix}.layers.", f"{prefix}.transformer.layers.", 1)
+                    if cand in sf_keys:
+                        return cand
+            return None
+
+        dit_gguf_keys = [k for k in gguf_weights if isinstance(k, str) and k.startswith("dit/")]
+        if not dit_gguf_keys:
+            raise ValueError("GGUF weights contain no dit/* keys to overlay with BF16 safetensors")
+        missing_dit = [k for k in dit_gguf_keys if _map_key(k) is None]
+        if missing_dit:
+            sample = ", ".join(missing_dit[:5])
+            raise ValueError(
+                f"BF16 safetensors {dit_bf16_path.name} is missing {len(missing_dit)} dit/* keys "
+                f"(first: {sample}); refusing partial mixed-precision overlay"
+            )
+        if _map_key("dit/model.proj_out.weight") is None:
+            raise ValueError(
+                f"BF16 safetensors {dit_bf16_path.name} is missing required model.proj_out.weight"
+            )
+
+        class _DitBf16Overlay(Mapping[str, Any]):
+            def __init__(self) -> None:
+                self._closed = False
+
+            def close(self) -> None:
+                if not self._closed:
+                    self._closed = True
+                    sf_cm.__exit__(None, None, None)
+
+            def __enter__(self) -> "_DitBf16Overlay":
+                return self
+
+            def __exit__(self, exc_type, exc, tb) -> None:
+                self.close()
+
+            def __getitem__(self, key: str) -> Any:
+                sk = _map_key(key)
+                if sk is None:
+                    if isinstance(key, str) and key.startswith("dit/"):
+                        raise KeyError(
+                            f"Missing dit/* tensor {key!r} in BF16 safetensors {dit_bf16_path.name}"
+                        )
+                    return gguf_weights[key]
+                t = sf.get_tensor(sk).float()
+                if key == "dit/model.proj_in.weight" and t.ndim == 3 and t.shape[-1] == 1:
+                    t = t.squeeze(-1)
+                elif key == "dit/model.proj_out.weight" and t.ndim == 3 and t.shape[-1] == 1:
+                    # HuggingFace ConvTranspose1d stores [in_c, out_c, 1]; linear/GGUF expects [out_c, in_c].
+                    t = t.squeeze(-1).T
+                elif key == "dit/model.vocal_ref_encoder.null_token":
+                    t = t.reshape(DIT_HIDDEN_DIM)
+                elif key == "dit/silence_latents" and t.ndim == 3 and t.shape[0] == 1:
+                    t = t.squeeze(0)
+                return np.ascontiguousarray(t.numpy(), dtype=np.float32)
+
+            def __contains__(self, key: object) -> bool:
+                if not isinstance(key, str):
+                    return False
+                return _map_key(key) is not None or key in gguf_weights
+
+            def __iter__(self):
+                return iter(gguf_weights)
+
+            def __len__(self) -> int:
+                return len(gguf_weights)
+
+        overlay = _DitBf16Overlay()
+        if "dit/model.proj_out.weight" in gguf_weights:
+            ref_arr = _to_f32_array(gguf_weights["dit/model.proj_out.weight"], "dit/model.proj_out.weight")
+            got_arr = _to_f32_array(overlay["dit/model.proj_out.weight"], "dit/model.proj_out.weight")
+            if ref_arr.shape != got_arr.shape:
+                raise ValueError(f"BF16 proj_out shape {got_arr.shape} != GGUF {ref_arr.shape}")
+            ref = ref_arr.ravel().astype(np.float64)
+            got = got_arr.ravel().astype(np.float64)
+            cos = float(np.dot(ref, got) / (np.linalg.norm(ref) * np.linalg.norm(got) + 1e-12))
+            if cos < 0.98:
+                raise ValueError(f"BF16 proj_out parity check failed (cos={cos:.6f} < 0.98)")
+        return overlay
+    except Exception:
+        sf_cm.__exit__(None, None, None)
+        raise
+
+
 def pack_cpu_stages_from_gguf(
     gguf_path: Path,
     out_path: Path,
     *,
     model_fp_hex: str,
     text_quant: str = "q4_0_g32",
+    dit_bf16_path: Path | None = None,
 ) -> tuple[bytes, int]:
-    """Extract the 8 CPU-hosted ACE stages from a GGUF file and write `cpu_stages.qtts`."""
+    """Extract the 8 CPU-hosted ACE stages from a GGUF file (with optional BF16 DiT overlay) and write `cpu_stages.qtts`."""
+    import contextlib
+
     npu_dir = str(REPO_ROOT / "tools" / "ace-flash" / "npu")
     if npu_dir not in sys.path:
         sys.path.insert(0, npu_dir)
@@ -421,10 +535,15 @@ def pack_cpu_stages_from_gguf(
     if gguf_path.is_symlink() or not gguf_path.is_file():
         raise FileNotFoundError(f"Missing or symlinked GGUF model: {gguf_path}")
     reader = WeightsOnly(gguf_path)
-    weights = dict(zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True))
-    return pack_cpu_stages_from_weights(
-        weights, out_path, model_fp_hex=model_fp_hex, text_quant=text_quant
+    weights: Mapping[str, Any] = dict(
+        zip(reader.fields["audiocpp.tensor_names"].contents(), reader.tensors, strict=True)
     )
+    with contextlib.ExitStack() as stack:
+        if dit_bf16_path is not None:
+            weights = stack.enter_context(open_dit_bf16_overlay(weights, dit_bf16_path))
+        return pack_cpu_stages_from_weights(
+            weights, out_path, model_fp_hex=model_fp_hex, text_quant=text_quant
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -448,6 +567,12 @@ def main(argv: list[str] | None = None) -> int:
         default="q4_0_g32",
         help="Weight quantization for 24L prompt/lyrics text towers (default: q4_0_g32)",
     )
+    parser.add_argument(
+        "--dit-bf16",
+        type=Path,
+        default=None,
+        help="Optional official BF16 dit/weights.safetensors overlay for DiT helpers & 24L text towers",
+    )
     args = parser.parse_args(argv)
 
     if args.model_fp is None and args.qtts is None:
@@ -462,7 +587,11 @@ def main(argv: list[str] | None = None) -> int:
     assert fp_hex is not None
 
     fp, nbytes = pack_cpu_stages_from_gguf(
-        args.gguf, args.output, model_fp_hex=fp_hex, text_quant=args.text_quant
+        args.gguf,
+        args.output,
+        model_fp_hex=fp_hex,
+        text_quant=args.text_quant,
+        dit_bf16_path=args.dit_bf16,
     )
     print(f"Packed {args.output} ({nbytes / (1024 * 1024):.1f} MiB, text_quant={args.text_quant}) model_fp={fp.hex()}")
     return 0
