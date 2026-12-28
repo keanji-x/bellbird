@@ -122,6 +122,90 @@ def test_execute_jobs_omits_htp_arch_for_v85_on_ort_qnn_290(tmp_path: Path, monk
         assert "htp_arch" not in opts
 
 
+def test_ming_v85_keeps_attention_probabilities_float(tmp_path: Path) -> None:
+    onnx = pytest.importorskip("onnx")
+    import htp_runner
+    from htp_ops import quantize_block_w8a16_qdq
+    from onnx import TensorProto as T, helper as h
+
+    # Four reduced GQA blocks with the same QDQ exporter as ming.dec0..5.
+    nodes = []
+    x = "scores"
+    for i in range(4):
+        nodes.extend([
+            h.make_node("Softmax", [x], [f"p{i}"], axis=-1),
+            h.make_node("Reshape", [f"p{i}", "shape"], [f"r{i}"]),
+            h.make_node("MatMul", [f"r{i}", "values"], [f"context{i}"]),
+            h.make_node("MatMul", [f"context{i}", "proj"], [f"out{i}"]),
+        ])
+        x = f"out{i}"
+    graph = h.make_graph(
+        nodes,
+        "ming_decode",
+        [
+            h.make_tensor_value_info("scores", T.FLOAT, [1, 14, 1, 128]),
+            h.make_tensor_value_info("values", T.FLOAT, [1, 2, 128, 128]),
+        ],
+        [h.make_tensor_value_info(x, T.FLOAT, [1, 2, 7, 128])],
+        [
+            h.make_tensor("shape", T.INT64, [4], [1, 2, 7, 128]),
+            h.make_tensor("proj", T.FLOAT, [128, 128], [0.125] * (128 * 128)),
+        ],
+    )
+    model = h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=9)
+    quantize_block_w8a16_qdq(
+        model,
+        block_op_count=4,
+        core_node_count=len(nodes),
+        input_peaks={"values": 1.0},
+        node_peaks={n.output[0]: 1.0 for n in nodes},
+        unsigned_slots=(0,),
+        fixed_unit_slots=(0,),
+    )
+    src = tmp_path / "ming.dec0.onnx"
+    original = model.SerializeToString()
+    src.write_bytes(original)
+    v85 = cho.resolve_target("v85")
+    job, other = cho.plan_compile_jobs(tmp_path, tmp_path / "out", v85, ["ming.dec0", "ming.prefill0"])
+    assert htp_runner._standalone_input(job, cho.resolve_target("v79")) == str(src)
+    assert htp_runner._standalone_input(other, v85) == str(other.inputs[0])
+
+    fixed = htp_runner._standalone_input(job, v85)
+    assert src.read_bytes() == original
+    patched = onnx.load_from_string(fixed)
+    onnx.checker.check_model(patched)
+    assert len(patched.graph.node) == len(model.graph.node) - 4 * 4
+    by_output = {n.output[0]: n for n in patched.graph.node}
+    for i in range(4):
+        assert by_output[f"p{i}"].op_type == "Softmax"
+        assert by_output[f"r{i}"].input[0] == f"p{i}"
+        assert by_output[f"context{i}_raw"].input[0] == f"r{i}"
+        assert by_output[f"context{i}"].op_type == "DequantizeLinear"
+    assert next(t for t in patched.graph.initializer if t.name == "proj_q").data_type == T.INT8
+    src.write_bytes(fixed)
+    assert htp_runner._standalone_input(job, v85) == str(src)
+
+    # Other independent nodes can be scheduled between the two QDQ pairs.
+    reordered = onnx.load_from_string(original)
+    first = next(i for i, n in enumerate(reordered.graph.node) if n.op_type == "Softmax")
+    reordered.graph.node.insert(first + 1, h.make_node("Identity", ["values"], ["spare"]))
+    src.write_bytes(reordered.SerializeToString())
+    assert any(n.output[0] == "spare" for n in onnx.load_from_string(
+        htp_runner._standalone_input(job, v85)
+    ).graph.node)
+
+    # Reject a non-private probability tensor before removing its producer.
+    reordered.graph.node.append(h.make_node("Identity", ["p0_raw"], ["shared"]))
+    src.write_bytes(reordered.SerializeToString())
+    with pytest.raises(ValueError, match="single attention path"):
+        htp_runner._standalone_input(job, v85)
+
+    next(n for n in model.graph.node if n.output[0] == "p0_q").domain = ""
+    src.write_bytes(model.SerializeToString())
+    with pytest.raises(ValueError, match="UINT16 attention QDQ"):
+        htp_runner._standalone_input(job, v85)
+
+
 def test_plan_compile_jobs_enforces_lm_guards_including_standalone_pf16(tmp_path: Path) -> None:
     in_dir = tmp_path / "in"
     out_dir = tmp_path / "out"
