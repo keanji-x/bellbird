@@ -1561,3 +1561,116 @@ def test_cli_vtcm_mb_override_and_validation(tmp_path: Path, monkeypatch: pytest
                 "--dry-run",
             ]
         )
+
+
+def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    in_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    (in_dir / "ming.dit.onnx").write_bytes(b"dit")
+    fp = "0123456789abcdef0123456789abcdef"
+    target = cho.HEXAGON_TARGETS["v79"]
+    jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["ming.dit"])
+
+    # Seed stale standalone artifacts plus sibling-prefix files that must survive cleanup.
+    stale_ctx = out_dir / "ming.dit.ctx.onnx"
+    stale_bin = out_dir / "ming.dit.ctx_qnn.bin"
+    sibling_ctx = out_dir / "ming.dit.b4.ctx.onnx"
+    sibling_bin = out_dir / "ming.dit.b4.ctx_qnn.bin"
+    stale_ctx.write_bytes(b"stale-ctx")
+    stale_bin.write_bytes(b"stale-bin")
+    sibling_ctx.write_bytes(b"keep-ctx")
+    sibling_bin.write_bytes(b"keep-bin")
+
+    removed = cho.clear_previous_outputs(out_dir, jobs[0])
+    assert {p.name for p in removed} == {"ming.dit.ctx.onnx", "ming.dit.ctx_qnn.bin"}
+    assert not stale_ctx.exists()
+    assert not stale_bin.exists()
+    assert sibling_ctx.exists()
+    assert sibling_bin.exists()
+
+    # Re-seed stale bin to verify execute_jobs itself clears it before recompiling.
+    stale_bin.write_bytes(b"stale-before-exec")
+
+    seen_cfgs: list[dict[str, str]] = []
+    emit_bin = False
+    bin_name = "ming.dit.ctx_qnn.bin"
+
+    class Options(dict):
+        add_session_config_entry = dict.__setitem__
+
+        def add_provider_for_devices(self, devices, opts):
+            pass
+
+    def session(path, sess_options):
+        seen_cfgs.append(dict(sess_options))
+        ctx_path = Path(sess_options["ep.context_file_path"])
+        ctx_path.write_bytes(
+            _make_epctx_onnx(0, bin_name, ir_version=10, ep_sdk_version="v2.53.0.260801")
+        )
+        if emit_bin:
+            (out_dir / bin_name).write_bytes(b"EXT_BIN_PAYLOAD")
+
+    ort = SimpleNamespace(
+        __version__="test",
+        SessionOptions=Options,
+        InferenceSession=session,
+        register_execution_provider_library=lambda *_: None,
+        get_ep_devices=lambda: [SimpleNamespace(ep_name="QNNExecutionProvider")],
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "onnxruntime_qnn", SimpleNamespace(__file__=__file__))
+    monkeypatch.setattr(cho, "_detect_qnn_versions", lambda: ("2.9.0", "2.53.0"))
+    monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
+    monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
+
+    # 1. Missing external `.ctx_qnn.bin` fails closed (stale bin was cleared before compile).
+    with pytest.raises(FileNotFoundError, match="ming.dit.ctx_qnn.bin"):
+        cho.execute_jobs(
+            jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10, model_fp=fp
+        )
+    assert len(seen_cfgs) == 1
+    assert seen_cfgs[0]["ep.context_enable"] == "1"
+    assert seen_cfgs[0]["ep.context_embed_mode"] == "0"
+    assert "ep.share_ep_contexts" not in seen_cfgs[0]
+    assert not stale_bin.exists()
+
+    # 2. With `.ctx_qnn.bin` present, both manifests record shell + external payload.
+    emit_bin = True
+    seen_cfgs.clear()
+    cho.execute_jobs(
+        jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10, model_fp=fp
+    )
+    assert len(seen_cfgs) == 1
+    assert seen_cfgs[0]["ep.context_enable"] == "1"
+    assert seen_cfgs[0]["ep.context_embed_mode"] == "0"
+    assert "ep.share_ep_contexts" not in seen_cfgs[0]
+
+    bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    legacy = json.loads((out_dir / "htp_manifest.json").read_text(encoding="utf-8"))
+    bundle_files = bundle["subgraphs"]["ming.dit"]["files"]
+    assert set(bundle_files.keys()) == {"ming.dit.ctx.onnx", "ming.dit.ctx_qnn.bin"}
+    assert bundle_files["ming.dit.ctx_qnn.bin"] == cho.sha256_file(out_dir / "ming.dit.ctx_qnn.bin")
+    assert [a["name"] for a in legacy["artifacts"]] == ["ming.dit.ctx.onnx", "ming.dit.ctx_qnn.bin"]
+    assert sibling_ctx.exists() and sibling_bin.exists()
+
+    # 3. External ref with a non-`<subgraph>.ctx_*.bin` name is also recorded in BOTH manifests.
+    bin_name = "ming.dit.custom_weights.bin"
+    cho.execute_jobs(
+        jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10, model_fp=fp
+    )
+    bundle_custom = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
+    legacy_custom = json.loads((out_dir / "htp_manifest.json").read_text(encoding="utf-8"))
+    assert set(bundle_custom["subgraphs"]["ming.dit"]["files"].keys()) == {
+        "ming.dit.ctx.onnx",
+        "ming.dit.custom_weights.bin",
+    }
+    assert [a["name"] for a in legacy_custom["artifacts"]] == [
+        "ming.dit.ctx.onnx",
+        "ming.dit.custom_weights.bin",
+    ]

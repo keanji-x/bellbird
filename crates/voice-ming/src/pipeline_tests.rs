@@ -1581,3 +1581,276 @@ fn load_with_backend_and_flow_steps_accepts_six_and_rejects_out_of_range() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn reclaimable_cpu_lm_matrix_filters_strictly_to_layer_q8row() {
+    use voice_hal::QuantDType;
+
+    for key in ["qkv", "out", "gate_up", "down"] {
+        let name = format!("layers.0.{key}");
+        assert!(is_reclaimable_cpu_lm_matrix(&name, QuantDType::Q8Row));
+        let last = format!("layers.23.{key}");
+        assert!(is_reclaimable_cpu_lm_matrix(&last, QuantDType::Q8Row));
+
+        for other_dtype in [
+            QuantDType::F32,
+            QuantDType::F16,
+            QuantDType::Bf16,
+            QuantDType::Q8_0G32,
+            QuantDType::Q4_0G32,
+        ] {
+            assert!(!is_reclaimable_cpu_lm_matrix(&name, other_dtype));
+        }
+    }
+
+    assert!(!is_reclaimable_cpu_lm_matrix(
+        "layers.0.input_layernorm.weight",
+        QuantDType::F32
+    ));
+    assert!(!is_reclaimable_cpu_lm_matrix(
+        "layers.0.post_attention_layernorm.weight",
+        QuantDType::F32
+    ));
+    assert!(!is_reclaimable_cpu_lm_matrix(
+        "layers.0.bias",
+        QuantDType::F32
+    ));
+    assert!(!is_reclaimable_cpu_lm_matrix(
+        "model.embed_tokens.weight",
+        QuantDType::Q8Row
+    ));
+    assert!(!is_reclaimable_cpu_lm_matrix(
+        "stop_head.weight",
+        QuantDType::Q8Row
+    ));
+}
+
+#[test]
+fn piece_stats_merge_preserves_used_cpu_tail() {
+    let mut base = PieceStats::default();
+    let other_clean = PieceStats::default();
+    base.merge(&other_clean);
+    assert!(!base.used_cpu_tail);
+
+    let other_tail = PieceStats {
+        used_cpu_tail: true,
+        ..Default::default()
+    };
+    base.merge(&other_tail);
+    assert!(base.used_cpu_tail);
+
+    base.merge(&other_clean);
+    assert!(base.used_cpu_tail);
+}
+
+#[test]
+fn reclaim_cpu_lm_matrices_advises_only_layer_q8row_and_keeps_data_readable() {
+    let base = std::env::temp_dir().join(format!("ming-reclaim-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let qtts_path = base.join("reclaim.qtts");
+
+    let meta = serde_json::json!({
+        "model_arch": "ming_dense",
+        "model_id": "reclaim_test",
+        "preset": "ming_dense",
+        "sample_rate": 44100,
+        "frame_rate_hz": 12.5,
+        "voices": [{ "voice_id": "v", "display_name": "V", "language_tag": "zh", "preview_text": "p" }]
+    });
+    let meta_bytes = meta.to_string().into_bytes();
+    let align = |n: usize| (n + 63) & !63;
+    let tensor_len = 64usize * 1024;
+    let specs: [(&str, u16, u8); 7] = [
+        ("layers.0.qkv", voice_hal::QuantDType::Q8Row as u16, 0x11),
+        ("layers.0.out", voice_hal::QuantDType::Q8Row as u16, 0x22),
+        ("layers.0.gate_up", voice_hal::QuantDType::Q8Row as u16, 0x33),
+        ("layers.0.down", voice_hal::QuantDType::Q8Row as u16, 0x44),
+        ("layers.0.input_layernorm.weight", voice_hal::QuantDType::F32 as u16, 0x55),
+        ("model.embed_tokens.weight", voice_hal::QuantDType::Q8Row as u16, 0x66),
+        ("stop_head.weight", voice_hal::QuantDType::Q8Row as u16, 0x77),
+    ];
+    let meta_off = 128usize;
+    let tidx_off = align(meta_off + meta_bytes.len());
+    let tidx_len: usize = specs.iter().map(|(n, _, _)| 4 + n.len() + 56).sum();
+    let mut cur_off = align(tidx_off + tidx_len);
+    let mut offsets = Vec::with_capacity(specs.len());
+    for _ in &specs {
+        offsets.push(cur_off);
+        cur_off = align(cur_off + tensor_len);
+    }
+
+    let mut buf = vec![0u8; cur_off];
+    let mut hdr = Vec::with_capacity(100);
+    hdr.extend_from_slice(b"QTTS0001");
+    hdr.extend_from_slice(&1u32.to_le_bytes());
+    hdr.extend_from_slice(&0u32.to_le_bytes());
+    hdr.extend_from_slice(&[0u8; 16]);
+    for v in [
+        meta_off as u64,
+        meta_bytes.len() as u64,
+        0,
+        0,
+        0,
+        0,
+        tidx_off as u64,
+        tidx_len as u64,
+    ] {
+        hdr.extend_from_slice(&v.to_le_bytes());
+    }
+    hdr.extend_from_slice(&(specs.len() as u32).to_le_bytes());
+    let crc = voice_runtime::package::crc32_ieee(&hdr);
+    buf[..100].copy_from_slice(&hdr);
+    buf[100..104].copy_from_slice(&crc.to_le_bytes());
+    buf[meta_off..meta_off + meta_bytes.len()].copy_from_slice(&meta_bytes);
+
+    let mut tidx_cur = tidx_off;
+    for ((name, dtype, fill), &off) in specs.iter().zip(offsets.iter()) {
+        buf[tidx_cur..tidx_cur + 4].copy_from_slice(&(name.len() as u32).to_le_bytes());
+        tidx_cur += 4;
+        buf[tidx_cur..tidx_cur + name.len()].copy_from_slice(name.as_bytes());
+        tidx_cur += name.len();
+        let (ndim, shape0, shape1) = if *dtype == voice_hal::QuantDType::Q8Row as u16 {
+            // 64 rows * (1020 cols + 4-byte f32 scale) == 65536 bytes.
+            (2u16, 64u64, 1020u64)
+        } else {
+            (1u16, (tensor_len / 4) as u64, 0u64)
+        };
+        for h in [1u16, *dtype, 0u16, ndim] {
+            buf[tidx_cur..tidx_cur + 2].copy_from_slice(&h.to_le_bytes());
+            tidx_cur += 2;
+        }
+        for q in [shape0, shape1, 0, 0, off as u64, tensor_len as u64] {
+            buf[tidx_cur..tidx_cur + 8].copy_from_slice(&q.to_le_bytes());
+            tidx_cur += 8;
+        }
+        buf[off..off + tensor_len].fill(*fill);
+    }
+    std::fs::write(&qtts_path, &buf).unwrap();
+
+    let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        qtts_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+    let advised = reclaim_cpu_lm_matrices(&pkg);
+    #[cfg(unix)]
+    {
+        assert!(advised > 0, "expected non-zero advised bytes for Q8Row layer matrices");
+        assert!(
+            advised <= 4 * tensor_len,
+            "advised {advised} exceeded the 4 Q8Row layer matrices ({})",
+            4 * tensor_len
+        );
+    }
+    #[cfg(not(unix))]
+    assert_eq!(advised, 0);
+
+    for (name, _, fill) in specs {
+        let (_, bytes) = pkg.tensor_bytes(name).expect("tensor readable after reclaim");
+        assert_eq!(bytes.len(), tensor_len);
+        assert!(bytes.iter().all(|&b| b == fill));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn generate_streaming_with_stats_tracks_used_cpu_tail() {
+    let base = std::env::temp_dir().join(format!("ming-cpu-tail-flag-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    write_full_ming_manifest(&base);
+    let qtts_path = base.join("ming.qtts");
+    write_minimal_ming_qtts(&qtts_path);
+    let pkg = WeightPackage::open(&voice_contract::ModelSource::FilePath(
+        qtts_path.to_str().unwrap().into(),
+    ))
+    .unwrap();
+
+    let payloads = super::backbone::tests::make_zero_row_q8_payloads();
+    let embed_bytes = vec![0u8; 256 * 896 * 2];
+    let lm = super::backbone::tests::make_synthetic_backbone_shared(
+        24,
+        &payloads,
+        &embed_bytes,
+        "v",
+        prefill::PREFIX_LEN,
+        1,
+        [0.0, 1.0],
+    );
+    let pool = ClusterThreadPool::with_cores(ClusterRole::PerfSteady, vec![0]);
+    let cpu = PoolCpuBackend::new(&pool);
+    let cancel = CancelToken::new();
+
+    let run_case = |text: &str, cap: usize| -> PieceStats {
+        let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+        let backend = RecordingBackend {
+            health: Arc::new(AccelBackendHealth::new()),
+            calls,
+        };
+        let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        let prefill =
+            prefill::Prefill::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
+        prefill.seed_prefix_for_test("v", vec![0.0; 6 * 16 * prefill::PREFIX_LEN * 64]);
+        let decode =
+            decode::Decode::open_with_capacity(&backend, &base, [0; 16], PerfHint::Eco, cap)
+                .unwrap();
+        let wave = Arc::new(Wave::open(&pkg, &backend, &base, PerfHint::Balanced).unwrap());
+        let resident = Resident {
+            step,
+            prefill,
+            decode,
+            wave: wave.clone(),
+            lm_health: Arc::new(AccelBackendHealth::new()),
+            scratch: Mutex::new(ScratchSlot::new()),
+        };
+        let mut lease = ScratchLease::acquire(&resident);
+        let mut frag = Fragment::new(wave, PerfHint::Balanced);
+        let mut rng = SplitMix64::new(1);
+        let mut stats = PieceStats::default();
+        resident
+            .generate_streaming_with_stats(
+                &lm,
+                &cpu,
+                lease.state_mut(),
+                &mut frag,
+                "v",
+                text,
+                &mut rng,
+                PerfHint::Balanced,
+                PerfHint::Eco,
+                false,
+                &cancel,
+                &mut stats,
+                &mut || {},
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        stats
+    };
+
+    // 1. Normal short prompt within prefill window and decode capacity: pure NPU LM.
+    let short_stats = run_case("hi", decode::CAPACITY);
+    assert!(short_stats.used_npu_lm);
+    assert!(!short_stats.used_cpu_tail);
+
+    // 2. Long prompt exceeding 168-token prefill window triggers CPU prefill tail.
+    let long_text = "a".repeat(134);
+    assert_eq!(lm.prompt_for("v", &long_text).unwrap().len(), 175);
+    let tail_stats = run_case(&long_text, decode::CAPACITY);
+    assert!(tail_stats.used_npu_lm);
+    assert!(tail_stats.used_cpu_tail);
+
+    // 3. Prompt exceeding decode capacity runs initial decode on CPU.
+    let over_prompt_stats = run_case(&long_text, 174);
+    assert!(over_prompt_stats.used_npu_lm);
+    assert!(over_prompt_stats.used_cpu_tail);
+
+    // 4. Short prompt within capacity that overflows capacity during autoregressive decode.
+    let short_len = lm.prompt_for("v", "hi").unwrap().len();
+    let overflow_stats = run_case("hi", short_len + 1);
+    assert!(overflow_stats.used_npu_lm);
+    assert!(overflow_stats.used_cpu_tail);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

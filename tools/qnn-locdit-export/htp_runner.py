@@ -336,7 +336,7 @@ def execute_jobs(
             so.inter_op_num_threads = 1
             so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
             so.add_session_config_entry("ep.context_enable", "1")
-            so.add_session_config_entry("ep.context_embed_mode", "1")
+            so.add_session_config_entry("ep.context_embed_mode", "0")
             so.add_session_config_entry("ep.context_file_path", str(job.outputs[0]))
             so.add_provider_for_devices([qnn_devs[0]], qnn_opts)
             sess = ort.InferenceSession(str(job.inputs[0]), sess_options=so)
@@ -399,6 +399,7 @@ def execute_jobs(
         qnn_sdk_version=resolved_sdk_for_manifest,
         ir_version=resolved_ir_for_manifest,
         vtcm_mb=resolved_vtcm_mb,
+        _verified=verified,
     )
     if export is not None:
         manifest["export"] = export

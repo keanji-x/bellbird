@@ -84,6 +84,19 @@ fn check_ming_pcm(pcm: &[f32]) -> Result<(), TtsError> {
     Ok(())
 }
 
+fn is_reclaimable_cpu_lm_matrix(name: &str, dtype: voice_hal::QuantDType) -> bool {
+    dtype == voice_hal::QuantDType::Q8Row && name.starts_with("layers.")
+}
+
+fn reclaim_cpu_lm_matrices(pkg: &WeightPackage) -> usize {
+    pkg.tensors()
+        .iter()
+        .filter(|t| is_reclaimable_cpu_lm_matrix(&t.name, t.dtype))
+        .fold(0usize, |acc, t| {
+            acc.saturating_add(pkg.advise_dontneed_tensor(&t.name))
+        })
+}
+
 fn detect_ming_waveform_anomaly(
     frames: usize,
     sample_count: u64,
@@ -106,6 +119,7 @@ struct PieceStats {
     frames: usize,
     stopped_by_head: bool,
     used_npu_lm: bool,
+    used_cpu_tail: bool,
     fallback_triggered: bool,
     fallback_fault: u8,
     prefill_ms: f64,
@@ -143,6 +157,7 @@ impl PieceStats {
         self.frames += other.frames;
         self.stopped_by_head |= other.stopped_by_head;
         self.used_npu_lm |= other.used_npu_lm;
+        self.used_cpu_tail |= other.used_cpu_tail;
         self.fallback_triggered |= other.fallback_triggered;
         if self.fallback_fault == 0 {
             self.fallback_fault = other.fallback_fault;
@@ -807,6 +822,14 @@ impl VoicePipeline for MingPipeline {
                     Ok(())
                 };
                 let result = run();
+                if !force_cpu_lm
+                    && result.is_ok()
+                    && total_stats.used_npu_lm
+                    && !total_stats.used_cpu_tail
+                    && !resident.lm_health.is_poisoned()
+                {
+                    reclaim_cpu_lm_matrices(weights.borrow_owner());
+                }
                 let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let audio_ms = native_audio_ms(total_stats.sample_count, 44_100);
                 let rtf = compute_rtf(wall_ms, audio_ms);
@@ -1077,6 +1100,7 @@ impl Resident {
         self.sync_leased_scratch_bytes(state);
         let processed = state.cache.len();
         if processed < prompt.len() {
+            stats.used_cpu_tail = true;
             self.mutate_scratch(state, |s| {
                 s.cache.ensure_capacity(prompt.len());
                 s.reserve_batch(prompt.len() - processed);
@@ -1095,6 +1119,7 @@ impl Resident {
             self.sync_leased_scratch_bytes(state);
             true
         } else {
+            stats.used_cpu_tail = true;
             false
         };
         let params = AccelRunParams::new(1, hint.to_abi());
@@ -1148,6 +1173,9 @@ impl Resident {
                 token,
             )?;
             stats.lm_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
+            if !on_npu {
+                stats.used_cpu_tail = true;
+            }
             if was_on_npu && !on_npu && self.lm_health.is_poisoned() {
                 stats.fallback_triggered = true;
                 if stats.fallback_fault == 0 {

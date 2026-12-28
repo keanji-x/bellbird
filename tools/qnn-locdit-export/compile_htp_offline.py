@@ -5,8 +5,8 @@ Compiles exported VoxCPM2 ONNX subgraphs into Android-ready QNN HTP context bina
 - LM shards (`voxcpm2.base_lm.p0`, `voxcpm2.base_lm.p1`, `voxcpm2.res_lm`): compiled as
   1.00x weight-shared `(m=1, m=16)` pairs (`ep.share_ep_contexts=1`, `ep.context_embed_mode=0`)
   so decode and chunked prefill share a single `.ctx_qnn.bin` payload.
-- Diffusion/encoder subgraphs (`voxcpm2.locdit.b1`, `voxcpm2.locenc.b1`): compiled as
-  standalone embedded context graphs (`ep.context_embed_mode=1`).
+- Diffusion/encoder and other standalone subgraphs (`voxcpm2.locdit.b1`, `voxcpm2.locenc.b1`):
+  compiled with external context binaries (`ep.context_embed_mode=0`) rather than embedded payloads.
 - --full-npu-b4 adds derived LM B4 decode and exported acoustic B4 graphs to
   the five W4A16 sharing groups, with one external context per group.
 - Emitted `.ctx.onnx` wrapper shells have `ir_version` capped at `10` for compatibility
