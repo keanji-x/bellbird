@@ -133,6 +133,7 @@ class ModelSelectionController extends ChangeNotifier {
   }
 
   bool get downloading => _store.downloading;
+  bool get finalizingTransfer => _store.finalizingTransfer;
   bool get switching => _store.switching;
   bool get cancelling => _store.cancelling;
   bool get manageShowAcquire => _manageShowAcquire;
@@ -341,6 +342,11 @@ class ModelSelectionController extends ChangeNotifier {
     }
     if (!_catalogRefreshed) {
       _catalogRefreshed = true;
+      final cached = _fallbackCatalogForSource(_source);
+      if (!identical(cached, _catalog)) {
+        _catalog = cached;
+        _syncSelectionWithVisibleCatalog();
+      }
       unawaited(_refreshRemoteCatalog());
     }
   }
@@ -606,14 +612,12 @@ class ModelSelectionController extends ChangeNotifier {
     return false;
   }
 
-  /// Downloads and installs a verified update for an installed `.bbpack` model.
-  ///
-  /// Enforces the same app-version and source gates as fresh downloads.
-  /// Active models (or any install when the engine is not ready) hot-reload;
-  /// inactive models update on disk without interrupting playback.
+  /// Downloads and installs a verified update for an installed `.bbpack` model
+  /// via the single-flight download + hot-reload pipeline.
   Future<void> updateInstalledModel(InstalledLocalModel item) async {
     if (_source == ModelSource.local ||
         _store.hasActiveTransfer ||
+        _store.finalizingTransfer ||
         _store.switching ||
         !isChipSupported) {
       return;
@@ -621,7 +625,7 @@ class ModelSelectionController extends ChangeNotifier {
     final update = availableUpdateForInstalledItem(item);
     if (update == null) return;
     final target = update.target;
-    if (guide.appVersionCode <= 0 || isAppVersionUnknown(target)) {
+    if (guide.appVersionCode <= 0) {
       _store.emitFeedback(
         const ModelFeedback(ModelFeedbackKind.versionUnknown),
       );
@@ -640,19 +644,12 @@ class ModelSelectionController extends ChangeNotifier {
       );
       return;
     }
-    final activePackId = parseBbpackPackId(engineStatus.modelSourceKey);
-    final isTargetActive =
-        item.matchesActiveEngine(engineStatus) ||
-        (item.packId != null &&
-            item.packId!.isNotEmpty &&
-            activePackId == item.packId);
     await _store.downloadModel(
       url: url,
       fileName: target.fileName,
       expectedSha256: target.sha256,
       expectedBytes: target.sizeBytes,
       origin: _origin,
-      activate: isTargetActive || !engineStatus.ready,
       isUpdate: true,
     );
   }

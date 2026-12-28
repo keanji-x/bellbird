@@ -323,6 +323,8 @@ class ModelStoreController extends ChangeNotifier {
   Map<String, ModelBenchmarkRecord> _benchmarks = const {};
   ActiveModelTransfer? _activeTransfer;
   bool _ownsActiveFuture = false;
+  bool _finalizingTransfer = false;
+  int _inFlightInstalledRefreshes = 0;
   bool _switching = false;
   bool _started = false;
   bool _disposed = false;
@@ -354,6 +356,8 @@ class ModelStoreController extends ChangeNotifier {
   Map<String, ModelBenchmarkRecord> get benchmarks => _benchmarks;
   ActiveModelTransfer? get activeTransfer => _activeTransfer;
   bool get hasActiveTransfer => _activeTransfer != null;
+  bool get finalizingTransfer =>
+      _finalizingTransfer || _inFlightInstalledRefreshes > 0;
   bool get downloading =>
       _activeTransfer != null && !_activeTransfer!.isLocalImport;
   bool get importing =>
@@ -365,37 +369,23 @@ class ModelStoreController extends ChangeNotifier {
   bool get isStarted => _started;
   bool get isDisposed => _disposed;
 
-  /// Returns an available update for [item] against [catalog] (defaulting to
-  /// [ModelCatalog.active]).
-  InstalledModelUpdate? availableUpdateFor(
-    InstalledLocalModel item, {
-    ModelCatalog? catalog,
-  }) => resolveAvailableModelUpdate(
-    item: item,
-    catalog: catalog ?? ModelCatalog.active,
-    guide: _guide,
-  );
-
-  /// Returns all available updates for currently installed models against
-  /// [ModelCatalog.active].
-  Map<String, InstalledModelUpdate> get availableUpdates =>
-      resolveAvailableModelUpdates(
-        installed: _installedLocal,
-        catalog: ModelCatalog.active,
-        guide: _guide,
-      );
-
-  /// True when at least one installed model has a newer compatible remote pack.
+  /// True when at least one installed model has a newer compatible remote pack
+  /// in the active or any cached online source catalog.
   bool get hasAvailableUpdates {
-    final catalog = ModelCatalog.active;
-    for (final item in _installedLocal) {
-      if (resolveAvailableModelUpdate(
-            item: item,
-            catalog: catalog,
-            guide: _guide,
-          ) !=
-          null) {
-        return true;
+    final catalogs = <ModelCatalog>{
+      ModelCatalog.active,
+      ..._remoteCatalogBySource.values,
+    };
+    for (final catalog in catalogs) {
+      for (final item in _installedLocal) {
+        if (resolveAvailableModelUpdate(
+              item: item,
+              catalog: catalog,
+              guide: _guide,
+            ) !=
+            null) {
+          return true;
+        }
       }
     }
     return false;
@@ -614,6 +604,8 @@ class ModelStoreController extends ChangeNotifier {
     _lastSeenSeq = 0;
     _activeTransfer = null;
     _ownsActiveFuture = false;
+    _finalizingTransfer = false;
+    _inFlightInstalledRefreshes = 0;
     _switching = false;
     _downloadSub?.cancel();
     _downloadSub = null;
@@ -714,6 +706,7 @@ class ModelStoreController extends ChangeNotifier {
     _transferSessionGen++;
     _activeTransfer = null;
     _ownsActiveFuture = false;
+    _finalizingTransfer = false;
     _notify();
     unawaited(_bridge.cancelModelDownload());
   }
@@ -851,39 +844,102 @@ class ModelStoreController extends ChangeNotifier {
     if (_disposed || bridgeGen != _bridgeGen || sessionGen != _transferSessionGen) {
       return;
     }
-    final activeBridge = _bridge;
-    final stage = event.stage;
-    final installSucceededNotActive =
-        stage == ModelDownloadStage.failed &&
-        event.code == 'OK' &&
-        event.initialized == false;
-    final showResultSnack = isLocalImport || isChipSupported;
+    _finalizingTransfer = true;
+    _notify();
+    try {
+      final activeBridge = _bridge;
+      final stage = event.stage;
+      final installSucceededNotActive =
+          stage == ModelDownloadStage.failed &&
+          event.code == 'OK' &&
+          event.initialized == false;
+      final showResultSnack = isLocalImport || isChipSupported;
 
-    if (stage == ModelDownloadStage.completed || installSucceededNotActive) {
-      final activated =
-          stage == ModelDownloadStage.completed &&
-          event.initialized != false &&
-          event.requiresRestart != true;
-      await _notifyEngineStateChanged();
-      if (_disposed ||
-          bridgeGen != _bridgeGen ||
-          sessionGen != _transferSessionGen) {
+      if (stage == ModelDownloadStage.completed || installSucceededNotActive) {
+        final activated =
+            stage == ModelDownloadStage.completed &&
+            event.initialized != false &&
+            event.requiresRestart != true;
+        await _notifyEngineStateChanged();
+        if (_disposed ||
+            bridgeGen != _bridgeGen ||
+            sessionGen != _transferSessionGen) {
+          return;
+        }
+        if (_activationListenerCounts.isNotEmpty &&
+            _claimImportReadyNotification(
+              activeBridge,
+              event.requestId,
+              event.sessionId,
+            )) {
+          await _notifyActivation();
+        }
+        if (_disposed ||
+            bridgeGen != _bridgeGen ||
+            sessionGen != _transferSessionGen) {
+          return;
+        }
+        await Future.wait([
+          refreshInstalledLocal(),
+          refreshBenchmarks(),
+          refreshEngineStatus(),
+        ]);
+        if (_disposed ||
+            bridgeGen != _bridgeGen ||
+            sessionGen != _transferSessionGen ||
+            !showResultSnack) {
+          return;
+        }
+        if (stage == ModelDownloadStage.completed) {
+          if (isLocalImport) {
+            _emitTerminalFeedback(
+              activeBridge,
+              ModelFeedback(
+                ModelFeedbackKind.importSuccess,
+                count: event.importedCount ?? event.totalFiles ?? 1,
+                isImport: true,
+                activatedModel: activated,
+                fromTransfer: true,
+                origin: origin,
+              ),
+              requestId: event.requestId,
+              sessionId: event.sessionId,
+            );
+          } else {
+            _emitTerminalFeedback(
+              activeBridge,
+              ModelFeedback(
+                ModelFeedbackKind.downloadSuccess,
+                activatedModel: activated,
+                fromTransfer: true,
+                origin: origin,
+              ),
+              requestId: event.requestId,
+              sessionId: event.sessionId,
+            );
+          }
+        } else {
+          _emitTerminalFeedback(
+            activeBridge,
+            ModelFeedback(
+              event.requiresRestart == true
+                  ? ModelFeedbackKind.selectedRestart
+                  : ModelFeedbackKind.savedNeedsRestart,
+              isImport: isLocalImport,
+              activatedModel: false,
+              fromTransfer: true,
+              origin: origin,
+            ),
+            requestId: event.requestId,
+            sessionId: event.sessionId,
+          );
+        }
         return;
       }
-      final shouldNotifyActivation =
-          stage != ModelDownloadStage.completed || event.initialized != false;
-      if (shouldNotifyActivation &&
-          _activationListenerCounts.isNotEmpty &&
-          _claimImportReadyNotification(
-            activeBridge,
-            event.requestId,
-            event.sessionId,
-          )) {
-        await _notifyActivation();
-      }
-      if (_disposed ||
-          bridgeGen != _bridgeGen ||
-          sessionGen != _transferSessionGen) {
+
+      // Even failed/cancelled transfers may follow an engine fallback/unload.
+      await _notifyEngineStateChanged();
+      if (_disposed || bridgeGen != _bridgeGen || sessionGen != _transferSessionGen) {
         return;
       }
       await Future.wait([
@@ -897,43 +953,13 @@ class ModelStoreController extends ChangeNotifier {
           !showResultSnack) {
         return;
       }
-      if (stage == ModelDownloadStage.completed) {
-        if (isLocalImport) {
-          _emitTerminalFeedback(
-            activeBridge,
-            ModelFeedback(
-              ModelFeedbackKind.importSuccess,
-              count: event.importedCount ?? event.totalFiles ?? 1,
-              isImport: true,
-              activatedModel: activated,
-              fromTransfer: true,
-              origin: origin,
-            ),
-            requestId: event.requestId,
-            sessionId: event.sessionId,
-          );
-        } else {
-          _emitTerminalFeedback(
-            activeBridge,
-            ModelFeedback(
-              ModelFeedbackKind.downloadSuccess,
-              activatedModel: activated,
-              fromTransfer: true,
-              origin: origin,
-            ),
-            requestId: event.requestId,
-            sessionId: event.sessionId,
-          );
-        }
-      } else {
+      if (stage == ModelDownloadStage.failed) {
         _emitTerminalFeedback(
           activeBridge,
           ModelFeedback(
-            event.requiresRestart == true
-                ? ModelFeedbackKind.selectedRestart
-                : ModelFeedbackKind.savedNeedsRestart,
+            ModelFeedbackKind.errorMessage,
+            code: event.code,
             isImport: isLocalImport,
-            activatedModel: false,
             fromTransfer: true,
             origin: origin,
           ),
@@ -941,38 +967,14 @@ class ModelStoreController extends ChangeNotifier {
           sessionId: event.sessionId,
         );
       }
-      return;
-    }
-
-    // Even failed/cancelled transfers may follow an engine fallback/unload.
-    await _notifyEngineStateChanged();
-    if (_disposed || bridgeGen != _bridgeGen || sessionGen != _transferSessionGen) {
-      return;
-    }
-    await Future.wait([
-      refreshInstalledLocal(),
-      refreshBenchmarks(),
-      refreshEngineStatus(),
-    ]);
-    if (_disposed ||
-        bridgeGen != _bridgeGen ||
-        sessionGen != _transferSessionGen ||
-        !showResultSnack) {
-      return;
-    }
-    if (stage == ModelDownloadStage.failed) {
-      _emitTerminalFeedback(
-        activeBridge,
-        ModelFeedback(
-          ModelFeedbackKind.errorMessage,
-          code: event.code,
-          isImport: isLocalImport,
-          fromTransfer: true,
-          origin: origin,
-        ),
-        requestId: event.requestId,
-        sessionId: event.sessionId,
-      );
+    } finally {
+      if (!_disposed &&
+          bridgeGen == _bridgeGen &&
+          sessionGen == _transferSessionGen &&
+          _finalizingTransfer) {
+        _finalizingTransfer = false;
+        _notify();
+      }
     }
   }
 
@@ -1155,12 +1157,23 @@ class ModelStoreController extends ChangeNotifier {
   Future<void> refreshInstalledLocal() async {
     final bridgeGen = _bridgeGen;
     final gen = ++_lastInstalledRefreshGen;
-    final items = await _bridge.listInstalledLocalModels();
-    if (_disposed || bridgeGen != _bridgeGen || gen != _lastInstalledRefreshGen) {
-      return;
+    _inFlightInstalledRefreshes++;
+    try {
+      final items = await _bridge.listInstalledLocalModels();
+      if (_disposed ||
+          bridgeGen != _bridgeGen ||
+          gen != _lastInstalledRefreshGen) {
+        return;
+      }
+      _installedLocal = items;
+    } finally {
+      if (bridgeGen == _bridgeGen && _inFlightInstalledRefreshes > 0) {
+        _inFlightInstalledRefreshes--;
+      }
+      if (!_disposed && bridgeGen == _bridgeGen) {
+        _notify();
+      }
     }
-    _installedLocal = items;
-    _notify();
   }
 
   /// Refreshes persisted benchmark records from the native shell.
@@ -1211,10 +1224,15 @@ class ModelStoreController extends ChangeNotifier {
     required String expectedSha256,
     int? expectedBytes,
     Object? origin,
-    bool activate = true,
     bool isUpdate = false,
   }) async {
-    if (_disposed || hasActiveTransfer || _switching || !isChipSupported) return;
+    if (_disposed ||
+        hasActiveTransfer ||
+        _finalizingTransfer ||
+        _switching ||
+        !isChipSupported) {
+      return;
+    }
     final activeBridge = _bridge;
     final requestId = _nextDownloadRequestId++;
     final bridgeGen = _bridgeGen;
@@ -1240,7 +1258,6 @@ class ModelStoreController extends ChangeNotifier {
         expectedSha256: expectedSha256,
         expectedBytes: expectedBytes,
         requestId: requestId,
-        activate: activate,
       );
       if (_disposed ||
           bridgeGen != _bridgeGen ||
@@ -1249,29 +1266,24 @@ class ModelStoreController extends ChangeNotifier {
         return;
       }
       if (res.ok) {
-        final shouldSyncActivation =
-            activate || res.initialized || res.requiresRestart;
-        if (shouldSyncActivation) {
-          await _notifyEngineStateChanged();
-          if (_disposed ||
-              bridgeGen != _bridgeGen ||
-              sessionGen != _transferSessionGen ||
-              !isChipSupported) {
-            return;
-          }
-          if (_activationListenerCounts.isNotEmpty &&
-              _claimReadyNotification(activeBridge, requestId)) {
-            await _notifyActivation();
-          }
-          if (_disposed ||
-              bridgeGen != _bridgeGen ||
-              sessionGen != _transferSessionGen ||
-              !isChipSupported) {
-            return;
-          }
+        await _notifyEngineStateChanged();
+        if (_disposed ||
+            bridgeGen != _bridgeGen ||
+            sessionGen != _transferSessionGen ||
+            !isChipSupported) {
+          return;
         }
-        final activated =
-            shouldSyncActivation && res.initialized && !res.requiresRestart;
+        if (_activationListenerCounts.isNotEmpty &&
+            _claimReadyNotification(activeBridge, requestId)) {
+          await _notifyActivation();
+        }
+        if (_disposed ||
+            bridgeGen != _bridgeGen ||
+            sessionGen != _transferSessionGen ||
+            !isChipSupported) {
+          return;
+        }
+        final activated = res.initialized && !res.requiresRestart;
         await Future.wait([
           refreshInstalledLocal(),
           refreshBenchmarks(),
@@ -1283,25 +1295,13 @@ class ModelStoreController extends ChangeNotifier {
             !isChipSupported) {
           return;
         }
-        final successKind = isUpdate
-            ? ModelFeedbackKind.updateSuccess
-            : ModelFeedbackKind.downloadSuccess;
-        if (!activate && !res.initialized && !res.requiresRestart) {
+        if (res.initialized) {
           _emitTerminalFeedback(
             activeBridge,
             ModelFeedback(
-              successKind,
-              activatedModel: false,
-              fromTransfer: true,
-              origin: origin,
-            ),
-            requestId: requestId,
-          );
-        } else if (res.initialized) {
-          _emitTerminalFeedback(
-            activeBridge,
-            ModelFeedback(
-              successKind,
+              isUpdate
+                  ? ModelFeedbackKind.updateSuccess
+                  : ModelFeedbackKind.downloadSuccess,
               activatedModel: activated,
               fromTransfer: true,
               origin: origin,
@@ -1379,7 +1379,9 @@ class ModelStoreController extends ChangeNotifier {
     required bool singleFile,
     Object? origin,
   }) async {
-    if (_disposed || hasActiveTransfer || _switching) return;
+    if (_disposed || hasActiveTransfer || _finalizingTransfer || _switching) {
+      return;
+    }
     final activeBridge = _bridge;
     final bridgeGen = _bridgeGen;
     final sessionGen = ++_transferSessionGen;

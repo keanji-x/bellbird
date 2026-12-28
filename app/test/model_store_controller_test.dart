@@ -80,7 +80,6 @@ class _CompleterBridge extends FakeVoicePlatformBridge {
     required String expectedSha256,
     int? expectedBytes,
     int? requestId,
-    bool activate = true,
   }) async {
     downloadModelCalls++;
     lastDownloadUrl = url;
@@ -88,7 +87,6 @@ class _CompleterBridge extends FakeVoicePlatformBridge {
     lastDownloadSha256 = expectedSha256;
     lastDownloadExpectedBytes = expectedBytes;
     lastDownloadRequestId = requestId;
-    lastDownloadActivate = activate;
     final pending = downloadCompleter;
     if (pending != null) return pending.future;
     return super.downloadModel(
@@ -97,7 +95,6 @@ class _CompleterBridge extends FakeVoicePlatformBridge {
       expectedSha256: expectedSha256,
       expectedBytes: expectedBytes,
       requestId: requestId,
-      activate: activate,
     );
   }
 

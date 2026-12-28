@@ -466,7 +466,6 @@ internal class ModelDownloadManager(
         beforeCommitHook: ((CancelToken) -> Unit)? = null,
         emitCompletedOnFinish: Boolean = true,
         releaseTokenOnExit: Boolean = true,
-        pruneSupersededPackIds: Boolean = false,
         requestId: Int? = null,
         onProgress: (Map<String, Any?>) -> Unit,
     ): Map<String, Any?> {
@@ -1242,7 +1241,6 @@ internal class ModelDownloadManager(
                         deviceNativeFp16 = deviceNativeFp16,
                         devicePhysicalVtcmMb = devicePhysicalVtcmMb,
                         alreadyDownloaded = true,
-                        pruneSupersededPackIds = pruneSupersededPackIds,
                         isCancelled = token::isCancelled,
                         commitLock = commitLock,
                         freeSpaceProvider = freeSpaceProvider,
@@ -1299,7 +1297,6 @@ internal class ModelDownloadManager(
                     "modelFile" to installRes.modelFile,
                     "hasAccel" to installRes.hasAccel,
                     "format" to "bbpack",
-                    "replacedPackIds" to installRes.replacedPackIds,
                 )
             } else {
                 val moveError = synchronized(commitLock) {
