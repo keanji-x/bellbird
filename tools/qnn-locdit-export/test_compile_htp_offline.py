@@ -1292,7 +1292,12 @@ def test_execute_jobs_write_manifest_flag(
         write_manifest=write_manifest,
     )
     assert (out_dir / "dit0.ctx.onnx").is_file()
-    assert cap_calls == [(out_dir / "dit0.ctx.onnx", 10)]
+    assert len(cap_calls) == 1
+    capped_path, capped_ir = cap_calls[0]
+    assert capped_path.name == "dit0.ctx.onnx"
+    assert capped_path.parent.parent == out_dir
+    assert capped_path.parent.name.startswith(".stage_dit0.")
+    assert capped_ir == 10
     bundle_manifest_path = out_dir / "accel_bundle_manifest.json"
     assert bundle_manifest_path.is_file() is expect_bundle_manifest
     if expect_bundle_manifest:
@@ -1323,9 +1328,10 @@ def test_execute_jobs_write_manifest_false_still_verifies_artifacts(
                 pass
 
         def session(path, sess_options):
-            Path(sess_options["ep.context_file_path"]).write_bytes(ctx_bytes)
+            ctx_path = Path(sess_options["ep.context_file_path"])
+            ctx_path.write_bytes(ctx_bytes)
             if write_bin:
-                (out_dir / "music0.ctx_qnn.bin").write_bytes(b"shared-weights")
+                (ctx_path.parent / "music0.ctx_qnn.bin").write_bytes(b"shared-weights")
 
         ort = SimpleNamespace(
             __version__="test",
@@ -1464,7 +1470,7 @@ def test_execute_jobs_threads_vtcm_mb_option(
                 _make_lm_epctx_onnx(bin_name, 512, ep_sdk_version="v2.48.40.260702", metadata=meta)
             )
         else:
-            ctx.write_bytes(
+            Path(sess_options["ep.context_file_path"]).write_bytes(
                 _make_epctx_onnx(1, "embedded", ir_version=10, ep_sdk_version="v2.48.40.260702")
             )
 
@@ -1594,7 +1600,8 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     assert sibling_ctx.exists()
     assert sibling_bin.exists()
 
-    # Re-seed stale bin to verify execute_jobs itself clears it before recompiling.
+    # Re-seed stale bin in `out_dir` to prove staged compile never reuses it and leaves
+    # existing outputs untouched when compilation fails.
     stale_bin.write_bytes(b"stale-before-exec")
 
     seen_cfgs: list[dict[str, str]] = []
@@ -1614,7 +1621,7 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
             _make_epctx_onnx(0, bin_name, ir_version=10, ep_sdk_version="v2.53.0.260801")
         )
         if emit_bin:
-            (out_dir / bin_name).write_bytes(b"EXT_BIN_PAYLOAD")
+            (ctx_path.parent / bin_name).write_bytes(b"EXT_BIN_PAYLOAD")
 
     ort = SimpleNamespace(
         __version__="test",
@@ -1629,7 +1636,8 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     monkeypatch.setattr(cho, "cap_ir_version", lambda *_: False)
     monkeypatch.setattr(cho, "stamp_onnx_metadata", lambda *_: None)
 
-    # 1. Missing external `.ctx_qnn.bin` fails closed (stale bin was cleared before compile).
+    # 1. Missing external `.ctx_qnn.bin` in staging dir fails closed even though a stale
+    #    file exists in `out_dir`, leaving `out_dir` untouched.
     with pytest.raises(FileNotFoundError, match="ming.dit.ctx_qnn.bin"):
         cho.execute_jobs(
             jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10, model_fp=fp
@@ -1638,9 +1646,10 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     assert seen_cfgs[0]["ep.context_enable"] == "1"
     assert seen_cfgs[0]["ep.context_embed_mode"] == "0"
     assert "ep.share_ep_contexts" not in seen_cfgs[0]
-    assert not stale_bin.exists()
+    assert stale_bin.read_bytes() == b"stale-before-exec"
 
-    # 2. With `.ctx_qnn.bin` present, both manifests record shell + external payload.
+    # 2. With `.ctx_qnn.bin` present in staging dir, stale `out_dir` bin is atomically replaced
+    #    and both manifests record shell + external payload while keeping sibling files intact.
     emit_bin = True
     seen_cfgs.clear()
     cho.execute_jobs(
@@ -1650,6 +1659,7 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     assert seen_cfgs[0]["ep.context_enable"] == "1"
     assert seen_cfgs[0]["ep.context_embed_mode"] == "0"
     assert "ep.share_ep_contexts" not in seen_cfgs[0]
+    assert (out_dir / "ming.dit.ctx_qnn.bin").read_bytes() == b"EXT_BIN_PAYLOAD"
 
     bundle = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
     legacy = json.loads((out_dir / "htp_manifest.json").read_text(encoding="utf-8"))
@@ -1659,11 +1669,17 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     assert [a["name"] for a in legacy["artifacts"]] == ["ming.dit.ctx.onnx", "ming.dit.ctx_qnn.bin"]
     assert sibling_ctx.exists() and sibling_bin.exists()
 
-    # 3. Non-canonical external ref (custom name or another job's `.bin`) MUST fail closed
-    #    immediately after compiling the offending job, before running subsequent jobs.
+    # 3. Non-canonical external refs (custom name, unsafe charset, or another job's `.bin`)
+    #    MUST fail closed inside the staging dir before touching `out_dir` or next job.
     (in_dir / "ming.feedback.onnx").write_bytes(b"feedback")
+    feedback_bin = out_dir / "ming.feedback.ctx_qnn.bin"
+    feedback_bin.write_bytes(b"KEEP_FEEDBACK")
     two_jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["ming.dit", "ming.feedback"])
-    for bad_bin in ("ming.dit.custom_weights.bin", "ming.feedback.ctx_qnn.bin"):
+    for bad_bin in (
+        "ming.dit.custom_weights.bin",
+        "ming.dit.ctx_a+b.bin",
+        "ming.feedback.ctx_qnn.bin",
+    ):
         bin_name = bad_bin
         seen_cfgs.clear()
         with pytest.raises(ValueError, match="non-canonical external context"):
@@ -1678,3 +1694,12 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
                 model_fp=fp,
             )
         assert len(seen_cfgs) == 1, f"must fail before compiling next job for {bad_bin}"
+        assert feedback_bin.read_bytes() == b"KEEP_FEEDBACK"
+        if bad_bin != "ming.feedback.ctx_qnn.bin":
+            assert not (out_dir / bad_bin).exists()
+
+    # 4. Overlapping external-bin prefixes across distinct jobs fail upfront during planning.
+    (in_dir / "a.onnx").write_bytes(b"a")
+    (in_dir / "a.ctx_b.onnx").write_bytes(b"ab")
+    with pytest.raises(ValueError, match="Overlapping external context prefix"):
+        cho.plan_compile_jobs(in_dir, out_dir, target, ["a", "a.ctx_b"])

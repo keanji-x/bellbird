@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import resource
 import tempfile
 import time
@@ -43,6 +44,45 @@ def _validate_unique_job_outputs(jobs: Sequence[CompileJob]) -> None:
                     f"Overlapping job output {key!r} claimed by both {prev!r} and {job.subgraph!r}"
                 )
             owner_by_output[key] = job.subgraph
+    for j1 in jobs:
+        prefix = f"{j1.subgraph}.ctx_"
+        for j2 in jobs:
+            if j1 is not j2 and j2.subgraph.startswith(prefix):
+                raise ValueError(
+                    f"Overlapping external context prefix {prefix!r} between "
+                    f"{j1.subgraph!r} and {j2.subgraph!r}"
+                )
+
+
+def _validate_job_external_refs(
+    job: CompileJob, out_ctx: Path, artifact_dir: Path
+) -> Tuple[str, ...]:
+    if not out_ctx.is_file() or out_ctx.is_symlink():
+        raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
+    ctx_meta = inspect_onnx_ctx_file(out_ctx)
+    bin_prefix = f"{job.subgraph}.ctx_"
+    for ext_name in ctx_meta.external_refs:
+        try:
+            validate_subgraph_name(ext_name)
+            safe = _is_safe_bundle_filename(ext_name)
+        except ValueError as exc:
+            raise ValueError(
+                f"Graph {out_ctx.name} references non-canonical external context "
+                f"{ext_name!r}; expected {bin_prefix}*.bin"
+            ) from exc
+        if not safe or not (
+            ext_name.startswith(bin_prefix) and ext_name.endswith(".bin")
+        ):
+            raise ValueError(
+                f"Graph {out_ctx.name} references non-canonical external context "
+                f"{ext_name!r}; expected {bin_prefix}*.bin"
+            )
+        ext_path = artifact_dir / ext_name
+        if ext_path.is_symlink() or not ext_path.is_file():
+            raise FileNotFoundError(
+                f"External weight {ext_name!r} referenced by {out_ctx.name} is missing or a symlink"
+            )
+    return ctx_meta.external_refs
 
 
 def plan_compile_jobs(
@@ -282,10 +322,10 @@ def execute_jobs(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for job in jobs:
-        clear_previous_outputs(out_dir, job)
         t0 = time.time()
 
         if job.kind in ("lm_weight_shared", "full_npu_b4"):
+            clear_previous_outputs(out_dir, job)
             qnn_opts = {
                 "backend_type": "htp",
                 "soc_model": target.soc_model,
@@ -322,6 +362,13 @@ def execute_jobs(
                         sessions.append(ort.InferenceSession(str(inp), sess_options=so))
                 finally:
                     sessions.clear()
+            for out_ctx in job.outputs:
+                _cap_ir(out_ctx, ir_version)
+                if job.is_lm and out_ctx.name.endswith(".pf16.ctx.onnx"):
+                    _stamp_meta(
+                        out_ctx, layout.PF16_RESIDUAL_LAYOUT_KEY, layout.PF16_RESIDUAL_LAYOUT_VALUE
+                    )
+                _validate_job_external_refs(job, out_ctx, out_dir)
         else:
             # The registered SoC selects the HTP architecture. Some QNN EP
             # wheels reject the numeric htp_arch option for standalone graphs.
@@ -333,40 +380,33 @@ def execute_jobs(
             }
             if resolved_vtcm_mb > 0:
                 qnn_opts["vtcm_mb"] = str(resolved_vtcm_mb)
-            so = ort.SessionOptions()
-            so.intra_op_num_threads = intra_threads
-            so.inter_op_num_threads = 1
-            so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
-            so.add_session_config_entry("ep.context_enable", "1")
-            so.add_session_config_entry("ep.context_embed_mode", "0")
-            so.add_session_config_entry("ep.context_file_path", str(job.outputs[0]))
-            so.add_provider_for_devices([qnn_devs[0]], qnn_opts)
-            sess = ort.InferenceSession(str(job.inputs[0]), sess_options=so)
-            del sess
-
-        for out_ctx in job.outputs:
-            _cap_ir(out_ctx, ir_version)
-            if job.is_lm and out_ctx.name.endswith(".pf16.ctx.onnx"):
-                _stamp_meta(
-                    out_ctx, layout.PF16_RESIDUAL_LAYOUT_KEY, layout.PF16_RESIDUAL_LAYOUT_VALUE
-                )
-            if not out_ctx.is_file() or out_ctx.is_symlink():
-                raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
-            ctx_meta = inspect_onnx_ctx_file(out_ctx)
-            bin_prefix = f"{job.subgraph}.ctx_"
-            for ext_name in ctx_meta.external_refs:
-                if not _is_safe_bundle_filename(ext_name) or not (
-                    ext_name.startswith(bin_prefix) and ext_name.endswith(".bin")
-                ):
-                    raise ValueError(
-                        f"Graph {out_ctx.name} references non-canonical external context "
-                        f"{ext_name!r}; expected {bin_prefix}*.bin"
+            with tempfile.TemporaryDirectory(
+                dir=out_dir, prefix=f".stage_{job.subgraph}."
+            ) as stage:
+                stage_dir = Path(stage)
+                stage_ctx = stage_dir / job.outputs[0].name
+                so = ort.SessionOptions()
+                so.intra_op_num_threads = intra_threads
+                so.inter_op_num_threads = 1
+                so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+                so.add_session_config_entry("ep.context_enable", "1")
+                so.add_session_config_entry("ep.context_embed_mode", "0")
+                so.add_session_config_entry("ep.context_file_path", str(stage_ctx))
+                so.add_provider_for_devices([qnn_devs[0]], qnn_opts)
+                sess = ort.InferenceSession(str(job.inputs[0]), sess_options=so)
+                del sess
+                _cap_ir(stage_ctx, ir_version)
+                if job.is_lm and stage_ctx.name.endswith(".pf16.ctx.onnx"):
+                    _stamp_meta(
+                        stage_ctx,
+                        layout.PF16_RESIDUAL_LAYOUT_KEY,
+                        layout.PF16_RESIDUAL_LAYOUT_VALUE,
                     )
-                ext_path = out_dir / ext_name
-                if ext_path.is_symlink() or not ext_path.is_file():
-                    raise FileNotFoundError(
-                        f"External weight {ext_name!r} referenced by {out_ctx.name} is missing or a symlink"
-                    )
+                ext_refs = _validate_job_external_refs(job, stage_ctx, stage_dir)
+                clear_previous_outputs(out_dir, job)
+                os.replace(stage_ctx, job.outputs[0])
+                for ext_name in ext_refs:
+                    os.replace(stage_dir / ext_name, out_dir / ext_name)
 
         rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(
