@@ -87,10 +87,6 @@ pub trait AceMusicRunner: Send + Sync {
         "ace-flash"
     }
 
-    fn window_frames(&self) -> Option<usize> {
-        None
-    }
-
     fn decoder_supports_256(&self) -> bool {
         false
     }
@@ -124,10 +120,6 @@ impl AceMusicRunner for AceMusicPipeline {
 
     fn warmup(&self, req: &MusicRequest, cancel: &CancelToken) -> Result<(), TtsError> {
         AceMusicPipeline::warmup(self, req, cancel)
-    }
-
-    fn window_frames(&self) -> Option<usize> {
-        Some(self.config().frames)
     }
 
     fn decoder_supports_256(&self) -> bool {
