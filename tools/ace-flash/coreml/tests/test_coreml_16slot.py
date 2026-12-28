@@ -480,6 +480,12 @@ def test_manifest_gen_matches_rust_contracts(tmp_path: Path):
         mg.build_coreml_manifest(model_fp=fp_hex, append_seqs=[4, 16])
     with pytest.raises(ValueError, match="dit_seq"):
         mg.build_coreml_manifest(model_fp=fp_hex, dit_seq=999)
+    # Capacities > 4096 up to physical weight ceiling (24576) validate cleanly; above 24576 fails.
+    man_6144 = mg.build_coreml_manifest(model_fp=fp_hex, capacity=6144)
+    assert man_6144["ace_bundle"]["capacity"] == 6144
+    assert "compile_options" not in man_6144
+    with pytest.raises(ValueError, match="24576"):
+        mg.build_coreml_manifest(model_fp=fp_hex, capacity=24577)
 
 
 def test_manifest_gen_optional_align_attn():

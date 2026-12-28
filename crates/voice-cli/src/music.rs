@@ -550,7 +550,7 @@ mod tests {
             &["--qtts", "m.qtts", "--out", "o.wav"][..],
             // Invalid duration / bpm / seed
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--duration-secs", "1.0"][..],
-            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--duration-secs", "121.0"][..],
+            &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--duration-secs", "600.1"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--duration-secs", "NaN"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "0"][..],
             &["--qtts", "m.qtts", "--out", "o.wav", "--prompt", "p", "--bpm", "120.0"][..],

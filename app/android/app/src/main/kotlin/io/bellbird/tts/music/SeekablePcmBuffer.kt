@@ -5,16 +5,18 @@ import kotlin.math.sqrt
 
 /**
  * Pure JVM, frame-aligned, randomly seekable 48 kHz stereo PCM16 LE buffer for the
- * currently active track (default cap: 120 s = ~23.04 MB, lazily allocated from 256 KiB).
+ * currently active track (default cap: 260 s = 49.92 MB < 48 MiB staged WAV cap,
+ * lazily allocated from 256 KiB).
  *
  * Supports concurrent streaming append from the producer thread and frame-aligned
- * seeking/reading/envelope extraction from the playback & snapshot threads.
+ * seeking/reading/envelope extraction from the playback & snapshot threads. Tracks
+ * capacity overflow so callers fail closed instead of archiving truncated audio.
  */
 internal class SeekablePcmBuffer(
     capacityBytes: Int = DEFAULT_CAPACITY_BYTES,
 ) {
     companion object {
-        const val DEFAULT_SECONDS = 120
+        const val DEFAULT_SECONDS = 260
         const val DEFAULT_CAPACITY_BYTES =
             DEFAULT_SECONDS * StereoCrossfadeMixer.SAMPLE_RATE * StereoCrossfadeMixer.FRAME_BYTES
         const val DEFAULT_WAVEFORM_BUCKETS = 48
@@ -27,6 +29,7 @@ internal class SeekablePcmBuffer(
     private val initialCap = minOf(alignedCap, INITIAL_CAPACITY).coerceAtLeast(frameBytes)
     private var buf = ByteArray(initialCap)
     private var written = 0
+    private var overflowed = false
     private var closed = false
     private var transferred = false
     private var version = 0L
@@ -49,8 +52,12 @@ internal class SeekablePcmBuffer(
     fun isClosedOrTransferred(): Boolean = closed || transferred
 
     @Synchronized
+    fun hasOverflowed(): Boolean = overflowed
+
+    @Synchronized
     fun reset() {
         written = 0
+        overflowed = false
         closed = false
         transferred = false
         version++
@@ -62,6 +69,7 @@ internal class SeekablePcmBuffer(
     fun release() {
         buf = ByteArray(0)
         written = 0
+        overflowed = false
         closed = true
         version++
         cachedPeaksVersion = -1L
@@ -75,10 +83,12 @@ internal class SeekablePcmBuffer(
     @Synchronized
     fun transferTo(target: SeekablePcmBuffer): Int {
         if (this === target) return written
+        val srcOverflowed = overflowed
         val snapshot = if (written <= 0) ByteArray(0) else buf.copyOf(written)
-        target.resetWith(snapshot)
+        target.resetWith(snapshot, markOverflowed = srcOverflowed)
         buf = ByteArray(0)
         written = 0
+        overflowed = false
         transferred = true
         version++
         cachedPeaksVersion = -1L
@@ -87,9 +97,11 @@ internal class SeekablePcmBuffer(
     }
 
     @Synchronized
-    fun resetWith(pcm: ByteArray) {
+    fun resetWith(pcm: ByteArray, markOverflowed: Boolean = false) {
+        val alignedInput = (pcm.size / frameBytes) * frameBytes
         val aligned = (pcm.size.coerceAtMost(alignedCap) / frameBytes) * frameBytes
         written = 0
+        overflowed = markOverflowed || alignedInput > alignedCap
         closed = false
         transferred = false
         if (aligned > 0) {
@@ -107,8 +119,12 @@ internal class SeekablePcmBuffer(
         if (closed || transferred) return 0
         val safeOff = offset.coerceIn(0, data.size)
         val avail = (data.size - safeOff).coerceAtMost(length.coerceAtLeast(0))
+        val alignedAvail = (avail / frameBytes) * frameBytes
         val remainingCap = alignedCap - written
         val toCopy = ((minOf(avail, remainingCap)) / frameBytes) * frameBytes
+        if (alignedAvail > toCopy) {
+            overflowed = true
+        }
         if (toCopy <= 0) return 0
         ensureCapacity(written + toCopy)
         data.copyInto(buf, destinationOffset = written, startIndex = safeOff, endIndex = safeOff + toCopy)
@@ -236,7 +252,8 @@ internal class GenerationGuardedSeekBuffer(
             playGen == currentPlayGen &&
             ownerGen == playGen &&
             ownerSegmentId == segmentId &&
-            completed
+            completed &&
+            !buffer.hasOverflowed()
 
     @Synchronized
     fun resetForGeneration(
@@ -248,12 +265,14 @@ internal class GenerationGuardedSeekBuffer(
         if (playGen != currentPlayGen) return false
         ownerGen = playGen
         ownerSegmentId = segmentId
-        completed = initialPcm != null && initialPcm.size >= StereoCrossfadeMixer.FRAME_BYTES
         if (initialPcm != null) {
             buffer.resetWith(initialPcm)
         } else {
             buffer.reset()
         }
+        completed = initialPcm != null &&
+            !buffer.hasOverflowed() &&
+            buffer.bufferedBytes() >= StereoCrossfadeMixer.FRAME_BYTES
         return true
     }
 
@@ -269,7 +288,9 @@ internal class GenerationGuardedSeekBuffer(
         ownerGen = playGen
         ownerSegmentId = segmentId
         source.transferTo(buffer)
-        completed = alreadyComplete && buffer.bufferedBytes() >= StereoCrossfadeMixer.FRAME_BYTES
+        completed = alreadyComplete &&
+            !buffer.hasOverflowed() &&
+            buffer.bufferedBytes() >= StereoCrossfadeMixer.FRAME_BYTES
         return true
     }
 
@@ -283,6 +304,7 @@ internal class GenerationGuardedSeekBuffer(
             playGen != currentPlayGen ||
             ownerGen != playGen ||
             ownerSegmentId != segmentId ||
+            buffer.hasOverflowed() ||
             buffer.bufferedBytes() < StereoCrossfadeMixer.FRAME_BYTES
         ) {
             return false
@@ -303,6 +325,7 @@ internal class GenerationGuardedSeekBuffer(
         if (playGen != currentPlayGen || ownerGen != playGen || ownerSegmentId != segmentId) {
             return false
         }
+        completed = false
         buffer.append(data, offset, length)
         return true
     }
@@ -338,7 +361,11 @@ internal class GenerationGuardedSeekBuffer(
 
     @Synchronized
     fun snapshotBytesForSegment(segmentId: String): ByteArray =
-        if (ownerSegmentId == segmentId) buffer.snapshotBytes() else ByteArray(0)
+        if (ownerSegmentId == segmentId && !buffer.hasOverflowed()) {
+            buffer.snapshotBytes()
+        } else {
+            ByteArray(0)
+        }
 
     /**
      * Returns the full buffered PCM for [segmentId] strictly when generation, segment ID,

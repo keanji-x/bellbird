@@ -1982,10 +1982,11 @@ class MusicRadioController extends ChangeNotifier {
     final rawIntroSecs = _capabilities.recommendedSegmentMs > 0
         ? _capabilities.recommendedSegmentMs / 1000.0
         : kDefaultMusicSegmentDurationSecs;
-    final maxSecs = _capabilities.maxDurationMs > 0
-        ? _capabilities.maxDurationMs / 1000.0
-        : 120.0;
-    final introDurationSecs = rawIntroSecs.clamp(2.0, maxSecs);
+    final maxSecs = MusicPromptCompiler.effectiveMaxDurationSecs(_capabilities);
+    final introDurationSecs = rawIntroSecs.clamp(
+      MusicPromptCompiler.protocolMinDurationSecs,
+      maxSecs,
+    );
     final plan = MusicPromptCompiler.compile(
       stationId: st.id,
       stationRevision: st.stationRevision,
@@ -2835,10 +2836,11 @@ class MusicRadioController extends ChangeNotifier {
     final rawRecInstSecs = _capabilities.recommendedSegmentMs > 0
         ? _capabilities.recommendedSegmentMs / 1000.0
         : kDefaultMusicSegmentDurationSecs;
-    final maxCapSecs = _capabilities.maxDurationMs > 0
-        ? _capabilities.maxDurationMs / 1000.0
-        : 120.0;
-    final recInstSecs = rawRecInstSecs.clamp(2.0, maxCapSecs);
+    final maxCapSecs = MusicPromptCompiler.effectiveMaxDurationSecs(_capabilities);
+    final recInstSecs = rawRecInstSecs.clamp(
+      MusicPromptCompiler.protocolMinDurationSecs,
+      maxCapSecs,
+    );
     final hasExplicitDuration =
         (_tune.durationSecs - kDefaultMusicSegmentDurationSecs).abs() > 1e-6;
     final effectiveDurationOverride = isProbe

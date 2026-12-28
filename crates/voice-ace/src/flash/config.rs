@@ -1346,6 +1346,11 @@ impl AceConfig {
     pub fn condition_floats(&self) -> Result<usize, TtsError> { expected_condition_floats(self.prompt_len, self.lyrics_len, self.frames) }
     pub fn dit_prefix(&self) -> usize { self.dit_seq.saturating_sub(self.frames) }
     pub fn window_secs(&self) -> f64 { self.tokens as f64 / 25.0 }
+    /// Dynamic upper bound on audio frames for this loaded bundle, derived from `capacity`
+    /// and bounded only by the protocol safety envelope (`MAX_PROTOCOL_DURATION_FRAMES`).
+    pub fn max_audio_frames(&self) -> usize {
+        self.capacity.min(crate::frontend::MAX_PROTOCOL_DURATION_FRAMES)
+    }
 }
 
 #[cfg(test)]

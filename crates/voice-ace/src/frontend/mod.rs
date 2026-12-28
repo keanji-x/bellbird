@@ -5,6 +5,37 @@ use voice_contract::TtsError;
 use voice_tokenizer::ByteLevelBpeTokenizer;
 use crate::{assets::AceSpecialTokens, config::AceConfig, invalid};
 
+/// ACE semantic/latent frame rate (25 Hz = 40 ms per frame).
+pub const ACE_LATENT_FRAME_RATE_HZ: usize = 25;
+/// Protocol-level minimum user-facing song duration in seconds (50 frames @ 25 Hz).
+pub const MIN_SONG_DURATION_SECS: f32 = 2.0;
+/// Protocol-level maximum song duration safety envelope in seconds (10 min = 15,000 frames @ 25 Hz).
+/// Actual per-model maximum duration is derived dynamically from [`AceConfig::capacity`].
+pub const MAX_SONG_DURATION_SECS: f32 = 600.0;
+/// Minimum user-facing request duration in latent frames (`MIN_SONG_DURATION_SECS * 25`).
+pub const MIN_REQUEST_DURATION_FRAMES: usize = 50;
+/// Protocol-level maximum request duration in latent frames (`MAX_SONG_DURATION_SECS * 25`).
+pub const MAX_PROTOCOL_DURATION_FRAMES: usize = 15_000;
+
+/// Convert a finite duration in seconds (`f32`) to latent frames @ 25 Hz.
+///
+/// Uses a `1e-3`-frame epsilon before flooring so every exact integer frame count across the
+/// full protocol range (`[2, 15_000]` frames / `[0.08, 600.0] s`) round-trips cleanly through
+/// IEEE-754 `f32` (at `600 s`, `0.5 * ULP(f32) * 25 ≈ 7.63e-4 < 1e-3`).
+pub(crate) fn duration_secs_to_frames(
+    duration_secs: f32,
+    min_frames: usize,
+    max_frames: usize,
+) -> usize {
+    let hi = max_frames.max(min_frames);
+    if !duration_secs.is_finite() {
+        return min_frames;
+    }
+    ((duration_secs as f64 * ACE_LATENT_FRAME_RATE_HZ as f64) + 1e-3)
+        .floor()
+        .clamp(min_frames as f64, hi as f64) as usize
+}
+
 /// Single-source-of-truth mapping from vocal lyric lines/words to `lm_prefix_ids` token indices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedLyricsAlignment {
@@ -281,12 +312,12 @@ pub fn prepare_song(
     cfg.validate()?;
     let caption = prompt.caption.trim();
     if caption.is_empty() { return Err(invalid("song caption must not be empty")); }
-    if !prompt.duration_secs.is_finite() || prompt.duration_secs <= 0.0 || !(0.08..=600.0).contains(&prompt.duration_secs) {
-        return Err(invalid(format!("duration_secs {} out of [0.08, 600]", prompt.duration_secs)));
+    if !prompt.duration_secs.is_finite() || prompt.duration_secs <= 0.0 || !(0.08..=MAX_SONG_DURATION_SECS).contains(&prompt.duration_secs) {
+        return Err(invalid(format!("duration_secs {} out of [0.08, {MAX_SONG_DURATION_SECS}]", prompt.duration_secs)));
     }
     if let Some(max_dur) = prompt.max_duration_secs {
-        if !max_dur.is_finite() || !(0.08..=600.0).contains(&max_dur) || max_dur < prompt.duration_secs {
-            return Err(invalid(format!("max_duration_secs {max_dur} must be finite, within [0.08, 600], and >= duration_secs {}", prompt.duration_secs)));
+        if !max_dur.is_finite() || !(0.08..=MAX_SONG_DURATION_SECS).contains(&max_dur) || max_dur < prompt.duration_secs {
+            return Err(invalid(format!("max_duration_secs {max_dur} must be finite, within [0.08, {MAX_SONG_DURATION_SECS}], and >= duration_secs {}", prompt.duration_secs)));
         }
     }
     if max_frames < 2 {
@@ -331,13 +362,13 @@ pub fn prepare_song(
             lm_prefix_ids.extend(tokenizer.encode_plain_text(text));
         }
     }
-    let min_target_frames = ((prompt.duration_secs as f64 * 25.0) + 1e-4).floor().clamp(2.0, max_frames as f64) as usize;
+    let min_target_frames = duration_secs_to_frames(prompt.duration_secs, 2, max_frames);
     if lm_prefix_ids.len().checked_add(min_target_frames).is_none_or(|t| t > cfg.capacity) {
         return Err(invalid(format!("lm_prefix ({}) + target_frames ({min_target_frames}) > capacity ({})", lm_prefix_ids.len(), cfg.capacity)));
     }
     let target_frames = if let Some(max_dur) = prompt.max_duration_secs {
         let avail = cfg.capacity.saturating_sub(lm_prefix_ids.len()).min(max_frames);
-        ((max_dur as f64 * 25.0) + 1e-4).floor().clamp(min_target_frames as f64, avail as f64) as usize
+        duration_secs_to_frames(max_dur, min_target_frames, avail)
     } else {
         min_target_frames
     };

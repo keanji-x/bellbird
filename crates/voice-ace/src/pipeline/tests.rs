@@ -4321,7 +4321,7 @@ fn resolve_segment_duration_ms_checks_capacity_backend_and_default() {
     assert_eq!(npu_loaded.resolve_segment_duration_ms(&short_prompt), 29_440);
 
     // Build long lyrics whose LM prefix lands strictly in (1152 - 736, 1152 - 704] = (416, 448].
-    let max_frames = cfg_256.capacity.min(cfg_256.frames.saturating_mul(16)).max(cfg_256.frames);
+    let max_frames = cfg_256.max_audio_frames();
     let mut long_prompt = short_prompt.clone();
     long_prompt.lyrics = "a".repeat(120);
     loop {
@@ -4601,7 +4601,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         assert!(zh_clamped < 115_840, "expected downward clamp for 280 Chinese chars");
         let mut zh_check = zh_prompt.clone();
         zh_check.duration_secs = zh_clamped as f32 / 1000.0;
-        let max_f = cfg_v7.capacity.min(cfg_v7.frames.saturating_mul(16)).max(cfg_v7.frames);
+        let max_f = cfg_v7.max_audio_frames();
         let prep = prepare_song(&zh_check, assets_v7.tokenizer(), assets_v7.special_tokens(), &cfg_v7, max_f).unwrap();
         assert!(prep.lm_prefix_ids.len() + prep.target_frames <= cfg_v7.capacity);
     }
@@ -4618,7 +4618,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     too_short.duration_secs = 1.5;
     assert_eq!(pipe_v7.resolve_segment_duration_ms(&too_short), 0);
     let mut too_long = req_60.clone();
-    too_long.duration_secs = 120.5;
+    too_long.duration_secs = 600.5;
     assert_eq!(pipe_v7.resolve_segment_duration_ms(&too_long), 0);
     let assets_tiny = Arc::new(crate::assets::tests::open_synth_assets(
         &tmp.0.join("tiny.qtts"), 260, 256, pmax, lmax, budget, fp,
@@ -4669,7 +4669,7 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     assert_eq!(pipe_v7.resolve_segment_duration_ms(&decoupled_fit), 0);
     let decoupled_clamp = SongPrompt { duration_secs: 105.0, max_duration_secs: Some(120.0), ..probe.clone() };
     assert_eq!(pipe_1936.resolve_segment_duration_ms(&decoupled_clamp), 77_440);
-    for bad_max in [48.63, f32::NAN, f32::INFINITY, 120.1] {
+    for bad_max in [48.63, f32::NAN, f32::INFINITY, 600.1] {
         let bad = SongPrompt { duration_secs: 48.64, max_duration_secs: Some(bad_max), ..probe.clone() };
         assert_eq!(pipe_v7.resolve_segment_duration_ms(&bad), 0, "bad_max={bad_max}");
     }
@@ -4688,11 +4688,11 @@ fn capabilities_and_capacity_safe_duration_clamping() {
     let pipe_1900 = AceMusicPipeline::with_backend_and_npu_decoder(
         assets_1900.clone(), tmp.0.clone(), mk_cfg(cap_1900, 256, true, None, true),
         Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
-        meta,
+        meta.clone(),
     ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
     let req_77_106 = SongPrompt { duration_secs: 77.44, max_duration_secs: Some(106.24), ..probe.clone() };
     assert_eq!(pipe_1900.resolve_segment_duration_ms(&req_77_106), 67_840);
-    let clamped_67 = SongPrompt { duration_secs: 67.84, max_duration_secs: Some(67.84), ..probe };
+    let clamped_67 = SongPrompt { duration_secs: 67.84, max_duration_secs: Some(67.84), ..probe.clone() };
     assert_eq!(
         prepare_song(&clamped_67, assets_1900.tokenizer(), assets_1900.special_tokens(), &mk_cfg(cap_1900, 256, true, None, true), 2896)
             .unwrap()
@@ -4700,10 +4700,36 @@ fn capabilities_and_capacity_safe_duration_clamping() {
         1696
     );
 
-    // Exhaustive round-trip check across all 12 aligned 256f windows (256..=2896) and all 50..=3000.
-    for frames in 50usize..=3000 {
+    // 11. Dynamic capacity scaling beyond 120s and beyond 16 windows without hardcoded ceilings:
+    //     - exact min_pref + 3856f + 8 -> 154_240 ms (16 windows)
+    //     - cap=4096 with byte-level test tokenizer -> steps cleanly to 3616f = 144_640 ms
+    //     - exact min_pref + 5776f + 8 and cap=6144 -> 5776f = 231_040 ms (24 windows, proving `frames * 16` cap is removed)
+    for (cap, exp_max_ms, fit_secs, over_secs) in [
+        (min_pref + 3856 + 8, 154_240u32, 144.64f32, 200.0f32),
+        (4096usize, 144_640u32, 135.04f32, 200.0f32),
+        (min_pref + 5776 + 8, 231_040u32, 211.84f32, 300.0f32),
+        (6144usize, 231_040u32, 211.84f32, 300.0f32),
+    ] {
+        let assets_hi = Arc::new(crate::assets::tests::open_synth_assets(
+            &tmp.0.join(format!("hi_{cap}.qtts")), cap, 256, pmax, lmax, budget, fp,
+        ));
+        let cfg_hi = mk_cfg(cap, 256, true, None, true);
+        let pipe_hi = AceMusicPipeline::with_backend_and_npu_decoder(
+            assets_hi, tmp.0.clone(), cfg_hi,
+            Arc::new(MockBe { health: Arc::new(AccelBackendHealth::new()), opened: Arc::new(Mutex::new(Vec::new())) }),
+            meta.clone(),
+        ).with_npu(voice_hal::NpuCapability::qualcomm(79, true));
+        assert_eq!(pipe_hi.capabilities().max_duration_ms, exp_max_ms, "cap={cap}");
+        let fit_req = SongPrompt { duration_secs: fit_secs, max_duration_secs: Some(exp_max_ms as f32 / 1000.0), ..probe.clone() };
+        assert_eq!(pipe_hi.resolve_segment_duration_ms(&fit_req), 0, "cap={cap} fit_secs={fit_secs}");
+        let over_req = SongPrompt { duration_secs: over_secs, max_duration_secs: None, ..probe.clone() };
+        assert_eq!(pipe_hi.resolve_segment_duration_ms(&over_req), exp_max_ms, "cap={cap} over_secs={over_secs}");
+    }
+
+    // Exhaustive round-trip check across all aligned 256f windows and protocol frame range 50..=15000.
+    for frames in 50usize..=15_000 {
         let dur_f32 = ((frames as f64) / 25.0) as f32;
-        let roundtrip = ((dur_f32 as f64 * 25.0) + 1e-4).floor() as usize;
+        let roundtrip = crate::frontend::duration_secs_to_frames(dur_f32, 50, 15_000);
         assert_eq!(roundtrip, frames, "f64/25 -> f32 roundtrip failed for frames={frames}");
     }
 }

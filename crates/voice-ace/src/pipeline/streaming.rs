@@ -596,7 +596,7 @@ impl AceMusicPipeline {
         let (t_total, cfg) = (Instant::now(), self.effective_config(req)?);
         req.sample_params.validate()?;
         if cancel.is_cancelled() { return Err(TtsError::Cancelled); }
-        let max_frames = cfg.capacity.min(cfg.frames.saturating_mul(16)).max(cfg.frames);
+        let max_frames = cfg.max_audio_frames();
         let prepared = prepare_song(&req.prompt, self.assets.tokenizer(), self.assets.special_tokens(), &cfg, max_frames)?;
         let (p_len, l_len) = (prepared.prompt_ids.len(), prepared.lyrics_ids.len());
         let text_perf = select_text_perf_hint();

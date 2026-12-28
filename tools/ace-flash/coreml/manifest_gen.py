@@ -58,6 +58,9 @@ DSPARK_TAP_TOTAL_DIM = 5 * LM_WIDTH  # 10240
 
 DEFAULT_CAPACITY = 1152
 DEFAULT_FRAMES = 256
+MIN_MANIFEST_CAPACITY = 64
+# Matches physical ACE-Music-V1-Flash weight capacity (`voice-ace::config::MAX_CAPACITY`).
+MAX_MANIFEST_CAPACITY = 24576
 DEFAULT_PROMPT_MAX = 256
 DEFAULT_LYRICS_MAX = 384
 DEFAULT_TEXT_BUDGET = 510
@@ -125,7 +128,7 @@ def validate_bundle_dims(
 
     Enforces:
       - strict ints for all dimension fields
-      - `64 <= capacity <= 4096`, `0 < frames < capacity`, positive text budgets
+      - `MIN_MANIFEST_CAPACITY (64) <= capacity <= MAX_MANIFEST_CAPACITY (24576)`, `0 < frames < capacity`, positive text budgets
       - `prefill in (8, 16)` and `prefill <= capacity` (rejects `prefill=1`)
       - `dit_seq == text_budget + 2 + frames` and `dit_seq % 64 == 0`
       - every materialized tensor element count `<= MAX_TENSOR_LEN (16_777_216)`
@@ -133,8 +136,10 @@ def validate_bundle_dims(
     """
     if not all(_is_strict_int(v) for v in (capacity, frames, prompt_max, lyrics_max, text_budget, prefill)):
         raise ValueError("capacity, frames, prompt_max, lyrics_max, text_budget, and prefill must be strict ints")
-    if not (64 <= capacity <= 4096) or capacity <= frames:
-        raise ValueError(f"capacity={capacity} must be in [64, 4096] and > frames={frames}")
+    if not (MIN_MANIFEST_CAPACITY <= capacity <= MAX_MANIFEST_CAPACITY) or capacity <= frames:
+        raise ValueError(
+            f"capacity={capacity} must be in [{MIN_MANIFEST_CAPACITY}, {MAX_MANIFEST_CAPACITY}] and > frames={frames}"
+        )
     if frames <= 0 or prompt_max <= 0 or lyrics_max <= 0 or text_budget <= 0:
         raise ValueError("frames, prompt_max, lyrics_max, and text_budget must be > 0")
     if prefill not in (8, 16) or prefill > capacity:

@@ -1270,6 +1270,9 @@ inline int manifest_declares_subgraph(const std::string& bundle_dir, const std::
     return (sgs->get(subgraph_id) != nullptr) ? 1 : 0;
 }
 
+inline constexpr size_t kMinManifestLmMaxSeq = 64u;
+inline constexpr size_t kMaxManifestLmMaxSeq = 24576u;
+
 // Verify `accel_bundle_manifest.json` in `bundle_dir` before opening any precompiled `.ctx.onnx`.
 // Enforces:
 //   - non-symlink regular files via O_NOFOLLOW for manifest, `.ctx.onnx`, `.pf16.ctx.onnx`, and all external weights;
@@ -1349,8 +1352,10 @@ inline bool verify_precompiled_bundle_manifest(
     }
     size_t parsed_lm_max_seq = 0u;
     if (const MiniJson* opt_kv = copts->get("lm_max_seq")) {
-        if (opt_kv->kind != MiniJson::Kind::Int || opt_kv->int_val < 64 || opt_kv->int_val > 4096) {
-            if (err_out) *err_out = "accel_bundle_manifest.json: invalid compile_options.lm_max_seq (expected integer in 64..4096)";
+        if (opt_kv->kind != MiniJson::Kind::Int ||
+            opt_kv->int_val < static_cast<int64_t>(kMinManifestLmMaxSeq) ||
+            opt_kv->int_val > static_cast<int64_t>(kMaxManifestLmMaxSeq)) {
+            if (err_out) *err_out = "accel_bundle_manifest.json: invalid compile_options.lm_max_seq (expected integer in 64..24576)";
             return false;
         }
         parsed_lm_max_seq = static_cast<size_t>(opt_kv->int_val);

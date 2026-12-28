@@ -78,8 +78,9 @@ impl BundleRequirements {
 }
 
 /// Bounds enforced when parsing optional `compile_options.lm_max_seq` from a bundle manifest.
+/// Upper bound matches the physical ACE-Music-V1-Flash weight capacity (`24576`).
 pub const MIN_MANIFEST_LM_MAX_SEQ: usize = 64;
-pub const MAX_MANIFEST_LM_MAX_SEQ: usize = 4096;
+pub const MAX_MANIFEST_LM_MAX_SEQ: usize = 24_576;
 
 /// Outcome of inspecting `accel_bundle_manifest.json` inside a backend cache directory.
 ///
@@ -388,7 +389,7 @@ pub fn read_bundle_manifest_subgraphs(
 }
 
 /// Read optional `compile_options.lm_max_seq` from `accel_bundle_manifest.json` (valid range
-/// `64..=4096`). Legacy manifests omit this field (`None`).
+/// `64..=24576`). Legacy manifests omit this field (`None`).
 pub fn read_bundle_manifest_lm_max_seq(backend_cache_dir: &Path) -> Option<usize> {
     read_bundle_manifest_catalog(backend_cache_dir, &mut Catalog::default(), &[])
         .into_meta()
@@ -653,10 +654,22 @@ mod tests {
             vec!["sg.a".to_string(), "sg.b".to_string()]
         );
 
-        // Out-of-bounds lm_max_seq is ignored cleanly.
+        // Out-of-bounds lm_max_seq is ignored cleanly (below min and above max).
         std::fs::write(
             dir.join("accel_bundle_manifest.json"),
             r#"{"compile_options":{"lm_max_seq":32},"subgraphs":["sg.a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_bundle_manifest_lm_max_seq(&dir), None);
+        std::fs::write(
+            dir.join("accel_bundle_manifest.json"),
+            r#"{"compile_options":{"lm_max_seq":6144},"subgraphs":["sg.a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_bundle_manifest_lm_max_seq(&dir), Some(6144));
+        std::fs::write(
+            dir.join("accel_bundle_manifest.json"),
+            r#"{"compile_options":{"lm_max_seq":24577},"subgraphs":["sg.a"]}"#,
         )
         .unwrap();
         assert_eq!(read_bundle_manifest_lm_max_seq(&dir), None);
