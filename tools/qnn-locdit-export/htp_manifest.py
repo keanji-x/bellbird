@@ -797,21 +797,12 @@ def build_manifest(
     qnn_sdk_version: str,
     ir_version: int,
     vtcm_mb: int = 0,
-    *,
-    _verified: Optional[VerifiedBundleArtifacts] = None,
 ) -> Dict[str, Any]:
     """Inventory only the `.ctx.onnx` and `.bin` artifacts produced for `jobs`."""
     scoped: Dict[str, Path] = {}
     for job in jobs:
         for p in _job_artifact_paths(out_dir, job):
             scoped[p.name] = p
-    if _verified is not None:
-        for sg_entry in _verified.subgraphs.values():
-            for name in sg_entry.get("files", ()):
-                if name not in scoped:
-                    p = out_dir / name
-                    if p.is_file() and not p.is_symlink():
-                        scoped[name] = p
 
     artifacts: List[Dict[str, Any]] = [
         {

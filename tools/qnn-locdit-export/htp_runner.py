@@ -16,10 +16,12 @@ from htp_manifest import (
     CompileJob,
     _atomic_write_json,
     _detect_qnn_versions,
+    _is_safe_bundle_filename,
     _job_artifact_paths,
     build_accel_bundle_manifest,
     build_manifest,
     cap_ir_version,
+    inspect_onnx_ctx_file,
     is_lm_subgraph,
     read_onnx_metadata_props,
     resolve_ort_htp_arch,
@@ -348,6 +350,23 @@ def execute_jobs(
                 _stamp_meta(
                     out_ctx, layout.PF16_RESIDUAL_LAYOUT_KEY, layout.PF16_RESIDUAL_LAYOUT_VALUE
                 )
+            if not out_ctx.is_file() or out_ctx.is_symlink():
+                raise FileNotFoundError(f"Expected compiled context missing: {out_ctx}")
+            ctx_meta = inspect_onnx_ctx_file(out_ctx)
+            bin_prefix = f"{job.subgraph}.ctx_"
+            for ext_name in ctx_meta.external_refs:
+                if not _is_safe_bundle_filename(ext_name) or not (
+                    ext_name.startswith(bin_prefix) and ext_name.endswith(".bin")
+                ):
+                    raise ValueError(
+                        f"Graph {out_ctx.name} references non-canonical external context "
+                        f"{ext_name!r}; expected {bin_prefix}*.bin"
+                    )
+                ext_path = out_dir / ext_name
+                if ext_path.is_symlink() or not ext_path.is_file():
+                    raise FileNotFoundError(
+                        f"External weight {ext_name!r} referenced by {out_ctx.name} is missing or a symlink"
+                    )
 
         rss_mib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(
@@ -399,7 +418,6 @@ def execute_jobs(
         qnn_sdk_version=resolved_sdk_for_manifest,
         ir_version=resolved_ir_for_manifest,
         vtcm_mb=resolved_vtcm_mb,
-        _verified=verified,
     )
     if export is not None:
         manifest["export"] = export

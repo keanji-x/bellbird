@@ -1732,10 +1732,27 @@ fn reclaim_cpu_lm_matrices_advises_only_layer_q8row_and_keeps_data_readable() {
         qtts_path.to_str().unwrap().into(),
     ))
     .unwrap();
+    let selected: Vec<&str> = pkg
+        .tensors()
+        .iter()
+        .filter(|t| is_reclaimable_cpu_lm_matrix(&t.name, t.dtype))
+        .map(|t| t.name.as_str())
+        .collect();
+    let expected_selected = [
+        "layers.0.qkv",
+        "layers.0.out",
+        "layers.0.gate_up",
+        "layers.0.down",
+    ];
+    assert_eq!(selected, expected_selected);
+    let expected_advised = expected_selected
+        .iter()
+        .fold(0usize, |acc, name| acc.saturating_add(pkg.advise_dontneed_tensor(name)));
     let advised = reclaim_cpu_lm_matrices(&pkg);
     #[cfg(unix)]
     {
         assert!(advised > 0, "expected non-zero advised bytes for Q8Row layer matrices");
+        assert_eq!(advised, expected_advised);
         assert!(
             advised <= 4 * tensor_len,
             "advised {advised} exceeded the 4 Q8Row layer matrices ({})",
@@ -1743,7 +1760,10 @@ fn reclaim_cpu_lm_matrices_advises_only_layer_q8row_and_keeps_data_readable() {
         );
     }
     #[cfg(not(unix))]
-    assert_eq!(advised, 0);
+    {
+        assert_eq!(expected_advised, 0);
+        assert_eq!(advised, 0);
+    }
 
     for (name, _, fill) in specs {
         let (_, bytes) = pkg.tensor_bytes(name).expect("tensor readable after reclaim");
@@ -1782,11 +1802,11 @@ fn generate_streaming_with_stats_tracks_used_cpu_tail() {
     let cpu = PoolCpuBackend::new(&pool);
     let cancel = CancelToken::new();
 
-    let run_case = |text: &str, cap: usize| -> PieceStats {
+    let run_case = |text: &str, cap: usize| -> (PieceStats, RecordedCalls) {
         let calls = Arc::new(Mutex::new(RecordedCalls::default()));
         let backend = RecordingBackend {
             health: Arc::new(AccelBackendHealth::new()),
-            calls,
+            calls: calls.clone(),
         };
         let step = AcousticStep::open(&backend, &base, [0; 16], PerfHint::Balanced).unwrap();
         let prefill =
@@ -1826,31 +1846,41 @@ fn generate_streaming_with_stats_tracks_used_cpu_tail() {
                 &mut |_| Ok(()),
             )
             .unwrap();
-        stats
+        let recorded = std::mem::take(&mut *calls.lock().unwrap());
+        (stats, recorded)
     };
 
+    let prefill_max = prefill::PREFIX_LEN + prefill::WINDOW_LEN;
+    let short_len = lm.prompt_for("v", "hi").unwrap().len();
+    assert!(short_len <= prefill_max);
+
     // 1. Normal short prompt within prefill window and decode capacity: pure NPU LM.
-    let short_stats = run_case("hi", decode::CAPACITY);
+    let (short_stats, short_calls) = run_case("hi", decode::CAPACITY);
     assert!(short_stats.used_npu_lm);
     assert!(!short_stats.used_cpu_tail);
+    assert_eq!(short_calls.prefill_ids.len(), 6);
+    assert!(!short_calls.dec_calls.is_empty());
 
     // 2. Long prompt exceeding 168-token prefill window triggers CPU prefill tail.
     let long_text = "a".repeat(134);
     assert_eq!(lm.prompt_for("v", &long_text).unwrap().len(), 175);
-    let tail_stats = run_case(&long_text, decode::CAPACITY);
+    let (tail_stats, _) = run_case(&long_text, decode::CAPACITY);
     assert!(tail_stats.used_npu_lm);
     assert!(tail_stats.used_cpu_tail);
 
-    // 3. Prompt exceeding decode capacity runs initial decode on CPU.
-    let over_prompt_stats = run_case(&long_text, 174);
+    // 3. Short prompt fully handled by NPU prefill (<= 168) that exceeds decode capacity
+    //    independently verifies the `prompt_len > cap` initial-CPU-decode branch.
+    let (over_prompt_stats, over_prompt_calls) = run_case("hi", short_len - 1);
     assert!(over_prompt_stats.used_npu_lm);
     assert!(over_prompt_stats.used_cpu_tail);
+    assert_eq!(over_prompt_calls.prefill_ids.len(), 6);
+    assert!(over_prompt_calls.dec_calls.is_empty());
 
     // 4. Short prompt within capacity that overflows capacity during autoregressive decode.
-    let short_len = lm.prompt_for("v", "hi").unwrap().len();
-    let overflow_stats = run_case("hi", short_len + 1);
+    let (overflow_stats, overflow_calls) = run_case("hi", short_len + 1);
     assert!(overflow_stats.used_npu_lm);
     assert!(overflow_stats.used_cpu_tail);
+    assert!(!overflow_calls.dec_calls.is_empty());
 
     let _ = std::fs::remove_dir_all(&base);
 }

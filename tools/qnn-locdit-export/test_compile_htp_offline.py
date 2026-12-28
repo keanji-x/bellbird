@@ -1659,18 +1659,22 @@ def test_execute_jobs_standalone_uses_external_ctx_bin_and_cleans_stale(
     assert [a["name"] for a in legacy["artifacts"]] == ["ming.dit.ctx.onnx", "ming.dit.ctx_qnn.bin"]
     assert sibling_ctx.exists() and sibling_bin.exists()
 
-    # 3. External ref with a non-`<subgraph>.ctx_*.bin` name is also recorded in BOTH manifests.
-    bin_name = "ming.dit.custom_weights.bin"
-    cho.execute_jobs(
-        jobs, target, in_dir, out_dir, opt_mode="3", intra_threads=1, ir_version=10, model_fp=fp
-    )
-    bundle_custom = json.loads((out_dir / "accel_bundle_manifest.json").read_text(encoding="utf-8"))
-    legacy_custom = json.loads((out_dir / "htp_manifest.json").read_text(encoding="utf-8"))
-    assert set(bundle_custom["subgraphs"]["ming.dit"]["files"].keys()) == {
-        "ming.dit.ctx.onnx",
-        "ming.dit.custom_weights.bin",
-    }
-    assert [a["name"] for a in legacy_custom["artifacts"]] == [
-        "ming.dit.ctx.onnx",
-        "ming.dit.custom_weights.bin",
-    ]
+    # 3. Non-canonical external ref (custom name or another job's `.bin`) MUST fail closed
+    #    immediately after compiling the offending job, before running subsequent jobs.
+    (in_dir / "ming.feedback.onnx").write_bytes(b"feedback")
+    two_jobs = cho.plan_compile_jobs(in_dir, out_dir, target, ["ming.dit", "ming.feedback"])
+    for bad_bin in ("ming.dit.custom_weights.bin", "ming.feedback.ctx_qnn.bin"):
+        bin_name = bad_bin
+        seen_cfgs.clear()
+        with pytest.raises(ValueError, match="non-canonical external context"):
+            cho.execute_jobs(
+                two_jobs,
+                target,
+                in_dir,
+                out_dir,
+                opt_mode="3",
+                intra_threads=1,
+                ir_version=10,
+                model_fp=fp,
+            )
+        assert len(seen_cfgs) == 1, f"must fail before compiling next job for {bad_bin}"
