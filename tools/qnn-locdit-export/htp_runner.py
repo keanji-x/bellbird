@@ -274,6 +274,76 @@ def resolve_vtcm_mb(target: HexagonTarget, vtcm_mb: Optional[int] = None) -> int
     return resolved
 
 
+def _standalone_input(job: CompileJob, target: HexagonTarget) -> str | bytes:
+    """Keep Ming attention probabilities in floating point on Hexagon v85 (#325)."""
+    src = job.inputs[0]
+    if target.name != "v85" or job.subgraph not in {f"ming.dec{i}" for i in range(6)}:
+        return str(src)
+
+    import onnx
+
+    # QAIRT 2.53 on v85 corrupts the dynamic P @ V product with UINT16
+    # probabilities. Extend the existing FP16 score path through Softmax
+    # and Reshape (Ming decode slots 38 and 39). Keep the MatMul output
+    # quantized, all INT8 projections, and the reusable source file intact.
+    model = onnx.load(src)
+    graph = model.graph
+    if not any(n.op_type == "QuantizeLinear" for n in graph.node):
+        return str(src)
+
+    consumers: dict[str, list[int]] = {}
+    for i, node in enumerate(graph.node):
+        for name in node.input:
+            consumers.setdefault(name, []).append(i)
+
+    def next_node(node: onnx.NodeProto) -> int:
+        uses = consumers.get(node.output[0], [])
+        if len(uses) != 1 or graph.node[uses[0]].input[0] != node.output[0]:
+            raise ValueError(f"{src.name}: expected a single attention path after {node.output[0]}")
+        return uses[0]
+
+    uint16 = {t.name for t in graph.initializer if t.data_type == onnx.TensorProto.UINT16}
+    softmaxes = [n for n in graph.node if n.op_type == "Softmax"]
+    remove: set[int] = set()
+    params: set[str] = set()
+    for op in softmaxes:
+        for expected in ("Reshape", "MatMul"):
+            idx = next_node(op)
+            q = graph.node[idx]
+            if q.op_type == "QuantizeLinear":
+                dq_idx = next_node(q)
+                dq = graph.node[dq_idx]
+                if not (
+                    dq.op_type == "DequantizeLinear"
+                    and q.domain == dq.domain == "com.microsoft"
+                    and len(q.input) == 3
+                    and q.input[1:] == dq.input[1:]
+                    and q.input[2] in uint16
+                ):
+                    raise ValueError(f"{src.name}: expected UINT16 attention QDQ at node {idx}")
+                remove.update((idx, dq_idx))
+                params.update(q.input[1:])
+                op.output[0] = dq.output[0]
+                idx = next_node(dq)
+            op = graph.node[idx]
+            if op.op_type != expected:
+                raise ValueError(f"{src.name}: expected attention {expected} at node {idx}")
+
+    if not remove:
+        return str(src)
+    if len(softmaxes) != 4:
+        raise ValueError(f"{src.name}: expected four Ming decoder layers")
+    for i in sorted(remove, reverse=True):
+        del graph.node[i]
+    used = {name for node in graph.node for name in node.input}
+    for i in reversed(range(len(graph.initializer))):
+        name = graph.initializer[i].name
+        if name in params and name not in used:
+            del graph.initializer[i]
+    onnx.checker.check_model(model)
+    return model.SerializeToString()
+
+
 def execute_jobs(
     jobs: Sequence[CompileJob],
     target: HexagonTarget,
@@ -393,7 +463,7 @@ def execute_jobs(
                 so.add_session_config_entry("ep.context_embed_mode", "0")
                 so.add_session_config_entry("ep.context_file_path", str(stage_ctx))
                 so.add_provider_for_devices([qnn_devs[0]], qnn_opts)
-                sess = ort.InferenceSession(str(job.inputs[0]), sess_options=so)
+                sess = ort.InferenceSession(_standalone_input(job, target), sess_options=so)
                 del sess
                 _cap_ir(stage_ctx, ir_version)
                 if job.is_lm and stage_ctx.name.endswith(".pf16.ctx.onnx"):

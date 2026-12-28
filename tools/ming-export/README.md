@@ -55,6 +55,19 @@ pre-validated W8A16 QDQ graphs with built-in single-`EPContext` enforcement,
 pass `--compile-arch v79 --compile-out-dir "$OUT/dec-bundle" --model-fp
 "$(cat "$OUT/package.fp")" --compile-existing-qdq`.
 
+For Hexagon **v85**, use `--arch v85` in the full bundle command above, or
+`--compile-arch v85` for decode-only compilation. The offline compiler keeps
+the attention probabilities in FP16 through Softmax and the GQA reshape
+(decode slots 38–39). This avoids a corrupt probability × value product on
+v85 with QAIRT 2.53 ([#325](https://github.com/keanji-x/bellbird/issues/325)).
+The linear weights stay INT8. The compiler works on an in-memory copy, so
+the same W8A16 QDQ files can still be compiled for other targets.
+
+To update an existing v85 pack, rebuild `ming.dec0..5` and include each
+`.ctx.onnx` wrapper and its external `.ctx_qnn.bin` file. Regenerate the
+manifest and re-sign the pack. The original prefill and acoustic graphs
+can be reused with the matching model fingerprint and SDK.
+
 At runtime, `ming.dec0..5` execute with `low_balanced` (`PerfHint::Eco`) while
 `ming.dit`, `ming.feedback`, `ming.prefill0..5`, and `ming.wave0..5` run at
 `balanced`. Partial bundles fail closed. To package a signed `.bbpack` archive
